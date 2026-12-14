@@ -240,8 +240,9 @@ client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
 attribution and makes the source `source:validation`. Every new issue also passes
 `--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
-`area:tooling` for hooks, gates, CI and review machinery). Use `needs-genesis-instance` when acceptance
-requires a running install. Read back the exact public body, issue URL, kind,
+`area:tooling` for hooks, gates, CI and review machinery). A defect
+whose acceptance requires a running install takes `--difficulty needs-genesis-instance`;
+a gap, hardening or tracking finding gets `maintainers-only` by default. Read back the exact public body, issue URL, kind,
 area, source, priority and difficulty labels alongside the tracking receipt.
 Public-by-default applies to security-related and install-local
 findings too. Redact sensitive supporting evidence; keep the whole task private
@@ -442,7 +443,10 @@ loop's end.
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
    `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
-   --validation-client claude-code` with `--kind`, `--area` and `--priority`
+   --validation-client claude-code` with `--kind`, `--area` and `--priority`, and
+   `--difficulty` on a defect (`needs-genesis-instance` when it needs a running
+   install, otherwise an invitation such as `help wanted`; a gap, hardening or
+   tracking finding defaults to `maintainers-only`)
    (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and

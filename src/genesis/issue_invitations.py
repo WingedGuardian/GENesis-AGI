@@ -1,0 +1,46 @@
+"""Which runtime-proposed issues may invite outside contributors.
+
+The runtime filing paths (the contributor-issue lane and board promotion) propose
+issues with free-form labels, and usually with no ``kind:`` label: the drain adds
+none (#5369). An invitation label there would sit on the public tracker until
+someone added a kind for the premise gate to judge, which is exactly the gap the
+owner ruled closed (2026-12-12, 2026-12-13): an invitation means "ready to pick
+up", and gap, hardening and tracking work waits on a maintainer's design call.
+
+So a runtime proposal may carry an invitation only beside ``kind:defect`` or
+``kind:docs`` and no gated kind, and may never carry ``design-decided``, which is a
+maintainer's act on GitHub. ``maintainers-only`` is the non-inviting value. The
+session filing script (``scripts/file_tracker_issue.py``) applies the same kinds
+with its own copy of these names; ``scripts/premise_gate.py`` rule 5 is the
+server-side backstop for every route.
+"""
+
+from __future__ import annotations
+
+INVITATION_LABELS = frozenset(
+    {"good first issue", "first-timers-only", "needs-genesis-instance", "help wanted"}
+)
+WAITING_LABEL = "maintainers-only"
+DESIGN_LABEL = "design-decided"
+DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
+INVITABLE_KINDS = frozenset({"kind:defect", "kind:docs"})
+
+
+def invitation_refusal(labels: list[str]) -> str | None:
+    """Why *labels* may not be proposed as they stand, or None when they may.
+    Names compare without case, as GitHub's do."""
+    folded = {name.casefold() for name in labels}
+    if DESIGN_LABEL in folded:
+        return (
+            f"{DESIGN_LABEL!r} is a maintainer's declaration on GitHub; a proposal may not carry it"
+        )
+    invites = sorted(folded & INVITATION_LABELS)
+    if not invites:
+        return None
+    if folded & DESIGN_KINDS or not folded & INVITABLE_KINDS:
+        return (
+            f"{', '.join(invites)} invites outside contributors, which needs kind:defect "
+            "or kind:docs and no kind:gap/hardening/tracking; use "
+            f"{WAITING_LABEL!r} for work waiting on a maintainer's design"
+        )
+    return None

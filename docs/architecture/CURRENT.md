@@ -1715,7 +1715,9 @@ verified: 0164dd1f0 2026-10-14
   (title+body+labels — every string that egresses) and enforces the label policy
   ON THE CONFIGURED PUBLIC TRACKER (fail-closed, AFTER the scan: a proposal missing
   an `area:*` domain label or a difficulty/environment label —
-  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS` — is `rejected` with no row; a
+  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS`, or one carrying an invitation without
+  `kind:defect`/`kind:docs` or carrying `design-decided` (`genesis.issue_invitations`,
+  shared with board promotion) — is `rejected` with no row; a
   human-approved cross-repo post is not subject to the policy), then HOLDS it: the
   `approval_requests` row FIRST, then `pending_issue_posts` (mirroring the email
   gate). By default each hold is per-item owner-approved on the dashboard (excluded

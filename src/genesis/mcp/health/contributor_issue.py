@@ -49,6 +49,7 @@ from genesis.contribution.findings import Severity
 from genesis.db.crud import pending_issue_posts as pip
 from genesis.db.crud._id_resolve import PASSTHROUGH, RESOLVED, resolve_unique_prefix
 from genesis.env import github_public_repo, github_user
+from genesis.issue_invitations import invitation_refusal
 from genesis.mcp.health import mcp
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ _ENV_DIFFICULTY_LABELS = frozenset(
         "first-timers-only",
         "needs-genesis-instance",
         "help wanted",
+        "maintainers-only",
     }
 )
 
@@ -229,6 +231,12 @@ async def _impl_contributor_issue_propose(
                     f"({', '.join(sorted(_ENV_DIFFICULTY_LABELS))})"
                 ),
             }
+        # An invitation only beside kind:defect/docs; never design-decided (owner
+        # rulings 2026-12-12/13, genesis.issue_invitations). Refused here, before the
+        # hold, so an approved hold never strands on it.
+        refusal = invitation_refusal(label_list)
+        if refusal:
+            return {"status": "rejected", "reason": refusal}
 
     # 2) Backpressure + DB-side dedup (GitHub open-issue dedup is done at post
     #    time in the drain — the curator profile has no gh).
@@ -398,9 +406,13 @@ async def contributor_issue_propose(
         labels: GitHub label names. On the configured public TRACKER repo this is
             REQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/
             environment label (``good first issue`` / ``first-timers-only`` /
-            ``needs-genesis-instance`` / ``help wanted``) — a proposal missing either
-            is ``rejected`` with no row. ``area:other`` is the cross-cutting escape
-            hatch. A post to a DIFFERENT repo is not subject to this policy.
+            ``needs-genesis-instance`` / ``help wanted`` / ``maintainers-only``) — a
+            proposal missing either is ``rejected`` with no row. An invitation (any
+            of those but ``maintainers-only``) also needs ``kind:defect`` or
+            ``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use
+            ``maintainers-only`` for work waiting on a maintainer. ``design-decided``
+            is refused. ``area:other`` is the cross-cutting escape hatch. A post to
+            a DIFFERENT repo is not subject to this policy.
         repo: target ``owner/name``. Defaults to this install's public repo.
         source: provenance — "follow_up" (backlog-derived) or "codebase".
         source_follow_up_id: originating follow_up id, for the close-loop link
@@ -408,7 +420,8 @@ async def contributor_issue_propose(
 
     Returns a status dict: ``held`` (parked + approval created), ``blocked``
     (sanitizer findings, no row), ``rejected`` (missing a required area:* or
-    difficulty/environment label, no row), ``duplicate`` / ``backpressure`` (no
+    difficulty/environment label, an invitation without kind:defect/docs, or
+    ``design-decided``; no row), ``duplicate`` / ``backpressure`` (no
     row), ``disabled`` (mode off), or ``error``.
     """
     import genesis.mcp.health_mcp as health_mcp_mod

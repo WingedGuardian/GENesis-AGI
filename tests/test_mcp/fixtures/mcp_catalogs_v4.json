@@ -931,7 +931,7 @@
               }
             ],
             "default": null,
-            "description": "GitHub label names. On the configured public TRACKER repo this is\nREQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\nenvironment label (``good first issue`` / ``first-timers-only`` /\n``needs-genesis-instance`` / ``help wanted``) — a proposal missing either\nis ``rejected`` with no row. ``area:other`` is the cross-cutting escape\nhatch. A post to a DIFFERENT repo is not subject to this policy."
+            "description": "GitHub label names. On the configured public TRACKER repo this is\nREQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\nenvironment label (``good first issue`` / ``first-timers-only`` /\n``needs-genesis-instance`` / ``help wanted`` / ``maintainers-only``) — a\nproposal missing either is ``rejected`` with no row. An invitation (any\nof those but ``maintainers-only``) also needs ``kind:defect`` or\n``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use\n``maintainers-only`` for work waiting on a maintainer. ``design-decided``\nis refused. ``area:other`` is the cross-cutting escape hatch. A post to\na DIFFERENT repo is not subject to this policy."
           },
           "repo": {
             "default": "",

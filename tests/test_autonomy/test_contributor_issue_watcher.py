@@ -611,7 +611,7 @@ async def test_e2e_autoapprove_then_drain_posts(db, tmp_path, monkeypatch):
         db,
         title="Autonomous newcomer task",
         body="A clean, public-safe task.",
-        labels=["good first issue", "area:runtime"],
+        labels=["good first issue", "area:runtime", "kind:defect"],
         repo=_REPO,
     )
     assert res["status"] == "held"
