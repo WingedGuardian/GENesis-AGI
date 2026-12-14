@@ -401,6 +401,32 @@ Easy-to-forget mechanisms:
   irreversible merge. Bitemporal timestamps are canonicalized at the write gate
   (`db/timeutil.canonical_iso`, migration 0050).
 
+**Topic store (topic-lookup spec, PRs 1a and 1b)** — six tables (`topics`,
+`topic_names`, `topic_members`, `topic_lines`, `topic_rejections`,
+`topic_meta`), written through `db/crud/topics.py` only. Rows are never
+deleted: retiring sets `retired_at`, and partial unique indexes over live rows
+let a retired name, member or configuration topic be added again. A topic, name
+or member write is insert-or-get (`Written(id, created)`); a card line is always
+inserted; the retire helpers check the stored class in their own UPDATE. A call
+that writes a row bumps `topic_meta.version` once, and a helper that owns its
+commit ends its transaction on every path it returns through (found row,
+constraint refusal, retire that matched nothing). Names are
+keyed by `memory/topic_names.normalize` (NFKC, casefold, whitespace collapse,
+edge punctuation and symbols stripped; a digits-only name normalises to empty
+and is skipped). The data migration `d20261213182358_seed_topics` seeds, once
+and in batched commits, one topic per active named entity (product, device,
+repo, subsystem, person, org, host, install, project) and per active concept
+mentioned at least 5 times on at least 3 distinct days; entities of one type
+whose names match after NFKC, casefold and whitespace share a topic. The
+configuration topics (peers, with an optional `names:` list in
+`config/peers.yaml`, the model roster, and enrolled agent peers) are reconciled
+by `memory/topic_config.ensure_config_topics` in a background task at every
+runtime bootstrap (server, bridge and any other bootstrapping process), on its
+own connection as one `BEGIN IMMEDIATE` transaction: a removed entry retires
+its topic and a re-added one restores it, an unreadable source changes nothing,
+and a concept named exactly like a configured model joins that model's topic.
+Nothing reads the store yet; the `topic` tool arrives in the next PR.
+
 **Consolidation (dream cycle)** — `memory/dream_cycle.py` (~1480 LOC):
 weekly clustering (Sun 4am) persists a value-ranked worklist to
 `deferred_work_queue` (`work_type="dream_synthesis_slice"`); a daily drain

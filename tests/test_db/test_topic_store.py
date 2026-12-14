@@ -263,6 +263,70 @@ async def test_a_refused_insert_leaves_no_transaction_open(mdb):
         assert not mdb.in_transaction
 
 
+async def test_retiring_what_is_not_live_leaves_no_transaction_open(mdb):
+    """An UPDATE that matches nothing still opens a write transaction; a retire
+    that finds nothing live must end it, and inside a caller's batch must not."""
+    made = (await topics.add_topic(mdb, display_name="x", kind="named")).id
+    name_id = (await topics.add_name(mdb, topic_id=made, name="x", source_class="config")).id
+    assert await topics.retire_name(mdb, name_id)
+    assert await topics.retire_topic(mdb, made)
+    assert not mdb.in_transaction
+    assert not await topics.retire_name(mdb, name_id)
+    assert not mdb.in_transaction
+    assert not await topics.retire_topic(mdb, made)
+    assert not mdb.in_transaction
+    await topics.add_topic(mdb, display_name="y", kind="named", _commit=False)
+    assert not await topics.retire_topic(mdb, made, _commit=False)
+    assert not await topics.retire_name(mdb, name_id, _commit=False)
+    assert mdb.in_transaction
+    await mdb.rollback()
+
+
+async def test_a_retire_carries_its_class_guard_in_the_statement(mdb):
+    """A caller that read "this is configuration's row" retires only while it still is."""
+    made = (await topics.add_topic(mdb, display_name="x", kind="named", config_ref="model:x")).id
+    plain = (await topics.add_topic(mdb, display_name="y", kind="named")).id
+    inferred = (await topics.add_name(mdb, topic_id=made, name="x", source_class="inferred")).id
+    assert not await topics.retire_name(mdb, inferred, source_class="config")
+    assert not await topics.retire_topic(mdb, plain, config_ref="model:y")
+    assert not await topics.retire_topic(mdb, made, config_ref="model:other")
+    assert not mdb.in_transaction
+    live = await (
+        await mdb.execute(
+            "SELECT (SELECT COUNT(*) FROM topics WHERE retired_at IS NULL),"
+            " (SELECT COUNT(*) FROM topic_names WHERE retired_at IS NULL)"
+        )
+    ).fetchone()
+    assert live == (2, 1)
+    assert await topics.retire_topic(mdb, made, config_ref="model:x")
+
+
+async def test_a_retired_config_topic_is_restored_with_its_id(mdb):
+    first = (await topics.add_topic(mdb, display_name="x", kind="named", config_ref="model:x")).id
+    assert await topics.retire_topic(mdb, first, config_ref="model:x")
+    version = await _version(mdb)
+    assert await topics.restore_topic(mdb, config_ref="model:x") == first
+    assert await _version(mdb) == version + 1
+    assert not mdb.in_transaction
+    again = await topics.add_topic(mdb, display_name="x", kind="named", config_ref="model:x")
+    assert again == (first, False)
+    # Nothing to restore while a live topic holds the ref, or when none ever did.
+    assert await topics.restore_topic(mdb, config_ref="model:x") is None
+    assert await topics.restore_topic(mdb, config_ref="model:never") is None
+    assert await _version(mdb) == version + 1
+    assert not mdb.in_transaction
+
+
+async def test_the_newest_retired_config_topic_is_the_one_restored(mdb):
+    ids = []
+    for stamp in ("2026-01-01", "2026-03-01", "2026-02-01"):
+        made = (await topics.add_topic(mdb, display_name="x", kind="named", config_ref="m:x")).id
+        await mdb.execute("UPDATE topics SET retired_at = ? WHERE id = ?", (stamp, made))
+        await mdb.commit()
+        ids.append(made)
+    assert await topics.restore_topic(mdb, config_ref="m:x") == ids[1]
+
+
 async def test_uncommitted_writes_batch_under_the_callers_commit(mdb):
     topic_id = (
         await topics.add_topic(
