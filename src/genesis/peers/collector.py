@@ -312,12 +312,26 @@ class Collector:
     # ── admission ────────────────────────────────────────────────────────
 
     async def _admit(self, peer: dict, message_id: str, text: str, context: str | None) -> dict:
-        """Admit one local turn in-process, through the same parser and service as HTTP."""
+        """Admit one local turn in-process, through the same parser and service as HTTP.
+
+        The single admission point for every path (new, kept, retried, owner
+        release), so the gate below sits here (AM-11): with peer mode off or this
+        peer's remote disabled or removed, no new turn starts. The refusal is a
+        503, which every caller already reads as "wait, keep the text"; an owner
+        release stays marked and runs once both are on again.
+        """
         from a2a.utils.errors import A2AError
 
         from genesis.peers.auth import PeerIdentity
         from genesis.peers.conversation import ConversationRefusal
         from genesis.peers.protocol import parse_send
+
+        mode = await self._one("SELECT mode FROM peer_settings WHERE id=1")
+        remote = await self._one(
+            "SELECT 1 FROM peer_remotes WHERE peer_id=? AND enabled=1", (peer["peer_id"],)
+        )
+        if not mode or mode["mode"] == "disabled" or remote is None:
+            raise _Refused(503, "not_ready")
 
         message = {"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": text}]}
         if context:
@@ -453,6 +467,9 @@ class Collector:
         from genesis.peers.results import full_result
 
         session = await self._session(row["local_session_id"])
+        if session is None and row["owner_action"] == "drop":
+            await self._finish(row, "failed", "dropped")  # nothing is running to wait for
+            return
         if session is None or session["status"] == "active":
             if row["detail"] == "retry_waiting":
                 await self._retry(row)
@@ -1186,7 +1203,9 @@ async def collect(rt, *, registry: PeerRegistry | None = None, transport=None) -
     if not has_rows and not remotes:
         return []  # a no-op on any install without peers
     collector = Collector(rt, registry, transport=transport)
-    await collector.local_work()  # whatever the remotes or peer mode: it is local only
+    # Settlement, drops and retention run whatever the remotes or peer mode; any
+    # new turn it would start is refused at _admit while either is off (AM-11).
+    await collector.local_work()
     if not settings or settings["mode"] == "disabled":
         if remotes and _once("mode_disabled", _day(collector.now)):
             logger.info("Peer collection: peer mode is disabled; nothing polled or posted")

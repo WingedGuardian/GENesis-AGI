@@ -283,8 +283,10 @@ taken to 20 messages, and the bearer is sent only to the configured origin. At 2
 unfinished messages from one remote, collection from it pauses (its messages wait
 there) and the owner is alerted once a day. The
 bearer value is read from the environment and never stored, logged or alerted.
-With peer mode `disabled`, or a remote disabled, nothing is polled or posted,
-but turns that finish still settle locally and wait.
+With peer mode `disabled`, or a remote disabled, nothing is polled or posted
+and no new turn starts for it: not a retry, not a next-day release, not an
+owner `release` (it stays marked and runs once both are on again). Turns
+already running still finish, settle locally and wait.
 
 **Slots.** Collected turns share the two `agent_api` slots with every other
 peer, so while two collected turns run, another peer's direct request gets a

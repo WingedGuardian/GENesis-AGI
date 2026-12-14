@@ -1638,3 +1638,67 @@ async def test_retention_drops_finished_rows_of_an_old_epoch(a, monkeypatch):
     monkeypatch.setattr(collector, "_now", lambda: later)
     await tick(a)
     assert await rows(a) == []
+
+
+# ── review round 3: AM-11 ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("switch", ["peer mode off", "remote disabled", "remote removed"])
+@pytest.mark.parametrize("path", ["daily release", "owner release", "retry"])
+async def test_no_new_turn_starts_while_switched_off(a, limits, monkeypatch, switch, path):
+    from genesis.peers import remotes
+
+    if path == "retry":
+        a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("later")]
+        a.remote.queue()
+    else:
+        limits(daily=1)
+        a.remote.queue("first")
+        a.remote.queue("second")  # kept by the daily limit
+    await tick(a)
+
+    async def turn(on: bool):
+        async with a.registry.transaction() as db:
+            if switch == "peer mode off":
+                await db.execute(
+                    "UPDATE peer_settings SET mode=?", ("fallback" if on else "disabled",)
+                )
+            elif switch == "remote disabled":
+                await db.execute("UPDATE peer_remotes SET enabled=?", (int(on),))
+            elif on:
+                await db.execute(
+                    "INSERT INTO peer_remotes VALUES(?,?,?,1,'2026-01-01','2026-01-01')",
+                    (PEER, URL, REMOTE_TOKEN),
+                )
+            else:
+                await db.execute("DELETE FROM peer_remotes")
+
+    await turn(False)
+    if path == "owner release":
+        await remotes.mark(a.registry, PEER, "release")
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    monkeypatch.setattr(collector, "_now", lambda: tomorrow)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    assert a.invoker.run_streaming.await_count == runs  # nothing new started
+    if path == "retry":
+        assert (await rows(a))[0]["detail"] == "retry_waiting"
+    await turn(True)
+    await tick(a)
+    assert a.invoker.run_streaming.await_count == runs + 1  # it waited, then ran
+
+
+async def test_a_drop_on_a_retry_whose_session_is_gone_is_carried_out(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("later")]
+    a.remote.queue()
+    await tick(a)
+    async with a.registry.transaction() as db:
+        await db.execute(
+            "UPDATE peer_collected SET detail='retry_waiting', local_session_id=?, "
+            "owner_action='drop'",
+            (str(uuid4()),),
+        )
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"]) == ("failed", "dropped")
