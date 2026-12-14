@@ -2574,7 +2574,10 @@ def _charter_emission_block(
     pointers = charter.get("pointers") or []
     if pointers:
         lines += ["", "**Pointers:**"]
-        lines += [f"- {str(p)[:100]}" for p in pointers[:6]]
+        # One line each, collapsed BEFORE the cut, for the same reason as the
+        # mission: any session may add a pointer, and a kept newline would
+        # start a line of its own inside this block.
+        lines += [f"- {_row_one_line(p)[:100]}" for p in pointers[:6]]
     escalations = charter.get("_escalations") or {}
     ledger_header = "**Ledger (open) — close via session_ledger_update:**"
     if ledger:
@@ -2590,9 +2593,11 @@ def _charter_emission_block(
             # The hint carries the PR as evidence so a user-confirmed absorb
             # reconciles to 'confirmed' (same-PR attribution guard) instead
             # of 'superseded' — confirmed proposals ARE the precision metric.
+            # Row text and PR title collapsed before the cut, like the ledger
+            # rows: either may carry a newline that would start its own line.
             lines.append(
-                f"- ~ '{str(p.get('item_text') or '')[:60]}' looks shipped by"
-                f" PR #{p.get('pr_number')} '{str(p.get('pr_title') or '')[:50]}'"
+                f"- ~ '{_row_one_line(p.get('item_text'))[:60]}' looks shipped by"
+                f" PR #{p.get('pr_number')} '{_row_one_line(p.get('pr_title'))[:50]}'"
                 f" — confirm: session_ledger_update('{p.get('item_id') or ''}',"
                 f" status='absorbed', evidence='PR #{p.get('pr_number')}')"
             )

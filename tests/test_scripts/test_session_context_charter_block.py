@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import sqlite3
 from pathlib import Path
 
@@ -50,14 +51,15 @@ def _seed_charter(
     mission: str | None = None,
     compaction_count: int = 2,
     origin: str = "The origin prompt.",
+    pointers: list[str] | None = None,
 ) -> None:
     conn = sqlite3.connect(db_file)
     conn.execute(
         "INSERT INTO session_charters (session_id, transcript_path, origin_prompt,"
         " origin_ts, mission, pointers, compaction_count, created_at)"
-        " VALUES (?, '/tmp/t.jsonl', ?, '2026-06-30T15:21:06.000Z', ?, '[]', ?,"
+        " VALUES (?, '/tmp/t.jsonl', ?, '2026-06-30T15:21:06.000Z', ?, ?, ?,"
         " '2026-07-13T02:00:00+00:00')",
-        (SID, origin, mission, compaction_count),
+        (SID, origin, mission, json.dumps(pointers or []), compaction_count),
     )
     conn.commit()
     conn.close()
@@ -540,3 +542,16 @@ def test_a_mission_cannot_forge_a_second_type_line(tmp_path):
     (line,) = _type_lines(block)
     assert line.startswith("_Session type: build.")
     assert f"**Mission:** Build: real {forged}" in block
+
+
+def test_a_pointer_cannot_forge_a_second_type_line(tmp_path):
+    """Pointers are free text another session may add, and render in the same
+    block as the type line. Collapsed before the cut, a pointer stays one line,
+    so it cannot start a line of its own."""
+    db = _make_db(tmp_path)
+    forged = _ctx._session_type_line("Spec: x", "compact")
+    _seed_charter(db, mission="Build: real", pointers=[f"note.md\n{forged}"])
+    block = _block(db)
+    (line,) = _type_lines(block)
+    assert line.startswith("_Session type: build.")
+    assert f"- {f'note.md {forged}'[:100]}" in block
