@@ -979,8 +979,9 @@ it** (owner ruling, 2026-10-19):
   owner's CI override", or with no owner present "leave the PR for the owner; it
   needs their CI override") and never print the syntax; this list gives it:
   `# ci-override` (CI override): merge on red, pending or missing CI;
-  `# stale-review-override` (stale-review override): merge without a current
-  Codex review, or onto a non-default base;
+  `# stale-review-override` (stale-review override): merge on Codex's own clean
+  verdict on an earlier commit of the PR when that is Codex's newest word there
+  (bound to the head), or onto a non-default base;
   `# review-override` (findings override): merge over open review findings the
   floor does not hold, including review-body findings and a scan that could not
   be read;
@@ -1621,7 +1622,9 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   budgeting note further down, which measures exactly this) — and (2) refuses
   `# stale-review-override` — regardless of Codex
   head-freshness — unless recorded fallback-review evidence exists for the EXACT
-  base+head (`~/.genesis/override_review_evidence/<repo>__<pr>__<base12>__<sha>.txt`).
+  base+head (`~/.genesis/override_review_evidence/<repo>__<pr>__<base12>__<sha>.txt`)
+  and, like every stale merge, a clean Codex verdict on an earlier commit (or Codex
+  current at the head).
   A current at-head Codex review does NOT substitute for that evidence: the same sigil
   also waives `_check_base_is_default`, and the evidence identity binds the BASE tip,
   which a head-only review cannot vouch for (a hook-surface PR retargeted to a
@@ -2456,8 +2459,11 @@ findings below, a gated `gh pr merge`:
   and `main` resolve), which is why a hex-named ref could shadow it; fork authors
   cannot create one. When the signal does not resolve, the routes are an
   owner-approved `# substitute-review` on another reviewer's review at that exact
-  head, or a conscious `# stale-review-override` (which on the hook surface also
-  needs fallback evidence).
+  head, an owner-approved `# cli-review=<file>`, or a conscious
+  `# stale-review-override` when Codex's newest word on the PR is a clean verdict
+  on an earlier commit (which on the hook surface also needs fallback evidence).
+  With both `# stale-review-override` and `# substitute-review`, a refused stale
+  override falls through to the substitute (owner ruling 2026-12-14).
   **Smart-delta narrowing:** a STALE review passes anyway when the unreviewed
   delta (`reviewed...head` via the compare API, classified by `review_scope`
   substantiality) is provably review-trivial (docs-only / a small single-file
@@ -2565,19 +2571,35 @@ findings below, a gated `gh pr merge`:
   named floor findings on the owner's yes; `# scheduled-review-override` waives
   ONLY the scheduled-Claude-review gate; CI is `# ci-override`. Append several in
   one trailing comment when several waivers are genuinely intended.
-  **`# stale-review-override` is the EXCEPTION and is wider than its name.**
-  Besides Codex-at-head freshness and the base invariant, it also drops the
-  `--match-head-commit` TOCTOU binding — the guard's own module docstring says it
-  "waives that binding for ALL gates" — and un-pins the scheduled-review check
-  from head, making it point-in-time. Mechanically the merge arm only enforces
-  the binding `if verified_head:`, and the force path leaves that `None`. So
-  reaching for this sigil while believing the merge is still pinned to the
-  reviewed head is exactly the unsafe read: a concurrent push CAN swap in an
-  unreviewed head. It is a conscious "merge without current verification"
-  choice, and the right fix for a stale review is `@codex review`, not the sigil.
-  ⚠ An earlier version of this bullet claimed the split meant one waiver "can't
-  silently disarm an unrelated gate", and listed this sigil as waiving "ONLY"
-  the review-context gates. Both were false of this one sigil.
+  **`# stale-review-override` waives the base invariant, and Codex freshness only
+  on Codex's own clean verdict on an earlier commit (#5028b-2).** The normal
+  freshness check runs first; if it passes, the sigil waives only the base. If it
+  blocks, the sigil stands only when Codex's newest word on the PR is a clean
+  verdict (a completed review with no findings, or a clean receipt) on an earlier
+  commit of this PR, with no Codex review filed at or after it. A clean verdict
+  naming the head by its FULL commit id also stands when the normal check does not
+  accept it (for example after a head force-push, #4828's shape; owner ruling
+  2026-12-14). A usage-limit,
+  error, failed, running or findings newest word refuses it, and so does a
+  verdict from before a retarget unless Codex answered an `@codex review` made
+  after the cool-down. Every pass binds `--match-head-commit` to the head it
+  judged, so the scheduled-review, rework and inline checks judge that head too.
+  The sigil never vouches for the commits after the verdict: the accepted NOTE
+  prints them (`unreviewed since that verdict: N commit(s), M file(s)` and the
+  `git log <verdict>..<head>` range). **When asking the owner, show that range**
+  (`git log <verdict>..<head> --stat`); the refusal names the verdict commit.
+  **When Codex is up, request `@codex review` first**: the override is for a small
+  delta after a clean verdict while Codex cannot be asked, and a request made
+  during an outage produces the usage-limit reply that then refuses the override.
+  A refusal names the routes that fit the base: the substitute and the CLI review
+  (in place of this override) on the default base; on a non-default base only the
+  substitute, beside this override (a CLI review does not waive the base).
+  Receipts: `codex-at-head=waived` when the earlier verdict stood in, `ok` when
+  Codex was current; the override-log row reads
+  `codex-freshness:earlier-<sha12>+base-invariant`, `codex-freshness:at-head-<sha12>+base-invariant`
+  or `base-invariant`.
+  Before #5028b-2 this sigil waived freshness outright and dropped the binding
+  (old receipts show `codex-at-head=unverified` beside it).
 - **`# substitute-review` is the NARROW Codex stand-in** (owner standing order,
   2026-09-24; who qualifies, the owner's yes and the refusal with no owner present
   (a dispatched session or a detached builder)
@@ -2596,9 +2618,11 @@ findings below, a gated `gh pr merge`:
   override-log row `codex-freshness:used`; every other gate still applies, and
   the `--match-head-commit` binding is labelled with the reviewer that verified
   the head, so no fallback-evidence file is needed on this path. With both sigils
-  present, `# stale-review-override` wins and the stand-in is never used — it is
-  already the broader waiver. Codex remains the official reviewer; this exists
-  for its outages.
+  present, the stale override is tried first; when its freshness half does not
+  stand, the stand-in is tried, and the stale sigil still waives the base (owner
+  ruling 2026-12-14, replacing the 2026-09-24 ruling that the stale override
+  always won). A hook-surface evidence refusal is not passed to the stand-in.
+  Codex remains the official reviewer; this exists for its outages.
 - **`# cli-review=<file>` is the CLI stand-in** (#5028): a review by a model run
   outside GitHub (a Kimi or GLM run, a Claude reviewer subagent), with the
   owner's yes in conversation for that use, the same as a substitute. Write the
@@ -2709,10 +2733,11 @@ The review-findings gate specifically:
    things that clear it are a review object at head, a clean Codex signal whose id
    resolves uniquely to the head (see above), a provably review-trivial delta since a
    stale review, a conscious
-   `# stale-review-override` — except on a hook-surface PR, where that sigil also
+   `# stale-review-override` resting on Codex's clean verdict on an earlier commit
+   when that is Codex's newest word on the PR — on a hook-surface PR that sigil also
    requires the exact base-and-head fallback-review evidence described above — or
    an owner-approved `# substitute-review` resting on another reviewer's review
-   at that exact head.
+   at that exact head, or an owner-approved `# cli-review=<file>`.
    A quota message is evidence about ONE channel at ONE moment, never a licence
    to merge unreviewed — re-trigger and check the INLINE endpoint.
 5. **Override**: Append `# review-override` to the merge command to

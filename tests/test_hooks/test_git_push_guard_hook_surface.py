@@ -37,6 +37,11 @@ STALE = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 BASE = "b" * 40
 
 
+def _codex_at(sha: str) -> str:
+    """The reviews seam: one Codex review at ``sha``."""
+    return json.dumps({"login": "chatgpt-codex-connector[bot]", "commit_id": sha})
+
+
 def _valid_evidence(head: str = HEAD) -> str:
     """A conforming fallback-review evidence body: substantive (>= the guard's
     _MIN_OVERRIDE_EVIDENCE_CHARS floor) and NAMING the head it vouches for."""
@@ -183,6 +188,9 @@ class TestOverrideEvidenceGate:
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_BASE_OID", BASE)
         monkeypatch.setenv("_TEST_GH_CODEX_COMMENTS", "")
+        # Codex current at the head: since #5028b-2 the override still runs the
+        # freshness check after the evidence, so a passing case needs one.
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _codex_at(HEAD))
 
     def test_non_hook_pr_force_passes_without_evidence(self, monkeypatch):
         monkeypatch.setenv("_TEST_GH_PR_FILES", _files_jsonl("src/genesis/cc/types.py"))
@@ -257,13 +265,13 @@ class TestOverrideEvidenceGate:
         should_block, msg, verified = _mod._check_codex_reviewed_head("1", force=True)
         assert should_block
 
-    def test_force_never_returns_verified_head(self, monkeypatch):
-        # the force path must keep its documented "conscious unbound merge"
-        # contract: no --match-head-commit binding is derived from it
+    def test_force_returns_the_verified_head(self, monkeypatch):
+        # #5028b-2: the force path binds like every pass: the head it judged is
+        # returned for --match-head-commit.
         monkeypatch.setenv("_TEST_GH_PR_FILES", _files_jsonl("README.md"))
         should_block, msg, verified = _mod._check_codex_reviewed_head("1", force=True)
         assert not should_block
-        assert verified is None
+        assert verified == HEAD
 
     def test_malformed_head_sha_blocks(self, monkeypatch):
         # network-sourced string becomes a path component — garbage blocks
@@ -397,6 +405,7 @@ class TestRound1P2Regressions:
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_BASE_OID", BASE)
         monkeypatch.setenv("_TEST_GH_CODEX_COMMENTS", "")
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _codex_at(HEAD))
         monkeypatch.setenv(
             "_TEST_GH_PR_FILES", _files_jsonl("scripts/hooks/git_push_guard.py")
         )
@@ -423,6 +432,7 @@ class TestBaseBoundEvidence:
         monkeypatch.setenv("GENESIS_OVERRIDE_REVIEW_EVIDENCE_DIR", str(self.dir))
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_CODEX_COMMENTS", "")
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _codex_at(HEAD))
         monkeypatch.setenv(
             "_TEST_GH_PR_FILES", _files_jsonl("scripts/hooks/git_push_guard.py")
         )

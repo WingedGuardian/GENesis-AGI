@@ -340,12 +340,20 @@ class TestNoCredentialLeak:
 
     def test_a_real_gate_class_survives(self, log_dir):
         """Positive control: the shape must not reject the values production sends."""
-        for w in ("ci-status", "ci:red", "codex-freshness+base-invariant"):
+        # The stale override's amended labels (#5028b-2): an earlier verdict stood
+        # in (the longest label, 51 characters), or only the base was waived.
+        earlier = "codex-freshness:earlier-" + "0123456789ab" + "+base-invariant"
+        at_head = "codex-freshness:at-head-" + "0123456789ab" + "+base-invariant"
+        for w in ("ci-status", "ci:red", "codex-freshness+base-invariant", earlier,
+                  "base-invariant", at_head):
             _note_and_flush(waived=w, pr="1", repo="o/r")
         assert [r["waived"] for r in _rows(log_dir)] == [
             "ci-status",
             "ci:red",
             "codex-freshness+base-invariant",
+            earlier,
+            "base-invariant",
+            at_head,
         ]
 
     def test_field_set_is_closed(self, log_dir):

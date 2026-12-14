@@ -219,7 +219,7 @@ GRAPHQL_DOCUMENTS = {
     "codex_signal": (
         "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
         " $owner, name: $name) { pullRequest(number: $number) { comments(last: 100) {"
-        " totalCount nodes { createdAt body author { login __typename } editor { login }"
+        " totalCount nodes { createdAt lastEditedAt body author { login __typename } editor { login }"
         " userContentEdits(first: 50) { totalCount nodes { editor { login } deletedAt"
         " } } } } timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT,"
         " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount"

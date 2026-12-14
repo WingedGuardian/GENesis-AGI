@@ -187,6 +187,62 @@
    `# cli-review` is noted `codex-freshness` and amended to
    `codex-freshness:cli:<reviewer>` (lowercase, non-alphanumerics as `-`, at most
    32 characters) when its file stood in, so the row names the reviewer.
+   `# stale-review-override` is noted `codex-freshness+base-invariant` and amended
+   once freshness is decided (#5028b-2): `codex-freshness:earlier-<sha12>+base-invariant`
+   when Codex's clean verdict on that earlier commit stood in,
+   `codex-freshness:at-head-<sha12>+base-invariant` when a clean verdict naming the head
+   by its full id stood in, `base-invariant` when
+   Codex was current or a substitute stood in. A blocked attempt keeps the class label.
+
+## Stale-review override (`# stale-review-override`, #5028b-2)
+
+   The sigil waives the base invariant (`_check_base_is_default`, unchanged) and,
+   only when the normal freshness check blocks, Codex freshness: it stands when
+   Codex's newest word on the PR is a clean verdict on an EARLIER commit of it
+   (`_codex_clean_earlier`). The merge is bound to the head on every route.
+
+   Every Codex issue comment is one event, classified by `codex_comment_event` (the
+   one classifier, shared with `pr_queue_sweep._codex_state`) and timed by
+   `codex_event_time` (the summary by `lastEditedAt`, else `createdAt`; every other
+   comment by `createdAt`). Task replies are skipped. The newest decides; on a tie
+   the event that is not clean wins.
+
+   | Event kind | Read as |
+   |---|---|
+   | `state`: `completed`, `has_any_findings` exactly false | clean, the full sha |
+   | `state`: any other status, or completed with findings | not clean |
+   | `state-unparsed` (a state line that does not parse) | could not check |
+   | `summary-row` (no state line; the Code Review row Completed) | clean, a 7-hex prefix |
+   | `summary-other` | not clean |
+   | `receipt` (the clean wording plus "Reviewed commit"; a marker alone is not clean) | clean, a prefix |
+   | `bounce:usage-limit`, `bounce:error` | not clean (they name no commit) |
+   | `findings` | permanent refusal |
+   | `unclassified` | not clean |
+
+   The clean verdict's commit (a full sha, or a prefix resolved repo-wide) must be in
+   the PR's commit list. It may be the head itself only when the verdict names it by
+   its FULL id (a state line, or a receipt with all 40 hex), when the normal check
+   does not accept it (for example after a head force-push, #4828's shape; owner
+   ruling 2026-12-14); the log row then reads `codex-freshness:at-head-<sha12>+base-invariant`
+   and the NOTE says the verdict names the head. No Codex review record (dismissed
+   included, a thread-reply wrapper excluded) may be submitted at or after the
+   verdict, sit on that commit, sit off the list, or sit after it in the list. After
+   a base change only a receipt answering an `@codex review` made after the cool-down
+   counts (#5721's rule). A foreign edit on a Codex comment refuses for good, as at
+   the head; the head-history veto is not applied here, because a rewrite that
+   dropped the commit fails the list check.
+
+   Could not check (refused, "Retry"): Codex's comments or reviews unreadable, a
+   review with no submission time, the commit list unreadable or at GitHub's
+   250-commit cap, the head missing from it, a time or state line that does not
+   parse. The GraphQL read keeps its caps (100 comments, 50 edits per Codex comment).
+
+   When the verdict stands, the merge's last NOTE prints the unreviewed range:
+   `unreviewed since that verdict: N commit(s), M file(s)` (one advisory `compare`
+   read; `count not available` when it fails, `300+` at GitHub's file cap) and the
+   `git log <verdict12>..<head12> --oneline` command. With `# substitute-review`
+   beside it, a refused override falls through to the substitute (owner ruling
+   2026-12-14); a hook-surface evidence refusal does not.
 
 ## CLI review evidence (`# cli-review=<file>`, #5028)
 
@@ -244,13 +300,15 @@
    - `unverified`: passed without being judged. A fail-open read (CI `unknown`, a
      pin check that could not verify, an unreadable rework contract), or a sigil
      that makes the gate skip its read: `stale-review-override` on
-     `codex-at-head` and `base-branch`, `review-override` on `review-body`,
+     `base-branch` (before #5028b-2 also on `codex-at-head`), `review-override` on `review-body`,
      `scheduled-review-override`, `rework-override`. Nobody knows whether those
      gates would have blocked, so the row never claims a waiver; the verdict
      still reads `OVERRIDDEN`, since the sigil, not a read, let them pass.
    - `waived`: a sigil let through what the gate would have blocked. `ci` under
      `# ci-override` on red or pending, or on absent or incomplete on the
-     canonical repo. `codex-at-head` when a substitute or a CLI review stood in.
+     canonical repo. `codex-at-head` when a substitute or a CLI review stood in,
+     or, under `# stale-review-override`, Codex's clean verdict on an earlier commit
+     or naming the head by its full id.
      `inline-findings` when `# floor-accept` was used, or when `#
      review-override` let an unreadable scan or a score at the lane threshold
      through (that scan still runs under the sigil, so the gate knows).

@@ -1439,7 +1439,8 @@ class TestStillInHead:
         assert block and "is not in the head being merged" in msg
 
     def test_with_no_bound_head_the_current_head_is_read(self, guard, monkeypatch):
-        """A stale-review-override merge with no --match-head-commit still verifies fixes."""
+        """With no head given, the scan reads the PR's current head and still verifies
+        fixes. (The merge arm always passes its bound head since #5028b-2.)"""
         block, msg, _ = _scan(guard, monkeypatch, [_finding(), _reply()], head=None)
         assert not block, msg
 

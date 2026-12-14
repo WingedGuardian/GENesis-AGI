@@ -293,6 +293,25 @@ GPG_ALLOWED = [
     ),
     # `--check-pr --floor-accept <ids>`: the session passed the ids after the owner's yes.
     ("check_pr_report", "  # floor-accept=", ""),
+    # #5028b-2: a typed '# stale-review-override' whose freshness half did not stand,
+    # and the NOTE when Codex's clean verdict on an earlier commit stood in.
+    ("_stale_override_refusal", "\n'# stale-review-override' did not stand in: ", ""),
+    (
+        "_run_merge_and_push_gates",
+        ", an earlier commit of this PR and its newest word here, stands under "
+        "'# stale-review-override' (the owner's override, given in conversation). The "
+        "merge is bound to this head; every other merge gate still applies.",
+        "",
+    ),
+    # The same NOTE when the verdict names the head by its full id (owner ruling
+    # 2026-12-14, #4828's shape).
+    (
+        "_run_merge_and_push_gates",
+        " by its full commit id; the at-head check did not accept it, and it stands under "
+        "'# stale-review-override' (the owner's override, given in conversation). The "
+        "merge is bound to this head; every other merge gate still applies.",
+        "",
+    ),
 ]
 #: The PR-open refusals of a typed `# pr-review-waived` / `# departure-approved`.
 PRG_ALLOWED = [
@@ -509,8 +528,10 @@ _KINDS = {
     "scheduled-missing": ("scheduled-review-override",),
     "base-mismatch": ("stale-review-override",),
     "base-unreadable": ("stale-review-override",),
-    "hook-tree-broken": ("stale-review-override", "review-override"),
-    "head-unreadable": ("stale-review-override", "scheduled-review-override"),
+    # A broken hook tree or an unreadable head is answered by a retry: the stale
+    # override cannot stand without a head to judge (#5028b-2), so it is not offered.
+    "hook-tree-broken": ("review-override",),
+    "head-unreadable": ("scheduled-review-override",),
     "rework": ("rework-override",),
 }
 
@@ -574,7 +595,9 @@ _MERGE_ARM_DECISION = {
     "scheduled-missing": "scheduled-review-override",
     "base-mismatch": "stale-review-override",
     "base-unreadable": "stale-review-override",
-    "head-unreadable": "stale-review-override",
+    # The core's own head-unreadable block offers no decision since #5028b-2 (the
+    # stale override needs a head to judge); the wrapper's substitute line remains.
+    "head-unreadable": "substitute-review",
     "rework": "rework-override",
 }
 
@@ -669,13 +692,6 @@ def _direct_sites(monkeypatch) -> list[tuple[str, str, str]]:
     monkeypatch.setenv("_TEST_GH_HEAD_SHA", "")
     sites.append(
         (
-            "codex-head",
-            G._check_codex_reviewed_head_core("100", repo=REPO)[1],
-            "stale-review-override",
-        )
-    )
-    sites.append(
-        (
             "sched-head",
             G._check_scheduled_claude_reviewed_head("100", None, REPO),
             "scheduled-review-override",
@@ -692,13 +708,21 @@ def _direct_sites(monkeypatch) -> list[tuple[str, str, str]]:
     )
     monkeypatch.setattr(G, "_REVIEW_FINDINGS_ERROR", "ImportError: " + "x" * 150)
     sites.append(("tree-logins", G._enforced_logins_or_block()[1], "review-override"))
-    sites.append(
-        (
-            "tree-codex",
-            G._check_codex_reviewed_head_core("100", repo=REPO)[1],
-            "stale-review-override",
+
+    # The core's head-unreadable and broken-tree blocks name no decision since
+    # #5028b-2 (a retry answers them); `test_..._retry_not_a_decision` covers them.
+    # The stale override's refusal is a direct site: its routes must survive bounding.
+    # Its first line names the sigil the session typed (allowlisted), so only the
+    # route lines are checked here.
+    def routes(base_default):
+        text = G._stale_override_refusal({"reason": "x" * 250}, base_default)
+        return "\n".join(
+            ln for ln in text.split("\n") if not ln.startswith("'# stale-review-override'")
         )
-    )
+
+    sites.append(("stale-refusal-substitute", routes(True), "substitute-review"))
+    sites.append(("stale-refusal-cli", routes(None), "cli-review"))
+    sites.append(("stale-refusal-stacked", routes(False), "substitute-review"))
     return sites
 
 
@@ -723,7 +747,7 @@ def test_the_clean_signal_note_offers_the_owner_only_when_present(monkeypatch, w
     them; the decision lines below it say to leave the PR for the owner."""
     absent = _presence(monkeypatch, who)
 
-    def refused(pr_num, head, repo=None, why=None):
+    def refused(pr_num, head, repo=None, why=None, **kw):
         why.update(signal="comment", reason="its history moved", permanent=True)
         return None
 
@@ -734,7 +758,9 @@ def test_the_clean_signal_note_offers_the_owner_only_when_present(monkeypatch, w
     msg = G._check_codex_reviewed_head_core("100", repo=REPO)[1]
     note = next(ln for ln in msg.split("\n") if ln.startswith("NOTE: Codex's clean comment"))
     assert "cannot clear this block" in note, note
-    offered = "the owner's substitute-review approval or stale-review override" in note
+    # The stale override cannot clear a permanently refused clean signal at the head
+    # (#5028b-2), so the routes offered are the two stand-ins.
+    offered = "the owner's substitute-review approval or CLI-review approval" in note
     assert offered is not absent, note
     if absent:
         assert note.endswith("; otherwise the PR waits for the owner."), note

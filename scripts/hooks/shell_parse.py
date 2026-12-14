@@ -1399,8 +1399,8 @@ _KNOWN_SIGILS = (
     "stale-review-override",
     "scheduled-review-override",
     # git_push_guard: accept a Devin/CodeRabbit review AT HEAD in Codex's place,
-    # with the owner's approval given in conversation (2026-09-24). Loses to
-    # stale-review-override when both are present.
+    # with the owner's approval given in conversation (2026-09-24). Tried when
+    # stale-review-override's freshness half does not stand (2026-12-14).
     "substitute-review",
     # git_push_guard: merge a rebuild of a sent-back PR that lacks its rework
     # acknowledgement or `## Rework` section. Needs the owner's yes; logged.
