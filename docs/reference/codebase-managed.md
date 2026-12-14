@@ -182,10 +182,14 @@ No alternate executable or uncapped execution path is provided by the launcher.
 
 ## Configure
 
-Run from the primary Genesis checkout, using the accepted v0.11.0 Linux x86_64
-portable binary from the [upstream release](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0).
-Other builds/platforms require native acceptance and a reviewed release record
-before use; currently only that release is qualified.
+Run from the primary Genesis checkout, using an accepted Linux x86_64 portable
+binary: [v0.11.0](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0)
+or [v0.12.1](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.12.1).
+v0.12.1 indexes with the discovery limits in its record (21,200 files, 300 MiB of
+source, about four times a measured eligible corpus); the provider enforces them.
+In qualification a repository over either limit was refused at discovery, its
+serving index was kept and the request stayed pending. Other builds/platforms require native
+acceptance and a reviewed release record before use.
 The binary must be a regular executable file, rather than a symlink.
 
 ```bash

@@ -166,10 +166,16 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
 # sigils when no owner is present and passes the payload session id to the
 # override log; both run only on merge segments, so the allowances are unchanged.
-# Re-pinned for #5028 over its merge with main (#5640): the merge arm gains the
-# `# cli-review=` stand-in (on the owner-only list), imports trailing_sigil_value, and
-# its evidence-file key lookup refuses look-alike keys; the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "77eb2f4e61ff8049607a81bd965ac3edbd2393f09d8be38545a7091c206648bb"
+# Re-pinned for the owner-decision remedies: three CI remedy lines in
+# _run_merge_and_push_gates now call _owner_decision_line (which pulls in
+# _OWNER_DECISIONS); they print only on merge segments, so the allowances are
+# unchanged.
+# Re-pinned for #5028 over its merge with main (the owner-decision remedies): the
+# merge arm gains the `# cli-review=` stand-in (on the owner-only list, with its
+# CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
+# evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
+# merge segments, so the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "0e4e27daf792a6a9819acdc81904535891048ec0e4c51dd96b1ba527d012c32e"
 
 
 def direct_publishing_allowance(request, guard):

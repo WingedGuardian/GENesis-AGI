@@ -2401,7 +2401,8 @@ the shared banner is not an assertion about all concurrent sessions.
   native query unit entry points in `scripts/codebase_managed.py`.
   The captured worker's immutable release records select an exact configured
   build across staging, managed execution, queue source identity and worker argv.
-  Only v0.11.0 is currently qualified; future releases require their own reviewed
+  v0.11.0 and v0.12.1 are qualified (v0.12.1 with 21,200-file / 300 MiB discovery
+  limits); future releases require their own reviewed
   record and native acceptance. A different supported binary at the configured
   path still refuses; policy updates do not update existing settings or consent.
   Scoped CBM verification uses isolated configuration and captured-owner execution

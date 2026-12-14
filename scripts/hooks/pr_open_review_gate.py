@@ -212,6 +212,12 @@ SIGIL = "pr-review-waived"
 #: "Building from a spec"). Refused when no owner is present (a dispatched
 #: session or a detached builder: ``guard._owner_absent``); logged.
 DEPARTURE_SIGIL = "departure-approved"
+#: The decision each sigil records, in words. A refusal's REMEDY names this, never the
+#: sigil's syntax (the merge gate's ``_OWNER_DECISIONS`` says why); build-session gives
+#: the syntax beside each label. A refusal of a sigil the command carried still names it.
+_OWNER_DECISIONS = {SIGIL: "PR-review waiver", DEPARTURE_SIGIL: "spec-departure approval"}
+#: Who is refused a sigil, in the refusals' words (``guard._owner_absent``).
+_NO_OWNER = "no owner is present in this session (a dispatched session or a detached builder)"
 _ARCHITECT = "genesis-architect"
 #: A run's verdict line, after an optional leading and trailing `**` is removed.
 _VERDICT = re.compile(r"spec check:\s*(clean|contradicts|not given)(?:\s+(\S+))?", re.IGNORECASE)
@@ -1320,49 +1326,80 @@ def _spec_verdict(
     return SpecVerdict(None, lines, held=held_names) if contradicted or held else None
 
 
+def _owner_route(sigil: str) -> str:
+    """The owner's decision *sigil* records, named in words with where its syntax lives."""
+    return f"the owner's {_OWNER_DECISIONS[sigil]} (build-session skill; logged)"
+
+
 def _departure_refusal(
-    head: str, lines: list[str], checkout: str | None = None, held: tuple[str, ...] = ()
+    head: str,
+    lines: list[str],
+    checkout: str | None = None,
+    held: tuple[str, ...] = (),
+    *,
+    owner_absent: bool,
 ) -> str:
+    """A CONTRADICTS refusal. With the owner present it names the owner's
+    spec-departure approval as the way through; with none present (``owner_absent``,
+    the session cannot get that yes) only the routes the session can take itself."""
     listed = "\n".join(lines) if lines else "(the run graded a contradiction material)"
     first = (
         f"BLOCKED: the spec-named review of '{head}' ends `Spec check: CONTRADICTS`, so its PR "
         f"does not open without the owner's yes. The material lines:\n{listed}\n"
     )
-    sigil = (
-        f"append `# {DEPARTURE_SIGIL}` to the create command (logged). A session with no owner "
-        "present (dispatched, or a detached builder) cannot use it."
-    )
     if checkout == _NO_CHECKOUT and not _branch_is_distinctive(head):
         # AM-1: no review replaces a CONTRADICTS here (AM-23 needs this branch or worktree
         # named, and neither can be), so the owner's yes is the only way through.
+        if owner_absent:
+            return (
+                f"{first}No review can clear it for this branch, and {_NO_OWNER} to "
+                "approve the departure: stop and report the material lines."
+            )
         return (
             f'{first}Ask the owner about each line as build-session\'s "Building from a spec" '
-            "says. No review can clear it for this branch, so on the owner's yes to the "
-            f"question prompt, {sigil}"
+            "says. No review can clear it for this branch, so the only way through is, on "
+            f"the owner's yes to the question prompt, {_owner_route(DEPARTURE_SIGIL)}."
         )
     specs = f" ({', '.join(held)})" if held else ""
     again = (
         f"run `genesis-architect` again with the spec{specs} named and this branch's name or "
         f"worktree path in its prompt (only such a run clears it).{_name_this(head, checkout)}"
     )
+    if owner_absent:
+        return (
+            f"{first}{_NO_OWNER.capitalize()} to approve the departure, so fix "
+            f"it and {again} Otherwise stop and report the material lines."
+        )
     return (
         f'{first}Ask the owner about each line as build-session\'s "Building from a spec" says, '
         f"record each answer, and {again} Or, when the owner has answered the question prompt "
-        f"with a yes, {sigil}"
+        f"with a yes, use {_owner_route(DEPARTURE_SIGIL)}."
     )
 
 
-def _unverified_refusal(head: str, lines: list[str]) -> str:
-    return (
+def _unverified_refusal(head: str, lines: list[str], *, owner_absent: bool) -> str:
+    """The spec check could not be read in time. With the owner present the way
+    through is both decisions (no review was verified either); with none present,
+    a retry."""
+    first = (
         f"BLOCKED: could not verify the spec check for '{head}': the session's review records "
-        "could not be read within the hook's time budget. `# pr-review-waived` alone does not "
-        "clear this. Retry; or, on the owner's yes to a question prompt, append "
-        f"`# {SIGIL} {DEPARTURE_SIGIL}` (both: no review could be verified either; logged). A "
-        "session with no owner present (dispatched, or a detached builder) cannot use it."
+        "could not be read within the hook's time budget."
+    )
+    if owner_absent:
+        return f"{first} Retry: {_NO_OWNER} to approve opening it unverified."
+    return (
+        f"{first} A review waiver alone does not clear this. Retry; or, on the owner's yes "
+        f"to a question prompt, use both the owner's {_OWNER_DECISIONS[SIGIL]} and their "
+        f"{_OWNER_DECISIONS[DEPARTURE_SIGIL]} (no review could be verified either; "
+        "build-session skill; logged)."
     )
 
 
-def _refusal(head: str, reason: str | None, checkout: str | None = None) -> str:
+def _refusal(
+    head: str, reason: str | None, checkout: str | None = None, *, owner_absent: bool
+) -> str:
+    """No review found, or none could be verified. With the owner present the
+    remedy names the owner's PR-review waiver; with none present, only a review."""
     if reason:
         first = f"BLOCKED: could not verify a review of '{head}' before opening its PR: {reason}"
     else:
@@ -1376,11 +1413,15 @@ def _refusal(head: str, reason: str | None, checkout: str | None = None) -> str:
             "does not count. If this command only writes text that mentions a create, use the "
             "Write tool: a heredoc body reads as commands here."
         )
+    if owner_absent:
+        # With a reason, the check itself could not judge (``_judge`` raised; the reason
+        # carries its own remedy, usually a command-shape fix): retrying is the route.
+        route = "retry" if reason else "run a reviewer agent, then retry"
+        return f"{first}\n{_NO_OWNER.capitalize()}: {route}."
     return (
         f"{first}\n"
-        f"If the owner approves opening it unreviewed, ask in chat; on their yes append "
-        f"`# {SIGIL}` to the create command (logged). A session with no owner present "
-        "(dispatched, or a detached builder) cannot use it."
+        "If the owner approves opening it unreviewed, ask in chat; on their yes, use "
+        f"{_owner_route(SIGIL)}."
     )
 
 
@@ -1580,10 +1621,12 @@ def main() -> int:
             and spec.unverified
             and not has_trailing_override(seg.raw, DEPARTURE_SIGIL)
         ):
-            return refuse(_unverified_refusal(head, spec.contradicts))  # AM-25, before the waiver
+            return refuse(  # AM-25, before the waiver
+                _unverified_refusal(head, spec.contradicts, owner_absent=guard._owner_absent())
+            )
         if needed:
             if not has_trailing_override(seg.raw, SIGIL):
-                return refuse(_refusal(head, reason, checkout))
+                return refuse(_refusal(head, reason, checkout, owner_absent=guard._owner_absent()))
             if guard._owner_absent():
                 return refuse(
                     f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and no owner is "
@@ -1593,7 +1636,15 @@ def main() -> int:
             waived.append((head, _head_sha(guard, cmd, payload, seg)))
         if spec is not None:  # CONTRADICTS, or unverified: the owner's yes, or another review
             if not has_trailing_override(seg.raw, DEPARTURE_SIGIL):
-                return refuse(_departure_refusal(head, spec.contradicts, checkout, spec.held))
+                return refuse(
+                    _departure_refusal(
+                        head,
+                        spec.contradicts,
+                        checkout,
+                        spec.held,
+                        owner_absent=guard._owner_absent(),
+                    )
+                )
             if guard._owner_absent():
                 return refuse(
                     f"BLOCKED: `# {DEPARTURE_SIGIL}` records the owner's answer to a question "

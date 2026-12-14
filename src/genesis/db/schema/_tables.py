@@ -2804,6 +2804,78 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         created_at  TEXT NOT NULL
     )
     """,
+    # Topic store: what a name means (topic-lookup spec D-1). New-Store
+    # justification + retention in migration 20261213172626_topic_store;
+    # DDL byte-identical to it.
+    "topics": """
+    CREATE TABLE IF NOT EXISTS topics (
+        id              TEXT PRIMARY KEY,
+        display_name    TEXT NOT NULL,
+        kind            TEXT NOT NULL,
+        config_ref      TEXT,
+        merged_into     TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_names": """
+    CREATE TABLE IF NOT EXISTS topic_names (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT NOT NULL,
+        topic_id        TEXT NOT NULL REFERENCES topics(id),
+        source_class    TEXT NOT NULL
+                          CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        generic         INTEGER NOT NULL DEFAULT 0,
+        generic_set_by  TEXT,
+        use_count       INTEGER NOT NULL DEFAULT 0,
+        last_used_at    TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_members": """
+    CREATE TABLE IF NOT EXISTS topic_members (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic_id        TEXT NOT NULL REFERENCES topics(id),
+        entity_id       TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        verdict_id      TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_lines": """
+    CREATE TABLE IF NOT EXISTS topic_lines (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic_id          TEXT NOT NULL REFERENCES topics(id),
+        kind              TEXT NOT NULL,
+        text              TEXT NOT NULL,
+        source_class      TEXT NOT NULL
+                            CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        cited_memory_ids  TEXT NOT NULL DEFAULT '[]',
+        quote             TEXT,
+        verdict_id        TEXT,
+        created_at        TEXT NOT NULL,
+        retired_at        TEXT
+    )
+    """,
+    "topic_rejections": """
+    CREATE TABLE IF NOT EXISTS topic_rejections (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        topic_id        TEXT NOT NULL,
+        source_class    TEXT NOT NULL
+                          CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        created_at      TEXT NOT NULL
+    )
+    """,
+    "topic_meta": """
+    CREATE TABLE IF NOT EXISTS topic_meta (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        version         INTEGER NOT NULL DEFAULT 0
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
@@ -3207,6 +3279,14 @@ INDEXES = [
     "ON learned_rule_evidence(rule_id, kind, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_learned_rules_history_rule "
     "ON learned_rules_history(rule_id, id)",
+    # Topic store: identical to migration 20261213172626.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_config_ref_live "
+    "ON topics(config_ref) WHERE config_ref IS NOT NULL AND retired_at IS NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_names_live "
+    "ON topic_names(name, topic_id) WHERE retired_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_topic_names_name ON topic_names(name)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_members_live "
+    "ON topic_members(entity_id) WHERE retired_at IS NULL",
 ]
 
 # ─── Seed Data ────────────────────────────────────────────────────────────────

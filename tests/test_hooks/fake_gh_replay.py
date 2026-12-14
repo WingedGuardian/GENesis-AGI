@@ -219,11 +219,13 @@ GRAPHQL_DOCUMENTS = {
     "codex_signal": (
         "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
         " $owner, name: $name) { pullRequest(number: $number) { comments(last: 100) {"
-        " totalCount nodes { body author { login __typename } editor { login }"
+        " totalCount nodes { createdAt body author { login __typename } editor { login }"
         " userContentEdits(first: 50) { totalCount nodes { editor { login } deletedAt"
         " } } } } timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT,"
-        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT, BASE_REF_CHANGED_EVENT],"
-        " first: 1) { filteredCount nodes { __typename } } } } }"
+        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount"
+        " nodes { __typename } } baseChanges: timelineItems(itemTypes:"
+        " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
+        " BaseRefChangedEvent { createdAt } } } } } }"
     ),
     "outside_pr": (
         "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$"

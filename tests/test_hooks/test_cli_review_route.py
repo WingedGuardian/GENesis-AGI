@@ -403,7 +403,8 @@ def test_a_bad_evidence_file_blocks_with_the_schema(monkeypatch, capsys, _env, c
     err = capsys.readouterr().err
     assert rc == 2, err
     assert why in err
-    assert f"Expected '# cli-review={NAME}'" in err
+    assert f"The sigil's value must be the file name {NAME}" in err
+    assert "'# cli-review=" not in err  # a remedy never prints the sigil's syntax
     assert "VERDICT: MERGE-SAFE" in err  # the schema is printed
     assert not [r for r in _log_rows() if r.get("waived", "").startswith("codex-freshness:cli")]
 
@@ -441,7 +442,8 @@ def test_a_sigil_not_naming_the_computed_file_blocks(monkeypatch, capsys, traile
     rc = _drive(monkeypatch, _merge(trailer))
     err = capsys.readouterr().err
     assert rc == 2
-    assert why in err and f"Expected '# cli-review={NAME}'" in err
+    assert why in err and f"The sigil's value must be the file name {NAME}" in err
+    assert "'# cli-review=" not in err
 
 
 def test_refused_in_a_dispatched_session(monkeypatch, capsys):
@@ -497,7 +499,7 @@ def test_with_the_stale_sigil_too_it_says_use_one_route(monkeypatch, capsys):
     rc = _drive(monkeypatch, _merge(f"# stale-review-override cli-review={NAME}"))
     err = capsys.readouterr().err
     assert rc == 2
-    assert "use one route: drop '# stale-review-override'" in err
+    assert "'# stale-review-override' and '# cli-review' were both given; use one route" in err
 
 
 # ── when it is not consulted ────────────────────────────────────────────────
@@ -553,6 +555,9 @@ def test_with_no_substitute_and_a_bad_file_both_failures_are_named(monkeypatch, 
 
 # ── --check-pr ──────────────────────────────────────────────────────────────
 
+#: With an owner present the row names the decision in words, never the sigil's syntax.
+_NEEDS_APPROVAL = " (merging on it needs the owner's CLI-review approval; closing-session skill)"
+
 
 def _report(monkeypatch, capsys, repo: str | None = "o/r") -> str:
     monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
@@ -584,7 +589,7 @@ def test_check_pr_notes_a_valid_file_for_the_head(monkeypatch, capsys):
     _write_evidence()
     row = _report(monkeypatch, capsys)
     assert row.startswith("codex-at-head  : BLOCK")
-    assert row.endswith(" — cli review file present for Kimi K3")
+    assert row.endswith(" — cli review file present for Kimi K3" + _NEEDS_APPROVAL)
 
 
 def test_check_pr_says_nothing_without_a_file(monkeypatch, capsys):
@@ -607,7 +612,7 @@ def test_check_pr_without_repo_finds_the_file_the_merge_names(monkeypatch, capsy
     monkeypatch.setenv("_TEST_GH_DERIVED_REPO", "o/r")
     _write_evidence()
     row = _report(monkeypatch, capsys, repo=None)
-    assert row.endswith(" — cli review file present for Kimi K3")
+    assert row.endswith(" — cli review file present for Kimi K3" + _NEEDS_APPROVAL)
 
 
 @pytest.mark.parametrize(

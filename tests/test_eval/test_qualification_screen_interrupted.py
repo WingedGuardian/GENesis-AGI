@@ -125,6 +125,85 @@ def test_unexplained_evidence_cannot_pass_quarantine(interrupted, change, reason
         screen_interrupted.read(refs, rendered, set(), stack)
 
 
+def _record_through_cli(tmp_path, monkeypatch, plan_path, report, *, during=None):
+    from pathlib import Path
+
+    from genesis.eval.qualification import __main__ as cli
+
+    async def fake_run(args):
+        if during:
+            during()
+        return report
+
+    monkeypatch.setattr(cli, "run", fake_run)
+    out = tmp_path / "screen-report.json"
+    code = cli.main(["screen-report", "--corpus", str(tmp_path), "--temp-root", str(tmp_path),
+                     "--screen-plan", str(Path(plan_path)), "--record", str(out)])
+    return code, out
+
+
+def test_screen_report_record_is_the_reader_input(interrupted, tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    refs, rendered, _, _ = interrupted()
+    fixture = Path(refs["report"]["path"]).read_bytes()
+    code, out = _record_through_cli(tmp_path, monkeypatch, refs["plan"]["path"], load_json(fixture)["report"])
+    assert code == 2
+    assert load_json(capsys.readouterr().out)["record"] == "written"
+    assert out.read_bytes() == fixture
+    refs["report"] = ref(out)
+    with ExitStack() as stack:
+        assert screen_interrupted.read(refs, rendered, set(), stack).quarantine[1] == "disputed"
+
+
+def test_screen_report_record_refuses_a_plan_changed_during_the_report(interrupted, tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    refs, _, _, _ = interrupted()
+    plan = tmp_path / "plan-copy.json"
+    plan.write_bytes(Path(refs["plan"]["path"]).read_bytes())
+    report = load_json(Path(refs["report"]["path"]).read_bytes())["report"]
+    _, out = _record_through_cli(tmp_path, monkeypatch, plan, report,
+                                 during=lambda: atomic_write_text(plan, "{}"))
+    assert load_json(capsys.readouterr().out)["record"] == "plan_changed"
+    assert not out.exists()
+
+
+def test_screen_report_record_never_replaces_an_existing_file(interrupted, tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    refs, _, _, _ = interrupted()
+    report = load_json(Path(refs["report"]["path"]).read_bytes())["report"]
+    out = tmp_path / "screen-report.json"
+    out.write_bytes(b"pinned")
+    _record_through_cli(tmp_path, monkeypatch, refs["plan"]["path"], report)
+    assert load_json(capsys.readouterr().out)["record"] == "not_written"
+    assert out.read_bytes() == b"pinned"
+
+
+def test_screen_report_record_skips_a_failed_run(interrupted, tmp_path, monkeypatch, capsys):
+
+    refs, _, _, _ = interrupted()
+
+    def fail():
+        raise RuntimeError("boom")
+
+    _, out = _record_through_cli(tmp_path, monkeypatch, refs["plan"]["path"], None, during=fail)
+    assert load_json(capsys.readouterr().out)["record"] == "not_a_screen_report"
+    assert not out.exists()
+
+
+def test_screen_report_record_keeps_the_real_exit_code(interrupted, tmp_path, monkeypatch):
+
+    refs, rendered, _, alias = interrupted()
+    report = {"status": "pass", "closure": "verified", "arms": {alias: {"attempts": 2, "eligible_prefix": 1}}}
+    code, out = _record_through_cli(tmp_path, monkeypatch, refs["plan"]["path"], report)
+    assert code == 0 and load_json(out.read_bytes())["exit_code"] == 0
+    refs["report"] = ref(out)
+    with ExitStack() as stack, pytest.raises(Incomplete, match="report authority changed"):
+        screen_interrupted.read(refs, rendered, set(), stack)
+
+
 def test_interrupted_reader_checks_frozen_children(interrupted):
     refs, rendered, _, alias = interrupted()
     refs["children"][alias]["sha256"] = "0" * 64
