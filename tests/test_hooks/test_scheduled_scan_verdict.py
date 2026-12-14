@@ -294,3 +294,16 @@ class TestTheBotScannerIsUnchanged:
             any(p.search(s) for p in overall)
             for s in ("VERDICT: PASS", "Pre-Landing Review: No issues found")
         )
+
+    def test_every_clean_pattern_is_classified_on_purpose(self):
+        """Review P3: membership is picked by pattern prefix, so a new overall verdict
+        written another way would silently drop out of the scan's list. Every shared
+        clean pattern is either an overall verdict or the leaks line, nothing else."""
+        overall = _mod._SCHEDULED_OVERALL_CLEAN
+        for pat in _mod._CLEAN_PATTERNS:
+            if pat in overall:
+                continue
+            assert pat.search("PII/Secrets/Wording: CLEAN"), (
+                f"{pat.pattern!r} is neither an overall verdict nor the leaks line: "
+                "decide which list it belongs to"
+            )

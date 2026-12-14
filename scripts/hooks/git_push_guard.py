@@ -11077,7 +11077,8 @@ def _scheduled_review_marker_scan(
     # Additive: the three return shapes above are unchanged.
     blocking_residue: dict[str, set[str]] = {}
     # Every owner statement about a (head, kind), in CHRONOLOGICAL order, classified as
-    # "clean" (explicit verdict line), "refused" (blocking finding, no verdict) or "plain"
+    # "clean" (an overall verdict), "refused" (a finding with no overall verdict, an
+    # explicit changes-requested verdict, or a CHANGES_REQUESTED review) or "plain"
     # (neither). The verdict for the pair is resolved AFTER the loop from this list -- see
     # there for the rule and why the order matters.
     stmts: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -11145,9 +11146,9 @@ def _scheduled_review_marker_scan(
                 unusable.append((_marker_kind_or_none(block), why, True))
             continue
         # The marker must mean "ran CLEAN", not merely "ran": a scheduled review whose body
-        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR, unless a clean marker
-        # overrides — same "clean wins" rule the finding scanners use) does NOT satisfy the
-        # gate. Owner-authored review bodies are never seen by _check_pr_review_findings
+        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR, unless an OVERALL verdict
+        # overrides -- a narrower list than the bot finding scanners' "clean wins", see
+        # below) does NOT satisfy the gate. Owner-authored review bodies are never seen by _check_pr_review_findings
         # (bots only), so without this a scheduled reviewer that explicitly BLOCKED would
         # still stamp its marker and slip the merge through.
         #
@@ -11302,8 +11303,9 @@ def _scheduled_review_marker_scan(
     # Decisive = an overall clean verdict, or a refusal. Plain rows (neither) are not
     # decisive in either direction, and since #2489 a pair with ONLY plain rows does not
     # count at all (below). Known gap, stated: a plain row posted AFTER a clean verdict at
-    # the same head is outranked by that verdict. So a plain re-post never overrides a refusal, the documented remedy (re-post
-    # WITH a verdict) still clears a prose-tripped refusal, and a re-run that finds
+    # the same head is outranked by that verdict. So a plain re-post never overrides a
+    # refusal, the documented remedy (re-post WITH a verdict) still clears a prose-tripped
+    # refusal, and a re-run that finds
     # something after a verdict is heard. Scoped to the head -- a finding on an older
     # commit is what a new commit fixes. Every superseded row is still LISTED, so the
     # report never says one block where two exist.
@@ -11328,9 +11330,12 @@ def _scheduled_review_marker_scan(
             # Nothing decisive was ever said about this pair: the scan ran and never
             # stated that it passed. It used to be ACCEPTED, which passed two scans
             # carrying CRITICAL wording findings in no blocking pattern's words (#2489).
-            # It is now counted nowhere -- so it blocks -- and it is blocking residue at
-            # its head: relief and the outside-contribution exemption must not carry an
-            # older clean review over a scan that ran later and did not pass.
+            # It is now counted nowhere -- so it blocks -- and it is blocking residue. Like
+            # every residue it is read across ALL heads (_kind_has_blocking_evidence), so
+            # it stops relief and the outside-contribution exemption even when a later
+            # head carries a clean verdict: a scan that did not pass stops the carry-over
+            # the same way a refusal does (owner, 2026-12-14); a re-run at the current head
+            # is the remedy.
             blocking_residue.setdefault(h, set()).add(k)
             for _ in seq:
                 unusable.append(
@@ -11607,9 +11612,10 @@ def _kind_has_blocking_evidence(
         residue_kinds |= kinds
     if kind in residue_kinds or "*" in residue_kinds:
         return (
-            "a marker in this PR carries a blocking finding that could not be "
-            "credited to a head or a kind (a malformed field, or a verdict tied "
-            "with a clean one), or a scan in this PR ran without stating that it passed",
+            "a marker in this PR blocks the carry-over: one of a blocking finding "
+            "that could not be credited to a head or a kind (a malformed field, or a "
+            "verdict tied with a clean one), or a scan that ran without stating that it "
+            "passed (the rows above name which)",
             "resolve that finding, or have the scan re-run at the current head",
         )
     return None
