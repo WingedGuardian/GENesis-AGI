@@ -121,7 +121,7 @@ def _identity_paths():
 
 # Which identity files ride which part. Split across hook entries because each
 # entry gets its own harness budget (see the cap block below). STEERING has a
-# part to itself: its captured rules (STEERING.local.md) grow without a cap, and
+# part to itself: its local rules (STEERING.local.md) grow without a cap, and
 # sharing a part with SOUL left room for about five of them.
 # `identity-core` is the LEGACY name for SOUL + STEERING together. It is not
 # wired any more and `all` skips it, but it is still accepted: a session whose
@@ -373,20 +373,22 @@ def _steering_within(ipaths, fits) -> str | None:
     """STEERING text that *fits*, keeping its structure and the NEWEST rules whole.
 
     For a resolved STEERING that does not fit its part (#5175): the oldest
-    captured rules are left out first, behind one notice that names the local
+    local rules are left out first, behind one notice that names the local
     file holding them. Only the local layer's blocks after its first separator
-    are candidates: its first block is a preamble, never a rule (the steering
-    writer puts every rule after a separator), and ``compose`` always puts those
+    are candidates: its first block is a preamble, never a rule (the
+    dashboard's append layer, like the old rule writer, puts its added text
+    after a separator; a block is the unit counted, and typed ``---`` lines
+    split it further), and ``compose`` always puts those
     blocks last, so they are counted from the tail whichever branch composed the
     text. Everything before them stays: the shipped file, a replace layer's
     note and preamble. Among the candidates, a block with a structure line
-    (``paths.is_structure``: a heading, a note, a comment), which the writer
-    refuses in a rule, stays too. So under a replace layer, which carries the
+    (``paths.is_structure``: a heading, a note, a comment), which is file
+    structure rather than a rule, stays too. So under a replace layer, which carries the
     shipped sections as its own text, a heading-less shipped block after a
     separator counts as a rule. The one notice stands where the oldest left-out rule was, so rules
     left out under a later hand-written heading carry no mark of their own.
     The text is composed from one read of both layers through the resolver,
-    cut where the steering writer cuts rules.
+    cut into blocks by ``paths.split_blocks``.
 
     The newest rule is never left out, so a single rule (or a hand-written file
     with no separators) is returned as None and truncates as before. When the
@@ -426,7 +428,7 @@ def _steering_within(ipaths, fits) -> str | None:
     def without(dropped: int) -> str:
         gone = set(rules[:dropped])
         notice = (
-            f"\n_[{dropped} older captured steering rule{'s' if dropped != 1 else ''} "
+            f"\n_[{dropped} older local steering rule{'s' if dropped != 1 else ''} "
             f"(of {len(rules)}) not shown for size; read {where} for "
             f"{'them' if dropped != 1 else 'it'}.]_\n"
         )
@@ -1062,7 +1064,7 @@ def _emit_body() -> tuple[str, str, str] | None:
     # across PARTS so each rides its own 10 K hook budget:
     #   soul: SOUL (tracked; a CI ceiling pins its size)
     #   steering: STEERING (the tracked file has a CI ceiling; STEERING.local.md,
-    #     the captured rules, is unbounded and truncates loudly)
+    #     the local rules, is unbounded and truncates loudly)
     #   identity-core: the legacy SOUL + STEERING part (see _IDENTITY_PARTS)
     #   identity-user: USER + CONVERSATION (USER and CONVERSATION.local.md are
     #     install-local — CI cannot see them, so the guard is runtime:
@@ -1166,7 +1168,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                     pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
                     notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
-                    # Over its room, STEERING leaves out its OLDEST captured
+                    # Over its room, STEERING leaves out its OLDEST local
                     # rules, not the newest the end-cut would take (#5175).
                     shorter=(
                         (lambda fits, ip=_ipaths: _steering_within(ip, fits))

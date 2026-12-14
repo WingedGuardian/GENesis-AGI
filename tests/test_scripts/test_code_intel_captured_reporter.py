@@ -47,7 +47,8 @@ class ScopeManager:
     worker.write_text(worker.read_text() + '''
 def main(*args, **kwargs):
     assert callable(kwargs['queued_factory'])
-    assert kwargs['queued_native_environment'].frozen['SYNTHETIC_RUNTIME_VALUE'] == 'capsule-fixture-private-value'
+    frozen = kwargs['queued_native_environment'].frozen  # hand-built runtime, or the runner unit via XDG_RUNTIME_DIR
+    assert 'capsule-fixture-private-value' in frozen.get('GITNEXUS_SYNTHETIC_RUNTIME_VALUE', '') + frozen.get('XDG_RUNTIME_DIR', '')
     Path(''' + repr(str(marker)) + ''').write_text('entered')
     print('synthetic provider output')
     return 0
@@ -55,7 +56,7 @@ def main(*args, **kwargs):
     if stock_error:
         actual = Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_cbm_worker.py'
         worker.write_text(actual.read_text() + '''
-def verify_scope(env):
+def verify_scope(env, **kwargs):
     raise FileNotFoundError(2, 'synthetic settings read failure', 'capsule-fixture-private-value')
 ''')
     environment = {key: entry for key, entry in os.environ.items() if not key.startswith('GIT_')}

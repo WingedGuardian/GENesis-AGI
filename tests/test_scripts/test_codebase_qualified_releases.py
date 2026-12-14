@@ -28,7 +28,7 @@ def test_shipped_release_policy_is_immutable_and_keeps_old_identity(managed):
     select = lookup(managed)
     records = select.__globals__["RELEASES"]
     assert set(records) == {managed.BUILD}
-    assert select(managed.BUILD) == dict(version="0.11.0", worker="v0.11.0-stock-worker")
+    assert select(managed.BUILD) == dict(version="0.11.0", worker="v0.11.0-stock-worker", index_policy=None)
     with pytest.raises(TypeError):
         records["unqualified"] = {}
     with pytest.raises(TypeError):

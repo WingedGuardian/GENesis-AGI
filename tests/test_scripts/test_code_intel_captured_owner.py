@@ -36,7 +36,7 @@ def _stock_adapter(root, marker, payload, *, variant, failed):
     worker = root / 'scripts/lib/code_intel_cbm_worker.py'
     actual = Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_cbm_worker.py'
     worker.write_text(actual.read_text() + '\nRELEASES = MappingProxyType({**RELEASES, '
-        + repr(build) + ': MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})\n')
+        + repr(build) + ': MappingProxyType(dict(version="fixture", worker="fixture-stock-worker", index_policy=None))})\n')
     managed = root / 'scripts/codebase_managed.py'
     managed.write_text(managed.read_text() + '''
 def ready(config,*,environment=None): pass
@@ -47,11 +47,13 @@ def check_backend(config,**kwargs): return 'fixture'
 
 
 @pytest.mark.parametrize('scenario', ['unregistered', 'owner-dies', 'native', 'native-failure',
-                                      'stock-first', 'stock-second', 'stock-error'])
+                                      'stock-first', 'stock-second', 'stock-error', 'stock-capacity', 'stock-capacity-late'])
 def test_actual_captured_initial_owner_closes_only_after_actual_children(tmp_path, monkeypatch, scenario):
     stock = scenario.startswith('stock-')
     owner_dies, native = scenario == 'owner-dies', scenario in ('native', 'native-failure') or stock
     native_failure = scenario in ('native-failure', 'stock-error')
+    capacity = scenario == 'stock-capacity'  # #5498: refused at the headroom check, after registration
+    late = scenario == 'stock-capacity-late'  # passes after registration, refused again at native intent
     source, original, modules, _, _, marker = prepared(tmp_path, monkeypatch)
     root = original.root
     proof = root / 'scripts/lib/code_intel_execution.py'
@@ -83,10 +85,24 @@ def cleanup_observation(registration,digest,proof,*,owned_wait):
     payload = tmp_path / 'native-payload'
     if native:
         admission = root / 'scripts/lib/code_intel_cbm_admission.py'
-        admission.write_text(admission.read_text() + '\ndef assess(*args,**kwargs): pass\n')
+        admission.write_text(admission.read_text() + (
+            '\ndef assess(*args,headroom=True,**kwargs):\n'
+            ' if headroom:\n'
+            '  raise _short("headroom at cgroup level 0", limit=10*1024**3, charge=2*1024**3,'
+            ' reserve=2*1024**3, need=8*1024**3)\n'
+            if capacity else
+            '\n_FIXTURE_HEADROOM_CALLS = []\n'
+            'def assess(*args,headroom=True,**kwargs):\n'
+            ' if headroom:\n'
+            '  _FIXTURE_HEADROOM_CALLS.append(1)\n'
+            '  if len(_FIXTURE_HEADROOM_CALLS) > 1:\n'
+            '   raise _short("host available memory", available=9*1024**3, reserve=2*1024**3,'
+            ' need=8*1024**3)\n'
+            if late else '\ndef assess(*args,**kwargs): pass\n'))
         worker = root / 'scripts/lib/code_intel_cbm_worker.py'
         worker.write_text(worker.read_text() + '\nBUILD = ' + repr(build)
-                          + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})'
+                          + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType('
+                          'dict(version="fixture", worker="fixture-stock-worker", index_policy=None))})'
                           + '\n_PROGRAM = Path(' + repr(str(program)) + ')'
                           + '\n_ENTRY = Path(' + repr(str(marker)) + ')'
                           + '\n_RC = ' + repr(3 if native_failure else 0)
@@ -97,6 +113,7 @@ def main(argv,*,queued_factory,queued_native_environment):
  args=SimpleNamespace(repo_path=argv[argv.index('--repo-path')+1],
   mode=argv[argv.index('--mode')+1],persistence=argv[argv.index('--persistence')+1])
  settings=Path(argv[argv.index('--managed-config')+1]).read_bytes()
+ assert 'capsule-fixture-private-value' in queued_native_environment.frozen['XDG_RUNTIME_DIR']
  run=queued_factory(json.loads(settings),args,8*1024**3,settings,queued_native_environment.frozen)
  run.register()
  with _PROGRAM.open('rb') as stream:
@@ -125,6 +142,12 @@ def verified_binary(path,build,**kwargs): return open('/dev/null','rb')
             db.executemany('INSERT INTO config VALUES (?,?)',
                            [(key, 'false') for key in modules['managed'].DISABLED_KEYS])
             db.commit()
+    unit = root / 'scripts/lib/codebase_managed_unit.py'
+    unit.write_text(unit.read_text() + '''
+def runner_environment():
+ # Fixture: this process plays the timer; the unit also carries a private value into the frozen env.
+ return dict(os.environ, XDG_RUNTIME_DIR='/run/user/capsule-fixture-private-value')
+''')
     owner = root / 'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text() + '''
 def scope_command(snapshot,modules,ack_fd):
@@ -178,8 +201,7 @@ PhysicalOwner.early=_fixture_pause_before_ack
         *snapshot.resume_command('owner', context, 'fast', str(settings))]
     env = {**os.environ, 'CODE_INTEL_WORKLOAD_SLICE': '1', 'CODE_INTEL_INDEX_DISABLE': '0',
         'CODE_INTEL_CBM_MEMORY_MAX': '8G', 'CODE_INTEL_FAKE_LOADAVG': '0', 'CODE_INTEL_FAKE_IOWAIT': '0',
-        'CODE_INTEL_WATCHDOG_INTERVAL': '.02', 'CODE_INTEL_WATCHDOG_WARMUP_INTERVAL': '.02',
-        'SYNTHETIC_RUNTIME_VALUE': 'capsule-fixture-private-value'}
+        'CODE_INTEL_WATCHDOG_INTERVAL': '.02', 'CODE_INTEL_WATCHDOG_WARMUP_INTERVAL': '.02'}
     with snapshot.sealed() as capsule:
         child = subprocess.Popen(command, stdin=capsule, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if owner_dies:
@@ -221,6 +243,28 @@ PhysicalOwner.early=_fixture_pause_before_ack
             child.kill()  # This fixture's captured owner only; EOF retires its children.
             child.communicate(timeout=5)
     assert child.returncode == 0, errors.decode()
+    if capacity or late:
+        # Either admission point: pending, uncharged and unheld; nothing spawned;
+        # the reason (numbers only) is in the log.
+        assert output.split(b'\0') == [b'1', b'native-outcome', claimed['hash'].encode(), b'cbm',
+                                         context.encode(), b'pending', b''], errors.decode()
+        reason = (b'captured reporter refused/failed: AdmissionRefused: headroom at cgroup level 0: '
+                  b'limit 10240 MiB, charge 2048 MiB, reserve 2048 MiB, need 8192 MiB' if capacity else
+                  b'native intent refused: AdmissionRefused: host available memory: '
+                  b'available 9216 MiB, reserve 2048 MiB, need 8192 MiB')
+        assert reason in errors, errors.decode()
+        state = queue.execution_status(claimed['context'])
+        closure = state['control_closure']['data']
+        assert closure['state'] == 'clean' and closure['reason'] == 'normal'
+        assert state['scope_registration'] is not None and state['native_intent'] is None
+        assert state['terminal']['data']['report']['outcome'] == 'refused'
+        assert state['terminal']['data']['report']['payload_started'] is False
+        assert state['safety_kind'] is None and state['launch_permission'] == 'cancelled'
+        assert state['typed_applied_state'] == 'pending' and state['typed_charged_attempts'] == 0
+        assert queue.list_markers()[0]['attempts'] == 0
+        assert not marker.exists() and not payload.exists()
+        assert b'capsule-fixture-private-value' not in output + errors
+        return
     assert marker.read_text() == 'entered'
     fields = output.split(b'\0')
     assert fields == [b'1', b'native-outcome', claimed['hash'].encode(), b'cbm', context.encode(),

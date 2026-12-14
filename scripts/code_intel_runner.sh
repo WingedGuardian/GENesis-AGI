@@ -40,6 +40,15 @@ else . "$SCRIPT_DIR/lib/proc_pressure.sh"; fi
 GENESIS_HOME="${GENESIS_HOME:-$HOME/.genesis}"
 LOCK_DIR="$GENESIS_HOME/locks"
 LOG_FILE="$GENESIS_HOME/code-intelligence-runner.log"
+# Health alerts go to this install's durable alert queue (drained to the owner).
+export GENESIS_ALERT_QUEUE_ROOT="${GENESIS_ALERT_QUEUE_ROOT:-$GENESIS_HOME/alerts/queue}"
+# shellcheck source=lib/alert_queue.sh
+if declare -F _ci_source >/dev/null; then _ci_source alert_queue.sh || exit 76
+else . "$SCRIPT_DIR/lib/alert_queue.sh"; fi
+# A request whose attempts have kept ending pending for this long alerts, counted
+# from its first still-unresolved attempt (owner ruling 2026-12-11; the alert
+# queue's 24 h dedup repeats it daily while it lasts).
+DEFERRAL_ALERT_S=7200
 
 # Idle-gate thresholds (env-overridable for tests / tuning).
 IDLE_LOAD="${CODE_INTEL_RUNNER_IDLE_LOAD:-2}"
@@ -114,22 +123,18 @@ _cbm_disabled() {
 
 # Returns 0 (idle enough to run) or 1. Relaxed gate once a marker is starved.
 _idle_ok() {
-    local age_s="$1" load iowait claude_cpu load_max iowait_max
-    load="$(pressure_loadavg1)"
-    iowait="$(pressure_iowait_pct)"
+    local age_s="$1" sample claude_cpu phase=idle
+    local load_max="$IDLE_LOAD" iowait_max="$IDLE_IOWAIT"
     if [ "$age_s" -ge "$RELAX_AFTER_S" ]; then
-        load_max="$RELAX_LOAD"; iowait_max="$RELAX_IOWAIT"
-        if pressure_gt "$load" "$load_max" || pressure_gt "$iowait" "$iowait_max"; then
-            _log "starved marker still not idle (load=$load iowait=$iowait%, relaxed) — deferring"
-            return 1
-        fi
-        return 0
+        phase=starved
+        load_max="$RELAX_LOAD"
+        iowait_max="$RELAX_IOWAIT"
     fi
-    load_max="$IDLE_LOAD"; iowait_max="$IDLE_IOWAIT"
-    if pressure_gt "$load" "$load_max" || pressure_gt "$iowait" "$iowait_max"; then
-        _log "not idle (load=$load iowait=$iowait%) — deferring"
+    if ! sample="$(pressure_sample "$(pressure_source)" "$phase" "$load_max" "$iowait_max")"; then
+        _log "not idle ($sample, gate=$phase) — deferring"
         return 1
     fi
+    [ "$phase" != starved ] || return 0
     claude_cpu="$(pressure_max_claude_cpu)"
     if pressure_gt "$claude_cpu" "$IDLE_CLAUDE_CPU"; then
         _log "CC session busy (max claude cpu=${claude_cpu}%) — deferring"
@@ -305,6 +310,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
         if [ "${#_WIRE[@]}" -eq 4 ] &&
             [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == unclaimed &&
                "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" ]]; then
+            _log "native request not claimable (held, in flight, or no longer pending): $listed_repo (tools=$provider) - see status-recovery"
             continue
         fi
         _log "claim predicate lacks a matching acknowledgement — stopping tick"
@@ -392,6 +398,23 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
         exit 76
     fi
     _log "native request ${_WIRE[5]}: $repo (tools=$provider mode=$run_mode)"
+    if [ "${_WIRE[5]}" = pending ]; then
+        deferred_rc=0
+        _queue_capture deferral-age --hash "$hash" --provider "$provider" --nul || deferred_rc=$?
+        if [ "$deferred_rc" -ne 0 ] || ! _read_wire || [ "${#_WIRE[@]}" -ne 5 ] ||
+                ! [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == deferral-age &&
+                     "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" ]] ||
+                ! _wire_number "${_WIRE[4]}"; then
+            _log "deferral age unavailable: $repo (tools=$provider)"
+        elif [ "${_WIRE[4]}" -ge "$DEFERRAL_ALERT_S" ]; then
+            deferred_h=$(( ${_WIRE[4]} / 3600 ))
+            if ! queue_alert_try warning code_intel "Code-intel indexing deferred" \
+                    "Indexing attempts for $repo ($provider) have kept ending pending for $deferred_h h. The reason is in $LOG_FILE (for example a capacity refusal)." \
+                    "code-intel-deferred:$hash:$provider"; then
+                _log "deferral alert could not be queued: $repo (tools=$provider)"
+            fi
+        fi
+    fi
 done
 
 TICK_OUTCOME=nonbusy
