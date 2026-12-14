@@ -17,6 +17,12 @@ is BOUNDED because both callers run inside hooks with a hard time budget: after
 ``_MAX_ENTRIES`` visited entries the walk stops, so the number reported for a
 pathological tree is a lower bound rather than a hang. Unreadable entries count
 as zero -- an advisory receipt must never fail a session.
+
+The bound is on the WHOLE scan, not on each top-level entry separately: callers
+scanning all of ~/tmp pass ONE shared :class:`WalkBudget` to every
+:func:`entry_size` call, so many top-level entries cannot multiply the budget.
+A lone ``entry_size`` call (no budget passed) gets a fresh budget, which keeps
+the old single-entry bound.
 """
 
 from __future__ import annotations
@@ -28,8 +34,41 @@ from pathlib import Path
 _MAX_ENTRIES = 20_000
 
 
-def entry_size(path: Path) -> int:
-    """Bytes held by ``path``: a file's size, or the sum of a directory's contents."""
+class WalkBudget:
+    """Shared visited-entry budget for one whole ~/tmp scan.
+
+    Pass one instance to every ``entry_size`` call in a scan. Each visited
+    entry -- a top-level entry itself, plus every directory entry found while
+    walking it -- spends one unit, so a scan stops after ``_MAX_ENTRIES``
+    visited entries in TOTAL, however many top-level entries ~/tmp has.
+    """
+
+    def __init__(self, max_entries: int | None = None) -> None:
+        self.remaining = _MAX_ENTRIES if max_entries is None else max_entries
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining <= 0
+
+    def consume(self, count: int = 1) -> bool:
+        """Spend ``count`` units; return False when the budget is exhausted."""
+        if self.remaining <= 0:
+            return False
+        self.remaining = max(0, self.remaining - count)
+        return True
+
+
+def entry_size(path: Path, budget: WalkBudget | None = None) -> int:
+    """Bytes held by ``path``: a file's size, or the sum of a directory's contents.
+
+    With a shared ``budget`` the walk stops when that budget is spent (the
+    caller bounds the whole scan); without one it gets a fresh
+    ``_MAX_ENTRIES`` budget, bounding this single entry as before.
+    """
+    if budget is None:
+        budget = WalkBudget()
+    if not budget.consume():
+        return 0
     try:
         st = path.stat()
     except OSError:
@@ -37,15 +76,13 @@ def entry_size(path: Path) -> int:
     if not stat.S_ISDIR(st.st_mode):
         return st.st_size
     total = 0
-    visited = 0
     stack = [path]
-    while stack and visited < _MAX_ENTRIES:
+    while stack and not budget.exhausted:
         current = stack.pop()
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
-                    visited += 1
-                    if visited > _MAX_ENTRIES:
+                    if not budget.consume():
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):

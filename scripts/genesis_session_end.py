@@ -16,9 +16,10 @@ Reads hook input from stdin as JSON:
 The end-of-session receipt (diffing ~/tmp against the snapshot recorded at
 SessionStart) runs for EVERY session, background included. It is QUEUED, not
 printed: Claude Code discards a SessionEnd hook's JSON output, so the receipt is
-written to the session's state directory and delivered by the next SessionStart
-(``hooks/genesis_tmp_snapshot.py``), which is a channel that reaches the model.
-The metadata writes below still skip background sessions (GENESIS_CC_SESSION=1).
+written to the session's state directory and delivered when that same session
+next starts (``hooks/genesis_tmp_snapshot.py``), which is a channel that
+reaches the model. The metadata writes below still skip background sessions
+(GENESIS_CC_SESSION=1).
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from pathlib import Path
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 from hook_input import session_path  # noqa: E402
-from tmp_usage import entry_size  # noqa: E402
+from tmp_usage import WalkBudget, entry_size  # noqa: E402
 
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _GENESIS_DIR = Path.home() / ".genesis"
@@ -132,9 +133,9 @@ def main() -> None:
 
     # 0. End-of-session receipt: diff ~/tmp against the snapshot recorded at
     #    SessionStart, listing new entries and entries that grew by at least
-    #    100 MB, largest first, capped at 15 lines, with the total. Queued for
-    #    delivery at the next SessionStart; runs in background sessions too
-    #    (#2651: the advisory must behave the same there).
+    # 100 MB, largest first, capped at 15 lines, with the total. Queued for
+    #    delivery when this same session next starts; runs in background
+    #    sessions too (#2651: the advisory must behave the same there).
     _emit_end_of_session_receipt(session_id, now)
 
     # Skip Genesis-dispatched background sessions for the metadata writes below.
@@ -205,7 +206,8 @@ def main() -> None:
             ended_at=now,
         )
 
-    
+    # 4. Backup worktree transcript for --resume discovery.
+    _backup_worktree_transcript(transcript_path)
 
     # 5. Trigger async essential knowledge regeneration (fire-and-forget).
     # Spawns a background subprocess since LLM/DB work exceeds 1500ms budget.
@@ -293,9 +295,9 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
 
     Claude Code discards a SessionEnd hook's JSON output, so printing the
     receipt here would deliver it to nobody. It is written to the session's
-    state directory instead, and the next SessionStart
-    (``hooks/genesis_tmp_snapshot.py``) shows it through the bounded writer --
-    SessionStart stdout is a channel the model reads.
+    state directory instead, and when that same session next starts
+    (``hooks/genesis_tmp_snapshot.py``) it shows the receipt through the
+    bounded writer -- SessionStart stdout is a channel the model reads.
     """
     # Advisory only: the hook must never exit nonzero (#2651), so an unwritable
     # state dir is a silent no-op, not a failure.
@@ -326,10 +328,15 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
     # Record current snapshot of ~/tmp for future sessions
     current: dict[str, int] = {}  # name -> size in bytes
     if _TMP_DIR.exists():
+        # One shared budget for the whole scan (see WalkBudget): the total
+        # walk is bounded even when ~/tmp has many top-level entries.
+        budget = WalkBudget()
         try:
             for entry in sorted(_TMP_DIR.iterdir()):
+                if budget.exhausted:
+                    break
                 if entry.is_dir() or entry.is_file():
-                    current[entry.name] = entry_size(entry)
+                    current[entry.name] = entry_size(entry, budget)
         except OSError:
             pass
 
@@ -381,9 +388,9 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
     if not parts:
         return
 
-    # Queue the receipt for the next SessionStart. JSON so the reader can name
-    # the session and time it came from; the text is already bounded (15 lines
-    # plus the total), and the reader bounds it again on the way out.
+    # Queue the receipt for this session's next start. JSON so the reader can
+    # name the session and time it came from; the text is already bounded
+    # (15 lines plus the total), and the reader bounds it again on the way out.
     receipt = session_dir / "tmp_receipt.json"
     with contextlib.suppress(OSError):
         receipt.write_text(

@@ -2,8 +2,9 @@
 
 The receipt is advisory: it must never fail a session, must measure a
 directory by its CONTENTS at both ends, must cap what it SHOWS without
-under-reporting the total, and must reach the model -- which means being
-delivered by the next SessionStart, since SessionEnd output is discarded.
+under-reporting the total, bound the whole ~/tmp walk, and must reach the
+model -- which means being delivered to the SAME session when it next
+starts, since SessionEnd output is discarded.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -153,12 +155,44 @@ def test_background_session_gets_the_receipt(tmp_path, monkeypatch):
 
 
 def test_session_start_delivers_and_consumes_the_receipt(tmp_path, monkeypatch, capsys):
-    """The receipt reaches the model through SessionStart stdout, once."""
-    _tmp, _genesis, _sessions, sdir, _sid = _env(tmp_path, monkeypatch)
+    """The receipt reaches the model through SessionStart stdout, once.
+
+    Delivery is to the session that queued it: the same session id starting
+    again (a resume) reads the receipt from its own state directory.
+    """
+    _tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
     (sdir / "tmp_receipt.json").write_text(
         json.dumps(
             {
-                "session_id": "abcdef123456",
+                "session_id": sid,
+                "ended_at": _NOW,
+                "text": (
+                    "The following entries appeared or grew during this session:\n"
+                    "- big.bin (new (101 MB))\n"
+                    "Total: 101 MB"
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+
+    _snap.main()
+
+    out = capsys.readouterr().out
+    assert sid in out
+    assert "big.bin" in out
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_session_start_does_not_show_another_sessions_receipt(
+    tmp_path, monkeypatch, capsys
+):
+    """Control: a different session starting must not see (or consume) it."""
+    _tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    (sdir / "tmp_receipt.json").write_text(
+        json.dumps(
+            {
+                "session_id": sid,
                 "ended_at": _NOW,
                 "text": (
                     "The following entries appeared or grew during this session:\n"
@@ -169,15 +203,35 @@ def test_session_start_delivers_and_consumes_the_receipt(tmp_path, monkeypatch, 
         )
     )
     monkeypatch.setattr(
-        "sys.stdin", io.StringIO(json.dumps({"session_id": "next-session"}))
+        "sys.stdin", io.StringIO(json.dumps({"session_id": "other-session"}))
     )
 
     _snap.main()
 
     out = capsys.readouterr().out
-    assert "abcdef12" in out
-    assert "big.bin" in out
-    assert not (sdir / "tmp_receipt.json").exists()
+    assert "big.bin" not in out
+    # Not consumed either: it is still there for its own session to read.
+    assert (sdir / "tmp_receipt.json").exists()
+
+
+def test_total_tmp_walk_is_bounded_across_top_level_entries(tmp_path, monkeypatch):
+    """One shared budget bounds the WHOLE walk at both ends, not per entry."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    # The budget lives in the tmp_usage module both hooks imported.
+    monkeypatch.setattr(sys.modules["tmp_usage"], "_MAX_ENTRIES", 3)
+    for i in range(10):
+        _sparse(tmp / f"f{i}.bin", 101 * _MB)
+
+    snapshot = _snap._snapshot_tmp_dir()
+    assert len(snapshot) <= 3
+
+    _snapshot(sdir, {})
+    _end._emit_end_of_session_receipt(sid, _NOW)
+
+    text = _receipt(sdir)
+    bullets = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(bullets) <= 3
+    assert "Total: 303 MB" in text
 
 
 def test_corrupt_snapshot_yields_no_receipt_and_no_error(tmp_path, monkeypatch):
