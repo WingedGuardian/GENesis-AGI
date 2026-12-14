@@ -67,19 +67,30 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    the rules above. Not covered: an issue a workflow opens with its own token,
    which starts no run at all, so those filers pass their labels themselves.
 5. **No invitation while waiting.** An invitation label (``INVITE_LABELS``:
-   ``help wanted``, ``good first issue``, ``first-timers-only``) never stays beside
-   a hold label (``HOLD_LABELS``: ``blocked``, ``proposal``,
-   ``needs-architecture-session``, ``parked``): the gate removes the invitation
-   (owner ruling 2026-12-12, after a contributor took a blocked issue). It runs at
-   the end of the label job, judging the labels as the run leaves them, so a
-   ``proposal`` it adds counts at once. Adding a hold label (other than
-   ``proposal``) or an invitation runs the whole label job, like a ``bug`` or axis
+   ``help wanted``, ``good first issue``, ``first-timers-only``,
+   ``needs-genesis-instance``) never stays beside a hold label (``HOLD_LABELS``:
+   ``blocked``, ``proposal``, ``needs-architecture-session``, ``parked``,
+   ``premises-missing``, ``maintainers-only``): the gate removes the invitation
+   (owner rulings 2026-12-12, after a contributor took a blocked issue, and
+   2026-12-13). Nor does one stay on a ``kind:gap``, ``kind:hardening`` or
+   ``kind:tracking`` issue (``DESIGN_KINDS``) unless a maintainer has applied
+   ``design-decided`` (``DESIGN_LABEL``): new capability and hardening are design
+   calls, so an invitation there needs the design declared settled (owner ruling
+   2026-12-13). A hold label still wins over ``design-decided``; two kinds where
+   one is gated count as gated; an issue with no kind is untouched by this half.
+   It runs at the end of the label job, judging the labels as the run leaves
+   them, so a ``proposal`` or ``premises-missing`` it adds counts at once (both are
+   the gate's own labels, added with the workflow's token, which starts no run).
+   Adding a hold label (other than those two) or an invitation, and adding or
+   removing ``design-decided``, runs the whole label job, like a ``bug`` or axis
    relabel, so a pending open-time run a concurrency cancel drops is not lost.
-   Names compare without case, as GitHub's do. It only removes: restoring the
-   invitation once the hold clears is a maintainer's call. The invitation is
-   also the difficulty label filing requires (``file_tracker_issue.py``), so the
-   issue's timeline is where the restorer reads which one it carried. Nothing is
-   removed when the current labels could not be read (``STALE``).
+   Names compare without case, as GitHub's do. It only removes, permanently:
+   restoring an invitation once the hold clears or the premises are answered is
+   a maintainer's call, and a maintainer adding one to a gated kind applies
+   ``design-decided`` in the same edit (``gh issue edit --add-label``), or the
+   invitation's own run strips it first. The issue's timeline is where the
+   restorer reads which invitation it carried. Nothing is removed when the
+   current labels could not be read (``STALE``).
 
 ``python3 scripts/premise_gate.py check <issue>`` is the read-only check a
 session runs BEFORE applying ``devin-ready`` (exit 0 ready, 1 answers missing or
@@ -177,16 +188,40 @@ _LABEL_DEFS[LABELS_FLAG] = (
 )
 DEVIN_LABEL = "devin-ready"
 BUG_LABEL = "bug"
-#: Labels that invite outside contributors to take an issue.
-INVITE_LABELS = ("help wanted", "good first issue", "first-timers-only")
+#: Labels that invite outside contributors to take an issue. ``needs-genesis-instance``
+#: invites contributors who run Genesis (owner ruling 2026-12-13).
+INVITE_LABELS = (
+    "help wanted",
+    "good first issue",
+    "first-timers-only",
+    "needs-genesis-instance",
+)
+#: The label a maintainer files a waiting issue under (rule 5).
+MAINTAINERS_ONLY_LABEL = "maintainers-only"
 #: An issue carrying one of these is waiting (on a prerequisite, an owner decision,
-#: an architecture session, or deliberately parked), so it invites nobody (rule 5).
-HOLD_LABELS = ("blocked", PROPOSAL_LABEL, "needs-architecture-session", "parked")
+#: an architecture session, its own premise answers, a maintainer, or deliberately
+#: parked), so it invites nobody (rule 5).
+HOLD_LABELS = (
+    "blocked",
+    PROPOSAL_LABEL,
+    "needs-architecture-session",
+    "parked",
+    MISSING_LABEL,
+    MAINTAINERS_ONLY_LABEL,
+)
 #: Hold labels whose ADD runs the whole label job (rule 5 included). ``proposal``
 #: is not one: a hand-set
 #: ``proposal`` decides nothing and the label job does not run on it (owner ruling
 #: 2026-11-15); the gate's own ``proposal`` add is judged in the same run instead.
-HOLD_EVENT_LABELS = ("blocked", "needs-architecture-session", "parked")
+#: ``premises-missing`` is not one either: it is usually the gate's own add, judged in
+#: the same run; a hand-applied one strips at the issue's next label job.
+HOLD_EVENT_LABELS = ("blocked", "needs-architecture-session", "parked", MAINTAINERS_ONLY_LABEL)
+#: Kinds whose design is a maintainer's call: an invitation stays on them only beside
+#: ``DESIGN_LABEL`` (rule 5, owner ruling 2026-12-13).
+DESIGN_KINDS = ("kind:gap", "kind:hardening", "kind:tracking")
+#: A maintainer's declaration that a gated kind's design is settled. Its add AND its
+#: removal run the label job.
+DESIGN_LABEL = "design-decided"
 #: A bug report answers whether the bug is REAL, not how to build a change (owner
 #: ruling 2026-10-28): each answer closes a way a false report happens.
 VERIFICATION_TITLE = re.compile(r"verification\b", re.IGNORECASE)
@@ -687,10 +722,12 @@ def owed_message(issue: dict) -> str:
 
 
 def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
-    """Rule 5: an issue that is waiting invites no outside contributor. Judged on
-    the labels as this run leaves them (``labels`` plus ``plan.add`` minus
+    """Rule 5: an issue that is waiting invites no outside contributor: none beside
+    a hold label, and none on a ``DESIGN_KINDS`` issue without ``DESIGN_LABEL``.
+    Judged on the labels as this run leaves them (``labels`` plus ``plan.add`` minus
     ``plan.remove``), because a label added with the workflow's token starts no
-    new run: a ``proposal`` added here must count now. Only removes; restoring an
+    new run: a ``proposal`` or ``premises-missing`` added here must count now.
+    Only removes; restoring an
     invitation once the hold clears is a maintainer's call. Nothing is removed
     when the current labels could not be read (``STALE``): the hold may have
     been cleared since the snapshot, removing a hold starts no run, and a wrong
@@ -703,13 +740,20 @@ def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
         return
     after = (labels | set(plan.add)) - set(plan.remove)
     folded = {name.casefold() for name in after}  # GitHub label names ignore case
-    if any(h in folded for h in HOLD_LABELS):
+    held = any(h in folded for h in HOLD_LABELS)
+    undecided = any(k in folded for k in DESIGN_KINDS) and DESIGN_LABEL not in folded
+    if held or undecided:
         plan.remove.extend(n for n in sorted(after) if n.casefold() in INVITE_LABELS)
 
 
 def _rule5_label(name: str | None) -> bool:
     """A label whose ADD re-runs the label job for rule 5 (not ``proposal``)."""
     return bool(name) and name.casefold() in (*HOLD_EVENT_LABELS, *INVITE_LABELS)
+
+
+def _design_label(name: str | None) -> bool:
+    """``design-decided``, whose add or removal re-runs the label job for rule 5."""
+    return bool(name) and name.casefold() == DESIGN_LABEL
 
 
 def decide(event: dict) -> Plan:
@@ -743,7 +787,8 @@ def decide(event: dict) -> Plan:
         return plan
 
     relabelled = (
-        action in ("labeled", "unlabeled") and (changed == BUG_LABEL or _axis_label(changed))
+        action in ("labeled", "unlabeled")
+        and (changed == BUG_LABEL or _axis_label(changed) or _design_label(changed))
     ) or (action == "labeled" and _rule5_label(changed))
     if action not in ("opened", "edited", "reopened") and not relabelled:
         return plan
