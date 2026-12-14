@@ -213,6 +213,15 @@ async def _impl_contributor_issue_propose(
     #     (security), not `rejected` (policy). No row on rejection; the curator gets
     #     a clear reason and self-corrects. Match on CANONICAL repo form so a
     #     case/host variant of the tracker can't slip past the scope (Kimi review).
+    # gh splits --label on commas, on any repo: refuse a comma entry before the
+    # tracker-scoped policy, so a cross-repo post cannot smuggle labels either.
+    joined = [x for x in label_list if "," in x]
+    if joined:
+        return {
+            "status": "rejected",
+            "reason": f"label {joined[0]!r} holds a comma, which gh splits into several "
+            "labels; pass each label as its own entry",
+        }
     if _canonical_repo(repo) == _canonical_repo(_default_repo()):
         label_set = set(label_list)
         if not (label_set & _AREA_LABELS):

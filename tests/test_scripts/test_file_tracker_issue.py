@@ -341,6 +341,8 @@ def test_the_gated_and_invitable_kinds_cover_the_kind_axis(monkeypatch):
         (["help wanted", "kind:gap"], True),
         (["help wanted", "kind:defect", "kind:tracking"], True),
         (["maintainers-only", "design-decided"], True),
+        (["area:runtime", "maintainers-only", "kind:gap,help wanted"], True),
+        (["maintainers-only,design-decided"], True),
     ],
 )
 def test_invitation_refusal_unit(labels, refused):

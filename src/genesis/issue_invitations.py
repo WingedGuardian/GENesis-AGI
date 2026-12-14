@@ -28,7 +28,15 @@ INVITABLE_KINDS = frozenset({"kind:defect", "kind:docs"})
 
 def invitation_refusal(labels: list[str]) -> str | None:
     """Why *labels* may not be proposed as they stand, or None when they may.
-    Names compare without case, as GitHub's do."""
+    Names compare without case, as GitHub's do. An entry holding a comma is refused:
+    `gh issue create --label` splits on commas, so "kind:gap,help wanted" would
+    reach GitHub as two labels this check never saw (PR #5769 round 1)."""
+    joined = [name for name in labels if "," in name]
+    if joined:
+        return (
+            f"label {joined[0]!r} holds a comma, which gh splits into several labels; "
+            "pass each label as its own entry"
+        )
     folded = {name.casefold() for name in labels}
     if DESIGN_LABEL in folded:
         return (

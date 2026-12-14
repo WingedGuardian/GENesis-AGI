@@ -1643,7 +1643,7 @@ judgments, without changing outbound governance or granting authority.
 
 ```yaml subsystem-map
 entry: autonomy-egress
-modules: [autonomy, outreach, distribution, content, campaigns]
+modules: [autonomy, outreach, distribution, content, campaigns, issue_invitations.py]
 verified: 0164dd1f0 2026-10-14
 ```
 

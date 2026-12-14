@@ -622,6 +622,31 @@ async def test_rejected_invitation_without_an_invitable_kind(db, live, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_rejected_comma_joined_label(db, live, monkeypatch):
+    # gh splits --label on commas, so this would post kind:gap + help wanted.
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["area:runtime", "maintainers-only", "kind:gap,help wanted"],
+        repo=_REPO,
+    )
+    assert res["status"] == "rejected" and "comma" in res["reason"]
+    assert await pip.list_held(db) == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_comma_joined_label_on_another_repo(db, live, monkeypatch):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db, title="A clean title", body="A clean body.",
+        labels=["bug,help wanted"], repo="other/repo",
+    )
+    assert res["status"] == "rejected" and "comma" in res["reason"]
+
+
+@pytest.mark.asyncio
 async def test_rejected_design_decided(db, live, monkeypatch):
     monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
     res = await ci._impl_contributor_issue_propose(
