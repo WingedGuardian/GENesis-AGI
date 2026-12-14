@@ -2061,7 +2061,8 @@ def _enforced_logins_or_block() -> tuple[dict[str, frozenset[str]], str]:
     if _REVIEW_FINDINGS_ERROR:
         return {}, (
             f"the hook tree is broken: {_REVIEW_FINDINGS_ERROR}. Review findings cannot "
-            f"be attributed to their reviewers until it is, or append '# review-override'."
+            f"be attributed to their reviewers until it is.\n"
+            + _owner_decision_line("review-override", "To merge with the scans unread")
         )
     return enforced_logins(), ""
 
@@ -4621,7 +4622,10 @@ def _check_inline_review_findings(
             named = {i for i in key if i in floor_accept and i in sigil_ids}
             if named and _owner_absent():
                 floor_refused.update(named)
-                why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
+                why = (
+                    "'# floor-accept' records the owner's yes, and no owner is present in "
+                    "this session (a dispatched session or a detached builder)"
+                )
             elif named:
                 used_ids.update(named)
                 cleared = True
@@ -4801,7 +4805,10 @@ def _check_inline_review_findings(
             )
             if named and _owner_absent():
                 floor_refused.update(named)
-                why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
+                why = (
+                    "'# floor-accept' records the owner's yes, and no owner is present in "
+                    "this session (a dispatched session or a detached builder)"
+                )
             elif named:
                 used_ids.update(named)
                 continue
@@ -5756,7 +5763,8 @@ def _check_inline_review_findings(
     # reading the report.
     for unused in sorted(floor_accept - used_ids):
         state = (
-            "was refused in a dispatched session"
+            "was refused (no owner is present in this session: a dispatched session or "
+            "a detached builder)"
             if unused in floor_refused
             else "already cleared by a fix"
             if unused in floor_fixed
@@ -5781,7 +5789,7 @@ def _check_inline_review_findings(
         edited = (
             f"\n{len(tampered_block)} reviewer comment(s) were edited by someone other "
             "than their reviewer: a fix reply cannot clear those; only the owner's "
-            "'# floor-accept=<id>' can."
+            "floor-finding acceptance can."
             if tampered_block
             else ""
         )
@@ -5803,9 +5811,8 @@ def _check_inline_review_findings(
             f"({threshold:.1f} here) governs how many P2s may accumulate, never "
             f"whether a P1 counts:\n{listing}\n{reasons}\n"
             f"Fix it and reply in-thread with a line that starts 'Fixed in <sha>.' (the "
-            f"fix commit, not a merge; any explanation after it). Otherwise ask the owner, "
-            f"and on their yes append '# floor-accept=<id>[,<id>]' to the merge command."
-            f"{edited}"
+            f"fix commit, not a merge; any explanation after it).{edited}\n"
+            + _owner_decision_line("floor-accept", "To accept an open finding instead")
         )
     if force:
         # '# review-override': no floor finding this scan read is open.
@@ -5828,8 +5835,8 @@ def _check_inline_review_findings(
             f"Devin non-severe finding(s) at {_INLINE_P2_SCORE_WEIGHT} each, none "
             f"cleared. (A P1, a CodeRabbit Critical/Major or a Devin severe finding "
             f"would have blocked at the always-fix floor, whatever the lane.)\n{listing}\n"
-            f"Fix and reply in-thread, or append '# review-override' "
-            f"to the merge command to acknowledge and proceed."
+            "Fix and reply in-thread.\n"
+            + _owner_decision_line("review-override", "To accept the open findings")
         )
     if score > 0:
         # Below the bar, but the findings are real and the lane is why they did
@@ -5959,8 +5966,8 @@ def _check_pr_review_findings(
             return True, (
                 f"Automated review has unresolved findings.\n"
                 f"Matched patterns: {', '.join(blocking_matches[:3])}\n"
-                f"Fix the findings, or append '# review-override' to "
-                f"the merge command to acknowledge and proceed."
+                "Fix the findings.\n"
+                + _owner_decision_line("review-override", "To accept the open findings")
             )
         if is_clean:
             # An explicit clean verdict settles THIS author: its older comments are
@@ -10104,7 +10111,10 @@ def _check_codex_reviewed_head_core(
             (
                 f"could not read PR #{pr_num}'s head commit to verify a current Codex "
                 f"review (GitHub query failed).\n"
-                f"Retry, or append '# stale-review-override' to merge anyway."
+                "Retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
             ),
             None,
         )
@@ -10116,8 +10126,10 @@ def _check_codex_reviewed_head_core(
             True,
             (
                 f"the hook tree is broken: {_REVIEW_FINDINGS_ERROR}. No review can be "
-                f"matched to its reviewer until it is. "
-                f"Retry, or append '# stale-review-override' to merge anyway."
+                f"matched to its reviewer until it is. Retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
             ),
             None,
         )
@@ -10192,9 +10204,13 @@ def _check_codex_reviewed_head_core(
             clean_note += (
                 " That holds for every clean signal on this PR, so a finding-free Codex "
                 "re-review (which posts no review object) cannot clear this block. What "
-                "can: '# substitute-review' with the owner's approval, "
-                "'# stale-review-override', or a Codex review that posts a review object "
-                "at the head (only a review WITH findings does)."
+                "can: a Codex review that posts a review object at the head (only a "
+                "review WITH findings does)"
+                + (
+                    "; otherwise the PR waits for the owner."
+                    if _owner_absent()
+                    else ", or the owner's substitute-review approval or stale-review override."
+                )
             )
         if refused.get("ready_at"):
             # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
@@ -10209,9 +10225,12 @@ def _check_codex_reviewed_head_core(
             (
                 f"no Codex review found for PR #{pr_num} at head {head[:12]}.\n"
                 f"Codex reviews on PR-open — it does NOT auto-review a later fix-commit; "
-                f"comment '@codex review' on the PR to review the current head (then wait), "
-                f"or append '# stale-review-override' to merge without a current Codex "
-                f"review (e.g. Codex is genuinely down).\n"
+                f"comment '@codex review' on the PR to review the current head (then wait).\n"
+                + _owner_decision_line(
+                    "stale-review-override",
+                    "To merge without a current Codex review (e.g. Codex is genuinely down)",
+                )
+                + "\n"
                 f"NOTE: the GitHub reviewer and the `codex exec` CLI are separate SURFACES; do "
                 f"not infer one from the other. OBSERVED once (2026-08-27): the CLI reported "
                 f"a two-week usage lockout while the GitHub reviewer, asked minutes later, "
@@ -10313,8 +10332,11 @@ def _check_codex_reviewed_head_core(
                 f"#{pr_num} head is {head[:12]}, and {delta_note} — Codex never saw "
                 f"this code.\n"
                 f"Comment '@codex review' on the PR to re-review the current head (Codex "
-                f"does NOT auto-review fix-commits), then wait; or append "
-                f"'# stale-review-override' to merge anyway.\n"
+                f"does NOT auto-review fix-commits), then wait.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
+                + "\n"
                 f"NOTE: the GitHub reviewer and the `codex exec` CLI are separate SURFACES; do "
                 f"not infer one from the other. OBSERVED once (2026-08-27): the CLI reported "
                 f"a two-week usage lockout while the GitHub reviewer, asked minutes later, "
@@ -10397,8 +10419,8 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
     return (
         f" — substitute available: "
         f"{' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
-        f"head (with the owner's yes in conversation, merge with "
-        f"'# substitute-review')"
+        f"head (merging on that review needs the owner's substitute-review approval; "
+        f"closing-session skill)"
     )
 
 
@@ -10771,11 +10793,11 @@ def _check_codex_reviewed_head(
         return (
             True,
             msg
-            + (
-                "\nIf Codex is unavailable: with the owner's approval, append "
-                "'# substitute-review' to accept another reviewer's review AT THIS "
-                "HEAD in Codex's place (ask the owner in conversation first; the sigil "
-                "records their yes)."
+            + "\n"
+            + _owner_decision_line(
+                "substitute-review",
+                "If Codex is unavailable, to accept another reviewer's review AT THIS HEAD "
+                "in Codex's place",
             ),
             None,
         )
@@ -12263,7 +12285,10 @@ def _check_scheduled_claude_reviewed_head(
         return (
             f"could not read PR #{pr_num}'s head commit to verify the scheduled Claude "
             f"reviews (GitHub query failed).\n"
-            f"Retry, or append '# scheduled-review-override' to merge anyway."
+            "Retry.\n"
+            + _owner_decision_line(
+                "scheduled-review-override", "To merge without the scheduled reviews"
+            )
         )
     scan = _scheduled_review_marker_scan(pr_num, repo=repo, head_sha=head)
     markers, rejected, unusable, residue = (None, {}, [], {}) if scan is None else scan
@@ -12271,7 +12296,10 @@ def _check_scheduled_claude_reviewed_head(
         return (
             f"could not read PR #{pr_num}'s comments/reviews to verify the scheduled Claude "
             f"reviews at head {head[:12]} — review status UNREADABLE (retry), not clean.\n"
-            f"Retry, or append '# scheduled-review-override' to merge anyway."
+            "Retry.\n"
+            + _owner_decision_line(
+                "scheduled-review-override", "To merge without the scheduled reviews"
+            )
         )
     kinds_here = markers.get(head, set())
     required = _required_scheduled_review_kinds()
@@ -12437,7 +12465,9 @@ def _check_scheduled_claude_reviewed_head(
         + "A marker is a comment/review by the repo OWNER carrying "
         f"'<!-- genesis-scheduled-review: head={head} kind=<name> -->' — the FULL 40-hex "
         "head, exactly as written here.\n"
-        "Or append '# scheduled-review-override' to merge without the missing review(s)."
+        + _owner_decision_line(
+            "scheduled-review-override", "To merge without the missing review(s)"
+        )
     )
 
 
@@ -15123,8 +15153,8 @@ def _check_rework_inner(
             "Kept / deleted / reshaped as the spec asked:, Deviations: and",
             "Questions answered: lines.",
             "An acknowledgement posted AFTER this PR opened can never satisfy it:",
-            "open a fresh PR after posting it, or override with the owner's yes.",
-            "Overriding takes the owner's yes: `# rework-override` (logged).",
+            "open a fresh PR after posting it.",
+            _owner_decision_line("rework-override", "To merge it as it stands"),
             *notes,
         ]
         return REWORK_BLOCK, "\n".join(lines)
@@ -15159,8 +15189,10 @@ def _check_base_is_default(
             True,
             (
                 f"could not confirm PR #{pr_num}'s base branch against the repo default "
-                f"(base={base or '?'}, default={default or '?'}) — retry, or append "
-                f"'# stale-review-override' to merge anyway."
+                f"(base={base or '?'}, default={default or '?'}) — retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without confirming the base"
+                )
             ),
         )
     if base != default:
@@ -15169,8 +15201,10 @@ def _check_base_is_default(
             (
                 f"PR #{pr_num} targets base '{base}', not the default branch '{default}'. "
                 f"A retargeted PR's Codex review may not reflect the new diff — re-run "
-                f"'@codex review' on the PR, or append '# stale-review-override' for a "
-                f"deliberate stacked/non-default PR."
+                f"'@codex review' on the PR.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "For a deliberate stacked/non-default PR"
+                )
             ),
         )
     return False, ""
@@ -15690,6 +15724,41 @@ _OWNER_ONLY_MERGE_SIGILS = (
 #: opening a PR unreviewed, and opening it with a spec departure. Refused there
 #: through :func:`_owner_absent`, like the merge list.
 _OWNER_ONLY_PR_OPEN_SIGILS = ("pr-review-waived", "departure-approved")
+
+#: The decision each owner-only merge sigil records, in words. A gate REMEDY names
+#: this, never the sigil's syntax: the public CI run prints `--check-pr` remedies on
+#: every PR, and syntax printed there reads as a menu to any agent that sees it,
+#: including one that cannot use it. The syntax lives in the closing-session skill's
+#: "Always the owner's call" list, beside each label. A refusal of a sigil the
+#: session typed still names it. Keys are exactly `_OWNER_ONLY_MERGE_SIGILS`.
+_OWNER_DECISIONS = {
+    "ci-override": "CI override",
+    "stale-review-override": "stale-review override",
+    "review-override": "findings override",
+    "scheduled-review-override": "scheduled-review override",
+    "substitute-review": "substitute-review approval",
+    "rework-override": "rework override",
+    "floor-accept": "floor-finding acceptance",
+}
+
+
+def _owner_decision_line(sigil: str, when: str) -> str:
+    """One remedy line naming the owner's decision *sigil* records, in words.
+
+    *when* is the site's short lead ("To merge without a current Codex review").
+    The decision comes LAST and the line stands alone, so the report's per-line
+    bound (head 120 + tail 80 of a line over 200) can never cut it, and a site's
+    own sentence keeps only the routes a session can take itself.
+
+    Same predicate as the refusal (:func:`_owner_absent`), so the offer never names
+    a route the gate then refuses: with no owner present the session is told to
+    leave the PR for the owner, and which decision it awaits, so its hand-back can
+    name it. CI and the queue sweep carry no session marker and read as present.
+    """
+    label = _OWNER_DECISIONS[sigil]
+    if _owner_absent():
+        return f"{when}: leave the PR for the owner; it needs their {label}."
+    return f"{when}: get the owner's {label} (closing-session skill)."
 
 
 def _is_subagent(payload) -> bool:
@@ -19982,10 +20051,13 @@ def _run_merge_and_push_gates() -> int:
                     )
                     print(
                         f"Do NOT merge red/pending CI. Wait for green "
-                        f"(gh pr checks {pr_num}). If these checks are a known, "
-                        "documented pre-existing flake you are consciously "
-                        "accepting, append a trailing '# ci-override' to merge "
-                        "anyway (logged).",
+                        f"(gh pr checks {pr_num}).",
+                        file=sys.stderr,
+                    )
+                    print(
+                        _owner_decision_line(
+                            "ci-override", "For a known, documented pre-existing flake"
+                        ),
                         file=sys.stderr,
                     )
                     return 2
@@ -20010,8 +20082,11 @@ def _run_merge_and_push_gates() -> int:
                             "pull_request CI never fired — most often the branch was "
                             "CONFLICTING (merge origin/main into it to resolve BOTH) or a "
                             "trigger was dropped (push a commit to re-fire). Never merge "
-                            "an un-CI'd PR. If you are intentionally merging with no CI, "
-                            "append a trailing '# ci-override' (logged).",
+                            "an un-CI'd PR.",
+                            file=sys.stderr,
+                        )
+                        print(
+                            _owner_decision_line("ci-override", "To merge with no CI on purpose"),
                             file=sys.stderr,
                         )
                         return 2
@@ -20034,9 +20109,11 @@ def _run_merge_and_push_gates() -> int:
                             "trigger drop (push a commit or re-run the workflow to "
                             "re-fire) or a fully-skipped suite. The required set comes "
                             "from merge_gate.required_ci_workflows in "
-                            "~/.genesis/config/genesis.yaml (default: CI). If you are "
-                            "intentionally merging without it, append a trailing "
-                            "'# ci-override' (logged).",
+                            "~/.genesis/config/genesis.yaml (default: CI).",
+                            file=sys.stderr,
+                        )
+                        print(
+                            _owner_decision_line("ci-override", "To merge without it on purpose"),
                             file=sys.stderr,
                         )
                         return 2
@@ -20233,9 +20310,9 @@ def _run_merge_and_push_gates() -> int:
                     if _owner_absent():
                         print(
                             f"BLOCKED: PR #{pr_num} — '# substitute-review' records the "
-                            f"owner's approval given in conversation, and a dispatched "
-                            f"session has nobody who could have given it. Codex has not "
-                            f"reviewed head "
+                            f"owner's approval given in conversation, and no owner is "
+                            f"present in this session (a dispatched session or a detached "
+                            f"builder) who could have given it. Codex has not reviewed head "
                             f"{verified_head[:12]}; {_who} has.",
                             file=sys.stderr,
                         )
@@ -20699,11 +20776,11 @@ _GATE_TEXT_MAX_CHARS = 200
 # survive; 8 covers the longest such trailer measured (the scheduled-review
 # marker explanation, 6 lines).
 _GATE_TEXT_TAIL_LINES = 8
-# Same reasoning one dimension down. A gate line puts its remediation at the END
-# ("… or append '# stale-review-override' to merge anyway."), so when a single
-# line runs past the cap the tail is the half worth keeping. 80 covers the
-# longest such trailer measured on a real message (the codex-at-head override
-# sentence, 62 characters).
+# Same reasoning one dimension down. A gate line puts its remediation at the END,
+# so when a single line runs past the cap the tail is the half worth keeping. A
+# remedy that names an owner's decision is a line of its own
+# (`_owner_decision_line`), short enough that this cap never reaches it: spliced
+# into a long sentence, that clause lost its verb to this cut.
 _GATE_TEXT_TAIL_CHARS = 80
 # Everything a terminal would ACT on rather than display, plus everything
 # CLASSIFIED, not enumerated. The previous version listed the ranges it knew
@@ -20751,8 +20828,9 @@ def _defang_gate_text(text: str) -> str:
     message an attacker CONTROLS END TO END, which a gate's own message is not.
 
     So the enforcement arm gets this and the report gets the bounded variant.
-    A gate message is repo-authored prose whose LAST clause is the operator's
-    remediation route ("… or append '# stale-review-override' …"); bounding it
+    A gate message is repo-authored prose whose LAST lines are the operator's
+    remediation route (an owner's decision has a line of its own,
+    ``_owner_decision_line``); bounding it
     would cost something real to defend against nothing. What it does carry is
     embedded untrusted VALUES — a scheduled-review marker's field quoted back
     verbatim, a branch name from the API — and those can still act on a
@@ -20831,8 +20909,8 @@ def _sanitize_gate_text(text: str) -> str:
     # SELECT, do not amputate. A plain head-slice drops the TAIL, and the tail is
     # where every gate puts its recovery instruction — the one line the operator
     # needs. MEASURED shape: a PR with many stale/refused/malformed scheduled-review
-    # markers produces enough detail rows to push "Or append '# scheduled-review-
-    # override' to merge without the missing review(s)" past the cap, so the reader
+    # markers produces enough detail rows to push the scheduled-review remedy line
+    # past the cap, so the reader
     # is told they are blocked and not how to proceed. Keeping both ends preserves
     # the flood protection the cap exists for while losing nothing actionable, and
     # the omission is STATED rather than silent.
@@ -21290,9 +21368,10 @@ def check_pr_report(
         if advice.links and failures == 1 and advice.other_floor_findings == 0 and adjusted < advice.threshold:
             ids = ",".join(str(finding_id) for finding_id, _ in advice.links)
             print(
-                "  After checking the withdrawal against current code and GitHub's merge requirements, "
-                f"make the case for owner approval for # floor-accept={ids}."
+                "  After checking the withdrawal against current code and GitHub's merge "
+                "requirements:"
             )
+            print("  " + _owner_decision_line("floor-accept", f"To clear finding(s) {ids}"))
     # Emit the actionable merge command ONLY when EVERY gate passed — printing it earlier
     # (right after codex-at-head) suggested a mergeable PR even when the scheduled or finding
     # gate below would block. Bound to the Codex-verified head (the TOCTOU pin).

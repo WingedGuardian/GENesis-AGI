@@ -847,7 +847,45 @@ class TestOneRuleForEveryWriterAndEveryOwnerSigil:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
         ]
         assert "_is_dispatched" not in called and "_session_kind" not in called
-        assert called.count("_owner_absent") == 2  # the waiver and the departure refusal
+
+        # Each refusal of a TYPED sigil (the waiver, the departure) is an
+        # `if guard._owner_absent():` whose body returns a refusal naming that sigil.
+        def refuses_typed_sigil(node) -> str | None:
+            test = node.test
+            if not (
+                isinstance(test, ast.Call)
+                and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "_owner_absent"
+            ):
+                return None
+            for stmt in node.body:
+                for inner in ast.walk(stmt):
+                    if isinstance(inner, ast.JoinedStr) and len(inner.values) > 1:
+                        head, slot = inner.values[0], inner.values[1]
+                        if (
+                            isinstance(head, ast.Constant)
+                            and head.value == "BLOCKED: `# "
+                            and isinstance(slot, ast.FormattedValue)
+                        ):
+                            return ast.unparse(slot.value)
+            return None
+
+        refused = sorted(
+            s for n in ast.walk(tree) if isinstance(n, ast.If) and (s := refuses_typed_sigil(n))
+        )
+        assert refused == ["DEPARTURE_SIGIL", "SIGIL"]
+
+        # And every refusal builder is told who is present: exactly the three calls
+        # (_refusal, _departure_refusal, _unverified_refusal) pass
+        # `owner_absent=guard._owner_absent()`.
+        passed = [
+            kw
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            for kw in n.keywords
+            if kw.arg == "owner_absent" and ast.unparse(kw.value) == "guard._owner_absent()"
+        ]
+        assert len(passed) == 3
 
     def test_the_pr_open_list_names_the_gate_s_own_sigils(self):
         import re

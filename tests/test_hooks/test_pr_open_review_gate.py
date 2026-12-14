@@ -25,6 +25,8 @@ HOOK = ROOT / "scripts" / "hooks" / "pr_open_review_gate.py"
 PUBLIC = "acme/widgets"
 CREATE = 'gh pr create --title "t" --body "b"'
 SIGIL = "# pr-review-waived"
+#: What a refusal names instead of the sigil (the gate's ``_OWNER_DECISIONS``).
+WAIVER = "PR-review waiver"
 
 
 def _git(cwd, *args):
@@ -153,7 +155,8 @@ class TestEvidence:
     def test_no_review_refuses_and_names_the_branch_and_the_fix(self, box):
         done = _run(box)
         assert done.returncode == 2
-        assert "feat/x" in done.stderr and "/deep-review" in done.stderr and SIGIL in done.stderr
+        assert "feat/x" in done.stderr and "/deep-review" in done.stderr and WAIVER in done.stderr
+        assert SIGIL not in done.stderr  # the remedy names the decision, not its syntax
 
     @pytest.mark.parametrize(
         "agent_type",
@@ -1079,7 +1082,7 @@ class TestThirdReview:
         _agent(box)
         done = _run(box, cmd)
         assert _could_not_verify(done) and "/deep-review" not in done.stderr
-        assert SIGIL in done.stderr
+        assert WAIVER in done.stderr and SIGIL not in done.stderr
 
     def test_a_no_review_refusal_names_the_write_tool(self, box):
         assert "Write tool" in _run(box).stderr
@@ -1488,6 +1491,10 @@ class TestABlockDiscardsTheWholeCommand:
 # --- The spec check (spec-is-the-contract, PR 4) ---------------------------------------
 
 DEPART = "# departure-approved"
+#: What the CONTRADICTS refusal names instead of the sigil. Only that refusal says it
+#: this way: the could-not-verify refusal says "their spec-departure approval", so a
+#: pin on this still tells the two apart, as the old sigil pin did.
+DEPART_DECISION = "the owner's spec-departure approval"
 SPECS = Path(os.environ.get("HOME", "~")).expanduser() / ".genesis" / "output" / "specs"
 NAMED = "Review the diff against the spec ~/.genesis/output/specs/x-design.md and the plan."
 #: A re-review that names the branch: only such a run replaces a CONTRADICTS (AM-23).
@@ -1519,7 +1526,7 @@ class TestSpecCheck:
     def test_a_contradicts_verdict_refuses_and_names_the_marker(self, box):
         _agent(box, prompt=NAMED, text=CONTRA)
         done = _srun(box)
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
         assert "worktree path in its prompt" in done.stderr
 
@@ -1722,7 +1729,7 @@ class TestSpecCheck:
         _agent(box, prompt=NAMED, text=CONTRA)
         cmd = self._bogus_with_spec(box)
         done = _srun(box, f"{cmd} {SIGIL}")
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         done = _srun(box, f"{cmd} {SIGIL} departure-approved")
         assert done.returncode == 0, done.stderr
         labels = sorted((r["sigil"], r["waived"]) for r in _rows(box))
@@ -1780,14 +1787,14 @@ class TestSpecCheck:
     def test_a_create_naming_the_contradicted_spec_is_still_held(self, box):
         self._two_specs(box)
         done = _srun(box, _body_file(box, "What.\n\nSpec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
 
     def test_a_create_naming_no_spec_is_held_by_any_contradiction(self, box):
         """Leaving the `Spec:` line out must not dodge a contradiction about this branch."""
         self._two_specs(box)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_an_unverified_name_holds_only_its_own_spec(self, box):
         """A review that named another spec's report and printed no verdict leaves that
@@ -1947,7 +1954,7 @@ class TestSpecCheck:
         _ended(box, "agent-x", 1_000_000)
         _ended(box, "agent-y", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
 
     def test_a_later_review_not_naming_the_branch_does_not_drop_its_contradiction(self, box):
@@ -1957,7 +1964,7 @@ class TestSpecCheck:
         for i, name in enumerate(("agent-x1", "agent-x2", "agent-y")):
             _ended(box, name, 1_000_000 + i)
         done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_a_malformed_review_naming_this_branch_holds_any_named_spec(self, box):
         _agent(box, prompt=HERE, text="Spec check: CONTRADICTS", name="agent-x")
@@ -2118,7 +2125,7 @@ class TestSpecCheck:
         (home / "output" / "specs").mkdir(parents=True)
         (home / "output" / "specs" / "x-design.md").write_text("# x\n")
         done = _srun(box, extra_env=env)
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert _srun(box, f"{CREATE} {DEPART}", extra_env=env).returncode == 0
         _agent(box, prompt=HERE, text="Spec check: CLEAN x-design", name="agent-a2")
         _ended(box, "agent-a1", 1_000_000)
@@ -2500,7 +2507,7 @@ class TestUntiedRunsHoldButNeverClear:
         self._review(box)
         _agent(box, prompt=f"Review {other}. " + NAMED, text=CONTRA)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_an_untied_clean_neither_clears_nor_counts_as_the_review(self, box):
         other = self._other(box)
@@ -2510,7 +2517,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a1", 1_000_000)
         _ended(box, "agent-a2", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         _clear_agents(box)
         _agent(box, prompt=untied, text=CLEAN_X)
         done = _srun(box, _body_file(box, "What.\n"))
@@ -2538,7 +2545,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a3", 1_000_002)
         _ended(box, "agent-a4", 1_000_003)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_an_untied_contradiction_replaces_an_older_tied_clean(self, box):
         other = self._other(box)
@@ -2547,7 +2554,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a1", 1_000_000)
         _ended(box, "agent-a2", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_an_untied_unverified_name_clears_only_on_a_tied_verdict(self, box):
         other = self._other(box)
@@ -2591,7 +2598,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-y", 1_000_000)
         _ended(box, "agent-x", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_that_branch_naming_hold_clears_on_a_newer_review_of_this_worktree(self, box):
         other = self._other(box)
@@ -2620,7 +2627,7 @@ class TestUntiedRunsHoldButNeverClear:
         self._review(box)
         _agent(box, branch="feat/third", prompt=prompt, text=CONTRA, name="agent-a1")
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         _clear_agents(box)
         self._review(box)
         _agent(
@@ -2654,7 +2661,7 @@ def test_a_clean_naming_this_worktree_through_dot_dot_keeps_a_contradiction(box)
     _ended(box, "agent-a1", 1_000_000)
     _ended(box, "agent-a2", 1_000_001)
     done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-    assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+    assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
     assert 'Contradicts: R-1 "the gate"' in done.stderr
 
 
@@ -2832,7 +2839,7 @@ class TestRemedyTexts:
     def test_the_departure_refusal_names_the_held_spec_and_the_path(self, box):
         _agent(box, prompt=NAMED, text=CONTRA)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert "(x-design.md)" in done.stderr and f"`{box.wt}` {FIRST}" in done.stderr
 
     def test_with_no_review_able_to_clear_it_only_the_owners_yes_is_offered(self, box):
@@ -2840,7 +2847,7 @@ class TestRemedyTexts:
         _git(box.main, "branch", "fix")
         _agent(box, branch="fix", prompt=NAMED, text=CONTRA)
         done = _srun(box, f"{_body_file(box, 'What.')} --head fix", cwd=box.main)
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         assert "run `genesis-architect` again" not in done.stderr
 
     def test_the_no_verdict_refusal_names_the_path(self, box):
