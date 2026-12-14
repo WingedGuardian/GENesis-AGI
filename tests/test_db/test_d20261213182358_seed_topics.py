@@ -354,3 +354,29 @@ def test_the_seed_pauses_after_each_batch_so_waiting_writers_get_the_lock(dbpath
     assert out["commits"] == 3
     assert len([d for d in pauses if d >= mig._PAUSE_S]) == 2  # after each mid-run commit
     assert mig._PAUSE_S > 0.1  # longer than the busy handler's longest retry sleep
+
+
+def test_verify_waits_for_a_model_name_concept_the_seed_left_to_the_reconciler(dbpath, monkeypatch):
+    """The seed leaves a concept spelled like a live model to the reconciler, and
+    verify() counts it too: False until a reconcile has made it a member."""
+    real = mig.topic_config.ensure_config_topics
+
+    async def reconcile():
+        async with aiosqlite.connect(dbpath) as db:
+            return await real(db)
+
+    asyncio.run(reconcile())  # model:claude is live before the seed reads its names
+    with _con(dbpath) as con:
+        _qualifying(con, "claude", "Claude")
+        con.commit()
+
+    async def boom(_db):
+        raise RuntimeError("configuration unreadable")
+
+    monkeypatch.setattr(mig.topic_config, "ensure_config_topics", boom)
+    out = mig.migrate()
+    assert out["left_for_configuration"] == 1 and out["topics_created"] == 0
+    assert "claude" not in _topics(dbpath)
+    assert mig.verify() is False
+    assert asyncio.run(reconcile())["concepts_attached"] == 1
+    assert mig.verify() is True

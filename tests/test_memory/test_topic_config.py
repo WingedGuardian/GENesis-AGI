@@ -410,3 +410,220 @@ async def test_the_start_step_never_raises_without_a_database(dbfile, caplog):
     with caplog.at_level(logging.WARNING, logger=topics_init.__name__):
         await topics_init.reconcile_config_topics()
     assert "not reconciled" in caplog.text
+
+
+# ── What cannot be read changes nothing it covers ───────────────────────────
+#
+# One invariant over every way a source or a ``names:`` value can be unreadable:
+# the rows the unreadable part owns (its topics, their names with every
+# attribute, their members) come out of a reconcile exactly as they went in, and
+# the sources that did read still reconcile.
+
+TWIN = "  twin:\n    ssh_host: peer-host\n    root: /srv/genesis\n    names: {names}\n"
+PEER_C = "  peer-c:\n    ssh_host: peer-host\n    root: /srv/genesis\n"
+LISTED = '["twin", "the far install"]'
+
+
+def _peers_yaml(names: str = LISTED, *, extra: bool = False) -> str:
+    return "peers:\n" + TWIN.format(names=names) + (PEER_C if extra else "")
+
+
+async def _owned(db, prefix: str) -> list[tuple]:
+    """Every row the configuration under ``prefix`` owns, attributes included."""
+    where = "substr(t.config_ref, 1, ?) = ?"
+    args = (len(prefix), prefix)
+    out: list[tuple] = []
+    for sql in (
+        f"SELECT t.* FROM topics t WHERE {where} ORDER BY t.id",
+        f"SELECT n.* FROM topic_names n JOIN topics t ON t.id = n.topic_id WHERE {where}"
+        " ORDER BY n.id",
+        f"SELECT m.* FROM topic_members m JOIN topics t ON t.id = m.topic_id WHERE {where}"
+        " ORDER BY m.id",
+    ):
+        out.append(tuple(await (await db.execute(sql, args)).fetchall()))
+    return out
+
+
+def _fake_repo(tmp_path, monkeypatch, data: bytes) -> None:
+    """Point load_peers' base file at ``data``."""
+    from genesis.session_awareness import handoff_send
+
+    root = tmp_path / "fake-repo"
+    (root / "config").mkdir(parents=True, exist_ok=True)
+    (root / "config" / "peers.yaml").write_bytes(data)
+    monkeypatch.setattr(handoff_send, "repo_root", lambda: root)
+
+
+def _raise(*_a, **_k):
+    raise RuntimeError("loader failed unexpectedly")
+
+
+def _break_peers_file_undecodable(ctx):
+    _fake_repo(ctx["tmp_path"], ctx["monkeypatch"], b"peers: {}\n# \xff\xfe\n")
+
+
+def _break_peers_file_yaml(ctx):
+    _fake_repo(ctx["tmp_path"], ctx["monkeypatch"], b"peers: [unclosed\n")
+
+
+def _break_peers_file_raises(ctx):
+    ctx["monkeypatch"].setattr(topic_config, "load_peers", _raise)
+
+
+def _break_peers_overlay_undecodable(ctx):
+    (ctx["user_dir"] / "peers.local.yaml").write_bytes(_peers_yaml().encode() + b"# \xff\n")
+
+
+def _break_peers_overlay_yaml(ctx):
+    ctx["overlay"]("peers.local.yaml", "peers: [unclosed\n")
+
+
+def _break_names_malformed(ctx):
+    ctx["overlay"]("peers.local.yaml", _peers_yaml('"twin"', extra=True))
+
+
+def _break_names_null(ctx):
+    ctx["overlay"]("peers.local.yaml", _peers_yaml("null", extra=True))
+
+
+def _break_roster_undecodable(ctx):
+    (ctx["user_dir"] / "cc_roster.local.yaml").write_bytes(MODEL_X.encode() + b"# \xff\n")
+
+
+def _break_roster_yaml(ctx):
+    ctx["overlay"]("cc_roster.local.yaml", "models: [unclosed\n")
+
+
+def _break_roster_raises(ctx):
+    ctx["monkeypatch"].setattr(topic_config, "load_roster", _raise)
+
+
+async def _bad_agent_row(db, peer_id_sql: str) -> None:
+    await db.execute(
+        "INSERT INTO peers (peer_id, epoch, same_owner, daily_allowance, active) "  # noqa: S608
+        f"VALUES ({peer_id_sql}, 'e1', 1, 10, 1)"
+    )
+    await db.commit()
+
+
+async def _break_agents_null(ctx):
+    await _bad_agent_row(ctx["db"], "NULL")
+
+
+async def _break_agents_undecodable(ctx):
+    await _bad_agent_row(ctx["db"], "CAST(x'ff61' AS TEXT)")
+
+
+async def _break_agents_blob(ctx):
+    await _bad_agent_row(ctx["db"], "x'6162'")
+
+
+# (owner prefix, whole source skipped?, how it is broken)
+UNREADABLE = {
+    "peers-file-undecodable": ("peer:", True, _break_peers_file_undecodable),
+    "peers-file-yaml-error": ("peer:", True, _break_peers_file_yaml),
+    "peers-file-raises": ("peer:", True, _break_peers_file_raises),
+    "peers-overlay-undecodable": ("peer:", True, _break_peers_overlay_undecodable),
+    "peers-overlay-yaml-error": ("peer:", True, _break_peers_overlay_yaml),
+    "peers-overlay-names-malformed": ("peer:twin", False, _break_names_malformed),
+    "peers-overlay-names-null": ("peer:twin", False, _break_names_null),
+    "roster-undecodable": ("model:", True, _break_roster_undecodable),
+    "roster-yaml-error": ("model:", True, _break_roster_yaml),
+    "roster-raises": ("model:", True, _break_roster_raises),
+    "agents-null-peer-id": ("agent:", True, _break_agents_null),
+    "agents-undecodable-peer-id": ("agent:", True, _break_agents_undecodable),
+    "agents-blob-peer-id": ("agent:", True, _break_agents_blob),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNREADABLE))
+async def test_what_cannot_be_read_keeps_its_rows_and_the_rest_reconciles(
+    db, overlay, tmp_path, monkeypatch, case
+):
+    prefix, whole_source, break_ = UNREADABLE[case]
+    overlay("peers.local.yaml", _peers_yaml())
+    overlay("cc_roster.local.yaml", MODEL_X)
+    await _agent(db, "peer-a")
+    await _concept(db, "c-x", "Model-X")
+    await topic_config.ensure_config_topics(db)
+    before = await _owned(db, prefix)
+    assert before[0] and before[1], "the baseline must own rows"
+
+    # Every source changes: a new peer, model, agent peer, and a concept to attach.
+    overlay("peers.local.yaml", _peers_yaml(extra=True))
+    overlay("cc_roster.local.yaml", MODEL_X + "  model-y:\n    model_id: model-y\n")
+    await _agent(db, "peer-b")
+    await _concept(db, "c-x2", "MODEL-X")
+    result = break_(
+        {
+            "db": db,
+            "overlay": overlay,
+            "tmp_path": tmp_path,
+            "monkeypatch": monkeypatch,
+            "user_dir": tmp_path / "user-config-isolated",
+        }
+    )
+    if result is not None:
+        await result
+
+    counts = await topic_config.ensure_config_topics(db)
+    assert await _owned(db, prefix) == before
+    assert counts.get("sources_skipped", 0) == (1 if whole_source else 0)
+    live = await _live(db)
+    added = {"peer:": "peer:peer-c", "model:": "model:model-y", "agent:": "agent:peer-b"}
+    for source, ref in added.items():
+        if whole_source and source == prefix:
+            assert ref not in live
+        else:
+            assert ref in live, f"{source} must still reconcile"
+    assert not db.in_transaction
+
+
+async def test_an_incomplete_entry_keeps_its_own_name_config_protected(db, overlay):
+    overlay("peers.local.yaml", _peers_yaml())
+    await topic_config.ensure_config_topics(db)
+    topic_id = (await _live(db))["peer:twin"]
+    assert (await _names(db, topic_id))["twin"] == ("config", 0, "config")
+    overlay("peers.local.yaml", _peers_yaml('"twin"'))  # not a list: unreadable
+    counts = await topic_config.ensure_config_topics(db)
+    assert (await _names(db, topic_id))["twin"] == ("config", 0, "config")
+    assert not counts.get("names_updated")
+
+
+async def test_a_null_names_value_keeps_the_listed_names(db, overlay, caplog):
+    overlay("peers.local.yaml", _peers_yaml())
+    await topic_config.ensure_config_topics(db)
+    topic_id = (await _live(db))["peer:twin"]
+    before = await _names(db, topic_id)
+    overlay("peers.local.yaml", _peers_yaml("null"))
+    with caplog.at_level(logging.WARNING, logger=topic_config.__name__):
+        counts = await topic_config.ensure_config_topics(db)
+    assert await _names(db, topic_id) == before
+    assert not counts.get("names_retired")
+    assert "names" in caplog.text
+
+
+async def test_an_absent_names_key_means_no_listed_names(db, overlay):
+    overlay("peers.local.yaml", _peers_yaml())
+    await topic_config.ensure_config_topics(db)
+    topic_id = (await _live(db))["peer:twin"]
+    overlay(
+        "peers.local.yaml", "peers:\n  twin:\n    ssh_host: peer-host\n    root: /srv/genesis\n"
+    )
+    await topic_config.ensure_config_topics(db)
+    assert await _names(db, topic_id) == {"twin": ("config", 0, None)}
+
+
+async def test_an_unreadable_roster_attaches_nothing_new(db, overlay):
+    overlay("cc_roster.local.yaml", MODEL_X)
+    await topic_config.ensure_config_topics(db)
+    topic_id = (await _live(db))["model:model-x"]
+    await _concept(db, "c-x", "Model-X")
+    overlay("cc_roster.local.yaml", "models: [unclosed\n")
+    counts = await topic_config.ensure_config_topics(db)
+    assert await _member_topic(db, "c-x") is None
+    assert counts["concepts_attached"] == 0
+    assert (await _live(db))["model:model-x"] == topic_id  # its topic stays
+    overlay("cc_roster.local.yaml", MODEL_X)
+    await topic_config.ensure_config_topics(db)
+    assert await _member_topic(db, "c-x") == topic_id

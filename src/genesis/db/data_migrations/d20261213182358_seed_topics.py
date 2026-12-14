@@ -16,7 +16,9 @@ topics that share the stored name, two senses of it. A name that is only digits
 once normalised (``#1379``) is skipped and counted (AM-7). A concept spelled like
 a configured model's name is left to the configuration reconciler, which this
 seed runs first (``memory/topic_config``) and which attaches it to that model's
-topic (AM-5); a failed reconcile is logged and the seed goes on.
+topic (AM-5); a failed reconcile is logged and the seed goes on. ``verify()``
+counts those concepts too, so until a reconcile has attached them the seed does
+not verify, and the runner replays it (idempotently) on later starts.
 
 Concepts that qualify after the seed get topics from the drafting job (PR 7),
 not from here. Reads first, then writes on its own connection, committing every
@@ -36,9 +38,9 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
-from pathlib import Path
 
 from genesis.db.connection import MIGRATION_BUSY_TIMEOUT_MS
+from genesis.db.integrity import ro_uri
 from genesis.env import genesis_db_path
 from genesis.memory import topic_config
 from genesis.memory.topic_names import normalize
@@ -121,6 +123,19 @@ def _plan(con: sqlite3.Connection, cutoff: str) -> tuple[list[list[tuple]], Coun
     return list(groups.values()), counts
 
 
+def _qualified(con: sqlite3.Connection, cutoff: str) -> list[str]:
+    """Every entity that qualifies by ``cutoff`` and has a name: what ``verify()`` checks.
+
+    Unlike :func:`_plan`, this keeps the concepts left to the configuration
+    reconciler: the seed is done only once they are members too.
+    """
+    return [
+        entity_id
+        for entity_id, name, _type in con.execute(_QUALIFIED, {"cutoff": cutoff})
+        if normalize(name)
+    ]
+
+
 def _held(con: sqlite3.Connection) -> set[str]:
     """Entities with a live member row: what ``idx_topic_members_live`` refuses to add again."""
     return {
@@ -136,11 +151,6 @@ def _live_members(con: sqlite3.Connection) -> dict[str, str]:
             " WHERE m.retired_at IS NULL AND t.retired_at IS NULL"
         )
     )
-
-
-def _ro_uri(path: str | Path) -> str:
-    """A read-only file URI with the path encoded (a `#` or `?` must not open another file)."""
-    return Path(path).resolve().as_uri() + "?mode=ro"
 
 
 async def _amigrate(path: str) -> dict:
@@ -161,7 +171,7 @@ async def _amigrate(path: str) -> dict:
             if db.in_transaction:  # never commit the reconciler's half-done writes
                 await db.rollback()
 
-        with closing(sqlite3.connect(_ro_uri(path), uri=True)) as ro:
+        with closing(sqlite3.connect(ro_uri(path), uri=True)) as ro:
             groups, counts = _plan(ro, cutoff)
             held = _held(ro)
             members = _live_members(ro)
@@ -229,16 +239,23 @@ def migrate() -> dict:
 def verify() -> bool:
     """Done when every entity that qualified by the seed's cutoff is a live member.
 
+    That includes a concept spelled like a configured model's name, which the
+    seed leaves to the configuration reconciler: while no reconcile has attached
+    it (a reconcile that fails, or a roster that cannot be read), this returns
+    False, the runner marks the seed failed, and it is replayed (idempotently,
+    writing nothing it already wrote) on the next start until the reconciler has
+    attached it. Digits-only names are skipped by the seed and not counted.
+
     The cutoff is read from state: this migration's ledger ``started_at``, set
     when the runner claimed it, which is before ``migrate()`` took its own. So a
     concept the live server makes qualify later never fails the check. With no
     ledger row (never claimed), the cutoff is now.
     """
-    with closing(sqlite3.connect(_ro_uri(genesis_db_path()), uri=True)) as con:
+    with closing(sqlite3.connect(ro_uri(genesis_db_path()), uri=True)) as con:
         row = con.execute(
             "SELECT started_at FROM data_migrations WHERE id = ?", (MIGRATION_ID,)
         ).fetchone()
         cutoff = row[0] if row and row[0] else datetime.now(UTC).isoformat()
-        groups, _ = _plan(con, cutoff)
+        qualified = _qualified(con, cutoff)
         members = _live_members(con)
-    return all(entity_id in members for group in groups for entity_id, _n, _t in group)
+    return all(entity_id in members for entity_id in qualified)

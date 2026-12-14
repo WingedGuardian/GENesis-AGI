@@ -18,16 +18,19 @@ entry itself when read (PR 2), so it cannot go stale. Idempotent: a run that
 finds everything current writes nothing. A removed entry retires its topic, and
 an entry added back restores that same topic (its id, so its handle, survives).
 
-What cannot be read changes nothing it covers: an unreadable source is skipped
-for the run, additions and retirements both, so an unreadable overlay never
-reads as "nothing configured"; a ``names:`` value that is not a list of strings
-leaves that peer's listed names as they are; an entry whose write fails is
-logged and skipped, and the rest of the run goes on. An entry whose own name
+What cannot be read changes nothing it covers: an unreadable source (any error
+its loader raises) is skipped for the run, additions, retirements and
+attachments all, so an unreadable overlay never reads as "nothing configured"
+and the other sources still reconcile; a ``names:`` value that is not a list of
+strings (``null`` included; leave the key out for none) leaves that peer's
+listed names, and its own name's attributes, as they are; an entry whose write
+fails is logged and skipped, and the rest of the run goes on. An entry whose own name
 normalises to nothing (``2026``, ``!!``) gets no topic (AM-7).
 
 A concept entity whose normalised name equals a configured model's name joins
-that model's topic unless it is already a live member elsewhere (AM-5). Peer and
-agent-peer names, and ``names:`` phrases, attach nothing.
+that model's topic unless it is already a live member elsewhere (AM-5); a run
+whose roster is unreadable attaches nothing. Peer and agent-peer names, and
+``names:`` phrases, attach nothing.
 
 One run is one transaction on a connection the caller owns: the files are read
 first, then ``BEGIN IMMEDIATE``, every database read, every write, one commit;
@@ -94,24 +97,35 @@ def _entry(display: str, listed: list[str] | None = None) -> Entry | None:
     return Entry(display, names, listed is not None)
 
 
+# Each source is read at its own boundary: its loader's expected error first,
+# then any other one (a decode error, a bad row), so one unreadable source is
+# skipped for the run and never stops the other two.
+
+
 def _peers() -> Wanted | None:
     try:
-        peers = load_peers()
+        return _peer_entries(load_peers())
     except PeerError as exc:
         logger.warning("configuration topics: peers skipped this run: %s", exc)
-        return None
+    except Exception:
+        logger.warning("configuration topics: peers skipped this run", exc_info=True)
+    return None
+
+
+def _peer_entries(peers: dict[str, dict]) -> Wanted:
     wanted: Wanted = {}
     for name, settings in peers.items():
-        listed = settings.get("names")
-        if listed is None:
-            listed = []
-        elif not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
-            logger.warning(
-                "peer %r: `names` must be a list of strings; its listed names are left as "
-                "they are this run",
-                name,
-            )
-            listed = None
+        if "names" not in settings:  # only an absent key means no listed names
+            listed: list[str] | None = []
+        else:
+            listed = settings["names"]
+            if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
+                logger.warning(
+                    "peer %r: `names` must be a list of strings (write [] or leave the key "
+                    "out for none); its listed names are left as they are this run",
+                    name,
+                )
+                listed = None
         entry = _entry(name, listed)
         if entry is not None:
             wanted[f"peer:{name}"] = entry
@@ -120,10 +134,15 @@ def _peers() -> Wanted | None:
 
 def _models() -> Wanted | None:
     try:
-        models = load_roster(strict=True).get("models")
+        return _model_entries(load_roster(strict=True).get("models"))
     except RosterError as exc:
         logger.warning("configuration topics: roster models skipped this run: %s", exc)
-        return None
+    except Exception:
+        logger.warning("configuration topics: roster models skipped this run", exc_info=True)
+    return None
+
+
+def _model_entries(models: object) -> Wanted | None:
     if not isinstance(models, dict):
         logger.warning("configuration topics: roster `models` is not a mapping; skipped")
         return None
@@ -140,15 +159,17 @@ def _models() -> Wanted | None:
 async def _agents(db: aiosqlite.Connection) -> Wanted | None:
     try:
         rows = await (await db.execute("SELECT peer_id FROM peers WHERE active = 1")).fetchall()
+        wanted: Wanted = {}
+        for (peer_id,) in rows:
+            entry = _entry(peer_id)  # a NULL or non-text peer_id raises here
+            if entry is not None:
+                wanted[f"agent:{peer_id}"] = entry
+        return wanted
     except sqlite3.Error as exc:
         logger.warning("configuration topics: agent peers skipped this run: %s", exc)
-        return None
-    wanted: Wanted = {}
-    for (peer_id,) in rows:
-        entry = _entry(peer_id)
-        if entry is not None:
-            wanted[f"agent:{peer_id}"] = entry
-    return wanted
+    except Exception:
+        logger.warning("configuration topics: agent peers skipped this run", exc_info=True)
+    return None
 
 
 async def _candidates(db: aiosqlite.Connection, names: set[str]) -> list[tuple[str, str]]:
@@ -200,7 +221,9 @@ async def _ensure_entry(
     for name, set_by in entry.names.items():
         if name in have:
             row = have[name]
-            if row.set_by != set_by or (set_by == "config" and row.generic):
+            # An incomplete entry knows only its own name, not whether it is
+            # listed, so it leaves the stored attributes as they are.
+            if entry.complete and (row.set_by != set_by or (set_by == "config" and row.generic)):
                 counts["names_updated"] += await topics.set_config_name_generic_by(
                     db, row.id, set_by, _commit=False
                 )
@@ -262,11 +285,9 @@ async def _reconcile(db: aiosqlite.Connection, sources: dict[str, Wanted | None]
             )
         ).fetchall()
     )
+    # Attachment candidates come from a roster read this run only: an unreadable
+    # roster keeps its topics and their members, and attaches nothing.
     model_names = {ref: set(e.names) for ref, e in wanted.items() if ref.startswith("model:")}
-    if "model:" not in read:  # roster unreadable: its topics stay, and so does attaching to them
-        for ref, topic_id in live.items():
-            if ref.startswith("model:"):
-                model_names[ref] = set(have.get(topic_id, ()))
     candidates = await _candidates(db, {n for names in model_names.values() for n in names})
 
     # Writes.
