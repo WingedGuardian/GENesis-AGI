@@ -1159,6 +1159,46 @@ def test_restrictive_fallback_migrates_legacy_profile_preserving_restrictiveness
     )
 
 
+def test_restrictive_fallback_keeps_unresolved_profile_restriction(tmp_path, monkeypatch):
+    """Fallback must not erase an unresolved legacy profile needed by same_or_excluded."""
+    from genesis.routing import config as C
+
+    monkeypatch.setattr(C, "_RENAMED_PROFILES", {"old-profile": "catalog-only-profile"})
+    monkeypatch.setattr(C, "_base_model_profiles", lambda _base: {"other-profile"})
+    base = textwrap.dedent(
+        """
+        providers:
+          glm:
+            type: zenmux
+            model: z-ai/glm-5.3
+            free: false
+            profile: other-profile
+        call_sites:
+          31_outcome_classification:
+            description: test site
+            chain: [glm]
+        """
+    ).strip()
+    cfg = _write(
+        tmp_path,
+        base,
+        """
+        retry:
+          default:
+            max_total_s: -5
+        providers:
+          glm:
+            profile: old-profile
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert "glm" not in config.providers, (
+        "an unresolved legacy profile alias must remain intact so same_or_excluded disables the provider"
+    )
+
+
 def test_update_call_site_in_yaml_repairs_malformed_chain_under_legacy_id(
     tmp_path, monkeypatch
 ):

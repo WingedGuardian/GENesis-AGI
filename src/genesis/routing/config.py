@@ -429,7 +429,9 @@ def _base_model_profiles(base_raw: dict) -> set[str]:
     return profiles
 
 
-def _migrate_renamed_profiles(result: dict, base_profiles: set[str]) -> None:
+def _migrate_renamed_profiles(
+    result: dict, base_profiles: set[str], *, drop_unknown: bool = True
+) -> None:
     """Rewrite legacy profile names in an overlay's provider ``profile`` fields.
 
     Walks `_RENAMED_PROFILES` and renames profile references in provider
@@ -462,12 +464,13 @@ def _migrate_renamed_profiles(result: dict, base_profiles: set[str]) -> None:
             if not isinstance(entry, dict) or entry.get("profile") != legacy:
                 continue
             if current not in base_profiles:
-                logger.warning(
-                    "Local overlay profile '%s' migrates to '%s', which is not a "
-                    "current model profile — dropping the profile reference",
-                    legacy, current,
-                )
-                del entry["profile"]
+                if drop_unknown:
+                    logger.warning(
+                        "Local overlay profile '%s' migrates to '%s', which is not a "
+                        "current model profile — dropping the profile reference",
+                        legacy, current,
+                    )
+                    del entry["profile"]
                 continue
             entry["profile"] = current
             logger.info(
@@ -918,7 +921,9 @@ def _restrict_base(base_raw: dict, local_raw: object) -> tuple[dict, list[str]]:
         # settles them (the replacement wins), not by applying both.
         migrated = {"providers": copy.deepcopy(local_providers)}
         _migrate_renamed_providers(migrated, known)
-        _migrate_renamed_profiles(migrated, _base_model_profiles(base_raw))
+        _migrate_renamed_profiles(
+            migrated, _base_model_profiles(base_raw), drop_unknown=False
+        )
         _restrict_providers(base_providers, migrated["providers"], kept)
 
     base_sites = fallback.get("call_sites")
