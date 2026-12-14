@@ -224,6 +224,69 @@ async def test_query_sharing_no_distinctive_token_is_embedded(wire_provider, val
     assert wire == [query]
 
 
+_RUNLESS_VALUES = [
+    "!!!@@@###",  # symbols
+    "\U0001f511\U0001f512\U0001f5dd",  # emoji
+    "________",  # underscores
+    "\u0301\u0302\u0303",  # combining marks only
+    "--- ---",  # punctuation with a space
+    "\u3164\u3164\u2800\u2800",  # fillers only
+]
+
+
+@pytest.mark.parametrize("value", _RUNLESS_VALUES)
+async def test_value_with_no_letter_or_digit_run_is_still_withheld(wire_provider, value):
+    """The matcher is total: a stored value with no letter or digit run is
+    matched as a whole, normalised the way runs are."""
+    provider, wire = wire_provider
+    async with aiosqlite.connect(":memory:") as db:
+        await create_all_tables(db)
+        await _credential(db, value=value)
+        for query in (value, f"find notes about {value} in the vault"):
+            with pytest.raises(QueryEmbeddingWithheld, match="stored_credential"):
+                await embed_recall_query(provider, query, db=db)
+        assert await embed_recall_query(provider, _CLEAN_QUERY, db=db) == _VECTOR
+    assert wire == [_CLEAN_QUERY]
+
+
+@pytest.mark.parametrize(
+    ("value", "query"),
+    [
+        # Whitespace inserted between the characters.
+        ("#$%^&*!@", "find # $ % ^ & * ! @ now"),
+        # JSON escaping: a surrogate pair for each emoji, and \" and \\.
+        ("\U0001f511\U0001f512", "find " + json.dumps({"key": "\U0001f511\U0001f512"})),
+        ('!"@\\#', "find " + json.dumps({"key": '!"@\\#'})),
+        # Percent-encoded UTF-8.
+        ("\U0001f511\U0001f512", "find %F0%9F%94%91%F0%9F%94%92 now"),
+        # A mark-only value right after a letter it would compose with.
+        ("\u0301\u0302", "find e\u0301\u0302 now"),
+        ("\u0301\u0302", "find cafe\u0301\u0302 now"),
+        # Fillers fold to one character on both sides.
+        ("\u3164\u3164", "find \uffa0\uffa0 now"),
+    ],
+)
+async def test_runless_value_spelled_differently_is_still_withheld(wire_provider, value, query):
+    provider, wire = wire_provider
+    async with aiosqlite.connect(":memory:") as db:
+        await create_all_tables(db)
+        await _credential(db, value=value)
+        with pytest.raises(QueryEmbeddingWithheld, match="stored_credential"):
+            await embed_recall_query(provider, query, db=db)
+    assert wire == []
+
+
+def test_exact_form_collapses_whitespace():
+    collapsed, _spaceless = query_embedding._exact_forms("!!  @@\t##")[0]
+    assert collapsed == "!! @@ ##"
+
+
+@pytest.mark.parametrize("value", [*_RUNLESS_VALUES, _FIXTURE_VALUE, "ivy", "x", " - "])
+def test_every_value_with_content_yields_a_needle(value):
+    needles = query_embedding._needles({value})
+    assert needles.tokens or needles.windows or needles.sequences or needles.exact
+
+
 _KEY = "hq7mWk3pLz"
 
 

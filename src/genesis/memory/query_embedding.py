@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
 import aiosqlite
 
@@ -215,14 +216,47 @@ _ESCAPE = re.compile(r"\\+(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2}|[!-
 _NESTED_ESCAPE = re.compile(r"\\+(?=[ux][0-9A-Fa-f])")
 
 
-def _runs(text: str) -> list[str]:
+def _fold(text: str) -> str:
     # Decompose first, so a mark is dropped before it can compose with its letter.
     bare = "".join(
         ch
         for ch in unicodedata.normalize("NFD", text)
         if ch not in _FILLERS and unicodedata.category(ch) not in _DROPPED_CATEGORIES
     )
-    return _RUN.findall(unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", bare).casefold()))
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", bare).casefold())
+
+
+def _runs(text: str) -> list[str]:
+    return _RUN.findall(_fold(text))
+
+
+def _exact_forms(text: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    """How a value with no letter or digit run, and a query, are compared
+    whole: *text* folded as runs are, and lightly folded (NFKD and case
+    folding, which keeps marks and fillers decomposed, so a mark is never
+    composed into the letter before it), each as (whitespace collapsed,
+    whitespace removed)."""
+    light = unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", text).casefold())
+    return tuple((" ".join(base.split()), "".join(base.split())) for base in (_fold(text), light))
+
+
+_JSON_SURROGATE_PAIR = re.compile(r"\\u(d[89ab][0-9a-f]{2})\\u(d[c-f][0-9a-f]{2})", re.IGNORECASE)
+_JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|([\"\\/]))")
+
+
+def _exact_views(text: str) -> set[str]:
+    """The query views, plus JSON string escapes (surrogate pairs, \\" and
+    \\\\) and percent-encoded UTF-8 decoded, in either order. For exact
+    needles only, so the run matcher is unchanged."""
+
+    def json_decoded(value: str) -> str:
+        value = _JSON_SURROGATE_PAIR.sub(
+            lambda m: chr(0x10000 + ((int(m[1], 16) - 0xD800) << 10) + int(m[2], 16) - 0xDC00), value,
+        )
+        return _JSON_ESCAPE.sub(lambda m: m[2] or chr(int(m[1], 16)), value)
+
+    decoded = {json_decoded(text), unquote(text), unquote(json_decoded(text)), json_decoded(unquote(text))}
+    return _query_views(text) | decoded
 
 
 def _distinctive(text: str) -> bool:
@@ -251,7 +285,7 @@ def _joined_keys(value: str) -> set[str]:
     #   3907", "2fa 4821 3907", "4821 3907 exp1", "4821 3907 12/27", "key1 Zq7m
     #   Wk3p"): that run joins the group, and every sub-join is not a needle.
     # - a key whose groups span a "." between runs ("ab1 c2.d3 e4" queried as
-    #   "ab1c2d3e4"): a group ends at such a dot, since grouping across dotted
+    #   "ab1c2d3e4"): a group ends at such a dot, since grouping across dotted  # pragma: allowlist secret
     #   numbers (addresses, versions) withheld 15 more of 7,931 real recall
     #   queries; such a key is caught only as a whole chunk or written whole.
     keys = {"".join(runs) for runs in map(_runs, value.split()) if len(runs) > 1}
@@ -271,14 +305,19 @@ def _joined_keys(value: str) -> set[str]:
 class _Needles:
     tokens: frozenset[str]
     windows: frozenset[str]
-    # Values with no distinctive string, matched as consecutive whole runs.
+    # Every value's runs, matched as consecutive whole runs.
     sequences: tuple[str, ...]
+    # Values with no letter or digit run, matched whole: (base, collapsed,
+    # spaceless) from _exact_forms, base 0 for the fold and 1 for the light
+    # fold, used only when the fold is empty.
+    exact: frozenset[tuple[int, str, str]] = frozenset()
 
 
 def _needles(values: set[str]) -> _Needles:
     tokens: set[str] = set()
     windows: set[str] = set()
     sequences: set[str] = set()
+    exact: set[tuple[int, str, str]] = set()
     # Compare each value as stored and in canonical form, since canonical_text
     # decodes escapes the value may itself spell.
     for form in {form for value in values for form in (value, canonical_text(value))}:
@@ -291,7 +330,17 @@ def _needles(values: set[str]) -> _Needles:
                 windows.update(key[i : i + _WINDOW] for i in range(len(key) - _WINDOW + 1))
         if runs:
             sequences.add(f" {' '.join(runs)} ")
-    return _Needles(frozenset(tokens), frozenset(windows), tuple(sequences))
+        elif form.strip():
+            # The matcher is total: a value of only symbols, marks or fillers
+            # is matched whole rather than not at all.
+            folded, light = _exact_forms(form)
+            if folded[1]:
+                exact.add((0, *folded))
+            elif light[1]:
+                exact.add((1, *light))
+            else:
+                raise QueryEmbeddingWithheld("credential_snapshot_unavailable")
+    return _Needles(frozenset(tokens), frozenset(windows), tuple(sequences), frozenset(exact))
 
 
 def _query_views(text: str) -> set[str]:
@@ -315,6 +364,14 @@ def _contains_value(text: str, needles: _Needles) -> bool:
         if needles.sequences:
             spaced = f" {' '.join(runs)} "
             if any(sequence in spaced for sequence in needles.sequences):
+                return True
+    if needles.exact:
+        for view in _exact_views(text):
+            forms = _exact_forms(view)
+            if any(
+                collapsed in forms[base][0] or spaceless in forms[base][1]
+                for base, collapsed, spaceless in needles.exact
+            ):
                 return True
     return False
 
