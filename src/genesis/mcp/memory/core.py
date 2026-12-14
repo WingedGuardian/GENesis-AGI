@@ -106,8 +106,9 @@ async def memory_recall(
         mode: "auto" (default) = standard + drift fallback; "standard" =
             hybrid only; "drift" = drift retrieval directly, which ignores
             wing/room filters.
-        time_range: Date range as "YYYY-MM-DD/YYYY-MM-DD"; boosts temporally
-            matching memories. Temporal language is also auto-detected.
+        time_range: Date range as "YYYY-MM-DD/YYYY-MM-DD"; hard filter to
+            memories with an event in range (knowledge-base and no-event
+            memories excluded). Temporal language is also auto-detected.
         include_subsystem: False (default) excludes automated-subsystem writes;
             True returns everything; a list (e.g. ["ego"]) adds the named
             subsystems to user content. Mutually exclusive with only_subsystem.
@@ -194,6 +195,13 @@ async def memory_recall(
         except Exception:
             logger.warning("time_range event query failed", exc_info=True)
 
+    # Over-fetch when a range will gate the results (PR #5614 review): the
+    # gate below can discard every top-`limit` hit, so recalling only
+    # `limit` rows would never consider an in-window memory ranked below
+    # it. Fetch the same 3x pool the event boost uses, gate, then truncate
+    # back to `limit` after the gate (and the KB floor).
+    recall_limit = limit * 3 if time_range_bounds else limit
+
     # MEM-003: collect the recall_fired event id the retriever emits (standard /
     # auto_drift paths) so the single event is enriched below instead of a second
     # one being emitted. Drift mode calls drift_recall (no emit) → stays empty.
@@ -209,7 +217,7 @@ async def memory_recall(
             qdrant_client=memory_mod._qdrant,
             embedding_provider=memory_mod._retriever._embeddings,
             source=source,
-            limit=limit,
+            limit=recall_limit,
             min_activation=min_activation,
             include_subsystem=include_subsystem,
             only_subsystem=only_subsystem,
@@ -219,7 +227,7 @@ async def memory_recall(
         results = await memory_mod._retriever.recall(
             query,
             source=source,
-            limit=limit,
+            limit=recall_limit,
             min_activation=min_activation,
             wing=wing,
             room=room,
@@ -248,7 +256,7 @@ async def memory_recall(
                     qdrant_client=memory_mod._qdrant,
                     embedding_provider=memory_mod._retriever._embeddings,
                     source=source,
-                    limit=limit,
+                    limit=recall_limit,
                     min_activation=min_activation,
                     include_subsystem=include_subsystem,
                     only_subsystem=only_subsystem,
@@ -356,6 +364,11 @@ async def memory_recall(
             score_of=lambda r: r.score,
             is_kb=lambda r: is_external(r.collection),
         )
+
+    # Restore the caller's limit after the time-range over-fetch + gate
+    # above, preserving rank order.
+    if time_range_bounds:
+        results = results[:limit]
 
     # MCP-layer instrumentation: exactly ONE recall_fired per logical recall
     # (MEM-003). The standard / auto_drift paths already emitted one inside

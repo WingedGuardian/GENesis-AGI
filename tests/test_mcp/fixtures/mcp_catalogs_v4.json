@@ -3962,7 +3962,7 @@
               }
             ],
             "default": null,
-            "description": "Date range as \"YYYY-MM-DD/YYYY-MM-DD\"; boosts temporally\nmatching memories. Temporal language is also auto-detected."
+            "description": "Date range as \"YYYY-MM-DD/YYYY-MM-DD\"; hard filter to\nmemories with an event in range (knowledge-base and no-event\nmemories excluded). Temporal language is also auto-detected."
           },
           "include_subsystem": {
             "anyOf": [
