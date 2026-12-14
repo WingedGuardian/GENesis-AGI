@@ -94,7 +94,7 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 6a96fe673 2026-11-28
+verified: 65cb19e23 2026-12-10
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
@@ -280,14 +280,46 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
-  Only `reference_ops` reads the secret row: `compose_body` puts the value and
-  the description back for `reference_lookup` (behind its audit log),
+  `reference_ops` reads the secret row for disclosure. `compose_body` puts the
+  value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and
   `resolve_value` the value alone. When a unit was repointed after its row was
   read, they re-read the unit's current body, value and description with one
   statement (`knowledge_crud.get_reference_pair`), so a body never comes back
-  beside another write's secret. A credential is therefore found by its
-  name and tags only; the dashboard list shows the description placeholder. Identifier kinds (url, network,
+  beside another write's secret. Each hybrid, proactive, DRIFT or MCP recall
+  request decides once (`query_embedding.prepare_recall_query`) what of its
+  query may leave the box: it checks the query against a committed credential
+  snapshot and scrubs it. The embedding cache and backend, the reranker, and
+  corrective grading and web search receive only that decision's text, and each
+  skips its call when the query is withheld; recall then uses local keyword
+  retrieval. The `recall_fired` eval event stores only that outbound text (a
+  withheld query stores `query_withheld` and no text), and the J-9 relevance
+  judge decides again on every stored query before sending it. A stored value
+  is matched by its key-like strings: runs of 6+ characters mixing letters and
+  digits or of 8+ digits, plus joins of its runs: within one chunk, and across
+  consecutive runs that each hold a digit (a key, PIN, phone, card or IBAN
+  written with separators; a label word ends the group however it is
+  attached, so `pin:4821 3907` gives `48213907`). Not matched: digits split
+  by a word (`PIN 1234 and 5678` queried as `12345678`; joining all of a
+  value's digit runs withheld 12 more of 7,923 real recall queries, measured
+  2026-12-13), and a key queried without an adjacent run that holds a digit
+  (`v2 4821 3907`, `2fa 4821 3907`, `4821 3907 exp1`, `4821 3907 12/27`,
+  `key1 Zq7m Wk3p`), since that run joins the group and sub-joins are not
+  needles; and a key whose groups span a `.` between runs (`ab1 c2.d3 e4`
+  queried as `ab1c2d3e4`), since a group ends at such a dot (grouping across
+  dotted numbers withheld 15 more of 7,931 real queries); it is caught only as
+  a whole chunk or written whole. These are found anywhere in the query's letters and digits, so
+  quoting, escaping, separators and joined literals do not hide them; a long
+  one also matches by any 12-character slice. Every value also matches as all
+  its runs in order; a value of plain words matches only that way, so part of
+  it is not caught. Old-format bodies ignore the formatters' own Tags and Captured
+  lines. Not decoded: base64, hex, octal and `\N{}` escapes, percent-encoded
+  non-ASCII, and look-alike characters from other scripts. The lookup index
+  contains normalized classification keys and unit IDs. Each decision
+  reads the named database through its own read-only connection. The ambient
+  worker also opens its DRIFT database with a quoted read-only URI. An
+  unavailable check uses keyword retrieval. A credential is found by its name and tags only. The dashboard
+  list shows the description placeholder. Identifier kinds (url, network,
   account, fact) keep their value in the body, because it is what their lookups
   search for. NOT covered yet: the episodic memory the extraction job stores
   for the same conversation text, which still carries an auto-captured value.

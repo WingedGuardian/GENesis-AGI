@@ -1433,6 +1433,10 @@ _KNOWN_SIGILS = (
     # git_push_guard: `floor-accept=<id>[,<id>]`, the owner's yes for named floor
     # findings. Read through trailing_sigil_ids; the bare token waives nothing.
     "floor-accept",
+    # git_push_guard: `cli-review=<file>`, a CLI reviewer's evidence file at the
+    # exact head stands in for Codex on the owner's yes in conversation. Read
+    # through trailing_sigil_value; refused when dispatched; logged.
+    "cli-review",
 )
 
 
@@ -1551,6 +1555,26 @@ def trailing_sigil_ids(seg: str, sigil: str) -> tuple[frozenset[int], bool]:
     if match is None:
         return frozenset(), True
     return frozenset(int(i) for i in match.group(1).split(",")), False
+
+
+def trailing_sigil_value(seg: str, sigil: str, value_re: str) -> tuple[str | None, bool]:
+    """``(value, malformed)`` from a genuine trailing ``# <sigil>=<value>``.
+
+    Same comment-position rules as :func:`trailing_sigil_ids`. ``value`` is set
+    only when the token is exactly ``<sigil>=`` plus a value ``value_re`` matches
+    in full; a bare sigil, ``sigil:``, a quoted or otherwise bad value yields
+    ``(None, True)``. A segment without the sigil yields ``(None, False)``.
+    """
+    token: list[str] = []
+    if not (
+        _override_scan(seg, sigil, strict=False)
+        and _override_scan(seg, sigil, strict=True, found=token)
+    ):
+        return None, False
+    match = re.fullmatch(re.escape(sigil) + "=(" + value_re + ")", token[0])
+    if match is None:
+        return None, True
+    return match.group(1), False
 
 
 def _ansi_c_spans(text: str, _locale: list[int] | None = None) -> list[tuple[int, int, str, bool]]:

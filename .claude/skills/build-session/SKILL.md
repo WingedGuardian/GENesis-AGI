@@ -2270,7 +2270,8 @@ python scripts/check_frozen_clock.py
 ```
 
 Do NOT run the full pytest suite locally (it is banned, and the concurrent-test
-guard blocks a second run anyway) — CI's `test` job is the blocking one.
+guard blocks a second run anyway) — CI's required `test` check, the aggregate of
+the `test-shard` jobs, is the blocking one.
 
 **Detecting a running pytest: match argv STRUCTURE, never a substring.** Any
 check that greps command lines for `pytest` matches ITS OWN command line —
