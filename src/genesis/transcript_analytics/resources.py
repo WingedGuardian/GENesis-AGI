@@ -15,6 +15,7 @@ from pathlib import Path
 from .config import Config
 
 _CHILD = "GENESIS_TRANSCRIPT_RESOURCE_CHILD"
+_SPILL = "GENESIS_TRANSCRIPT_SPILL_DIR"
 _READY = "GENESIS_TRANSCRIPT_RESOURCE_READY_FD"
 _START_TIMEOUT = 30
 
@@ -80,42 +81,68 @@ def _launch(argv, ram, cpu, lease):
     from genesis.hostmetrics import run
     from genesis.hostmetrics.jobs import systemd_env
 
-    unit = run.unit_name("transcript-analytics", os.urandom(16).hex())
+    from . import spill
+
+    token = os.urandom(16).hex()
+    unit = run.unit_name("transcript-analytics", token)
     quota = _cpu_quota(cpu)
     props = [f"MemoryMax={ram}", "MemorySwapMax=0", f"CPUQuota={quota}%", "RuntimeMaxSec=1h"]
     if float(quota) < 1:
         # A 1s period represents these small caps without rounding the quota up to 1ms.
         props.append("CPUQuotaPeriodSec=1s")
-    ready_read, ready_write = os.pipe()
-    owned = run.OwnedProcess()
-    code = 69
+    # The run's spill folder, created locked; the lock fd goes to the scope, so
+    # the folder stays held while any process of the run lives.
     try:
-        with owned:
-            command = run.scope_argv(unit, props, None, sys.executable, "-m", __name__, *argv)
-            owned.check_cancelled()
-            owned.start_scoped(
-                command, unit,
-                pass_fds=(ready_write,),
-                start_new_session=True,
-                env={**systemd_env(), _CHILD: f"{ram},{quota}", _READY: str(ready_write)},
-            )
-            os.close(ready_write)
-            ready_write = -1
-            if not _await_ready(owned, ready_read):
+        run_dir, lock_fd = spill.new_run(spill.namespace(spill.root()), token)
+    except (OSError, ValueError) as exc:
+        print(f"transcript analytics unavailable: spill: {exc}", file=sys.stderr)
+        return 69
+    try:
+        ready_read, ready_write = os.pipe()
+        owned = run.OwnedProcess()
+        code = 69
+        try:
+            with owned:
+                command = run.scope_argv(unit, props, None, sys.executable, "-m", __name__, *argv)
                 owned.check_cancelled()
-                raise run.ProbeRefused("worker scope did not confirm enforced limits")
-            owned.check_cancelled()
-            # The confirmed named scope now participates in the admission ledger.
-            fcntl.flock(lease, fcntl.LOCK_UN)
-            code = owned.wait()
-    except run.Cancelled:
-        pass
-    except (OSError, run.ProbeRefused, subprocess.TimeoutExpired) as exc:
-        print(f"transcript analytics unavailable: {exc}", file=sys.stderr)
+                owned.start_scoped(
+                    command, unit,
+                    pass_fds=(ready_write, lock_fd),
+                    start_new_session=True,
+                    env={
+                        **systemd_env(),
+                        _CHILD: f"{ram},{quota}",
+                        _READY: str(ready_write),
+                        _SPILL: str(run_dir),
+                    },
+                )
+                os.close(ready_write)
+                ready_write = -1
+                if not _await_ready(owned, ready_read):
+                    owned.check_cancelled()
+                    raise run.ProbeRefused("worker scope did not confirm enforced limits")
+                owned.check_cancelled()
+                # The confirmed named scope now participates in the admission ledger.
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                code = owned.wait()
+        except run.Cancelled:
+            pass
+        except (OSError, run.ProbeRefused, subprocess.TimeoutExpired) as exc:
+            print(f"transcript analytics unavailable: {exc}", file=sys.stderr)
+        finally:
+            os.close(ready_read)
+            if ready_write != -1:
+                os.close(ready_write)
     finally:
-        os.close(ready_read)
-        if ready_write != -1:
-            os.close(ready_write)
+        # However the run ended. The lock is the authority: if any process of
+        # the run survived, it still holds the lock and the folder waits for a
+        # later ingest's sweep.
+        os.close(lock_fd)
+        if not spill.remove_run(run_dir):
+            print(
+                f"transcript analytics: spill folder {run_dir.name} left for a later sweep",
+                file=sys.stderr,
+            )
     return owned.outcome(128 - code if code < 0 else code)
 
 

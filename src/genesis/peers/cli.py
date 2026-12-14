@@ -8,6 +8,7 @@ import json
 import sqlite3
 import sys
 
+from genesis.peers import remotes
 from genesis.peers.registry import CAPABILITIES, MODES, PeerRegistry
 
 
@@ -35,11 +36,49 @@ async def execute(args: argparse.Namespace, registry: PeerRegistry) -> None:
             for row in await registry.rows()
         ]
         print(json.dumps({"settings": await registry.settings(), "peers": peers}))
+    elif action == "remote":
+        await _remote(args, registry)
+    elif action == "collected":
+        await _collected(args, registry)
+
+
+async def _remote(args: argparse.Namespace, registry: PeerRegistry) -> None:
+    step = args.remote_action
+    if step == "add":
+        await remotes.add(registry, args.peer_id, args.url, args.token_name)
+    elif step == "list":
+        print(json.dumps({"remotes": await remotes.rows(registry)}))
+    elif step == "remove":
+        print(json.dumps(await remotes.remove(registry, args.peer_id, drop_held=args.drop_held)))
+    elif step in ("disable", "enable"):
+        await remotes.set_enabled(registry, args.peer_id, step == "enable")
+    else:
+        raise ValueError("unknown remote command")
+
+
+async def _collected(args: argparse.Namespace, registry: PeerRegistry) -> None:
+    step = args.collected_action
+    if step == "list":
+        print(
+            json.dumps({"collected": await remotes.collected(registry, args.peer_id, args.state)})
+        )
+    elif step == "show":
+        # Local and owner-only: the one way to read or forward a held text.
+        print(json.dumps({"messages": await remotes.show(registry, args.peer_id, args.message)}))
+    elif step in ("release", "drop"):
+        marked = await remotes.mark(registry, args.peer_id, step, args.message)
+        print(json.dumps({"marked": marked, "carried_out_by": "the collector's next tick"}))
+    else:
+        raise ValueError("unknown collected command")
 
 
 def _cmd(args: argparse.Namespace) -> int:
     try:
         asyncio.run(execute(args, PeerRegistry()))
+    except remotes.Refusal as exc:
+        # Fixed strings naming the rule, so `remote add` says which check failed.
+        print(f"Peer operation refused: {exc}.", file=sys.stderr)
+        return 1
     except (ValueError, sqlite3.Error, OSError):
         # SQLite and input diagnostics can contain operator-supplied text.
         print("Peer operation refused; check arguments and migrated database.", file=sys.stderr)
@@ -76,4 +115,33 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     revoke = actions.add_parser("revoke", help="Immediately deactivate a relationship")
     revoke.add_argument("peer_id")
     actions.add_parser("list", help="List identities, configuration and credential names")
+    remote = actions.add_parser("remote", help="Another Genesis this install collects from")
+    remote_actions = remote.add_subparsers(dest="remote_action", required=True)
+    add = remote_actions.add_parser("add", help="Record its A2A URL and our credential's name")
+    add.add_argument("peer_id")
+    add.add_argument("--url", required=True, help="https://HOST/v1/agent/a2a")
+    add.add_argument("--token-name", required=True, help="GENESIS_REMOTE_<PEER>_TOKEN")
+    remote_actions.add_parser("list", help="List remotes; credential names only")
+    remove = remote_actions.add_parser("remove", help="Remove once no collected work is open")
+    remove.add_argument("peer_id")
+    remove.add_argument("--drop-held", action="store_true", help="Disable and drop open work")
+    for name in ("disable", "enable"):
+        remote_actions.add_parser(name, help=f"{name.title()} collection").add_argument("peer_id")
+    collected = actions.add_parser("collected", help="Messages collected from a remote")
+    collected_actions = collected.add_subparsers(dest="collected_action", required=True)
+    listing = collected_actions.add_parser("list", help="Ids, states and sizes; never text")
+    listing.add_argument("peer_id")
+    listing.add_argument("--state", choices=remotes.STATES)
+    show = collected_actions.add_parser("show", help="Print one message's texts locally")
+    show.add_argument("peer_id")
+    show.add_argument("--message", required=True)
+    for name, accepts in (
+        ("release", "limited, reply_held"),
+        ("drop", "limited, reply_pending, reply_held"),
+    ):
+        command = collected_actions.add_parser(name, help=f"Mark for the collector ({accepts})")
+        command.add_argument("peer_id")
+        which = command.add_mutually_exclusive_group(required=True)
+        which.add_argument("--message")
+        which.add_argument("--all", action="store_true")
     parser.set_defaults(func=_cmd)
