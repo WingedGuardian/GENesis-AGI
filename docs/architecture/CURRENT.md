@@ -4118,6 +4118,10 @@ verified: 41c7343b3 2026-11-15
   reach the rows) in every
   startup/resume/compact window (NOT clear) — position within the window is not
   guaranteed, since CC concatenates parallel hook output in COMPLETION order.
+  On compact/resume its header also names the session-type skills to reload,
+  read from the mission's `Spec:`/`Build:`/`Closing:`/`Validating:` first word
+  (a builder slot with none reads as build; none at all asks a development
+  session to record one) — a pointer, never skill text (#5635).
   A ledger read that hits its fetch cap is ANNOUNCED in the footer, never
   silently dropped. `genesis_urgent_alerts.py` emits a per-turn
   INVENTORY — `[Ledger open: N | mission: …]` plus one `- <full-32-hex-id>
