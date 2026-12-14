@@ -219,7 +219,8 @@ GPG_ALLOWED = [
     # A typed '# substitute-review' that found no stand-in.
     (
         "_check_codex_reviewed_head",
-        "\n'# substitute-review' could not be evaluated: the review list was unreadable.",
+        "\n'# substitute-review' could not be evaluated: the review list, or the "
+        "PR's base-change history, was unreadable.",
         "",
     ),
     (

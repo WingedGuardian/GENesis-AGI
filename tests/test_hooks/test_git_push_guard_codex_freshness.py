@@ -4063,9 +4063,98 @@ class TestReviewObjectAfterBaseChange:
         assert block is True and verified is None
         assert "2026-12-12 22:20:00 UTC" in msg
         assert "2026-12-12 22:42:02 UTC" in msg
-        assert "push an empty commit" in msg
-        assert "'@codex review'" in msg
-        assert "owner's yes" in msg
+        assert "To clear it: push an empty commit, then comment '@codex review'." in msg
+        assert "To merge without a current Codex review: get the owner's stale-review override" in msg
+
+    # -- the remedy names only what the reader can do (PR #5746 round 1) --------
+
+    def _early_messages(self, monkeypatch):
+        """Both early refusals: the review at head, and a stale review on a
+        trivial delta."""
+        self._setup(monkeypatch, _timed_review(HEAD, "2026-12-12T22:20:00Z"))
+        at_head = _mod._check_codex_reviewed_head_core("12345")[1]
+        self._setup(monkeypatch, _timed_review(STALE, "2026-12-12T22:20:00Z"))
+        self._trivial_delta(monkeypatch)
+        stale = _mod._check_codex_reviewed_head_core("12345")[1]
+        return {"at-head": at_head, "stale": stale}
+
+    def test_below_terminal_the_agent_route_and_its_time_are_printed(self, monkeypatch):
+        for name, msg in self._early_messages(monkeypatch).items():
+            assert "To clear it:" in msg, name
+            assert "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in msg, name
+
+    def test_past_terminal_it_is_the_owners_call_and_no_countdown(self, monkeypatch):
+        monkeypatch.setenv(
+            "_TEST_TERMINAL_BUDGET",
+            '{"status": "ok", "terminal_state": "past", "terminal_head": "' + STALE + '"}',
+        )
+        for name, msg in self._early_messages(monkeypatch).items():
+            assert "past its terminal review round" in msg and "The owner decides" in msg, name
+            assert "To clear it:" not in msg and "Earliest '@codex review'" not in msg, name
+
+    def test_a_dispatched_session_is_told_to_hand_back(self, monkeypatch):
+        monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+        for name, msg in self._early_messages(monkeypatch).items():
+            assert "This session can neither push nor request a review." in msg, name
+            assert "To clear it:" not in msg, name
+            assert "Earliest '@codex review' that can count for them:" in msg, name
+            assert "leave the PR for the owner; it needs their stale-review override" in msg, name
+
+    @pytest.mark.parametrize(
+        "budget",
+        [
+            '{"status": "ok", "terminal_state": "below", "terminal_head": null}',
+            '{"status": "ok", "terminal_state": "past", "terminal_head": "x"}',
+            '{"status": "unknown"}',
+            "dispatched",
+        ],
+    )
+    def test_every_line_of_every_state_fits_the_report_cap(self, monkeypatch, budget):
+        if budget == "dispatched":
+            monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+        else:
+            monkeypatch.setenv("_TEST_TERMINAL_BUDGET", budget)
+        for name, msg in self._early_messages(monkeypatch).items():
+            longest = max(msg.split("\n"), key=len)
+            assert len(longest) <= _mod._GATE_TEXT_MAX_CHARS, (name, longest)
+
+    @pytest.mark.parametrize("state", ["past", "dispatched"])
+    def test_a_refused_clean_comment_adds_no_countdown_when_no_request_can_follow(
+        self, monkeypatch, state
+    ):
+        if state == "dispatched":
+            monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+        else:
+            monkeypatch.setenv(
+                "_TEST_TERMINAL_BUDGET",
+                '{"status": "ok", "terminal_state": "past", "terminal_head": "x"}',
+            )
+        self._setup(monkeypatch, _timed_review(STALE, "2026-12-12T22:20:00Z"))
+        self._trivial_delta(monkeypatch)
+        monkeypatch.setenv(
+            "_TEST_GH_CODEX_SIGNAL",
+            _signal(
+                _clean_node(HEAD[:10], created="2026-12-12T22:14:16Z"),
+                base_changes=(_RETARGET,),
+            ),
+        )
+        msg = _mod._check_codex_reviewed_head_core("12345")[1]
+        assert "was read but not accepted" in msg
+        assert "Earliest '@codex review' that can count: " not in msg
+
+    def test_an_unreadable_budget_says_so(self, monkeypatch):
+        monkeypatch.setenv("_TEST_TERMINAL_BUDGET", '{"status": "unknown"}')
+        for name, msg in self._early_messages(monkeypatch).items():
+            assert "review budget could not be read" in msg, name
+
+    def test_no_early_refusal_prints_sigil_syntax(self, monkeypatch):
+        for name, msg in self._early_messages(monkeypatch).items():
+            assert "# stale-review-override" not in msg, name
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        self._setup(monkeypatch, _timed_review(HEAD, "2026-12-12T22:20:00Z"))
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        msg = _mod._check_codex_reviewed_head_core("12345")[1]
+        assert "could not be read in full" in msg and "# stale-review-override" not in msg
 
     @pytest.mark.parametrize("submitted", [_READY, "2026-12-13T01:00:00Z"])
     def test_a_review_at_head_from_the_cooldown_end_on_passes(self, monkeypatch, submitted):

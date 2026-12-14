@@ -9991,7 +9991,10 @@ def _review_object_base_check(
             (
                 f"PR #{pr_num}'s base-change history could not be read in full, so "
                 f"Codex's review of {reviewed[:12]} cannot be checked against a retarget.\n"
-                f"Retry, or append '# stale-review-override' to merge anyway."
+                f"Retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
             ),
             None,
         )
@@ -10013,12 +10016,59 @@ def _review_object_base_check(
     )
 
 
-#: The closing lines of every base-change refusal of a review object.
-_BASE_CHANGE_REQUEST_NOTE = (
-    "Past the terminal review round (or gate-fix round 2) a new review request "
-    "needs the owner's yes first.\n"
-    "Or append '# stale-review-override' to merge anyway."
-)
+def _base_change_route(
+    pr_num: str,
+    repo: str | None,
+    ready_at: _dt.datetime,
+    *,
+    steps: str,
+    then: str = "",
+    also: str = "",
+) -> str:
+    """The remedy lines of a base-change refusal of a review object, worded for who
+    can act (PR #5746 round 1). *steps* is what clears it ("push an empty commit,
+    then comment '@codex review'"); *then* (what follows a request) and *also* (a
+    second earliest-time line) print only where the reader can request a review.
+    Read at call time, never frozen at import:
+    - a session that cannot push (``_is_dispatched``: dispatched, and the
+      owner-attended channel sessions too) hands the PR back;
+    - past the terminal review round the push guard refuses the push, and a
+      request once the head moves, so it is the owner's call;
+    - below terminal the agent can do it, from the earliest time that counts;
+    - an unreadable budget cannot tell the two apart, so it says so.
+    Every line stays under ``_GATE_TEXT_MAX_CHARS``, each time on its own line. The
+    last line names the override as the owner's decision, never its syntax."""
+    when = _utc_label(ready_at)
+    if _is_dispatched():
+        route = (
+            "This session can neither push nor request a review.\n"
+            f"Leave the PR for a foreground session or the owner to decide whether to {steps}.\n"
+            f"Earliest '@codex review' that can count for them: {when}\n"
+        )
+    else:
+        budget = _terminal_budget(pr_num, repo)
+        state = budget.get("terminal_state") if budget.get("status") == "ok" else None
+        if state == "past":
+            route = (
+                "This PR is past its terminal review round: the push guard refuses the "
+                "push.\n"
+                f"The owner decides whether to {steps}.\n"
+            )
+        elif state == "below":
+            route = (
+                f"To clear it: {steps}.\n"
+                f"Earliest '@codex review' that can count: {when}\n"
+                f"{then}{also.lstrip(chr(10)) + chr(10) if also else ''}"
+            )
+        else:
+            route = (
+                "The PR's review budget could not be read.\n"
+                f"Below the terminal round: {steps}, at or after {when}.\n"
+                "Past it, that is the owner's call.\n"
+            )
+    return route + _owner_decision_line(
+        "stale-review-override", "To merge without a current Codex review"
+    )
 
 
 def _check_codex_reviewed_head_core(
@@ -10164,11 +10214,17 @@ def _check_codex_reviewed_head_core(
                     f"cool-down after its newest base change ended, so it does "
                     f"not count.\n"
                     f"{why}\n"
-                    f"To clear it: push an empty commit, then comment '@codex review'.\n"
-                    f"Earliest '@codex review' that can count: {_utc_label(ready_at)}\n"
-                    f"Codex's clean answer then counts (a review with findings posts a "
-                    f"new review object at the new head, which counts too).\n"
-                    f"{_BASE_CHANGE_REQUEST_NOTE}"
+                    + _base_change_route(
+                        pr_num,
+                        repo,
+                        ready_at,
+                        steps="push an empty commit, then comment '@codex review'",
+                        then=(
+                            "Codex's clean answer then counts (a review with findings "
+                            "posts a new review object at the new head, which counts "
+                            "too).\n"
+                        ),
+                    )
                 ),
                 None,
             )
@@ -10212,13 +10268,16 @@ def _check_codex_reviewed_head_core(
                     else ", or the owner's substitute-review approval or stale-review override."
                 )
             )
-        if refused.get("ready_at"):
-            # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
-            # by cutting the middle, which is where the time sits in the reason.
-            clean_note += (
-                "\nEarliest '@codex review' that can count: "
-                f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
-            )
+    # Kept apart from clean_note so the stale-review early block, which knows whether
+    # its reader can request a review at all, decides whether to print it.
+    clean_time = ""
+    if refused.get("signal") and refused.get("ready_at"):
+        # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
+        # by cutting the middle, which is where the time sits in the reason.
+        clean_time = (
+            "\nEarliest '@codex review' that can count: "
+            f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
     if not reviewed:
         return (
             True,
@@ -10239,7 +10298,7 @@ def _check_codex_reviewed_head_core(
                 f"— so treat each surface as independently available until proven otherwise: "
                 f"post '@codex review' and check for a review at head BEFORE concluding "
                 f"Codex is unavailable."
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
@@ -10269,27 +10328,27 @@ def _check_codex_reviewed_head_core(
                 pr_num, reviewed, submitted_at, repo=repo
             )
             if verdict == "unreadable":
-                return True, why + clean_note, None
+                return True, why + clean_note + clean_time, None
             if verdict == "early":
-                # A refused clean signal's note ends with this time too when its own
-                # read of the base changes agrees, so print it once; a retarget
-                # between the two reads leaves both times in the message.
-                earliest = (
-                    ""
-                    if refused.get("ready_at") == ready_at
-                    else f"Earliest '@codex review' that can count: {_utc_label(ready_at)}\n"
-                )
+                # The refused clean signal's time (clean_time) is left out of clean_note
+                # here: the route prints a time only where a request can follow, and
+                # the clean signal's own time only when its read of the base changes
+                # disagrees with this one (a retarget between the two reads).
                 return (
                     True,
                     (
                         f"Codex's latest review is STALE: it reviewed {reviewed[:12]}, but "
                         f"PR #{pr_num} head is {head[:12]}.\n"
                         f"{why}\n"
-                        f"It cannot vouch for the delta since. Comment '@codex review' on "
-                        f"the PR to review the current head, then wait.\n"
-                        f"{earliest}"
-                        f"{_BASE_CHANGE_REQUEST_NOTE}"
-                        f"{clean_note}"
+                        f"It cannot vouch for the delta since.\n"
+                        + _base_change_route(
+                            pr_num,
+                            repo,
+                            ready_at,
+                            steps="comment '@codex review' on the PR, then wait",
+                            also=clean_time if refused.get("ready_at") != ready_at else "",
+                        )
+                        + clean_note
                     ),
                     None,
                 )
@@ -10348,7 +10407,7 @@ def _check_codex_reviewed_head_core(
                 f"\n"
                 f"  (inspect the unreviewed commits: git log {reviewed[:12]}..{head[:12]} "
                 f"--oneline)"
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
