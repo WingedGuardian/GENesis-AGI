@@ -1029,9 +1029,25 @@ async def run_extraction_cycle(
                     contended = (
                         await _active_reserved_slots(db, cc_session_id, datetime.now(UTC)) > 0
                     )
-                    reservation_token, cap_left = await _reserve_lesson_cap(
-                        db, cc_session_id, max_procedures_per_session, shadow=shadow,
-                    )
+                    reservation_busy = False
+                    try:
+                        reservation_token, cap_left = await _reserve_lesson_cap(
+                            db, cc_session_id, max_procedures_per_session, shadow=shadow,
+                        )
+                    except aiosqlite.OperationalError as exc:
+                        if shadow or "locked" not in str(exc).lower():
+                            raise
+                        reservation_busy = True
+                        reservation_token, cap_left = None, 0
+                        await _enqueue_procedure_rebuild(
+                            db, session_id, cc_session_id,
+                            trigger="candidates" if session_candidates else "score",
+                        )
+                        logger.warning(
+                            "Procedure builder skipped for %s: lesson cap reservation "
+                            "hit transient SQLite lock; re-queued for rebuild",
+                            session_id,
+                        )
                     if cap_left == 0:
                         # Distinguish temporary reservation contention from a
                         # genuinely exhausted cap. The watermark already
@@ -1044,28 +1060,31 @@ async def run_extraction_cycle(
                         # ``held:cap``. Shadow is never queued: the drain runs
                         # only live and would store what shadow must not (see
                         # the ``except`` handler below).
-                        contended = contended or (
-                            await _active_reserved_slots(
-                                db, cc_session_id, datetime.now(UTC),
-                            ) > 0
-                        )
-                        if contended and not shadow:
-                            await _enqueue_procedure_rebuild(
-                                db, session_id, cc_session_id,
-                                trigger="candidates" if session_candidates else "score",
-                            )
-                        elif contended:
-                            logger.info(
-                                "Procedure builder skipped for %s: another worker "
-                                "holds its remaining cap slots; not queued (shadow)",
-                                session_id,
-                            )
+                        if reservation_busy:
+                            pass
                         else:
-                            logger.info(
-                                "Procedure builder skipped for %s: %d lessons already "
-                                "built from it in the last 24h; cap genuinely exhausted",
-                                session_id, max_procedures_per_session,
+                            contended = contended or (
+                                await _active_reserved_slots(
+                                    db, cc_session_id, datetime.now(UTC),
+                                ) > 0
                             )
+                            if contended and not shadow:
+                                await _enqueue_procedure_rebuild(
+                                    db, session_id, cc_session_id,
+                                    trigger="candidates" if session_candidates else "score",
+                                )
+                            elif contended:
+                                logger.info(
+                                    "Procedure builder skipped for %s: another worker "
+                                    "holds its remaining cap slots; not queued (shadow)",
+                                    session_id,
+                                )
+                            else:
+                                logger.info(
+                                    "Procedure builder skipped for %s: %d lessons already "
+                                    "built from it in the last 24h; cap genuinely exhausted",
+                                    session_id, max_procedures_per_session,
+                                )
                 if cap_left:
                     try:
                         from genesis.learning.procedural.judge import (

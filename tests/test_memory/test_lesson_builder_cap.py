@@ -503,6 +503,40 @@ async def test_shadow_cycle_blocked_by_a_reservation_is_not_queued(
     assert await _pending_rebuilds(db) == []
 
 
+@pytest.mark.asyncio
+async def test_live_cycle_reserve_busy_enqueues_a_rebuild(db, tmp_path, monkeypatch):
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    await _seed_session(db, tmp_path)
+
+    async def busy(*_a, **_kw):
+        raise aiosqlite.OperationalError("database is locked")
+
+    monkeypatch.setattr(ej, "_reserve_lesson_cap", busy)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    pending = await _pending_rebuilds(db)
+    assert len(pending) == 1
+    assert json.loads(pending[0]["payload_json"])["trigger"] == "score"
+
+
+@pytest.mark.asyncio
+async def test_shadow_cycle_reserve_busy_is_not_queued(db, tmp_path, monkeypatch, out_dir):
+    _set_mode(monkeypatch, "shadow")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    await _seed_session(db, tmp_path)
+
+    async def busy(*_a, **_kw):
+        raise aiosqlite.OperationalError("database is locked")
+
+    monkeypatch.setattr(ej, "_reserve_lesson_cap", busy)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
+
+
 # ── the lever ───────────────────────────────────────────────────────────────
 
 
