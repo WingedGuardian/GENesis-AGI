@@ -845,3 +845,225 @@ def test_the_standalone_router_resolves_a_legacy_name_BEHAVIOURALLY(tmp_path):
         f"a saved experiment naming '{legacy}' did not resolve to '{current}' — "
         "it would raise 'unknown provider' before issuing a call"
     )
+
+
+# ── Call-site and model-profile renames: the same overlay hole ──────────────
+#
+# `_RENAMED_CALL_SITES` and `_RENAMED_PROFILES` are empty until the first real
+# rename lands in each namespace, so these tests monkeypatch a map entry (the
+# shape a rename PR will add) rather than parametrize over the shipped maps —
+# an empty parametrize would SKIP and stay green while the migration is gone,
+# which is exactly the vacuity the provider guard above exists to avoid.
+
+
+def test_an_overlay_on_a_legacy_call_site_id_migrates_to_the_new_id(tmp_path, monkeypatch):
+    """A partial call-site override under a retired ID must land on its replacement.
+
+    Without the migration the overlay entry is dropped as a site the base
+    removed, and the operator's pin silently reverts to the shipped chain.
+    """
+    from genesis.routing import config as C
+
+    monkeypatch.setitem(
+        C._RENAMED_CALL_SITES, "legacy_outcome_site", "31_outcome_classification"
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        call_sites:
+          legacy_outcome_site:
+            chain: [mistral-large-free]
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert "legacy_outcome_site" not in config.call_sites, "the legacy ID survived migration"
+    assert config.call_sites["31_outcome_classification"].chain == ["mistral-large-free"], (
+        "the operator's chain pin on the legacy ID was dropped rather than migrated"
+    )
+
+
+def test_a_two_rename_chain_resolves_transitively_to_the_current_id(tmp_path, monkeypatch):
+    """`A -> B -> C`: an overlay pinned at `A` must land on `C`, not stop at `B`."""
+    from genesis.routing import config as C
+
+    monkeypatch.setattr(
+        C,
+        "_RENAMED_CALL_SITES",
+        {"site_v1": "site_v2", "site_v2": "31_outcome_classification"},
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        call_sites:
+          site_v1:
+            chain: [mistral-large-free]
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert "site_v1" not in config.call_sites
+    assert "site_v2" not in config.call_sites, "migration stopped at the intermediate name"
+    assert config.call_sites["31_outcome_classification"].chain == ["mistral-large-free"]
+
+
+def test_a_legacy_and_current_call_site_entries_collide_on_the_current_one(
+    tmp_path, monkeypatch
+):
+    """Collision rule: the replacement entry is the operator's current intent."""
+    from genesis.routing import config as C
+
+    monkeypatch.setitem(
+        C._RENAMED_CALL_SITES, "legacy_outcome_site", "31_outcome_classification"
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        call_sites:
+          legacy_outcome_site:
+            chain: [mistral-large-free]
+          31_outcome_classification:
+            chain: [glm]
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert "legacy_outcome_site" not in config.call_sites
+    assert config.call_sites["31_outcome_classification"].chain == ["glm"], (
+        "the legacy entry overwrote the current one"
+    )
+
+
+def test_a_chained_call_site_collision_keeps_the_NEWEST_override(tmp_path, monkeypatch):
+    """With `A -> B -> C` and both `A` and `B` in the overlay, `B` wins.
+
+    Both resolve to `C`; the shallowest-first walk migrates `B` first so `A`
+    then collides with it and is dropped. Insertion order would keep `A` —
+    the OLDEST generation — the same inversion the provider walk guards.
+    """
+    from genesis.routing import config as C
+
+    monkeypatch.setattr(
+        C,
+        "_RENAMED_CALL_SITES",
+        {"site_v1": "site_v2", "site_v2": "31_outcome_classification"},
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        call_sites:
+          site_v1:
+            chain: [glm]
+          site_v2:
+            chain: [mistral-large-free]
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert config.call_sites["31_outcome_classification"].chain == ["mistral-large-free"], (
+        "the oldest generation's override survived the collision"
+    )
+
+
+def test_call_site_migration_is_not_vacuous_and_the_alias_helpers_are_generalised(monkeypatch):
+    """Non-vacuity guard, plus the helper generalisation itself.
+
+    The shipped call-site map is empty until the first rename, so this test
+    installs its own entry and asserts the migration actually fires on it: if
+    `_migrate_renamed_call_sites` were removed, the legacy entry would be
+    dropped as stale and the assertions below fail loudly instead of skipping.
+    It also pins that the provider-alias helpers were generalised (one helper
+    set, map passed in) rather than paralleled — `_resolve_alias` and friends
+    must not exist.
+    """
+    from genesis.routing import config as C
+
+    monkeypatch.setattr(
+        C, "_RENAMED_CALL_SITES", {"legacy_site": "31_outcome_classification"}
+    )
+    assert C._RENAMED_CALL_SITES["legacy_site"] == "31_outcome_classification"
+
+    # The generalised helpers resolve through any namespace's map, and the
+    # provider default still reads the shipped provider map.
+    chain_map = {"a": "b", "b": "c"}
+    assert C._rename_depth("a", chain_map) == 2
+    assert C._rename_depth("c", chain_map) == 0
+    assert C._current_provider_name("a", chain_map) == "c"
+    assert C._resolve_provider_alias("a", {"c"}, chain_map) == "c"
+    assert C._current_provider_name("glm51") == "glm"
+    assert not hasattr(C, "_resolve_alias"), "the parallel resolver is back"
+    assert not hasattr(C, "_current_name"), "the parallel resolver is back"
+    assert not hasattr(C, "_rename_depth_in"), "the parallel depth helper is back"
+
+    base = {
+        "providers": {"glm": {"type": "zenmux", "model": "m"}},
+        "call_sites": {"31_outcome_classification": {"chain": ["glm"]}},
+    }
+    result = C._sanitize_local_overlay(
+        base,
+        {"call_sites": {"legacy_site": {"chain": ["glm"], "never_pays": True}}},
+    )
+
+    assert set(result["call_sites"]) == {"31_outcome_classification"}
+    assert result["call_sites"]["31_outcome_classification"]["never_pays"] is True, (
+        "the override on the legacy ID did not survive migration"
+    )
+
+
+def test_a_legacy_model_profile_pin_migrates_on_the_provider_profile_field(
+    tmp_path, monkeypatch
+):
+    """Profiles are `model_profiles.yaml` keys, referenced as providers.*.profile.
+
+    The migration must rewrite THAT field — not `call_sites.*.retry_profile`,
+    which names a `retry:` profile in a different namespace and must be left
+    alone.
+    """
+    from genesis.routing import config as C
+
+    monkeypatch.setitem(C._RENAMED_PROFILES, "old-profile", "new-profile")
+    base = textwrap.dedent(
+        """
+        providers:
+          glm:
+            type: zenmux
+            model: z-ai/glm-5.3
+            free: false
+            profile: new-profile
+        call_sites:
+          31_outcome_classification:
+            description: test site
+            chain: [glm]
+            retry_profile: default
+        """
+    ).strip()
+    cfg = _write(
+        tmp_path,
+        base,
+        """
+        providers:
+          glm:
+            profile: old-profile
+        call_sites:
+          31_outcome_classification:
+            retry_profile: default
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert config.providers["glm"].profile == "new-profile", (
+        "the provider's legacy profile pin was not migrated to the current "
+        "model_profiles.yaml key"
+    )
+    assert config.call_sites["31_outcome_classification"].retry_profile == "default", (
+        "a retry profile was rewritten by the model-profile migration"
+    )
