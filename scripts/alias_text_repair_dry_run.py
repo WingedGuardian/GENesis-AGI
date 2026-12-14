@@ -2,8 +2,9 @@
 """Read-only dry run of the memory alias-text repair.
 
 Plans, with the same planner the repair will use (``genesis.memory.alias_repair``),
-every stored text the old alias rule may have rewritten, and prints what the
-repair would do:
+every stored text the old alias rule may have rewritten (memory text and
+pending embeddings, the stores ``MemoryStore.store`` wrote through it), and
+prints what the repair would do:
 
 - rows per store and per source, and rows the S3 guard skips;
 - tokens restored per original spelling and per proving tier;
@@ -12,9 +13,12 @@ repair would do:
   tier that proved it (or why each was left);
 - a seeded random sample of before/after examples.
 
-It writes to no store. SQLite is opened with ``mode=ro``; the only Qdrant call
-is ``POST /collections/<name>/points`` by id, without vectors. The only file
-it writes is ``--table-out``, when given.
+It writes to no store. SQLite is opened with ``mode=ro``, after the admission
+fence (a fenced database is not opened); on a WAL database SQLite itself may
+create the ``-wal`` and ``-shm`` files a reader needs, and writes no page. The
+only Qdrant call is ``POST /collections/<name>/points`` by id, without vectors.
+The only other file it writes is ``--table-out``, when given: created owner-only
+and never over an existing file, the database, or one of its sidecars.
 
 Usage:
     python scripts/alias_text_repair_dry_run.py [--table-out PATH] [--examples 30] [--seed 0]
@@ -23,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sqlite3
 import sys
@@ -63,13 +68,63 @@ _KU_COLUMNS = ("concept", "body", "relationships", "caveats")
 
 
 def _aliases() -> dict[str, str]:
-    # load_aliases() writes the seed file when it is missing; a dry run writes nothing.
-    if entity_resolution._ALIAS_PATH.exists():
-        return entity_resolution.load_aliases()
-    return {
-        str(k): str(v)
-        for k, v in yaml.safe_load(entity_resolution._SEED_ALIASES)["aliases"].items()
-    }
+    """The alias map as ``load_aliases`` reads it (``aliases`` then ``discovered``),
+    read directly: that loader writes the seed file when it is missing, and a dry
+    run writes nothing. A missing file means the seed, parsed in memory."""
+    try:
+        text = entity_resolution._ALIAS_PATH.read_text()
+    except FileNotFoundError:
+        text = entity_resolution._SEED_ALIASES
+    data = yaml.safe_load(text) or {}
+    found: dict[str, str] = {}
+    for section in ("aliases", "discovered"):
+        if isinstance(part := data.get(section), dict):
+            found.update({str(k): str(v) for k, v in part.items()})
+    return found
+
+
+def _db_is_fenced(db_path: Path) -> bool:
+    """The admission fence, fail-closed: a quarantined or restoring database, or
+    one whose state cannot be read, is not opened."""
+    hooks = str(Path(__file__).resolve().parent / "hooks")
+    if hooks not in sys.path:
+        sys.path.insert(0, hooks)
+    try:
+        from db_admission_check import database_is_fenced
+
+        return bool(database_is_fenced(db_path))
+    except Exception:
+        return True
+
+
+def _nonnegative(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more, not {n}")
+    return n
+
+
+_SIDECARS = ("", "-wal", "-shm", "-journal")
+
+
+def _claim_table(dest: Path, db_path: Path) -> int:
+    """An owner-only file created at ``dest``, never over an existing one (``O_EXCL``
+    refuses any existing name, a link included) nor at the database or one of its
+    sidecars under any spelling or link. Raises ValueError with the reason."""
+    db = db_path.resolve()
+    target = dest.resolve()
+    for suffix in _SIDECARS:
+        sidecar = Path(f"{db}{suffix}")
+        same = target == sidecar
+        if not same and sidecar.exists() and dest.exists():
+            same = os.path.samefile(dest, sidecar)
+        if same:
+            raise ValueError(f"--table-out {dest} is the database{suffix and ' ' + suffix}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ValueError(f"--table-out {dest} already exists; name a new file") from None
 
 
 def _chunks(items: list[str], size: int = _BATCH):
@@ -116,7 +171,15 @@ def _by_id(db: sqlite3.Connection, sql: str, ids: list[str]) -> list[tuple]:
 
 
 def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str]) -> list[Row]:
-    """Every stored text holding a canonical form, with its proof sources."""
+    """Every stored text the old rule rewrote that holds a canonical form, with its
+    proof sources; none without a canonical form (no alias rewrites anything).
+
+    Only ``MemoryStore.store`` ran the old rule, so the targets are what it wrote:
+    memory text (``memory_fts``, one row per memory, by collection) and pending
+    embeddings not yet embedded. Observations and knowledge units were stored as
+    written and are not targets; a knowledge unit linked to a memory is its proof."""
+    if not canonicals:
+        return []
     where = "(" + " OR ".join("instr({col}, ?) > 0" for _ in canonicals) + ")"
 
     def hits(sql: str, col: str, also: str = "") -> list[tuple]:
@@ -150,14 +213,14 @@ def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str])
         )
     }
     cols = ", ".join(_KU_COLUMNS)
-    knowledge = {
-        r[0]: "\n".join(t for t in r[1:] if t)
-        for r in _by_id(
-            db,
-            f"SELECT qdrant_id, {cols} FROM knowledge_units WHERE qdrant_id IN ({{marks}})",  # noqa: S608 - fixed fragments
-            ids,
-        )
-    }
+    # every unit linked to a memory: units that disagree leave its tokens ambiguous
+    knowledge: dict[str, list[str]] = defaultdict(list)
+    for r in _by_id(
+        db,
+        f"SELECT qdrant_id, {cols} FROM knowledge_units WHERE qdrant_id IN ({{marks}})",  # noqa: S608 - fixed fragments
+        ids,
+    ):
+        knowledge[r[0]].append("\n".join(t for t in r[1:] if t))
 
     rows = []
     for mid, content, collection in memories:
@@ -172,14 +235,10 @@ def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str])
                 source=payload.get("source") or p_source or subsystem or "unknown",
                 transcript_path=payload.get("transcript_path") or p_path,
                 line_range=_range(payload.get("source_line_range") or p_range),
-                knowledge_text=knowledge.get(mid),
+                knowledge_text="\n".join(knowledge[mid]) if mid in knowledge else None,
                 created_at=created_at,
             )
         )
-    for oid, content, source, created_at in hits(
-        "SELECT id, content, source, created_at FROM observations", "content"
-    ):
-        rows.append(Row(oid, "observations", content, source or "unknown", created_at=created_at))
     for pid, content, source, path, line_range, created_at in hits(
         "SELECT id, content, source, transcript_path, source_line_range, created_at "
         "FROM pending_embeddings",
@@ -197,12 +256,6 @@ def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str])
                 created_at=created_at,
             )
         )
-    for col in _KU_COLUMNS:
-        ku_sql = f"SELECT id, {col}, ingested_at FROM knowledge_units"  # noqa: S608 - fixed column names
-        for kid, text, created_at in hits(ku_sql, col):
-            rows.append(
-                Row(kid, f"knowledge_units.{col}", text, "knowledge_unit", created_at=created_at)
-            )
     return rows
 
 
@@ -215,7 +268,7 @@ def _context(text: str, start: int, length: int, width: int = 50) -> str:
     return snippet.replace("\n", " / ")
 
 
-def report(rows: list[Row], plans: list[RowPlan], args, out) -> None:
+def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) -> None:
     def table(title: str, counts: Counter) -> None:
         print(f"\n## {title}", file=out)
         for key, n in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]))):
@@ -266,13 +319,11 @@ def report(rows: list[Row], plans: list[RowPlan], args, out) -> None:
         for (tok, new, why), n in sorted(distinct.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
     print("\n".join(lines), file=out)
-    if args.table_out:
-        path = Path(args.table_out).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+    if table_file is not None:
+        table_file.write(
             "count\tgarbled_token\trestored\ttier_or_reason\n" + "\n".join(lines) + "\n"
         )
-        print(f"\nToken table written to {path}", file=out)
+        print(f"\nToken table written to {args.table_out}", file=out)
 
     rng = random.Random(args.seed)
     sample = rng.sample(changed, min(args.examples, len(changed)))
@@ -306,12 +357,40 @@ def main(
     parser.add_argument("--db", help="database path (default: the install's)")
     parser.add_argument("--qdrant-url", help="Qdrant URL (default: the install's)")
     parser.add_argument("--table-out", help="also write the token table (TSV) here")
-    parser.add_argument("--examples", type=int, default=30)
+    parser.add_argument("--examples", type=_nonnegative, default=30)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    out = out or sys.stdout
 
     db_path = Path(args.db).expanduser() if args.db else env.genesis_db_path()
+    if _db_is_fenced(db_path):
+        print(
+            f"{db_path} is fenced (quarantined, restoring, or unreadable); not opened",
+            file=sys.stderr,
+        )
+        return 3
+    table = None
+    if args.table_out:
+        args.table_out = Path(args.table_out).expanduser()
+        try:
+            table = os.fdopen(_claim_table(args.table_out, db_path), "w")
+        except (ValueError, OSError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
+    out = out or sys.stdout
+    try:
+        _plan_and_report(args, db_path, table, http, references, source, veto, repo, out)
+    except BaseException:
+        if table is not None:  # an empty table would refuse the next run's --table-out
+            table.close()
+            args.table_out.unlink(missing_ok=True)
+        raise
+    finally:
+        if table is not None:
+            table.close()
+    return 0
+
+
+def _plan_and_report(args, db_path, table, http, references, source, veto, repo, out) -> None:
     args.aliases = _aliases()
     spelled = spellings(args.aliases)
     repo = repo or env.repo_root()
@@ -331,7 +410,7 @@ def main(
     print(f"source tokens: {len(source)} (committed text of {repo})", file=out)
     print(f"veto tokens: {len(veto)} (files that discuss the alias rule)", file=out)
 
-    db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    db = _open_read_only(db_path)
     client = http or httpx.Client(base_url=args.qdrant_url or env.qdrant_url(), timeout=60)
     try:
         args.cutoff, why = fix_cutoff(db, repo)
@@ -363,8 +442,14 @@ def main(
         )
         is not None
     ]
-    report(rows, plans, args, out)
-    return 0
+    report(rows, plans, args, out, table)
+
+
+def _open_read_only(db_path: Path):
+    """``mode=ro``, behind the admission fence (``main`` checks it first as well)."""
+    if _db_is_fenced(db_path):
+        raise SystemExit(f"{db_path} is fenced (quarantined, restoring, or unreadable)")
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
 
 
 if __name__ == "__main__":

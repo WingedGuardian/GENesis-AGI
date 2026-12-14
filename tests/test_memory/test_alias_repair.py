@@ -56,12 +56,12 @@ def _garble(text: str, aliases: dict[str, str] = ALIASES) -> str:
     return legacy_normalize_content(text, aliases)
 
 
-def _no_transcript(_path: str, _lines: tuple[int, int]) -> str | None:
+def _no_transcript(_path: str, _lines: tuple[int, int], _created: str | None) -> str | None:
     raise AssertionError("no transcript should be read")
 
 
 def _transcript(text: str):
-    return lambda _path, _lines: text
+    return lambda _path, _lines, _created: text
 
 
 def _plan(
@@ -489,6 +489,7 @@ def _history(
     updates: list[tuple[str, str | None, str | None]],
     first_run: str | None,
     reflog: list[tuple[str, str, str]] | None = None,
+    attempts: int = 1,
 ) -> tuple[sqlite3.Connection, Path, dict[str, str]]:
     """A repo whose commit "fix" adds the fix's migration, and a DB recording
     ``updates`` as (started_at, old, new) by commit label, plus the migration's first run.
@@ -506,7 +507,7 @@ def _history(
             [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
         ).stdout.strip()
     }
-    made = {"fix": "2025-11-07T00:57:04+00:00", "later": "2025-11-08T02:42:37+00:00"}
+    made = {"fix": "2027-11-07T00:57:04+00:00", "later": "2027-11-08T02:42:37+00:00"}
     for label, path in (("fix", FIX_MIGRATION_PATH), ("later", "later.txt")):
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(label)
@@ -530,7 +531,9 @@ def _history(
         [(str(i), at, short(old), short(new)) for i, (at, old, new) in enumerate(updates)],
     )
     if first_run is not None:
-        db.execute("INSERT INTO data_migrations VALUES (?, ?, 1)", (FIX_MIGRATION, first_run))
+        db.execute(
+            "INSERT INTO data_migrations VALUES (?, ?, ?)", (FIX_MIGRATION, first_run, attempts)
+        )
     db.commit()
     zero = "0" * 40
     lines = [
@@ -542,18 +545,18 @@ def _history(
     return db, repo, shas
 
 
-PULL = "2025-11-07T14:42:37+00:00"
+PULL = "2027-11-07T14:42:37+00:00"
 # a pull writes the tree before its reflog entry, so the reflog answer leads by 60 s
-AT_PULL = datetime(2025, 11, 7, 14, 42, 37, tzinfo=UTC) - timedelta(seconds=60)
+AT_PULL = datetime(2027, 11, 7, 14, 42, 37, tzinfo=UTC) - timedelta(seconds=60)
 # a code-only pull of the fix (no update row brings it), then update.sh later
-_PULLED = [("zero", "base", "2025-11-06T19:42:37+00:00"), ("base", "fix", PULL)]
-_THEN_UPDATE = [("fix", "later", "2025-11-08T03:42:37+00:00")]
+_PULLED = [("zero", "base", "2026-11-06T19:42:37+00:00"), ("base", "fix", PULL)]
+_THEN_UPDATE = [("fix", "later", "2027-11-08T03:42:37+00:00")]
 
 
 def test_reflog_dates_a_code_only_pull(tmp_path):
     db, repo, _ = _history(
         tmp_path,
-        [("2025-11-08T03:42:37+00:00", "fix", "later")],
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
         None,
         reflog=_PULLED + _THEN_UPDATE,
     )
@@ -564,12 +567,12 @@ def test_reflog_dates_a_code_only_pull(tmp_path):
 @pytest.mark.parametrize(
     ("moved", "expected"),
     [
-        ("2025-11-07T21:42:37+00:00", datetime(2025, 11, 7, 21, 41, 37, tzinfo=UTC)),
-        ("2025-11-07T23:12:37+00:00", None),
+        ("2027-11-07T21:42:37+00:00", datetime(2027, 11, 7, 21, 41, 37, tzinfo=UTC)),
+        ("2027-11-07T23:12:37+00:00", None),
     ],
 )
 def test_the_earlier_of_update_history_and_reflog_wins(tmp_path, moved, expected):
-    reflog = [("zero", "base", "2025-11-06T19:42:37+00:00"), ("base", "fix", moved), *_THEN_UPDATE]
+    reflog = [("zero", "base", "2026-11-06T19:42:37+00:00"), ("base", "fix", moved), *_THEN_UPDATE]
     db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], None, reflog=reflog)
     assert fix_cutoff(db, repo)[0] == (expected or AT_T1)
 
@@ -578,16 +581,16 @@ def test_the_earlier_of_update_history_and_reflog_wins(tmp_path, moved, expected
     "reflog",
     [
         # broken chain: the move after the pull does not start where it ended
-        [*_PULLED, ("base", "later", "2025-11-08T03:42:37+00:00")],
+        [*_PULLED, ("base", "later", "2027-11-08T03:42:37+00:00")],
         # clock step: a later move is timed before the pull
-        [*_PULLED, ("fix", "later", "2025-11-07T14:41:37+00:00")],
+        [*_PULLED, ("fix", "later", "2027-11-07T14:41:37+00:00")],
         # the fix was already checked out when the reflog begins
         [("zero", "fix", PULL), *_THEN_UPDATE],
     ],
 )
 def test_reflog_that_cannot_date_the_fix_fails_closed(tmp_path, reflog):
     db, repo, _ = _history(
-        tmp_path, [("2025-11-08T03:42:37+00:00", "fix", "later")], None, reflog=reflog
+        tmp_path, [("2027-11-08T03:42:37+00:00", "fix", "later")], None, reflog=reflog
     )
     cutoff, why = fix_cutoff(db, repo)
     assert cutoff is None and why
@@ -598,15 +601,15 @@ def test_reflog_chain_is_checked_from_before_the_fix_existed(tmp_path):
     # pruned with no gap left; the remaining move onto it is then not the first
     db, repo, _ = _history(
         tmp_path,
-        [("2025-11-08T04:42:37+00:00", "fix", "later")],
+        [("2027-11-08T04:42:37+00:00", "fix", "later")],
         None,
         reflog=[
-            ("zero", "base", "2025-11-06T19:42:37+00:00"),
-            ("base", "fix", "2025-11-08T03:42:37+00:00"),
-            ("fix", "later", "2025-11-08T04:42:37+00:00"),
+            ("zero", "base", "2026-11-06T19:42:37+00:00"),
+            ("base", "fix", "2027-11-08T03:42:37+00:00"),
+            ("fix", "later", "2027-11-08T04:42:37+00:00"),
         ],
     )
-    expiry = "2025-11-07 18:42:37 +0000"  # after the fix was made, before that move
+    expiry = "2027-11-07 18:42:37 +0000"  # after the fix was made, before that move
     subprocess.run(
         ["git", "-C", str(repo), "config", "gc.reflogExpireUnreachable", expiry], check=True
     )
@@ -617,7 +620,7 @@ def test_reflog_chain_is_checked_from_before_the_fix_existed(tmp_path):
 def test_reflog_move_past_the_expiry_cutoff_fails_closed(tmp_path):
     db, repo, _ = _history(
         tmp_path,
-        [("2025-11-08T03:42:37+00:00", "fix", "later")],
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
         None,
         reflog=_PULLED + _THEN_UPDATE,
     )
@@ -628,15 +631,15 @@ def test_reflog_move_past_the_expiry_cutoff_fails_closed(tmp_path):
     assert cutoff is None and why
 
 
-T1 = "2025-11-08T00:48:48+02:00"  # 2025-11-07T22:48:48Z
-AT_T1 = datetime(2025, 11, 7, 22, 48, 48, tzinfo=UTC)
+T1 = "2027-11-08T00:48:48+02:00"  # 2027-11-07T22:48:48Z
+AT_T1 = datetime(2027, 11, 7, 22, 48, 48, tzinfo=UTC)
 
 
 def test_fix_cutoff_is_the_update_that_brought_the_fix(tmp_path):
     db, repo, _ = _history(
         tmp_path,
-        [("2025-11-04T14:34:57+02:00", "base", "base"), (T1, "base", "fix")],
-        "2025-11-07T23:28:55.250000+00:00",
+        [("2027-11-04T14:34:57+02:00", "base", "base"), (T1, "base", "fix")],
+        "2027-11-07T23:28:55.250000+00:00",
     )
     cutoff, why = fix_cutoff(db, repo)
     assert (cutoff, "update" in why) == (AT_T1, True)
@@ -646,13 +649,13 @@ def test_fix_cutoff_is_the_update_that_brought_the_fix(tmp_path):
     "updates",
     [
         # 1: the fixing update did not restart the server; a later one did
-        [(T1, "base", "fix"), ("2025-11-08T03:42:37+00:00", "fix", "later")],
+        [(T1, "base", "fix"), ("2027-11-08T03:42:37+00:00", "fix", "later")],
         # 3: an update started between the fixed boot and the migration's first run
-        [(T1, "base", "fix"), ("2025-11-08T05:41:37+00:00", "fix", "later")],
+        [(T1, "base", "fix"), ("2027-11-08T05:41:37+00:00", "fix", "later")],
     ],
 )
 def test_fix_cutoff_never_lands_after_the_fix_reached_disk(tmp_path, updates):
-    db, repo, _ = _history(tmp_path, updates, "2025-11-08T05:42:37+00:00")
+    db, repo, _ = _history(tmp_path, updates, "2027-11-08T05:42:37+00:00")
     assert fix_cutoff(db, repo)[0] == AT_T1
 
 
@@ -660,15 +663,18 @@ def test_fix_cutoff_never_lands_after_the_fix_reached_disk(tmp_path, updates):
     ("updates", "first_run"),
     [
         # 2: a manual pull brought the fix, update.sh came later, and no reflog dates it
-        ([("2025-11-08T03:42:37+00:00", "fix", "later")], "2025-11-08T04:12:37+00:00"),
+        ([("2027-11-08T03:42:37+00:00", "fix", "later")], "2027-11-08T04:12:37+00:00"),
         # the fix's migration ran before any update brought the fix
-        ([(T1, "base", "fix")], "2025-11-07T19:42:37+00:00"),
+        ([(T1, "base", "fix")], "2027-11-07T19:42:37+00:00"),
         # an update after the fix commit was made names a commit unknown to this clone
-        ([("2025-11-07T06:42:37+00:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")], None),
+        ([("2027-11-07T06:42:37+00:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")], None),
+        # one before the squash was made, but after any tree could hold the fix: a
+        # candidate merge this clone no longer has may have deployed it (4910061643)
+        ([("2027-11-06T06:42:37+00:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")], None),
         # a deploy time without an offset is unknown, not UTC
-        ([("2025-11-07T22:48:48", "base", "fix")], None),
+        ([("2027-11-07T22:48:48", "base", "fix")], None),
         # no update at all
-        ([], "2025-11-07T23:28:55+00:00"),
+        ([], "2027-11-07T23:28:55+00:00"),
     ],
 )
 def test_fix_cutoff_fails_closed(tmp_path, updates, first_run):
@@ -680,16 +686,16 @@ def test_fix_cutoff_fails_closed(tmp_path, updates, first_run):
 def test_fix_cutoff_counts_an_update_that_started_before_the_merge(tmp_path):
     # C-1: it began just before the fix was made, fetched it after its backup, then
     # rolled back; servers it started ran fixed code, so its start is the cutoff
-    early = "2025-11-07T00:42:37+00:00"
+    early = "2027-11-07T00:42:37+00:00"
     db, repo, _ = _history(tmp_path, [(early, "base", "fix"), (T1, "base", "later")], None)
-    assert fix_cutoff(db, repo)[0] == datetime(2025, 11, 7, 0, 42, 37, tzinfo=UTC)
+    assert fix_cutoff(db, repo)[0] == datetime(2027, 11, 7, 0, 42, 37, tzinfo=UTC)
 
 
 def test_fix_cutoff_skips_updates_older_than_the_fix_commit(tmp_path):
     # an old row whose commit this clone no longer has cannot have deployed the fix
     db, repo, _ = _history(
         tmp_path,
-        [("2025-03-13T02:21:06+03:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")],
+        [("2026-03-13T02:21:06+03:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")],
         None,
     )
     assert fix_cutoff(db, repo)[0] == AT_T1
@@ -737,16 +743,19 @@ _RECALL = {
 }
 _REMINDER = {
     "type": "user",
+    "timestamp": "2025-10-26T18:40:00Z",
     "message": {
         "content": "hi <system-reminder>[Memory | 1d | infra | id:ab] ~/.genesis/cc-tmp</system-reminder>"
     },
 }
 _ECHO = {
     "type": "assistant",
+    "timestamp": "2025-10-26T18:40:00Z",
     "message": {"content": [{"type": "text", "text": "recall says ~/.genesis/Claude Code-tmp"}]},
 }
 _SAID = {
     "type": "assistant",
+    "timestamp": "2025-10-26T18:40:00Z",
     "message": {"content": [{"type": "text", "text": "I cleaned ~/.genesis/cc-tmp"}]},
 }
 
@@ -754,7 +763,7 @@ _SAID = {
 def test_transcript_reads_only_message_text(tmp_path):
     path = tmp_path / "t.jsonl"
     _write_transcript(path, _TOOL_RESULT, _RECALL, _REMINDER, _ECHO)
-    text = read_source_messages(str(path), (0, 3))
+    text = read_source_messages(str(path), (0, 3), BEFORE)
     assert text is not None
     assert "cc-tmp" not in text
     row = Row(
@@ -799,9 +808,10 @@ def test_transcript_proves_from_assistant_text(tmp_path):
 def test_transcript_missing_or_out_of_range_proves_nothing(tmp_path):
     path = tmp_path / "t.jsonl"
     _write_transcript(path, _SAID)
-    assert read_source_messages(str(path), (0, 5)) is None
-    assert read_source_messages(str(tmp_path / "gone.jsonl"), (0, 0)) is None
-    assert read_source_messages(str(path), (0, 0)) == "I cleaned ~/.genesis/cc-tmp"
+    assert read_source_messages(str(path), (0, 5), BEFORE) is None
+    assert read_source_messages(str(tmp_path / "gone.jsonl"), (0, 0), BEFORE) is None
+    assert read_source_messages(str(path), (0, 0), BEFORE) == "I cleaned ~/.genesis/cc-tmp"
+    assert read_source_messages(str(path), (0, 0), None) is None  # no row time
 
 
 # ── install reference set ───────────────────────────────────────────────
@@ -850,3 +860,225 @@ def test_token_edges_align_on_whole_segments():
     assert _only(_plan("lib/cc-kit", refs=ReferenceSet(["mylib/cc-kit"]))).restored is None
     refs = ReferenceSet([".genesis/cc-tmp"])
     assert _only(_plan("/srv/app/x.genesis/cc-tmp/a", refs=refs)).restored is None
+
+
+# ── round-1 review findings ─────────────────────────────────────────────
+
+
+def _said(text: str, ts: str | None = "2025-10-26T18:40:00Z", role: str = "assistant") -> dict:
+    entry: dict = {"type": role}
+    if ts is not None:
+        entry["timestamp"] = ts
+    if role == "user":
+        entry["message"] = {"content": text}
+    else:
+        entry["message"] = {"content": [{"type": "text", "text": text}]}
+    return entry
+
+
+def _from_transcript(tmp_path: Path, original: str, *entries: dict, created_at: str = BEFORE):
+    path = tmp_path / "t.jsonl"
+    _write_transcript(path, *entries)
+    row = Row(
+        id="m",
+        store="episodic_memory",
+        content=_garble(original),
+        transcript_path=str(path),
+        line_range=(0, len(entries) - 1),
+        created_at=created_at,
+    )
+    return plan_row(
+        row,
+        aliases=ALIASES,
+        references=ReferenceSet([]),
+        read_transcript=read_source_messages,
+        cutoff=CUTOFF,
+    )
+
+
+# 4909971620: the extractor keeps only the first 1800 characters of a message
+# longer than 2000, so text past that cut was never what the row came from.
+def test_transcript_proof_comes_only_from_text_the_extractor_saw(tmp_path):
+    said = " I cleaned ~/.genesis/cc-tmp"
+    cut = _said("x" * 2000 + said)
+    assert _only(_from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", cut)).reason == "unproven"
+    whole = _said("x" * (2000 - len(said)) + said)  # at the cap: kept whole
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", whole)
+    assert _only(plan).tier == "transcript"
+    early = _said("x" * 1700 + said + " " + "y" * 400)  # cut after the token
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", early)
+    assert _only(plan).tier == "transcript"
+
+
+# 4910037934: a transcript rewritten at the same path can hold other messages on
+# the stored lines; every message there must predate the row.
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [_said("I cleaned ~/.genesis/cc-tmp", ts="2025-10-26T18:42:38Z")],  # after the row
+        [_said("I cleaned ~/.genesis/cc-tmp", ts=None)],
+        [_said("I cleaned ~/.genesis/cc-tmp", ts="not a time")],
+        [
+            _said("I cleaned ~/.genesis/cc-tmp"),
+            _said("later words", ts="2025-10-27T08:00:00+03:00", role="user"),
+        ],
+    ],
+)
+def test_transcript_message_newer_than_the_row_proves_nothing(tmp_path, entries):
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", *entries)
+    assert _only(plan).reason == "unproven"
+
+
+def test_transcript_message_at_or_before_the_row_proves(tmp_path):
+    entries = [
+        _said("I cleaned ~/.genesis/cc-tmp", ts="2025-10-26T20:42:37+02:00"),  # the row's second
+        _said("ok", ts="2025-10-26T18:00:00Z", role="user"),
+    ]
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", *entries)
+    assert (_only(plan).restored, _only(plan).tier) == ("~/.genesis/cc-tmp", "transcript")
+
+
+# 4909971753: a dotted module path (genesis.cc) is an identifier, not prose.
+def test_dotted_identifier_is_a_candidate():
+    plan = _plan("import genesis.cc now", refs=ReferenceSet([]), source=["genesis.cc"])
+    assert (_only(plan).restored, _only(plan).tier) == ("genesis.cc", "source")
+    assert _only(_plan("import genesis.cc now", refs=ReferenceSet([]))).reason == "unproven"
+    # a dot with no word character before it is not a dotted name
+    assert _plan("a .cc file", refs=ReferenceSet([]), source=[".cc"]) is None
+
+
+# 4910037941 + 4909971753: committed text where the alias ends a token after a
+# slash, or follows a dotted name, is collected; a longer word never is.
+def test_repo_source_tokens_collect_an_alias_ending_a_token(tmp_path):
+    repo = _git_repo(
+        tmp_path / "r",
+        {"src/a.py": b"from genesis.cc import x  # see lib/cc. lib/acc x/ccache genesis.ccx\n"},
+    )
+    tokens = set(repo_source_tokens(repo, ALIASES))
+    assert {"genesis.cc", "lib/cc"} <= tokens
+    assert not tokens & {"lib/acc", "x/ccache", "genesis.ccx"}
+
+
+# 4910037908: a character whose lower case is longer (İ) must not shift offsets.
+@pytest.mark.parametrize(
+    ("original", "entry"),
+    [("see /x/cc-kit now", "İ/x/cc-kit"), ("see lib/cc-kit now", "İ/lib/cc-kit")],
+)
+def test_case_folding_that_changes_length_keeps_offsets(original, entry):
+    decision = _only(_plan(original, refs=ReferenceSet([entry])))
+    assert (decision.restored, decision.tier) == (original.split()[1], "reference")
+
+
+# 4910037915: a token with many aliased segments is left, and fast.
+def test_many_aliased_segments_are_bounded():
+    original = "/".join(f"cc-{i}" for i in range(24))
+    began = datetime.now(UTC)
+    decision = _only(_plan(f"see {original} now", refs=ReferenceSet([original])))
+    assert (decision.restored, decision.reason) == (None, "bounded")
+    assert datetime.now(UTC) - began < timedelta(seconds=5)
+
+
+# 4910037923: the veto applies before the slot rule even with no source index.
+def test_veto_stops_the_slot_rule_without_a_source_index():
+    row = Row(
+        id="m", store="episodic_memory", content=_garble("attach cc-7 now"), created_at=BEFORE
+    )
+    plan = plan_row(
+        row,
+        aliases=ALIASES,
+        references=ReferenceSet([]),
+        read_transcript=_no_transcript,
+        cutoff=CUTOFF,
+        veto=source_index(["cc-7"]),
+    )
+    assert (_only(plan).restored, _only(plan).reason) == (None, "unproven")
+
+
+# 4910037901: a retry overwrites the migration's started_at, so once it has run
+# more than once its first run is unknown and cannot bound the answer.
+def test_rerun_migration_without_a_reflog_gives_no_cutoff(tmp_path):
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], "2027-11-08T05:42:37+00:00", attempts=2)
+    cutoff, why = fix_cutoff(db, repo)
+    assert cutoff is None and "more than once" in why
+
+
+def test_rerun_migration_keeps_the_reflog_answer(tmp_path):
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
+        "2027-11-08T05:42:37+00:00",
+        reflog=_PULLED + _THEN_UPDATE,
+        attempts=3,
+    )
+    assert fix_cutoff(db, repo)[0] == AT_PULL
+
+
+# 4910061643: `live` runs a candidate branch before its PR merges, as a merge
+# commit holding the branch's own commits, never the squash that lands on main.
+_CLONED = "2026-11-05T19:42:37+00:00"  # before the fix's migration file was made
+_LIVE = "2027-11-06T14:42:37+00:00"  # the candidate went live, before the squash
+_SQUASHED = "2027-11-07T00:57:04+00:00"
+
+
+def _candidate_history(tmp_path: Path, updates: list[tuple[str, str, str]], reflog: bool):
+    repo = _git_repo(tmp_path / "r", {"README": b"x\n"})
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "gc.reflogExpireUnreachable", "never"], check=True
+    )
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+
+    def run(*args: str, when: str | None = None) -> str:
+        env = {**os.environ}
+        if when:
+            env |= {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+        out = subprocess.run([*git, *args], capture_output=True, text=True, check=True, env=env)
+        return out.stdout.strip()
+
+    shas = {"base": run("rev-parse", "HEAD")}
+    run("checkout", "-q", "-b", "fix-branch")
+    (repo / FIX_MIGRATION_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (repo / FIX_MIGRATION_PATH).write_text("fix")
+    run("add", ".")
+    run("commit", "-qm", "branch fix", when="2027-11-06T10:42:37+00:00")
+    shas["branch"] = run("rev-parse", "HEAD")
+    tree = run("rev-parse", "HEAD^{tree}")
+    shas["live"] = run(
+        "commit-tree", tree, "-p", shas["base"], "-p", shas["branch"], "-m", "live", when=_LIVE
+    )
+    run("branch", "live", shas["live"])
+    run("checkout", "-q", "main")
+    run("merge", "-q", "--squash", "fix-branch")
+    run("commit", "-qm", "fix (squash)", when=_SQUASHED)
+    shas["fix"] = run("rev-parse", "HEAD")
+    db = sqlite3.connect(tmp_path / "g.db")
+    db.execute(
+        "CREATE TABLE update_history (id TEXT, started_at TEXT, old_commit TEXT, new_commit TEXT)"
+    )
+    db.execute("CREATE TABLE data_migrations (id TEXT, started_at TEXT, attempts INTEGER)")
+    db.executemany(
+        "INSERT INTO update_history VALUES (?, ?, ?, ?)",
+        [(str(i), at, shas[old][:9], shas[new][:9]) for i, (at, old, new) in enumerate(updates)],
+    )
+    db.commit()
+    moves = [("zero", "base", _CLONED), ("base", "live", _LIVE)]
+    moves.append(("live", "fix", "2027-11-07T03:42:37+00:00"))
+    lines = [
+        f"{shas.get(old, '0' * 40)} {shas[new]} t <t@example.com> "
+        f"{int(datetime.fromisoformat(at).timestamp())} +0000\tmove\n"
+        for old, new, at in (moves if reflog else [])
+    ]
+    (repo / ".git" / "logs" / "HEAD").write_text("".join(lines))
+    return db, repo
+
+
+def test_reflog_dates_a_candidate_deployed_before_its_squash(tmp_path):
+    db, repo = _candidate_history(tmp_path, [], reflog=True)
+    cutoff, why = fix_cutoff(db, repo)
+    went_live = datetime(2027, 11, 6, 14, 41, 37, tzinfo=UTC)  # less the 60 s lead
+    assert (cutoff, "reflog" in why) == (went_live, True)
+
+
+def test_update_history_dates_a_candidate_deployed_before_its_squash(tmp_path):
+    db, repo = _candidate_history(tmp_path, [("2027-11-06T16:42:37+02:00", "base", "live")], False)
+    cutoff, why = fix_cutoff(db, repo)
+    assert (cutoff, "update" in why) == (datetime(2027, 11, 6, 14, 42, 37, tzinfo=UTC), True)

@@ -10,9 +10,11 @@ A token is restored only when exactly one original spelling is proven by text
 the old rule never touched. Proof tiers, in order (the first that proves
 anything decides, and two spellings there leave the token as it is):
 
-1. ``knowledge_unit``: the linked knowledge unit's text;
+1. ``knowledge_unit``: the text of every knowledge unit linked to the memory
+   (stored as written, never by the old rule);
 2. ``transcript``: the row's own source messages, the user and assistant text
-   the extractor read, without tool output or injected recall;
+   the extractor read (cut where it cuts), without tool output or injected
+   recall, and only when every message there predates the row;
 3. ``reference``: the install reference set (repo paths and branches, names
    under the Genesis and Claude homes, a few external slugs);
 4. ``source``: tokens in the install repo's committed text (event names such as
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import math
 import os
 import re
 import sqlite3
@@ -50,7 +53,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from genesis.memory.entity_resolution import legacy_normalize_content
-from genesis.util.jsonl import _parse_transcript_line
+from genesis.util.jsonl import EXTRACT_KEEP_CHARS, EXTRACT_MAX_CHARS, _parse_transcript_line
 
 #: Tiers whose proof is written text, where an all-capitals alias is a prose word.
 _TEXT_TIERS = ("knowledge_unit", "transcript", "source")
@@ -59,6 +62,16 @@ _TEXT_TIERS = ("knowledge_unit", "transcript", "source")
 #: commit that added its file is the fix, and the runner starts it at boot.
 FIX_MIGRATION = "d20261209155417"  # pragma: allowlist secret - a data-migration id, not a secret
 FIX_MIGRATION_PATH = f"src/genesis/db/data_migrations/{FIX_MIGRATION}_rekey_alias_entities.py"
+
+#: No tree held the fix before its migration file was made. The id is that time
+#: (``dYYYYmmddHHMMSS``) in an unrecorded zone, so a day of slack covers any offset.
+FIX_EARLIEST = datetime.strptime(FIX_MIGRATION[1:], "%Y%m%d%H%M%S").replace(tzinfo=UTC) - timedelta(
+    days=1
+)
+
+#: Alias spellings tried per token at most; past it the token is left ("bounded").
+#: Each aliased occurrence multiplies the spellings (2**n for two aliases).
+MAX_ORIGINALS = 1024
 
 #: scripts/cc-slot.sh names its tmux sessions ``cc-<N>``.
 _SLOT_ALIAS = "cc"
@@ -91,7 +104,7 @@ _TRAILING = ".:"  # sentence punctuation after a token, not part of it
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 _RECALL_TAG = re.compile(r"\[(?:Memory|KB|Procedure)[ ·|]")
 
-TranscriptReader = Callable[[str, tuple[int, int]], "str | None"]
+TranscriptReader = Callable[[str, tuple[int, int], "str | None"], "str | None"]
 Span = tuple[int, int]
 
 
@@ -115,7 +128,7 @@ class TokenDecision:
     token: str
     restored: str | None  # the proven original, or None when left as it is
     tier: str | None  # the source that proved it
-    reason: str | None  # why it was left: ambiguous | unproven | prose
+    reason: str | None  # why it was left: ambiguous | unproven | prose | bounded
     spelling: tuple[str, ...] = ()  # the restored alias spelling, per occurrence
 
 
@@ -160,18 +173,14 @@ def created_before(row: Row, cutoff: datetime | None) -> bool:
     return cutoff is not None and created is not None and created < cutoff
 
 
-def _contains(repo: Path, commit: str, ancestor: str) -> bool:
-    try:
-        rc = subprocess.run(
-            ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, commit],
-            capture_output=True,
-            check=False,
-        ).returncode
-    except OSError as exc:
-        raise GitReadError(f"git merge-base: {exc}") from exc
-    if rc not in (0, 1):
-        raise GitReadError(f"git merge-base --is-ancestor {ancestor} {commit} exited {rc}")
-    return rc == 0
+def _has_fix(repo: Path, commit: str) -> bool:
+    """Whether ``commit``'s tree holds ``FIX_MIGRATION_PATH``: by content, not
+    ancestry, so a merge that carries a branch's own commits (``live`` running a
+    candidate before its squash lands) counts. An unreadable commit raises.
+    (``git cat-file -e <commit>:<path>`` exits 128 both for a missing path and a
+    missing commit; ``ls-tree`` lists nothing for the one and fails on the other.)"""
+    listed = _git(repo, "ls-tree", "-z", "--name-only", commit, "--", FIX_MIGRATION_PATH)
+    return FIX_MIGRATION_PATH in listed.split("\0")
 
 
 #: A pull writes the working tree before its reflog entry, so the reflog time can
@@ -179,39 +188,38 @@ def _contains(repo: Path, commit: str, ancestor: str) -> bool:
 REFLOG_LEAD = timedelta(seconds=60)
 
 
-def _reflog_move(repo: Path, fix: str, made: datetime | None) -> tuple[datetime | None, str]:
-    """When HEAD first moved onto a commit containing ``fix`` (less ``REFLOG_LEAD``),
-    read from git's HEAD reflog; None, with the reason, when the reflog cannot say.
+def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
+    """When HEAD first moved onto a commit whose tree holds the fix (``_has_fix``),
+    less ``REFLOG_LEAD``, read from git's HEAD reflog; None, with the reason, when
+    the reflog cannot say.
 
     Trusted only under ``scripts/lib/serving_commit.py``'s rules, applied by its
-    own reader (loaded as ``graph_census`` loads it), asked about the second before
-    the fix commit was ``made``: the moves from there to HEAD form an unbroken chain,
-    that second is newer than git's expiry cutoff for unreachable entries (else git
-    may have pruned an earlier stretch on the fix as a pair, leaving no gap), no
-    move shares it, and no earlier move is timed after it (a clock step back). Times
-    must also never go backwards from there to HEAD, so a clock step after the move
-    onto the fix cannot date later fixed-code rows before it.
+    own reader (loaded as ``graph_census`` loads it), asked about ``FIX_EARLIEST``,
+    before any tree could hold the fix (so a candidate merge that ran it before its
+    squash is seen): the moves from there to HEAD form an unbroken chain, that
+    second is newer than git's expiry cutoff for unreachable entries (else git may
+    have pruned an earlier stretch on the fix as a pair, leaving no gap), no move
+    shares it, and no earlier move is timed after it (a clock step back). Times must
+    also never go backwards from there to HEAD, so a clock step after the move onto
+    the fix cannot date later fixed-code rows before it.
     """
     from genesis.memory.graph_census import _expiry_cutoff, _load_serving_commit, _read_reflog
 
-    if made is None:
-        return None, "the fix commit has no readable time"
     reader, text, expiry = _load_serving_commit(), _read_reflog(repo), _expiry_cutoff(repo)
     if reader is None or text is None or expiry is None:
         return None, "the HEAD reflog or git's reflog expiry cannot be read"
     try:
         moves = reader._moves(text)
         head = _git(repo, "rev-parse", "HEAD").strip()
-        since = int(made.timestamp()) - 1
-        held = reader._since_boot(text, since, head, expiry)
-        # held[0] is HEAD at ``since``; held[k] is the commit move ``start + k`` left
+        held = reader._since_boot(text, int(FIX_EARLIEST.timestamp()), head, expiry)
+        # held[0] is HEAD at FIX_EARLIEST; held[k] is the commit move ``start + k`` left
         start = len(moves) - len(held)
         times = [w for _, _, w in moves[start:]]
         if any(later < earlier for earlier, later in zip(times, times[1:], strict=False)):
-            return None, "HEAD reflog times go backwards after the fix commit was made"
-        if _contains(repo, held[0], fix):
-            return None, "HEAD held the fix before the fix commit was made"
-        first = next((k for k in range(1, len(held)) if _contains(repo, held[k], fix)), None)
+            return None, "HEAD reflog times go backwards after the fix's migration was made"
+        if _has_fix(repo, held[0]):
+            return None, "HEAD held the fix before its migration file was made"
+        first = next((k for k in range(1, len(held)) if _has_fix(repo, held[k])), None)
     except reader._Unknown as exc:
         return None, f"the HEAD reflog cannot date the fix: {exc}"
     except GitReadError as exc:
@@ -225,29 +233,34 @@ def _reflog_move(repo: Path, fix: str, made: datetime | None) -> tuple[datetime 
 def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str]:
     """When the fix reached this install's disk, and how that was read; None when unknown.
 
-    The fix is the commit that added ``FIX_MIGRATION_PATH``. Two records can date
-    its arrival, and the earlier answer wins: the start of the first recorded update
-    whose new commit contains it (its old commit must not), and, for a fix that
-    arrived another way (a manual pull, a code-only deploy), the first HEAD reflog
-    move onto it (``_reflog_move``). Every process that could load fixed code, a
-    server boot or a memory MCP server started from disk, started after that.
-    With neither there is no cutoff. A manual pull, a manual revert, then update.sh
-    is caught by the reflog, which records both moves. The migration's first run must not precede the
-    answer (else the fix ran earlier), and the last update before that first run
-    bounds it too. Commits are resolved in the object store only
-    (``resolve_commit``). Every update whose commits resolve is read, whatever its
-    time: one that began just before the merge can still fetch it. An update that
-    began before the fix commit was made, and whose commit this clone lacks, is
-    passed over; a later unresolvable one, or a time without an offset, gives no
-    cutoff. Not detectable: an uncommitted local copy of the fix, removed before
-    update.sh brought it. It moved no HEAD and left no row, so update.sh's later
-    start is used and the cutoff falls after that copy's fixed code first ran.
+    The fix is ``FIX_MIGRATION_PATH``: a commit holds it when its tree does
+    (``_has_fix``), so the squash on main and a ``live`` merge carrying the branch's
+    own commits both count. Two records can date its arrival, and the earlier answer
+    wins: the start of the first recorded update whose new commit holds it (its old
+    commit must not), and, for a fix that arrived another way (a manual pull, a
+    code-only deploy, a candidate merge), the first HEAD reflog move onto it
+    (``_reflog_move``). Every process that could load fixed code, a server boot or
+    a memory MCP server started from disk, started after that. With neither there
+    is no cutoff. A manual pull, a manual revert, then update.sh is caught by the
+    reflog, which records both moves. The migration's first run must not precede
+    the answer (else the fix ran earlier), and the last update before that first
+    run bounds it too. A retry rewrites the migration's ``started_at``, so once it
+    has run more than once (``attempts``) its first run is unknown: then only a
+    reflog answer stands, and without one there is no cutoff. Commits are resolved
+    in the object store only (``resolve_commit``). Every update whose commits
+    resolve is read, whatever its time: one that began just before the merge can
+    still fetch it. An update that began before ``FIX_EARLIEST``, and whose commit
+    this clone lacks, is passed over; a later unresolvable one, or a time without
+    an offset, gives no cutoff. Not detectable: an uncommitted local copy of the
+    fix, removed before update.sh brought it. It moved no HEAD and left no row, so
+    update.sh's later start is used and the cutoff falls after that copy's fixed
+    code first ran.
     """
     from genesis.observability.snapshots.deploy_health import resolve_commit
 
     try:
         migration = db.execute(
-            "SELECT started_at FROM data_migrations WHERE id = ?", (FIX_MIGRATION,)
+            "SELECT started_at, attempts FROM data_migrations WHERE id = ?", (FIX_MIGRATION,)
         ).fetchone()
         updates = db.execute(
             "SELECT started_at, old_commit, new_commit FROM update_history"
@@ -257,11 +270,14 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
     timed = [(_when(at, naive_is_utc=False), old, new) for at, old, new in updates]
     if any(at is None for at, _, _ in timed):
         return None, "an update_history start time has no readable offset"
-    first_run = None
+    first_run, rerun = None, False
     if migration and migration[0]:
-        first_run = _when(migration[0], naive_is_utc=False)
-        if first_run is None:
-            return None, f"{FIX_MIGRATION}'s first run has no readable offset"
+        if migration[1] is None or migration[1] > 1:
+            rerun = True  # each retry's claim rewrote started_at
+        else:
+            first_run = _when(migration[0], naive_is_utc=False)
+            if first_run is None:
+                return None, f"{FIX_MIGRATION}'s first run has no readable offset"
     try:
         added = _git(
             repo, "log", "--diff-filter=A", "--format=%H", "HEAD", "--", FIX_MIGRATION_PATH
@@ -269,27 +285,31 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
         if not added.split():
             return None, f"no commit in this clone adds {FIX_MIGRATION_PATH}"
         fix = added.split()[-1]
-        made = _when(_git(repo, "log", "-1", "--format=%cI", fix).strip(), naive_is_utc=False)
         delivered, missing = None, "no recorded update brought the fix"
         for at, old, new in sorted(timed, key=lambda u: u[0]):
             new_sha, why = resolve_commit(repo, new)
             if new_sha is None:
-                if made is not None and at < made:
-                    continue  # began before the fix was made, and this clone lacks its commit
+                if at < FIX_EARLIEST:
+                    continue  # began before any tree held the fix; this clone lacks its commit
                 return None, f"update at {at.isoformat()}: {why}"
-            if not _contains(repo, new_sha, fix):
+            if not _has_fix(repo, new_sha):
                 continue
             old_sha, why = resolve_commit(repo, old)
             if old_sha is None:
                 return None, f"update at {at.isoformat()}: {why}"
-            if _contains(repo, old_sha, fix):
+            if _has_fix(repo, old_sha):
                 missing = f"the fix was on disk before the update at {at.isoformat()}"
             else:
                 delivered = at
             break
     except GitReadError as exc:
         return None, f"cannot read the fix's history: {exc}"
-    pulled, unread = _reflog_move(repo, fix, made)
+    pulled, unread = _reflog_move(repo)
+    if rerun and pulled is None:
+        return None, (
+            f"{FIX_MIGRATION} ran more than once, so its first run is unknown, "
+            f"and the reflog cannot date the fix: {unread}"
+        )
     bounds = [
         (t, why)
         for t, why in ((delivered, "the start of the update that brought it"), (pulled, unread))
@@ -315,16 +335,19 @@ def _segment_bounds(text: str, span: Span) -> Span:
 
 
 def _aligned(hay: str, needle: str) -> Iterable[int]:
-    """Offsets where ``needle`` sits in ``hay`` (any case) on whole ``/``-segments."""
-    low_hay, low_needle = hay.lower(), needle.lower()
-    i = low_hay.find(low_needle)
-    while i != -1:
-        j = i + len(needle)
+    """Offsets where ``needle`` sits in ``hay`` (any case) on whole ``/``-segments.
+
+    Matched on ``hay`` itself, case-insensitively, never on a lowered copy: a
+    character whose lower case is longer (``İ``) would shift every later offset."""
+    find = re.compile(re.escape(needle), re.IGNORECASE)
+    m = find.search(hay)
+    while m is not None:
+        i, j = m.span()
         if (i == 0 or hay[i - 1] == "/" or needle[0] == "/") and (
             j == len(hay) or hay[j] == "/" or needle[-1] == "/"
         ):
             yield i
-        i = low_hay.find(low_needle, i + 1)
+        m = find.search(hay, i + 1)
 
 
 def _spelled(cand: str, spans: tuple[Span, ...], other: str, at: int) -> str | None:
@@ -405,14 +428,21 @@ def _token_pattern(canonicals: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile(rf"(?:{alts}|{_TC})+")
 
 
+#: Stands in for an absent source tier, so its veto is still weighed there.
+_NO_SOURCE = source_index(())
+
+
 def _in_shape(token: str, s: int, e: int) -> bool:
-    """A path or identifier occurrence: ``/`` or ``-`` before it, ``/`` after it,
-    or ``-``, ``_``, ``.`` or ``:`` after it followed by a word character."""
+    """A path or identifier occurrence: ``/`` or ``-`` before it, a ``.`` with a
+    word character before that (``genesis.cc``), ``/`` after it, or ``-``, ``_``,
+    ``.`` or ``:`` after it followed by a word character."""
     before = token[s - 1] if s else ""
+    leader = token[s - 2] if s >= 2 else ""
     after = token[e : e + 1]
     follower = token[e + 1 : e + 2]
     return (
         before in ("/", "-")
+        or (before == "." and (leader.isalnum() or leader == "_"))
         or after == "/"
         or (after in ("-", "_", ".", ":") and (follower.isalnum() or follower == "_"))
     )
@@ -453,8 +483,11 @@ def _originals(
     occs: list[tuple[int, int, str]],
     spelled: dict[str, tuple[str, ...]],
     aliases: dict[str, str],
-) -> list[tuple[str, tuple[Span, ...]]]:
-    """Every spelling of ``token`` the old rule turns back into ``token``."""
+) -> list[tuple[str, tuple[Span, ...]]] | None:
+    """Every spelling of ``token`` the old rule turns back into ``token``; None when
+    there are more than ``MAX_ORIGINALS`` to try (the token is then left)."""
+    if math.prod(len(spelled[c]) for _, _, c in occs) > MAX_ORIGINALS:
+        return None
     out = []
     for choice in itertools.product(*(spelled[c] for _, _, c in occs)):
         parts, spans, pos = [], [], 0
@@ -510,7 +543,8 @@ def plan_row(
     """The repair plan for ``row``, or None when it holds nothing to repair: it was
     written at or after ``cutoff`` (or either time is unknown), or the old rule could
     not have produced it. ``veto`` holds spellings that count against a source-tier
-    proof, or the slot rule, but never prove one (files that discuss the alias rule)."""
+    proof, or the slot rule, but never prove one (files that discuss the alias rule);
+    it is weighed at the source tier's place whether or not ``source`` is given."""
     spelled = spellings(aliases)
     if not created_before(row, cutoff):
         return None
@@ -528,12 +562,11 @@ def plan_row(
                 ("knowledge_unit", ReferenceSet(source_tokens(row.knowledge_text), install=False))
             )
         if row.transcript_path and row.line_range:
-            text = read_transcript(row.transcript_path, row.line_range)
+            text = read_transcript(row.transcript_path, row.line_range, row.created_at)
             if text:
                 found.append(("transcript", ReferenceSet(source_tokens(text), install=False)))
         found.append(("reference", references))
-        if source is not None:
-            found.append(("source", source))
+        found.append(("source", source if source is not None else _NO_SOURCE))
         return found
 
     decisions = []
@@ -541,6 +574,8 @@ def plan_row(
         cands = _originals(token, occs, spelled, aliases)
         prose = len(occs) == 1 and _prose_shaped(token, occs[0][2])
         restored = tier = reason = None
+        if cands is None:
+            reason = "bounded"
         spelling: tuple[str, ...] = ()
         against: dict[str, tuple[Span, ...]] = {}
         for name, index in tiers() if cands else ():
@@ -577,12 +612,21 @@ def plan_row(
     return RowPlan(row, "".join([*new, row.content[pos:]]), tuple(decisions))
 
 
-def read_source_messages(path: str, line_range: tuple[int, int]) -> str | None:
+def read_source_messages(
+    path: str, line_range: tuple[int, int], created_at: str | None
+) -> str | None:
     """The user and assistant message text on lines ``line_range`` (inclusive,
     0-based, as the extractor stores them) of a transcript, parsed as
-    ``util/jsonl`` parses it for extraction. Tool output, thinking, injected
-    context records, ``<system-reminder>`` blocks and recall-tag lines are left
-    out. None when the file is missing or no longer holds those lines."""
+    ``util/jsonl`` parses it for extraction and cut where the extractor cuts a long
+    message (``EXTRACT_MAX_CHARS``), so it holds only text the extractor saw. Tool
+    output, thinking, injected context records, ``<system-reminder>`` blocks and
+    recall-tag lines are left out. None when the file is missing or no longer holds
+    those lines, or when any user or assistant message there has no readable
+    timestamp at or before ``created_at`` (the row's): a transcript rewritten at the
+    same path may hold other messages on the stored lines."""
+    written = _when(created_at) if created_at else None
+    if written is None:
+        return None
     start, end = line_range
     texts: list[str] = []
     last = -1
@@ -596,7 +640,13 @@ def read_source_messages(path: str, line_range: tuple[int, int]) -> str | None:
                     continue
                 msg = _parse_transcript_line(raw, n)
                 if msg is not None and msg.role in ("user", "assistant"):
-                    kept = _REMINDER.sub("", msg.text).splitlines()
+                    said = _when(msg.timestamp, naive_is_utc=False) if msg.timestamp else None
+                    if said is None or said > written:
+                        return None
+                    text = msg.text
+                    if len(text) > EXTRACT_MAX_CHARS:
+                        text = text[:EXTRACT_KEEP_CHARS]
+                    kept = _REMINDER.sub("", text).splitlines()
                     texts.append("\n".join(ln for ln in kept if not _RECALL_TAG.search(ln)))
     except OSError:
         return None
@@ -624,7 +674,8 @@ def repo_source_tokens(
     repo: Path, aliases: dict[str, str], *, about_rule: bool = False
 ) -> list[str]:
     """Tokens in ``repo``'s committed text holding an alias followed by a joiner
-    (``cc.invocation_failed``, ``cc-node-lockstep``), read at ``HEAD``, outside
+    (``cc.invocation_failed``, ``cc-node-lockstep``), or ending the token after a
+    ``/`` or a dotted name (``lib/cc``, ``genesis.cc``), read at ``HEAD``, outside
     ``_NOT_SOURCE`` and outside every file that discusses the alias rule itself: one
     naming ``_RULE_SYMBOLS``, or quoting a canonical form in a path or identifier
     (``/Claude Code``, ``Claude Code-tmp``), whose tokens may be the rule's examples.
@@ -633,7 +684,14 @@ def repo_source_tokens(
     if not keys:
         return []
     canon = "|".join(_ere(c) for c in {aliases[k] for k in keys})
-    rule_text = "|".join([*map(_ere, _RULE_SYMBOLS), f"/({canon})", f"({canon})[-/._:][[:alnum:]]"])
+    rule_text = "|".join(
+        [
+            *map(_ere, _RULE_SYMBOLS),
+            f"/({canon})",
+            f"[[:alnum:]_]\\.({canon})",
+            f"({canon})[-/._:][[:alnum:]]",
+        ]
+    )
     listed = _git(
         repo, "grep", "-I", "-l", "-z", "-E", rule_text, "HEAD", "--", ".", *_NOT_SOURCE, ok=(0, 1)
     )
@@ -643,7 +701,11 @@ def repo_source_tokens(
     where = [f":(literal){p}" for p in paths] if about_rule else [".", *_NOT_SOURCE]
     skip = [] if about_rule else [f":(exclude,literal){p}" for p in paths]
     alts = "|".join(map(_ere, keys))
-    pattern = rf"[[:alnum:]_.~@:+/-]*({alts})[-_.:/][[:alnum:]_.~@:+/-]*"
+    # A whole token (leftmost-longest), so the filter below sees ``lib/ccache``
+    # whole and never keeps its ``lib/cc`` prefix.
+    pattern = (
+        rf"[[:alnum:]_.~@:+/-]*(({alts})[-_.:/]|(/|[[:alnum:]_]\.)({alts}))[[:alnum:]_.~@:+/-]*"
+    )
     found = _git(
         repo,
         "grep",
