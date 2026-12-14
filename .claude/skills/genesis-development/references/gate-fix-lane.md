@@ -84,6 +84,9 @@ Applies to any PR whose diff touches the enforcement-hook surface (`scripts/revi
      needs explicit per-use approval, and only when Codex is UNAVAILABLE — still governs
      everywhere else; here the secondary runs alongside a healthy Codex, at PR open,
      without asking (owner decision, 2026-09-09). Do not generalise this to any other PR.
+     A CLI review standing in for an absent Codex under `# cli-review=<file>` is
+     Codex's slot, not the secondary's: it never also counts as round 1's second
+     reviewer, so that slot still needs its own run (#5028).
      **One head = one round on every counter, however many reviewers saw it**; write the
      local mark ONCE with combined evidence. That single mark is `--defects` if EITHER
      reviewer raised a new BLOCKER/SHOULD-FIX/P1/P2 — a clean secondary does not launder

@@ -404,6 +404,7 @@ try:
         push_arg_stream,
         split_segments,
         trailing_sigil_ids,
+        trailing_sigil_value,
         unresolved_verb_programs,
     )
 except Exception as _exc:  # noqa: BLE001 — exit 1 is NON-blocking; see degraded_exit.
@@ -9031,6 +9032,251 @@ def _override_evidence_dir() -> str:
     )
 
 
+# ── `# cli-review=<file>`: a CLI reviewer stands in for Codex (#5028) ──
+# The owner says yes in conversation to one CLI review (a model run outside
+# GitHub), the session writes its report to the evidence directory under the
+# name this gate computes, and the sigil names that file. Like the hook-surface
+# evidence above it is an anti-autopilot floor, not tamper-proof: the session
+# writes the file. What it adds is a fixed shape the gate checks, a head binding,
+# and a reviewer the override log and the merge receipt name.
+
+#: The sigil's value: a file name in the evidence directory, never a path.
+_CLI_REVIEW_VALUE_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}"
+_CLI_REVIEW_MIN_BYTES = 200
+_CLI_REVIEW_MAX_BYTES = 65536
+#: The required lines, each whole-line and present exactly once.
+_CLI_REVIEW_LINES = {
+    "Head": re.compile(r"Head: ([0-9a-f]{40})"),
+    "Reviewer": re.compile(r"Reviewer: ([A-Za-z0-9][A-Za-z0-9 ._-]{0,63})"),
+    "Scope": re.compile(r"Scope: full diff ([0-9a-f]{12})\.\.([0-9a-f]{12})"),
+    "VERDICT": re.compile(r"VERDICT: (MERGE-SAFE|no P1/P2)"),
+}
+#: Any line that starts like one of them counts toward "exactly once", so a
+# second, contrary line (`VERDICT: NOT MERGE-SAFE`) is caught, not skipped.
+_CLI_REVIEW_KEY_RE = re.compile(r"\s*(head|reviewer|scope|verdict)\s*:", re.IGNORECASE)
+#: Unicode IGNORECASE also matches look-alike keys (`REVİEWER:`, `ſcope:`, `VERDİCT:`)
+# that no ASCII name lowers to. Such a line is refused, never ignored: ignored, a
+# second `VERDİCT:` line would slip past the verdict count too (#5676 round 2).
+_CLI_REVIEW_CANON = {k.lower(): k for k in _CLI_REVIEW_LINES}
+#: The verdict is the one line whose duplicate matters, and a contrary one can be
+# spelled in more ways than any prefix list covers (`**Final verdict:**`, `1. VERDICT`,
+# `VERDICTS:`, `final_verdict:`, full-width letters, a format character such as a
+# zero-width space inside the word). So the text is normalized (NFKD, format
+# characters and combining marks dropped, casefolded) and the bare substring
+# "verdict" may occur once: on the required line. Look-alike letters from other
+# scripts, other filler characters inside the word, and a contrary conclusion that
+# never says "verdict", are not caught: the file is session-written, an anti-autopilot floor, not proof.
+# A duplicate Head, Reviewer or Scope needs no such rule, because the counted one
+# must still name the live head.
+def _cli_review_verdict_mentions(text: str) -> int:
+    # NFKD splits `İ` into `I` plus a combining dot; dropping marks (Mn) with the
+    # format characters and folding the dotless `ı` makes `VERDİCT` and `verdıct`
+    # count too, wherever they sit on a line (#5676 round 2).
+    norm = unicodedata.normalize("NFKD", text)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return norm.casefold().replace("ı", "i").count("verdict")
+
+
+def _cli_review_file_name(pr_num: str, head: str, repo: str | None) -> str:
+    """The evidence file `# cli-review=` must name: ``<repo>__<pr>__<head40>.txt``,
+    with the repo slug the hook-surface evidence uses."""
+    repo_slug = (_normalize_repo(repo) or "local").replace("/", "_")
+    return f"{repo_slug}__{pr_num}__{head}.txt"
+
+
+def _cli_review_slug(reviewer: str) -> str:
+    """The reviewer as a lowercase token for the log and the receipt (may be "")."""
+    return re.sub(r"[^a-z0-9]+", "-", reviewer.lower()).strip("-")[:32].strip("-")
+
+
+def _cli_review_schema(head: str) -> str:
+    return (
+        f"  Head: {head}\n"
+        f"  Reviewer: <name: letters, digits, space, '.', '_', '-'>\n"
+        f"  Scope: full diff <base12>..{head[:12]}   (base12: where the branch "
+        f"starts, never one of the PR's own commits)\n"
+        f"  VERDICT: MERGE-SAFE   (or: VERDICT: no P1/P2)\n"
+        f"Each line once, at the start of its line; 200 to 65536 bytes of UTF-8; a "
+        f"regular file you own, not a symlink."
+    )
+
+
+def _cli_review_evidence(
+    pr_num: str, head: str, repo: str | None = None
+) -> tuple[dict | None, str]:
+    """``(evidence, "")`` when the head's CLI-review file is valid, else
+    ``(None, the first failing check)``.
+
+    The file is opened ONCE, without following a symlink, and the bytes that
+    were checked are the bytes hashed for the receipt. The PR's commit list is
+    read last, only for a file that passed every local check (one gh call,
+    clamped by `_gh_timeout`; unreadable blocks)."""
+    name = _cli_review_file_name(pr_num, head, repo)
+    path = os.path.join(_override_evidence_dir(), name)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, f"there is no evidence file {name}"
+    except OSError as exc:
+        if os.path.islink(path):
+            return None, f"the evidence file {name} is a symbolic link"
+        return None, f"the evidence file {name} could not be opened ({exc.strerror or exc})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"the evidence file {name} is not a regular file"
+        if st.st_uid != os.getuid():
+            return None, f"the evidence file {name} is not owned by this user"
+        if not _CLI_REVIEW_MIN_BYTES <= st.st_size <= _CLI_REVIEW_MAX_BYTES:
+            return None, (
+                f"the evidence file {name} is {st.st_size} bytes, outside "
+                f"{_CLI_REVIEW_MIN_BYTES} to {_CLI_REVIEW_MAX_BYTES}"
+            )
+        chunks: list[bytes] = []
+        left = st.st_size
+        while left > 0:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    except OSError as exc:
+        return None, f"the evidence file {name} could not be read ({exc.strerror or exc})"
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) != st.st_size:
+        return None, f"the evidence file {name} changed size while it was read"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, f"the evidence file {name} is not UTF-8"
+    found: dict[str, list[str]] = {k: [] for k in _CLI_REVIEW_LINES}
+    for line in text.split("\n"):
+        line = line.rstrip()
+        key = _CLI_REVIEW_KEY_RE.match(line)
+        if key:
+            canon = _CLI_REVIEW_CANON.get(key.group(1).lower())
+            if canon is None:
+                return None, (
+                    f"the evidence file has a header line {key.group(1)!a} spelled with "
+                    f"non-ASCII letters; write the required lines in plain ASCII"
+                )
+            found[canon].append(line)
+    values: dict[str, re.Match] = {}
+    for key, pattern in _CLI_REVIEW_LINES.items():
+        if len(found[key]) != 1:
+            return None, (
+                f"the evidence file has {len(found[key])} '{key}:' lines; exactly one is required"
+            )
+        m = pattern.fullmatch(found[key][0])
+        if m is None:
+            return None, f"the evidence file's '{key}:' line is not in the required form"
+        values[key] = m
+    verdict_words = _cli_review_verdict_mentions(text)
+    if verdict_words != 1:
+        return None, (
+            f"the evidence file mentions a verdict {verdict_words} times; only its one "
+            f"'VERDICT:' line may"
+        )
+    if values["Head"].group(1) != head:
+        return None, f"the evidence file's Head is not the PR's head {head[:12]}"
+    base12, scope_head12 = values["Scope"].groups()
+    if scope_head12 != head[:12]:
+        return None, f"the evidence file's Scope does not end at the head {head[:12]}"
+    reviewer = values["Reviewer"].group(1).rstrip()
+    slug = _cli_review_slug(reviewer)
+    if not slug:
+        return None, "the evidence file's Reviewer has no letter or digit to name it by"
+    commits, why = _pr_commit_list(pr_num, repo)
+    if commits is None:
+        return None, f"could not check the Scope base: {why}"
+    if any(sha.lower().startswith(base12) for sha, _parents in commits):
+        return None, (
+            f"the Scope base {base12} is one of the PR's own commits, so the review "
+            f"did not cover the full diff"
+        )
+    return {
+        "reviewer": reviewer,
+        "slug": slug,
+        "digest": hashlib.sha256(data).hexdigest()[:12],
+    }, ""
+
+
+def _cli_review_stand_in(
+    pr_num: str,
+    head: str,
+    repo: str | None,
+    cli_review: tuple[str | None, bool],
+    msg: str,
+    cli_out: list[dict] | None,
+) -> tuple[bool, str, str | None]:
+    """The `# cli-review=` half of `_check_codex_reviewed_head`, run only when the
+    core blocked and no substitute review stood in."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return True, msg + "\n'# cli-review' could not be evaluated: the PR head read back malformed.", None
+    value, malformed = cli_review
+    name = _cli_review_file_name(pr_num, head, repo)
+    evidence = None
+    if malformed or value is None:
+        why = "the sigil carries no valid file name"
+    elif value != name:
+        why = f"the sigil names {value}, which is not this head's evidence file"
+    else:
+        evidence, why = _cli_review_evidence(pr_num, head, repo=repo)
+    if evidence:
+        if cli_out is not None:
+            cli_out.append({**evidence, "head": head})
+        return False, "", head
+    return (
+        True,
+        msg
+        + (
+            f"\n'# cli-review' did not stand in: {why}. The sigil's value must be the "
+            f"file name {name}, at {os.path.join(_override_evidence_dir(), name)}, "
+            f"which must hold:\n"
+            + _cli_review_schema(head)
+        ),
+        None,
+    )
+
+
+def _cli_review_available_note(pr_num: str, repo: str | None = None) -> str:
+    """The ``--check-pr`` freshness row's note on the current head's CLI-review file:
+    ``""`` when there is none, the reviewer when it is valid, and the first failing
+    check when it is present but unusable, so "could not check" never reads as "no
+    file". The same validator as the merge gate; the reviewer name it prints passed
+    the file's closed grammar, and every reason is composed by the gate. Without
+    ``--repo`` the file is named for the working directory's repo, resolved once here,
+    as the merge arm derives it (#5676 round 2)."""
+    repo = repo or _derive_repo_from_cwd(os.getcwd())
+    if not repo:
+        return " — cli review file not checked: the working directory's repo could not be resolved"
+    head = _pr_head_sha(pr_num, repo=repo)
+    head = (head or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return ""
+    name = _cli_review_file_name(pr_num, head, repo)
+    if not os.path.lexists(os.path.join(_override_evidence_dir(), name)):
+        return ""
+    evidence, why = _cli_review_evidence(pr_num, head, repo=repo)
+    if evidence and _owner_absent():
+        # The merge arm refuses '# cli-review' with no owner present, as it does
+        # '# substitute-review': offering it here would advertise a refused merge.
+        return (
+            f" — cli review file present for {evidence['reviewer']}; only a session "
+            f"the owner is in can merge on it"
+        )
+    if evidence:
+        # The decision in words, never the sigil's syntax (`_OWNER_DECISIONS`): CI
+        # prints this row on every PR.
+        return (
+            f" — cli review file present for {evidence['reviewer']} (merging on it "
+            f"needs the owner's {_OWNER_DECISIONS['cli-review']}; closing-session skill)"
+        )
+    return f" — cli review file not usable: {why}"
+
+
 def _pr_changed_files(pr_num: str, repo: str | None = None) -> list[str] | None:
     """Every filename the PR touches (including rename SOURCES via
     ``previous_filename`` — a guard renamed OUT of scripts/hooks/ is a hook
@@ -10406,8 +10652,17 @@ def _check_codex_reviewed_head(
     repo: str | None = None,
     substitute: bool = False,
     substitute_out: list[dict] | None = None,
+    cli_review: tuple[str | None, bool] | None = None,
+    cli_out: list[dict] | None = None,
 ) -> tuple[bool, str, str | None]:
     """The Codex freshness gate, plus the owner-approved SUBSTITUTE path.
+
+    ``cli_review`` (``(value, malformed)`` from ``# cli-review=<file>``, None when
+    absent) is the second stand-in (#5028): tried only when the core blocked and no
+    substitute review is at the head, it accepts a CLI reviewer's evidence file at
+    the exact head (`_cli_review_evidence`), returns the head so the merge is bound
+    to it, and records the evidence in ``cli_out``. Same owner-approval model as the
+    substitute; the merge arm refuses it with no owner present.
 
     Everything the core does is unchanged; see
     ``_check_codex_reviewed_head_core``. What this adds runs ONLY when the core
@@ -10438,7 +10693,7 @@ def _check_codex_reviewed_head(
     blocked, msg, verified = _check_codex_reviewed_head_core(pr_num, force=force, repo=repo)
     if not blocked or force:
         return blocked, msg, verified
-    if not substitute:
+    if not substitute and cli_review is None:
         return (
             True,
             msg
@@ -10450,14 +10705,19 @@ def _check_codex_reviewed_head(
             ),
             None,
         )
+    # One head read serves both stand-ins.
     head = _pr_head_sha(pr_num, repo=repo)
     if not head:
+        if cli_review is not None:
+            msg += "\n'# cli-review' could not be evaluated: the PR head could not be read."
         return blocked, msg, verified
     head = head.strip().lower()
     # The lane and the off-diff scoping downstream must judge the file list of
     # the head this path returns (and `--match-head-commit` then binds), not a
     # memo populated against an earlier read. Same reason the core binds it.
     _bind_pr_files_cache_head(head)
+    if not substitute:
+        return _cli_review_stand_in(pr_num, head, repo, cli_review, msg, cli_out)
     found = _substitute_reviewers_at_head(pr_num, head, repo=repo)
     if found is None:
         return (
@@ -10478,16 +10738,15 @@ def _check_codex_reviewed_head(
     )
     trouble = _check_run_trouble()
     unread = f" Also: {trouble}." if trouble else ""
-    return (
-        True,
-        msg
-        + (
-            f"\n'# substitute-review' found no other reviewer's review at head "
-            f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
-            f"must have reviewed the EXACT head being merged.{unread}"
-        ),
-        None,
+    msg += (
+        f"\n'# substitute-review' found no other reviewer's review at head "
+        f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
+        f"must have reviewed the EXACT head being merged.{unread}"
     )
+    if cli_review is not None:
+        # Substitute first; with no review at the head, the CLI file is tried.
+        return _cli_review_stand_in(pr_num, head, repo, cli_review, msg, cli_out)
+    return True, msg, None
 
 
 # ── Scheduled Claude review FRESHNESS (a review by the repo OWNER, at HEAD) ──
@@ -13357,7 +13616,9 @@ def _pr_commit_rows(pr_num: str, repo: str | None = None) -> tuple[list[dict] | 
             return None, "the PR's commit list could not be read (gh error)"
         raw = result.stdout
     commits: list[dict] = []
-    for line in (raw or "").splitlines():
+    # One JSON record per "\n": str.splitlines() also breaks on U+0085 and U+2028,
+    # which gh leaves raw inside a commit message, and would split one record.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -15167,10 +15428,16 @@ def _receipt_install() -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> str:
+def _merge_receipt(
+    payload: object, head: str, substitute_used: list[dict], cli_used: list[dict] | None = None
+) -> str:
     """The ``Gate-*`` lines for the merge this arm is about to allow, from the
     outcomes each gate recorded. A row no gate recorded makes both the rows and the
-    verdict unknown (named in ``Gate-incomplete``), never a silent ``ok``."""
+    verdict unknown (named in ``Gate-incomplete``), never a silent ``ok``.
+
+    A CLI stand-in (``# cli-review=``) is written ``cli-<reviewer>@<head12>``, which
+    no App substitute can collide with (those all end in ``[bot]``), beside
+    ``Gate-stand-in-evidence`` naming the hash of the file the gate validated."""
     outcomes = [_RECEIPT_OUTCOMES.get(r) for r in _RECEIPT_ROWS]
     rows = verdict = None
     if all(outcomes):
@@ -15182,9 +15449,12 @@ def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> s
         else:
             verdict = "PASSED"
     sigils = ",".join(f"{r['sigil']}={r['waived']}" for r in _PENDING_OVERRIDES if r.get("sigil")) or "none"
-    stand_in = None
+    stand_in = evidence = None
     if substitute_used and substitute_used[0].get("reviewers"):
         stand_in = ",".join(substitute_used[0]["reviewers"]) + "@" + head[:12]
+    elif cli_used and cli_used[0].get("slug"):
+        stand_in = f"cli-{cli_used[0]['slug']}@{head[:12]}"
+        evidence = f"sha256:{cli_used[0].get('digest', '')}"
     return compose_receipt(
         {
             "Gate-verdict": verdict,
@@ -15195,6 +15465,7 @@ def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> s
             # Present only when a substitute stood in: absent means not applicable,
             # whereas a None value means unknown and is named in Gate-incomplete.
             **({"Gate-stand-in": stand_in} if stand_in else {}),
+            **({"Gate-stand-in-evidence": evidence} if evidence else {}),
         }
     )
 
@@ -15357,6 +15628,7 @@ _OWNER_ONLY_MERGE_SIGILS = (
     "review-override",
     "scheduled-review-override",
     "substitute-review",
+    "cli-review",
     "rework-override",
     "floor-accept",
 )
@@ -15378,6 +15650,7 @@ _OWNER_DECISIONS = {
     "review-override": "findings override",
     "scheduled-review-override": "scheduled-review override",
     "substitute-review": "substitute-review approval",
+    "cli-review": "CLI-review approval",
     "rework-override": "rework override",
     "floor-accept": "floor-finding acceptance",
 }
@@ -19438,6 +19711,13 @@ def _run_merge_and_push_gates() -> int:
                 floor_accept_ids, floor_accept_bad = trailing_sigil_ids(
                     merge_seg.raw, "floor-accept"
                 )
+                # A CLI reviewer's evidence file in Codex's place (#5028). Noted as
+                # `codex-freshness`; amended to `codex-freshness:cli:<reviewer>`
+                # only when the file actually stood in.
+                cli_review_present = has_trailing_override(merge_seg.raw, "cli-review")
+                cli_review_value, cli_review_bad = trailing_sigil_value(
+                    merge_seg.raw, "cli-review", _CLI_REVIEW_VALUE_RE
+                )
                 for _sigil, _present, _waives in (
                     ("ci-override", ci_override, "ci-status"),
                     ("stale-review-override", stale_override, "codex-freshness+base-invariant"),
@@ -19450,6 +19730,7 @@ def _run_merge_and_push_gates() -> int:
                     ),
                     ("rework-override", rework_override, "rework-contract"),
                     ("floor-accept", floor_accept_present, "floor-findings"),
+                    ("cli-review", cli_review_present, "codex-freshness"),
                 ):
                     if _present:
                         # `repo` is BLANK on one path, deliberately: a legacy
@@ -19485,6 +19766,7 @@ def _run_merge_and_push_gates() -> int:
                     "review-override": force_override,
                     "scheduled-review-override": sched_override,
                     "substitute-review": substitute_review,
+                    "cli-review": cli_review_present,
                     "rework-override": rework_override,
                     "floor-accept": floor_accept_present,
                 }
@@ -19594,7 +19876,11 @@ def _run_merge_and_push_gates() -> int:
                 # branch swaps freshness+delta for its hook-surface evidence
                 # reads, files 8 + head 6 = strictly less; a `# substitute-review`
                 # merge whose core freshness blocked adds head 6 + reviews 8 +
-                # one check-run read 8 per CHECK_RUN_REVIEWS entry (#4927),
+                # one check-run read 8 per CHECK_RUN_REVIEWS entry (#4927), and a
+                # `# cli-review=` merge whose core freshness blocked adds head 6
+                # (the substitute path's read when both sigils run) + commits 15
+                # for its Scope base, read only for a file that passed every local
+                # check, plus local file I/O (#5028),
                 # each clamped by `_gh_timeout` to what is left, so an overrun
                 # still fail-closes rather than running past the wall) each reach
                 # their own block/allow decision at or inside the budget, and
@@ -19915,6 +20201,21 @@ def _run_merge_and_push_gates() -> int:
                 fresh_kwargs: dict = {}
                 if substitute_review:
                     fresh_kwargs = {"substitute": True, "substitute_out": substitute_used}
+                cli_used: list[dict] = []
+                if cli_review_present:
+                    if stale_override:
+                        # Two routes for one question; the stale one would win
+                        # silently and leave the CLI review unrecorded.
+                        print(
+                            f"BLOCKED: PR #{pr_num} — '# stale-review-override' and "
+                            f"'# cli-review' were both given; use one route: with the "
+                            f"stale override dropped, the CLI review at the head is "
+                            f"checked and recorded.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    fresh_kwargs["cli_review"] = (cli_review_value, cli_review_bad)
+                    fresh_kwargs["cli_out"] = cli_used
                 should_block, fresh_msg, verified_head = _check_codex_reviewed_head(
                     pr_num,
                     force=stale_override,
@@ -19933,7 +20234,9 @@ def _run_merge_and_push_gates() -> int:
                     _receipt_skip("codex-at-head")
                 else:
                     # A dispatched session's substitute is refused just below.
-                    _RECEIPT_OUTCOMES["codex-at-head"] = "waived" if substitute_used else "ok"
+                    _RECEIPT_OUTCOMES["codex-at-head"] = (
+                        "waived" if substitute_used or cli_used else "ok"
+                    )
                 bind_source = "Codex-verified"
                 if substitute_used:
                     # A stand-in satisfied freshness. The owner approves each use IN
@@ -19967,6 +20270,30 @@ def _run_merge_and_push_gates() -> int:
                         f"stands in for Codex under '# substitute-review' (the owner's "
                         f"approval, given in conversation). Every other merge gate still "
                         f"applies.",
+                        file=sys.stderr,
+                    )
+                elif cli_used:
+                    # A CLI reviewer's evidence file stood in (#5028). Same approval
+                    # model as the substitute above, so the same no-owner refusal.
+                    _cli = cli_used[0]
+                    bind_source = f"cli-{_cli['slug']}-verified"
+                    if _owner_absent():
+                        print(
+                            f"BLOCKED: PR #{pr_num} — '# cli-review' records the "
+                            f"owner's approval given in conversation, and no owner is "
+                            f"present in this session (a dispatched session or a detached "
+                            f"builder) who could have given it. Codex has not reviewed head "
+                            f"{verified_head[:12]}; {_cli['reviewer']} (CLI review) has.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    _amend_note("cli-review", waived=f"codex-freshness:cli:{_cli['slug']}")
+                    print(
+                        f"NOTE: PR #{pr_num} — Codex has not reviewed head "
+                        f"{verified_head[:12]}; {_cli['reviewer']} reviewed that exact head "
+                        f"(CLI evidence file sha256:{_cli['digest']}) and stands in for "
+                        f"Codex under '# cli-review' (the owner's approval, given in "
+                        f"conversation). Every other merge gate still applies.",
                         file=sys.stderr,
                     )
 
@@ -20193,7 +20520,7 @@ def _run_merge_and_push_gates() -> int:
                         late_msg = _write_merge_receipt(
                             body_file,
                             body_expected[0],
-                            _merge_receipt(payload, merge_head, substitute_used),
+                            _merge_receipt(payload, merge_head, substitute_used, cli_used),
                         )
                     if late_msg:
                         print(f"BLOCKED: PR #{pr_num} — {late_msg}", file=sys.stderr)
@@ -20776,6 +21103,7 @@ def check_pr_report(
     if blocked:
         label = "BLOCK — " + msg.splitlines()[0]
         label += _substitute_available_note(pr_num, repo=repo)
+        label += _cli_review_available_note(pr_num, repo=repo)
     else:
         # The label comes from the gate's own record for the head it verified. A
         # later head move is stated below, not used to relabel that verified pass.

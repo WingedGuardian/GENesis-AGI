@@ -97,6 +97,13 @@
       "type": "Hex High Entropy String",
       "sha1": "b36fcf28e69d23a87a4f9a687a690176c38fd0d7",
       "reason": "Public main Git commit ID in the generated merge message for PR 4987. Its SHA-1 matches the detector digest."
+    },
+    {
+      "commit": "2a45438ab46820a95e38201922c458a6efb65c58",
+      "path": "src/genesis/memory/query_embedding.py",
+      "type": "Hex High Entropy String",
+      "sha1": "1ec91ec6824d6dbbb8323ad522b5103d26918aa1",
+      "reason": "synthetic example value in a comment listing the query matcher's documented limits (#5527), not sensitive; the current source carries the inline pragma"
     }
   ]
 }

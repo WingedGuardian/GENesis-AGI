@@ -427,6 +427,27 @@ def test_malformed_peers_overlay_is_named_not_read_as_empty(peer, capsys):
     assert "peers overlay unreadable" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("value", ["[]", "null", "0"])
+def test_a_present_peers_value_that_is_not_a_mapping_is_named_not_read_as_none(
+    peer, monkeypatch, capsys, value
+):
+    """Only an absent `peers` key means none configured; `peers: []` is malformed."""
+    (peer["cfg"] / "peers.local.yaml").write_text(f"peers: {value}\n")
+    with pytest.raises(S.PeerError, match="must be a mapping keyed by peer name"):
+        S.load_peers()
+    assert cli("peers") == 2
+    assert "write `peers: {}` for none" in capsys.readouterr().err
+
+    (peer["cfg"] / "peers.local.yaml").unlink()
+    root = peer["tmp"] / "fake-repo"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "peers.yaml").write_text("# no peers key at all\n")
+    monkeypatch.setattr(S, "repo_root", lambda: root)
+    assert S.load_peers() == {}
+    assert cli("peers") == 0
+    assert "no peers configured" in capsys.readouterr().out
+
+
 def _shim(peer, monkeypatch, code: str) -> None:
     shim = peer["tmp"] / "shim"
     shim.mkdir(exist_ok=True)
