@@ -53,7 +53,33 @@ MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
 # records nothing and restarts at the same provider on the next run. The
 # outer timeout in _send_batch still bounds the whole call by what is left
 # of the run.
+#
+# That sizing only holds at the START of a run, though: a later batch may
+# begin with only seconds left, and a fixed 30s attempt would be cancelled
+# by the outer timeout before the delegate could return its timeout
+# result. _attempt_timeout_seconds therefore allocates each attempt from
+# what is actually left (see there); the outer timeout remains the
+# backstop that keeps the whole call inside the run.
 _PER_ATTEMPT_TIMEOUT_SECONDS = 30.0
+
+
+def _attempt_timeout_seconds(remaining_s: float | None) -> float:
+    """One provider attempt's timeout, allocated from the remaining budget.
+
+    At most ``_PER_ATTEMPT_TIMEOUT_SECONDS``, and at most half of what is
+    left of the run: the other half is reserved for the fallback attempt
+    (and for the router to record the cut-off provider's breaker failure
+    on its way there). A batch starting near the end of the run thus gets
+    a shorter attempt that still times out *inside* route_call — recorded,
+    chain advanced — instead of being cancelled from outside it, which
+    records nothing and retries the same slow provider first next run.
+    Unbounded (None) keeps the plain per-attempt cap.
+    """
+    if remaining_s is None:
+        return _PER_ATTEMPT_TIMEOUT_SECONDS
+    return max(0.0, min(_PER_ATTEMPT_TIMEOUT_SECONDS, remaining_s / 2))
+
+
 # Files older than this are cleaned up (stale sessions)
 STALE_FILE_AGE_S = 7 * 24 * 3600  # 7 days
 BACKLOG_WARN_LINES = 300  # kept lines in one session file worth a warning
@@ -309,6 +335,10 @@ async def process_pending_observations(
 
     obs_files = await asyncio.to_thread(_find_observation_files)
     if not obs_files:
+        # No session is waiting any more (e.g. an operator removed the last
+        # stuck session's files): prune their streaks now, not only on the
+        # path below, or stuck_sessions() reports them indefinitely.
+        _FAILED_RUNS.clear()
         return result
 
     # Atomic rename: move each JSONL to .processing so the hook creates
@@ -368,6 +398,18 @@ async def process_pending_observations(
         present = {proc.parent.name for proc, _age in candidates}
         for name in [n for n in _FAILED_RUNS if n not in present]:
             del _FAILED_RUNS[name]
+        # Advance deferred sessions' streaks for THIS run up front, whether
+        # or not the budget-limited loop below ever reaches them: the retry
+        # cadence counts runs, not visits. (A session due its retry this
+        # run keeps its streak, so a busy run that never reaches it leaves
+        # the retry due rather than pushing it a whole cycle out.)
+        deferred_this_run = {
+            name for name in present
+            if (streak := _FAILED_RUNS.get(name, 0)) >= STUCK_AFTER_FAILED_RUNS
+            and streak % STUCK_AFTER_FAILED_RUNS
+        }
+        for name in deferred_this_run:
+            _FAILED_RUNS[name] += 1
         ordered = [
             proc for proc, _age in
             sorted(candidates, key=lambda c: (_FAILED_RUNS.get(c[0].parent.name, 0), c[1]))
@@ -378,16 +420,12 @@ async def process_pending_observations(
 
         for session in sessions:
             name = session.processing_path.parent.name
-            failed_runs = _FAILED_RUNS.get(name, 0)
-            if (
-                failed_runs >= STUCK_AFTER_FAILED_RUNS
-                and failed_runs % STUCK_AFTER_FAILED_RUNS
-            ):
+            if name in deferred_this_run:
                 # A stuck batch is retried every STUCK_AFTER_FAILED_RUNS-th run,
                 # not every run: each retry costs a model call and its later
                 # lines wait behind it either way. Settling below keeps them.
-                # The streak advances so the cadence moves without a retry.
-                _FAILED_RUNS[name] = failed_runs + 1
+                # Its streak already advanced at run start (above), so the
+                # cadence moves even on runs this loop never reaches it.
                 continue
             lines = session.lines
             position = 0
@@ -635,10 +673,11 @@ async def _send_batch(
 
     ``timeout_s`` bounds the call by the run's remaining budget, so one slow
     call cannot outlive the run and make the next dispatch skip. Inside it,
-    each provider attempt is cut off after ``_PER_ATTEMPT_TIMEOUT_SECONDS``
-    by the delegate itself, so the router still records that provider's
-    breaker failure and advances the chain to a fallback within the run
-    (see the constant and the ``session_observer`` retry profile).
+    each provider attempt is cut off after the timeout allocated from that
+    remaining budget by the delegate itself, so the router still records
+    that provider's breaker failure and advances the chain to a fallback
+    within the run (see the constant, ``_attempt_timeout_seconds`` and the
+    ``session_observer`` retry profile).
     False when the call did not succeed, ran out of time, or its reply was not
     the asked-for JSON, so the caller keeps the batch.
     A note that fails to store is counted and skipped: the call itself
@@ -653,7 +692,7 @@ async def _send_batch(
             response = await router.route_call(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
-                timeout=_PER_ATTEMPT_TIMEOUT_SECONDS,
+                timeout=_attempt_timeout_seconds(timeout_s),
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.
@@ -768,6 +807,14 @@ def _restore_processing_files(processing_files: list[tuple[Path, Path]]) -> None
         if not processing_path.exists():
             continue
         try:
+            # A crash between _rename_no_replace's link and its unlink of
+            # the source leaves both names on the SAME inode: the snapshot
+            # name is redundant, not a second copy. Appending it to the
+            # original would append the file to itself and double every
+            # line — drop only the snapshot name.
+            if original.exists() and os.path.samefile(original, processing_path):
+                processing_path.unlink(missing_ok=True)
+                continue
             data = processing_path.read_bytes()
             try:
                 data.decode("utf-8")

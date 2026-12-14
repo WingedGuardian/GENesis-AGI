@@ -1327,3 +1327,176 @@ async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
     assert result.observations_sent == 3
     assert result.notes_stored == 1
     assert result.errors == 0
+
+
+# ── PR #5638 review round 2: late batches, recovery, cadence, pruning ──
+
+
+def test_attempt_timeout_is_allocated_from_the_remaining_budget():
+    import genesis.memory.session_observer as mod
+
+    cap = mod._PER_ATTEMPT_TIMEOUT_SECONDS
+    assert mod._attempt_timeout_seconds(None) == cap
+    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S) == cap
+    # A late batch with only seconds left: the attempt is cut at half the
+    # remainder, reserving the other half for the fallback attempt and for
+    # recording the cut-off provider's breaker failure.
+    assert mod._attempt_timeout_seconds(8.0) == 4.0
+    assert mod._attempt_timeout_seconds(0.0) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_late_batch_cut_off_still_advances_the_chain(
+    sessions_root, monkeypatch
+):
+    """Same guarantee as the fresh-run cut-off test, but the batch starts
+    with less remaining budget than one fixed per-attempt timeout: the
+    attempt must be allocated from what is left, or the outer timeout
+    cancels route_call before the delegate can return its timeout result
+    and no breaker failure is recorded. Scaled through the REAL Router."""
+    import asyncio as _asyncio
+
+    import genesis.memory.session_observer as mod
+    from genesis.routing.circuit_breaker import CircuitBreakerRegistry
+    from genesis.routing.degradation import DegradationTracker
+    from genesis.routing.router import Router
+    from genesis.routing.types import (
+        BudgetStatus,
+        CallResult,
+        CallSiteConfig,
+        ProviderConfig,
+        RoutingConfig,
+    )
+
+    site_cfg, profile = _shipped_observer_profile()
+    providers = {
+        name: ProviderConfig(
+            name=name, provider_type="test", model_id="m",
+            is_free=True, rpm_limit=None, open_duration_s=120,
+        )
+        for name in ("slow", "healthy")
+    }
+    config = RoutingConfig(
+        providers=providers,
+        call_sites={
+            "21_session_observer": CallSiteConfig(
+                id="21_session_observer", chain=["slow", "healthy"],
+                retry_profile=site_cfg.retry_profile,
+            )
+        },
+        retry_profiles={site_cfg.retry_profile: profile},
+    )
+    breakers = CircuitBreakerRegistry(providers, persist=False, restore_state=False)
+
+    class _Delegate:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def call(self, provider, model_id, messages, **kwargs):
+            self.calls.append(provider)
+            if provider == "slow":
+                timeout = kwargs.get("timeout")
+                try:
+                    await _asyncio.wait_for(_asyncio.sleep(30), timeout=timeout)
+                except TimeoutError:
+                    return CallResult(
+                        success=False, status_code=408,
+                        error=f"litellm call exceeded hard timeout of {timeout}s",
+                    )
+                return CallResult(success=False, status_code=503, error="down")
+            return CallResult(
+                success=True, cost_usd=0.0,
+                content=json.dumps({"notes": [{
+                    "title": "via fallback", "type": "discovery",
+                    "narrative": "n", "files": [], "concepts": [],
+                }]}),
+            )
+
+    class _CostTracker:
+        db = None
+
+        async def check_budget(self):
+            return BudgetStatus.UNDER_LIMIT
+
+        async def record(self, *args, **kwargs):
+            pass
+
+    delegate = _Delegate()
+    router = Router(
+        config=config, breakers=breakers, cost_tracker=_CostTracker(),
+        degradation=DegradationTracker(), delegate=delegate,
+    )
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    # Scaled run budget far below the fixed per-attempt cap: the attempt
+    # only fits (and leaves room for the fallback) if it is allocated
+    # from the remaining budget instead of passed through unchanged.
+    monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", 1.0)
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert delegate.calls == ["slow", "healthy"]
+    assert breakers.get("slow").consecutive_failures == 1
+    assert result.observations_sent == 3
+    assert result.notes_stored == 1
+    assert result.errors == 0
+
+
+def test_recovery_does_not_append_a_hard_linked_snapshot_to_itself(tmp_path):
+    """A crash after _rename_no_replace's link but before unlinking the
+    source leaves both names on one inode; merging them must not append
+    the file to itself (which would double every line)."""
+    import os
+
+    original = tmp_path / "tool_observations.jsonl"
+    original.write_text('{"tool": "Read"}\n')
+    processing = tmp_path / "tool_observations.jsonl.processing"
+    os.link(original, processing)
+
+    _restore_processing_files([(original, processing)])
+
+    assert original.read_text() == '{"tool": "Read"}\n'  # exactly once
+    assert not processing.exists()  # only the redundant snapshot name goes
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_session_advances_even_when_never_reached(
+    sessions_root, monkeypatch
+):
+    """Two failing sessions end the run before the stuck one is visited;
+    its deferral streak must still advance for this run."""
+    import os
+
+    import genesis.memory.session_observer as mod
+
+    bad1 = _session_file(sessions_root, "sid-bad1", 2)
+    bad2 = _session_file(sessions_root, "sid-bad2", 2, start=50)
+    stuck = _session_file(sessions_root, "sid-stuck", 2, start=100)
+    os.utime(bad1, (1_000_000, 1_000_000))
+    os.utime(bad2, (1_000_001, 1_000_001))  # both lead the run
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [bad1, bad2, stuck])
+    mod._FAILED_RUNS["sid-stuck"] = mod.STUCK_AFTER_FAILED_RUNS + 1  # deferred
+
+    router = _router(success=False)
+    await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert router.route_call.await_count == 2  # the two failures ended the run
+    assert mod._FAILED_RUNS["sid-stuck"] == mod.STUCK_AFTER_FAILED_RUNS + 2
+    assert len(_kept(stuck)) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_empty_scan_prunes_failure_streaks(sessions_root, monkeypatch):
+    """Removing the last stuck session's waiting files must clear its
+    streak even though the run then has nothing to process."""
+    import genesis.memory.session_observer as mod
+
+    mod._FAILED_RUNS["sid-gone"] = mod.STUCK_AFTER_FAILED_RUNS
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [])
+
+    result = await process_pending_observations(store=AsyncMock(), router=AsyncMock())
+
+    assert result.files_processed == 0
+    assert mod._FAILED_RUNS == {}
+    assert mod.stuck_sessions() == {}
