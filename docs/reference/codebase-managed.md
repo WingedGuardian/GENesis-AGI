@@ -1528,6 +1528,15 @@ operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
 
+After the GitNexus native process exits successfully and the reporter records
+the terminal outcome, the reporter compares the worker cgroup's peak memory
+with its verified cap. A peak at or above 85%
+writes one warning to the indexing runner log
+(`~/.genesis/code-intelligence-runner.log` for timer runs). It includes the
+peak, cap, remaining bytes and invocation ID. A missing or invalid reading
+logs that headroom is unavailable. Queue settlement uses the recorded terminal
+outcome.
+
 Before reservation, selection reads metadata only: the selected Node inode and
 one packaged GitNexus entry must be identifiable without running Node, npm or
 provider version commands. After startup ACK and durable registration, the
