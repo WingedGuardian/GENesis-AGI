@@ -10,7 +10,7 @@ Prints a comma-separated list: regressed subsystem names, `<name>:gone`, and
 `check:*` sentinels for anything it could not establish. EMPTY means "checked,
 nothing regressed" and nothing else. stdlib only; the venv may be mid-reinstall.
 
-Environment: SERVER_PID, SERVER_PID_BEFORE, MANIFEST_BEFORE. The manifest path is
+Environment: SERVER_PID, SERVER_PID_BEFORE, MANIFEST_BEFORE, RESTART_SHAPE. The manifest path is
 ~/.genesis/bootstrap_manifest.json. The reasoning behind each rule is in
 update.sh's health block, which calls this.
 """

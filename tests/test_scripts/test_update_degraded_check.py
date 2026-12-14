@@ -108,6 +108,8 @@ def _run(
     pid_before: str | None = None,
     no_python: bool = False,
     restart_shape: str | None = None,
+    unit_active: bool = True,
+    were_running: tuple[str, ...] = (),
     label: str = "case",
 ) -> tuple[str, str, int]:
     """Drive the shipped block. Returns (DEGRADED value, combined output, rc).
@@ -125,8 +127,18 @@ def _run(
     bindir.mkdir()
     (bindir / "curl").write_text(f"#!/bin/bash\ncat <<'EOF'\n{_HEALTH_JSON}\nEOF\n")
     (bindir / "curl").chmod(0o755)
-    # systemctl shim: only `show ... -p MainPID --value` is consulted here.
-    (bindir / "systemctl").write_text(f"#!/bin/bash\necho '{main_pid}'\n")
+    # systemctl shim: `show ... -p MainPID --value` reports the pid; `is-active`
+    # reports whether the unit is up, so the re-derive branch can be pinned.
+    _is_active_rc = 0 if unit_active else 1
+    (bindir / "systemctl").write_text(
+        "#!/bin/bash\n"
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "is-active" ]; then\n'
+        f"    exit {_is_active_rc}\n"
+        "  fi\n"
+        "done\n"
+        f"echo '{main_pid}'\n"
+    )
     (bindir / "systemctl").chmod(0o755)
     if no_python:
         # Shadow python3 so the interpreter leg fails (127), exercising the bash
@@ -136,12 +148,14 @@ def _run(
 
     before_json = json.dumps(before) if before is not None else ""
     pid_b = pid_before if pid_before is not None else (_OLD_PID if before is not None else "")
+    were_running_sh = " ".join(f'"{s}"' for s in were_running)
     harness = f"""#!/bin/bash
 set -Eeuo pipefail
 HEALTH_OK=true
 MANIFEST_DELTA_PY="$(cat "{REPO / "scripts" / "lib" / "manifest_delta.py"}")"
 MANIFEST_BEFORE={json.dumps(before_json)}
 SERVER_PID_BEFORE="{pid_b}"
+WERE_RUNNING=({were_running_sh})
 {'' if restart_shape is None else f'RESTART_SHAPE="{restart_shape}"'}
 _do_rollback() {{ echo "ROLLBACK-CALLED: $*"; exit 9; }}
 {_extract_degraded_block(text)}
@@ -242,6 +256,53 @@ def test_restored_systemd_server_is_checked_despite_prestop_shape(
     )
     assert rc == 0, out
     assert value == "router", f"restored systemd server must be checked; got {value!r}"
+
+
+@pytest.mark.parametrize("shape,expected", [
+    ("bridge-only", "check:bridge-only"),
+    ("bare-process", "check:bare-process-server"),
+])
+def test_shape_specific_token_is_emitted(
+    tmp_path: Path, text: str, shape: str, expected: str
+) -> None:
+    """Pin the tokens themselves. The manifest check exits early for a restart
+    where genesis-server is not the unit that came up, and the exact token is the
+    only artefact it leaves behind (it reaches the update-failure alert verbatim).
+    A rename here would silently degrade that signal to a generic sentinel."""
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok"}),
+        restart_shape=shape,
+        unit_active=False,
+        # genesis-server is NOT among the restarted services, so the re-derive
+        # keeps the captured shape and the token under test is the captured one.
+        were_running=("genesis-bridge",),
+        label=f"shape-{shape}",
+    )
+    assert rc == 0, out
+    assert value == expected, f"{shape} must emit {expected}; got {value!r}"
+
+
+def test_inactive_unit_rederives_bare_process(tmp_path: Path, text: str) -> None:
+    """The inactive-unit branch of the re-derive. Recovery can add genesis-server
+    after RESTART_SHAPE was captured, and _start_genesis_server falls back to a
+    direct start when the unit will not come up. With the unit inactive and
+    genesis-server among the restarted services, the check must treat the shape
+    as bare-process rather than the pre-stop shape (here: bridge-only)."""
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok"}),
+        restart_shape="bridge-only",
+        unit_active=False,
+        were_running=("genesis-server",),
+        label="rederive-bare",
+    )
+    assert rc == 0, out
+    assert value == "check:bare-process-server", f"got {value!r}"
 
 
 def test_improvement_is_not_reported(tmp_path: Path, text: str) -> None:
