@@ -10148,7 +10148,8 @@ def _check_codex_reviewed_head_core(
                 True,
                 (
                     f"Codex's review at head {head[:12]} of PR #{pr_num} came before the "
-                    f"30-minute cool-down after its newest base change ended, so it does "
+                    f"{int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)}-minute "
+                    f"cool-down after its newest base change ended, so it does "
                     f"not count.\n"
                     f"{why}\n"
                     f"To clear it: push an empty commit, then comment '@codex review'.\n"
