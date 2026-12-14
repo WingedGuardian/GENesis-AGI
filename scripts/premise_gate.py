@@ -396,10 +396,13 @@ def _sync_missing_label(plan: Plan, issue: dict, labels: set[str], *, may_add: b
         _, missing, _ = premise_gaps(
             issue.get("body") or "", build=False, created_at=issue.get("created_at") or ""
         )
-    if missing and MISSING_LABEL not in labels and may_add:
+    # Matched without case and removed under its actual spelling, as rule 5 reads it
+    # without case: an exact-case miss would leave a stale hold stripping invitations.
+    held = sorted(n for n in labels if n.casefold() == MISSING_LABEL)
+    if missing and not held and may_add:
         plan.add.append(MISSING_LABEL)
-    elif not missing and MISSING_LABEL in labels:
-        plan.remove.append(MISSING_LABEL)
+    elif not missing and held:
+        plan.remove.extend(held)
 
 
 def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:

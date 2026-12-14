@@ -1174,6 +1174,26 @@ def test_rule5_a_standing_premises_missing_removes_the_invitation() -> None:
     assert "help wanted" in plan.remove
 
 
+@pytest.mark.parametrize("spelling", ["Premises-Missing", "PREMISES-MISSING"])
+def test_rule5_a_mixed_case_premises_missing_clears_and_keeps_the_invitation(spelling) -> None:
+    # The writer must match the hold the way rule 5 reads it (without case), or an
+    # answered issue keeps a stale hold and loses its invitation (PR #5754 round 1).
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", spelling]))
+    assert spelling in plan.remove and "help wanted" not in plan.remove
+
+
+def test_rule5_a_mixed_case_premises_missing_still_holds_while_unanswered() -> None:
+    plan = gate.decide(
+        _event("edited", "Just a bug report.", labels=["help wanted", "Premises-Missing"])
+    )
+    assert "help wanted" in plan.remove and gate.MISSING_LABEL not in plan.add
+
+
+def test_a_mixed_case_premises_missing_is_not_added_twice() -> None:
+    plan = gate.decide(_event("edited", "Just a bug report.", labels=["Premises-Missing"]))
+    assert gate.MISSING_LABEL not in plan.add
+
+
 def test_rule5_premises_answered_in_this_run_lift_that_hold() -> None:
     # Rule 2 removes premises-missing once the body answers them; rule 5 judges the
     # labels as the run leaves them, so that hold no longer strips.
