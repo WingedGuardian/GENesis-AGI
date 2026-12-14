@@ -757,18 +757,16 @@ interrupted initialization is kept as is. Restore checks a clean SQLite copy
 read-only and refuses any other journal in a bundle, so a certified bundle never
 holds a hot journal. Certification then runs the production `strict-cutover` and
 `automatic-ready` commands on a second throwaway copy, removed afterwards, and
-writes `restore-verified` only when both exit 0. So `restore-verified` means
-the production commands accept the copy, not that every key and constraint is
-present: strict cutover currently accepts a queue whose `provider_state` lost
-its key (#5555). A successful rehearsal returns
+writes `restore-verified` only when both exit 0. The production commands
+check the keys used for queue writes and deduplication. A successful rehearsal returns
 the schema version and the cutover state and leaves `restore-verified` next to
 `index-requests`. A failure
 keeps the available copy for diagnosis. Keep the bundle intact and treat both
 locations as private queue data. Production replacement requires its own
 recovery decision.
 
-`automatic-ready` checks the required queue columns on the same read-only
-snapshot as the completion record. It exits 0 for validated completion,
+`automatic-ready` checks the required queue columns and write keys on the same
+read-only snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an
 observation error. Older
 captured readers refuse the positive flag. A ready result permits the
