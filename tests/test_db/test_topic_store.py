@@ -327,6 +327,67 @@ async def test_the_newest_retired_config_topic_is_the_one_restored(mdb):
     assert await topics.restore_topic(mdb, config_ref="m:x") == ids[1]
 
 
+async def test_a_config_name_follows_its_listing_and_nothing_else_is_touched(mdb):
+    made = (await topics.add_topic(mdb, display_name="x", kind="named")).id
+    cfg = (await topics.add_name(mdb, topic_id=made, name="x", source_class="config")).id
+    inf = (await topics.add_name(mdb, topic_id=made, name="y", source_class="inferred")).id
+    await mdb.execute("UPDATE topic_names SET generic = 1")
+    await mdb.commit()
+    before = await _version(mdb)
+    assert await topics.set_config_name_generic_by(mdb, cfg, "config")
+    assert not mdb.in_transaction and await _version(mdb) == before + 1
+    rows = dict(
+        await (
+            await mdb.execute(
+                "SELECT id, generic || '/' || IFNULL(generic_set_by, '') FROM topic_names"
+            )
+        ).fetchall()
+    )
+    assert rows == {cfg: "0/config", inf: "1/"}
+    # Already in that state: no write, no bump, no open transaction.
+    assert not await topics.set_config_name_generic_by(mdb, cfg, "config")
+    assert not mdb.in_transaction and await _version(mdb) == before + 1
+    # Never touches a name of another class.
+    assert not await topics.set_config_name_generic_by(mdb, inf, "config")
+    assert not mdb.in_transaction
+    assert await topics.set_config_name_generic_by(mdb, cfg, None)
+
+
+async def test_config_never_overrides_a_higher_ranked_or_job_set_flag_it_did_not_set(mdb):
+    """Listing takes over an unset or job-set flag, never an owner one; unlisting
+    releases only the protection configuration itself applied (spec D-3 rank)."""
+    made = (await topics.add_topic(mdb, display_name="x", kind="named")).id
+    ids = {}
+    for name in ("own", "job"):
+        ids[name] = (await topics.add_name(mdb, topic_id=made, name=name, source_class="config")).id
+    await mdb.execute(
+        "UPDATE topic_names SET generic = 1, generic_set_by = 'owner' WHERE id = ?", (ids["own"],)
+    )
+    await mdb.execute(
+        "UPDATE topic_names SET generic = 1, generic_set_by = 'inferred' WHERE id = ?",
+        (ids["job"],),
+    )
+    await mdb.commit()
+
+    async def state(name):
+        return tuple(
+            await (
+                await mdb.execute(
+                    "SELECT generic, generic_set_by FROM topic_names WHERE id = ?", (ids[name],)
+                )
+            ).fetchone()
+        )
+
+    assert not await topics.set_config_name_generic_by(mdb, ids["own"], "config")
+    assert not await topics.set_config_name_generic_by(mdb, ids["own"], None)
+    assert await state("own") == (1, "owner")
+    assert not await topics.set_config_name_generic_by(mdb, ids["job"], None)
+    assert await state("job") == (1, "inferred")
+    assert await topics.set_config_name_generic_by(mdb, ids["job"], "config")
+    assert await state("job") == (0, "config")
+    assert not mdb.in_transaction
+
+
 async def test_uncommitted_writes_batch_under_the_callers_commit(mdb):
     topic_id = (
         await topics.add_topic(

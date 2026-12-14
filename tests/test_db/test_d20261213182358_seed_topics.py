@@ -307,6 +307,23 @@ def test_verify_stays_true_when_a_concept_qualifies_after_the_cutoff(dbpath):
     assert "late" not in _topics(dbpath)
 
 
+def test_a_database_path_with_uri_characters_is_read_where_it_is_written(dbpath, monkeypatch):
+    """The read-only connections encode the path, so `#` or `?` in it cannot open
+    (or create) another file than the one the writer uses."""
+    odd = dbpath.with_name("gen#e?sis.db")
+    dbpath.rename(odd)
+    monkeypatch.setattr(mig, "genesis_db_path", lambda: str(odd))
+    with _con(odd) as con:
+        _entity(con, "p1", "Genesis", etype="product")
+        con.commit()
+    out = mig.migrate()
+    assert out["topics_created"] == 1
+    assert mig.verify() is True
+    assert sorted(p.name for p in odd.parent.iterdir() if p.suffix == ".db" or p.name == "gen") == [
+        odd.name
+    ]
+
+
 def test_writes_commit_in_batches(dbpath, monkeypatch):
     monkeypatch.setattr(mig, "_BATCH", 2)
     with _con(dbpath) as con:

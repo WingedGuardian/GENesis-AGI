@@ -67,6 +67,14 @@ class Entry(NamedTuple):
     complete: bool  # False when a listed-names value was unreadable: retire none of them
 
 
+class _Have(NamedTuple):
+    """A live ``config`` name already stored: its row id and the attributes configuration sets."""
+
+    id: int
+    set_by: str | None
+    generic: bool
+
+
 Wanted = dict[str, Entry]
 
 
@@ -174,7 +182,7 @@ async def _ensure_entry(
     ref: str,
     entry: Entry,
     topic_id: str | None,
-    have_by_topic: dict[str, dict[str, int]],
+    have_by_topic: dict[str, dict[str, _Have]],
     counts: Counter[str],
 ) -> str:
     """Make ``ref``'s topic live with ``entry``'s names; return the topic id."""
@@ -190,21 +198,27 @@ async def _ensure_entry(
             counts["topics_created"] += topic.created
     have = have_by_topic.get(topic_id, {})
     for name, set_by in entry.names.items():
-        if name not in have:
-            added = await topics.add_name(
-                db,
-                topic_id=topic_id,
-                name=name,
-                source_class="config",
-                generic_set_by=set_by,
-                _commit=False,
-            )
-            counts["names_added"] += added.created
+        if name in have:
+            row = have[name]
+            if row.set_by != set_by or (set_by == "config" and row.generic):
+                counts["names_updated"] += await topics.set_config_name_generic_by(
+                    db, row.id, set_by, _commit=False
+                )
+            continue
+        added = await topics.add_name(
+            db,
+            topic_id=topic_id,
+            name=name,
+            source_class="config",
+            generic_set_by=set_by,
+            _commit=False,
+        )
+        counts["names_added"] += added.created
     if entry.complete:
-        for name, name_id in have.items():
+        for name, row in have.items():
             if name not in entry.names:
                 counts["names_retired"] += await topics.retire_name(
-                    db, name_id, source_class="config", _commit=False
+                    db, row.id, source_class="config", _commit=False
                 )
     return topic_id
 
@@ -231,15 +245,16 @@ async def _reconcile(db: aiosqlite.Connection, sources: dict[str, Wanted | None]
     )
     # Live config names of every config topic, retired ones included, so a
     # restored topic's surviving names are known too.
-    have: dict[str, dict[str, int]] = {}
-    for topic_id, name, name_id in await (
+    have: dict[str, dict[str, _Have]] = {}
+    for topic_id, name, name_id, set_by, generic in await (
         await db.execute(
-            "SELECT n.topic_id, n.name, n.id FROM topic_names n JOIN topics t ON t.id = n.topic_id "
+            "SELECT n.topic_id, n.name, n.id, n.generic_set_by, n.generic "
+            "FROM topic_names n JOIN topics t ON t.id = n.topic_id "
             "WHERE t.config_ref IS NOT NULL AND n.source_class = 'config' "
             "AND n.retired_at IS NULL"
         )
     ).fetchall():
-        have.setdefault(topic_id, {})[name] = name_id
+        have.setdefault(topic_id, {})[name] = _Have(name_id, set_by, bool(generic))
     members = dict(
         await (
             await db.execute(

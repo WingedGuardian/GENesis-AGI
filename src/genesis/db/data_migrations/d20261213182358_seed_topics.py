@@ -36,6 +36,7 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 from genesis.db.connection import MIGRATION_BUSY_TIMEOUT_MS
 from genesis.env import genesis_db_path
@@ -137,6 +138,11 @@ def _live_members(con: sqlite3.Connection) -> dict[str, str]:
     )
 
 
+def _ro_uri(path: str | Path) -> str:
+    """A read-only file URI with the path encoded (a `#` or `?` must not open another file)."""
+    return Path(path).resolve().as_uri() + "?mode=ro"
+
+
 async def _amigrate(path: str) -> dict:
     from genesis.db.connection import connect_aiosqlite_rw
     from genesis.db.crud import topics
@@ -155,7 +161,7 @@ async def _amigrate(path: str) -> dict:
             if db.in_transaction:  # never commit the reconciler's half-done writes
                 await db.rollback()
 
-        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as ro:
+        with closing(sqlite3.connect(_ro_uri(path), uri=True)) as ro:
             groups, counts = _plan(ro, cutoff)
             held = _held(ro)
             members = _live_members(ro)
@@ -228,7 +234,7 @@ def verify() -> bool:
     concept the live server makes qualify later never fails the check. With no
     ledger row (never claimed), the cutoff is now.
     """
-    with closing(sqlite3.connect(f"file:{genesis_db_path()}?mode=ro", uri=True)) as con:
+    with closing(sqlite3.connect(_ro_uri(genesis_db_path()), uri=True)) as con:
         row = con.execute(
             "SELECT started_at FROM data_migrations WHERE id = ?", (MIGRATION_ID,)
         ).fetchone()

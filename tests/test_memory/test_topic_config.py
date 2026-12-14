@@ -208,6 +208,24 @@ async def test_enrolled_agent_peers_give_topics_and_an_inactive_one_retires(db):
     assert "agent:peer-b" not in await _live(db)
 
 
+async def test_an_existing_name_follows_a_names_list_edit(db, overlay):
+    """Listing the peer's own name under names: (or removing it again) updates the
+    existing row's generic_set_by, so the store equals a fresh reconcile."""
+    bare = "peers:\n  twin:\n    ssh_host: peer-host\n    root: /srv/genesis\n"
+    overlay("peers.local.yaml", bare)
+    await topic_config.ensure_config_topics(db)
+    topic_id = (await _live(db))["peer:twin"]
+    assert await _names(db, topic_id) == {"twin": ("config", 0, None)}
+    await db.execute("UPDATE topic_names SET generic = 1 WHERE topic_id = ?", (topic_id,))
+    await db.commit()
+    overlay("peers.local.yaml", bare + '    names: ["twin"]\n')
+    await topic_config.ensure_config_topics(db)
+    assert await _names(db, topic_id) == {"twin": ("config", 0, "config")}
+    overlay("peers.local.yaml", bare)
+    await topic_config.ensure_config_topics(db)
+    assert await _names(db, topic_id) == {"twin": ("config", 0, None)}
+
+
 async def test_a_second_run_writes_nothing(db, overlay):
     overlay("peers.local.yaml", PEER)
     await _agent(db, "peer-a")

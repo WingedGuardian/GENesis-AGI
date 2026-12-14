@@ -1,7 +1,8 @@
 """CRUD for the topic store: topics, their names, member entities and card lines.
 
 Retiring is by ``retired_at`` alone, never a delete: :func:`retire_topic`,
-:func:`retire_name` and :func:`restore_topic` serve the configuration reconciler
+:func:`retire_name`, :func:`restore_topic` and :func:`set_config_name_generic_by`
+serve the configuration reconciler
 (``memory/topic_config``), which retires only what configuration wrote and
 restores a configuration topic whose entry comes back. Rank-checked replacing
 arrives with topic spec PR 4. Each write is insert-or-get where the store has a key for it (a
@@ -330,6 +331,43 @@ async def retire_topic(
         "UPDATE topic_members SET retired_at = ? WHERE topic_id = ? AND retired_at IS NULL",
         (now, topic_id),
     )
+    await bump_version(db, _commit=_commit)
+    return True
+
+
+async def set_config_name_generic_by(
+    db: aiosqlite.Connection,
+    name_id: int,
+    generic_set_by: str | None,
+    *,
+    _commit: bool = True,
+) -> bool:
+    """Set a live ``config`` name's ``generic_set_by``; returns whether the row changed.
+
+    The configuration reconciler's only name attribute that follows configuration:
+    a name listed under ``names:`` is protected (``'config'``, and its generic flag
+    cleared, AM-6); one no longer listed returns to ``None``. Configuration never
+    overrides a flag a higher-ranked source set (``owner``, ``owner_directed``),
+    and unlisting releases only a protection configuration itself set. The class
+    and rank guards are in the statement.
+    """
+    if generic_set_by is not None:
+        _check(generic_set_by, SOURCE_CLASSES, "generic_set_by")
+    cursor = await db.execute(
+        "UPDATE topic_names SET generic_set_by = ?,"
+        " generic = CASE WHEN ? = 'config' THEN 0 ELSE generic END"
+        " WHERE id = ? AND retired_at IS NULL AND source_class = 'config'"
+        # Rank (spec D-3): listing takes over an unset or job-set flag, never an
+        # owner one; unlisting releases only the protection configuration applied.
+        " AND CASE WHEN ? = 'config'"
+        " THEN (generic_set_by IS NULL OR generic_set_by IN ('config', 'inferred'))"
+        " AND (generic_set_by IS NOT 'config' OR generic != 0)"
+        " ELSE generic_set_by = 'config' END",
+        (generic_set_by, generic_set_by, name_id, generic_set_by),
+    )
+    if cursor.rowcount == 0:
+        await _end_noop(db, _commit)
+        return False
     await bump_version(db, _commit=_commit)
     return True
 
