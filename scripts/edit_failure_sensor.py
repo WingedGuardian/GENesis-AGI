@@ -41,11 +41,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
+# Retention horizons copied from ``genesis.db.crud.tool_call_outcomes``
+# (``ROW_RETENTION_DAYS`` / ``SNIPPET_RETENTION_DAYS`` there) so that module
+# load needs no genesis import; keep the values in step with that module.
 ROW_RETENTION_DAYS = 180
 SNIPPET_RETENTION_DAYS = 90
 
 # GENESIS_DB_PATH override exists for tests/verification only; production
-# hooks rely on the default. Keep this script stdlib-only (no genesis imports).
+# hooks rely on the default. Module load stays stdlib-only; the one genesis
+# reach (``_scrub_text`` below) is imported lazily at call time, guarded.
 _DB_PATH = Path(
     os.environ.get("GENESIS_DB_PATH", "")
     or Path.home() / "genesis" / "data" / "genesis.db"
@@ -56,22 +60,24 @@ _DB_PATH = Path(
 # long before the tail window could roll past them in steady state.
 _MAX_SCAN_BYTES = 25_000_000
 
-# Guarded, fail-open lazy import of scrub_text from genesis; avoids mutating
-# sys.path at module level and exposing mcp/memory as top-level modules.
-def _lazy_scrub_text():
-    """Return scrub_text if available, otherwise a fail-open stub."""
+
+def _scrub_text(text: str | None) -> tuple[str | None, bool]:
+    """Scrub text via genesis, imported lazily inside this guard at call time.
+
+    Module load stays stdlib-only: no package-internal directory is added
+    to ``sys.path`` (that would expose ``mcp``/``memory`` as top-level modules)
+    and genesis is not imported until a snippet is actually scrubbed. Any
+    import or scrub failure withholds the text -- ``(None, True)``, matching
+    the shared scrubber's fail-closed policy -- while the outcome row is
+    still recorded; unscrubbed text is never stored.
+    """
     try:
-        from genesis.transcript_analytics.scrub import scrub_text  # noqa: E402
-        return scrub_text
+        from genesis.transcript_analytics.scrub import scrub_text
+
+        return scrub_text(text)
     except Exception:
-        def _stub_scrub(text: str | None) -> tuple[str | None, bool]:
-            if not text:
-                return None, False
-            return text[:200], False
-        return _stub_scrub
+        return None, True
 
-
-_scrub_text = _lazy_scrub_text()
 
 # Events that deliver a transcript to scan. Stop is the per-turn workhorse;
 # SessionEnd narrows the gap for a session that ends after a tool result but
@@ -445,7 +451,6 @@ def _scan_transcript_outcomes(data: dict) -> None:
             if parsed_ts is not None and parsed_ts < now - timedelta(days=ROW_RETENTION_DAYS):
                 continue  # past the horizon: do not resurrect
         else:
-            ts = _now_iso()
             parsed_ts = now
 
         # Snippet horizon (90 days) matching the transcript writer.
@@ -463,8 +468,8 @@ def _scan_transcript_outcomes(data: dict) -> None:
             # writer's behaviour of withholding failure text past 90 days.
             error_snippet = None
         elif is_err:
-            scrubbed, _failed = _scrub_text(error_text)
-            error_snippet = scrubbed[:200] if scrubbed else None
+            scrubbed, failed = _scrub_text(error_text)
+            error_snippet = scrubbed[:200] if scrubbed and not failed else None
         else:
             error_snippet = None
 
@@ -475,6 +480,11 @@ def _scan_transcript_outcomes(data: dict) -> None:
                 file_path,
                 0 if is_err else 1,
                 error_snippet,
+                # Stored as the parsed instant in extended ISO form, never
+                # the raw transcript string: the prune compares with SQLite
+                # datetime(), which rejects compact spellings such as
+                # 20261212T120000Z that Python accepts, and an unreadable
+                # stamp would outlive every retention horizon (#4725).
                 parsed_ts.isoformat() if parsed_ts is not None else _now_iso(),
                 tid,
             )
