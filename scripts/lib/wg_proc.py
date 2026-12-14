@@ -105,6 +105,19 @@ def _safe(raw: bytes) -> str:
     return "".join(out) or "?"
 
 
+def _own_pid_domain() -> str:
+    """This process's pid domain, as Claude Code spells it (best-effort)."""
+    try:
+        machine_id = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        machine_id = ""
+    try:
+        namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        namespace = ""
+    return f"linux:{machine_id}:{namespace}"
+
+
 def _read(name: str, dfd: int) -> bytes:
     fd = os.open(name, os.O_RDONLY, dir_fd=dfd)
     try:
@@ -343,8 +356,10 @@ def _registry_session(pid: str, start: str) -> str:
 
     The entry is Claude Code's own claim for that pid (``sessions/<pid>.json``
     under ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``); it is believed only when
-    its ``procStart`` agrees with the claude process actually read (or either
-    is unknown), so a recycled pid never inherits a dead session's id."""
+    its ``pidDomain`` equals this process's own domain (when both are known)
+    and its ``procStart`` agrees with the claude process actually read (or
+    either is unknown), so a recycled pid or another domain never inherits a
+    dead session's id."""
     base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
     try:
         data = (Path(base) / "sessions" / f"{pid}.json").read_bytes()
@@ -357,6 +372,13 @@ def _registry_session(pid: str, start: str) -> str:
         return ""
     entry_pid = obj.get("pid")
     if isinstance(entry_pid, int) and entry_pid != int(pid):
+        return ""
+    pid_domain = obj.get("pidDomain")
+    if isinstance(pid_domain, str):
+        own = _own_pid_domain()
+        if own and pid_domain != own:
+            return ""
+    elif pid_domain is not None:
         return ""
     proc_start = obj.get("procStart")
     if isinstance(proc_start, str) and start.isdigit() and proc_start != start:
