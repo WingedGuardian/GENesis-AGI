@@ -1029,7 +1029,6 @@ async def run_extraction_cycle(
                     contended = (
                         await _active_reserved_slots(db, cc_session_id, datetime.now(UTC)) > 0
                     )
-                    reservation_busy = False
                     try:
                         reservation_token, cap_left = await _reserve_lesson_cap(
                             db, cc_session_id, max_procedures_per_session, shadow=shadow,
@@ -1037,7 +1036,6 @@ async def run_extraction_cycle(
                     except aiosqlite.OperationalError as exc:
                         if shadow or "locked" not in str(exc).lower():
                             raise
-                        reservation_busy = True
                         reservation_token, cap_left = None, 0
                         await _enqueue_procedure_rebuild(
                             db, session_id, cc_session_id,
@@ -1048,21 +1046,19 @@ async def run_extraction_cycle(
                             "hit transient SQLite lock; re-queued for rebuild",
                             session_id,
                         )
-                    if cap_left == 0:
-                        # Distinguish temporary reservation contention from a
-                        # genuinely exhausted cap. The watermark already
-                        # advanced above, so a cycle that merely skips while
-                        # another worker holds the slots loses the newer
-                        # content for good (later cycles with no new messages
-                        # never reach the builder). On contention, enqueue a
-                        # live rebuild so the session is reconsidered once the
-                        # holder releases -- as the incremental path does on
-                        # ``held:cap``. Shadow is never queued: the drain runs
-                        # only live and would store what shadow must not (see
-                        # the ``except`` handler below).
-                        if reservation_busy:
-                            pass
-                        else:
+                    else:
+                        if cap_left == 0:
+                            # Distinguish temporary reservation contention from a
+                            # genuinely exhausted cap. The watermark already
+                            # advanced above, so a cycle that merely skips while
+                            # another worker holds the slots loses the newer
+                            # content for good (later cycles with no new messages
+                            # never reach the builder). On contention, enqueue a
+                            # live rebuild so the session is reconsidered once the
+                            # holder releases -- as the incremental path does on
+                            # ``held:cap``. Shadow is never queued: the drain runs
+                            # only live and would store what shadow must not (see
+                            # the ``except`` handler below).
                             contended = contended or (
                                 await _active_reserved_slots(
                                     db, cc_session_id, datetime.now(UTC),
