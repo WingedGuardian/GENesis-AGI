@@ -101,7 +101,7 @@ def cache(tmp_path, rgc, monkeypatch):
     """
     path = tmp_path / "guard-corpus.jsonl"
     monkeypatch.setattr(rgc, "_CACHE", path)
-    monkeypatch.setattr(rgc, "_extract_commands", lambda: list(_ROWS))
+    monkeypatch.setattr(rgc, "_extract_commands", lambda: rgc.ExtractedCommands(list(_ROWS)))
     return path
 
 
@@ -2528,7 +2528,7 @@ def test_the_cache_is_stamped_with_the_walks_START_not_its_end(cache, rgc, monke
         # version of this test failed against a CORRECT fix.
         time.sleep(1.1)
         appended.write_text("{}\n{}\n")  # a live session appends during the walk
-        return list(_ROWS)
+        return rgc.ExtractedCommands(list(_ROWS))
 
     monkeypatch.setattr(rgc, "_extract_commands", walk_that_takes_time)
     rgc.load_corpus(rebuild=True)
@@ -2778,7 +2778,9 @@ def test_the_rebuild_notice_keeps_the_cache_path_off_stdout(rgc, monkeypatch, ca
     rather than left as a counterexample sitting six hundred lines away.
     """
     monkeypatch.setattr(rgc, "_CACHE", tmp_path / "corpus.jsonl")
-    monkeypatch.setattr(rgc, "_extract_commands", lambda: [("echo hi", "/tmp")])
+    monkeypatch.setattr(
+        rgc, "_extract_commands", lambda: rgc.ExtractedCommands([("echo hi", "/tmp")])
+    )
     monkeypatch.setattr(sys, "argv", ["replay_guard_corpus.py", "--rebuild"])
 
     assert rgc.main() == 0

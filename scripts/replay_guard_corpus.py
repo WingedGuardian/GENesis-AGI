@@ -175,24 +175,8 @@ class ExtractedCommands(list):
         self.skipped_dirs = skipped_dirs
 
     @property
-    def unreadable_files(self) -> int:
-        return self.skipped_files
-
-    @property
-    def unreadable_dirs(self) -> int:
-        return self.skipped_dirs
-
-    @property
-    def skipped(self) -> int:
-        return self.skipped_files + self.skipped_dirs
-
-    @property
     def incomplete(self) -> bool:
         return bool(self.skipped_files or self.skipped_dirs)
-
-    @property
-    def complete(self) -> bool:
-        return not self.incomplete
 
 
 def _skip_summary(skipped_files: int, skipped_dirs: int) -> str:
@@ -297,42 +281,6 @@ def _extract_commands() -> ExtractedCommands:
     return result
 
 
-def _normalise_extracted(extracted: object) -> ExtractedCommands:
-    """Coerce an `_extract_commands` result to `ExtractedCommands`.
-
-    The real function returns one. Test doubles historically returned a plain
-    list (complete, no skips) and some may return `(rows, skipped_files)` or
-    `(rows, skipped_files, skipped_dirs)`; accepting those shapes keeps a
-    double from being unpacked as if it were rows. An unrecognised shape is
-    treated as complete rows only when it is a plain list.
-    """
-    if isinstance(extracted, ExtractedCommands):
-        return extracted
-    if isinstance(extracted, tuple):
-        if len(extracted) == 2:
-            rows, skipped_files = extracted
-            return ExtractedCommands(
-                rows,
-                skipped_files=int(skipped_files),
-                skipped_dirs=0,  # type: ignore[arg-type]
-            )
-        if len(extracted) >= 3:
-            rows, skipped_files, skipped_dirs = extracted[:3]
-            return ExtractedCommands(
-                rows,  # type: ignore[arg-type]
-                skipped_files=int(skipped_files),
-                skipped_dirs=int(skipped_dirs),
-            )
-        return ExtractedCommands(extracted)  # type: ignore[arg-type]
-    skipped_files = int(getattr(extracted, "skipped_files", 0) or 0)
-    skipped_dirs = int(getattr(extracted, "skipped_dirs", 0) or 0)
-    return ExtractedCommands(
-        list(extracted),  # type: ignore[arg-type]
-        skipped_files=skipped_files,
-        skipped_dirs=skipped_dirs,
-    )
-
-
 def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
     """The corpus as (command, cwd) pairs.
 
@@ -413,7 +361,7 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
     # Stamping the START errs the other way — anything touched during the build
     # is reported as drift — and over-reporting drift is the honest direction.
     walk_started = time.time()
-    cmds = _normalise_extracted(_extract_commands())
+    cmds = _extract_commands()
     if cmds.incomplete:
         # Refuse to publish a partial walk as the cache. `_extract_commands`
         # already printed the shortfall; repeat it here with the consequence
@@ -428,44 +376,27 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
             "no cache is marked complete for this build",
             file=sys.stderr,
         )
-        # Harden any retained cache before returning. `--rebuild` skipped the
-        # load-path `_harden` above, and this return keeps the previous cache,
-        # so without this a legacy 0644 cache — verbatim commands, possibly
-        # secrets — stays world-readable merely because a transcript could
-        # not be opened. Preserving its contents must not bypass the existing
-        # permission repair; tightening the mode marks nothing complete.
-        if _CACHE.exists():
-            _harden(_CACHE)
-            # `_harden` warns on failure but cannot be the last word here:
-            # a cache owned by another user at 0644 makes `chmod` fail, and
-            # returning normally would leave that readable file in place
-            # while the run presents as a rebuild. Verify the ACTUAL mode;
-            # if it is still loose, remove the retained cache (regenerable
-            # by construction, unlike the transcripts it is derived from), and if
-            # even that fails, fail closed rather than finish normally.
+        # `--rebuild` skipped the load-path `_harden`, and this return keeps
+        # the previous cache. If it could not be tightened, it must not be
+        # left readable beyond 0600: remove it (regenerable), or fail
+        # closed if even that fails.
+        if not _harden(_CACHE):
             try:
-                loose = bool(_CACHE.stat().st_mode & 0o077)
+                _CACHE.unlink()
             except FileNotFoundError:
-                loose = False
-            except OSError:
-                loose = True
-            if loose:
-                try:
-                    _CACHE.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"incomplete rebuild left {_CACHE} readable beyond 0600 "
-                        f"and it could not be removed ({exc}); refusing to "
-                        "finish as a normal rebuild with it in place"
-                    ) from exc
-                else:
-                    print(
-                        f"WARNING: removed {_CACHE}: it remained readable "
-                        "beyond 0600 after a failed tightening",
-                        file=sys.stderr,
-                    )
+                pass
+            except OSError as exc:
+                raise RuntimeError(
+                    f"incomplete rebuild left {_CACHE} readable beyond 0600 "
+                    f"and it could not be removed ({exc}); refusing to "
+                    "finish as a normal rebuild with it in place"
+                ) from exc
+            else:
+                print(
+                    f"WARNING: removed {_CACHE}: it remained readable "
+                    "beyond 0600 after a failed tightening",
+                    file=sys.stderr,
+                )
         return cmds
     _CACHE.parent.mkdir(parents=True, exist_ok=True)
     # Create it 0600 BEFORE writing, not after: the corpus is verbatim command
