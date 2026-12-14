@@ -10251,6 +10251,14 @@ def _check_codex_reviewed_head_core(
             if verdict == "unreadable":
                 return True, why + clean_note, None
             if verdict == "early":
+                # A refused clean signal's note ends with this time too when its own
+                # read of the base changes agrees, so print it once; a retarget
+                # between the two reads leaves both times in the message.
+                earliest = (
+                    ""
+                    if refused.get("ready_at") == ready_at
+                    else f"Earliest '@codex review' that can count: {_utc_label(ready_at)}\n"
+                )
                 return (
                     True,
                     (
@@ -10259,7 +10267,7 @@ def _check_codex_reviewed_head_core(
                         f"{why}\n"
                         f"It cannot vouch for the delta since. Comment '@codex review' on "
                         f"the PR to review the current head, then wait.\n"
-                        f"Earliest '@codex review' that can count: {_utc_label(ready_at)}\n"
+                        f"{earliest}"
                         f"{_BASE_CHANGE_REQUEST_NOTE}"
                         f"{clean_note}"
                     ),

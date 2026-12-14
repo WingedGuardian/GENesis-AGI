@@ -4395,3 +4395,38 @@ class TestReviewObjectAfterBaseChange:
         assert "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in (
             msgs["stale-early"].split("\n")
         )
+
+    def test_a_refused_clean_comment_does_not_print_the_time_twice(self, monkeypatch):
+        self._setup(monkeypatch, _timed_review(STALE, "2026-12-12T22:20:00Z"))
+        self._trivial_delta(monkeypatch)
+        monkeypatch.setenv(
+            "_TEST_GH_CODEX_SIGNAL",
+            _signal(
+                _clean_node(HEAD[:10], created="2026-12-12T22:14:16Z"),
+                base_changes=(_RETARGET,),
+            ),
+        )
+        block, msg, _ = _mod._check_codex_reviewed_head_core("12345")
+        assert block is True
+        assert "was read but not accepted" in msg
+        lines = msg.split("\n")
+        assert lines.count("Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC") == 1
+
+    def test_two_readings_of_the_base_that_disagree_print_both_times(self, monkeypatch):
+        # The review-object read saw a later retarget than the clean-signal read.
+        self._setup(
+            monkeypatch,
+            _timed_review(STALE, "2026-12-12T22:20:00Z"),
+            base_changes=(_RETARGET, "2026-12-12T22:30:00Z"),
+        )
+        self._trivial_delta(monkeypatch)
+        monkeypatch.setenv(
+            "_TEST_GH_CODEX_SIGNAL",
+            _signal(
+                _clean_node(HEAD[:10], created="2026-12-12T22:14:16Z"),
+                base_changes=(_RETARGET,),
+            ),
+        )
+        lines = _mod._check_codex_reviewed_head_core("12345")[1].split("\n")
+        assert "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in lines
+        assert "Earliest '@codex review' that can count: 2026-12-12 23:00:00 UTC" in lines
