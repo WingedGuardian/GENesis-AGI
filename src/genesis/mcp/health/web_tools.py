@@ -87,11 +87,34 @@ _SECOND_SIGNAL_MARKERS = _UNAMBIGUOUS_CHALLENGE_MARKERS + (
 )
 
 
+# Linear-time tag matcher: stopping before another `<` avoids quadratic
+# backtracking on long runs of unterminated opening brackets.
+_TAG_RE = re.compile(r"<[^<>]*>")
+_WRAPPED_WEB_FETCH_RE = re.compile(
+    r'\A<external-content source="web_fetch"[^<>]* id="([0-9a-f]+)"[^<>]*>\n(.*)\n</external-content id="\1">\Z',
+    re.DOTALL,
+)
+
+
+def _unwrap_web_fetch_boundary(text: str) -> tuple[str, bool]:
+    """Strip an outer ``WebFetcher`` content boundary, if present.
+
+    Returns ``(inner_text, was_wrapped)``. Only matches the exact outer
+    ``<external-content source="web_fetch" ...>...</external-content>`` pair
+    with a matching ``id``, so offsets operate on unwrapped page coordinates
+    without shifting by the boundary header/footer.
+    """
+    match = _WRAPPED_WEB_FETCH_RE.fullmatch(text)
+    if match is None:
+        return text, False
+    return match.group(2), True
+
+
 def _markup_ratio(text: str) -> float:
     """Fraction of ``text`` inside ``<...>`` tags (0 for non-HTML text)."""
     if not text:
         return 0.0
-    tagged = sum(len(m.group(0)) for m in re.finditer(r"<[^>]*>", text))
+    tagged = sum(len(m.group(0)) for m in _TAG_RE.finditer(text))
     return tagged / len(text)
 
 
@@ -134,15 +157,17 @@ def _is_block_result(result: dict) -> bool:
 
     Works on the result dicts the fetch rungs produce: ``content`` (or
     ``text`` for batch entries) plus ``status_code`` (missing defaults to
-    200, matching rungs that hard-code it). An explicit ``soft_block``
-    flag — set by a rung that classified its full, unwindowed text — wins,
-    since the windowed ``content`` here may have lost the marker.
+    200, matching rungs that hard-code it). When a rung has already
+    classified its full, unwindowed text and recorded a boolean ``soft_block``
+    flag, that classification wins so a short offset window cannot re-trigger
+    length-sensitive heuristics on a clean long page.
     """
-    if result.get("soft_block"):
-        return True
     status_code = result.get("status_code")
     if status_code in (403, 429, 503):
         return True
+    soft_block = result.get("soft_block")
+    if isinstance(soft_block, bool):
+        return soft_block
     content = result.get("content")
     if not isinstance(content, str):
         content = result.get("text")
@@ -151,16 +176,24 @@ def _is_block_result(result: dict) -> bool:
     return _is_challenge_response(content, status_code if isinstance(status_code, int) else 200)
 
 
+def _clean_rung_result(out: dict) -> dict:
+    """Strip an internal ``soft_block=False`` marker before returning a clean result."""
+    if out.get("soft_block") is False:
+        out.pop("soft_block", None)
+    return out
+
+
 def _is_block_fetch_result(result) -> bool:
     """Whether a WebFetcher FetchResult is an anti-bot block page.
 
-    Checks the full fetched text, not the offset window, so a challenge
-    marker past the window is still seen.
+    Checks the full fetched text (unwrapped if ``WebFetcher`` already added
+    boundary markers), not the offset window, so a challenge marker past the
+    window is still seen and boundary chrome does not inflate page length.
     """
     status_code = result.status_code
     if status_code in (403, 429, 503):
         return True
-    text = result.text or ""
+    text, _was_wrapped = _unwrap_web_fetch_boundary(result.text or "")
     return _is_challenge_response(text, status_code if isinstance(status_code, int) else 200)
 
 
@@ -209,10 +242,10 @@ async def _try_tinyfish_fetch(url: str, max_chars: int, offset: int = 0) -> dict
                 "error": None,
                 "latency_ms": round(item.get("latency_ms", 0), 1),
             }
-            # Only a blocked result carries the flag, so a clean result is
-            # shaped like every other rung's (callers read it with .get()).
-            if was_block:
-                result["soft_block"] = True
+            # Preserve the full-text classification (True or False) so
+            # _is_block_result does not re-run length-sensitive heuristics on a
+            # short window; _clean_rung_result strips False before returning.
+            result["soft_block"] = was_block
             return result
         logger.debug("TinyFish returned empty results for %s", url)
     except Exception as exc:
@@ -253,8 +286,7 @@ async def _try_firecrawl_fetch(url: str, max_chars: int, offset: int = 0) -> dic
             "error": None,
             "latency_ms": round((_time.monotonic() - start) * 1000, 1),
         }
-        if was_block:
-            result["soft_block"] = True
+        result["soft_block"] = was_block
         return result
     except Exception as exc:
         import httpx as _httpx
@@ -413,8 +445,7 @@ async def _try_crawl4ai(url: str, max_chars: int, offset: int = 0) -> dict | Non
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-            if was_block:
-                out["soft_block"] = True
+            out["soft_block"] = was_block
             return out
     except ImportError:
         logger.debug("Crawl4AI not available for fallback")
@@ -450,8 +481,7 @@ async def _try_ladder_fetch(url: str, max_chars: int, offset: int = 0) -> dict |
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-            if was_block:
-                out["soft_block"] = True
+            out["soft_block"] = was_block
             return out
     except httpx.ConnectError:
         pass  # Ladder not running — silent fallthrough
@@ -464,14 +494,19 @@ def _fetcher_result_to_dict(result, max_chars: int, offset: int = 0) -> dict:
     """Build a result dict from a WebFetcher FetchResult.
 
     ``total_chars`` is the full fetched text length (``FetchResult.total_chars``
-    when the fetcher recorded it); ``content`` is the offset window.
+    when the fetcher recorded it); ``content`` is the offset window. When
+    ``WebFetcher.fetch`` already wrapped ``result.text`` in boundary markers,
+    window the unwrapped page text and restore the boundary around the slice so
+    offsets, returned content, and ``total_chars`` use the same coordinates.
     """
-    available = result.text
+    available, was_wrapped = _unwrap_web_fetch_boundary(result.text or "")
     total_chars = getattr(result, "total_chars", None)
     if total_chars is None:
         total_chars = len(available)
     normalized_offset = max(offset, 0)
-    content, _total, _truncated = _apply_offset_window(available, max_chars, offset)
+    content, _total, _truncated = _apply_offset_window(available, max_chars, normalized_offset)
+    if was_wrapped and content:
+        content = _SANITIZER.wrap_content(content, ContentSource.WEB_FETCH)
     truncated = total_chars > normalized_offset + max_chars
     return {
         "url": result.url,
@@ -514,15 +549,15 @@ async def _impl_web_fetch(
         # Primary: TinyFish (free, server-side anti-bot, JS rendering)
         tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
         # _is_block_result honours the adapter's full-text soft_block flag
-        # (windowing may have cut the marker) and otherwise classifies the
-        # returned content, so a result without the flag is still caught.
-        if tf_result is not None and not _is_block_result(tf_result):
-            return tf_result
+        # (windowing may have cut the marker or shortened a clean long page)
+        # and otherwise classifies the returned content.
+        tinyfish_was_block = tf_result is not None and _is_block_result(tf_result)
+        if tf_result is not None and not tinyfish_was_block:
+            return _clean_rung_result(tf_result)
 
         # Fallback: Scrapling/httpx via WebFetcher. A TinyFish block has
         # already escalated to this rung; a clean result here is returned
         # as-is, not marked a block for TinyFish's failure.
-        tinyfish_was_block = tf_result is not None and _is_block_result(tf_result)
         result = await fetcher.fetch(url, max_chars=fetch_max)
         latency = (time.monotonic() - start) * 1000
         out = _fetcher_result_to_dict(result, max_chars, offset)
@@ -532,17 +567,17 @@ async def _impl_web_fetch(
         # A TinyFish block followed by an errored/empty WebFetcher result
         # escalates too: that rung produced nothing usable to return.
         scrapling_unusable = bool(getattr(result, "error", None)) or not (
-            getattr(result, "text", "") or ""
+            _unwrap_web_fetch_boundary(getattr(result, "text", "") or "")[0]
         ).strip()
         if _is_block_fetch_result(result) or (tinyfish_was_block and scrapling_unusable):
             logger.info("Challenge detected for %s, trying Ladder proxy", url)
             ladder_result = await _try_ladder_fetch(url, max_chars, offset)
             if ladder_result is not None and not _is_block_result(ladder_result):
-                return ladder_result
+                return _clean_rung_result(ladder_result)
             logger.info("Ladder unavailable/failed for %s, escalating to Crawl4AI", url)
             crawl_result = await _try_crawl4ai(url, max_chars, offset)
             if crawl_result is not None and not _is_block_result(crawl_result):
-                return crawl_result
+                return _clean_rung_result(crawl_result)
             # Every rung returned a block page.
             return _mark_block(out, "anti-bot challenge page from every fetch rung")
 
@@ -554,7 +589,7 @@ async def _impl_web_fetch(
         if tf_result is not None:
             if _is_block_result(tf_result):
                 return _mark_block(tf_result, "anti-bot challenge page")
-            return tf_result
+            return _clean_rung_result(tf_result)
         return {"url": url, "error": "TinyFish fetch failed or unavailable", "backend_used": "tinyfish"}
 
     elif backend == "ladder":
@@ -562,7 +597,7 @@ async def _impl_web_fetch(
         if ladder_result is not None:
             if _is_block_result(ladder_result):
                 return _mark_block(ladder_result, "anti-bot challenge page")
-            return ladder_result
+            return _clean_rung_result(ladder_result)
         return {"url": url, "error": "Ladder proxy failed or unavailable", "backend_used": "ladder"}
 
     elif backend == "crawl4ai":
@@ -570,7 +605,7 @@ async def _impl_web_fetch(
         if crawl_result is not None:
             if _is_block_result(crawl_result):
                 return _mark_block(crawl_result, "anti-bot challenge page")
-            return crawl_result
+            return _clean_rung_result(crawl_result)
         return {"url": url, "error": "Crawl4AI failed or unavailable", "backend_used": "crawl4ai"}
 
     elif backend in ("scrapling", "httpx"):
@@ -591,7 +626,7 @@ async def _impl_web_fetch(
         if fc_result is not None:
             if _is_block_result(fc_result):
                 return _mark_block(fc_result, "anti-bot challenge page")
-            return fc_result
+            return _clean_rung_result(fc_result)
         return {
             "url": url,
             "error": "Firecrawl fetch failed or unavailable (FIRECRAWL_API_KEY set?)",

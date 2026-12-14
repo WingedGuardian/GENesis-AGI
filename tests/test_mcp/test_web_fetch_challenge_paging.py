@@ -347,3 +347,116 @@ class TestBatchPaging:
         item2 = out2["results"][0]
         assert item2["total_chars"] == 300
         assert item2["text"] == "z" * 100
+
+
+class TestCodexReviewRegressions:
+    def test_unterminated_tag_openers_stay_linear(self):
+        import time
+
+        from genesis.mcp.health.web_tools import _markup_ratio
+
+        payload = "Just a moment " + "<" * 80_000
+        start = time.monotonic()
+        assert _markup_ratio(payload) == 0.0
+        assert _is_challenge_response(payload, 200) is False
+        assert time.monotonic() - start < 1.0
+
+    @pytest.mark.asyncio
+    async def test_short_window_on_long_captcha_article_stays_clean_tinyfish(self, monkeypatch):
+        monkeypatch.setenv("API_KEY_TINYFISH", "k")
+
+        async def fake_fetch(urls):
+            return {
+                "results": [
+                    {
+                        "url": "https://example.com",
+                        "title": "Article",
+                        "text": LONG_CAPTCHA_PAGE,
+                        "latency_ms": 1,
+                    }
+                ]
+            }
+
+        import genesis.providers.tinyfish_client as tc
+
+        monkeypatch.setattr(tc, "fetch", fake_fetch)
+
+        explicit = await _impl_web_fetch("https://example.com", "tinyfish", max_chars=100)
+        assert explicit["error"] is None
+        assert explicit.get("soft_block") is None
+        assert explicit["content"] == LONG_CAPTCHA_PAGE[:100]
+        assert explicit["total_chars"] == len(LONG_CAPTCHA_PAGE)
+        assert explicit["truncated"] is True
+
+        auto = await _impl_web_fetch("https://example.com", "auto", max_chars=100)
+        assert auto["backend_used"] == "tinyfish"
+        assert auto["error"] is None
+        assert auto.get("soft_block") is None
+        assert auto["content"] == LONG_CAPTCHA_PAGE[:100]
+
+    @pytest.mark.asyncio
+    async def test_short_window_on_long_captcha_article_stays_clean_firecrawl(self, monkeypatch):
+        monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test")
+
+        async def fake_scrape(url):
+            return {
+                "markdown": LONG_CAPTCHA_PAGE,
+                "metadata": {"title": "Article", "sourceURL": url, "statusCode": 200},
+            }
+
+        import genesis.providers.firecrawl_client as fc
+
+        monkeypatch.setattr(fc, "scrape", fake_scrape)
+
+        result = await _impl_web_fetch("https://example.com", "firecrawl", max_chars=100)
+        assert result["error"] is None
+        assert result.get("soft_block") is None
+        assert result["content"] == LONG_CAPTCHA_PAGE[:100]
+        assert result["total_chars"] == len(LONG_CAPTCHA_PAGE)
+
+    @pytest.mark.asyncio
+    async def test_webfetcher_wrapped_text_windows_unwrapped_page_and_restores_boundary(self):
+        from genesis.mcp.health.web_tools import _unwrap_web_fetch_boundary
+        from genesis.security import ContentSanitizer, ContentSource
+
+        sanitizer = ContentSanitizer()
+        page = "".join(f"{i % 10}" for i in range(1000))
+
+        async def fake_fetch(url, max_chars=50000, client=None):
+            sliced = page[:max_chars]
+            return FetchResult(
+                url=url,
+                text=sanitizer.wrap_content(sliced, ContentSource.WEB_FETCH),
+                title="Page",
+                status_code=200,
+                truncated=len(page) > max_chars,
+                client=client or "scrapling",
+                total_chars=len(page),
+            )
+
+        with patch("genesis.mcp.health.web_tools._get_fetcher") as gf:
+            gf.return_value.fetch = AsyncMock(side_effect=fake_fetch)
+
+            full = await _impl_web_fetch("https://example.com", "scrapling", max_chars=1000)
+            inner_full, wrapped_full = _unwrap_web_fetch_boundary(full["content"])
+            assert wrapped_full is True
+            assert inner_full == page
+            assert full["truncated"] is False
+            assert full["total_chars"] == 1000
+
+            head = await _impl_web_fetch("https://example.com", "scrapling", max_chars=100)
+            inner_head, wrapped_head = _unwrap_web_fetch_boundary(head["content"])
+            assert wrapped_head is True
+            assert inner_head == page[:100]
+            assert head["truncated"] is True
+            assert head["total_chars"] == 1000
+
+            mid = await _impl_web_fetch(
+                "https://example.com", "scrapling", max_chars=100, offset=100
+            )
+            inner_mid, wrapped_mid = _unwrap_web_fetch_boundary(mid["content"])
+            assert wrapped_mid is True
+            assert inner_mid == page[100:200]
+            assert mid["truncated"] is True
+            assert mid["total_chars"] == 1000
+
