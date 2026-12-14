@@ -132,7 +132,7 @@ def policy(modules, provider, mode, manager, environment):
     number = modules['admission'].number
     route = 'workload' if workload == '1' else 'inherit' if provider == 'cbm' else 'capped'
     slice_name = ('genesis-workload.slice' if route == 'workload' else 'app-capped.slice'
-                  if route == 'capped' else manager.owner_slice(os.getpid()))
+                  if route == 'capped' else manager.runner_slice(modules['unit'].RUNNER_UNIT))
     knobs = dict(interval=('INTERVAL', '15'), warmup_interval=('WARMUP_INTERVAL', '5'),
                  warmup_seconds=('WARMUP_S', '30'), load_max=('LOAD_MAX', '4'),
                  iowait_max=('IOWAIT_MAX', '25'), bad_samples=('BAD_SAMPLES', '2'),

@@ -38,7 +38,8 @@ def configured(selection, tmp_path, monkeypatch, version):
         def require_no_batch(self, physical):
             calls.append("global")
 
-        def owner_slice(self, pid):
+        def runner_slice(self, unit):
+            assert unit == "genesis-code-intel.service"
             return "app-capped.slice"
 
         def require_slice_capacity(self, name, observe):

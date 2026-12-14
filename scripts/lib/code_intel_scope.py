@@ -179,7 +179,7 @@ def cleanup_observation(registration, registration_sha256, proof, *, owned_wait,
 
 
 class ScopeManager:
-    """Read existing identities using the shared typed bus primitives; no actions."""
+    """Observe existing scopes and installed runner configuration."""
 
     def __init__(self, bus, property_value, *, deadline, clock=time.monotonic, require_runtime_limit=False):
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
@@ -218,36 +218,40 @@ class ScopeManager:
             raise ValueError("invalid existing unit properties")
         return value["data"][0]
 
-    def _identity(self, properties):
+    def _identity(self, properties, *, allow_unstarted=False):
         name = self.property(properties, "Id", "s")
         invocation = self.property(properties, "InvocationID", "ay")
+        valid_sizes = (0, 16) if allow_unstarted else (16,)
         if (self.property(properties, "LoadState", "s") != "loaded"
-                or not isinstance(invocation, list) or len(invocation) != 16
+                or not isinstance(invocation, list) or len(invocation) not in valid_sizes
                 or any(type(value) is not int or not 0 <= value <= 255 for value in invocation)):
             raise ValueError("existing unit invocation unavailable")
         return name, bytes(invocation).hex()
 
-    def _snapshot(self, method, args, kind=None):
+    def _snapshot(self, method, args, kind=None, *, allow_unstarted=False):
         path = self._object(method, *args)
-        first = self._identity(self._properties(path, "Unit"))
+        first = self._identity(self._properties(path, "Unit"), allow_unstarted=allow_unstarted)
         if kind is None:
             suffix = first[0].rsplit(".", 1)[-1]
             if suffix not in ("scope", "service"):
                 raise ValueError("unsupported owner unit type")
             kind = suffix.capitalize()
         properties = self._properties(path, kind)
-        last = self._identity(self._properties(path, "Unit"))
+        last = self._identity(self._properties(path, "Unit"), allow_unstarted=allow_unstarted)
         if first != last or path != self._object(method, *args):
             raise ValueError("manager unit identity changed during observation")
         return first, properties, path
 
-    def owner_slice(self, pid):
-        if type(pid) is not int or not 0 < pid < 2**32:
-            raise ValueError("invalid actual owner pid")
-        _, properties, _ = self._snapshot("GetUnitByPID", ("u", str(pid)))
+    def runner_slice(self, unit):
+        """Read the installed runner's intended slice without using the caller's cgroup."""
+        # An inactive installed service can be unloaded while its timer is
+        # disabled. Load its configuration without starting the service.
+        identity, properties, _ = self._snapshot("LoadUnit", ("s", unit), "Service", allow_unstarted=True)
+        if identity[0] != unit:
+            raise ValueError("manager returned a different runner unit")
         result = self.property(properties, "Slice", "s")
-        if re.fullmatch(r"[A-Za-z0-9_.\\-]+\.slice", result) is None:
-            raise ValueError("actual owner slice unavailable")
+        if result == "-.slice" or re.fullmatch(r"[A-Za-z0-9_.\\-]+\.slice", result) is None:
+            raise ValueError("runner slice unavailable")
         return result
 
     def require_slice_capacity(self, name, observe):

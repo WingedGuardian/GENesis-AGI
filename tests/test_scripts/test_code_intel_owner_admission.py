@@ -1,7 +1,7 @@
 """Initial owner policy is read without provider/version/readiness subprocesses."""
 import json
-import os
 import runpy
+import shlex
 import sys
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
@@ -23,7 +23,7 @@ def prepared(tmp_path, monkeypatch):
     assert path.is_file(), 'initial owner admission must precede physical launch'
     namespace = runpy.run_path(str(path))
     calls = []
-    manager = SimpleNamespace(owner_slice=lambda pid: calls.append(pid) or 'app.slice')
+    manager = SimpleNamespace(runner_slice=lambda unit: calls.append(unit) or 'app.slice')
     return namespace, modules, manager, calls
 
 
@@ -38,7 +38,7 @@ def test_default_policy_preserves_existing_effective_controls(tmp_path, monkeypa
     assert value['sibling_reserve_bytes'] == value['cache_reserve_bytes'] == 2 * 1024**3
     assert value['watchdog'] == dict(interval='15', warmup_interval='5', warmup_seconds='30',
         load_max='4', iowait_max='25', bad_samples='2', continuous_pause_max='600')
-    assert calls == ([os.getpid()] if provider == 'cbm' else [])
+    assert calls == (['genesis-code-intel.service'] if provider == 'cbm' else [])
 
 
 @pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
@@ -48,6 +48,21 @@ def test_workload_route_needs_no_scope_probe(tmp_path, monkeypatch, provider):
         {'CODE_INTEL_WORKLOAD_SLICE': '1', 'CODE_INTEL_INDEX_IO_WEIGHT': '100'})
     assert value['route'] == 'workload' and value['slice'] == 'genesis-workload.slice'
     assert value['io_weight'] == '100' and not calls
+
+
+def test_native_launch_explicitly_targets_the_slice_in_the_policy(tmp_path, monkeypatch):
+    namespace, modules, manager, _ = prepared(tmp_path, monkeypatch)
+    policy = namespace['policy'](modules, 'cbm', 'fast', manager, {})
+    reserved = {'route': policy['route'], 'slice': policy['slice'], 'unit': 'fixture',
+                'cap_bytes': 8 * 1024**3, 'wall_seconds': policy['wall_seconds']}
+    runtime = {'reservation': reserved, 'policy': policy}
+    monkeypatch.setattr(modules['queued'], 'runtime_inputs', lambda *args: (runtime, None))
+    monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: {})
+    monkeypatch.setattr(modules['systemd'], 'literal_scope_args', lambda **kwargs: [])
+    snapshot = SimpleNamespace(resume_command=lambda *args: ['fixture-reporter', *args])
+    shell = modules['owner'].scope_command(snapshot, modules, 5)
+    argv = shlex.split(shell[-1])
+    assert [arg for arg in argv if arg.startswith('--slice')] == ['--slice=app.slice']
 
 
 @pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
@@ -131,7 +146,7 @@ def runtime_case(queue, tmp_path, monkeypatch):
         INVOCATION_ID='a' * 32, SYNTHETIC_RUNTIME_VALUE='caller-only'))
     monkeypatch.setattr(modules['unit'], 'runner_environment',
                         lambda: dict(PATH='/fixture-hidden/bin:/usr/bin:/bin', HOME=str(tmp_path)))
-    manager = SimpleNamespace(owner_slice=lambda pid: 'app.slice')
+    manager = SimpleNamespace(runner_slice=lambda unit: 'app.slice')
     selected = namespace['policy'](modules, 'cbm', 'fast', manager, {})
     return namespace, snapshot, modules, claimed, settings, selected, streams
 
@@ -232,22 +247,22 @@ def test_policy_lookup_is_bracketed_by_original_owner_birth(queue, tmp_path, mon
                                        else original_owner[field][:-1] + ('0' if original_owner[field][-1] != '0' else '1'))}
     calls = []
 
-    def owner_slice(pid):
-        assert pid == original_owner['pid']
+    def runner_slice(unit):
+        assert unit == 'genesis-code-intel.service'
         calls.append('lookup')
         monkeypatch.setattr(queue._recovery, 'owner_identity', lambda: changed)
         return 'app.slice'
 
     def select_policy(modules, provider, mode, manager, environment):
         # Isolate the main's identity bracket; policy/locks have separate tests.
-        assert manager.owner_slice(os.getpid()) == 'app.slice'
+        assert manager.runner_slice(modules['unit'].RUNNER_UNIT) == 'app.slice'
         return selected
 
     globals_ = namespace['main'].__globals__
     monkeypatch.setitem(globals_, 'repository_lock', lambda *args: nullcontext())
     monkeypatch.setitem(globals_, 'policy', select_policy)
     monkeypatch.setattr(modules['scope'], 'ScopeManager', lambda *args, **kwargs:
-                        SimpleNamespace(owner_slice=owner_slice))
+                        SimpleNamespace(runner_slice=runner_slice))
     monkeypatch.setitem(globals_, 'reserve_runtime', lambda *args, **kwargs: pytest.fail('changed birth reached CAS'))
     assert namespace['main'](snapshot, modules, json.dumps(claimed['context']), 'fast', str(settings)) == 76
     assert calls == ['lookup']
