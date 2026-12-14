@@ -3090,6 +3090,40 @@ verified: 204c69c1f 2026-11-22
   (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
+- **Owner approval spans checks** (Gates 1 and 2, #5348): the Guardian no
+  longer waits for the owner inside one tick. A question is a record in the
+  host state (`StateData.open_gate`, shape in `guardian/gate_record.py`): stage
+  (`gate1`, `diagnosing`, `gate2`, `executing`), the outage it is about (its
+  `first_failure_at`), a 12-hex nonce carried by both buttons
+  (`guardian:APPROVE:<nonce>`), the message id and the bot/chat it was sent
+  through; for Gate 2 the proposal, its stored raw diagnosis and a digest of
+  (action, drop candidate, escalation). It is saved BEFORE its message is
+  sent, so a killed tick never loses it; a failed send is retried every tick.
+  Each later tick, before the state dispatch (`check._service_gate`): Genesis
+  paused, all signals alive, or another outage closes it (the message edited,
+  no buttons, one recovery message); otherwise one short getUpdates read
+  (2 s, no offset, `allowed_updates: []`): a tap counts only for the current
+  nonce and message in the configured chat, and, when the creds bridge
+  carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (anyone else is
+  answered "Not authorised."); a DENY in the same tick wins; handled update ids are remembered so no tap acts twice; a tap on
+  a re-sent question's older message is answered "stale". Unanswered, it is
+  re-sent every 4 h with a fresh nonce, the older message edited to point
+  below. Then the tick returns, so the heartbeat and post-cycle duties run.
+  Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
+  (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
+  Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
+  proposal, `hold_for_lock`, the spent budget) on the stored diagnosis: a
+  changed digest re-asks with the new proposal, an ESCALATE closes and
+  escalates, the same one is saved as `executing` before anything runs, and
+  the engine's pre-action checkpoint clears the record. A tick that wakes on
+  `executing` (killed before that checkpoint) runs nothing and asks Gate 1
+  again. DENY holds for the outage (`denied_incident` + the failing signals):
+  no new question until every signal is alive again or a signal not in that
+  set fails. The confirmed_dead auto-reset is skipped while a question is
+  open or the outage was denied. A host reboot, maintenance or a gateway
+  pause closes an open question as stood down. Missing keys in an older
+  state file read as no question (today's behaviour). The frozen-lock gate
+  keeps its in-tick wait for now.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
   `cc.canary_interval_h` (24), on a tick whose probe found Genesis healthy, one
   minimal real `claude -p` call through the diagnosis's own credential path
@@ -3446,7 +3480,7 @@ verified: 204c69c1f 2026-11-22
   alert latch is cleared so the next check asks again, and one CRITICAL alert
   names the state file. The checkpoint is written with that latch clear (on
   disk only). A killed tick (systemd's stop or TimeoutStartSec) saves nothing
-  more, so the disk holds either that checkpoint (outcome unknown: the next
+  more (an open approval question is saved as it changes, above), so the disk holds either that checkpoint (outcome unknown: the next
   tick diagnoses afresh) or the previous tick's state; a RECOVERING read from disk goes on as RECOVERED. A cancelled
   `incus exec` client is killed and reaped. An approved action held back by a
   backoff of at most 900 s (one that ran out between two reads included) is

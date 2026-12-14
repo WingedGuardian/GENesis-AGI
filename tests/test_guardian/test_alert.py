@@ -619,3 +619,82 @@ class TestTelegramGateButtons:
         with patch.object(urllib.request, "urlopen", side_effect=_fake):
             await channel.close_gate(100)
         assert seen == ["editMessageReplyMarkup"]
+
+
+class TestTelegramNonceGates:
+    """Gates 1 and 2 (#5348): nonce buttons, one short read that returns every
+    gate tap and typed reply in the chat, and the edit that closes a question."""
+
+    @pytest.fixture
+    def channel(self) -> TelegramAlertChannel:
+        return TelegramAlertChannel(bot_token="123:abc", chat_id="12345", thread_id="67890")
+
+    async def test_send_gate_with_a_nonce_names_it_in_both_buttons(self, channel) -> None:
+        bodies: list[dict] = []
+
+        def _fake(req, timeout=None):
+            bodies.append(json.loads(req.data.decode("utf-8")))
+            return _urlopen_returning({"ok": True, "result": {"message_id": 5}})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            assert await channel.send_gate("<b>Gate</b>", nonce="0123456789ab") == 5
+        buttons = [b["callback_data"] for b in bodies[0]["reply_markup"]["inline_keyboard"][0]]
+        assert buttons == ["guardian:APPROVE:0123456789ab", "guardian:DENY:0123456789ab"]
+        assert all(len(b.encode()) <= 64 for b in buttons)
+
+    def test_one_read_returns_every_gate_tap_and_reply_in_the_chat(self, channel) -> None:
+        captured: dict = {}
+        updates = [
+            {**_tap(100, "guardian:APPROVE:0123456789ab", query_id="a"), "update_id": 1},
+            {**_tap(101, "guardian:DENY:aaaaaaaaaaaa", query_id="b"), "update_id": 2},
+            {**_tap(100, "guardian:APPROVE:0123456789ab", chat={"id": 9}), "update_id": 3},
+            {**_tap(100, "cli_approve:7"), "update_id": 4},  # not a Guardian button
+            {"update_id": 5, "message": {"text": " deny ", "chat": {"id": 12345},
+                                         "reply_to_message": {"message_id": 100}}},
+        ]
+
+        def _fake(req, timeout=None):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _urlopen_returning({"ok": True, "result": updates})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            conflict, taps = channel._read_gate_updates_sync(2)
+        assert conflict is False
+        assert [(t["update_id"], t["kind"], t["data"], t["message_id"]) for t in taps] == [
+            (1, "callback", "guardian:APPROVE:0123456789ab", 100),
+            (2, "callback", "guardian:DENY:aaaaaaaaaaaa", 101),
+            (5, "reply", "DENY", 100),
+        ]
+        # Shared-token safety: no offset, the default update set, a short read.
+        assert "offset" not in captured["body"] and captured["body"]["allowed_updates"] == []
+        assert captured["body"]["timeout"] == 2
+
+    def test_a_409_is_reported_as_a_conflict_not_an_error(self, channel) -> None:
+        err = urllib.error.HTTPError("u", 409, "Conflict", {}, __import__("io").BytesIO(b""))
+        with patch.object(urllib.request, "urlopen", side_effect=err):
+            assert channel._read_gate_updates_sync(2) == (True, [])
+
+    async def test_edit_gate_replaces_the_text_and_drops_the_buttons(self, channel) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def _fake(req, timeout=None):
+            calls.append((req.full_url.rsplit("/", 1)[-1], json.loads(req.data.decode("utf-8"))))
+            return _urlopen_returning({"ok": True, "result": True})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            assert await channel.edit_gate(100, "<b>closed</b>") is True
+        method, body = calls[0]
+        assert method == "editMessageText" and body["message_id"] == 100
+        assert body["reply_markup"] == {"inline_keyboard": []}
+
+    async def test_edit_gate_never_raises(self, channel) -> None:
+        with patch.object(urllib.request, "urlopen", side_effect=OSError("down")):
+            assert await channel.edit_gate(100, "x") is False
+
+    def test_dest_fingerprint_names_the_bot_and_chat_not_the_token(self, channel) -> None:
+        other = TelegramAlertChannel(bot_token="123:other-secret", chat_id="12345", thread_id="67890")
+        moved = TelegramAlertChannel(bot_token="123:abc", chat_id="555")
+        assert channel.dest_fingerprint == other.dest_fingerprint  # same bot id, same chat
+        assert channel.dest_fingerprint != moved.dest_fingerprint
+        assert "abc" not in channel.dest_fingerprint

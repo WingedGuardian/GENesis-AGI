@@ -31,6 +31,9 @@ CLAUDE.md: Generated from `config/guardian-claude.md` (NOT the repo root CLAUDE.
 - `approval.py` — HTTP approval server for recovery confirmation
 - `dialogue.py` — Guardian↔Genesis dialogue protocol (sentinel_state aware)
 - `alert/` — alert channels (Telegram, journal)
+- `gate_record.py` — the saved owner-approval question of Gates 1 and 2 (it spans
+  checks: written before its message is sent, serviced each tick by `check.py`),
+  its nonce and proposal digest, and how one tick's taps decide it
 
 ## CONTAINER-SIDE (runs inside Genesis container via awareness loop)
 

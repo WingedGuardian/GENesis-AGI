@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
+from genesis.guardian import gate_record
 from genesis.guardian.config import GuardianConfig
 from genesis.guardian.health_signals import HealthSnapshot
 
@@ -114,6 +116,18 @@ class StateData:
     # An owner APPROVE of the frozen gate that its backoff held: kept for the
     # first tick after the backoff, never asked again (c4701689631).
     frozen_approved_at: str | None = None
+    # Gates 1 and 2 span checks (#5348): the open question, saved BEFORE its
+    # message is sent (gate_record.clean_gate has its shape). Absent from an
+    # older file = no question, today's behaviour.
+    open_gate: dict | None = None
+    # The outage the owner denied (its first_failure_at) and the signals that
+    # were failing then: no question for it until every signal is alive again,
+    # or a signal fails that is not in the set (a new question).
+    denied_incident: str | None = None
+    denied_signals: list[str] | None = None
+    # Telegram update ids already acted on or answered for a gate (no offset is
+    # sent, so the same update comes back every read): no tap acts twice.
+    handled_updates: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -148,10 +162,23 @@ class StateData:
             "frozen_gate_sent": self.frozen_gate_sent,
             "gate_attempt_at": self.gate_attempt_at,
             "frozen_approved_at": self.frozen_approved_at,
+            "open_gate": self.open_gate,
+            "denied_incident": self.denied_incident,
+            "denied_signals": self.denied_signals,
+            "handled_updates": self.handled_updates[-gate_record.MAX_HANDLED_UPDATES:],
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> StateData:
+        raw_gate = data.get("open_gate")
+        gate = gate_record.clean_gate(raw_gate)
+        latch = data.get("down_alert_sent", False)
+        if raw_gate is not None and gate is None:
+            # A saved question this code cannot read: dropping it with the
+            # alert latch still set would leave the outage silent. The next
+            # check asks again.
+            logger.warning("Saved approval question is unreadable; the next check asks again")
+            latch = False
         try:
             state = GuardianState(data.get("current_state", "healthy"))
         except ValueError:
@@ -174,7 +201,7 @@ class StateData:
             sentinel_state=data.get("sentinel_state", ""),
             cc_unavailable_since=data.get("cc_unavailable_since"),
             last_cc_unavailable_alert_at=data.get("last_cc_unavailable_alert_at"),
-            down_alert_sent=data.get("down_alert_sent", False),
+            down_alert_sent=latch,
             auto_reset_count=data.get("auto_reset_count", 0),
             last_recovery_at=data.get("last_recovery_at"),
             io_triage_attempts=data.get("io_triage_attempts", 0),
@@ -188,6 +215,10 @@ class StateData:
             frozen_gate_sent=data.get("frozen_gate_sent") is True,
             gate_attempt_at=_text(data.get("gate_attempt_at")),
             frozen_approved_at=_text(data.get("frozen_approved_at")),
+            open_gate=gate,
+            denied_incident=_text(data.get("denied_incident")),
+            denied_signals=gate_record.clean_signals(data.get("denied_signals")),
+            handled_updates=gate_record.clean_handled(data.get("handled_updates")),
         )
 
 
@@ -259,7 +290,12 @@ class ConfirmationStateMachine:
         tmp = path.with_suffix(".tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(self._state.to_dict(), indent=2))
+            # Owner-only from its first byte: it now carries the open
+            # question's nonce, so no other user may read it.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(json.dumps(self._state.to_dict(), indent=2))
             tmp.replace(path)
         except OSError as exc:
             logger.error("Failed to save state: %s", exc, exc_info=True)
@@ -351,6 +387,10 @@ class ConfirmationStateMachine:
         self._state.signal_history = self._state.signal_history[-20:]
         if snapshot.all_alive:  # the episode is over: its drop needs no naming
             self._state.live_drop_attempt = None
+            # ... and a Deny held only for it (not via the alert latch, which
+            # other paths clear first).
+            self._state.denied_incident = None
+            self._state.denied_signals = None
 
         old_state = self._state.current_state
 
@@ -447,10 +487,13 @@ class ConfirmationStateMachine:
             max_resets = self._config.confirmation.max_auto_resets
             # Not while waiting for update.lock (B2): check.py probes the lock each
             # tick, and a reset would re-diagnose into the same wait and alert again.
+            # Not while an approval question is open or the owner denied this
+            # outage (#5348): the reset would change the incident under it.
             if (
                 self._state.first_failure_at
                 and self._state.auto_reset_count < max_resets
                 and self._state.waiting_on_update_lock is not True
+                and not self.gate_holds_incident()
             ):
                 try:
                     first = datetime.fromisoformat(self._state.first_failure_at)
@@ -491,6 +534,13 @@ class ConfirmationStateMachine:
                 new_state=GuardianState.HEALTHY,
                 reason=f"unknown state {old_state}, reset to healthy",
             )
+
+    def gate_holds_incident(self) -> bool:
+        """An open approval question, or a Deny of THIS outage, holds it."""
+        st = self._state
+        return st.open_gate is not None or (
+            st.denied_incident is not None and st.denied_incident == st.first_failure_at
+        )
 
     def _handle_paused(
         self, snapshot: HealthSnapshot, old_state: GuardianState, now: str,
@@ -804,6 +854,11 @@ class ConfirmationStateMachine:
         self._clear_dialogue_state()
         self.clear_cc_unavailable()
         self.end_wait()
+        # An open question is closed as stood down (check.py edits its message
+        # from the record it read before this reset); a Deny held this outage.
+        self._state.open_gate = None
+        self._state.denied_incident = None
+        self._state.denied_signals = None
         self._state.boot_id = current_boot_id
         self._state.rebooted_at = datetime.now(UTC).isoformat()
         return True
