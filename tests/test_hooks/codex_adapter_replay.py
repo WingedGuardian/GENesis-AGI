@@ -175,7 +175,16 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
 # evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
 # merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "0e4e27daf792a6a9819acdc81904535891048ec0e4c51dd96b1ba527d012c32e"
+# Re-pinned for #5028b-2: the stale-review override's freshness half is narrowed to
+# Codex's clean verdict on an earlier commit (a shared Codex-comment classifier, the
+# narrowing helpers, a per-merge commit-list cache) and every passing merge is bound;
+# all of it runs on merge segments only, so the push allowances are unchanged.
+# Re-pinned again for #5028b-2's owner ruling (2026-12-14): the narrowing also
+# accepts a clean verdict naming the head by its full id, with its own NOTE and log
+# label; merge segments only, so the push allowances are unchanged. Re-pinned for the
+# build review: that NOTE's wording, and a trailing boundary on the Reviewed-commit
+# regex; neither touches the push path.
+PUBLISHING_GUARD_DIGEST = "0e8790f59c867767ad021975451261003f7ab75e906ab4af1f888f363852341a"
 
 
 def direct_publishing_allowance(request, guard):

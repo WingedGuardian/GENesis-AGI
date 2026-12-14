@@ -627,6 +627,10 @@ gate works, its exemption categories, and the unit rules for size bounds:
   `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
   at the exact head whose name the gate prints (refused with no owner present).
   That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
+  `# stale-review-override` stands only on Codex's own clean verdict on an earlier
+  commit when that is Codex's newest word on the PR; a usage-limit, failed or findings
+  Codex goes through the substitute or CLI route (on a non-default base, the substitute
+  beside the override).
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the
   user's `# floor-accept=<id>`; `# review-override` does not cover it. Findings on files
