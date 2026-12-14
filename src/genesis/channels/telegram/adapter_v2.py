@@ -472,7 +472,10 @@ class TelegramAdapterV2(ChannelAdapter):
                 if self._watchdog:
                     self._watchdog.start()
                 return None
-            self._persist_offset(force=True)
+            try:  # best effort: the resume below must be armed either way
+                self._persist_offset(force=True)
+            except Exception:
+                log.error("Could not save the Telegram offset before the pause", exc_info=True)
             if self._stopping:  # stop() began meanwhile; it shuts the rest down
                 return None
             self._resume_task = tracked_task(

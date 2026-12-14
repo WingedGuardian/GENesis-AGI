@@ -55,9 +55,10 @@ _LEGACY = ("guardian:APPROVE", "guardian:DENY")
 # Nonces this process paused for (a pause that actually started). After a pause the bot reads the
 # owner's re-tap, which the Guardian already read directly; with the folder still
 # broken that tap must not pause again and ask for yet another tap. A Guardian
-# reminder carries a new nonce, so it gets its own pause. Lost on restart.
+# reminder carries a new nonce, so it gets its own pause. Kept for the process
+# lifetime (one entry per started pause, at most one per 15 minutes: under
+# 20 KiB a day even if paused around the clock) and lost on restart.
 _paused_for: dict[str, float] = {}
-_PAUSED_FOR_MAX = 64
 
 # Taps are handled concurrently (adapter_v2 concurrent_updates) and written in a
 # worker thread, so appends and the prune serialise on a thread lock. Each write
@@ -133,8 +134,6 @@ async def handle_guardian_tap(ctx, update, query) -> None:
     started = outcome == "started"
     if started:
         _paused_for[nonce] = time.time()
-        while len(_paused_for) > _PAUSED_FOR_MAX:
-            _paused_for.pop(next(iter(_paused_for)))
     await _record_pause(reason, PAUSE_S, started)
     if written:  # READ
         await _answer(
@@ -222,11 +221,14 @@ def _prune(path: Path, incoming: int) -> None:
         except (ValueError, AttributeError, TypeError):
             continue  # unreadable: dropped at the next prune, never fatal
         if ts >= cutoff:
-            kept.append(one)
+            # A short write can leave a whole record without its newline: give
+            # it one, or the next append would join two records on one line.
+            kept.append(one if one.endswith(b"\n") else one + b"\n")
     while kept and sum(map(len, kept)) + incoming > MAX_BYTES:
         kept.pop(0)
-    if len(kept) != len(lines):
-        atomic_write_text(path, b"".join(kept).decode(), mode=0o600)
+    new = b"".join(kept)
+    if new != raw:
+        atomic_write_text(path, new.decode(), mode=0o600)
 
 
 async def _record_pause(reason: str, seconds: float, started: bool) -> None:

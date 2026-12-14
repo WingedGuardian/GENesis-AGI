@@ -164,3 +164,15 @@ async def test_a_resume_that_wakes_after_shutdown_starts_nothing():
     await a._resume_polling_after(0)
     assert a._app.updater.starts == 0
     a._watchdog.start.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_offset_write_still_arms_the_resume():
+    """Saving the offset is best effort: if it raises, polling must still
+    resume after the pause instead of staying stopped until a restart."""
+    a = _adapter()
+    a._persist_offset = MagicMock(side_effect=OSError("no state dir"))
+    assert await a.pause_polling(0.05) == "started"
+    await asyncio.sleep(0.2)
+    assert a._app.updater.running is True and a._app.updater.starts == 1
+    a._watchdog.start.assert_called_once()

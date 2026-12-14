@@ -1,4 +1,4 @@
-Genesis's Telegram bot can now pass a tap on a Guardian approval question on to the
+- Genesis's Telegram bot can now pass a tap on a Guardian approval question on to the
 Guardian through the shared folder, instead of answering that it did not record it.
 This applies once the Guardian sends its questions with the new per-question buttons.
 If it cannot pass the tap on, it stops reading Telegram for 15 minutes so the Guardian

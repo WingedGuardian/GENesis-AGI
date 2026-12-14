@@ -430,3 +430,47 @@ async def test_an_unexpected_error_in_the_write_counts_as_a_failed_write(_relay_
     answer = await _tap(ctx, _update(f"guardian:APPROVE:{NONCE}"))
     ctx.adapter.pause_polling.assert_awaited_once_with(900.0)
     assert "Couldn't pass this on" in answer.args[0]
+
+
+@pytest.mark.asyncio
+async def test_a_question_never_pauses_twice_however_many_others_paused(
+    _relay_dir, monkeypatch,
+):
+    """One pause per question nonce for the process lifetime: 70 other
+    questions pausing in between must not let the first one pause again."""
+    ctx = _ctx()
+    first = "a00000000001"
+    await _tap(ctx, _update(f"guardian:READ:{first}", update_id=1))
+    for i in range(70):
+        await _tap(ctx, _update(f"guardian:READ:b{i:011x}", update_id=100 + i))
+    before = ctx.adapter.pause_polling.await_count
+    await _tap(ctx, _update(f"guardian:READ:{first}", update_id=999))
+    assert ctx.adapter.pause_polling.await_count == before
+
+
+def test_a_retained_record_without_its_newline_gets_one(_relay_dir):
+    """A short write can leave a whole record without its newline; the next
+    prune must restore it, or the next append joins two records on one line."""
+    import time as _time
+
+    path = _relay_dir / "guardian" / "taps.jsonl"
+    path.parent.mkdir(parents=True)
+    rec = json.dumps({"ts": _time.time(), "data": "x"}).encode()
+    path.write_bytes(rec)  # no trailing newline
+    relay._prune(path, 10)
+    assert path.read_bytes() == rec + b"\n"
+
+
+def test_a_file_of_whole_fresh_records_is_never_rewritten(_relay_dir, monkeypatch):
+    """The steady state: every record whole and in age, so a prune writes nothing."""
+    import time as _time
+    from unittest.mock import MagicMock as _MM
+
+    path = _relay_dir / "guardian" / "taps.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"".join(json.dumps({"ts": _time.time(), "n": i}).encode() + b"\n"
+                              for i in range(3)))
+    writer = _MM()
+    monkeypatch.setattr(relay, "atomic_write_text", writer)
+    relay._prune(path, 10)
+    assert writer.call_count == 0
