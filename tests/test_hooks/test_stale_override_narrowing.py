@@ -305,6 +305,72 @@ def test_the_newest_word_rule(monkeypatch, capsys, nodes, reviews, want):
         assert want in err, err
 
 
+# ── #5787: an event timed by its own time, never its container's last edit ──
+LIMIT_AT = "2026-11-20T10:05:00Z"  # after the verdict T
+OTHER_ROW_EDIT = "2026-11-20T10:10:00Z"  # Codex later edits ANOTHER row of the summary
+
+
+def test_5787_an_edit_to_another_row_does_not_lift_an_old_verdict(monkeypatch, capsys):
+    """Devin's scenario: a clean verdict at T, then a usage-limit reply, then Codex
+    updates only the Security Review row, which moves the summary's lastEditedAt.
+    The Code Review row keeps its own time T, so the reply is the newest word."""
+    summary = ch._state_node(C3, edited=OTHER_ROW_EDIT, row_at=T)
+    rc = _merge(monkeypatch, summary, ch._limit_node(LIMIT_AT))
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert "did not stand in: Codex's newest word on this PR is a usage-limit reply" in err
+
+
+def test_5787_a_state_line_with_no_row_of_its_own_never_outranks_a_reply(monkeypatch, capsys):
+    """No Code Review row names the state's commit, so it has no time of its own: it
+    ranks at the summary's creation, and any later limit reply refuses."""
+    summary = ch._state_node(C3, edited=OTHER_ROW_EDIT, row_at=None)
+    assert _merge(monkeypatch, summary, ch._limit_node(LIMIT_AT)) == 2
+    assert "a usage-limit reply" in capsys.readouterr().err
+
+
+def test_5787_an_older_format_row_is_timed_by_its_own_datetime(monkeypatch, capsys):
+    """The summary-row verdict (no state line) takes its row's datetime too."""
+    summary = ch._codex_node(
+        "<!-- codex-pull-request-review-summary -->\n"
+        "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+        + ch._code_review_row(C3[:7], T),
+        created="2026-11-20T09:00:00Z",
+        edited=OTHER_ROW_EDIT,
+        editor=ch.CODEX_SLUG,
+        edits=(ch.CODEX_SLUG,),
+    )
+    rc = _merge(monkeypatch, summary, ch._limit_node(LIMIT_AT), prefix={C3[:7]: C3})
+    assert rc == 2
+    assert "a usage-limit reply" in capsys.readouterr().err
+
+
+def test_5787_a_not_completed_state_keeps_its_last_edit_not_an_old_row(monkeypatch, capsys):
+    """A running state line whose summary still holds an older Completed row for the
+    same commit must not borrow that row's time: it keeps the summary's last edit
+    (the latest it can have been said), so it outranks an older clean receipt."""
+    summary = ch._state_node(C3, status="running", edited="2026-11-20T10:30:00Z")
+    summary["body"] += (
+        "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+        + ch._code_review_row(C3[:7], "2026-11-20T09:00:30Z")
+    )
+    rc = _merge(monkeypatch, summary, ch._receipt_node(C3[:10], T), prefix={C3[:10]: C3})
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert "did not stand in: Codex's newest word on this PR is a review running on" in err
+    assert "row_time" not in G.codex_comment_event(summary["body"])
+
+
+def test_5787_a_verdict_after_the_reply_still_stands(monkeypatch, capsys):
+    """Legitimate: the limit reply came first, then Codex completed the review (its
+    row time after the reply), then edited another row. The override stands."""
+    summary = ch._state_node(C3, edited=OTHER_ROW_EDIT, row_at="2026-11-20T10:07:00Z")
+    rc = _merge(monkeypatch, summary, ch._limit_node(LIMIT_AT))
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert f"its clean verdict on {C3[:12]}, an earlier commit of this PR" in err
+
+
 def test_e5_e6_a_prefix_that_does_not_resolve_or_resolves_elsewhere(monkeypatch, capsys):
     receipt = ch._receipt_node(C3[:10], T)
     assert _merge(monkeypatch, receipt, prefix={C3[:10]: None}) == 2

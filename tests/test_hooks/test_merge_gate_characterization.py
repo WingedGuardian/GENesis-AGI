@@ -228,17 +228,38 @@ def _codex_node(
     }
 
 
+def _code_review_row(short: str, at: str, status: str = "✅ **Completed**") -> str:
+    """One Code Review table row of the summary, completed at ``at`` (its own time)."""
+    return (
+        f'| 📝 **Code Review** | {status} <relative-time datetime="{at}">{at}'
+        f"</relative-time> | `{short}` | PR opened |\n"
+    )
+
+
 def _state_node(
-    sha: str = EARLIER, *, status: str = "completed", findings=False, edited: str = VERDICT_AT
+    sha: str = EARLIER,
+    *,
+    status: str = "completed",
+    findings=False,
+    edited: str = VERDICT_AT,
+    row_at: str | None = "edited",
 ) -> dict:
-    """Codex's summary with its hidden v1 state line, edited in place by Codex."""
+    """Codex's summary with its hidden v1 state line, edited in place by Codex. As
+    measured, a completed state carries its Code Review row naming the same commit,
+    completed at ``row_at`` (default: the edit time); ``row_at=None`` leaves it out."""
     review = {"commit_sha": sha, "status": status}
     if findings is not None:
         review["has_any_findings"] = findings
     state = json.dumps({"code_review": review})
+    table = (
+        "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+        + _code_review_row(sha[:7], edited if row_at == "edited" else row_at)
+        if status == "completed" and row_at is not None
+        else ""
+    )
     return _codex_node(
         "<!-- codex-pull-request-review-summary -->\n"
-        f"<!-- codex-review-state:v1 {state} -->\n## Codex Review Summary\n",
+        f"<!-- codex-review-state:v1 {state} -->\n## Codex Review Summary\n" + table,
         created="2026-11-20T09:00:00Z",
         edited=edited,
         editor=CODEX_SLUG,

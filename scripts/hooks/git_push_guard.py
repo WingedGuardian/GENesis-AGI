@@ -8230,10 +8230,17 @@ def codex_comment_event(body: str) -> dict:
     Kinds: ``state`` (a parseable v1 state line; ``sha`` and ``status`` raw,
     ``findings`` the raw ``has_any_findings``), ``state-unparsed`` (a state line that
     does not parse), ``summary-row`` (a summary with no state line whose Code Review
-    row reads Completed; ``sha`` a 7-hex prefix), ``summary-other``, ``findings``
-    (findings filed as an issue comment), ``receipt`` (the clean wording plus a
-    "Reviewed commit" prefix; a receipt marker alone is not clean), ``task-reply``,
-    ``bounce:usage-limit``, ``bounce:error`` and ``unclassified``."""
+    row reads Completed; ``sha`` the row's 7-40 hex id, 7 in the measured format),
+    ``summary-other``, ``findings`` (findings filed as an issue comment), ``receipt``
+    (the clean wording plus a "Reviewed commit" id; a receipt marker alone is not
+    clean), ``task-reply``, ``bounce:usage-limit``, ``bounce:error`` and
+    ``unclassified``.
+
+    ``row_time`` (the raw ``<relative-time datetime>``) is the Code Review row's own
+    completion time: on a ``summary-row``, and on a ``completed`` ``state`` whose
+    summary carries a Completed Code Review row naming the same commit (a running or
+    failed state never takes it). The summary is ONE comment
+    holding several rows, so its edit time can belong to another row (#5787)."""
     event: dict = {"kind": "unclassified", "sha": None, "status": None, "findings": None}
     state = _CODEX_STATE_RE.search(body)
     if state:
@@ -8247,11 +8254,23 @@ def codex_comment_event(body: str) -> dict:
             event["kind"] = "state-unparsed"
             return event
         event.update(kind="state", sha=sha, status=status, findings=findings)
+        # Only a COMPLETED state is that row's verdict. A running or failed one
+        # must not borrow an older Completed row's time: it keeps the last edit,
+        # the latest it can have been said, so it outranks older clean words.
+        if status == "completed":
+            for row in _CODEX_SUMMARY_ROW_RE.finditer(body):
+                if sha.lower().startswith(row.group(2).lower()):
+                    event["row_time"] = row.group(1)
         return event
     if _CODEX_SUMMARY_MARKER in body:
         rows = list(_CODEX_SUMMARY_ROW_RE.finditer(body))
         if rows:
-            event.update(kind="summary-row", sha=rows[-1].group(2).lower(), status="completed")
+            event.update(
+                kind="summary-row",
+                sha=rows[-1].group(2).lower(),
+                status="completed",
+                row_time=rows[-1].group(1),
+            )
         else:
             event["kind"] = "summary-other"
         return event
@@ -8274,9 +8293,15 @@ def codex_comment_event(body: str) -> dict:
 
 
 def codex_event_time(event: dict, created, last_edited):
-    """When ``event`` was said: the summary comment (edited in place) by its
-    ``lastEditedAt``, falling back to ``createdAt``; every other comment by
-    ``createdAt``. ``lastEditedAt`` moves only on a body edit, unlike ``updatedAt``."""
+    """When ``event`` was said. A verdict carrying its Code Review row's own time
+    (``row_time``) is timed by it, None when it does not parse (no time). Any other
+    summary event is timed by the comment's ``lastEditedAt``, falling back to
+    ``createdAt`` (``lastEditedAt`` moves only on a body edit, unlike ``updatedAt``);
+    every other comment by ``createdAt``. The merge gate further treats a clean state
+    line with no row time as said at the summary's creation (``_codex_clean_earlier``):
+    an edit to another row must not make an old verdict newest (#5787)."""
+    if "row_time" in event:
+        return _github_time(event["row_time"])
     if event.get("kind") in _CODEX_SUMMARY_KINDS:
         return last_edited or created
     return created
@@ -8350,6 +8375,7 @@ def _classify_codex_comments(evidence: dict, primary: str) -> dict:
             continue
         event = codex_comment_event(body)
         event["time"] = codex_event_time(event, c["created"], c.get("last_edited"))
+        event["created"] = c["created"]
         if c.get("last_edited_bad") and event["kind"] in _CODEX_SUMMARY_KINDS:
             event["time"] = None  # an edit time that does not parse is no time
         events.append(event)
@@ -10577,8 +10603,10 @@ def _codex_clean_earlier(
         :func:`codex_event_time`; task replies skipped). The newest decides, a tie
         going to the event that is not clean. Clean: a ``completed`` state line with
         ``has_any_findings`` exactly false, a completed summary row, or a clean
-        receipt. A state line that does not parse, or a time that does not, is
-        could-not-check. Usage-limit and error replies name no commit (MEASURED 36
+        receipt. A verdict in the summary is timed by its Code Review row's own
+        time; a clean state line with no such row by the summary's creation, never
+        by its last edit, which may be another row's (#5787). A state line that does
+        not parse, or a time that does not, is could-not-check. Usage-limit and error replies name no commit (MEASURED 36
         of 36 on the PRs audited for #5028), so any of them after the verdict refuses;
     (c) the verdict's commit ``S`` (a state line's full sha, or a prefix resolved
         repo-wide) is in the PR's commit list. The list is the set reachable from
@@ -10637,14 +10665,24 @@ def _codex_clean_earlier(
     if not events:
         why["reason"] = "Codex has posted no verdict on this PR"
         return None
-    if any(e["time"] is None for e in events):
-        why["reason"] = "a Codex comment carries a time that does not parse, so its order is unknown"
-        return None
 
     def clean(e: dict) -> bool:
         return e["kind"] in ("summary-row", "receipt") or (
             e["kind"] == "state" and e["status"] == "completed" and e["findings"] is False
         )
+
+    # A clean state line with no Code Review row of its own carries no time: the
+    # summary's last edit may be another row's (a Security Review update), which
+    # would lift an old verdict over a later usage-limit reply (#5787). It is
+    # ranked at the summary's creation, the earliest it can have been said, so
+    # any later word that is not clean outranks it. A NOT-clean state keeps the
+    # last edit, the latest it can have been said: both choices refuse more.
+    for e in events:
+        if e["kind"] == "state" and "row_time" not in e and clean(e):
+            e["time"] = e["created"]
+    if any(e["time"] is None for e in events):
+        why["reason"] = "a Codex comment carries a time that does not parse, so its order is unknown"
+        return None
 
     newest = max(events, key=lambda e: (e["time"], not clean(e)))
     if newest["kind"] == "state-unparsed":
@@ -10756,7 +10794,7 @@ def _stale_override_refusal(why: dict, base_default: bool | None) -> str:
             else ""
         )
         + "\nIt waives Codex freshness only when Codex's newest word on this PR is a clean "
-        "verdict on an earlier commit of it."
+        "verdict on an earlier commit of it, or one naming the head by its full commit id."
     )
     if why.get("ready_at"):
         text += (

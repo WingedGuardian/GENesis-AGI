@@ -1466,6 +1466,13 @@ CODEX_CASES = {
     "summary-timed-by-its-last-edit": (
         [{**_summary("completed"), "updatedAt": "2026-11-13T10:45:00Z"}],
         "codex completed at head 2026-11-13T10:30:00Z (1h 30m)"),
+    # #5787: a completed state whose summary carries its own Code Review row is
+    # timed by that row's datetime, not by an edit that may belong to another row.
+    "state-timed-by-its-own-row": (
+        [{**_summary("completed"), "body": _summary("completed")["body"]
+          + '\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="'
+          '2026-11-13T10:20:00Z">x</relative-time> | `bbbbbbb` | PR opened |\n'}],
+        "codex completed at head 2026-11-13T10:20:00Z (1h 40m)"),
     "receipt-marker-without-clean-wording": (
         [_bounce("2026-11-13T10:50:00Z", "<!-- codex-review-receipt:v1 -->\n"
                  "**Reviewed commit:** `cccccccccc`")],

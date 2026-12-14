@@ -198,21 +198,28 @@
 
    The sigil waives the base invariant (`_check_base_is_default`, unchanged) and,
    only when the normal freshness check blocks, Codex freshness: it stands when
-   Codex's newest word on the PR is a clean verdict on an EARLIER commit of it
-   (`_codex_clean_earlier`). The merge is bound to the head on every route.
+   Codex's newest word on the PR is a clean verdict on an EARLIER commit of it, or
+   one naming the head by its full commit id (`_codex_clean_earlier`). The merge is bound to the head on every route.
 
    Every Codex issue comment is one event, classified by `codex_comment_event` (the
    one classifier, shared with `pr_queue_sweep._codex_state`) and timed by
-   `codex_event_time` (the summary by `lastEditedAt`, else `createdAt`; every other
-   comment by `createdAt`). Task replies are skipped. The newest decides; on a tie
-   the event that is not clean wins.
+   `codex_event_time`. A summary verdict is timed by its Code Review row's own
+   `<relative-time datetime>` (a `completed` state line takes the row naming its
+   commit; a running or failed one never does). The
+   summary is one comment holding several rows, so its `lastEditedAt` can belong to
+   another row (a Security Review update) and must not lift an old verdict over a
+   later usage-limit reply (#5787): the gate ranks a clean state line with no such
+   row at the summary's `createdAt`, and a not-clean one at its `lastEditedAt`, the
+   choices that refuse more. Other summary events take `lastEditedAt`, else
+   `createdAt`; every other comment `createdAt`. Task replies are skipped. The
+   newest decides; on a tie the event that is not clean wins.
 
    | Event kind | Read as |
    |---|---|
    | `state`: `completed`, `has_any_findings` exactly false | clean, the full sha |
    | `state`: any other status, or completed with findings | not clean |
    | `state-unparsed` (a state line that does not parse) | could not check |
-   | `summary-row` (no state line; the Code Review row Completed) | clean, a 7-hex prefix |
+   | `summary-row` (no state line; the Code Review row Completed) | clean, a 7-40 hex id (7 in the measured format) |
    | `summary-other` | not clean |
    | `receipt` (the clean wording plus "Reviewed commit"; a marker alone is not clean) | clean, a prefix |
    | `bounce:usage-limit`, `bounce:error` | not clean (they name no commit) |
