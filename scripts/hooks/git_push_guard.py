@@ -2051,6 +2051,21 @@ _CLEAN_PATTERNS = [
     re.compile(r"VERDICT:\s*PASS", re.IGNORECASE),
 ]
 
+# The OVERALL verdicts among _CLEAN_PATTERNS: the only lines that make an owner's
+# scheduled scan clean. The `PII/Secrets/Wording: CLEAN` line is a verdict on ONE pass
+# of the scan, and the scan writes it beside its structural pass in the same body; read
+# as a whole-scan verdict, it cleared that body's own `### ERROR` (#2489: 16 of 587 scan
+# markers, measured 2026-12-14). Picked from the shared list, so the two cannot drift;
+# the bot finding scanner keeps the full list.
+_SCHEDULED_OVERALL_CLEAN = [
+    _pat
+    for _pat in _CLEAN_PATTERNS
+    if _pat.pattern.lstrip("^").startswith(("VERDICT", "Pre-Landing"))
+]
+# A scan that requests changes may say so in words. It refuses even beside an overall
+# clean verdict: a body carrying both contradicts itself, and that fails closed.
+_SCHEDULED_REFUSED_VERDICT = re.compile(r"VERDICT:\s*CHANGES\s+REQUESTED\b", re.IGNORECASE)
+
 
 def _enforced_logins_or_block() -> tuple[dict[str, frozenset[str]], str]:
     """``(sets, "")`` or ``({}, block message)``: which parser each finding scanner
@@ -11141,8 +11156,21 @@ def _scheduled_review_marker_scan(
         # measured 2026-08-28: those two produced the identical `present: none` line, and
         # the only signal distinguishing an accepted marker from a rejected one was
         # whether its prose happened to contain a _CLEAN_PATTERNS phrase.
-        has_clean = any(c.search(body) for c in _CLEAN_PATTERNS)
-        not_clean = any(p.search(body) for p in _BLOCKING_PATTERNS) and not has_clean
+        #
+        # Only an OVERALL verdict (_SCHEDULED_OVERALL_CLEAN) makes a scan clean, and it
+        # overrides a blocking finding in the same body (a "no hard blocks found" prose
+        # negation is the measured reason). An explicit `VERDICT: CHANGES REQUESTED`, or a
+        # review the owner submitted as CHANGES_REQUESTED (reachable only on a PR the
+        # owner did not author: GitHub refuses a request-changes review by the PR's
+        # author), refuses the markers in that body whatever else it says. A body with
+        # neither verdict nor finding is "plain", and a plain marker does not count
+        # (resolution below): the scan ran and did not say it passed. (#2489)
+        has_clean = any(c.search(body) for c in _SCHEDULED_OVERALL_CLEAN)
+        not_clean = (
+            _state == "CHANGES_REQUESTED"
+            or bool(_SCHEDULED_REFUSED_VERDICT.search(body))
+            or (any(p.search(body) for p in _BLOCKING_PATTERNS) and not has_clean)
+        )
         verdict = "refused" if not_clean else ("clean" if has_clean else "plain")
         # Defense-in-depth follow-up: for rows from /pulls/N/reviews we could ALSO
         # cross-check GitHub's authoritative `commit_id` vs the marker sha (issue comments
@@ -11222,6 +11250,16 @@ def _scheduled_review_marker_scan(
                     blocking_residue.setdefault("", set()).add(
                         _residue_kind if _residue_kind in _KNOWN_SCHEDULED_REVIEW_KINDS else "*"
                     )
+                elif verdict == "plain":
+                    # A scan that ran and did not state that it passed stops relief
+                    # and the exemption like a refusal (#2489, owner 2026-12-14), and
+                    # a malformed field must not turn it back into silence. Keyed the
+                    # same way as a blocking body above.
+                    why += ", and its body states no overall verdict"
+                    _residue_kind = _marker_kind_or_none(block)
+                    blocking_residue.setdefault("", set()).add(
+                        _residue_kind if _residue_kind in _KNOWN_SCHEDULED_REVIEW_KINDS else "*"
+                    )
                 unusable.append((_marker_kind_or_none(block), why, True))
                 continue
             _kind = kind_m.group(1).lower()
@@ -11244,6 +11282,10 @@ def _scheduled_review_marker_scan(
                     # A blocking body under a kind nothing knows about cannot be
                     # credited to any kind -- so it is residue against ALL of them.
                     blocking_residue.setdefault("", set()).add("*")
+                elif verdict == "plain":
+                    # Same rule for a scan with no overall verdict (#2489).
+                    _why += ", and its body states no overall verdict"
+                    blocking_residue.setdefault("", set()).add("*")
                 unusable.append((_kind, _why, True))
                 continue
             stmts.setdefault((head_m.group(1).lower(), _kind), []).append(
@@ -11257,9 +11299,10 @@ def _scheduled_review_marker_scan(
     #
     #   THE OWNER'S LATEST DECISIVE STATEMENT ABOUT (head, kind) GOVERNS.
     #
-    # Decisive = an explicit clean-verdict line, or a blocking finding. Plain rows (neither)
-    # are not decisive in either direction: they count only when nothing decisive was ever
-    # said. So a plain re-post never overrides a refusal, the documented remedy (re-post
+    # Decisive = an overall clean verdict, or a refusal. Plain rows (neither) are not
+    # decisive in either direction, and since #2489 a pair with ONLY plain rows does not
+    # count at all (below). Known gap, stated: a plain row posted AFTER a clean verdict at
+    # the same head is outranked by that verdict. So a plain re-post never overrides a refusal, the documented remedy (re-post
     # WITH a verdict) still clears a prose-tripped refusal, and a re-run that finds
     # something after a verdict is heard. Scoped to the head -- a finding on an older
     # commit is what a new commit fixes. Every superseded row is still LISTED, so the
@@ -11279,8 +11322,26 @@ def _scheduled_review_marker_scan(
         else:
             ambiguous = False
             final = "plain"
-        if not ambiguous:
+        if not ambiguous and final != "plain":
             (rejected if final == "refused" else accepted).setdefault(h, set()).add(k)
+        if final == "plain":
+            # Nothing decisive was ever said about this pair: the scan ran and never
+            # stated that it passed. It used to be ACCEPTED, which passed two scans
+            # carrying CRITICAL wording findings in no blocking pattern's words (#2489).
+            # It is now counted nowhere -- so it blocks -- and it is blocking residue at
+            # its head: relief and the outside-contribution exemption must not carry an
+            # older clean review over a scan that ran later and did not pass.
+            blocking_residue.setdefault(h, set()).add(k)
+            for _ in seq:
+                unusable.append(
+                    (
+                        k,
+                        f"a marker at {h[:12]} with no clean-verdict line, so it does not "
+                        f"count: a scan counts only when it states that it passed",
+                        True,
+                    )
+                )
+            continue
         if ambiguous:
             # Failing closed is right; describing it as an ordinary refusal is not. On a
             # tie the clean verdict IS present and NEITHER statement is later, so both
@@ -11548,8 +11609,8 @@ def _kind_has_blocking_evidence(
         return (
             "a marker in this PR carries a blocking finding that could not be "
             "credited to a head or a kind (a malformed field, or a verdict tied "
-            "with a clean one)",
-            "resolve that finding first",
+            "with a clean one), or a scan in this PR ran without stating that it passed",
+            "resolve that finding, or have the scan re-run at the current head",
         )
     return None
 
@@ -12030,9 +12091,9 @@ def _check_scheduled_claude_reviewed_head(
         if kind in refused_here:
             rows.append(
                 (
-                    "a marker IS present at THIS head but was REFUSED: its body reads as "
-                    "carrying a blocking finding ([P1] / HARD BLOCK / an '### ERROR' "
-                    "heading) and no clean-verdict line overrides it",
+                    "a marker IS present at THIS head but was REFUSED: the scan found "
+                    "something (a blocking finding with no clean-verdict line over it, an "
+                    "explicit changes-requested verdict, or a changes-requested review)",
                     True,
                 )
             )

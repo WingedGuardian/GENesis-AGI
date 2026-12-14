@@ -709,9 +709,9 @@ PR unreviewed (owner, 2026-10-03). The rules:
     before posting, and re-run the scan if it changed.
   - It states the lines examined, each class with its result, and that a session
     ran it as the fallback, and whether the posting session authored the PR.
-  - It ends with the explicit verdict line `VERDICT: PASS`. The gate's blocking
-    patterns ignore negation, so without that line a clean marker can be refused
-    on wording alone (the clean-verdict rule, Pre-Merge Gate below).
+  - It ends with the explicit verdict line `VERDICT: PASS`. Without it the marker
+    does not count at all, and the gate's blocking patterns ignore negation (the
+    clean-verdict rule, Pre-Merge Gate below).
 
 A shared review spec for the routine and this fallback is tracked in #2856.
 
@@ -2497,13 +2497,15 @@ findings below, a gated `gh pr merge`:
   acting wrongly on). Row statuses you will see:
   * *accepted at a DIFFERENT head* — a routine ran, then a push moved the head. Routines
   are generally not re-run on a push; re-review the current head and post the marker;
-  * *REFUSED* (at this head or another) — the body reads as carrying a blocking finding
-  and no clean-verdict line overrides it; see the clean-verdict rule below. The message
+  * *REFUSED* (at this head or another) — the scan found something: a blocking finding
+  with no overall verdict over it, an explicit `VERDICT: CHANGES REQUESTED`, or a
+  changes-requested review carrying the marker; see the clean-verdict rule below. The message
   deliberately does NOT print the verdict string, because a gate that prints the line
   that makes it pass is explaining how to get past itself;
   * *could not be counted: <reason>* — a head that is not full 40-lowercase-hex, an
   empty or refused field value (quoted back verbatim), an author who is not the repo
-  owner, a dismissed review, a stale unpublished draft;
+  owner, a dismissed review, a stale unpublished draft, or a marker whose body states no
+  overall verdict (it counts nowhere, and stops relief and the exemption like a refusal);
   * *unscoped* — blocks naming no REQUIRED kind, listed and credited to nothing:
   guessing which review a block "meant" would steer you into attesting for one that
   never ran. A value carrying a `/status` suffix (`kind=leaks/failed`) lands here and
@@ -2530,11 +2532,18 @@ findings below, a gated `gh pr merge`:
   carried marker as `ok (leaks carried from <sha>, leak-detector green at head)`, never
   as `ok (at head)`. Measured motive: 6 of 10 sampled multi-push PRs were blocked purely
   because the routine does not re-stamp after a push, and the override had become
-  routine. The marker means "ran **clean**", not merely "ran": a
-  review whose body carries a blocking finding (`[P1]`/`HARD BLOCK`/`### ERROR`, unless a
-  clean verdict overrides) is rejected, and DISMISSED/PENDING(draft) reviews don't count.
-  **ALWAYS end a genuinely-clean scheduled review with an explicit verdict line**
-  (`VERDICT: PASS`, or `PII/Secrets/Wording: CLEAN`). The blocking patterns are plain
+  routine. The marker means "ran **clean**", not merely "ran", and only an OVERALL
+  verdict says so: `VERDICT: PASS` (or `Pre-Landing Review: No issues found`). A body
+  whose only clean line is `PII/Secrets/Wording: CLEAN` is a verdict on the leaks pass,
+  not the scan, so it neither clears a finding nor makes the marker count (#2489:
+  that line cleared its own body's `### ERROR` on 16 of 587 measured scans). A
+  review whose body carries a blocking finding (`[P1]`/`HARD BLOCK`/`### ERROR`, unless
+  an overall verdict overrides), or `VERDICT: CHANGES REQUESTED`, or that was submitted
+  as CHANGES_REQUESTED (possible only on a PR the owner did not author), is rejected. A
+  marker with no overall verdict counts nowhere and, like a refusal, stops the leaks
+  relief below and the outside-contribution exemption. DISMISSED/PENDING(draft) reviews
+  don't count. **ALWAYS end a scheduled review with an explicit verdict line**:
+  `VERDICT: PASS` when it is clean, `VERDICT: CHANGES REQUESTED` when it is not. The blocking patterns are plain
   substrings with no negation awareness, so prose like "not a hard block" or "no hard
   blocks found" TRIPS them — measured on two 2026-08-28 PRs whose markers both contained
   that phrase in negated prose; the one that also carried a clean-verdict line was

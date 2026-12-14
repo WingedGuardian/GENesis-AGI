@@ -256,7 +256,7 @@ def _scheduled_marker(head=HEAD):
         f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in ("code-review", "leaks")
     )
     return json.dumps(
-        {"login": "owner", "author_association": "OWNER", "body": "Review done.\n" + markers}
+        {"login": "owner", "author_association": "OWNER", "body": "Review done.\nVERDICT: PASS\n" + markers}
     )
 
 
