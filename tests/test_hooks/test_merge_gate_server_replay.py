@@ -179,7 +179,7 @@ def _scheduled_comment(head: str) -> dict:
         "id": 8001,
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
-        "body": "Scheduled review complete.\n" + markers,
+        "body": "Scheduled review complete.\nVERDICT: PASS\n" + markers,
         "created_at": "2026-01-02T04:00:00Z",
         "updated_at": "2026-01-02T04:00:00Z",
     }
