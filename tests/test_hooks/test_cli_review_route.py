@@ -122,7 +122,7 @@ def _drive(monkeypatch, command: str, *, reviews: str = "") -> int:
     )
     monkeypatch.setenv(
         "_TEST_GH_SCHEDULED_COMMENTS",
-        json.dumps({"login": "owner", "author_association": "OWNER", "body": "Done.\n" + markers}),
+        json.dumps({"login": "owner", "author_association": "OWNER", "body": "Done.\nVERDICT: PASS\n" + markers}),
     )
     monkeypatch.setenv(
         "_TEST_GH_PR_FILES", '{"filename": "src/benign.py", "previous_filename": null}'
