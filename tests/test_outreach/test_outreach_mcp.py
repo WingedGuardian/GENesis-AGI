@@ -169,3 +169,22 @@ async def test_preferences_set_keeps_hand_edits_made_after_init(monkeypatch, tmp
     reloaded = c.load_outreach_config(path)
     assert reloaded.quiet_hours.start == "23:00"
     assert reloaded.peer_collect_max_per_remote_daily == edited.peer_collect_max_per_remote_daily
+
+
+@pytest.mark.asyncio
+async def test_preferences_set_unreadable_file_returns_error_and_keeps_it(monkeypatch, tmp_path):
+    import genesis.mcp.outreach_mcp as m
+    import genesis.outreach.config as c
+
+    path = tmp_path / "outreach.yaml"
+    path.write_text("quiet_hours: [unclosed\n")
+    monkeypatch.setattr(c, "_USER_CONFIG", path)
+    monkeypatch.setattr(m, "_pipeline", None)
+
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    result = await tools["outreach_preferences"].fn(
+        action="set", preferences={"quiet_hours": {"start": "23:00", "end": "06:00"}},
+    )
+
+    assert "failed to read config" in result["error"]
+    assert path.read_text() == "quiet_hours: [unclosed\n"
