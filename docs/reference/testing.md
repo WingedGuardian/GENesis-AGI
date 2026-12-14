@@ -170,7 +170,8 @@ keeps its name, `test`:
   that persists no credentials.
   Each uploads ONE artifact, `test-shard-<n>-<attempt>`: its `junit.xml`,
   `rerun-ledger.json`, the manifests, `collected-ids.json` (its test ids before
-  selection) and `shard-outcome.json`. Its own step
+  selection, each with the file it was collected from, and the modules it
+  skipped at collection) and `shard-outcome.json`. Its own step
   summary names its failures and retries.
 - `test` binds each shard to the result of its latest job: the newest
   `test-shard-<n>-<k>` artifact uploaded after that job started. A partial
@@ -203,10 +204,11 @@ is noise, not a missed flake.
 
 API budget: the planner makes about 3 REST calls (a list of runs, an artifact
 listing and the report download, plus one listing per candidate run without a
-report; a failed download is tried up to twice more). `test` makes 2, the jobs
-list and the run's artifact list, each tried up to twice more if it fails, plus
-one zip per shard artifact the download missed (also tried up to twice more).
-Shards download through the runtime token. The planner's start and end and `test`'s end print `gh api rate_limit`
+report; a failed download is tried up to twice more). `test` makes 6, the jobs
+list, the run's artifact list and one download per shard of exactly the artifact
+it selected, each tried up to twice more if it fails. A shard result is never
+read from a bulk download, so a partial one cannot stand in for it. Shards
+download the plan through the runtime token. The planner's start and end and `test`'s end print `gh api rate_limit`
 into their step summaries.
 
 **Skip floor (#5025).** A test that starts skipping does not turn the run red,

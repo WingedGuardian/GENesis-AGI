@@ -1062,16 +1062,9 @@ jobs:
             echo "::error::the planner's artifact is missing, expired or not the one it published; re-run all jobs"
             exit 1
           fi
-      # The runtime token, not the REST budget. Every attempt's shard artifacts
-      # may land here; gather picks each shard's from the jobs and artifacts
-      # lists, and fetches through the API any it does not find here.
-      - name: Download the shard results
-        continue-on-error: true
-        uses: actions/download-artifact@v7
-        with:
-          pattern: test-shard-*
-          merge-multiple: false
-          path: ${{ runner.temp }}/shards
+      # Gather picks each shard's result from the jobs and artifacts lists and
+      # fetches exactly that artifact by id (about 4 REST calls more than a bulk
+      # download): a partial or failed download can never stand in for a result.
       - name: Gather
         id: gather
         env:

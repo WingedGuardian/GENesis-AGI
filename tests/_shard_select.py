@@ -8,7 +8,10 @@ lacks goes to its sha256 shard, the planner's own fallback), deselects the
 rest, and writes ``manifest-<worker>.json`` (each xdist worker, or ``main`` on a
 serial run) for the aggregate's completeness check,
 ``scripts/ci/shard_plan.py check``: the plan's sha256, the files kept, how many
-items were kept, and how many were collected before selection.
+items were kept, and how many were collected before selection. One process
+also writes ``collected-ids.json``: every node id it collected before
+selection with its file (from ``item.path``), and each collector it skipped
+with its file.
 
 INERT without ``--test-shard``: local runs, the weekly 3.14 workflow, and any
 nested pytest run a test launches (CLI options are not inherited, unlike the
@@ -39,9 +42,16 @@ def hash_shard(path: str, count: int) -> int:
     return int(hashlib.sha256(path.encode()).hexdigest(), 16) % count + 1
 
 
-def collected_sha256(ids: list[str]) -> str:
+def collected_sha256(collected: dict) -> str:
     """Must equal ``scripts/ci/shard_plan.py``'s copy (a test pins the two)."""
-    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(collected, sort_keys=True).encode()).hexdigest()
+
+
+def _file(config, path) -> str:
+    """A node's real file, relative to the rootdir, as
+    ``scripts/ci/collect_ids_plugin.py`` takes it: a file name may itself hold
+    ``::``, so a node id is never cut apart to find it."""
+    return Path(os.path.relpath(os.fspath(path), str(config.rootpath))).as_posix()
 
 
 def pytest_addoption(parser):
@@ -95,7 +105,20 @@ def pytest_configure(config):
         "sha": hashlib.sha256(raw).hexdigest(),
         "dir": Path(manifest),
         "configured": time.monotonic(),
+        "collection_skips": {},
     }
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    """Records each collector this process skipped (a module-level skip), with
+    its file, so the aggregate keeps such a skip only from the shard that owns
+    the file, whatever classname junit gives it."""
+    report = yield
+    state = collector.config.stash.get(_STATE, None)
+    if state is not None and report.skipped and getattr(collector, "path", None) is not None:
+        state["collection_skips"][report.nodeid] = _file(collector.config, collector.path)
+    return report
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -113,9 +136,10 @@ def pytest_collection_modifyitems(session, config, items):
     # Every node id before selection: the aggregate requires each to reach an
     # outcome in the shard owning its file, so a file this environment collects
     # but its owner's does not is caught rather than run nowhere.
-    collected = sorted(item.nodeid for item in items)
+    files = {item.nodeid: _file(config, item.path) for item in items}
+    collected = {"ids": files, "collection_skips": state["collection_skips"]}
     for item in items:
-        path = item.nodeid.split("::", 1)[0]
+        path = files[item.nodeid]
         (
             keep
             if (state["assign"].get(path) or hash_shard(path, state["n"])) == state["k"]
@@ -125,7 +149,7 @@ def pytest_collection_modifyitems(session, config, items):
         "shard": state["k"],
         "count": state["n"],
         "plan_sha256": state["sha"],
-        "own_files": sorted({i.nodeid.split("::", 1)[0] for i in keep}),
+        "own_files": sorted({files[i.nodeid] for i in keep}),
         "own_items": len(keep),
         "full_collected": len(items),
         "collected_sha256": collected_sha256(collected),
@@ -142,4 +166,4 @@ def pytest_collection_modifyitems(session, config, items):
     state["dir"].mkdir(parents=True, exist_ok=True)
     (state["dir"] / f"manifest-{worker}.json").write_text(json.dumps(manifest, sort_keys=True))
     if worker in ("main", "gw0"):  # the workers' collections are identical (xdist checks)
-        (state["dir"] / "collected-ids.json").write_text(json.dumps(collected))
+        (state["dir"] / "collected-ids.json").write_text(json.dumps(collected, sort_keys=True))

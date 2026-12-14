@@ -27,8 +27,9 @@ from this one file: its sha256 travels in the planner's outputs.
 
 ``gather`` (job `test`). Binds each shard to the result of its LATEST job: the
 newest ``test-shard-<n>-<k>`` uploaded after that job started (``_pick``; a
-jobs call and an artifacts call), so a leftover from an earlier attempt is
-never read, and derives ``tests_outcome`` for ``skip-floor``.
+jobs call and an artifacts call), fetches exactly that artifact by id, so a
+leftover from an earlier attempt or a partial download is never read, and
+derives ``tests_outcome`` for ``skip-floor``.
 ``merge`` joins the shards' junit reports and retry ledgers into the
 ``junit-test-report`` and ``rerun-ledger-<attempt>`` every reader already knows.
 ``check`` refuses unless the plan's file partition held, each shard's ledger
@@ -354,12 +355,16 @@ def gather(repo: str, run_id: int, count: int, shards: Path, gh, sleep=time.slee
         entry["artifact"] = name
         d = shards / name
         try:
-            if not d.is_dir():  # download-artifact may not list an earlier attempt's
-                raw = _zip(gh, f"repos/{repo}/actions/artifacts/{artifacts[name]['id']}/zip", sleep)
-                with zipfile.ZipFile(BytesIO(raw)) as z:
-                    z.extractall(d)
+            # The one source: the listed artifact's own bytes, by id, into a clean
+            # directory. A directory that merely exists (a partial or failed
+            # download) never stands in for a result.
+            if d.exists():
+                shutil.rmtree(d)
+            raw = _zip(gh, f"repos/{repo}/actions/artifacts/{artifacts[name]['id']}/zip", sleep)
+            with zipfile.ZipFile(BytesIO(raw)) as z:
+                z.extractall(d)
         except (_Unreadable, zipfile.BadZipFile, OSError) as exc:
-            entry["why"].append(f"{name}: {exc}")
+            entry["why"].append(f"{name}: could not fetch it by id: {exc}")
             continue
         entry["dir"] = str(d)
         try:
@@ -398,34 +403,54 @@ def _key(case: ET.Element) -> tuple:
     )
 
 
+def junit_key(nodeid: str) -> tuple[str, str]:
+    """(classname, name) pytest's junit report gives a node id: pytest 9.2's
+    ``_pytest.junitxml.mangle_test_address`` (a test pins the two together)."""
+    path, bracket, params = nodeid.partition("[")
+    names = path.split("::")
+    names[0] = names[0].replace("/", ".").removesuffix(".py")
+    names[-1] += bracket + params
+    return ".".join(names[:-1]), names[-1]
+
+
 def merge_junit(
-    reports: list[tuple[int, bytes]], owner_of=lambda name: None
+    reports: list[tuple[int, bytes]],
+    skips: dict[int, dict[str, str]] | None = None,
+    plan: dict | None = None,
 ) -> tuple[ET.Element, list[str]]:
     """One ``<testsuites>`` holding every shard's ``(shard, report)`` suites.
 
-    Each shard reports the collection-phase cases (empty classname) of EVERY
-    file it collected, so a copy identical in classname, name and children is
-    kept once. A collection error or failure is kept from ANY shard. A collection
-    skip is kept only from the shard that owns the module (``owner_of`` its
-    dotted name; None keeps it from any shard), and never beside an error: a
-    shard whose environment skips a module another shard ran must not put a skip
-    for it in the report skip-floor reads."""
+    Each shard reports the collection-phase cases of EVERY file it collected: an
+    error has an empty classname, and a skip is one of the collectors the shard
+    recorded skipping (``skips``: shard -> {node id: file}). Junit gives a
+    module whose file name holds ``::`` a nonempty classname, so the record, not
+    the classname, says which cases are collection skips. A copy identical in
+    classname, name and children is kept once. A collection error or failure is
+    kept from ANY shard. A collection skip is kept only from the shard the plan
+    gives its file, and never beside an error: a shard whose environment skips a
+    module another shard ran must not put a skip for it in the report skip-floor
+    reads."""
     root = ET.Element("testsuites", {"name": "pytest tests"})
-    groups: dict[str, list[tuple[int, ET.Element, ET.Element]]] = {}
+    groups: dict[tuple[str, str], list[tuple[int, ET.Element, ET.Element]]] = {}
+    files: dict[tuple[str, str], str] = {}
     for shard, raw in reports:
+        listed = {junit_key(i): f for i, f in (skips or {}).get(shard, {}).items()}
+        files.update(listed)
         doc = ET.fromstring(raw)  # noqa: S314 - this repo's own CI report
         for suite in [doc] if doc.tag == "testsuite" else doc.findall("testsuite"):
             root.append(suite)
             for case in suite.findall("testcase"):
-                if not case.get("classname"):
-                    groups.setdefault(case.get("name") or "", []).append((shard, suite, case))
+                key = (case.get("classname") or "", case.get("name") or "")
+                if not key[0] or (key in listed and case.find("skipped") is not None):
+                    groups.setdefault(key, []).append((shard, suite, case))
     notes = []
     counts = {"failure": "failures", "error": "errors", "skipped": "skipped"}
-    for name, members in groups.items():
+    for gkey, members in groups.items():
+        name = "::".join(k for k in gkey if k)
         if len({_key(c) for _, _, c in members}) > 1:
             notes.append(f"shards disagree on collecting {name!r}; the non-skip outcome is kept")
         has_loud = any(c.find("skipped") is None for _, _, c in members)
-        owner = owner_of(name)
+        owner = shard_of(plan, files[gkey]) if plan and gkey in files else None
         # Every shard collects every file, so the owner's own module skip arrives
         # from all four; only a skip the owner did not also report is news.
         owners = {_key(c) for s, _, c in members if s == owner}
@@ -468,23 +493,17 @@ def _shard_dirs(selection: Path) -> dict[int, Path]:
     }
 
 
-def _owner_of(plan: dict, root: Path):
-    """The shard owning a collection case's dotted module, or None if no file fits."""
-
-    def owner(dotted: str) -> int | None:
-        path = resolve_file(dotted, root)
-        return shard_of(plan, path) if path else None
-
-    return owner
-
-
 def cmd_merge(args) -> int:
     try:
         dirs = _shard_dirs(Path(args.selection))
         plan = json.loads(Path(args.plan).read_bytes())
+        skips = {}
+        for n, d in dirs.items():
+            # No record: no shard-owned skips to filter. check refuses the shard.
+            got = _collected(d) if (d / COLLECTED).is_file() else None
+            skips[n] = got["collection_skips"] if got else {}
         root, notes = merge_junit(
-            [(n, (d / "junit.xml").read_bytes()) for n, d in dirs.items()],
-            _owner_of(plan, Path(args.root)),
+            [(n, (d / "junit.xml").read_bytes()) for n, d in dirs.items()], skips, plan
         )
         ledger = merge_ledgers(
             [json.loads((d / "rerun-ledger.json").read_text()) for d in dirs.values()]
@@ -519,9 +538,20 @@ _AGREE = (
 COLLECTED = "collected-ids.json"
 
 
-def collected_sha256(ids: list[str]) -> str:
+def collected_sha256(collected: dict) -> str:
     """Must equal ``tests/_shard_select.py``'s copy (a test pins the two)."""
-    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(collected, sort_keys=True).encode()).hexdigest()
+
+
+def _collected(d: Path) -> dict | None:
+    """A shard's ``{"ids": {node id: file}, "collection_skips": {node id: file}}``,
+    or None when it is not that shape."""
+    got = json.loads((d / COLLECTED).read_text())
+    shaped = isinstance(got, dict) and all(
+        isinstance(got.get(k), dict) and all(isinstance(v, str) for v in got[k].values())
+        for k in ("ids", "collection_skips")
+    )
+    return got if shaped else None
 
 
 def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], list[str]]:
@@ -577,24 +607,29 @@ def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], 
             bad.append(
                 f"shard {n}: {len(set(final))} tests reached an outcome, {ledger.get('collected')} were collected"
             )
+        # Each id's file is the one the shard collected it from (item.path),
+        # never a node id cut at "::": a file name may itself hold "::".
+        try:
+            got = _collected(d)
+            if got is None or collected_sha256(got) != first.get("collected_sha256"):
+                raise ValueError("it does not match the shard's manifests")
+            ids = got["ids"]
+        except (OSError, ValueError) as exc:
+            bad.append(f"shard {n}: no usable {COLLECTED} ({exc})")
+            ids = {}
         for i in final:
             if i in seen and seen[i] != n:
                 bad.append(f"{i} reached an outcome in shards {seen[i]} and {n}")
             seen[i] = n
-            if i.split("::", 1)[0] not in own:  # (f)
+            if ids and ids.get(i) not in own:  # (f)
                 bad.append(f"shard {n}: {i} is not in a file the shard owns")
         if ledger.get("missing") != 0:  # (g)
             bad.append(f"shard {n}: {ledger.get('missing')} collected tests reached no outcome")
         finals[n] = set(final)
-        try:
-            ids = json.loads((d / COLLECTED).read_text())
-            if not isinstance(ids, list) or collected_sha256(ids) != first.get("collected_sha256"):
-                raise ValueError("it does not match the shard's manifests")
-        except (OSError, ValueError) as exc:
-            bad.append(f"shard {n}: no usable {COLLECTED} ({exc})")
-            ids = []
-        for i in ids:
-            union.setdefault(i, []).append(n)
+        for i, f in ids.items():
+            if union.setdefault(i, (f, []))[0] != f:
+                bad.append(f"{i}: shards collected it from different files")
+            union[i][1].append(n)
         secs = [
             m["collect_seconds"]
             for m in loaded
@@ -611,8 +646,8 @@ def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], 
         )
     # (h): the union of every shard's pre-selection collection, each id run by its owner.
     unrun = 0
-    for i, by in sorted(union.items()):
-        home = shard_of(plan, i.split("::", 1)[0])
+    for i, (f, by) in sorted(union.items()):
+        home = shard_of(plan, f)
         if home in finals and i not in finals[home]:
             unrun += 1
             bad.append(
@@ -791,7 +826,6 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--junit-out", required=True)
     m.add_argument("--ledger-out", required=True)
     m.add_argument("--plan", required=True)
-    m.add_argument("--root", default=".")
     c = sub.add_parser("check")
     c.add_argument("--plan", required=True)
     c.add_argument("--plan-sha256", required=True)

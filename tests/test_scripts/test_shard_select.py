@@ -126,7 +126,10 @@ def test_four_shards_partition_the_tree_exactly(toy, workers):
         assert man["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
         # Every id before selection, once per shard, matching the workers' digest.
         before = json.loads((manifests / "collected-ids.json").read_text())
-        assert before == sorted(f"{f}::{t}" for f, tests in FILES.items() for t in tests)
+        assert before == {
+            "ids": {f"{f}::{t}": f for f, tests in FILES.items() for t in tests},
+            "collection_skips": {},
+        }
         assert man["collected_sha256"] == _shard_select.collected_sha256(before)
     assert sorted(seen) == sorted(f"{f[:-3]}::{t}" for f, tests in FILES.items() for t in tests)
     assert len(seen) == len(set(seen)) == 13
@@ -164,6 +167,7 @@ def test_ordering_is_left_to_xdist():
         "pytest_configure",
         "pytest_configure_node",
         "pytest_collection_modifyitems",
+        "pytest_make_collect_report",  # records collection skips; orders nothing
     }
 
 
@@ -176,3 +180,87 @@ def test_a_bad_shard_spec_is_a_usage_error(toy):
         f"--test-shard-manifest={root.parent}",
     )
     assert out.returncode == 4 and "1 <= K <= N" in out.stderr
+
+
+sys.path.insert(0, str(REPO / "scripts" / "ci"))
+import shard_plan  # noqa: E402
+
+#: A file whose NAME holds "::" (pytest collects it), a module skipped at
+#: collection, one whose name holds "::" too, and an ordinary file.
+ODD = {
+    "test_g::b.py": "def test_ok():\n    pass\n\ndef test_ok2():\n    pass\n",
+    "test_s.py": "import pytest\npytest.skip('no lib', allow_module_level=True)\n",
+    "test_t::c.py": "import pytest\npytest.skip('no lib', allow_module_level=True)\n",
+    "test_h.py": "def test_h():\n    pass\n",
+}
+# Cut at its first "::", test_g::b.py would read as "test_g", whose hash shard is
+# 1; the plan gives it shard 3, so a cut sends its tests to the wrong shard.
+ODD_ASSIGN = {"test_g::b.py": 3, "test_s.py": 2, "test_t::c.py": 4, "test_h.py": 1}
+
+
+def test_real_shards_with_a_colon_file_and_module_skips_pass_check_and_merge(tmp_path):
+    """#5730 round 2, end to end on real pytest output: the plugin takes each
+    test's file from item.path, records the collectors it skipped, and the
+    aggregate's check and merge read those records, never a node id cut at its
+    first "::"."""
+    root = tmp_path / "odd"
+    root.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\n")
+    (root / "conftest.py").write_text(
+        'pytest_plugins = ["tests._shard_select", "tests._rerun_ledger"]\n'
+    )
+    for name, body in ODD.items():
+        (root / name).write_text(body)
+    plan = tmp_path / "shard-plan.json"
+    plan.write_text(
+        json.dumps({"schema": 1, "count": 4, "assign": ODD_ASSIGN, "fallback": "sha256-mod"})
+    )
+    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+    dirs, reports = {}, []
+    for k in range(1, 5):
+        d = dirs[k] = tmp_path / f"shard{k}"
+        out = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-c",
+                "pytest.ini",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                f"--junit-xml={d / 'junit.xml'}",
+                *_shard_args(plan, d, k),
+            ],
+            cwd=root,
+            env=_env(GENESIS_RERUN_LEDGER=str(d / "rerun-ledger.json")),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert out.returncode in (0, 5), out.stdout + out.stderr
+        reports.append((k, (d / "junit.xml").read_bytes()))
+    record = json.loads((dirs[1] / "collected-ids.json").read_text())
+    assert record["ids"]["test_g::b.py::test_ok"] == "test_g::b.py"
+    assert record["collection_skips"] == {"test_s.py": "test_s.py", "test_t::c.py": "test_t::c.py"}
+    man3 = json.loads((dirs[3] / "manifest-main.json").read_text())
+    assert man3["own_files"] == ["test_g::b.py"] and man3["own_items"] == 2
+    bad, _ = shard_plan.check(json.loads(plan.read_text()), sha, dirs)
+    assert bad == []
+    skips = {
+        k: json.loads((d / "collected-ids.json").read_text())["collection_skips"]
+        for k, d in dirs.items()
+    }
+    merged, notes = shard_plan.merge_junit(reports, skips, json.loads(plan.read_text()))
+    cases = [
+        (c.get("classname"), c.get("name"), c.find("skipped") is not None)
+        for c in merged.iter("testcase")
+    ]
+    # Each module skip once, from its owner; the colon module's has a NONEMPTY classname.
+    assert sorted(c for c in cases if c[2]) == [("", "test_s", True), ("test_t", "c.py", True)]
+    assert ("test_g.b.py", "test_ok", False) in cases and (
+        "test_g.b.py",
+        "test_ok2",
+        False,
+    ) in cases
+    assert notes == []

@@ -9,6 +9,7 @@ import json
 import shlex
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -294,25 +295,40 @@ def _artifacts(root: Path, uploaded=None, expired=()):
     return {"total_count": len(arts), "artifacts": arts}
 
 
+def _served(uploads: Path, uploaded=None, expired=()) -> dict:
+    """GitHub's side: the run's artifact list and each artifact's zip by id,
+    built from the directories under ``uploads``."""
+    listing = _artifacts(uploads, uploaded, expired)
+    answers = {f"repos/{REPOSLUG}/actions/runs/5/artifacts?per_page=100": listing}
+    for art in listing["artifacts"]:
+        d = uploads / art["name"]
+        if d.is_dir():
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for f in sorted(d.iterdir()):
+                    z.writestr(f.name, f.read_bytes())
+            answers[f"repos/{REPOSLUG}/actions/artifacts/{art['id']}/zip"] = buf.getvalue()
+    return answers
+
+
 def _gather(tmp_path, jobs, answers=None, uploaded=None, expired=()):
-    shards = tmp_path / "shards"
-    shards.mkdir(exist_ok=True)
+    """gather() against the artifacts under tmp_path/uploads, into tmp_path/shards."""
+    uploads = tmp_path / "uploads"
+    uploads.mkdir(exist_ok=True)
     gh = FakeGh(
         {
             f"repos/{REPOSLUG}/actions/runs/5/jobs?filter=latest&per_page=100": jobs,
-            f"repos/{REPOSLUG}/actions/runs/5/artifacts?per_page=100": _artifacts(
-                shards, uploaded, expired
-            ),
+            **_served(uploads, uploaded, expired),
             **(answers or {}),
         }
     )
     sleeps = []
-    return ts.gather(REPOSLUG, 5, 4, shards, gh, sleep=sleeps.append), gh
+    return ts.gather(REPOSLUG, 5, 4, tmp_path / "shards", gh, sleep=sleeps.append), gh
 
 
 def _dirs(tmp_path, *names, **kwargs):
     for name in names:
-        _shard(tmp_path / "shards", name, **kwargs)
+        _shard(tmp_path / "uploads", name, **kwargs)
 
 
 ALL_FIRST = [f"test-shard-{n}-1" for n in range(1, 5)]
@@ -331,7 +347,7 @@ ALL_FIRST = [f"test-shard-{n}-1" for n in range(1, 5)]
 )
 def test_tests_outcome_truth_table(tmp_path, tweak, expected, mergeable):
     for n in range(1, 5):
-        _shard(tmp_path / "shards", f"test-shard-{n}-1", **tweak.get(n, {}))
+        _shard(tmp_path / "uploads", f"test-shard-{n}-1", **tweak.get(n, {}))
     sel, _ = _gather(tmp_path, _jobs())
     assert sel["tests_outcome"] == expected and sel["mergeable"] is mergeable
 
@@ -342,7 +358,7 @@ def test_a_partial_rerun_reads_the_untouched_shards_earlier_artifacts(tmp_path):
     test-shard-<n>-1; only shard 4 uploaded test-shard-4-2."""
     _dirs(tmp_path, *ALL_FIRST[:3], "test-shard-4-1", tests="success")
     _dirs(tmp_path, "test-shard-4-2")
-    (tmp_path / "shards" / "test-shard-4-1" / "shard-outcome.json").write_text(
+    (tmp_path / "uploads" / "test-shard-4-1" / "shard-outcome.json").write_text(
         json.dumps({"tests_outcome": "failure", "shard": "4", "attempt": "1"})
     )
     sel, gh = _gather(tmp_path, _jobs(attempts=(2, 2, 2, 2), starts=(0, 0, 0, 100)))
@@ -352,7 +368,8 @@ def test_a_partial_rerun_reads_the_untouched_shards_earlier_artifacts(tmp_path):
     ]
     assert sel["tests_outcome"] == "success" and sel["mergeable"]
     assert ts.judge({}, sel) == []
-    assert len(gh.calls) == 2, "the jobs and artifacts lists, nothing else when all were downloaded"
+    # The jobs and artifacts lists, then exactly the four selected artifacts by id.
+    assert len(gh.calls) == 6 and sum(c.endswith("/zip") for c in gh.calls) == 4
 
 
 def test_a_rerun_shard_that_uploaded_nothing_never_falls_back_to_its_old_artifact(tmp_path):
@@ -370,7 +387,7 @@ def test_a_rerun_shard_that_uploaded_nothing_never_falls_back_to_its_old_artifac
 def test_the_newest_fresh_artifact_wins_over_an_older_one(tmp_path):
     _dirs(tmp_path, *ALL_FIRST)
     _dirs(tmp_path, "test-shard-2-2")
-    (tmp_path / "shards" / "test-shard-2-1" / "shard-outcome.json").write_text(
+    (tmp_path / "uploads" / "test-shard-2-1" / "shard-outcome.json").write_text(
         json.dumps({"tests_outcome": "failure", "shard": "2", "attempt": "1"})
     )
     sel, _ = _gather(tmp_path, _jobs(attempts=(1, 2, 1, 1)))
@@ -386,7 +403,7 @@ def test_an_artifact_newer_than_the_jobs_attempt_is_never_read(tmp_path):
 
 def test_an_artifact_whose_record_names_another_shard_or_attempt_is_refused(tmp_path):
     _dirs(tmp_path, *ALL_FIRST[:2], ALL_FIRST[3])
-    _shard(tmp_path / "shards", "test-shard-3-1", record={"shard": "2"})
+    _shard(tmp_path / "uploads", "test-shard-3-1", record={"shard": "2"})
     sel, _ = _gather(tmp_path, _jobs())
     assert "records shard 2, attempt 1" in sel["shards"]["3"]["why"][0]
     assert sel["tests_outcome"] == "incomplete"
@@ -411,23 +428,36 @@ def test_an_expired_artifact_is_not_read(tmp_path):
     assert "artifact" not in sel["shards"]["1"] and sel["tests_outcome"] == "incomplete"
 
 
-def test_an_artifact_download_artifact_missed_is_fetched_through_the_api(tmp_path):
-    _dirs(tmp_path, ALL_FIRST[0], *ALL_FIRST[2:])
-    payload = io.BytesIO()
-    with zipfile.ZipFile(payload, "w") as z:
-        z.writestr("junit.xml", "<testsuites/>")
-        z.writestr("rerun-ledger.json", "{}")
-        z.writestr(
-            "shard-outcome.json", json.dumps({"tests_outcome": "success", "shard": 2, "attempt": 2})
-        )
-    listing = _artifacts(tmp_path / "shards", {"test-shard-2-2": 105})
-    zip_id = next(a["id"] for a in listing["artifacts"] if a["name"] == "test-shard-2-2")
-    answers = {f"repos/{REPOSLUG}/actions/artifacts/{zip_id}/zip": payload.getvalue()}
-    sel, _ = _gather(
-        tmp_path, _jobs(attempts=(1, 2, 1, 1)), answers, uploaded={"test-shard-2-2": 105}
-    )
+def test_a_directory_already_at_the_destination_never_stands_in_for_the_fetch(tmp_path):
+    """#5730 round 2: a failed or partial download leaves a directory behind. The
+    result is always the selected artifact's own bytes, fetched by id."""
+    _dirs(tmp_path, *ALL_FIRST)
+    stale = tmp_path / "shards" / "test-shard-2-1"
+    stale.mkdir(parents=True)  # what a failed download leaves: an empty directory
+    (tmp_path / "shards" / "test-shard-3-1").mkdir()
+    (tmp_path / "shards" / "test-shard-3-1" / "junk.txt").write_text("partial")
+    sel, gh = _gather(tmp_path, _jobs())
     assert sel["tests_outcome"] == "success" and sel["mergeable"]
-    assert (tmp_path / "shards" / "test-shard-2-2" / "junit.xml").is_file()
+    assert (stale / "junit.xml").is_file()
+    assert not (tmp_path / "shards" / "test-shard-3-1" / "junk.txt").exists()
+    assert sum(c.endswith("/zip") for c in gh.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("broken", "tries"), [(None, 3), (b"not a zip", 1)], ids=["download-fails", "not-a-zip"]
+)
+def test_a_selected_artifact_that_cannot_be_fetched_is_red_and_named(tmp_path, broken, tries):
+    _dirs(tmp_path, *ALL_FIRST)
+    listing = _artifacts(tmp_path / "uploads")
+    bad = next(a["id"] for a in listing["artifacts"] if a["name"] == "test-shard-2-1")
+    path = f"repos/{REPOSLUG}/actions/artifacts/{bad}/zip"
+    sel, gh = _gather(tmp_path, _jobs(), {path: broken})
+    why = sel["shards"]["2"]["why"][0]
+    assert "test-shard-2-1: could not fetch it by id" in why, why
+    assert "dir" not in sel["shards"]["2"]
+    assert sel["tests_outcome"] == "incomplete" and not sel["mergeable"]
+    assert any("shard 2: test-shard-2-1: could not fetch it by id" in u for u in ts.judge({}, sel))
+    assert gh.calls.count(path) == tries  # a failed download is retried, bad bytes are not
 
 
 @pytest.mark.parametrize(
@@ -476,15 +506,13 @@ def test_a_transient_jobs_read_failure_is_retried_and_binds_every_shard(tmp_path
     gh = FlakyGh(
         {
             f"repos/{REPOSLUG}/actions/runs/5/jobs?filter=latest&per_page=100": _jobs(),
-            f"repos/{REPOSLUG}/actions/runs/5/artifacts?per_page=100": _artifacts(
-                tmp_path / "shards"
-            ),
+            **_served(tmp_path / "uploads"),
         },
         failures=1,
     )
     sleeps = []
     sel = ts.gather(REPOSLUG, 5, 4, tmp_path / "shards", gh, sleep=sleeps.append)
-    assert sleeps == [5] and len(gh.calls) == 3
+    assert sleeps == [5] and len(gh.calls) == 7  # one failure, two lists, four artifacts
     assert "api" not in sel
     assert sel["tests_outcome"] == "success" and sel["mergeable"]
     assert [sel["shards"][str(n)]["artifact"] for n in range(1, 5)] == ALL_FIRST
@@ -539,8 +567,9 @@ def test_a_retried_test_stays_two_elements():
     assert len(list(root.iter("testcase"))) == 2
 
 
-def _owner_1(name):
-    return 1 if name == "tests.test_m" else None
+#: tests/test_m.py, owned by shard 1, as each shard records the collectors it skipped.
+M_PLAN = {"count": 2, "assign": {"tests/test_m.py": 1}}
+M_SKIP = {"tests/test_m.py": "tests/test_m.py"}
 
 
 def _m_cases(root):
@@ -552,7 +581,7 @@ def test_a_collection_skip_from_a_shard_that_does_not_own_the_module_is_dropped(
     environment skipped it at collection. The merged report must not carry a
     skip for a module that ran."""
     ran = _suite('<testcase classname="tests.test_m" name="t" time="1"/>')
-    root, notes = ts.merge_junit([(1, ran), (2, _suite(SKIP_M, skipped=1))], _owner_1)
+    root, notes = ts.merge_junit([(1, ran), (2, _suite(SKIP_M, skipped=1))], {2: M_SKIP}, M_PLAN)
     assert _m_cases(root) == []
     assert any("shard 2 skipped collecting 'tests.test_m', which shard 1 owns" in n for n in notes)
     suite2 = root.findall("testsuite")[1]
@@ -561,7 +590,9 @@ def test_a_collection_skip_from_a_shard_that_does_not_own_the_module_is_dropped(
 
 def test_the_owning_shards_collection_skip_is_kept_once():
     root, notes = ts.merge_junit(
-        [(1, _suite(SKIP_M, skipped=1)), (2, _suite(SKIP_M, skipped=1))], _owner_1
+        [(1, _suite(SKIP_M, skipped=1)), (2, _suite(SKIP_M, skipped=1))],
+        {1: M_SKIP, 2: M_SKIP},
+        M_PLAN,
     )
     # Every shard reports the owner's module skip; that is no news (a real
     # report has several such skips on every run).
@@ -572,15 +603,91 @@ def test_the_owning_shards_collection_skip_is_kept_once():
 
 def test_a_collection_error_from_any_shard_is_kept():
     ran = _suite('<testcase classname="tests.test_m" name="t" time="1"/>')
-    root, _ = ts.merge_junit([(1, ran), (2, _suite(ERROR_M, errors=1))], _owner_1)
+    root, _ = ts.merge_junit([(1, ran), (2, _suite(ERROR_M, errors=1))], {}, M_PLAN)
     assert [c.find("error") is not None for c in _m_cases(root)] == [True]
 
 
-def test_the_merge_cli_resolves_owners_from_the_plan_and_the_tree(tmp_path):
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_m.py").write_text("x = 1\n")
-    owner = ts._owner_of({"count": 2, "assign": {"tests/test_m.py": 2}}, tmp_path)
-    assert owner("tests.test_m") == 2 and owner("tests.no_such_module") is None
+#: A module whose file name holds "::": junit names its skip classname
+#: "tests.test_example", name "b.py" (pytest 9.2), a NONEMPTY classname.
+COLON_FILE = "tests/test_example::b.py"
+COLON_SKIP = (
+    '<testcase classname="tests.test_example" name="b.py" time="0.001">'
+    '<skipped message="no lib" type="pytest.skip">x</skipped></testcase>'
+)
+
+
+def test_a_foreign_collection_skip_with_a_nonempty_classname_is_dropped():
+    """#5730 round 2: the record, not an empty classname, says which cases are
+    collection skips. The owner (by the plan, from the recorded FILE) ran it."""
+    plan = {"count": 2, "assign": {COLON_FILE: 1}}
+    ran = _suite('<testcase classname="tests.test_example.b.py" name="test_ok" time="1"/>')
+    root, notes = ts.merge_junit(
+        [(1, ran), (2, _suite(COLON_SKIP, skipped=1))], {2: {COLON_FILE: COLON_FILE}}, plan
+    )
+    assert not [c for c in root.iter("testcase") if c.find("skipped") is not None]
+    assert any("which shard 1 owns" in n for n in notes)
+    # An ordinary test skip with the same shape but not recorded stays untouched.
+    root, _ = ts.merge_junit([(1, ran), (2, _suite(COLON_SKIP, skipped=1))], {}, plan)
+    assert len([c for c in root.iter("testcase") if c.find("skipped") is not None]) == 1
+
+
+def test_junit_keys_are_pytests_own():
+    from _pytest.junitxml import mangle_test_address
+
+    for nodeid in (
+        "tests/test_m.py",
+        COLON_FILE,
+        "tests/test_a.py::TestX::test_y[a/b::c]",
+        "tests/sub/test_c.py::test_z",
+    ):
+        names = mangle_test_address(nodeid)
+        assert ts.junit_key(nodeid) == (".".join(names[:-1]), names[-1])
+
+
+def test_the_merge_cli_takes_owners_from_the_plan_and_the_shards_records(tmp_path, capsys):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(M_PLAN))
+    dirs = {}
+    for n, report in (
+        (1, _suite('<testcase classname="tests.test_m" name="t" time="1"/>')),
+        (2, _suite(SKIP_M, skipped=1)),
+    ):
+        d = dirs[n] = tmp_path / f"s{n}"
+        d.mkdir()
+        (d / "junit.xml").write_bytes(report)
+        (d / "rerun-ledger.json").write_text(
+            json.dumps(
+                {
+                    "collected": 0,
+                    "with_outcome": 0,
+                    "missing": 0,
+                    "missing_ids": [],
+                    "rerun_passed": [],
+                    "rerun_failed": [],
+                }
+            )
+        )
+        (d / "collected-ids.json").write_text(
+            json.dumps({"ids": {}, "collection_skips": M_SKIP if n == 2 else {}})
+        )
+    sel = tmp_path / "sel.json"
+    sel.write_text(json.dumps({"shards": {str(n): {"dir": str(d)} for n, d in dirs.items()}}))
+    out = tmp_path / "out"
+    rc = ts.main(
+        [
+            "merge",
+            "--selection",
+            str(sel),
+            "--plan",
+            str(plan),
+            "--junit-out",
+            str(out / "junit.xml"),
+            "--ledger-out",
+            str(out / "ledger.json"),
+        ]
+    )
+    assert rc == ts.OK and "which shard 1 owns" in capsys.readouterr().out
+    assert _m_cases(ET.parse(out / "junit.xml").getroot()) == []  # noqa: S314
 
 
 def test_merged_ledger_sums_counts_and_concatenates_missing_ids():
@@ -636,13 +743,15 @@ def _ran(
     collected=None,
     final=None,
     seen=(),
+    files_of=None,
     **manifest_overrides,
 ) -> Path:
     """A shard that ran ``files``; ``seen`` adds ids it collected and deselected."""
     d = root / f"s{n}"
     d.mkdir(parents=True, exist_ok=True)
     ids = [f"{f}::{t}" for f, tests in files.items() for t in tests]
-    before = sorted({*ids, *seen})
+    before = {"ids": {i: i.split("::")[0] for i in {*ids, *seen}}, "collection_skips": {}}
+    before["ids"].update(files_of or {})
     (d / "collected-ids.json").write_text(json.dumps(before))
     for w in workers:
         man = {
@@ -774,8 +883,57 @@ def test_collected_ids_that_do_not_match_the_manifests_refuse(tmp_path, damage):
 
 
 def test_the_collected_ids_digest_is_the_plugins_own():
-    ids = ["tests/b.py::t[x]", "tests/a.py::t"]
-    assert ts.collected_sha256(ids) == _shard_select.collected_sha256(ids)
+    record = {
+        "ids": {"tests/b.py::t[x]": "tests/b.py"},
+        "collection_skips": {"tests/a.py": "tests/a.py"},
+    }
+    assert ts.collected_sha256(record) == _shard_select.collected_sha256(record)
+
+
+def test_files_come_from_the_record_never_a_node_id_cut_at_its_first_separator(tmp_path):
+    """#5730 round 2: a file name may hold "::". Checks (c), (f) and (h) read the
+    file each id was collected from."""
+    colon_id = f"{COLON_FILE}::test_ok"
+    plan = {
+        "count": 2,
+        "base_run": 7,
+        # Shard 1, not 2: cut at its first "::", the id reads as file
+        # "tests/test_example", whose hash shard is 2.
+        "assign": {COLON_FILE: 1, "tests/test_a.py": 1, "tests/test_b.py": 2},
+    }
+    dirs = {
+        1: _ran(
+            tmp_path,
+            1,
+            {"tests/test_a.py": ["t1"]},
+            seen=[colon_id],
+            files_of={colon_id: COLON_FILE},
+        ),
+        2: _ran(
+            tmp_path,
+            2,
+            {"tests/test_b.py": ["t1"]},
+            seen=[colon_id],
+            files_of={colon_id: COLON_FILE},
+        ),
+    }
+    bad, _ = ts.check(plan, SHA, dirs)
+    # Shard 1 owns the file but never ran its test: named by (h), from the record.
+    assert any(
+        b.startswith(f"{colon_id}: collected by shard(s) 1, 2 but reached no outcome in shard 1")
+        for b in bad
+    )
+    # Run it in shard 1, its owner: green.
+    for w in ("gw0", "gw1"):
+        m = dirs[1] / f"manifest-{w}.json"
+        man = json.loads(m.read_text())
+        man.update(own_files=[COLON_FILE, "tests/test_a.py"], own_items=2)
+        m.write_text(json.dumps(man))
+    ledger = dirs[1] / "rerun-ledger.json"
+    ledger.write_text(
+        json.dumps({"collected": 2, "missing": 0, "final_ids": ["tests/test_a.py::t1", colon_id]})
+    )
+    assert ts.check(plan, SHA, dirs)[0] == []
 
 
 def test_a_shard_with_no_manifest_refuses(tmp_path):
@@ -1009,6 +1167,15 @@ def test_the_aggregate_is_the_required_test_check_and_judges_last():
     merge = steps["Merge the reports"]
     assert '--plan "$RUNNER_TEMP/plan/shard-plan.json"' in merge["run"]
     assert "steps.plan.outcome == 'success'" in merge["if"]
+    # #5730 round 2: shard results come only from gather's fetch by id; no bulk
+    # download whose partial directory could stand in for a result.
+    downloads = [
+        s for s in agg["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact")
+    ]
+    assert [(s.get("with") or {}).get("name") for s in downloads] == [
+        "${{ needs.test-plan.outputs.plan_artifact }}"
+    ]
+    assert not any("pattern" in (s.get("with") or {}) for s in downloads)
     judge = steps["Judge"]["env"]
     assert judge["PLAN_RESULT"] == "${{ needs.test-plan.result }}"
     assert judge["SHARDS_RESULT"] == "${{ needs.test-shard.result }}"
