@@ -1,0 +1,1 @@
+- When another Genesis or assistant you own replies to a message this install sent it, the session that handles the reply is now told which message it answers (quoting the question when it has scrolled out of the conversation shown), so the answer is not mistaken for a new request.
