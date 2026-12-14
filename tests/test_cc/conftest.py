@@ -97,10 +97,9 @@ def _no_real_oom_score_adj(monkeypatch):
 # every process the user owns (killpg(1, sig) == kill(-1, sig)).  Stub it so
 # process_group_alive() always reads "not alive" and kill_process_group never
 # reaches the real syscall.  Tests that genuinely need the real call can opt out
-# by adding their own monkeypatch (pytest's per-test monkeypatch wins over
-# autouse).
+# with the real_killpg marker.
 def _killpg_stub(*_a, **_k):
-    pass  # prevent os.killpg from reaching the real syscall in tests
+    raise ProcessLookupError  # report "not alive"; never reach the real syscall
 
 @pytest.fixture(autouse=True)
 def _killpg_stub_for_tests(request, monkeypatch):
