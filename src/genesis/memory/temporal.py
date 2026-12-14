@@ -10,7 +10,10 @@ Uses stdlib only (no python-dateutil dependency).
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from genesis.env import user_timezone
 
 _RELATIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\byesterday\b", re.I), "yesterday"),
@@ -50,7 +53,7 @@ def parse_temporal_reference(
     Only the first matching pattern is used.
     """
     if now is None:
-        now = datetime.now(UTC)
+        now = datetime.now(ZoneInfo(user_timezone()))
 
     today = now.date()
 

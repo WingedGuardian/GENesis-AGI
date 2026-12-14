@@ -106,8 +106,8 @@ async def memory_recall(
         mode: "auto" (default) = standard + drift fallback; "standard" =
             hybrid only; "drift" = drift retrieval directly, which ignores
             wing/room filters.
-        time_range: Date range as "YYYY-MM-DD/YYYY-MM-DD"; boosts temporally
-            matching memories. Temporal language is also auto-detected.
+        time_range: "YYYY-MM-DD/YYYY-MM-DD" hard event-date filter (KB and
+            no-event rows excluded). Temporal text is auto-detected.
         include_subsystem: False (default) excludes automated-subsystem writes;
             True returns everything; a list (e.g. ["ego"]) adds the named
             subsystems to user content. Mutually exclusive with only_subsystem.
@@ -175,10 +175,12 @@ async def memory_recall(
 
     # Explicit time_range: query event calendar and merge IDs into results
     event_boost_ids: set[str] = set()
+    time_range_bounds: tuple[str, str] | None = None
     if time_range:
         try:
             parts = time_range.split("/", 1)
             if len(parts) == 2:
+                time_range_bounds = (parts[0], parts[1])
                 from genesis.db.crud import memory_events
 
                 event_boost_ids = set(
@@ -191,6 +193,13 @@ async def memory_recall(
                 )
         except Exception:
             logger.warning("time_range event query failed", exc_info=True)
+
+    # Over-fetch when a range will gate the results (PR #5614 review): the
+    # gate below can discard every top-`limit` hit, so recalling only
+    # `limit` rows would never consider an in-window memory ranked below
+    # it. Fetch the same 3x pool the event boost uses, gate, then truncate
+    # back to `limit` after the gate (and the KB floor).
+    recall_limit = limit * 3 if time_range_bounds else limit
 
     # MEM-003: collect the recall_fired event id the retriever emits (standard /
     # auto_drift paths) so the single event is enriched below instead of a second
@@ -207,7 +216,7 @@ async def memory_recall(
             qdrant_client=memory_mod._qdrant,
             embedding_provider=memory_mod._retriever._embeddings,
             source=source,
-            limit=limit,
+            limit=recall_limit,
             min_activation=min_activation,
             include_subsystem=include_subsystem,
             only_subsystem=only_subsystem,
@@ -217,7 +226,7 @@ async def memory_recall(
         results = await memory_mod._retriever.recall(
             query,
             source=source,
-            limit=limit,
+            limit=recall_limit,
             min_activation=min_activation,
             wing=wing,
             room=room,
@@ -246,7 +255,7 @@ async def memory_recall(
                     qdrant_client=memory_mod._qdrant,
                     embedding_provider=memory_mod._retriever._embeddings,
                     source=source,
-                    limit=limit,
+                    limit=recall_limit,
                     min_activation=min_activation,
                     include_subsystem=include_subsystem,
                     only_subsystem=only_subsystem,
@@ -310,6 +319,34 @@ async def memory_recall(
                     exc_info=True,
                 )
 
+    # Hard-gate: when time_range is specified, filter results to only include
+    # memories that fall within the range. This prevents off-window high-score
+    # memories from outranking the correct in-window result (issue #4047).
+    # The gate applies whenever a time_range is given — not only when the
+    # event-calendar pool is non-empty — so a range with no events still
+    # excludes off-window results, and knowledge-base results and memories
+    # with no event row are excluded under a range.
+    if time_range_bounds:
+        try:
+            from genesis.db.crud import memory_events
+
+            in_range_ids = boosted_ids | await memory_events.filter_memory_ids_in_range(
+                memory_mod._db,
+                [r.memory_id for r in results],
+                time_range_bounds[0],
+                time_range_bounds[1],
+            )
+            results = [r for r in results if r.memory_id in in_range_ids]
+        except Exception:
+            # Degraded mode only: fall back to the capped pool rather than
+            # dropping the gate entirely, so an off-window hit cannot win
+            # just because the membership lookup failed.
+            logger.warning(
+                "time_range membership check failed; falling back to capped boost pool",
+                exc_info=True,
+            )
+            results = [r for r in results if r.memory_id in event_boost_ids]
+
     # KB noise control: when searching both collections, apply a score floor
     # to knowledge_base results to suppress low-relevance bulk intelligence.
     # Episodic results are unfiltered. The floor is RELATIVE to the strongest
@@ -326,6 +363,11 @@ async def memory_recall(
             score_of=lambda r: r.score,
             is_kb=lambda r: is_external(r.collection),
         )
+
+    # Restore the caller's limit after the time-range over-fetch + gate
+    # above, preserving rank order.
+    if time_range_bounds:
+        results = results[:limit]
 
     # MCP-layer instrumentation: exactly ONE recall_fired per logical recall
     # (MEM-003). The standard / auto_drift paths already emitted one inside
@@ -594,6 +636,37 @@ async def memory_recall(
             pipeline_used=pipeline_used,
             recall_event_id=recall_event_id,
         )
+        if time_range_bounds and enriched:
+            try:
+                from genesis.db.crud import memory_events
+
+                candidate_ids = [
+                    d["memory_id"]
+                    for d in enriched
+                    if isinstance(d, dict) and d.get("memory_id")
+                ]
+                allowed_ids = boosted_ids | await memory_events.filter_memory_ids_in_range(
+                    memory_mod._db,
+                    candidate_ids,
+                    time_range_bounds[0],
+                    time_range_bounds[1],
+                )
+                enriched = [
+                    d
+                    for d in enriched
+                    if isinstance(d, dict) and d.get("memory_id") in allowed_ids
+                ]
+            except Exception:
+                logger.warning(
+                    "time_range membership check failed after corrective recall; "
+                    "falling back to capped boost pool",
+                    exc_info=True,
+                )
+                enriched = [
+                    d
+                    for d in enriched
+                    if isinstance(d, dict) and d.get("memory_id") in event_boost_ids
+                ]
     # Graph expansion (benchmark-proven +12.6pp): merge 1-hop linked neighbors
     # of the recalled top-K — seeded from the retriever's results exactly like
     # the LongMemEval graph arm. AFTER CRAG (additive: CRAG dedups/trims to

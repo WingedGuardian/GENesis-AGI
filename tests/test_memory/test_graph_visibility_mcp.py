@@ -560,6 +560,14 @@ async def test_a_calendar_boosted_row_keeps_the_callers_visibility_in_drift_mode
     monkeypatch.setattr(
         memory_events, "get_memory_ids_in_range", AsyncMock(return_value=[calendar_id])
     )
+    # The time-range hard gate (#4047) now checks membership for the retrieved
+    # ids themselves rather than reusing the capped boost pool above; both
+    # rows are inside the wide range this test asks for.
+    monkeypatch.setattr(
+        memory_events,
+        "filter_memory_ids_in_range",
+        AsyncMock(return_value={drift_id, calendar_id}),
+    )
     monkeypatch.setattr(memory_crud, "get_by_id", AsyncMock(return_value=_row(calendar_id)))
 
     await core_mod.memory_recall(

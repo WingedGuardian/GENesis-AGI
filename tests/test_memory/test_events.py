@@ -75,6 +75,32 @@ class TestTemporalParser:
         result = parse_temporal_reference("what happened 2 months ago", now=jan)
         assert result == ("2025-11-01", "2025-11-30")
 
+    def test_default_now_resolves_in_user_timezone(self, monkeypatch):
+        """Day phrases follow the user's zone, not UTC (#4047).
+
+        02:00 UTC on May 8 is still May 7 in Los Angeles, so a UTC clock
+        would answer "today" with May 8 and "yesterday" with May 7.
+        """
+        import genesis.memory.temporal as temporal
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2026, 5, 8, 2, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz is not None else instant
+
+        monkeypatch.setattr(temporal, "datetime", _FrozenDateTime)
+        monkeypatch.setattr(temporal, "user_timezone", lambda: "America/Los_Angeles")
+
+        assert temporal.parse_temporal_reference("what happened today") == (
+            "2026-05-07",
+            "2026-05-07",
+        )
+        assert temporal.parse_temporal_reference("what happened yesterday") == (
+            "2026-05-06",
+            "2026-05-06",
+        )
+
 
 class TestTemporalMarkers:
     """Tests for has_temporal_markers()."""
@@ -331,6 +357,63 @@ class TestMemoryEventsCRUD:
             memory_db, "2026-05-01", "2026-05-03",
         )
         assert set(ids) == {"m1", "m2"}
+
+    @pytest.mark.asyncio
+    async def test_filter_memory_ids_in_range_checks_given_ids(self, memory_db):
+        from genesis.db.crud import memory_events
+
+        await memory_events.insert(
+            memory_db, memory_id="in-edge", subject="user",
+            verb="deployed", event_date="2026-05-01",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="out", subject="user",
+            verb="merged", event_date="2026-06-03",
+        )
+        # One in-range event is enough, even with an out-of-range sibling.
+        await memory_events.insert(
+            memory_db, memory_id="mixed", subject="user",
+            verb="tested", event_date="2026-07-02",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="mixed", subject="user",
+            verb="tested", event_date="2026-05-02",
+        )
+
+        ids = await memory_events.filter_memory_ids_in_range(
+            memory_db,
+            ["in-edge", "out", "mixed", "in-edge", "no-event"],
+            "2026-05-01", "2026-05-03",
+        )
+        assert ids == {"in-edge", "mixed"}
+        assert await memory_events.filter_memory_ids_in_range(
+            memory_db, [], "2026-05-01", "2026-05-03",
+        ) == set()
+
+    @pytest.mark.asyncio
+    async def test_range_queries_include_timestamped_event_on_end_day(self, memory_db):
+        """A bare YYYY-MM-DD end bound must include timestamped events on that
+        same day (e.g. 2026-05-03T10:00:00Z) while excluding the next day."""
+        from genesis.db.crud import memory_events
+
+        await memory_events.insert(
+            memory_db, memory_id="last-day-ts", subject="user",
+            verb="deployed", event_date="2026-05-03T10:00:00Z",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="next-day-ts", subject="user",
+            verb="deployed", event_date="2026-05-04T00:00:00Z",
+        )
+
+        got = await memory_events.get_memory_ids_in_range(
+            memory_db, "2026-05-01", "2026-05-03",
+        )
+        assert set(got) == {"last-day-ts"}
+
+        filtered = await memory_events.filter_memory_ids_in_range(
+            memory_db, ["last-day-ts", "next-day-ts"], "2026-05-01", "2026-05-03",
+        )
+        assert filtered == {"last-day-ts"}
 
     @pytest.mark.asyncio
     async def test_empty_range_returns_empty(self, memory_db):
