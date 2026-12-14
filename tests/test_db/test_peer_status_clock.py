@@ -232,4 +232,3 @@ async def test_install_failure_rolls_back_ddl_and_preserves_envelope(tmp_path, m
             assert (await (await execute("SELECT count(*) FROM schema_migrations")).fetchone())[0] == 0
         columns = {r[1] for r in await (await execute("PRAGMA table_info(cc_sessions)")).fetchall()}
         assert "a2a_state" not in columns and "a2a_status_at" not in columns
-
