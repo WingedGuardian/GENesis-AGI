@@ -2662,6 +2662,15 @@ def _recover_locked(
     if not matches:
         print(f"No trash entry matching '{name}'", file=sys.stderr)
         return False
+    # An exact entry name (as emitted in the archive notice) selects that
+    # entry even when a longer entry shares it as a prefix, e.g.
+    # `wt-20261201` beside its collision sibling `wt-20261201-1`. Prefix
+    # matching above still serves shorter identifiers when nothing matches
+    # exactly; the archive-over-leftover-directory preference below then
+    # applies within the exact set.
+    exact = [m for m in matches if _entry_name(m) == name]
+    if exact:
+        matches = exact
     if len(matches) > 1:
         # A directory and an archive sharing a base name is not real ambiguity:
         # it is the partial-rmtree state above, where the archive is the verified

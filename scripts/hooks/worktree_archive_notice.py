@@ -44,6 +44,10 @@ from pathlib import Path
 #: worktree to. Restated from `worktree_lifecycle.TOMBSTONE_INDEX`.
 _INDEX_NAME = "worktree-tombstones.jsonl"
 
+#: The recovery script, resolved from this module's location so the emitted
+#: command works from any working directory, not only the repo root.
+_RECOVERY_SCRIPT = Path(__file__).resolve().parent.parent / "worktree_lifecycle.py"
+
 #: Read bound for the index. Records are appended oldest-first, so the tail is
 #: the newest archives; an index past this size is read from its tail and the
 #: leading partial line dropped. The bound exists because this reader runs on
@@ -188,20 +192,57 @@ def recent_archives(
     return [record for _, record in out]
 
 
+def _separate_operators(cmd: str) -> str:
+    """Space-pad unquoted shell operators so they cannot glue onto a path.
+
+    `shlex.split` (with its default settings) treats ``wt-old;`` in
+    ``cd wt-old; git status`` as one token, so the archived path is never
+    matched. Padding only outside quotes (and not after a backslash) keeps a
+    quoted or escaped semicolon inside a filename intact.
+    """
+    out: list[str] = []
+    quote = ""
+    escaped = False
+    for ch in cmd:
+        if escaped:
+            out.append(ch)
+            escaped = False
+        elif quote:
+            out.append(ch)
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"':
+                escaped = True
+        elif ch in "'\"":
+            quote = ch
+            out.append(ch)
+        elif ch == "\\":
+            escaped = True
+            out.append(ch)
+        elif ch in ";|&()<>":
+            out.append(f" {ch} ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _candidate_paths(cmd: str, cwd: str | Path) -> list[str]:
     """Normalized paths a command names, in order, deduplicated.
 
     Quote-aware via `shlex` (the same authority the guards use for quoting),
-    with a plain split as the fallback for text shlex cannot read. A token
+    with a plain split as the fallback for text shlex cannot read. Unquoted
+    shell operators are separated from adjacent tokens first (see
+    `_separate_operators`). A token
     carrying ``=`` contributes its right-hand side too, for the
     ``--opt=<path>`` and ``VAR=<path>`` spellings. Flags are skipped; a
     ``file.py:120`` line/column suffix is stripped, since editors and grep
     name files that way and the suffix is not part of the path.
     """
+    separated = _separate_operators(cmd)
     try:
-        tokens = shlex.split(cmd, posix=True)
+        tokens = shlex.split(separated, posix=True)
     except ValueError:
-        tokens = cmd.split()
+        tokens = separated.split()
     out: list[str] = []
     seen: set[str] = set()
     for token in tokens[:_MAX_TOKENS]:
@@ -286,12 +327,18 @@ def format_notice(record: dict) -> str:
     if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 0:
         bits.append(f"{age:.0f}d cold")
     why = f" ({', '.join(bits)})" if bits else ""
-    name = _one_line(record.get("name"), 120)
+    # Display sanitization (`_one_line`) is for prose fields, not for the
+    # recovery argument: truncating or flattening the entry name would make
+    # `--recover` fail to match. Quote the complete name losslessly instead;
+    # `shlex.quote` preserves tabs/newlines and every other character when the
+    # command is parsed by a shell.
+    raw_name = record.get("name")
+    name = raw_name if isinstance(raw_name, str) and raw_name else ""
     recovery = ""
     if name:
         recovery = (
             " Recover it with: "
-            f"python3 scripts/worktree_lifecycle.py --recover {shlex.quote(name)}"
+            f"python3 {shlex.quote(str(_RECOVERY_SCRIPT))} --recover {shlex.quote(name)}"
         )
     return (
         f"Archived worktree: {path} was archived by the worktree reaper{why}. "
