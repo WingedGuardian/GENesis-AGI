@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from genesis.db.crud import j9_eval
 from genesis.eval.scorers import judge_served_model
+from genesis.memory.query_embedding import prepare_recall_query
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
 if TYPE_CHECKING:
@@ -138,8 +139,15 @@ class J9EvalBatchExecutor:
             metrics = event.get("metrics", {})
             query = metrics.get("query", "")
             memory_ids = metrics.get("memory_ids", [])
-            if not query or not memory_ids:
+            if not query or not memory_ids or metrics.get("query_withheld"):
                 continue
+            # The judge is an external model: decide again what of the stored
+            # text may leave, since an event written before events stored only
+            # outbound text may hold a raw query.
+            recall_query = await prepare_recall_query(query, self._db)
+            if recall_query.outbound is None:
+                continue
+            query = recall_query.outbound
             # rank = the memory's position in this recall's memory_ids[:5] (1-5),
             # persisted per relevance event so the aggregator computes MRR by
             # retrieval rank — not by concurrent-insert / DB (timestamp DESC) order.

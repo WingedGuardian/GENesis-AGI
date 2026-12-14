@@ -1,13 +1,22 @@
-"""Prepare recall queries before the embedding provider can read them."""
+"""Decide once per recall request whether its query may leave the box.
+
+``prepare_recall_query`` reads the committed credential snapshot, checks and
+scrubs the query, and returns one ``RecallQuery``. Every outbound use of that
+request's query consults it: the embedding provider, the reranker, the
+corrective grading model and corrective web search. Each skips its call when
+the decision withholds the query, the way recall already falls back to keyword
+search when no embedding is available. Keyword search, intent and other local
+work keep the caller's text.
+"""
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import json
 import re
 import sqlite3
+import unicodedata
 from contextlib import closing, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
@@ -16,8 +25,8 @@ import aiosqlite
 
 from genesis.db.admission import assert_admitted
 from genesis.db.connection import SerializedConnection
-from genesis.db.credential_keys import CREDENTIAL_WHERE
-from genesis.db.crud.knowledge import CREDENTIAL_DOMAIN, SECRET_PLACEHOLDER
+from genesis.db.crud import knowledge as knowledge_crud
+from genesis.db.crud.knowledge import SECRET_PLACEHOLDER
 from genesis.db.integrity import ro_uri
 from genesis.db.physical_work import PhysicalWork
 from genesis.db.request_database import RequestDatabase
@@ -37,15 +46,46 @@ if TYPE_CHECKING:
 # scrubbing were below 1 ms p95 on 100k synthetic ordinary rows, before checkout.
 _PREPARE_TIMEOUT_S = 0.25
 _PREPARATION_SLOTS = BoundedSemaphore(4)
-_CREDENTIAL_ROWS = (
-    "SELECT k.body, k.secret_ref, s.value FROM knowledge_units k "  # noqa: S608 - static predicate
-    "LEFT JOIN reference_secrets s ON s.id = k.secret_ref "
-    f"WHERE {CREDENTIAL_WHERE}"
-)
+# A query above this length is withheld rather than checked or truncated, so
+# scrubbing and the scanner stay inside the preparation budget.
+_MAX_QUERY_CHARS = 4096
 
 
 class QueryEmbeddingWithheld(EmbeddingUnavailableError):
     """No authorized input is available to the query embedding provider."""
+
+
+_MINT = object()
+
+
+@dataclass(frozen=True)
+class RecallQuery:
+    """One recall request's decision about its query.
+
+    ``text`` is the caller's query, for local work only. ``outbound`` is the
+    only text an external service may receive for this request, or None when
+    the query is withheld, with ``reason`` saying why. Only this module makes
+    one (``prepare_recall_query``), so a caller cannot construct an authorized
+    decision by hand.
+    """
+
+    text: str
+    outbound: str | None
+    reason: str | None = None
+    _mint: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._mint is not _MINT:
+            msg = "a RecallQuery is made only by prepare_recall_query"
+            raise TypeError(msg)
+
+    @property
+    def withheld(self) -> bool:
+        return self.outbound is None
+
+
+def _decision(text: str, outbound: str | None, reason: str | None = None) -> RecallQuery:
+    return RecallQuery(text, outbound, reason, _MINT)
 
 
 async def _prepare_in_thread(fn, *args):
@@ -57,37 +97,66 @@ async def _prepare_in_thread(fn, *args):
     return await work.result()
 
 
-def _read_named_rows(path: Path, parameters: tuple[str]):
+def _read_named_rows(path: Path):
     # The worker owns opening, reading and closing. The request can degrade
     # within its deadline even if SQLite has yet to return from a busy read.
     assert_admitted(path)
     with closing(sqlite3.connect(ro_uri(path), uri=True, timeout=_PREPARE_TIMEOUT_S)) as reader:
         assert_admitted(path)
-        return reader.execute(_CREDENTIAL_ROWS, parameters).fetchall()
+        return knowledge_crud.read_credential_snapshot(reader)
 
 
 async def _read_rows(db):
-    parameters = (CREDENTIAL_DOMAIN,)
     path = None
     if isinstance(db, SerializedConnection):
         path = db._db_path
         if path is None:
-            return await db.execute_committed_fetchall(_CREDENTIAL_ROWS, parameters)
+            return await knowledge_crud.committed_credential_snapshot(db)
     elif isinstance(db, RequestDatabase):
         path = db.path
     elif isinstance(db, aiosqlite.Connection):
-        databases = await db.execute_fetchall("PRAGMA database_list")
-        path = next((Path(filename) for _, name, filename in databases if name == "main" and filename), None)
+        path = await knowledge_crud.main_database_path(db)
     if path is not None:
-        return await _prepare_in_thread(_read_named_rows, path, parameters)
+        return await _prepare_in_thread(_read_named_rows, path)
 
     # Isolated in-memory callers have no second database connection.
     if getattr(db, "in_transaction", False) is True:
         raise QueryEmbeddingWithheld("credential_snapshot_unavailable")
-    rows = await db.execute_fetchall(_CREDENTIAL_ROWS, parameters)
+    rows = await knowledge_crud.credential_snapshot(db)
     if getattr(db, "in_transaction", False) is True:
         raise QueryEmbeddingWithheld("credential_snapshot_unavailable")
     return rows
+
+
+# The trailer the old formatters wrote after the value line: at most one
+# "Tags: a, b" line, then at most one "Captured:" line. The reference_store
+# tool wrote session=, via= and at= in that order, each optional, and via= is
+# the caller's free text (mcp/memory/knowledge.py); extraction wrote
+# "via=extraction_job session=<id>" (memory/reference_extraction.py).
+_FORMATTER_TAGS = re.compile(r"Tags: .+")
+_FORMATTER_CAPTURED = re.compile(r"Captured: (?:(?:session=\S+(?: via=.+?)?|via=.+?)(?: at=\S+)?|at=\S+)")
+
+
+def _inline_values(body: str) -> set[str]:
+    """Every value a body written before the split-value migration could hold.
+
+    Its formatter wrote a free-text description before the value marker, so
+    the description may spell the marker: each marker starts a candidate.
+    After the value it wrote a trailer of one Tags and one Captured line, which
+    is not the credential; lines in exactly that shape are dropped, so a query
+    naming a tag or a capture session is not withheld. A line the formatter
+    could not have written there, or one that would leave no value, stays.
+    """
+    values = set()
+    start = body.find(_VALUE_MARKER)
+    while start != -1:
+        lines = body[start + len(_VALUE_MARKER) :].split("\n")
+        for shape in (_FORMATTER_CAPTURED, _FORMATTER_TAGS):
+            if len(lines) > 1 and shape.fullmatch(lines[-1]):
+                lines.pop()
+        values.add("\n".join(lines))
+        start = body.find(_VALUE_MARKER, start + 1)
+    return values
 
 
 def _stored_values(rows) -> set[str]:
@@ -99,102 +168,154 @@ def _stored_values(rows) -> set[str]:
         if inline == SECRET_PLACEHOLDER:
             if not secret_ref or held is None:
                 raise QueryEmbeddingWithheld("credential_snapshot_unavailable")
-            value = held
+            values.add(held)
         else:
             if secret_ref is not None:
                 raise QueryEmbeddingWithheld("credential_snapshot_unavailable")
-            value = inline
-        if normalized := " ".join(value.split()):
-            values.add(normalized)
+            values |= _inline_values(body)
     return values
 
 
-# A query above this length is withheld rather than checked or truncated. At
-# 4096 characters and 200 held values, the slowest synthetic shape measured
-# 78 to 110 ms for the whole preparation on a loaded host; 8192 characters
-# measured 138 to 217 ms.
-_MAX_QUERY_CHARS = 4096
-# Decoded string literals the check may compare, in characters per query.
-_MAX_VIEW_CHARS = 8 * _MAX_QUERY_CHARS
-_NESTED_LITERALS = 3
-# A start is any quote not escaped by an odd run of backslashes, so each
-# decoder reads each stretch of the query once.
-_UNESCAPED_QUOTE = {quote: re.compile(rf"(?<!\\)(?:\\\\)*({quote})") for quote in "\"'"}
-# The shortest Python literal body from a start: up to the next unescaped
-# quote of its kind or a line break.
-_PYTHON_BODY = {quote: re.compile(rf"(?:[^{quote}\\\r\n]|\\.)*", re.DOTALL) for quote in "\"'"}
-# Python's compiler warns about an unknown escape or an octal one above \377
-# rather than rejecting it. A body holding one is left to JSON, whose decoder
-# covers its spelling of the same text.
-_PYTHON_ESCAPE = re.compile(r"\\([4-7][0-7]{2}|.)", re.DOTALL)
-_PYTHON_ESCAPE_KINDS = frozenset("\n\\'\"abfnrtv01234567xNuU")
+# A held value is matched by its runs of letters and digits (after removing
+# format characters, combining marks, modifier letters and invisible fillers,
+# then NFKC and case folding), not by its spelling.
+#
+# A string is distinctive when it looks like key material: at least _MIN_MIXED
+# characters mixing letters and digits, or at least _MIN_DIGITS digits. Plain
+# words are not distinctive: on one install's distinct recall queries, counting
+# any run of 6 or more characters withheld 5,720 of 7,888, nearly all on words
+# its own memories use thousands of times (PR #5527, measured 2026-12-13).
+#
+# A value's distinctive strings are its distinctive runs and the joins in
+# _joined_keys (a key, card, PIN or phone number written with separators).
+# The query side joins all its runs too, so separators, quotes, escapes and
+# string concatenation in the query cannot split one. A distinctive string
+# shorter than _WINDOW must appear in the query's joined letters and digits; a
+# longer one matches by any _WINDOW-character slice, which also catches part of
+# a long key. Every value also matches when all its runs appear in order, as
+# whole runs; for a value of plain words that is the only match.
+_MIN_MIXED = 6
+_MIN_DIGITS = 8
+_WINDOW = 12
+_RUN = re.compile(r"[^\W_]+")
+# Hangul and braille fillers that render as nothing; the first three are
+# letters to Unicode, so they would otherwise sit inside a run.
+_FILLERS = frozenset("\u3164\u115f\u1160\u2800")
+# Format characters, combining marks, and modifier letters (U+02B0 and kin,
+# which NFKC would turn into an extra letter inside a run). Both the value and
+# the query drop the same characters, so dropping one can only make two
+# spellings match, never stop a stored value from matching.
+_DROPPED_CATEGORIES = frozenset({"Cf", "Mn", "Me", "Lm"})
+# A backslash escape glues its letters and digits to the runs beside it, so
+# each one is also read as a separator. Never decoded here: canonical_text
+# does that, and a character it decoded after a backslash is kept.
+_ESCAPE = re.compile(r"\\+(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2}|[!-~])")
+# Each nested layer of string escaping doubles the backslashes before a \u or
+# \x escape; one is enough for canonical_text to decode it with none left over.
+_NESTED_ESCAPE = re.compile(r"\\+(?=[ux][0-9A-Fa-f])")
 
 
-def _python_warns(body: str) -> bool:
-    return any(
-        len(kind) == 3 or kind not in _PYTHON_ESCAPE_KINDS
-        for kind in (m.group(1) for m in _PYTHON_ESCAPE.finditer(body))
+def _runs(text: str) -> list[str]:
+    # Decompose first, so a mark is dropped before it can compose with its letter.
+    bare = "".join(
+        ch
+        for ch in unicodedata.normalize("NFD", text)
+        if ch not in _FILLERS and unicodedata.category(ch) not in _DROPPED_CATEGORIES
     )
+    return _RUN.findall(unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", bare).casefold()))
 
 
-def _string_literals(text: str):
-    """Decode the JSON and Python string literals in *text* with their own
-    parsers. A literal with no closing quote runs to the end of the line
-    (Python) or of the text (JSON), as truncated or fragmentary input does."""
-    closed = text + '"'
-    for start in [0, *(m.end() for m in _UNESCAPED_QUOTE['"'].finditer(text))]:
-        with suppress(ValueError):
-            literal, end = json.decoder.scanstring(closed, start, False)
-            if literal != closed[start : end - 1]:
-                yield literal
-    for quote in "\"'":
-        for start in [0, *(m.end() for m in _UNESCAPED_QUOTE[quote].finditer(text))]:
-            body = _PYTHON_BODY[quote].match(text, start).group()
-            if "\\" in body and not _python_warns(body):
-                with suppress(SyntaxError, ValueError):
-                    yield ast.literal_eval(quote + body + quote)
+def _distinctive(text: str) -> bool:
+    if text.isdigit():
+        return len(text) >= _MIN_DIGITS
+    return len(text) >= _MIN_MIXED and any(ch.isdigit() for ch in text)
 
 
-def _views(text: str) -> set[str]:
-    """*text*, its canonical form, and every string literal it spells, decoded
-    exactly and then canonicalised, up to three nested layers."""
-    views: set[str] = set()
-    budget = _MAX_VIEW_CHARS
-    layer = [text]
-    for depth in range(_NESTED_LITERALS + 1):
-        found = []
-        for view in layer:
-            for spelling in (view, canonical_text(view)):
-                if spelling in views:
-                    continue
-                budget -= len(spelling)
-                if budget < 0:
-                    raise QueryEmbeddingWithheld("query_too_complex")
-                views.add(spelling)
-                if depth < _NESTED_LITERALS:
-                    found.extend(literal for literal in _string_literals(spelling) if literal not in views)
-        layer = found
-    return views
+_DOT_BETWEEN_RUNS = re.compile(r"(?<=[^\W_])\.(?=[^\W_])")
 
 
-def _needles(values: set[str]):
-    # Compare each held value as stored and in canonical form, since a
-    # canonical view also rewrites the value's own characters.
-    forms = {" ".join(form.split()) for value in values for form in (value, canonical_text(value))}
-    long_forms = [form for form in forms if len(form) >= 6]
-    short = [re.escape(form) for form in forms if 0 < len(form) < 6]
-    short_pattern = re.compile(rf"(?<!\w)(?:{'|'.join(short)})(?!\w)") if short else None
-    return long_forms, short_pattern
+def _joined_keys(value: str) -> set[str]:
+    """Distinctive strings a value spells across separators:
+
+    - the runs of one whitespace-free chunk joined (555-867-5309, AB12-CD34);
+    - consecutive runs that each hold a digit, joined (a card number, PIN or
+      key written in groups: 1234 5678, Zq7m Wk3p). A run with no digit, such
+      as a label word, ends the group and never joins it, however it is
+      attached (pin:4821 3907 gives 48213907).
+    """
+    # Not matched, by design (PR #5527, measured 2026-12-13):
+    # - digits split by a word ("PIN 1234 and 5678" queried as "12345678"):
+    #   joining all of a value's digit runs withheld 12 more of 7,923 real
+    #   recall queries, from unrelated numbers in the same value;
+    # - a key queried without an adjacent run that holds a digit ("v2 4821
+    #   3907", "2fa 4821 3907", "4821 3907 exp1", "4821 3907 12/27", "key1 Zq7m
+    #   Wk3p"): that run joins the group, and every sub-join is not a needle.
+    # - a key whose groups span a "." between runs ("ab1 c2.d3 e4" queried as
+    #   "ab1c2d3e4"): a group ends at such a dot, since grouping across dotted
+    #   numbers (addresses, versions) withheld 15 more of 7,931 real recall
+    #   queries; such a key is caught only as a whole chunk or written whole.
+    keys = {"".join(runs) for runs in map(_runs, value.split()) if len(runs) > 1}
+    group: list[str] = []
+    for piece in _DOT_BETWEEN_RUNS.split(value):
+        for run in [*_runs(piece), ""]:
+            if any(ch.isdigit() for ch in run):
+                group.append(run)
+                continue
+            if len(group) > 1:
+                keys.add("".join(group))
+            group = []
+    return {key for key in keys if _distinctive(key)}
 
 
-def _contains_value(text: str, needles) -> bool:
-    long_forms, short_pattern = needles
-    for view in _views(text):
-        normalized = " ".join(view.split())
-        if any(form in normalized for form in long_forms):
+@dataclass(frozen=True)
+class _Needles:
+    tokens: frozenset[str]
+    windows: frozenset[str]
+    # Values with no distinctive string, matched as consecutive whole runs.
+    sequences: tuple[str, ...]
+
+
+def _needles(values: set[str]) -> _Needles:
+    tokens: set[str] = set()
+    windows: set[str] = set()
+    sequences: set[str] = set()
+    # Compare each value as stored and in canonical form, since canonical_text
+    # decodes escapes the value may itself spell.
+    for form in {form for value in values for form in (value, canonical_text(value))}:
+        runs = _runs(form)
+        distinctive = {run for run in runs if _distinctive(run)} | _joined_keys(form)
+        for key in distinctive:
+            if len(key) < _WINDOW:
+                tokens.add(key)
+            else:
+                windows.update(key[i : i + _WINDOW] for i in range(len(key) - _WINDOW + 1))
+        if runs:
+            sequences.add(f" {' '.join(runs)} ")
+    return _Needles(frozenset(tokens), frozenset(windows), tuple(sequences))
+
+
+def _query_views(text: str) -> set[str]:
+    """*text* as written and as canonical_text decodes it (JSON and Python
+    \\u and \\x escapes, HTML references, percent-encoded ASCII), each also
+    with backslash escapes read as separators."""
+    decoded = canonical_text(_NESTED_ESCAPE.sub(r"\\", text))
+    return {text, decoded, _ESCAPE.sub(" ", text), _ESCAPE.sub(" ", decoded)}
+
+
+def _contains_value(text: str, needles: _Needles) -> bool:
+    for view in _query_views(text):
+        runs = _runs(view)
+        letters = "".join(runs)
+        if any(token in letters for token in needles.tokens):
             return True
-        if short_pattern is not None and short_pattern.search(normalized):
+        if needles.windows and any(
+            letters[i : i + _WINDOW] in needles.windows for i in range(len(letters) - _WINDOW + 1)
+        ):
             return True
+        if needles.sequences:
+            spaced = f" {' '.join(runs)} "
+            if any(sequence in spaced for sequence in needles.sequences):
+                return True
     return False
 
 
@@ -215,25 +336,23 @@ def _prepare_query(query: str, rows) -> str:
     return cleaned
 
 
-async def _prepare_recall_query(query: str, db, deadline: float) -> str:
+async def _prepare_outbound(query: str, db, deadline: float) -> str:
     rows = await _read_rows(db)
     if asyncio.get_running_loop().time() >= deadline:
         raise TimeoutError
     return await _prepare_in_thread(_prepare_query, query, rows)
 
 
-async def embed_recall_query(
-    provider: EmbeddingProvider,
-    query: str,
-    *,
-    db,
-) -> list[float]:
-    """Run the existing cache and provider chain only with prepared input."""
+async def prepare_recall_query(query: str, db) -> RecallQuery:
+    """Decide, within the preparation budget, what of *query* may leave the box.
+
+    Fails closed: a busy, slow or failed check withholds the query.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _PREPARE_TIMEOUT_S
     slots = _PREPARATION_SLOTS
     if not slots.acquire(blocking=False):
-        raise QueryEmbeddingWithheld("privacy_check_busy")
+        return _decision(query, None, "privacy_check_busy")
 
     def release(done: asyncio.Task) -> None:
         slots.release()
@@ -242,17 +361,41 @@ async def embed_recall_query(
 
     # The preparation owns its read and cleanup. Only the request can send,
     # and its deadline applies even when SQLite has yet to finish.
-    task = asyncio.create_task(_prepare_recall_query(query, db, deadline))
+    task = asyncio.create_task(_prepare_outbound(query, db, deadline))
     task.add_done_callback(release)
     try:
         async with asyncio.timeout_at(deadline):
-            prepared = await asyncio.shield(task)
+            outbound = await asyncio.shield(task)
         if loop.time() >= deadline:
             raise TimeoutError
-    except QueryEmbeddingWithheld:
-        raise
+    except QueryEmbeddingWithheld as exc:
+        return _decision(query, None, str(exc))
     except TimeoutError:
-        raise QueryEmbeddingWithheld("privacy_check_timed_out") from None
+        return _decision(query, None, "privacy_check_timed_out")
     except Exception:
-        raise QueryEmbeddingWithheld("privacy_check_unavailable") from None
-    return await provider.embed(prepared)
+        return _decision(query, None, "privacy_check_unavailable")
+    return _decision(query, outbound)
+
+
+def _checked(recall: RecallQuery) -> RecallQuery:
+    if not isinstance(recall, RecallQuery):
+        msg = "a recall decision must come from prepare_recall_query"
+        raise TypeError(msg)
+    return recall
+
+
+async def resolve_recall_query(query: str, db, prepared: RecallQuery | None) -> RecallQuery:
+    """The request's decision: *prepared* when a caller already made it."""
+    if prepared is None:
+        return await prepare_recall_query(query, db)
+    if _checked(prepared).text != query:
+        msg = "a recall decision applies only to the query it was made for"
+        raise ValueError(msg)
+    return prepared
+
+
+async def embed_prepared(provider: EmbeddingProvider, recall: RecallQuery) -> list[float]:
+    """Run the existing cache and provider chain only with authorized input."""
+    if _checked(recall).outbound is None:
+        raise QueryEmbeddingWithheld(recall.reason or "withheld")
+    return await provider.embed(recall.outbound)

@@ -42,7 +42,7 @@ from genesis.memory.graph import traverse as graph_traverse
 from genesis.memory.graph_telemetry import traversal_tally
 from genesis.memory.intent import classify_intent
 from genesis.memory.provenance import RELAY_VOICE_SOURCE
-from genesis.memory.query_embedding import embed_recall_query
+from genesis.memory.query_embedding import RecallQuery, embed_prepared, resolve_recall_query
 from genesis.memory.types import RetrievalResult
 from genesis.qdrant import collections as qdrant_ops
 
@@ -87,8 +87,12 @@ async def _global_primer(
     global_limit: int = 20,
     exclude_subsystems: list[str] | None = None,
     include_only_subsystems: list[str] | None = None,
+    recall_query: RecallQuery | None = None,
 ) -> tuple[list[str], str | None, str | None]:
     """Phase 1: Broad scan to identify relevant wing/room clusters.
+
+    ``recall_query`` is the request's decision about ``query``; only its
+    outbound text reaches the embedding provider.
 
     Returns:
         (ranked_memory_ids, best_wing, best_room)
@@ -104,7 +108,8 @@ async def _global_primer(
     # Vector search — broad, across all collections
     vector_ids: list[str] = []
     try:
-        query_vector = await embed_recall_query(embedding_provider, query, db=db)
+        recall_query = await resolve_recall_query(query, db, recall_query)
+        query_vector = await embed_prepared(embedding_provider, recall_query)
         for collection in source_collections:
             hits = qdrant_ops.search(
                 qdrant_client,
@@ -182,11 +187,12 @@ async def _local_drilldown(
     local_limit: int = 15,
     exclude_subsystems: list[str] | None = None,
     include_only_subsystems: list[str] | None = None,
+    recall_query: RecallQuery | None = None,
 ) -> list[str]:
     """Phase 2: Focused search within the identified cluster.
 
     Searches with wing/room filters and expands via graph traversal
-    from top global results.
+    from top global results. ``recall_query`` as in ``_global_primer``.
     """
     local_ids: list[str] = []
 
@@ -223,7 +229,8 @@ async def _local_drilldown(
 
     # Scoped vector search with wing filter
     try:
-        query_vector = await embed_recall_query(embedding_provider, query, db=db)
+        recall_query = await resolve_recall_query(query, db, recall_query)
+        query_vector = await embed_prepared(embedding_provider, recall_query)
         for collection in source_collections:
             hits = qdrant_ops.search(
                 qdrant_client,
@@ -271,8 +278,12 @@ async def drift_recall(
     min_activation: float = 0.0,
     include_subsystem: bool | list[str] = False,
     only_subsystem: str | list[str] | None = None,
+    prepared: RecallQuery | None = None,
 ) -> list[RetrievalResult]:
     """DRIFT multi-mode retrieval: global primer → local drill-down → combine.
+
+    The request's decision about ``query`` (``prepared``, or made here once)
+    is shared by both phases' embeddings.
 
     Args:
         query: Search query string.
@@ -306,6 +317,7 @@ async def drift_recall(
 
     # Classify query intent for metadata enrichment
     intent = classify_intent(query)
+    recall_query = await resolve_recall_query(query, db, prepared)
 
     # Phase 1: Global primer — identify relevant clusters
     global_ids, best_wing, best_room = await _global_primer(
@@ -316,6 +328,7 @@ async def drift_recall(
         source_collections=source_collections,
         exclude_subsystems=exclude_subsystems,
         include_only_subsystems=include_only_subsystems,
+        recall_query=recall_query,
     )
 
     if not global_ids:
@@ -334,6 +347,7 @@ async def drift_recall(
         global_ids=global_ids,
         exclude_subsystems=exclude_subsystems,
         include_only_subsystems=include_only_subsystems,
+        recall_query=recall_query,
     )
 
     # Phase 3: Combine — weighted RRF fusion
