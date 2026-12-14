@@ -171,16 +171,32 @@ def _hook_script(command: str) -> str:
     return script.rsplit("/", 1)[-1] or "<unknown>"
 
 
+_FAILURE_ENVELOPE_OPTIONAL_KEYS = frozenset({"ok", "code", "message"})
+
+
 def _is_error_value(value) -> bool:
-    """A string error, or a JSON-RPC error object (integer ``code``, string ``message``)."""
+    """A nonempty string error, or a JSON-RPC error object (integer ``code``, string ``message``)."""
     if isinstance(value, str):
-        return True
+        return bool(value.strip())
     return (
         isinstance(value, dict)
         and isinstance(value.get("code"), int)
         and not isinstance(value.get("code"), bool)
         and isinstance(value.get("message"), str)
     )
+
+
+def _is_failure_envelope(obj: object) -> bool:
+    """A minimal failure envelope: nonempty string ``error`` plus at most ``ok: False``, ``code``, ``message``."""
+    if not isinstance(obj, dict):
+        return False
+    err = obj.get("error")
+    if not isinstance(err, str) or not err.strip():
+        return False
+    extra_keys = set(obj.keys()) - {"error"}
+    if not extra_keys.issubset(_FAILURE_ENVELOPE_OPTIONAL_KEYS):
+        return False
+    return not ("ok" in obj and obj["ok"] is not False)
 
 
 def classify(
@@ -206,7 +222,6 @@ def classify(
     except (ValueError, RecursionError):
         error_object = None
     structural_error = isinstance(error_object, dict) and _is_error_value(error_object.get("error"))
-    string_error = isinstance(error_object, dict) and isinstance(error_object.get("error"), str)
     if is_error is True:
         if is_hook:
             return "hook_block", "flag"
@@ -223,12 +238,12 @@ def classify(
     if is_error is False:
         # The flag is usually authoritative, but not always: 2 results in the
         # 2026-10-04 corpus carried is_error=False with a whole-result
-        # string-valued {"error": ...} body. Only that signature overrides a
-        # success; a JSON-RPC error OBJECT under an explicit False stays a
-        # success (pinned in tests/test_transcript_analytics). The message must
-        # be nonempty: successful MCP responses such as provision_grow return
-        # {"ok": true, "error": ""} (the empty slot is included on success).
-        if string_error and error_object["error"].strip():
+        # string-valued {"error": ...} failure envelope. Only a minimal
+        # failure envelope overrides a success; a JSON-RPC error OBJECT under an
+        # explicit False, an empty error slot (e.g. provision_grow), or a status
+        # payload carrying extra data keys (e.g. direct_session_status) stays a
+        # success.
+        if _is_failure_envelope(error_object):
             return "mcp_error", "text"
         return None, None
     if structural_error:

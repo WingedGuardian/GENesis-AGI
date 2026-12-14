@@ -184,6 +184,38 @@ class TestBuildActionSpine:
         spine = build_action_spine(path)
         assert all(e["outcome"] == "ok" for e in spine if e["type"] == "tool")
 
+    def test_absent_flag_empty_json_error_stays_ok_and_adds_no_struggle(self):
+        from genesis.learning.procedural.struggle_detector import (
+            build_action_spine,
+            score_struggle,
+        )
+
+        path = self._write_jsonl([
+            self._tool_use_entry("mcp__genesis__provision_grow", {}, "t1"),
+            self._tool_result_entry("t1", '{"ok": true, "error": ""}', is_error=None),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "ok"
+        assert spine[0]["failure_class"] is None
+        assert score_struggle(spine) == 0.0
+
+    def test_explicit_false_status_payload_with_error_field_stays_ok(self):
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        payload = json.dumps({
+            "session_id": "child-1",
+            "status": "failed",
+            "output": "done",
+            "error": "child exited with status 1",
+        })
+        path = self._write_jsonl([
+            self._tool_use_entry("mcp__genesis_health__direct_session_status", {}, "t1"),
+            self._tool_result_entry("t1", payload, is_error=False),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "ok"
+        assert spine[0]["failure_class"] is None
+
     def test_absent_flag_generic_error_prefix_is_not_a_failure(self):
         # A successful Read of a log file can start this way.
         from genesis.learning.procedural.struggle_detector import build_action_spine

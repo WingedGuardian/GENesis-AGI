@@ -147,10 +147,30 @@ def test_explicit_false_json_without_error_message_is_not_an_error(text):
 
 
 @pytest.mark.parametrize("text", ['{"ok":true,"error":""}', '{"ok":true,"error":"   "}'])
-def test_explicit_false_with_empty_json_error_is_not_an_error(text):
+@pytest.mark.parametrize("flag", [False, None])
+def test_empty_json_error_is_not_an_error(text, flag):
     # A successful provision_grow result is {"ok": true, "error": ""}; an
-    # empty error slot must not override the explicit success.
-    assert classify(text, is_error=False, denial_kind=None) == (None, None)
+    # empty error slot must not classify as an error with explicit False or omitted flag.
+    assert classify(text, is_error=flag, denial_kind=None) == (None, None)
+
+
+def test_explicit_false_status_payload_with_error_field_stays_success():
+    # direct_session_status returns a successful lookup of a failed child session
+    # with an "error" data field alongside status/output keys.
+    payload = (
+        '{"session_id":"child-1","status":"failed","output":"partial",'
+        '"error":"child process exited 1"}'
+    )
+    assert classify(payload, is_error=False, denial_kind=None) == (None, None)
+    assert classify('{"ok":true,"error":"child failed"}', is_error=False, denial_kind=None) == (
+        None,
+        None,
+    )
+    assert classify(
+        '{"ok":false,"error":"Invalid domain","code":400,"message":"bad input"}',
+        is_error=False,
+        denial_kind=None,
+    ) == ("mcp_error", "text")
 
 
 def test_flagged_classification_ignores_the_toolUseResult_prefix_form():
