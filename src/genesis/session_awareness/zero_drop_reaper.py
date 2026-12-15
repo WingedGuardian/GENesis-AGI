@@ -5,8 +5,11 @@ Moved out of ``zero_drop_worker.py`` (#1972).
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # The reaper's ARCHIVE ANCHOR, as written by `scripts/worktree_lifecycle.py`
 # (`_trash_worktree` and the failed-recovery relock in `_restore_from_dir`):

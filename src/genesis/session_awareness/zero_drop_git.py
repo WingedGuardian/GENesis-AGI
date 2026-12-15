@@ -254,7 +254,7 @@ _GIT_ENV_UNSET = frozenset(
 #: the only place git reads `safe.directory` from, so removing any of them makes
 #: git refuse under a uid mismatch — and for THIS builder specifically they also
 #: carry `credential.helper`, `url.*.insteadOf` and `http.*`, which this env
-#: feeds to `git ls-remote` and to `gh` in `zero_drop_worker`. A local-read
+#: feeds to `git ls-remote` and to `_gh_runner` in this module. A local-read
 #: hardening must not quietly disarm a remote-auth path. The config routes
 #: measured to move a gate decision are closed by command flags instead; see the
 #: `review_state` copy for the measurements.
