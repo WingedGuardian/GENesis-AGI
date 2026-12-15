@@ -98,8 +98,12 @@ class GuardianWatchdog:
         self._host_linger_escalated: bool = False
         self._container_linger_drift_count: int = 0
         self._container_linger_escalated: bool = False
+        # A Guardian question or Deny held while this server runs (held_report).
+        from genesis.guardian.held_report import HeldReporter
 
-    async def _alert_user(self, *, topic: str, context: str, source_id: str) -> None:
+        self._held = HeldReporter(remote, self._alert_user, lambda: self._sentinel)
+
+    async def _alert_user(self, *, topic: str, context: str, source_id: str) -> bool:
         """Deliver a user-facing (Telegram) alert about a Guardian degradation.
 
         Uses the outreach pipeline's ``submit_raw`` — the idiomatic urgent-infra
@@ -111,7 +115,7 @@ class GuardianWatchdog:
         one Guardian alert with another.
         """
         if not self._outreach_pipeline:
-            return
+            return False
         try:
             from genesis.outreach.types import OutreachCategory, OutreachRequest
 
@@ -126,10 +130,12 @@ class GuardianWatchdog:
                     source_id=source_id,
                 ),
             )
+            return True
         except Exception:
             logger.warning(
                 "Failed to send Guardian alert (%s)", source_id, exc_info=True,
             )
+            return False
 
     def _in_cooldown(self) -> bool:
         if self._last_recovery_at is None:
@@ -171,6 +177,11 @@ class GuardianWatchdog:
         import contextlib
         with contextlib.suppress(Exception):
             await self._check_container_linger()
+
+        # Runs on every tick, not behind the stale-heartbeat path: a Guardian
+        # holding a question keeps its heartbeat fresh.
+        with contextlib.suppress(Exception):
+            await self._held.check()
 
         result = await probe_guardian(guardian_remote=self._remote)
 
@@ -242,8 +253,9 @@ class GuardianWatchdog:
         # for this outage, keeps the Guardian in confirmed_dead ON PURPOSE: a
         # reset would close the question as stale or wipe the Deny. A status
         # without these keys (an older Guardian) is judged as before.
-        denied = status.get("denied_incident")
-        if status.get("open_gate") or (denied and denied == status.get("first_failure_at")):
+        from genesis.guardian.held_report import holds_incident
+
+        if holds_incident(status):
             if self._consecutive_stuck:
                 logger.info("Guardian is waiting on an owner approval question; not resetting")
             self._consecutive_stuck = 0
