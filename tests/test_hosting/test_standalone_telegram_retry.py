@@ -195,3 +195,82 @@ async def test_a_rejected_token_alerts_at_once_and_keeps_retrying(monkeypatch):
     assert host._telegram_polling is True
     signals = [c.args[1].signal_type for c in pipeline.submit_raw.await_args_list]
     assert signals == ["telegram_token_rejected", "telegram_start_recovered"]
+
+
+async def test_a_token_rejected_at_the_alert_threshold_still_says_check_the_token(monkeypatch):
+    """Timeouts up to the alert threshold, then InvalidToken: the owner must get
+    the token warning, not only the generic one sent a moment earlier."""
+    from telegram.error import InvalidToken
+
+    monkeypatch.setenv("TTS_ENABLED", "false")
+    pipeline = MagicMock(
+        submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.DELIVERED)),
+    )
+    host = _host(pipeline)
+    adapter = _Adapter(fail_times=0)
+    timeouts = _telegram_startup.ALERT_AFTER
+
+    async def start():
+        adapter.starts += 1
+        if adapter.starts <= timeouts:
+            raise TimeoutError("Timed out")
+        if adapter.starts == timeouts + 1:
+            raise InvalidToken("Unauthorized")
+
+    adapter.start = start
+    with patch.object(_telegram_startup, "REJECTED_RETRY_S", 0.0):
+        await _run_start(host, adapter, _config())
+    signals = [c.args[1].signal_type for c in pipeline.submit_raw.await_args_list]
+    assert signals == ["telegram_token_rejected", "telegram_start_recovered"]
+
+
+async def test_a_rejected_submission_is_not_counted_as_told(monkeypatch):
+    """submit_raw returning REJECTED queued nothing: the owner was not told."""
+    monkeypatch.setenv("TTS_ENABLED", "false")
+    pipeline = MagicMock(
+        submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.REJECTED)),
+    )
+    host = _host(pipeline)
+    told = await _telegram_startup._tell_owner(
+        host, "x", topic="t", signal_type="telegram_start_failed",
+    )
+    assert told is False
+
+
+def test_telegram_start_signals_are_never_deduplicated_by_time():
+    """retry_start tells the owner at most once per boot (its own state machine);
+    a 24 h dedup window would drop the second boot's alert."""
+    from genesis.outreach.governance import _DEDUP_WINDOWS
+
+    for signal in ("telegram_start_failed", "telegram_token_rejected",
+                   "telegram_start_recovered"):
+        assert _DEDUP_WINDOWS.get(signal) == 0, signal
+
+
+async def test_a_token_rejected_after_the_generic_alert_still_gets_its_own(monkeypatch):
+    """A boot-time network fault sends the generic alert; a later 401 changes
+    what the owner must do, so it gets its own message too."""
+    from telegram.error import InvalidToken
+
+    monkeypatch.setenv("TTS_ENABLED", "false")
+    pipeline = MagicMock(
+        submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.DELIVERED)),
+    )
+    host = _host(pipeline)
+    adapter = _Adapter(fail_times=0)
+    timeouts = _telegram_startup.ALERT_AFTER + 1
+
+    async def start():
+        adapter.starts += 1
+        if adapter.starts <= timeouts:
+            raise TimeoutError("Timed out")
+        if adapter.starts == timeouts + 1:
+            raise InvalidToken("Unauthorized")
+
+    adapter.start = start
+    with patch.object(_telegram_startup, "REJECTED_RETRY_S", 0.0):
+        await _run_start(host, adapter, _config())
+    signals = [c.args[1].signal_type for c in pipeline.submit_raw.await_args_list]
+    assert signals == [
+        "telegram_start_failed", "telegram_token_rejected", "telegram_start_recovered",
+    ]

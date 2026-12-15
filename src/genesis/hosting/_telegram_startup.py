@@ -120,13 +120,15 @@ async def bring_up(host: Any, adapter: Any, config: dict) -> bool:
 async def retry_start(host: Any, adapter: Any, config: dict) -> None:
     """Retry a failed Telegram start until it succeeds or the server stops."""
     failures = 0
-    alerted = False
+    # One message per reason per boot: a token rejected after the generic
+    # failure message still gets its own (it changes what the owner must do).
+    told_generic = told_token = False
     while not host._shutdown_event.is_set():
         delay = RETRY_DELAYS_S[min(failures, len(RETRY_DELAYS_S) - 1)]
         if host._telegram_token_rejected:
             delay = REJECTED_RETRY_S
-            if not alerted:
-                alerted = await _tell_owner(
+            if not told_token:
+                told_token = await _tell_owner(
                     host,
                     "⚠️ Genesis cannot use Telegram: Telegram rejected the bot "
                     "token (or answered 'not found'). Check the bot token; Genesis "
@@ -146,7 +148,7 @@ async def retry_start(host: Any, adapter: Any, config: dict) -> None:
             return
         if await bring_up(host, adapter, config):
             logger.info("Telegram adapter started after %d retries", failures + 1)
-            if alerted:
+            if told_generic or told_token:
                 await _tell_owner(
                     host,
                     "✅ Genesis is reading Telegram again: the bot started after "
@@ -156,8 +158,13 @@ async def retry_start(host: Any, adapter: Any, config: dict) -> None:
                 )
             return
         failures += 1
-        if failures >= ALERT_AFTER and not alerted:
-            alerted = await _tell_owner(
+        # A rejected token gets its own message at the top of the loop instead.
+        if (
+            failures >= ALERT_AFTER
+            and not (told_generic or told_token)
+            and not host._telegram_token_rejected
+        ):
+            told_generic = await _tell_owner(
                 host,
                 "⚠️ Genesis is not reading Telegram: the bot failed to start "
                 f"{failures + 1} times since genesis-server started and keeps "
@@ -170,7 +177,8 @@ async def retry_start(host: Any, adapter: Any, config: dict) -> None:
 
 
 async def _tell_owner(host: Any, msg: str, *, topic: str, signal_type: str) -> bool:
-    """One BLOCKER message. True once submitted: the outreach retry queue owns
+    """One BLOCKER message. True once handed to outreach (anything but a
+    REJECTED refusal, which queued nothing): the outreach retry queue owns
     redelivery, so a failed send is not re-submitted every cycle."""
     rt = host._runtime
     pipeline = getattr(rt, "outreach_pipeline", None) if rt else None
@@ -178,8 +186,9 @@ async def _tell_owner(host: Any, msg: str, *, topic: str, signal_type: str) -> b
         return False
     try:
         from genesis.outreach.pipeline import OutreachCategory, OutreachRequest
+        from genesis.outreach.types import OutreachStatus
 
-        await pipeline.submit_raw(
+        result = await pipeline.submit_raw(
             msg,
             OutreachRequest(
                 category=OutreachCategory.BLOCKER,
@@ -190,7 +199,8 @@ async def _tell_owner(host: Any, msg: str, *, topic: str, signal_type: str) -> b
                 source_id=f"{signal_type}:{int(time.time())}",
             ),
         )
-        return True
+        # REJECTED queued nothing (a dedup refusal): the owner was not told.
+        return getattr(result, "status", None) != OutreachStatus.REJECTED
     except Exception:
         logger.error("Telegram start message to the owner failed", exc_info=True)
         return False

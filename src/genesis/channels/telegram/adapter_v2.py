@@ -51,6 +51,15 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _get_updates_request_shutdown(app):
+    """The getUpdates request's shutdown() awaitable, or None. PTB keeps it as
+    ``Bot._request[0]`` (no public accessor); absent or reshaped, nothing to do."""
+    reqs = getattr(app.bot, "_request", None)
+    if isinstance(reqs, tuple) and reqs:
+        return reqs[0].shutdown()
+    return None
+
+
 class TelegramAdapterV2(ChannelAdapter):
     """Telegram bot adapter V2 — resilient polling with transport layer."""
 
@@ -271,6 +280,9 @@ class TelegramAdapterV2(ChannelAdapter):
             # A send's heal reopens this client without marking the bot
             # initialized, so bot.shutdown() would skip it (PTB 22.7).
             app.bot.request.shutdown,
+            # PTB 21.0's bot.shutdown() can skip both requests after a failed
+            # get_me, and the getUpdates one has no public accessor: close it too.
+            lambda: _get_updates_request_shutdown(app),
         ):
             try:
                 result = step()

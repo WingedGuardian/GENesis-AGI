@@ -59,3 +59,20 @@ async def test_a_client_reopened_between_attempts_is_closed_by_the_next():
         with pytest.raises(TimedOut):
             await adapter.start()
     assert all(c.is_closed for c in _clients(first))
+
+
+async def test_a_failed_start_closes_both_clients_even_if_bot_shutdown_does_not():
+    """PTB 21.0's Bot.shutdown() can return without closing either request after
+    a failed get_me (fixed upstream later); both clients must still be closed."""
+    from unittest.mock import AsyncMock
+
+    adapter = TelegramAdapterV2(token="123:abc", conversation_loop=MagicMock())
+    with (
+        patch("telegram.Bot.get_me", side_effect=TimedOut("Timed out")),
+        patch("telegram.Bot.shutdown", new=AsyncMock()),
+        pytest.raises(TimedOut),
+    ):
+        await adapter.start()
+    clients = _clients(adapter._app)
+    assert len(clients) == 2
+    assert all(c.is_closed for c in clients)
