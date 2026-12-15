@@ -51,6 +51,15 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _get_updates_request_shutdown(app):
+    """The getUpdates request's shutdown() awaitable, or None. PTB keeps it as
+    ``Bot._request[0]`` (no public accessor); absent or reshaped, nothing to do."""
+    reqs = getattr(app.bot, "_request", None)
+    if isinstance(reqs, tuple) and reqs:
+        return reqs[0].shutdown()
+    return None
+
+
 class TelegramAdapterV2(ChannelAdapter):
     """Telegram bot adapter V2 — resilient polling with transport layer."""
 
@@ -153,6 +162,10 @@ class TelegramAdapterV2(ChannelAdapter):
             owner_id=self.owner_id,
         )
 
+        if self._app is not None and not self._app.running:
+            # A previous attempt failed (#5726); a send since then may have
+            # reopened its client, so close it again before it is replaced.
+            await self._release_failed_app()
         self._app = (
             ApplicationBuilder()
             .token(self.token)
@@ -230,18 +243,53 @@ class TelegramAdapterV2(ChannelAdapter):
         self._app.add_error_handler(_on_error)
 
         log.info("Starting Telegram bot V2 (polling)...")
-        await self._app.initialize()
-        await self._app.start()
+        try:
+            await self._app.initialize()
+            await self._app.start()
 
-        # Restore persisted offset to skip replaying already-processed updates
-        bot_id = str(self._app.bot.id)
-        stored_offset = read_offset(bot_id)
-        if stored_offset is not None:
-            self._app.updater._last_update_id = stored_offset
-            log.info("Restored polling offset %d for bot %s", stored_offset, bot_id)
+            # Restore persisted offset to skip replaying already-processed updates
+            bot_id = str(self._app.bot.id)
+            stored_offset = read_offset(bot_id)
+            if stored_offset is not None:
+                self._app.updater._last_update_id = stored_offset
+                log.info("Restored polling offset %d for bot %s", stored_offset, bot_id)
 
-        await self._start_updater_polling()
+            await self._start_updater_polling()
+        except BaseException:  # a cancel at shutdown releases too
+            await self._release_failed_app()
+            raise
         self._watchdog.start()
+
+    async def _release_failed_app(self) -> None:
+        """Close what a failed start() opened, so a retry (#5726) does not leak.
+
+        ``Application.shutdown()`` returns early when ``initialize()`` raised,
+        but the bot's HTTP clients were already opened; ``bot.shutdown()``
+        closes them (a no-op when already closed). Best effort, never raises.
+        The Application object stays: a send reopens its client on first use
+        (``send_with_client_heal``), so outreach keeps working while polling
+        is retried.
+        """
+        app = self._app
+        for step in (
+            # A cancel inside start_polling leaves the updater marked running.
+            lambda: app.updater.stop() if app.updater and app.updater.running else None,
+            lambda: app.stop() if app.running else None,
+            app.shutdown,
+            app.bot.shutdown,
+            # A send's heal reopens this client without marking the bot
+            # initialized, so bot.shutdown() would skip it (PTB 22.7).
+            app.bot.request.shutdown,
+            # PTB 21.0's bot.shutdown() can skip both requests after a failed
+            # get_me, and the getUpdates one has no public accessor: close it too.
+            lambda: _get_updates_request_shutdown(app),
+        ):
+            try:
+                result = step()
+                if result is not None:
+                    await result
+            except Exception:
+                log.debug("Releasing a failed Telegram start failed", exc_info=True)
 
     async def stop(self) -> None:
         # Signal in-flight/background senders to stop healing the client we are
