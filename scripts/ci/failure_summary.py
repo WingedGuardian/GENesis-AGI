@@ -44,6 +44,7 @@ Exit: always 0. The job is already failing; this only narrates.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -251,6 +252,12 @@ def main(argv: list[str]) -> int:
 
     header = f"## {len(rows)} failed/errored test(s)\n"
     trailer = "\nFull tracebacks: the `junit-test-report` artifact on this run."
+    # A CI shard (#5030) names its own artifact; the merged report comes later.
+    if hint := os.environ.get("GENESIS_REPORT_ARTIFACT_HINT", ""):
+        trailer = (
+            f"\nFull tracebacks: `junit.xml` in the `{hint}` artifact on this run, and the "
+            "merged `junit-test-report` the `test` job uploads."
+        )
 
     lines: list[str] = []
     # pytest-xdist reports a dead worker as an ERROR on the test it was running

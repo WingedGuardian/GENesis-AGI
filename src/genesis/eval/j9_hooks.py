@@ -39,12 +39,13 @@ def _resolve_session_id(explicit: str | None) -> str | None:
 async def emit_recall_fired(
     db: aiosqlite.Connection,
     *,
-    query: str,
+    query: str | None,
     result_count: int,
     top_scores: list[float],
     memory_ids: list[str],
     latency_ms: float,
     source: str,
+    query_withheld: bool = False,
     session_id: str | None = None,
     mode: str | None = None,
     pipeline_used: str | None = None,
@@ -68,10 +69,13 @@ async def emit_recall_fired(
     the MEM-005 activation-entrenchment signal (monitor-only): the rank
     correlation between a result's retrieval frequency and its final score,
     plus the mean retrieval count and age of the returned set.
+
+    ``query`` is the recall request's OUTBOUND text (``RecallQuery.outbound``),
+    because the relevance judge sends it to an external model. A withheld query
+    records ``query_withheld`` and no text at all.
     """
     try:
         metrics: dict = {
-            "query": query[:500],
             "result_count": result_count,
             "top_scores": top_scores[:10],
             "memory_ids": memory_ids[:10],
@@ -79,6 +83,10 @@ async def emit_recall_fired(
             "source": source,
             "graph_boost_applied": graph_boost_applied,
         }
+        if query_withheld or query is None:
+            metrics["query_withheld"] = True
+        else:
+            metrics["query"] = query[:500]
         if mode:
             metrics["mode"] = mode
         if pipeline_used:

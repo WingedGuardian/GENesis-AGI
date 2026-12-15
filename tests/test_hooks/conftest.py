@@ -94,6 +94,23 @@ def _fresh_proactive_writer():
 
 
 @pytest.fixture(autouse=True)
+def _no_session_markers_inherited(monkeypatch):
+    """Delete the session markers for EVERY hook test.
+
+    The gates read who is present from these markers (``_session_kind``): a
+    dispatched session carries ``GENESIS_CC_SESSION``, an owner-attended one adds
+    ``GENESIS_SESSION_SUPERVISED``, and a detached slot builder exports
+    ``GENESIS_BUILDER_KEY``. A gate's remedy text and its refusals change with
+    them, so a test that pins either would otherwise pass or fail by who runs
+    the suite: a builder running these tests would see every remedy in its
+    owner-absent form. A test that wants a marker sets it and wins; a hook run
+    as a subprocess inherits the scrubbed environment."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _scrub_actions_self_workflow(monkeypatch):
     """Delete the Actions job-identity vars for EVERY hook test.
 
@@ -176,6 +193,37 @@ def _hermetic_commit_lookup(monkeypatch):
     yield
 
 
+#: A readable base-change history with no base change: the GraphQL answer
+#: ``_base_change_ready_at`` parses as "the base never changed".
+NO_BASE_CHANGE = json.dumps(
+    {"data": {"repository": {"pullRequest": {"timelineItems": {"filteredCount": 0, "nodes": []}}}}}
+)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_base_changes(monkeypatch, request):
+    """Give EVERY hook test a PR whose base never changed, and a fresh memo.
+
+    The freshness gate and the substitute lookup read the PR's base-change history
+    before accepting a review (a retarget voids reviews posted before its
+    cool-down). Unpinned, each accepting test would make a live GraphQL call. A
+    VALID empty answer, not an empty string: an unreadable history refuses, which
+    would flip every passing freshness test. The memo is keyed by this seam's value
+    too, but is cleared on every guard copy the test module holds so a test that
+    drives the live path starts cold. Tests of the rule set the seam themselves."""
+    monkeypatch.setenv("_TEST_GH_BASE_CHANGES", NO_BASE_CHANGE)
+    guards = _push_guard_instances(getattr(request, "module", None))
+    for guard in guards:
+        cache = getattr(guard, "_BASE_CHANGE_CACHE", None)
+        if cache is not None:
+            cache.clear()
+    yield
+    for guard in guards:
+        cache = getattr(guard, "_BASE_CHANGE_CACHE", None)
+        if cache is not None:
+            cache.clear()
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_edit_history(monkeypatch):
     """Give EVERY hook test reviewer comments that nobody edited (#5001).
@@ -234,6 +282,18 @@ def _hermetic_review_bodies(monkeypatch):
     fail directions, dedupe, and the dismissed-review rule — is exercised in
     tests/test_hooks/test_outside_diff_findings.py, which overrides this per case."""
     monkeypatch.setenv("_TEST_GH_PR_REVIEW_BODIES", "")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_check_runs(monkeypatch):
+    """Pin the substitute lookup's check-run read (#4927) for EVERY hook test.
+
+    ``_substitute_reviewers_at_head`` also asks GitHub for a reviewer's check run
+    at the head. Unpinned, every substitute test would spawn a real ``gh`` call.
+    No check runs is the honest default: a test that says nothing about them sees
+    none. tests/test_hooks/test_check_run_substitute.py overrides it per case."""
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", '{"total_count": 0, "check_runs": []}')
     yield
 
 

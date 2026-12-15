@@ -87,6 +87,7 @@ PUBLISHING_TEST_SHA256 = (
 #: command, so it also runs `_cd_target` on the target and every later segment,
 #: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
+    "_BaseHistoryUnreadable",
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
@@ -158,7 +159,29 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
 # Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
 # command and its failure is `_WalkRaised`; the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "913966fb31c63800197edd4aeb6eeda037644a791c1e489587328dddf5743cb8"
+# Re-pinned for #5315 over its merge with main (#5234's walk and #5470): low-level
+# publishing is refused before push allowances.
+# Re-pinned for #4927 over its merge with main (#5315): the review_findings import
+# block also imports CHECK_RUN_REVIEWS, and a budget comment in
+# _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
+# Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
+# sigils when no owner is present and passes the payload session id to the
+# override log; both run only on merge segments, so the allowances are unchanged.
+# Re-pinned for the owner-decision remedies: three CI remedy lines in
+# _run_merge_and_push_gates now call _owner_decision_line (which pulls in
+# _OWNER_DECISIONS); they print only on merge segments, so the allowances are
+# unchanged.
+# Re-pinned for #5028 over its merge with main (the owner-decision remedies): the
+# merge arm gains the `# cli-review=` stand-in (on the owner-only list, with its
+# CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
+# evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
+# merge segments, so the push allowances are unchanged.
+# Re-pinned for the review-object base-change check (#5746) over its merge with
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
+# `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
+# `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
+# so the six push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "db934fd5f2bd5f520c054ed1fe1bced6e51be5103ae3b044b1b5afb76fd70e54"
 
 
 def direct_publishing_allowance(request, guard):

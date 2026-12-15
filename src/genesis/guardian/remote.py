@@ -225,6 +225,12 @@ class GuardianRemote:
             except json.JSONDecodeError:
                 logger.warning("Guardian reset-state returned non-JSON: %s", output[:200])
                 return {"ok": True, "raw": output[:200]}
+        try:
+            refusal = json.loads(output)
+        except json.JSONDecodeError:
+            refusal = None
+        if isinstance(refusal, dict) and refusal.get("ok") is False:
+            return refusal
         logger.error("Guardian reset-state failed: %s", output[:200])
         return {"ok": False, "error": output[:200]}
 
@@ -309,14 +315,20 @@ class GuardianRemote:
 
     @staticmethod
     def _as_json(ok: bool, output: str, action: str) -> dict:
-        if not ok:
-            return {"ok": False, "action": action, "error": output[:300]}
         try:
-            return json.loads(output)
+            parsed = json.loads(output)
         except json.JSONDecodeError:
+            if not ok:
+                return {"ok": False, "action": action, "error": output[:300]}
             logger.warning("Guardian %s returned non-JSON: %s", action, output[:200])
             return {"ok": False, "action": action,
                     "error": "non-JSON response", "raw": output[:300]}
+        if ok:
+            return parsed
+        # Preserve the provider handle when local result persistence fails.
+        if isinstance(parsed, dict) and parsed.get("stage") == "ledger_unavailable":
+            return {**parsed, "ok": False, "action": action}
+        return {"ok": False, "action": action, "error": output[:300]}
 
     async def provision_status(self) -> dict:
         """Read-only host capacity (audit token). No approval, no mutation."""

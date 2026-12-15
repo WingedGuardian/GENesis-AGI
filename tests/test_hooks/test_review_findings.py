@@ -18,6 +18,15 @@ sys.path.insert(0, str(_ROOT / "scripts"))
 
 import review_findings as rf  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
 CODEX = "chatgpt-codex-connector[bot]"
 DEVIN = "devin-ai-integration[bot]"
 RABBIT = "coderabbitai[bot]"
@@ -230,13 +239,13 @@ def test_freshness_reads_the_primary_constant(guard, monkeypatch):
         {"login": ACME_CODEX, "commit_id": H, "state": "COMMENTED"},
     )
     assert guard._codex_reviews("1") == [
-        {"commit_id": "b" * 40, "state": "COMMENTED", "reply_wrapper": False}
+        {"commit_id": "b" * 40, "state": "COMMENTED", "reply_wrapper": False, "submitted_at": None}
     ]
     # Bound to the constant, not a copy: moving it moves freshness and the
     # substitute exclusion with it.
     monkeypatch.setattr(rf, "CODEX_LOGIN", ACME_CODEX)
     assert guard._codex_reviews("1") == [
-        {"commit_id": H, "state": "COMMENTED", "reply_wrapper": False}
+        {"commit_id": H, "state": "COMMENTED", "reply_wrapper": False, "submitted_at": None}
     ]
     assert rf.is_substitute_candidate(CODEX, "Bot") is True
     assert rf.is_substitute_candidate(ACME_CODEX, "Bot") is False
@@ -422,13 +431,13 @@ def test_the_check_pr_row_names_an_unknown_format_stand_in(guard, monkeypatch):
     _reviews(monkeypatch, _rec(DEVIN), _rec("acme-review[bot]"))
     assert guard._substitute_available_note("1") == (
         f" — substitute available: {DEVIN} and acme-review[bot]{_UNKNOWN_NOTE} reviewed "
-        f"this head (with the owner's yes in conversation, merge with "
-        f"'# substitute-review')"
+        f"this head (merging on that review needs the owner's substitute-review approval; "
+        f"closing-session skill)"
     )
     _reviews(monkeypatch, _rec(DEVIN))
     assert guard._substitute_available_note("1") == (
-        f" — substitute available: {DEVIN} reviewed this head (with the owner's yes in "
-        f"conversation, merge with '# substitute-review')"
+        f" — substitute available: {DEVIN} reviewed this head (merging on that review "
+        f"needs the owner's substitute-review approval; closing-session skill)"
     )
 
 

@@ -15,11 +15,11 @@ def secrets_file(tmp_path, monkeypatch):
 
 def test_load_bridge_config_parses_values(secrets_file):
     secrets_file.write_text(
-        'TELEGRAM_BOT_TOKEN=abc123\n'
-        'TELEGRAM_ALLOWED_USERS=111,222\n'
-        'WHISPER_MODEL=whisper-tiny\n'
-        'DAY_BOUNDARY_HOUR=5\n'
-        'API_KEY_GROQ=some-key\n'
+        "TELEGRAM_BOT_TOKEN=abc123\n"
+        "TELEGRAM_ALLOWED_USERS=111,222\n"
+        "WHISPER_MODEL=whisper-tiny\n"
+        "DAY_BOUNDARY_HOUR=5\n"
+        "API_KEY_GROQ=some-key\n"
     )
     config = _load_bridge_config()
     assert config["token"] == "abc123"
@@ -29,7 +29,7 @@ def test_load_bridge_config_parses_values(secrets_file):
 
 
 def test_load_bridge_config_defaults(secrets_file):
-    secrets_file.write_text('TELEGRAM_BOT_TOKEN=tok\nTELEGRAM_ALLOWED_USERS=123\n')
+    secrets_file.write_text("TELEGRAM_BOT_TOKEN=tok\nTELEGRAM_ALLOWED_USERS=123\n")
     config = _load_bridge_config()
     assert config["token"] == "tok"
     assert config["allowed_users"] == {123}
@@ -39,16 +39,13 @@ def test_load_bridge_config_defaults(secrets_file):
 
 def test_load_bridge_config_empty_users_returns_none(secrets_file):
     """Token set but no allowed users → None (refuses to start)."""
-    secrets_file.write_text('TELEGRAM_BOT_TOKEN=tok\n')
+    secrets_file.write_text("TELEGRAM_BOT_TOKEN=tok\n")
     assert _load_bridge_config() is None
 
 
 def test_load_bridge_config_invalid_uids_returns_none(secrets_file):
     """Token set but allowed_users contains non-numeric values → None."""
-    secrets_file.write_text(
-        'TELEGRAM_BOT_TOKEN=tok\n'
-        'TELEGRAM_ALLOWED_USERS=123456:ABC-token\n'
-    )
+    secrets_file.write_text("TELEGRAM_BOT_TOKEN=tok\nTELEGRAM_ALLOWED_USERS=123456:ABC-token\n")
     assert _load_bridge_config() is None
 
 
@@ -71,20 +68,18 @@ def test_invalid_uid_is_not_logged_verbatim(caplog):
     assert sensitive not in caplog.text
     assert "secret_bot_token" not in caplog.text
     # A position-based diagnostic is still emitted.
-    assert any(
-        "not a numeric user ID" in r.getMessage() for r in caplog.records
-    )
+    assert any("not a numeric user ID" in r.getMessage() for r in caplog.records)
 
 
 def test_load_bridge_config_missing_token_returns_none(secrets_file):
     """Missing token → None (headless mode), not SystemExit."""
-    secrets_file.write_text('SOME_KEY=value\n')
+    secrets_file.write_text("SOME_KEY=value\n")
     assert _load_bridge_config() is None
 
 
 def test_load_bridge_config_placeholder_token_returns_none(secrets_file):
     """Placeholder token → None (headless mode), not SystemExit."""
-    secrets_file.write_text('TELEGRAM_BOT_TOKEN=PLACEHOLDER\n')
+    secrets_file.write_text("TELEGRAM_BOT_TOKEN=PLACEHOLDER\n")
     assert _load_bridge_config() is None
 
 
@@ -95,3 +90,50 @@ def test_load_bridge_config_missing_file(monkeypatch):
     )
     with pytest.raises(SystemExit):
         _load_bridge_config()
+
+
+class _Started(Exception):
+    """Stops adapter.start() once it has built its handlers."""
+
+
+@pytest.mark.parametrize("ordered, owner", [((5, 6), 5), ((), None)])
+async def test_the_adapter_hands_the_first_allowlist_id_to_the_handlers(
+    monkeypatch, ordered, owner
+):
+    """Learned-rules capture reads only the OWNER's messages: the first id as
+    written, the same rule as payment approval; no valid first id, no owner."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from genesis.channels import bridge
+    from genesis.channels.telegram import adapter_v2
+    from genesis.channels.telegram._handler_context import HandlerContext
+
+    seen = []
+
+    def capture_ctx(*args, **kwargs):
+        handlers = adapter_v2.make_handlers_v2.__wrapped__(*args, **kwargs)
+        cells = handlers["text"].__closure__ or ()
+        seen.extend(c.cell_contents for c in cells if isinstance(c.cell_contents, HandlerContext))
+        raise _Started
+
+    capture_ctx.__wrapped__ = adapter_v2.make_handlers_v2
+    monkeypatch.setattr(adapter_v2, "make_handlers_v2", capture_ctx)
+    config = {
+        "token": "tok",
+        "allowed_users": {5, 6},
+        "allowed_users_ordered": ordered,
+        "whisper_model": "base",
+    }
+    runtime = SimpleNamespace(
+        autonomous_cli_approval_gate=object(),
+        engagement_tracker=None,
+        _ego_proposal_workflow=None,
+    )
+    adapter = bridge.create_telegram_adapter(
+        config=config, conversation_loop=MagicMock(_db=None), runtime=runtime
+    )
+    with pytest.raises(_Started):
+        await adapter.start()
+    (ctx,) = seen
+    assert ctx.owner_id == owner

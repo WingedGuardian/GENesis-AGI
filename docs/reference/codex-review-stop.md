@@ -38,16 +38,26 @@ an exhausted request, while declarations present only in a linked worktree did n
 
 The ordinary project hook on Codex 0.173.0 calls the shared shell guards for
 destructive commands, protected paths, secrets, repository routing, worktree
-operations, push and merge, and local test and process safety. It uses the
-primary checkout's guard code and judges the tool's effective working directory.
+operations, push and merge, builder permissions, issue creation, and local
+test and process safety. Shell advisories cover pre-push privacy review,
+oversized reads, trash, and PR closure. The hook uses the primary checkout's
+guard code and judges the tool's effective working directory.
 For `apply_patch`, it checks every target with the shared tracked-file and
-secrets guards before Codex applies the patch.
+secrets guards before Codex applies the patch. For Bash, it compares the primary
+checkout before and after the command and reports changes to tracked files.
+The shell report is advisory, including when the command returns a nonzero
+status. Trust both the pre-tool and post-tool hooks for this report.
 
-Trust the new project hook through Codex's hook-trust flow. A guard's ask or
-denial stops the action and carries the guard's reason. When it requires fresh
-approval, return control to the owner. Valid advisories still reach Codex.
-The hook opts into native blocking on launch failure and timeout. Qualification
-covers 0.173.0, whose hook payload reports the tool's effective working directory.
+Trust the project hook through Codex's hook-trust flow. A guard's ask or denial
+stops the action and carries the guard's reason. For a publish that requires
+approval, wait for the remaining checks and include any privacy advisory when
+handing the command to the owner. A hard denial takes precedence.
+An individual guard crash or timeout produces a warning. Other guards can still
+stop the action, and valid advisories reach Codex. If the dispatcher cannot load
+or cannot run the full set of checks within its overall deadline, Codex stops
+the action. Native
+coverage uses 0.173.0, whose hook payload reports the tool's effective working
+directory.
 
 The supervised validator launcher continues to supply its existing profile.
 Codex branch-review enforcement and the native outgoing-history scan have

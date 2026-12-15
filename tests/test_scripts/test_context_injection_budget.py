@@ -430,7 +430,7 @@ def test_charter_part_overhead_fits_the_budget():
     )
 
 
-def test_charter_ceiling_stays_above_the_degrade_floor():
+def test_charter_ceiling_stays_above_the_degrade_floor(monkeypatch):
     """The other half of the squeeze, and the one that actually protects ids.
 
     `_shrink_charter_block`'s last tier renders every open row as a bare id so
@@ -457,9 +457,25 @@ def test_charter_ceiling_stays_above_the_degrade_floor():
         f" · {_ctx._LEDGER_OVERFLOW_NOTE}"
         f" · full charter: ~/.genesis/sessions/{sid}/charter.md_"
     )
-    floor = len(
+    # The header carries the post-compaction type line (#5635), and tier 4 keeps
+    # the header. Charge the LONGEST line the shipped function can emit, computed
+    # from it rather than copied: a hand-copied short variant is exactly the
+    # convenient-fixture error this docstring records twice.
+    # Unset the builder key so the untyped variant is charged too (inside a builder
+    # slot "" would render the build line instead).
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    worst = max(
+        (
+            _ctx._session_type_line(mission, source)
+            for source in ("compact", "resume")
+            for mission in [f"{t}: x" for t in _ctx._SESSION_TYPE_SKILLS] + [""]
+        ),
+        key=_ctx.utf16_len,
+    )
+    assert worst, "no type line rendered — the floor would be measured without it"
+    floor = _ctx.utf16_len(
         _ctx._shrink_charter_block(
-            "## Session Charter (persists across compaction)",
+            f"## Session Charter (persists across compaction)\n\n{worst}",
             "**Ledger (open) — close via session_ledger_update:**",
             rows,
             {},

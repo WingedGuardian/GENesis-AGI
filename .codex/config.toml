@@ -71,6 +71,39 @@ type = "command"
 command = '[ -d "${GENESIS_HOME:-$HOME/.genesis}/holdout" ] || exit 0; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; f="$top/scripts/hooks/holdout_fence.py"; [ -f "$f" ] || exit 0; python3 "$f" post || true'
 timeout = 10
 
+# Pair the main-checkout snapshot with a report after Bash runs.
+[[hooks.PostToolUse]]
+matcher = "^Bash$"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+timeout = 45
+command = '''
+git_checkout() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_CEILING_DIRECTORIES \
+        -u GIT_DISCOVERY_ACROSS_FILESYSTEM git "$@"
+}
+git_dir=$(git_checkout rev-parse --path-format=absolute --git-dir && printf /) || exit 1
+common=$(git_checkout rev-parse --path-format=absolute --git-common-dir && printf /) || exit 1
+if [ "$git_dir" = "$common" ]; then
+    root=$(git_checkout rev-parse --show-toplevel && printf /) || exit 1
+    root=${root%??}
+else
+    root=$(git_checkout worktree list --porcelain -z | bash -c '
+        IFS= read -r -d "" first || exit 1
+        case $first in
+            "worktree "/*) printf "%s/" "${first#worktree }" ;;
+            *) exit 1 ;;
+        esac
+        cat >/dev/null') || exit 1
+    root=${root%/}
+    primary=$(git_checkout -C "$root" rev-parse --show-toplevel && printf /) || exit 1
+    [ "${primary%??}" = "$root" ] || exit 1
+    primary_git=$(git_checkout -C "$root" rev-parse --path-format=absolute --git-dir && printf /) || exit 1
+    [ "$primary_git" = "$common" ] || exit 1
+fi
+exec "$root/.venv/bin/python" "$root/scripts/codex_shared_guards.py" --post
+'''
+
 # Genesis MCP servers for Codex. Owner ruling (2026-11-08): an owner-operated
 # Codex session gets the same Genesis tools a Claude Code session gets. The
 # launcher (scripts/codex_owner_mcp.py) starts the ordinary server, labelled

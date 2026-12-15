@@ -36,6 +36,8 @@ import re
 import time
 from typing import Any
 
+from genesis.memory.query_embedding import RecallQuery, resolve_recall_query
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -384,6 +386,8 @@ def _retrieval_to_dict(rr: Any) -> dict:
         # the relaxed/raw-KB re-retrieve can legitimately pull KB content.
         "collection": getattr(rr, "collection", "episodic_memory"),
         "source_pipeline": getattr(rr, "source_pipeline", None),
+        "source_session_id": getattr(rr, "source_session_id", None),
+        "relay_voice_peer": getattr(rr, "relay_voice_peer", None),
         # WS-3: carry the STORED origin so an external_untrusted EPISODIC item
         # (whose collection alone reads first-party) is still wrapped + counted
         # at the MCP return pass. Without this, a CRAG-augmented external
@@ -395,7 +399,7 @@ def _retrieval_to_dict(rr: Any) -> dict:
 
 async def _augment(
     *,
-    query: str,
+    recall_query: RecallQuery,
     kept: list[dict],
     retriever: Any,
     path: str,
@@ -404,8 +408,12 @@ async def _augment(
 
     Relaxed re-retrieve via the RAW retriever, raw KB, optional web (knowledge
     path only), then merge with ``kept``, dedup, rerank, and trim to the
-    original limit. Returns result-shaped dicts.
+    original limit. Returns result-shaped dicts. The re-retrieves reuse the
+    request's decision; web search and reranking receive only its outbound
+    text and are skipped when the query is withheld.
     """
+    query = recall_query.text
+    outbound = recall_query.outbound
     from genesis.memory.graph_expansion import reranker_enabled
     from genesis.memory.reranker import VoyageReranker
 
@@ -429,6 +437,7 @@ async def _augment(
             expand_query_terms=True,
             include_subsystem=True,
             rerank=rerank_on,
+            prepared=recall_query,
         )
         candidates.extend(_retrieval_to_dict(rr) for rr in relaxed)
     except Exception:
@@ -436,16 +445,18 @@ async def _augment(
 
     # 2. Raw knowledge-base retrieve.
     try:
-        kb = await retriever.recall(query, source="knowledge", limit=_KB_LIMIT)
+        kb = await retriever.recall(
+            query, source="knowledge", limit=_KB_LIMIT, prepared=recall_query
+        )
         candidates.extend(_retrieval_to_dict(rr) for rr in kb)
     except Exception:
         logger.debug("CRAG: raw KB re-retrieve failed", exc_info=True)
 
     # 3. Web fallback — knowledge path ONLY, never for memory.
-    if path == "knowledge":
+    if path == "knowledge" and outbound is not None:
         try:
             web = await asyncio.wait_for(
-                _web_augment(query, rerank_enabled=rerank_on), timeout=_WEB_TIMEOUT_S
+                _web_augment(outbound, rerank_enabled=rerank_on), timeout=_WEB_TIMEOUT_S
             )
             candidates.extend(web)
         except TimeoutError:
@@ -470,10 +481,10 @@ async def _augment(
         content = _norm(c)["content"]
         if content:
             docs.append({"id": str(i), "text": content})
-    if docs and rerank_on:
+    if docs and rerank_on and outbound is not None:
         reranker = VoyageReranker()
         try:
-            reranked = await reranker.rerank(query, docs, top_k=_ORIG_LIMIT)
+            reranked = await reranker.rerank(outbound, docs, top_k=_ORIG_LIMIT)
         except Exception:
             reranked = []
         finally:
@@ -536,12 +547,17 @@ async def maybe_correct_recall(
     pipeline_used: str | None = None,
     recall_event_id: str | None = None,
     router: Any | None = None,
+    prepared: RecallQuery | None = None,
 ) -> list[dict]:
     """Selective corrective retrieval (CRAG).
 
     Returns possibly-corrected results in the SAME dict shape as input.
     BEST-EFFORT: must NEVER raise — on any failure or timeout, return the
     ORIGINAL ``results`` unchanged.
+
+    ``prepared`` is the request's decision about ``query`` (made here from
+    ``db`` when absent). The grading model, web search and reranker receive
+    only its outbound text; a withheld query skips correction entirely.
     """
     _t0 = time.monotonic()
 
@@ -563,6 +579,21 @@ async def maybe_correct_recall(
             if top_score >= _SKIP_GRADE_ABOVE:
                 return results
 
+        # Grading sends the query to a model: only an authorized query may go.
+        recall_query = await resolve_recall_query(query, db, prepared)
+        if recall_query.outbound is None:
+            await _log(
+                db=db,
+                recall_event_id=recall_event_id,
+                bucket="skipped",
+                grades=[],
+                action_taken="skipped_query_withheld",
+                result_count_before=len(results),
+                result_count_after=len(results),
+                latency_ms=_ms(),
+            )
+            return results
+
         # Resolve the router; without it we cannot grade → return original.
         active_router = router if router is not None else _resolve_router()
         if active_router is None:
@@ -580,7 +611,7 @@ async def maybe_correct_recall(
 
         # Grade the top-N. If grading can't run at all, keep original.
         try:
-            grades = await _grade_results(active_router, query, normalized)
+            grades = await _grade_results(active_router, recall_query.outbound, normalized)
         except Exception:
             logger.debug("CRAG: grading failed", exc_info=True)
             return results
@@ -648,7 +679,7 @@ async def maybe_correct_recall(
         ]
         try:
             corrected = await _augment(
-                query=query,
+                recall_query=recall_query,
                 kept=kept_relevant,
                 retriever=retriever,
                 path=path,

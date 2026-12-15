@@ -35,11 +35,12 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import json
 import logging
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,7 @@ _TO_MEMORY = frozenset(
         "relaxes_gate",
         "quoted_material",
         "owner_file",
+        "owner_steering",  # an exact restatement of a steering rule, as owner_file
         "unanchored",
     }
 )
@@ -91,6 +93,9 @@ class OwnerTurn:
     # messages before it), as written, without compaction
     # summaries: a quote found in any of them is not the owner's own.
     genesis_texts: frozenset[str] = frozenset()
+    # Genesis chat only: the Genesis session (cc_sessions.id) a memory is attributed
+    # to, since session_id there is the chat (Telegram) and the locator no line.
+    origin_session: str | None = None
 
 
 _PROMPT = """\
@@ -245,13 +250,32 @@ def _redacted(text: str) -> str:
     return out
 
 
+_TAG = re.compile(r"<[^<>\n]+>")  # one tag, never across a line or a lone "<"
+
+
+def _displayed(html_text: str) -> str:
+    """What a chat client shows for *html_text*: tags dropped, entities decoded."""
+    return html.unescape(_TAG.sub("", html_text))
+
+
 @functools.lru_cache(maxsize=1024)
-def _genesis_views(text: str) -> tuple[str, str]:
-    """A Genesis message as written and as the model is shown it (redacted line
-    by line, before the lines are collapsed), for the quote check. Built only
-    when a result is checked, once per message: redaction is too slow to run on
-    every message of every window."""
-    return _plain(text), _plain(_redacted(text))
+def _genesis_views(text: str) -> tuple[str, ...]:
+    """A Genesis message as written, as the model is shown it (redacted line by
+    line, before the lines are collapsed), and as the owner saw it in Telegram:
+    stored Markdown through the channel's own converter, and stored HTML (outreach
+    rows) with its tags dropped. For the quote check, which only rejects, so an
+    extra view can only make it stricter. Built only when a result is checked,
+    once per message: redaction is too slow to run on every message of every
+    window."""
+    views = {_plain(text), _plain(_redacted(text)), _plain(_displayed(text))}
+    try:
+        # Imported here: the telegram package loads its whole adapter.
+        from genesis.channels.telegram.markup import md_to_telegram_html
+
+        views.add(_plain(_displayed(md_to_telegram_html(text))))
+    except Exception:
+        logger.debug("Genesis text not rendered for the quote check", exc_info=True)
+    return tuple(views)
 
 
 def _holds(text: str, quote: str) -> bool:
@@ -479,6 +503,7 @@ async def _remember(memory, item: dict, turn: OwnerTurn, words: str, source: str
     gate relaxation as not adopted; neither carries the drafted rule.
     """
     extra = {}
+    chat = source == "genesis_chat"
     if reason == "quoted_material":
         content = f'Owner pasted (not adopted as a rule): "{words}"'
         extra["origin_class"] = "external_untrusted"
@@ -495,8 +520,8 @@ async def _remember(memory, item: dict, turn: OwnerTurn, words: str, source: str
         memory_type="episodic",
         tags=["owner_correction", reason],
         confidence=float(item["confidence"]),
-        source_session_id=turn.session_id,
-        source_line_range=(int(turn.locator), int(turn.locator)),
+        source_session_id=turn.origin_session if chat else turn.session_id,
+        source_line_range=None if chat else (int(turn.locator), int(turn.locator)),
         source_pipeline=source,
         force_fts5_only=True,
         **extra,
@@ -688,13 +713,157 @@ async def spawn_capture(db, router, memory, turns: list[OwnerTurn]) -> None:
                 MAX_TURNS,
             )
             turns = turns[-MAX_TURNS:]
-        rows = await (await db.execute("PRAGMA database_list")).fetchall()
-        path = next((row[2] for row in rows if row[1] == "main"), "")
-        if not path:
-            logger.info("Correction capture skipped: the database has no file")
-            return
-        task = tracked_task(capture(path, router, memory, turns), name="correction-capture")
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+        path = await _db_file(db)
+        if path:
+            _hold(tracked_task(capture(path, router, memory, turns), name="correction-capture"))
     except Exception:
         logger.error("Correction capture not started", exc_info=True)
+
+
+def _hold(task: asyncio.Task) -> None:
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+
+
+async def _db_file(db) -> str:
+    """The file the connection *db* has open, or "" (logged) for an in-memory one."""
+    rows = await (await db.execute("PRAGMA database_list")).fetchall()
+    path = next((row[2] for row in rows if row[1] == "main"), "")
+    if not path:
+        logger.info("Correction capture skipped: the database has no file")
+    return path
+
+
+@dataclass(frozen=True)
+class ChatTurn:
+    """One owner message on Genesis chat, as the conversation loop received it."""
+
+    session_id: str  # the Genesis session (cc_sessions.id)
+    chat_id: int | None  # the Telegram chat; None on the terminal, which stores none
+    thread_id: int | None
+    message_id: int  # the Telegram message, or a per-turn clock reading on the terminal
+    text: str  # the owner's own words: never a quote-reply composite
+    # Terminal only: the session's earlier Genesis replies, oldest first, as the loop
+    # kept them (Telegram reads its own from telegram_messages).
+    earlier: tuple[str, ...] = ()
+    # Telegram only: the text of the Genesis message the owner replied to, from the
+    # update (stored rows miss voice and caption replies and later answer chunks).
+    replied: str | None = None
+    # When the turn began (built at its start): the quote check reads the Genesis
+    # messages stored before it, which under the chat lock are those shown before.
+    started: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="microseconds")
+    )
+
+
+# Interim progress rows (channels/telegram/_progress.py): Genesis text, never a reply.
+_PROGRESS_SENDER = "genesis-progress"
+
+
+async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
+    """*turn* as an :class:`OwnerTurn`.
+
+    A Telegram turn is keyed by its chat, because message ids are unique per chat
+    and a chat outlives its Genesis sessions. Its context is the Genesis message it
+    replies to (``turn.replied`` from the update, else that message's stored row),
+    else the last Genesis message sent before it (by Telegram message id); the quote check
+    covers every Genesis message among the :data:`_LOOKBACK` messages stored before
+    the turn began (``turn.started``) in the same thread (a forum topic, or the chat's unthreaded messages). None when
+    the message was never stored. A terminal turn has no stored messages: it is
+    keyed by its Genesis session, and its context and quote check come from the
+    replies the loop kept (``turn.earlier``).
+    """
+    if turn.chat_id is None:
+        now = datetime.now(UTC).isoformat()
+        context = turn.earlier[-1] if turn.earlier else ""
+        seen = frozenset(turn.earlier)
+        return OwnerTurn(
+            turn.session_id,
+            str(turn.message_id),
+            turn.text,
+            context,
+            now,
+            seen,
+            origin_session=turn.session_id,
+        )
+    cursor = await db.execute(
+        "SELECT id, timestamp, reply_to_message_id FROM telegram_messages "
+        "WHERE chat_id = ? AND message_id = ? AND direction = 'inbound'",
+        (turn.chat_id, turn.message_id),
+    )
+    own = await cursor.fetchone()
+    if own is None:
+        logger.info("Correction capture skipped: message %d not stored", turn.message_id)
+        return None
+    # Every message stored before this turn began. The adapter's chat lock runs
+    # each turn whole (model call, send, speech, store), so that is every Genesis
+    # message shown before it, whatever its id: an answer sent in chunks is stored
+    # under its last chunk, and a voice answer once speech is sent, both possibly
+    # after this message arrived. The reply to this turn is stored later. Whole
+    # answers stay whole, so a quote spanning two chunks is still found. A row with
+    # an earlier message id also counts (a clock step, a row stored late): both
+    # bounds only add Genesis text, so the check can only get stricter.
+    cursor = await db.execute(
+        "SELECT direction, sender, content, message_id FROM telegram_messages "
+        "WHERE chat_id = ? AND (timestamp <= ? OR message_id < ?) AND thread_id IS ? "
+        "ORDER BY timestamp DESC, id DESC LIMIT ?",
+        (turn.chat_id, turn.started, turn.message_id, turn.thread_id, _LOOKBACK),
+    )
+    rows = [row for row in await cursor.fetchall() if row[0] == "outbound"]
+    replies = [(row[1], row[2] or "") for row in rows]  # newest first
+    cursor = await db.execute(
+        "SELECT content FROM telegram_messages "
+        "WHERE chat_id = ? AND message_id = ? AND direction = 'outbound'",
+        (turn.chat_id, own[2]),
+    )
+    replied = await cursor.fetchone() if own[2] is not None and not turn.replied else None
+    if turn.replied:
+        context = turn.replied
+        replies.append(("genesis", context))
+    elif replied is not None:
+        context = replied[0] or ""
+        replies.append(("genesis", context))
+    else:
+        # The last Genesis message sent before the owner's, in Telegram's order: a
+        # reply stored before this turn began may have been sent after the owner
+        # wrote (they wrote while the previous turn was still running).
+        context = next(
+            (
+                row[2] or ""
+                for row in sorted(rows, key=lambda r: -r[3])
+                if row[1] != _PROGRESS_SENDER and row[3] < turn.message_id
+            ),
+            "",
+        )
+    seen = frozenset(text for _, text in replies)
+    return OwnerTurn(
+        str(turn.chat_id),
+        str(turn.message_id),
+        turn.text,
+        context,
+        own[1],
+        seen,
+        origin_session=turn.session_id,
+    )
+
+
+async def _capture_chat_turn(db, router, memory, turn: ChatTurn) -> None:
+    try:
+        if not turn.text.strip() or lever.mode() == "off":
+            return
+        owner = await chat_owner_turn(db, turn)
+        path = await _db_file(db) if owner is not None else ""
+        if path:
+            await capture(path, router, memory, [owner], source="genesis_chat")
+    except Exception:
+        logger.error("Genesis-chat correction capture failed", exc_info=True)
+
+
+def spawn_chat_capture(db, router, memory, turn: ChatTurn) -> None:
+    """Capture one owner chat message in the background; never raises or waits."""
+    from genesis.util.tasks import tracked_task
+
+    try:
+        _hold(tracked_task(_capture_chat_turn(db, router, memory, turn), name="chat-capture"))
+    except Exception:
+        logger.error("Genesis-chat correction capture not started", exc_info=True)

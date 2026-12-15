@@ -121,11 +121,15 @@ incident despite `avoid`.
   doing so needs `CAP_SYS_RESOURCE`, which the manager does not hold, and the
   write fails **silently**. MEASURED 2026-09-08: the unit declared `-500` while
   the live process ran at `100`, and had since the line was written. Raising
-  always works, lowering never does — so the kill order is built by pushing
+  always works; lowering works down to the inherited `oom_score_adj_min` and
+  is refused only below that floor without `CAP_SYS_RESOURCE` (measured on an
+  owned CapEff-zero child, Linux 6.8: 0 -> 500 -> 100 -> 0 accepted, -1 refused
+  with EACCES and left unchanged). So protection below the inherited floor is
+  unavailable to a user manager, and the kill order is built by pushing
   sacrificial processes UP (CC subprocesses to 500), never by protecting the
-  server DOWN. Deleting the declaration would be worse than a wrong value:
-  unset units report systemd's default of **200**, which is more killable than
-  100.
+  server DOWN below that floor. Deleting the declaration would be worse than a
+  wrong value: unset units report systemd's default of **200**, which is more
+  killable than 100.
 
 Graceful degradation: no systemd, no `systemd-oomd`, no kernel PSI, or no
 non-interactive sudo each produce a one-line skip note, never a failure.

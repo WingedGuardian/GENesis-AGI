@@ -60,6 +60,13 @@ _DEDUP_WINDOWS: dict[str, int] = {
     "provision_approval": 0,
     "provision_outcome": 0,
     "ambient_health": 0,  # Never dedup — the monitor's state machine gates re-alerts/recovery
+    # Telegram start retry (hosting/_telegram_startup.py): retry_start tells the
+    # owner at most once per reason per boot and once on recovery, so a time
+    # window could only drop a second boot's outage (or its recovery). By design
+    # a token that stays rejected alerts once per server start.
+    "telegram_start_failed": 0,
+    "telegram_token_rejected": 0,
+    "telegram_start_recovered": 0,
     # Approval-gate disable notices (category ALERT), from two dashboard
     # senders in routes/settings.py: _notify_gate_disabled (the gate turned off
     # in force) and _notify_gate_disabled_latent (a disable written to a file

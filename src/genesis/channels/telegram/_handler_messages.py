@@ -16,6 +16,7 @@ from genesis.cc.exceptions import CCError
 from genesis.cc.model_names import effort_label, header_text, model_name_supports_effort
 from genesis.cc.types import ChannelType
 from genesis.channels import stt
+from genesis.channels.telegram._handler_context import TRANSCRIPT_ECHO
 from genesis.channels.telegram._handler_helpers import (
     _format_error,
     _reply_formatted,
@@ -306,6 +307,9 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
                 # owner reply); the quoted text can relay external content, so scan
                 # slash intents (/task, /model, …) from the OWNER's reply only.
                 intent_text=msg.text if composite else None,
+                message_id=ctx.owner_message_id(msg, user),
+                owner_text=ctx.capture_text(msg),  # quote and code blocks marked
+                replied_text=ctx.reply_target_text(msg),
             )
         finally:
             if progress is not None:
@@ -517,6 +521,8 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
                 thread_id=tid,
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
+                message_id=ctx.owner_message_id(msg, user),
+                replied_text=ctx.reply_target_text(msg),
             )
         finally:
             if progress is not None:
@@ -560,7 +566,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
 
             # Transcription echo — best-effort, after response delivery
             try:
-                await msg.reply_text(f"\U0001f3a4 {text}")
+                await msg.reply_text(f"{TRANSCRIPT_ECHO}{text}")
             except Exception:
                 log.debug("Transcription echo failed for %s", user.id, exc_info=True)
 
@@ -705,6 +711,10 @@ async def _handle_media_inner(
                 thread_id=tid,
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
+                message_id=ctx.owner_message_id(msg, user),
+                replied_text=ctx.reply_target_text(msg),
+                # the caption, not the prompt around it (Genesis's wording)
+                owner_text=ctx.capture_text(msg, caption=True),
             )
         finally:
             if progress is not None:
@@ -1643,9 +1653,10 @@ async def handle_callback_query(
     - ``cli_approve:{request_id}`` — autonomous CLI fallback single-approve;
       resolves the referenced request directly via
       ``AutonomousCliApprovalGate.resolve_request``.  Bypasses ReplyWaiter.
-    - ``guardian:{APPROVE|DENY}`` — a host Guardian gate's button; the Guardian
-      reads it itself while Genesis is down, so here it is answered as not
-      recorded and nothing resolves.
+    - ``guardian:{APPROVE|DENY|READ}:{nonce}`` — a host Guardian gate's
+      button; passed on to the Guardian through the shared folder
+      (``_guardian_relay.py``). The old form without a nonce is answered as
+      not recorded. Nothing resolves here.
     - ``cli_approve_all:{request_id}`` — autonomous CLI fallback batch-
       approve; resolves the triggering request first (for correct message
       edit) then calls ``approve_all_pending`` to clear every remaining
@@ -1669,21 +1680,13 @@ async def handle_callback_query(
             log.debug("Failed to answer unauthorized callback query", exc_info=True)
         return
 
-    # A Guardian gate's button (guardian/alert/telegram.py). The Guardian reads
-    # its own taps only while Genesis is down and never removes them from the
-    # queue, so this bot can see one the Guardian already acted on (after a
-    # restart) or one nothing read (Genesis was up). Say which can be true
-    # rather than dismiss it as if this bot had recorded it.
+    # A Guardian gate's button (guardian/alert/telegram.py). While this bot
+    # reads Telegram the Guardian cannot, so the tap is passed on to it through
+    # the shared folder (_guardian_relay.py).
     if (query.data or "").startswith("guardian:"):
-        try:
-            await query.answer(
-                "Genesis is up, so it did not record this. If Genesis was down when "
-                "you tapped, the Guardian may already have read it.",
-                show_alert=True,
-            )
-        except Exception:
-            log.debug("Failed to answer a Guardian gate tap", exc_info=True)
-        log.info("Guardian gate tap reached the main bot (not acted on here): %s", query.data)
+        from genesis.channels.telegram._guardian_relay import handle_guardian_tap
+
+        await handle_guardian_tap(ctx, update, query)
         return
 
     # Dismiss spinner — purely cosmetic.  Stale callbacks (>30s old, common

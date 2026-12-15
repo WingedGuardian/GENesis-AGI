@@ -35,6 +35,8 @@ def parser():
                 command.add_argument("--spending-approval", type=Path, required=True)
             if name == "screen-report":
                 command.add_argument("--expense-attachments", type=Path)
+                # The saved result a later continuation names as its interrupted screen report.
+                command.add_argument("--record", type=Path)
         else:
             command.add_argument("--alias", required=name != "check")
         if name in ("run", "report"):
@@ -203,8 +205,34 @@ async def _run(args, *, study_inputs=()):
                       {a: v.state for a, v in views.items()}, financial)
 
 
+def _write_record(path, plan_path, plan_bytes, report, exit_code):
+    from genesis.util.atomic import atomic_write_text
+
+    from .evidence import canonical, load_json
+    from .screen_interrupted import record
+
+    if "closure" not in report:
+        return "not_a_screen_report"
+    if plan_bytes is None:
+        return "plan_unreadable"
+    try:
+        # The record names the plan by digest, so it must be the plan the report read.
+        if plan_path.read_bytes() != plan_bytes:
+            return "plan_changed"
+        # A later plan pins the record by hash, so never replace an existing file.
+        atomic_write_text(path, canonical(record(load_json(plan_bytes), report, exit_code)).decode(),
+                          overwrite=False)
+    except (OSError, ValueError, KeyError, TypeError):
+        return "not_written"
+    return "written"
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    plan_bytes = None
+    if getattr(args, "record", None) is not None:
+        with contextlib.suppress(OSError):
+            plan_bytes = args.screen_plan.read_bytes()
     previous = os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP")
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     try:
@@ -222,8 +250,11 @@ def main(argv=None):
             os.environ.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
         else:
             os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = previous
+    exit_code = {"pass": 0, "fail": 1}.get(result["status"], 2)
+    if getattr(args, "record", None) is not None:
+        result = {**result, "record": _write_record(args.record, args.screen_plan, plan_bytes, result, exit_code)}
     print(json.dumps(result, sort_keys=True, allow_nan=False))
-    return {"pass": 0, "fail": 1}.get(result["status"], 2)
+    return exit_code
 
 
 if __name__ == "__main__":

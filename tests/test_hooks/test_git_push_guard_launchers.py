@@ -199,6 +199,37 @@ def test_a_typed_gated_operation_keeps_its_own_gate(command, tmp_path):
     assert _MARK not in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize("dispatched", [False, True], ids=["foreground", "dispatched"])
+@pytest.mark.parametrize("command", [
+    pytest.param("git send-pack fixture refs/heads/fixture", id="direct"),
+    "git http-push fixture refs/heads/fixture",
+    "/usr/lib/git-core/git-send-pack fixture refs/heads/fixture",
+    "git -C elsewhere send-pack fixture refs/heads/fixture",
+    "flock fixture.lock git http-push fixture refs/heads/fixture",
+    "git send-pack --help extra",
+])
+def test_low_level_publish_requires_git_push(command, dispatched, tmp_path):
+    result = _run(command, dispatched=dispatched, cwd=tmp_path)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert "Use `git push` so the publishing guard can check it." in result.stderr
+
+
+@pytest.mark.parametrize("dispatched", [False, True], ids=["foreground", "dispatched"])
+@pytest.mark.parametrize("command", [
+    "git send-pack --help",
+    "git -C elsewhere send-pack -h",
+    "git http-push --help",
+    "/usr/lib/git-core/git-send-pack --help",
+    "git ls-remote",
+    "git fetch-pack",
+    "printf '%s' 'git send-pack'",
+])
+def test_help_and_read_only_git_keep_their_decision(command, dispatched, tmp_path):
+    result = _run(command, dispatched=dispatched, cwd=tmp_path)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not result.stdout, result.stdout
+
+
 def test_the_gated_phrase_scan_is_linear_in_option_words():
     """An option's separate value never starts with `-`, so each word reads one
     way only, and the option run is capped. Without the first, `git -a -a … x`

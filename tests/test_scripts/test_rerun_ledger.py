@@ -117,6 +117,11 @@ def test_a_serial_run_accounts_for_every_outcome(tmp_path):
         "judged_by": "ids",
         "rerun_passed": [],
         "rerun_failed": [],
+        # #5030: the CI shard check reads every id that reached an outcome.
+        "final_ids": [
+            f"test_outcomes.py::{name}"
+            for name in ("test_fail", "test_pass", "test_setup_error", "test_skip", "test_xfail")
+        ],
     }
 
 
@@ -172,9 +177,9 @@ def _workflow_retry_tokens() -> list[str]:
 
     import yaml
 
-    steps = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())["jobs"]["test"][
-        "steps"
-    ]
+    steps = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())["jobs"][
+        "test-shard"
+    ]["steps"]
     run = next(s for s in steps if s.get("name") == "Run tests")["run"]
     return [t for t in shlex.split(run, comments=True) if "reruns" in t]
 
