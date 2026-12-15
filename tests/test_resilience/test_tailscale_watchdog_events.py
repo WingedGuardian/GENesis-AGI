@@ -25,7 +25,7 @@ from genesis.resilience.tailscale_watchdog_events import (
     SOURCE,
     record_new_events,
 )
-from tests._mono_clock_shim import mono_offset_env
+from tests._mono_clock_shim import OFFSET_S, mono_offset_env
 
 # Real awareness ticks here: keep their git-health and bundle steps off the live install.
 pytestmark = pytest.mark.usefixtures("quiet_live_tick")
@@ -642,7 +642,8 @@ async def test_the_real_helpers_file_becomes_the_right_rows(db, tmp_path, env, e
     await record_new_events(
         db,
         state_file=state,
-        now_mono=time.monotonic(),
+        # The helper's clock reads OFFSET_S ahead, so its state is read on that clock.
+        now_mono=time.monotonic() + OFFSET_S,
         boot_id=BOOT,
         timer_state=_timer_enabled_active,
     )
