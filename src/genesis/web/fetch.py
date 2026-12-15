@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 import httpx
 
@@ -10,6 +11,77 @@ from genesis.security import ContentSanitizer, ContentSource
 from genesis.web.types import FetchResult
 
 logger = logging.getLogger(__name__)
+
+_UNAMBIGUOUS_CHALLENGE_MARKERS = (
+    "cf-chl",
+    "verify you are human",
+    "enable javascript and cookies",
+)
+# Phrases a legitimate long page can quote when discussing a block page, so
+# they only count on their own on a short page (see below).
+_AMBIGUOUS_CHALLENGE_MARKERS = (
+    "just a moment",
+    "attention required",
+)
+_WEAK_CHALLENGE_MARKERS = ("captcha", "cloudflare", "challenge")
+# Interstitial chrome that accompanies an ambiguous phrase on a real
+# challenge page but not in a prose quotation of it. Generic words such as
+# "cloudflare" alone are deliberately absent: an article about Cloudflare
+# quoting "just a moment" carries both, yet is real content.
+_SECOND_SIGNAL_MARKERS = _UNAMBIGUOUS_CHALLENGE_MARKERS + (
+    "checking your browser",
+    "site connection is secure",
+    "cf-ray",
+    "ray id",
+    "turnstile",
+    "enable javascript",
+    "please enable cookies",
+)
+# Linear-time tag matcher: stopping before another `<` avoids quadratic
+# backtracking on long runs of unterminated opening brackets.
+_TAG_RE = re.compile(r"<[^<>]*>")
+
+
+def _markup_ratio(text: str) -> float:
+    """Fraction of ``text`` inside ``<...>`` tags (0 for non-HTML text)."""
+    if not text:
+        return 0.0
+    tagged = sum(len(m.group(0)) for m in _TAG_RE.finditer(text))
+    return tagged / len(text)
+
+
+def is_challenge_response(text: str, status_code: int) -> bool:
+    """Detect anti-bot challenge responses that need JS rendering.
+
+    A block status (403/429/503) is a challenge on its own. Unambiguous
+    markers ("cf-chl", "verify you are human", "enable javascript and
+    cookies", ...) count at any body length, so a 200-status interstitial
+    longer than 500 chars still escalates. Weak words ("captcha",
+    "cloudflare", "challenge") only count on short pages, so a legitimate
+    long page that merely mentions "captcha" is not a challenge.
+
+    "just a moment" and "attention required" are ambiguous: a long page can
+    quote them while discussing a block page. On a long page they therefore
+    need a second signal — another interstitial marker, or raw-HTML markup
+    making up a fifth of the text (a challenge page fetched unrendered) —
+    while on a short page the phrase essentially is the page and counts.
+    """
+    if status_code in (403, 429, 503):
+        return True
+    if not text:
+        return False
+    lower = text.lower()
+    if any(m in lower for m in _UNAMBIGUOUS_CHALLENGE_MARKERS):
+        return True
+    if any(m in lower for m in _AMBIGUOUS_CHALLENGE_MARKERS):
+        if len(text) < 500:
+            return True
+        if any(m in lower for m in _SECOND_SIGNAL_MARKERS):
+            return True
+        return _markup_ratio(text) >= 0.2
+    if len(text) < 500:
+        return any(m in lower for m in _WEAK_CHALLENGE_MARKERS)
+    return False
 
 _DEFAULT_MAX_CHARS = 50_000  # ~12k tokens
 _DEFAULT_TIMEOUT = 20.0
@@ -116,6 +188,10 @@ class WebFetcher:
             )
 
         total_chars = len(text)
+        # Classify challenge status on the full extracted text before max_chars
+        # truncation so a small max_chars window cannot trigger short-page
+        # heuristics on a clean long document.
+        soft_block = is_challenge_response(text, status_code)
         truncated = total_chars > limit
         if truncated:
             text = text[:limit]
@@ -126,7 +202,7 @@ class WebFetcher:
         return FetchResult(
             url=url, text=text, title=title,
             status_code=status_code, truncated=truncated, client=actual_client,
-            total_chars=total_chars,
+            total_chars=total_chars, soft_block=soft_block,
         )
 
     async def _fetch_scrapling(self, url: str) -> tuple[str, int, str, str | None]:

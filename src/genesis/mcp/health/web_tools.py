@@ -60,36 +60,16 @@ def _get_searcher():
     return _searcher
 
 
-_UNAMBIGUOUS_CHALLENGE_MARKERS = (
-    "cf-chl",
-    "verify you are human",
-    "enable javascript and cookies",
-)
-# Phrases a legitimate long page can quote when discussing a block page, so
-# they only count on their own on a short page (see below).
-_AMBIGUOUS_CHALLENGE_MARKERS = (
-    "just a moment",
-    "attention required",
-)
-_WEAK_CHALLENGE_MARKERS = ("captcha", "cloudflare", "challenge")
-# Interstitial chrome that accompanies an ambiguous phrase on a real
-# challenge page but not in a prose quotation of it. Generic words such as
-# "cloudflare" alone are deliberately absent: an article about Cloudflare
-# quoting "just a moment" carries both, yet is real content.
-_SECOND_SIGNAL_MARKERS = _UNAMBIGUOUS_CHALLENGE_MARKERS + (
-    "checking your browser",
-    "site connection is secure",
-    "cf-ray",
-    "ray id",
-    "turnstile",
-    "enable javascript",
-    "please enable cookies",
+from genesis.web.fetch import (
+    _AMBIGUOUS_CHALLENGE_MARKERS,
+    _SECOND_SIGNAL_MARKERS,
+    _TAG_RE,
+    _UNAMBIGUOUS_CHALLENGE_MARKERS,
+    _WEAK_CHALLENGE_MARKERS,
+    _markup_ratio,
+    is_challenge_response as _is_challenge_response,
 )
 
-
-# Linear-time tag matcher: stopping before another `<` avoids quadratic
-# backtracking on long runs of unterminated opening brackets.
-_TAG_RE = re.compile(r"<[^<>]*>")
 _WRAPPED_WEB_FETCH_RE = re.compile(
     r'\A<external-content source="web_fetch"[^<>]* id="([0-9a-f]+)"[^<>]*>\n(.*)\n</external-content id="\1">\Z',
     re.DOTALL,
@@ -108,48 +88,6 @@ def _unwrap_web_fetch_boundary(text: str) -> tuple[str, bool]:
     if match is None:
         return text, False
     return match.group(2), True
-
-
-def _markup_ratio(text: str) -> float:
-    """Fraction of ``text`` inside ``<...>`` tags (0 for non-HTML text)."""
-    if not text:
-        return 0.0
-    tagged = sum(len(m.group(0)) for m in _TAG_RE.finditer(text))
-    return tagged / len(text)
-
-
-def _is_challenge_response(text: str, status_code: int) -> bool:
-    """Detect anti-bot challenge responses that need JS rendering.
-
-    A block status (403/429/503) is a challenge on its own. Unambiguous
-    markers ("cf-chl", "verify you are human", "enable javascript and
-    cookies", ...) count at any body length, so a 200-status interstitial
-    longer than 500 chars still escalates. Weak words ("captcha",
-    "cloudflare", "challenge") only count on short pages, so a legitimate
-    long page that merely mentions "captcha" is not a challenge.
-
-    "just a moment" and "attention required" are ambiguous: a long page can
-    quote them while discussing a block page. On a long page they therefore
-    need a second signal — another interstitial marker, or raw-HTML markup
-    making up a fifth of the text (a challenge page fetched unrendered) —
-    while on a short page the phrase essentially is the page and counts.
-    """
-    if status_code in (403, 429, 503):
-        return True
-    if not text:
-        return False
-    lower = text.lower()
-    if any(m in lower for m in _UNAMBIGUOUS_CHALLENGE_MARKERS):
-        return True
-    if any(m in lower for m in _AMBIGUOUS_CHALLENGE_MARKERS):
-        if len(text) < 500:
-            return True
-        if any(m in lower for m in _SECOND_SIGNAL_MARKERS):
-            return True
-        return _markup_ratio(text) >= 0.2
-    if len(text) < 500:
-        return any(m in lower for m in _WEAK_CHALLENGE_MARKERS)
-    return False
 
 
 def _is_block_result(result: dict) -> bool:
@@ -193,6 +131,9 @@ def _is_block_fetch_result(result) -> bool:
     status_code = result.status_code
     if status_code in (403, 429, 503):
         return True
+    soft_block = getattr(result, "soft_block", None)
+    if isinstance(soft_block, bool):
+        return soft_block
     text, _was_wrapped = _unwrap_web_fetch_boundary(result.text or "")
     return _is_challenge_response(text, status_code if isinstance(status_code, int) else 200)
 

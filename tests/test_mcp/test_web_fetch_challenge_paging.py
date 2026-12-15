@@ -460,3 +460,40 @@ class TestCodexReviewRegressions:
             assert mid["truncated"] is True
             assert mid["total_chars"] == 1000
 
+    @pytest.mark.asyncio
+    async def test_webfetcher_classifies_full_text_before_max_chars_truncation(self):
+        """A clean long page mentioning 'just a moment' early in the body must
+        stay clean when WebFetcher truncates to max_chars=100."""
+        from unittest.mock import MagicMock
+
+        from genesis.web.fetch import WebFetcher
+
+        fetcher = WebFetcher(max_chars=50_000)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = LONG_QUOTED_JUST_A_MOMENT
+        resp.headers = {"content-type": "text/plain"}
+        resp.raise_for_status = MagicMock()
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(return_value=resp)
+        fetcher._client = mock_client
+
+        with (
+            patch("genesis.web.fetch._HAS_SCRAPLING", False),
+            patch("genesis.mcp.health.web_tools._get_fetcher", return_value=fetcher),
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", new=AsyncMock(return_value=None)),
+            patch("genesis.mcp.health.web_tools._try_ladder_fetch", new=AsyncMock()) as ladder_mock,
+            patch("genesis.mcp.health.web_tools._try_crawl4ai", new=AsyncMock()) as crawl_mock,
+        ):
+            out_httpx = await _impl_web_fetch("https://example.com", "httpx", max_chars=100)
+            assert out_httpx["error"] is None
+            assert out_httpx.get("soft_block") is None
+            assert out_httpx["total_chars"] == len(LONG_QUOTED_JUST_A_MOMENT)
+            assert out_httpx["truncated"] is True
+
+            out_auto = await _impl_web_fetch("https://example.com", "auto", max_chars=100)
+            assert out_auto["error"] is None
+            assert out_auto.get("soft_block") is None
+            assert ladder_mock.await_count == 0
+            assert crawl_mock.await_count == 0
+

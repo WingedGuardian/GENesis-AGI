@@ -48,3 +48,6 @@ class FetchResult:
     client: str = ""
     # Full length of the fetched text, before any max_chars truncation.
     total_chars: int | None = None
+    # Anti-bot challenge classification computed on the full extracted text
+    # before max_chars truncation (None when not classified by the fetcher).
+    soft_block: bool | None = None
