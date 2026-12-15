@@ -157,6 +157,36 @@ def test_an_unregistered_ignore_is_a_violation(tmp_path: Path) -> None:
     assert_violation(run(root), "CVE-2099-0001", "CI_EXEMPTIONS")
 
 
+def test_an_unregistered_inline_ignore_on_pip_audit_line_is_a_violation() -> None:
+    """An extra --ignore-vuln (space or '=' form) on the pip-audit line itself
+    must be collected and reported as unregistered in CI_EXEMPTIONS."""
+    module = _script_module()
+    base_ci = CI.read_text(encoding="utf-8")
+    assert "pip-audit \\" in base_ci
+
+    space_ci = base_ci.replace(
+        "pip-audit \\",
+        "pip-audit --ignore-vuln CVE-2099-0010 \\",
+        1,
+    )
+    problems_space = module.check_exemptions(space_ci)
+    assert any(
+        "CVE-2099-0010" in problem and "CI_EXEMPTIONS" in problem
+        for problem in problems_space
+    ), problems_space
+
+    eq_ci = base_ci.replace(
+        "pip-audit \\",
+        "pip-audit --ignore-vuln=CVE-2099-0011 \\",
+        1,
+    )
+    problems_eq = module.check_exemptions(eq_ci)
+    assert any(
+        "CVE-2099-0011" in problem and "CI_EXEMPTIONS" in problem
+        for problem in problems_eq
+    ), problems_eq
+
+
 def test_a_registered_ignore_missing_from_ci_is_a_violation(tmp_path: Path) -> None:
     ci_text = CI.read_text(encoding="utf-8").replace(
         "            --ignore-vuln CVE-2025-69872 \\\n", ""

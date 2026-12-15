@@ -192,16 +192,21 @@ def check_sources(root: Path) -> list[str]:
     return problems
 
 
-# One flag per line, as the pip-audit invocation writes them. Anchoring the
-# whole line keeps prose that merely mentions `--ignore-vuln` out of the set.
+# Collect every `--ignore-vuln <ID>` and `--ignore-vuln=<ID>` on non-comment
+# lines (including inline on the `pip-audit` command line), while keeping
+# `#`-prefixed comments and prose out of the set.
 _IGNORE_VULN = re.compile(
-    r"^\s*--ignore-vuln\s+([A-Za-z0-9][A-Za-z0-9._-]*)\s*\\?\s*$", re.MULTILINE
+    r"--ignore-vuln(?:=|\s+)([A-Za-z0-9][A-Za-z0-9._-]*)"
 )
 
 
 def check_exemptions(ci_text: str) -> list[str]:
     """ci.yml's ignore list and the registry here must name the same IDs."""
-    found = set(_IGNORE_VULN.findall(ci_text))
+    found: set[str] = set()
+    for line in ci_text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        found.update(_IGNORE_VULN.findall(line))
     problems: list[str] = []
     for advisory in sorted(found - CI_EXEMPTIONS.keys()):
         problems.append(
