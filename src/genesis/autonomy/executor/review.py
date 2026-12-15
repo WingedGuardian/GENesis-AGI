@@ -373,23 +373,25 @@ class TaskReviewer:
         # A response with no readable verdict is not model unavailability.
         # Retry only that leg, keeping the other review and the deliverable.
         errors = []
-        if fresh_eyes is not None and self._feedback_verdict(fresh_eyes) == "invalid":
+        fresh_verdict = self._feedback_verdict(fresh_eyes)
+        if fresh_verdict == "invalid":
             logger.warning("Fresh-eyes review invalid; retrying once")
             fresh_eyes = await self._llm_review(
                 _CALL_SITE_EXECUTOR_REVIEW, deliverable, requirements,
             )
-            state = self._feedback_verdict(fresh_eyes)
-            logger.info("Fresh-eyes review retry: %s", state)
-            if state in (None, "invalid"):
+            fresh_verdict = self._feedback_verdict(fresh_eyes)
+            logger.info("Fresh-eyes review retry: %s", fresh_verdict)
+            if fresh_verdict in (None, "invalid"):
                 errors.append("Fresh-eyes review remained invalid or unavailable after retry")
-        if adversarial is not None and self._feedback_verdict(adversarial) == "invalid":
+        adversarial_verdict = self._feedback_verdict(adversarial)
+        if adversarial_verdict == "invalid":
             logger.warning("Adversarial review invalid; retrying once")
             adversarial = await self._tool_capable_review(
                 deliverable, requirements, worktree_path=worktree_path,
             )
-            state = self._feedback_verdict(adversarial)
-            logger.info("Adversarial review retry: %s", state)
-            if state in (None, "invalid"):
+            adversarial_verdict = self._feedback_verdict(adversarial)
+            logger.info("Adversarial review retry: %s", adversarial_verdict)
+            if adversarial_verdict in (None, "invalid"):
                 errors.append("Adversarial review remained invalid or unavailable after retry")
         if errors:
             return VerifyResult(
@@ -411,8 +413,9 @@ class TaskReviewer:
                 iteration=iteration,
             )
 
-        # Assess pass/fail from available feedback
-        passed = self._assess_feedback(fresh_eyes, adversarial)
+        # Assess pass/fail from already-parsed verdicts so a near-capacity payload
+        # is not re-decoded at a deeper stack frame after passing validation above.
+        passed = self._assess_verdicts(fresh_verdict, adversarial_verdict)
         return VerifyResult(
             passed=passed,
             fresh_eyes_feedback=fresh_eyes,
@@ -732,15 +735,26 @@ class TaskReviewer:
             return data["verdict"]
         return "invalid"
 
+    @staticmethod
+    def _assess_verdicts(
+        fresh_verdict: str | None,
+        adversarial_verdict: str | None,
+    ) -> bool:
+        """Only explicit pass verdicts or unavailable legs permit delivery."""
+        return all(
+            verdict in (None, "pass")
+            for verdict in (fresh_verdict, adversarial_verdict)
+        )
+
     def _assess_feedback(
         self,
         fresh_eyes: str | None,
         adversarial: str | None,
     ) -> bool:
         """Only explicit pass verdicts or unavailable legs permit delivery."""
-        return all(
-            self._feedback_verdict(feedback) in (None, "pass")
-            for feedback in (fresh_eyes, adversarial)
+        return self._assess_verdicts(
+            self._feedback_verdict(fresh_eyes),
+            self._feedback_verdict(adversarial),
         )
 
     # --- Prompt builders ------------------------------------------------

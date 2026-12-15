@@ -1254,3 +1254,36 @@ async def test_capacity_codex_jsonl_line_after_message_invalidates_it(monkeypatc
     with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
         result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
     assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverable_reuses_parsed_verdicts_without_redecoding(monkeypatch):
+    # A payload near the decoder's recursion ceiling can parse once on the initial
+    # check and raise RecursionError if decoded again at a deeper call frame.
+    # verify_deliverable must reuse the parsed verdicts rather than re-decoding.
+    import json as _json
+
+    real_loads = _json.loads
+    seen_calls = 0
+
+    def fail_on_second_decode(text, *args, **kwargs):
+        nonlocal seen_calls
+        if "near-capacity-pass" in text:
+            seen_calls += 1
+            if seen_calls > 1:
+                raise RecursionError("simulated deeper stack decode failure")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("genesis.autonomy.executor.review.json.loads", fail_on_second_decode)
+    reviewer = TaskReviewer(router=AsyncMock())
+    reviewer._llm_review = AsyncMock(
+        return_value='{"verdict": "pass", "note": "near-capacity-pass"}'
+    )
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict": "pass"}')
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is True
+    assert result.review_error is None
+    assert seen_calls == 1
+
