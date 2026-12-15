@@ -209,6 +209,20 @@ def test_an_unparseable_slug_is_unknown(monkeypatch, slug):
     assert repo_scope.classify_slug(slug) == "unknown"
 
 
+def test_own_repos_lists_the_declaration(tmp_path):
+    _config(
+        tmp_path,
+        "github:\n  user: Owner\n  public_repo: Project\n  private_repo: Fork\n"
+        "  companion_repos: [Owner/Voice.git, backups]\n",
+    )
+    assert repo_scope.own_repos() == (
+        frozenset({"owner/fork", "owner/voice"}),
+        frozenset({"backups"}),
+    )
+    _config(tmp_path, "github:\n  user: Owner\n  public_repo: Project\n  companion_repos: x\n")
+    assert repo_scope.own_repos() is None
+
+
 def test_public_name_reports_determinability(monkeypatch, tmp_path):
     _seams(monkeypatch)
     assert repo_scope.public_name() == "project"

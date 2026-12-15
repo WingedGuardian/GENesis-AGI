@@ -42,9 +42,8 @@ github:
   # main is allowed with `# other-repo-main`. "owner/repo" matches exactly; a bare
   # "repo" matches that name under any owner. A malformed entry makes every
   # repository unclassifiable, which keeps the gates as strict as before.
-  # companion_repos:
-  #   - YOUR_GITHUB_USER/your-voice-repo
-  #   - your-backups-repo
+  # Example: companion_repos: [YOUR_GITHUB_USER/your-voice-repo, your-backups-repo]
+  # companion_repos: []
 
 # Approval prompts you have chosen to turn off on THIS install.
 #

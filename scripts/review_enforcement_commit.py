@@ -2400,12 +2400,12 @@ def main() -> None:
             if scope == "other" and has_trailing_override(seg.raw, _OTHER_REPO_MAIN):
                 print(
                     f"NOTE: `# {_OTHER_REPO_MAIN}` honored — not a Genesis repository, so "
-                    "a commit on main is allowed. Recorded.",
+                    "a commit on main is allowed.",
                     file=sys.stderr,
                 )
                 _ADVISORIES.append(
                     f"`# {_OTHER_REPO_MAIN}` honored: this repository is not a Genesis "
-                    "repository, so the commit on main is allowed (recorded). The review "
+                    "repository, so the commit on main is allowed. The review "
                     "and depth rules still apply."
                 )
                 _OTHER_REPO_MAIN_SESSION.append(payload.get("session_id"))

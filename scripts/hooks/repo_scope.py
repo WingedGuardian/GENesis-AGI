@@ -162,6 +162,17 @@ def public_name() -> str | None:
     return scope.public_name if scope else None
 
 
+def own_repos() -> tuple[frozenset[str], frozenset[str]] | None:
+    """The declared own repositories, lower-cased, as ``(exact owner/repo slugs,
+    bare repo names)``: the private fork and exact companions, then companions
+    matched by name under any owner. Kept apart so no caller tests a slug against a
+    bare name; for "is this repository own?" use ``classify_slug(...) == "own"``.
+    None when the declaration cannot be read, as for ``classify_slug``'s
+    ``unknown``."""
+    scope = _load()
+    return (scope.own_slugs, scope.own_names) if scope else None
+
+
 def _classify(slug: str | None, scope: _Scope) -> str:
     if slug is None:
         return UNKNOWN
