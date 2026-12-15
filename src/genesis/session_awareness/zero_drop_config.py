@@ -162,3 +162,22 @@ def knob_int(cfg: dict[str, Any], key: str) -> int:
 def alert_priority(cfg: dict[str, Any]) -> str:
     value = cfg.get("alert_priority")
     return value if value in _PRIORITIES else str(DEFAULTS["alert_priority"])
+
+
+def _worktree_budget_s(cfg: dict) -> float:
+    """Wall-clock ceiling for the worktree leg, DERIVED from the debounce.
+
+    The per-call timeout bounds ONE status call; nothing bounded how many could
+    hang. With ~161 worktrees at 30s each, a stalled mount turns a 12-second
+    sweep into an 80-minute one — and the exclusive `detector.lock` is held for
+    the whole of it, so every session boundary and the daily hygiene floor get
+    `lock_busy` and exit. That is an indefinite silent outage of the subsystem,
+    indistinguishable from ordinary debounce.
+
+    So the budget comes from the debounce interval rather than a chosen number:
+    a sweep must finish well inside its own window, or sweeps serialize and
+    starve each other. A quarter of the interval is 15 minutes at the default,
+    which is ~70x the MEASURED 12.3s over 161 worktrees — it cannot cut a
+    healthy sweep, and it bounds a sick one to a fraction of its window.
+    """
+    return knob_int(cfg, "min_interval_minutes") * 60 / 4
