@@ -470,6 +470,17 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.warning("Knowledge upload recovery failed", exc_info=True)
 
+        # Configuration topics (topic spec D-4): reconciled on every start, in the
+        # background so a slow read never delays boot; the step opens its own
+        # connection, logs and never raises.
+        try:
+            from genesis.runtime.init.topics import reconcile_config_topics
+            from genesis.util.tasks import tracked_task
+
+            tracked_task(reconcile_config_topics(), name="config_topics")
+        except Exception:
+            logger.warning("Configuration-topic kick failed", exc_info=True)
+
         if _full:
             await self._run_init_step_async("pipeline", self._init_pipeline)
 

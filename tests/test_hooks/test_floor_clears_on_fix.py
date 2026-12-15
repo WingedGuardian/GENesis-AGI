@@ -795,7 +795,7 @@ class TestSigil:
         )
         assert block and "dispatched" in msg
         assert used == set()
-        assert "was refused in a dispatched session" in capsys.readouterr().err
+        assert "was refused (no owner is present in this session" in capsys.readouterr().err
 
     @pytest.mark.parametrize(
         ("command", "ids", "bad"),

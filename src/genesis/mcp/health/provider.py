@@ -24,7 +24,8 @@ async def provider_activity(provider: str = "") -> dict | list[dict]:
     # freshly constructed per subprocess, so the first call returns [] and later
     # ones show only traffic that happened inside that subprocess — reporting a
     # healthy-looking void to a client asking about SYSTEM-WIDE provider health.
-    # The DB fallback exists for exactly this and was simply never called here.
+    # The DB fallback is now always invoked so stored providers are never hidden
+    # by local RAM activity, and the window is consistent between RAM and DB paths.
     rows = await _activity_tracker.summary_with_db_fallback()
     if not provider:
         return rows

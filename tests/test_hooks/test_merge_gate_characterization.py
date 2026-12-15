@@ -37,6 +37,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_pr_files(monkeypatch):
     """Hermetic default for the hook-surface override gate's changed-files read:
     without this, force-path tests hit a LIVE `gh api pulls/N/files` call —
@@ -139,7 +148,7 @@ def _scheduled_marker(
     ``login == <repo owner>`` OR ``author_association == "OWNER"``. The repo owner here is
     ``owner`` (``REPO = "owner/repo"``), so the default satisfies BOTH arms."""
     markers = "\n".join(f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in kinds)
-    body = "Scheduled review complete.\n" + markers
+    body = "Scheduled review complete.\nVERDICT: PASS\n" + markers
     return json.dumps({"login": login, "author_association": author_association, "body": body})
 
 
@@ -1862,6 +1871,83 @@ def test_substitute_review_is_refused_in_a_dispatched_session(monkeypatch, capsy
     assert "dispatched session" in captured.err
 
 
+_OWNER_ONLY = (
+    "# ci-override",
+    "# stale-review-override",
+    "# review-override",
+    "# scheduled-review-override",
+    "# substitute-review",
+    "# rework-override",
+    "# floor-accept=4242",
+)
+
+
+@pytest.mark.parametrize("trailer", _OWNER_ONLY)
+def test_every_owner_only_sigil_is_refused_with_no_owner_present(monkeypatch, capsys, trailer):
+    """Each of these records the owner's yes for one PR. A dispatched session has
+    nobody who could have given it, and a merge cannot be undone."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
+    rc = _run(monkeypatch, _merge_cmd(trailer=trailer), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 2, f"{trailer} merged in a session with no owner present"
+    assert not _asked(captured.out)
+    assert f"'{trailer.split('=')[0]}'" in captured.err
+    assert "no owner is present in this session" in captured.err
+
+
+def test_an_owner_attended_conversation_may_use_an_owner_only_sigil(monkeypatch, capsys):
+    """A channel conversation carries the dispatched marker AND the supervised one:
+    the owner is present, so the yes recorded by the sigil can be real (owner
+    ruling 2026-12-12)."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.setenv("GENESIS_SESSION_SUPERVISED", "1")
+    rc = _run(monkeypatch, _merge_cmd(trailer="# substitute-review"), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "stands in for Codex" in captured.err
+
+
+def test_a_detached_slot_builder_is_refused_an_owner_only_sigil(monkeypatch, capsys):
+    """The slot door's detached builder carries GENESIS_BUILDER_KEY and no
+    GENESIS_CC_SESSION (it must still push its PR); nobody attends it."""
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "b-123")
+    rc = _run(monkeypatch, _merge_cmd(trailer="# stale-review-override"), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 2, "a detached builder used an override nobody approved"
+    assert "'# stale-review-override'" in captured.err
+
+
+def test_a_refused_owner_only_sigil_is_logged_blocked_and_dispatched(
+    monkeypatch, capsys, tmp_path
+):
+    """The attempt itself is the signal the override log exists to keep."""
+    log_dir = tmp_path / "overrides"
+    monkeypatch.setenv("GENESIS_MERGE_OVERRIDE_DIR", str(log_dir))
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
+    rc = _run(monkeypatch, _merge_cmd(trailer="# ci-override"), reviews=_devin_at())
+    assert rc == 2
+    rows = [
+        json.loads(line)
+        for f in sorted(log_dir.iterdir())
+        for line in f.read_text().splitlines()
+        if line.strip()
+    ]
+    assert [(r["sigil"], r["outcome"], r["session"]) for r in rows] == [
+        ("ci-override", "blocked", "dispatched")
+    ]
+
+
+def test_a_plain_merge_in_a_dispatched_session_is_not_refused_by_this_rule(monkeypatch, capsys):
+    """The refusal is about the sigil, never the merge: with no sigil the gates
+    decide as before."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
+    assert "no owner is present in this session" not in capsys.readouterr().err
+
+
 def test_substitute_review_without_a_review_at_head_still_blocks(monkeypatch, capsys):
     rc = _run(
         monkeypatch,
@@ -1890,7 +1976,7 @@ def test_without_the_sigil_a_substitute_review_changes_nothing(monkeypatch, caps
     rc = _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
     captured = capsys.readouterr()
     assert rc == 2, "a Devin review at head satisfied freshness with no sigil and no ask"
-    assert "substitute-review" in captured.err  # the block names the route
+    assert "substitute-review approval" in captured.err  # the block names the route
 
 
 def test_stale_review_override_wins_over_substitute(monkeypatch, capsys):

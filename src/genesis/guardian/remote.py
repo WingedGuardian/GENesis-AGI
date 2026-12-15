@@ -225,6 +225,12 @@ class GuardianRemote:
             except json.JSONDecodeError:
                 logger.warning("Guardian reset-state returned non-JSON: %s", output[:200])
                 return {"ok": True, "raw": output[:200]}
+        try:
+            refusal = json.loads(output)
+        except json.JSONDecodeError:
+            refusal = None
+        if isinstance(refusal, dict) and refusal.get("ok") is False:
+            return refusal
         logger.error("Guardian reset-state failed: %s", output[:200])
         return {"ok": False, "error": output[:200]}
 

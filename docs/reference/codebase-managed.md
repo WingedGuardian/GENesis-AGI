@@ -182,10 +182,14 @@ No alternate executable or uncapped execution path is provided by the launcher.
 
 ## Configure
 
-Run from the primary Genesis checkout, using the accepted v0.11.0 Linux x86_64
-portable binary from the [upstream release](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0).
-Other builds/platforms require native acceptance and a reviewed release record
-before use; currently only that release is qualified.
+Run from the primary Genesis checkout, using an accepted Linux x86_64 portable
+binary: [v0.11.0](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0)
+or [v0.12.1](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.12.1).
+v0.12.1 indexes with the discovery limits in its record (21,200 files, 300 MiB of
+source, about four times a measured eligible corpus); the provider enforces them.
+In qualification a repository over either limit was refused at discovery, its
+serving index was kept and the request stayed pending. Other builds/platforms require native
+acceptance and a reviewed release record before use.
 The binary must be a regular executable file, rather than a symlink.
 
 ```bash
@@ -1044,6 +1048,22 @@ once that has lasted 2 hours, counted from its first still-unresolved attempt
 (time spent waiting for an idle host does not count; a consumed or failed
 attempt resets it). The alert is per request, and the alert queue's 24-hour
 dedup repeats it daily while the condition lasts.
+When a claim is refused because the provider holds a recorded safety hold (the
+claim's own predicate, which `status-recovery` reports as
+`recorded_provider_hold`), the runner also queues a health alert right away,
+keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
+repeated daily by the same dedup. It names `status-recovery` and the supervised
+recovery verbs, and says that an `unbound` possible writer, which `request-retry`
+refuses, cannot be cleared that way and needs investigation first. It repeats
+while a retry grant is open but not yet claimed
+(`status-recovery` shows the grant), pauses while no request is pending (a
+claimed trial removes it), and stops for good once `accept-retry` accepts the
+hold. Only the provider hold alerts: a claim refused for a control obligation,
+which the queue reconciles itself, logs the line above without an alert (#2798
+tracks a broader queue health check). A request refused for another reason (in
+flight, no longer pending) does not alert, nor does a held request while CBM is disabled or the
+host is not idle (the runner skips those before claiming). A hold check that
+fails logs `hold state unavailable` and the tick continues.
 
 Provider safety persists across ordinary enqueue and commit generations. The
 reader recognizes coverage only from the exact selected trial's clean terminal,
