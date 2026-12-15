@@ -38,8 +38,8 @@ The image installs test tools under `.github/test-tools/requirements.txt`, the
 same constraints CI uses; changes to those pins trigger fresh qualification.
 Changes to the main CI workflow, this reference or the owned-process cleanup helper
 also trigger qualification. Ordinary CI skips
-the fifteen contained-only compatibility cases; its skip ceiling includes those
-measured identities. The contained workflow requires every native case to run.
+the fifteen contained-only compatibility cases; they are part of main's skip set,
+so the skip floor (`scripts/ci/skip_floor.py`) sees them on both sides. The contained workflow requires every native case to run.
 It first runs the pure driver tests to exercise shared fixture setup and its
 Python dependencies without starting a native executable.
 Before execution, collection freezes the case census, source inventory (including
@@ -87,12 +87,10 @@ reader accepts the other's population. The shared deterministic provider gains
 an optional request-index action plan. Append and index selection share one lock,
 so concurrent requests receive the action for their own recorded index; existing one-action callers keep their
 original behavior and retain the parent qualification workflow.
-Ordinary CI discovers and skips the 17 opt-in cases; any skip-ceiling adjustment
-must use the actual CI JUnit measurement rather than a developer-host count.
-Measured 2026-11-14 against main (run 43648630801, test job): 591 skipped of
-73,336 collected, including these 17, under the existing ceiling of 607, so no
-ceiling change is needed. Re-measure if the ceiling check ever fails on this
-population.
+Ordinary CI discovers and skips the 17 opt-in cases. Measured 2026-11-14 against
+main (run 43648630801, test job): 591 skipped of 73,336 collected, including these
+17. They are in main's skip set, so the skip floor (#5025) sees them on both sides;
+a new opt-in case is explained by its own file being in the change.
 
 The zero-argument fake `record` tool can append only to its owned scratch sink.
 It sends a required boolean form through the typed MCP SDK `send_request` API,

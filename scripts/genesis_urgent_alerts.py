@@ -328,7 +328,10 @@ def _emit_charter_tag(session_id: str) -> None:
         finally:
             conn.close()
         mission, origin, compactions = row[0], row[1], row[2] or 0
-        label = (mission or "").strip()
+        # One line, like the ledger rows below: any session may write a
+        # foreground session's mission, and a kept newline would print a line
+        # of its own that reads as Genesis's.
+        label = " ".join((mission or "").split())
         first_line = next((ln for ln in (origin or "").strip().splitlines() if ln.strip()), "")
         if not label and not first_line:
             # A STUB row: the PreCompact hook creates the row and fills the

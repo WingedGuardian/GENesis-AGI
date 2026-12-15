@@ -47,10 +47,13 @@ def _fts_row(mid: str, rank: float, *, origin_class: str | None) -> dict:
 def _build_retriever() -> HybridRetriever:
     embed_provider = MagicMock()
     embed_provider.embed = AsyncMock(return_value=[0.1] * 1024)
+    # The recall privacy check reads held reference values; none are stored.
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
+    db.execute_fetchall = AsyncMock(return_value=[])
     return HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
-        db=MagicMock(spec_set=["execute", "commit"]),
+        db=db,
     )
 
 

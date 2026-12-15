@@ -256,7 +256,7 @@ def _scheduled_marker(head=HEAD):
         f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in ("code-review", "leaks")
     )
     return json.dumps(
-        {"login": "owner", "author_association": "OWNER", "body": "Review done.\n" + markers}
+        {"login": "owner", "author_association": "OWNER", "body": "Review done.\nVERDICT: PASS\n" + markers}
     )
 
 
@@ -828,6 +828,32 @@ def test_a_pr_body_line_that_only_resembles_a_receipt_key_composes(line):
 def test_a_case_or_spacing_variant_of_a_receipt_key_is_refused(line):
     """Architect S1 (MEASURED): git's trailer readers match keys in any case, so a
     variant spelling in the PR body could still pose as the receipt."""
+    with pytest.raises(ValueError, match="trailer key only the gate writes"):
+        gh_merge.compose_squash_body(BODY + "\n" + line, HEAD, [])
+
+
+def test_the_cli_stand_in_evidence_key_round_trips():
+    """#5028: the CLI stand-in's file hash rides its own key, in the closed grammar,
+    so the strip and the retry match accept it and a free-text value never lands."""
+    receipt = gh_merge.compose_receipt(
+        {
+            "Gate-verdict": "OVERRIDDEN",
+            "Gate-stand-in": "cli-kimi-k3@" + HEAD[:12],
+            "Gate-stand-in-evidence": "sha256:0123456789ab",
+        }
+    )
+    assert "Gate-stand-in-evidence: sha256:0123456789ab" in receipt.splitlines()
+    assert "Gate-incomplete" not in receipt
+    text = gh_merge.with_receipt(EXPECTED, receipt)
+    assert gh_merge.strip_receipt(text) == EXPECTED
+    assert gh_merge.matches_with_receipt(text, EXPECTED)
+    bad = gh_merge.compose_receipt({"Gate-stand-in-evidence": "sha256:/home/x"})
+    assert bad == "Gate-incomplete: Gate-stand-in-evidence"
+
+
+def test_a_pr_body_line_starting_with_the_evidence_key_is_refused():
+    line = "Gate-stand-in-evidence: sha256:0123456789ab"
+    assert gh_merge.reserved_trailer_key(BODY + "\n" + line) == "Gate-stand-in-evidence"
     with pytest.raises(ValueError, match="trailer key only the gate writes"):
         gh_merge.compose_squash_body(BODY + "\n" + line, HEAD, [])
 

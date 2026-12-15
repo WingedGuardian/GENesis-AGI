@@ -219,11 +219,13 @@ GRAPHQL_DOCUMENTS = {
     "codex_signal": (
         "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
         " $owner, name: $name) { pullRequest(number: $number) { comments(last: 100) {"
-        " totalCount nodes { body author { login __typename } editor { login }"
+        " totalCount nodes { createdAt body author { login __typename } editor { login }"
         " userContentEdits(first: 50) { totalCount nodes { editor { login } deletedAt"
         " } } } } timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT,"
-        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT, BASE_REF_CHANGED_EVENT],"
-        " first: 1) { filteredCount nodes { __typename } } } } }"
+        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount"
+        " nodes { __typename } } baseChanges: timelineItems(itemTypes:"
+        " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
+        " BaseRefChangedEvent { createdAt } } } } } }"
     ),
     "outside_pr": (
         "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$"
@@ -298,13 +300,13 @@ _GRAPHQL_VARIABLES = {
     "edit_history": {"ids[]": "-f"},
     "base_ref": {"owner": "-f", "name": "-f", "ref": "-f"},
     "blob_oids": {"owner": "-f", "name": "-f", "a": "-f", "b": "-f"},
-    "codex_signal": {"owner": "-F", "name": "-F", "number": "-F"},
+    "codex_signal": {"owner": "-f", "name": "-f", "number": "-F"},
     "outside_pr": {"owner": "-f", "name": "-f", "num": "-F"},
     "review_budget": {"owner": "-f", "name": "-f", "number": "-F"},
     "review_budget_reread": {"owner": "-f", "name": "-f", "number": "-F"},
     "delivery_changes": {
-        "o": "-F",
-        "r": "-F",
+        "o": "-f",
+        "r": "-f",
         "pr": "-F",
         "issue": "-F",
         "has": "-F",

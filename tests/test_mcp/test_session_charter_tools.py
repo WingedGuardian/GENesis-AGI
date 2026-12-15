@@ -60,6 +60,21 @@ async def test_charter_update_pointer_add_remove_dedup(db, sessions_dir):
         assert res["pointers"] == ["b.md"]
 
 
+async def test_charter_update_remove_of_an_absent_pointer_is_not_reported_done(db, sessions_dir):
+    """Removing a pointer that is not stored changes nothing, so the result must
+    not claim a removal; it names the value as not found instead (#5772)."""
+    with patch.object(tools, "_get_db", return_value=db):
+        await tools._impl_session_charter_update(SID, add_pointer="a.md")
+        res = await tools._impl_session_charter_update(SID, remove_pointer="a.m")
+        assert res["pointers"] == ["a.md"]
+        assert "remove_pointer" not in res["updated"]
+        assert res["not_found"] == ["a.m"]
+        res = await tools._impl_session_charter_update(SID, remove_pointer="a.md")
+        assert res["updated"] == ["remove_pointer"]
+        assert res["pointers"] == []
+        assert "not_found" not in res
+
+
 async def test_charter_update_nothing_to_do(db, sessions_dir):
     with patch.object(tools, "_get_db", return_value=db):
         res = await tools._impl_session_charter_update(SID)

@@ -688,6 +688,18 @@ class SerializedConnection:
 
         return Result(_locked())
 
+    async def execute_committed_fetchall(self, sql: str, parameters: Iterable[Any]) -> list[tuple[Any, ...]]:
+        """Isolate a committed snapshot from this shared writer's transaction."""
+        if self._db_path is None:
+            async with self._locked_timed(sql):
+                # A cancelled statement may still be in the worker's queue.
+                await self._conn.execute_fetchall("SELECT 1")
+                if self._conn.in_transaction:
+                    raise sqlite3.OperationalError("A committed read needs an independent connection")
+                return await self._conn.execute_fetchall(sql, parameters)
+        async with connect_aiosqlite_ro(self._db_path, timeout=db_busy_timeout_ms() / 1000) as reader:
+            return await reader.execute_fetchall(sql, parameters)
+
     def execute_insert(
         self,
         sql: str,

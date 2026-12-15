@@ -25,6 +25,15 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
 _HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
 _spec = importlib.util.spec_from_file_location("git_push_guard_ovl", _HOOKS / "git_push_guard.py")
 _mod = importlib.util.module_from_spec(_spec)
@@ -66,8 +75,12 @@ def _rows(directory):
 
 def _note_and_flush(outcome="allowed", **kw):
     _mod._PENDING_OVERRIDES.clear()
+    kw.setdefault("session_id", None)
     _mod._note_override(kw.pop("sigil", "ci-override"), **kw)
     _mod._flush_overrides(outcome)
+
+
+SID = "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"
 
 
 class TestWriter:
@@ -95,8 +108,12 @@ class TestWriter:
     def test_one_row_per_sigil_on_a_multi_sigil_merge(self, log_dir):
         """A merge routinely carries several sigils; per-sigil rates must stay countable."""
         _mod._PENDING_OVERRIDES.clear()
-        _mod._note_override("stale-review-override", waived="codex", pr="9", repo="o/r")
-        _mod._note_override("scheduled-review-override", waived="sched", pr="9", repo="o/r")
+        _mod._note_override(
+            "stale-review-override", waived="codex", pr="9", repo="o/r", session_id=None
+        )
+        _mod._note_override(
+            "scheduled-review-override", waived="sched", pr="9", repo="o/r", session_id=None
+        )
         _mod._flush_overrides("allowed")
         assert sorted(r["sigil"] for r in _rows(log_dir)) == [
             "scheduled-review-override",
@@ -249,7 +266,7 @@ class TestWriter:
         call site is a rule the next call site does not have.
         """
         _mod._PENDING_OVERRIDES.clear()
-        _mod._note_override("ci-override", waived="ci:red", pr="1", repo="o/r")
+        _mod._note_override("ci-override", waived="ci:red", pr="1", repo="o/r", session_id=None)
         _mod._amend_note("ci-override", waived="x" * 300 + " 'token-shaped'")
         _mod._flush_overrides("allowed")
         (row,) = _rows(log_dir)
@@ -258,7 +275,7 @@ class TestWriter:
     def test_a_valid_amended_waived_still_survives(self, log_dir):
         """The positive control: the chokepoint must not reject legitimate values."""
         _mod._PENDING_OVERRIDES.clear()
-        _mod._note_override("ci-override", waived="ci", pr="1", repo="o/r")
+        _mod._note_override("ci-override", waived="ci", pr="1", repo="o/r", session_id=None)
         _mod._amend_note("ci-override", waived="ci:red")
         _mod._flush_overrides("allowed")
         assert _rows(log_dir)[0]["waived"] == "ci:red"
@@ -349,7 +366,42 @@ class TestNoCredentialLeak:
             "repo",
             "head",
             "actor",
+            "session",
+            "session_id",
         }
+
+    @pytest.mark.parametrize(
+        ("env", "kind"),
+        [
+            ({}, "terminal"),
+            ({"GENESIS_CC_SESSION": "1"}, "dispatched"),
+            ({"GENESIS_CC_SESSION": "1", "GENESIS_SESSION_SUPERVISED": "1"}, "attended"),
+            ({"GENESIS_BUILDER_KEY": "b-1"}, "builder"),
+        ],
+    )
+    def test_each_row_records_who_could_have_approved_it(self, log_dir, monkeypatch, env, kind):
+        """Without this field the log could not tell an unattended session's
+        override from the owner's (every row carried the same OS user)."""
+        for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        for var, val in env.items():
+            monkeypatch.setenv(var, val)
+        _note_and_flush(waived="ci:red", pr="1", repo="o/r")
+        assert _rows(log_dir)[0]["session"] == kind
+
+    @pytest.mark.parametrize(
+        ("value", "stored"),
+        [
+            ("5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f", "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"),
+            ("ghp_notAnIdButATokenShapedString12345", ""),
+            ("", ""),
+        ],
+    )
+    def test_session_id_is_shape_checked(self, log_dir, monkeypatch, value, stored):
+        monkeypatch.setenv("GENESIS_SESSION_ID", value)
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        _note_and_flush(waived="ci:red", pr="1", repo="o/r")
+        assert _rows(log_dir)[0]["session_id"] == stored
 
     def test_head_and_repo_are_shape_checked(self, log_dir):
         """`head` is whatever followed --match-head-commit — arbitrary typed text."""
@@ -370,7 +422,9 @@ class TestNoCredentialLeak:
         _note_and_flush(waived="ci-status", pr="9" * 3000, repo="o/r")
         assert _rows(log_dir)[0]["pr"] == "", "an unbounded pr must not be stored"
         _mod._PENDING_OVERRIDES.clear()
-        _mod._note_override("ci-override", waived="ci-status", pr="١٢٣٤٥", repo="o/r")
+        _mod._note_override(
+            "ci-override", waived="ci-status", pr="١٢٣٤٥", repo="o/r", session_id=None
+        )
         _mod._flush_overrides("allowed")
         assert _rows(log_dir)[1]["pr"] == "", "non-ASCII digits must not be stored"
 
@@ -395,7 +449,16 @@ class TestWiredIntoTheMergePath:
     the real ``main()`` with a real merge command.
     """
 
-    def _drive(self, monkeypatch, command, *, ci="SUCCESS", mergeable="MERGEABLE", rounds=1):
+    def _drive(
+        self,
+        monkeypatch,
+        command,
+        *,
+        ci="SUCCESS",
+        mergeable="MERGEABLE",
+        rounds=1,
+        session_id=None,
+    ):
         monkeypatch.delenv("CLAUDE_TOOL_INPUT", raising=False)
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_BASE_REF", "main")
@@ -439,7 +502,8 @@ class TestWiredIntoTheMergePath:
                 {
                     "login": "owner",
                     "author_association": "OWNER",
-                    "body": f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
+                    "body": "VERDICT: PASS\n"
+                    f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
                     f"<!-- genesis-scheduled-review: head={HEAD} kind=leaks -->",
                 }
             ),
@@ -462,6 +526,7 @@ class TestWiredIntoTheMergePath:
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": command},
+                **({"session_id": session_id} if session_id else {}),
             },
         )
         return _mod.main()
@@ -515,6 +580,19 @@ class TestWiredIntoTheMergePath:
         assert row["sigil"] == "ci-override"
         assert row["pr"] == "77"
         assert row["waived"].startswith("ci:")
+
+    def test_the_row_carries_the_payload_session_id(self, monkeypatch, log_dir):
+        """The merge arm passes the hook payload's id: the session actually running
+        the command, which an inherited variable may not name."""
+        for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            monkeypatch.delenv(var, raising=False)
+        self._drive(
+            monkeypatch,
+            f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}  # ci-override",
+            ci="FAILURE",
+            session_id=SID,
+        )
+        assert _rows(log_dir)[0]["session_id"] == SID
 
     def test_the_row_carries_the_head_the_merge_is_bound_to(self, monkeypatch, log_dir):
         """Production passed no head at all in the first cut, so the store could not
@@ -727,3 +805,96 @@ def test_a_relative_env_override_is_refused(monkeypatch):
     durable audit file inside the working tree where it can be committed."""
     monkeypatch.setenv("GENESIS_MERGE_OVERRIDE_DIR", "merge_overrides")
     assert _mod._override_log_dir() == _EXPECTED_DEFAULT
+
+
+class TestOneRuleForEveryWriterAndEveryOwnerSigil:
+    """Contract (#5640 round 1): the owner-presence test and the session id were
+    first added to the merge arm alone, and the PR-open gate kept its own copies.
+    These read the source, so a new writer or a new refusal that skips the shared
+    rule fails here rather than shipping."""
+
+    SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+
+    def _calls(self, name):
+        import ast
+
+        for path in sorted(self.SCRIPTS.rglob("*.py")):
+            tree = ast.parse(path.read_text(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    f = node.func
+                    called = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+                    if called == name:
+                        yield path, node
+
+    def test_every_override_log_writer_passes_the_session_id(self):
+        calls = list(self._calls("_note_override"))
+        assert len(calls) >= 3  # the merge arm and both PR-open rows
+        missing = [
+            f"{p.name}:{n.lineno}"
+            for p, n in calls
+            if not any(k.arg == "session_id" for k in n.keywords)
+        ]
+        assert missing == []
+
+    def test_the_pr_open_gate_refuses_its_owner_sigils_on_owner_presence(self):
+        import ast
+
+        path = self.SCRIPTS / "hooks" / "pr_open_review_gate.py"
+        tree = ast.parse(path.read_text())
+        called = [
+            n.func.attr
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        ]
+        assert "_is_dispatched" not in called and "_session_kind" not in called
+
+        # Each refusal of a TYPED sigil (the waiver, the departure) is an
+        # `if guard._owner_absent():` whose body returns a refusal naming that sigil.
+        def refuses_typed_sigil(node) -> str | None:
+            test = node.test
+            if not (
+                isinstance(test, ast.Call)
+                and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "_owner_absent"
+            ):
+                return None
+            for stmt in node.body:
+                for inner in ast.walk(stmt):
+                    if isinstance(inner, ast.JoinedStr) and len(inner.values) > 1:
+                        head, slot = inner.values[0], inner.values[1]
+                        if (
+                            isinstance(head, ast.Constant)
+                            and head.value == "BLOCKED: `# "
+                            and isinstance(slot, ast.FormattedValue)
+                        ):
+                            return ast.unparse(slot.value)
+            return None
+
+        refused = sorted(
+            s for n in ast.walk(tree) if isinstance(n, ast.If) and (s := refuses_typed_sigil(n))
+        )
+        assert refused == ["DEPARTURE_SIGIL", "SIGIL"]
+
+        # And every refusal builder is told who is present: exactly the three calls
+        # (_refusal, _departure_refusal, _unverified_refusal) pass
+        # `owner_absent=guard._owner_absent()`.
+        passed = [
+            kw
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            for kw in n.keywords
+            if kw.arg == "owner_absent" and ast.unparse(kw.value) == "guard._owner_absent()"
+        ]
+        assert len(passed) == 3
+
+    def test_the_pr_open_list_names_the_gate_s_own_sigils(self):
+        import re
+
+        gate = (self.SCRIPTS / "hooks" / "pr_open_review_gate.py").read_text()
+        own = set(re.findall(r'^(?:DEPARTURE_)?SIGIL = "([a-z-]+)"$', gate, re.M))
+        assert own == set(_mod._OWNER_ONLY_PR_OPEN_SIGILS)
+
+    def test_a_writer_without_the_session_id_fails_loudly(self):
+        with pytest.raises(TypeError):
+            _mod._note_override("ci-override", waived="ci", pr="1", repo="o/r")
