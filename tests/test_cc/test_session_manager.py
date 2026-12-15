@@ -322,3 +322,29 @@ async def test_check_morning_reset_uses_local_utc_boundary(db, manager, monkeypa
         source_tag="background",
     )
     assert await manager.check_morning_reset(user_id="u1", now=now) is False
+
+
+async def test_new_session_does_not_wait_for_the_previous_sessions_bookmark(db, manager):
+    """Bookmarking the previous session runs an LLM extraction (104 s once on a
+    live install, after a provider fallback). The pending file is written by
+    whichever session ended last, so a chat reply must not wait for it."""
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_bookmark():
+        started.set()
+        await release.wait()
+        return "bm"
+
+    manager.process_pending_bookmark = slow_bookmark
+    sess = await asyncio.wait_for(
+        manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM),
+        timeout=5,
+    )
+    assert sess["status"] == "active"
+    await asyncio.wait_for(started.wait(), timeout=5)  # still processed, in the background
+    release.set()
+    await asyncio.gather(*manager._background)
+    assert manager._background == set()  # the finished task let go of its reference

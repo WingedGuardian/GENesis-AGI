@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -18,6 +19,7 @@ from genesis.cc.types import (
 )
 from genesis.db.crud import cc_sessions
 from genesis.util import tz
+from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,9 @@ class SessionManager:
         self._on_start_hooks: list[OnSessionStart] = []
         self._on_end_hooks: list[OnSessionEnd] = []
         self._live_background: Callable[[str], bool] = lambda _sid: False
+        # Strong references to fire-and-forget work: the event loop holds
+        # tasks only weakly, so an unreferenced one can be collected mid-run.
+        self._background: set[asyncio.Task] = set()
 
     @property
     def db(self):
@@ -92,11 +97,17 @@ class SessionManager:
                 existing["status"] = "active"
             return existing
 
-        # Process any pending auto-bookmark from the previous session
-        try:
-            await self.process_pending_bookmark()
-        except Exception:
-            logger.error("Failed to process pending bookmark", exc_info=True)
+        # Bookmark the previous session in the background. The pending file is
+        # written by whichever session ended last, and bookmarking it runs an
+        # LLM extraction (104 s once, after a provider fallback) that the new
+        # session's first reply must not wait for.
+        task = tracked_task(
+            self.process_pending_bookmark(),
+            name="pending-bookmark",
+            logger=logger,
+        )
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
         now = datetime.now(UTC).isoformat()
         sess_id = str(uuid.uuid4())
         await cc_sessions.create(
