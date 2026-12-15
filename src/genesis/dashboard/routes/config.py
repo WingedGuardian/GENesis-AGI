@@ -20,7 +20,11 @@ from flask import jsonify, request
 
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard._blueprint import blueprint
-from genesis.dashboard.routes.settings import _notify_gate_disabled
+from genesis.dashboard._gate_paths import _gate_files, _resolve_or_none, on_gate_chain
+from genesis.dashboard.routes.settings import (
+    _notify_gate_disabled,
+    _notify_gate_disabled_latent,
+)
 from genesis.env import cc_project_dir
 from genesis.identity import paths as identity_paths
 from genesis.mcp.health.settings import (
@@ -262,6 +266,7 @@ def config_file_update(name: str):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
     layer = _layer_name(name)
     if layer:
+        # save_layer refuses a local layer on the gate's lookup chain itself.
         body, status = identity_layer.save_layer(_IDENTITY_DIR, layer, content, data.get("version"))
         return jsonify(body), status
 
@@ -272,8 +277,13 @@ def config_file_update(name: str):
     if not target.resolve().is_relative_to(allowed_dir.resolve()):
         return jsonify({"error": "path traversal blocked"}), 403
 
+    # The gate check is picked by the file the name resolves to, not by the
+    # name: a gate file reached through any other name (a memory file the
+    # user overlay links to) is judged and validated as the gate file it is.
+    gated = name.endswith(".yaml") or _is_gate_file(target)
+
     # YAML validation
-    if name.endswith(".yaml"):
+    if gated:
         try:
             yaml.safe_load(content)
         except yaml.YAMLError as exc:
@@ -284,7 +294,7 @@ def config_file_update(name: str):
                 detail = str(exc)
             return jsonify({"error": f"Invalid YAML: {detail}"}), 422
 
-    if name.endswith(".yaml"):
+    if gated:
         with _GATE_LOCK:
             return _save_yaml(name, target, content, data)
     return _save_text(name, target, content)
@@ -302,8 +312,18 @@ def _save_text(name: str, target: Path, content: str):
 def _save_yaml(name: str, target: Path, content: str, data: dict):
     # The approval gate: a raw save may not turn it off silently, as the
     # settings page may not (2026-08-18 ruling, settings.gate_disable_error).
-    gate = _gate_change(target, content)
-    if gate == (True, False) and data.get("confirm_disable_approval_gate") is not True:
+    # Judge and write the same file: the resolved one, which the loader reads
+    # through any link. ``_write_whole`` replaces the entry it is given, so
+    # handing it the link would leave the judged file unchanged.
+    target = target.resolve()
+    change = _gate_change(target, content)
+    if change is None and _is_gate_file(target):
+        # A gate file this judgment does not model (an overlay spot not in
+        # force, such as a dangling link a create would fill): refuse rather
+        # than write it unjudged.
+        return jsonify(_GATE_REFUSAL), 403
+    judged, effective = change if change is not None else (None, None)
+    if judged == (True, False) and data.get("confirm_disable_approval_gate") is not True:
         return jsonify(
             {
                 "error": "confirmation required",
@@ -317,14 +337,30 @@ def _save_yaml(name: str, target: Path, content: str, data: dict):
         ), 409
 
     try:
-        if gate is not None:
+        if change is not None:
             _write_whole(target, content)
         else:
             target.write_text(content, encoding="utf-8")
-        if gate == (True, False):
+        # The in-force notice and the alert resolution follow what the loader
+        # now reads; a disable in the inactive fallback gets its own latent
+        # notice, since it takes effect once the user overlay goes.
+        if effective == (True, False):
             logger.warning("Approval gate turned OFF via the dashboard config editor (%s)", name)
             _on_runtime(_notify_gate_disabled())
-        elif gate == (False, True):
+        elif judged == (True, False):
+            # The save does not change what the loader reads now (effective
+            # before == after); the notice says whether that is on or off.
+            is_base = target == (_CONFIG_DIR / _GATE_POLICY).resolve()
+            where = "the policy base file" if is_base else "the fallback overlay"
+            logger.warning(
+                "Approval gate set OFF in %s via the dashboard config editor (%s); "
+                "the gate in force is %s",
+                where,
+                name,
+                "ON" if effective[1] else "OFF",
+            )
+            _on_runtime(_notify_gate_disabled_latent(effective[1], where))
+        elif effective == (False, True):
             _on_runtime(_resolve_gate_disable_alert("user via dashboard config editor"))
         return jsonify({"status": "ok", "name": name, "path": str(target.resolve())})
     except Exception as exc:
@@ -361,6 +397,8 @@ def config_file_delete(name: str):
     index = _memory_index()
     if index is None or target.resolve() == index:
         return jsonify({"error": "MEMORY.md cannot be deleted"}), 403
+    if on_gate_chain(target):
+        return jsonify(_GATE_REFUSAL), 403
 
     from genesis.trash import TrashRefused, trash
 
@@ -429,6 +467,9 @@ _READONLY_CONFIGS = frozenset({
 
 
 _GATE_POLICY = "autonomous_cli_policy.yaml"
+_GATE_REFUSAL = {
+    "error": "the approval gate's policy files are changed on the settings page, not via the config editor"
+}
 # Held across the gate check and the write: two concurrent saves are each
 # judged against the state the other one left.
 _GATE_LOCK = threading.Lock()
@@ -484,10 +525,37 @@ def _as_loaded(content: str) -> object:
         return _MISSING
 
 
-def _gate_change(target: Path, content: str) -> tuple[bool, bool] | None:
-    """(gate on before, gate on after) when writing *content* to *target*
-    changes what the gate loads: the policy base, or the one overlay the gate
-    merges (``_resolve_overlay_path``). None for any other file."""
+def _is_gate_file(target: Path) -> bool:
+    """*target* resolves to one of the approval gate's files: the set
+    ``_gate_change`` judges (base, overlay in force, repo sibling) plus the
+    browser's ``_gate_paths._gate_files``."""
+    from genesis._config_overlay import _resolve_overlay_path
+
+    written = _resolve_or_none(target)
+    if written is None:
+        return False  # a loop: no file to write, the save fails on its own
+    base = _CONFIG_DIR / _GATE_POLICY
+    gates = [base, _resolve_overlay_path(base), base.with_suffix(".local.yaml"), *_gate_files()]
+    return any(_resolve_or_none(gate) == written for gate in gates)
+
+
+def _gate_change(
+    target: Path, content: str
+) -> tuple[tuple[bool, bool], tuple[bool, bool]] | None:
+    """For writing *content* to *target*: ``(judged, effective)``, each a
+    (gate on before, gate on after) pair, or None when *target* is none of the
+    gate's files (the policy base, the overlay the gate merges, or the repo
+    sibling it falls back to; ``_resolve_overlay_path``).
+
+    ``effective`` is what the loader reads before and after the save, and is
+    the only pair a notice or an alert resolution may follow. ``judged``
+    decides whether the save needs confirmation: it is ``(True, False)`` when
+    ANY link of the loader's fallback chain the save changes would turn the
+    gate off, else ``effective``. The chain is the overlay in force, then the
+    repo sibling once the user overlay goes, then the base alone once that
+    goes too. A save to the inactive sibling is judged as if it were in force;
+    a save to the base is judged under every link, since each overlay above it
+    can be removed and leave the base's value in force."""
     from genesis._config_overlay import _resolve_overlay_path
 
     base = _CONFIG_DIR / _GATE_POLICY
@@ -496,18 +564,29 @@ def _gate_change(target: Path, content: str) -> tuple[bool, bool] | None:
     written = target.resolve()
     if written not in (base.resolve(), overlay.resolve(), sibling.resolve()):
         return None
+    new = _as_loaded(content)
+    base_now = _text(base)
+
+    def transition(in_force: Path | None) -> tuple[bool, bool]:
+        overlay_now = _MISSING if in_force is None else _text(in_force)
+        changed = in_force is not None and written == in_force.resolve()
+        return _gate_on(base_now, overlay_now), _gate_on(
+            new if written == base.resolve() else base_now,
+            new if changed else overlay_now,
+        )
+
+    effective = transition(overlay)
+    chain = [effective]
     if written == sibling.resolve() and written != overlay.resolve():
         # Not read while a user overlay exists, but it is the overlay the gate
-        # falls back to: judge it as if it were in force.
-        overlay = sibling
-    base_now, overlay_now = _text(base), _text(overlay)
-    new = _as_loaded(content)
-    before = _gate_on(base_now, overlay_now)
-    after = _gate_on(
-        new if written == base.resolve() else base_now,
-        new if written == overlay.resolve() else overlay_now,
-    )
-    return before, after
+        # falls back to: a latent disable there is asked for too.
+        chain.append(transition(sibling))
+    elif written == base.resolve():
+        if sibling.resolve() != overlay.resolve():
+            chain.append(transition(sibling))
+        chain.append(transition(None))
+    judged = next((link for link in chain if link == (True, False)), effective)
+    return judged, effective
 
 
 def _write_whole(target: Path, content: str) -> None:

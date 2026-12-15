@@ -60,12 +60,16 @@ _DEDUP_WINDOWS: dict[str, int] = {
     "provision_approval": 0,
     "provision_outcome": 0,
     "ambient_health": 0,  # Never dedup — the monitor's state machine gates re-alerts/recovery
-    # Approval-gate disable notice (dashboard _notify_gate_disabled, category
-    # ALERT). Every disable of the mandatory autonomous-CLI gate is a distinct
-    # security event the owner MUST see. ALERT bypasses salience/quiet-hours but
-    # still runs _is_duplicate; without a 0-window this fell to the 24h default
-    # and a 2nd disable within a day was silently dropped. The sole submitter is
-    # the user-confirmed dashboard PUT — no autonomous re-asker, so 0 can't spam.
+    # Approval-gate disable notices (category ALERT), from two dashboard
+    # senders in routes/settings.py: _notify_gate_disabled (the gate turned off
+    # in force) and _notify_gate_disabled_latent (a disable written to a file
+    # the gate falls back to). Every disable of the mandatory autonomous-CLI
+    # gate is a distinct security event the owner MUST see. ALERT bypasses
+    # salience/quiet-hours but still runs _is_duplicate; without a 0-window this
+    # fell to the 24h default and a 2nd disable within a day was silently
+    # dropped. Both are sent only after a user-confirmed dashboard save (the
+    # settings page or the config editor), never by an autonomous re-asker, so
+    # 0 can't spam.
     "approval_gate_disabled": 0,
     # Critical-observations pages (scheduler._critical_observations_job, via
     # submit_raw with topic="Critical Observations"). Its own state machine —

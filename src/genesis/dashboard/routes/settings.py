@@ -8,6 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard._gate_paths import on_gate_chain
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -32,6 +33,40 @@ async def _notify_gate_disabled() -> None:
     (the provenance stamp + warning log remain the durable record). Owner-
     facing delivery is never egress-gated.
     """
+    await _send_gate_notice(
+        "Approval gate disabled",
+        "manual_approval_required was set to FALSE via the "
+        "dashboard (confirmed). Autonomous Claude Code sessions "
+        "now dispatch WITHOUT per-run approval until it is set "
+        "back to true (Settings → autonomous_cli_policy).",
+    )
+
+
+async def _notify_gate_disabled_latent(in_force_on: bool, where: str) -> None:
+    """Owner Telegram notice for a confirmed disable written to a file the gate
+    falls back to (*where*: the repo-sibling overlay, or the policy base under
+    an overlay). It is never announced as turned off; it is worded by the gate's
+    state in force (*in_force_on*), since the gate may already be off there.
+    Best-effort, as above."""
+    head = (
+        f"manual_approval_required was set to FALSE in {where} via the "
+        "dashboard config editor (confirmed). "
+    )
+    if in_force_on:
+        body = (
+            "The gate stays ON for now because an overlay takes precedence, "
+            "but it turns OFF if that overlay is removed: autonomous Claude "
+            "Code sessions would then dispatch WITHOUT per-run approval."
+        )
+    else:
+        body = (
+            f"The gate is already OFF in force; {where} now also disables it, "
+            "so it stays OFF even if the overriding overlay is removed."
+        )
+    await _send_gate_notice(f"Approval gate set OFF in {where}", head + body)
+
+
+async def _send_gate_notice(topic: str, context: str) -> None:
     try:
         from genesis.outreach.types import OutreachCategory, OutreachRequest
         from genesis.runtime import GenesisRuntime
@@ -40,20 +75,16 @@ async def _notify_gate_disabled() -> None:
         pipeline = getattr(rt, "outreach_pipeline", None)
         if not rt.is_bootstrapped or pipeline is None:
             logger.warning(
-                "Approval gate disabled but outreach pipeline unavailable — "
+                "Approval gate notice %r: outreach pipeline unavailable — "
                 "no Telegram notice sent",
+                topic,
             )
             return
         result = await pipeline.submit(
             OutreachRequest(
                 category=OutreachCategory.ALERT,
-                topic="Approval gate disabled",
-                context=(
-                    "manual_approval_required was set to FALSE via the "
-                    "dashboard (confirmed). Autonomous Claude Code sessions "
-                    "now dispatch WITHOUT per-run approval until it is set "
-                    "back to true (Settings → autonomous_cli_policy)."
-                ),
+                topic=topic,
+                context=context,
                 salience_score=1.0,
                 signal_type="approval_gate_disabled",
                 channel="telegram",
@@ -152,6 +183,20 @@ async def settings_get(domain_name: str):
     return jsonify({"domain": domain_name, "config": data, "readonly": domain.readonly})
 
 
+def _replaces_a_gate_file(local_file: str) -> bool:
+    """Writing *local_file* (which replaces the entry in the user config dir)
+    would change a file the approval gate loads. Only the gate's own domain is
+    judged by setting name; every other domain's overlay is checked by path."""
+    from genesis.mcp.health import settings as mcp_settings
+
+    user_dir = mcp_settings._USER_CONFIG_DIR
+    try:
+        entry = user_dir.resolve() / local_file
+    except (OSError, RuntimeError):
+        return True  # unresolvable: refuse rather than guess
+    return on_gate_chain(entry)
+
+
 @blueprint.route("/api/genesis/settings/<domain_name>", methods=["PUT"])
 @_async_route
 async def settings_update(domain_name: str):
@@ -222,6 +267,11 @@ async def settings_update(domain_name: str):
                 _load_yaml_local(domain.config_filename), changes,
             )
             local_file = _local_filename(domain.config_filename)
+            if domain_name != "autonomous_cli_policy" and _replaces_a_gate_file(local_file):
+                return jsonify({
+                    "error": "this setting's overlay file is the approval gate's policy file "
+                    "(or on the path the gate loads it through); fix the link first",
+                }), 403
             _atomic_yaml_write(
                 local_file, new_local, provenance="user via dashboard PUT",
             )

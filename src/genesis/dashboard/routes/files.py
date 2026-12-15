@@ -17,6 +17,17 @@ from flask import Response, jsonify, request, send_file
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard import _tracked_edit as tracked_edit
 from genesis.dashboard._blueprint import blueprint
+
+# The gate-path helpers live in ``_gate_paths``; re-exported under the names
+# this module has always exposed.
+from genesis.dashboard._gate_paths import (  # noqa: F401
+    _MAX_LINK_HOPS,
+    _gate_files,
+    _lookup_entries,
+    _resolve_or_none,
+    _touches_gate,
+    on_gate_chain,
+)
 from genesis.dashboard.auth import (
     api_mutation_auth_disabled,
     has_internal_bearer,
@@ -70,14 +81,17 @@ def _sanitize_filename(name: str) -> str:
 
 
 def _deduplicate_filename(directory: Path, name: str) -> str:
-    """If *name* already exists in *directory*, append -1, -2, etc."""
+    """If *name* already exists in *directory*, append -1, -2, etc.
+
+    An entry counts as taken even when it is a dangling link (``lexists``, not
+    ``exists``): a save to it would follow the link out of *directory*."""
     dest = directory / name
-    if not dest.exists():
+    if not os.path.lexists(dest):
         return name
     stem = Path(name).stem
     suffix = Path(name).suffix
     counter = 1
-    while (directory / f"{stem}-{counter}{suffix}").exists():
+    while os.path.lexists(directory / f"{stem}-{counter}{suffix}"):
         counter += 1
     return f"{stem}-{counter}{suffix}"
 
@@ -542,39 +556,6 @@ def _in_a_trash(resolved: Path) -> bool:
     return any(resolved.is_relative_to(store) for store in _trash_stores())
 
 
-def _resolve_or_none(path: Path) -> Path | None:
-    """``path.resolve()``, or None when it cannot be resolved (a symlink loop)."""
-    try:
-        return resolve_refusing_loops(path)
-    except (OSError, RuntimeError):
-        return None
-
-
-def _gate_files() -> list[Path]:
-    """The files the approval gate loads: its policy and both overlay spots."""
-    from genesis._config_overlay import _user_config_dir
-    from genesis.autonomy.cli_policy import _CONFIG_PATH
-
-    name = _CONFIG_PATH.with_suffix(".local.yaml").name
-    return [_CONFIG_PATH, _CONFIG_PATH.with_suffix(".local.yaml"), _user_config_dir() / name]
-
-
-def _touches_gate(path: Path) -> bool:
-    """*path* is one of the approval gate's files, or a directory holding one.
-    The browser never writes, creates, deletes or renames them: the gate is
-    changed on the settings page, which asks before turning it off."""
-    target = _resolve_or_none(path)
-    if target is None:
-        return True  # unresolvable: refuse rather than guess
-    for gate in _gate_files():
-        resolved = _resolve_or_none(gate)
-        if resolved is None:
-            continue
-        if target == resolved or resolved.is_relative_to(target):
-            return True
-    return False
-
-
 _GATE_REFUSAL = {
     "error": "the approval gate's policy files are changed on the settings page, not via the browser"
 }
@@ -860,7 +841,9 @@ def file_rename():
         return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
     if not _is_allowed(dest):
         return jsonify({"error": "Destination path not allowed"}), 403
-    if dest.exists():
+    # ``lexists``: rename replaces the destination ENTRY without following it,
+    # so a dangling link there is a file the gate check above never judged.
+    if os.path.lexists(dest):
         return jsonify({"error": "Destination already exists"}), 409
 
     try:
@@ -995,6 +978,14 @@ def file_upload():
         or not _is_allowed(candidate)
     ):
         return jsonify({"error": "Path not allowed"}), 403
+    # A gate overlay may be a dangling link into the uploads dir: creating its
+    # target would create the overlay, and could turn the gate off silently.
+    # Each gate check is on a path this request actually creates: every
+    # subdirectory mkdir may make, then the final, deduplicated file name.
+    if any(
+        _touches_gate(_UPLOAD_DIR.joinpath(*subdirs[: i + 1])) for i in range(len(subdirs))
+    ):
+        return jsonify(_GATE_REFUSAL), 403
 
     # Create the validated destination and write. Guard the filesystem ops: a
     # relpath subdir can collide with an existing file (FileExistsError), and
@@ -1004,8 +995,15 @@ def file_upload():
         dest_dir.mkdir(parents=True, exist_ok=True)
         safe_name = _deduplicate_filename(dest_dir, base_name)
         dest = dest_dir / safe_name
-        # Save and verify size (content_length can be spoofed, so double-check)
-        file.save(str(dest))
+        if _touches_gate(dest):
+            return jsonify(_GATE_REFUSAL), 403
+        # O_EXCL: the save creates exactly the entry judged above and fails on
+        # anything already there, a link planted since the dedup included, so
+        # it never follows a link to a file other than the one checked.
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, "wb") as fh:
+            # Save and verify size (content_length can be spoofed, so double-check)
+            file.save(fh)
         file_size = dest.stat().st_size
     except OSError as exc:
         logger.warning(
