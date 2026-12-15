@@ -86,7 +86,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 VALIDATION_LABEL = "source:validation"
 VALIDATION_CLIENTS = {"codex": "Codex", "claude-code": "Claude Code"}
@@ -110,7 +110,9 @@ DIFFICULTY_LABELS = frozenset(
 # The difficulty values that invite outside contributors: everything but
 # ``maintainers-only``. Kinds whose design is a maintainer's call take none of them
 # (owner rulings 2026-12-12 and 2026-12-13); the premise gate strips one there
-# unless a maintainer applies ``design-decided``, which no filing tool may do.
+# unless a maintainer applies ``design-decided``, which no filing tool may do, and
+# strips one beside any hold label (``maintainers-only`` and ``proposal`` included)
+# whatever else is set.
 INVITATION_LABELS = DIFFICULTY_LABELS - {"maintainers-only"}
 DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
 WAITING_DIFFICULTY = "maintainers-only"
@@ -451,6 +453,41 @@ def check_permission(slug: str, run: Runner = _run) -> str:
     return str(perm)
 
 
+def check_labels_exist(slug: str, labels: Sequence[str], run: Runner = _run) -> None:
+    """Refuse when the tracker lacks a label this filing would send.
+
+    ``gh issue create`` rejects an unknown label, so without this a dry run
+    passes and the real run fails on every retry. One lookup per label; the
+    repo itself already answered ``check_permission``, so a 404 here means the
+    label is missing. Any other failure refuses too: unverified is not present.
+    """
+    missing = []
+    for name in labels:
+        try:
+            proc = run(["gh", "api", f"repos/{slug}/labels/{quote(name, safe='')}", "--silent"])
+        except subprocess.SubprocessError as exc:
+            raise Refused(
+                _redact_home(f"label check on {slug} did not complete ({exc}). Refusing to file.")
+            ) from exc
+        if proc.returncode == 0:
+            continue
+        err = proc.stderr or ""
+        if "404" in err or "Not Found" in err:
+            missing.append(name)
+            continue
+        raise Refused(
+            _redact_home(
+                f"label check failed on {slug}: {err.strip() or proc.returncode}. "
+                "Refusing to file — a failed lookup is not 'label present'."
+            )
+        )
+    if missing:
+        raise Refused(
+            f"{slug} has no label(s) {missing}. Create them first "
+            "(scripts/sync_issue_labels.py provisions the filer's labels), then file."
+        )
+
+
 def _normalize(title: str) -> str:
     """Fold case/whitespace/unicode so trivially-different titles compare equal."""
     return " ".join(unicodedata.normalize("NFKC", title).casefold().split())
@@ -579,8 +616,11 @@ def validate_labels(
         raise Refused(
             f"{gated} waits on a maintainer's design, so it takes "
             f"--difficulty {WAITING_DIFFICULTY} (the default when omitted), not "
-            f"{difficulty!r}. A maintainer who wants outside help adds the invitation "
-            "and design-decided on GitHub."
+            f"{difficulty!r}. A maintainer who wants outside help edits the issue on "
+            f"GitHub: removes {WAITING_DIFFICULTY} and adds the invitation and "
+            "design-decided, once answer 2 names where the decision is recorded "
+            "('Stated: nowhere' keeps the gate's proposal label). The gate strips an "
+            "invitation beside any hold label."
         )
     return [*chosen, difficulty]
 
@@ -1364,6 +1404,7 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
 
         slug = resolve_tracker(run)
         perm = check_permission(slug, run)
+        check_labels_exist(slug, labels, run)
 
         # Lookup and creation are ONE critical section — see tracker_lock().
         with tracker_lock(slug):

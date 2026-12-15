@@ -63,7 +63,10 @@ DRAFT="$(mktemp -d)"                       # per-invocation, never a shared path
   --priority priority:normal --dry-run   # drop --dry-run to post
 # A gap/hardening/tracking issue gets --difficulty maintainers-only by default and
 # refuses an invitation: its design waits on a maintainer, who adds the invitation
-# and design-decided on GitHub. A defect names its difficulty (e.g. "help wanted").
+# and design-decided on GitHub, removing maintainers-only in the same edit, once
+# answer 2 names where the decision is recorded ("Stated: nowhere" keeps the gate's
+# proposal label). The gate strips an invitation beside any hold label.
+# A defect names its difficulty (e.g. "help wanted").
 # KEEP $DRAFT until the real filing reaches a known outcome — see below
 # rm -f "$DRAFT"/*.txt "$DRAFT"/*.md && rmdir "$DRAFT"
 ```

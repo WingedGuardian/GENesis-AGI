@@ -12,7 +12,8 @@ So a runtime proposal may carry an invitation only beside ``kind:defect`` or
 maintainer's act on GitHub. ``maintainers-only`` is the non-inviting value. The
 session filing script (``scripts/file_tracker_issue.py``) applies the same kinds
 with its own copy of these names; ``scripts/premise_gate.py`` rule 5 is the
-server-side backstop for every route.
+server-side backstop for issues its workflow sees (not one a workflow opens with its
+own token, which starts no run).
 """
 
 from __future__ import annotations
