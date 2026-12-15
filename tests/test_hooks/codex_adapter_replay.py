@@ -87,6 +87,7 @@ PUBLISHING_TEST_SHA256 = (
 #: command, so it also runs `_cd_target` on the target and every later segment,
 #: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
+    "_BaseHistoryUnreadable",
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
@@ -175,7 +176,12 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
 # evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
 # merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "0e4e27daf792a6a9819acdc81904535891048ec0e4c51dd96b1ba527d012c32e"
+# Re-pinned for the review-object base-change check (#5746) over its merge with
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
+# `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
+# `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
+# so the six push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "db934fd5f2bd5f520c054ed1fe1bced6e51be5103ae3b044b1b5afb76fd70e54"
 
 
 def direct_publishing_allowance(request, guard):
