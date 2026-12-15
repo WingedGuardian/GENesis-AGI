@@ -159,27 +159,28 @@ cc_tmp_volume_apply() {
     fi
 
     # Idempotency: the device already exists → cc-tmp is already isolated.
-    if incus config device get "$c" "$dev" source >/dev/null 2>&1; then
+    if vol="$(incus config device get "$c" "$dev" source 2>/dev/null)" && [[ -n "$vol" ]]; then
         _cctmpvol_result="already-isolated"
         echo "  cc-tmp already on a dedicated volume (device '$dev' on '$c')."
 
         # Perform read-only filesystem classification on the already-attached path
-        # (issue #2681: report ext4 fixed-inode warning without detaching/recreating)
-        # vol/pool were declared local above; assign without `local` so a
-        # command-substitution failure is not masked by the `local` builtin.
-        vol="$(_cctmpvol_volume_name "$c")" || vol=""
-        pool="$(_cctmpvol_pool "$c")" || pool=""
+        # using the attached device's own pool and source (issue #2681: report ext4
+        # fixed-inode warning without detaching/recreating). A failed volume lookup
+        # is treated as unknown (leaves result as already-isolated); the ext4
+        # default applies only when the lookup succeeds with an empty value.
+        pool="$(incus config device get "$c" "$dev" pool 2>/dev/null)" || pool=""
         if [[ -n "$pool" ]]; then
             local driver
             driver="$(incus storage show "$pool" 2>/dev/null | awk -F': *' '/^driver:/ {print $2; exit}')" || driver=""
             if [[ "$driver" == "lvm" ]]; then
                 local vol_fs
-                vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)" || vol_fs=""
-                [[ -n "$vol_fs" ]] || vol_fs="ext4"
-                if [[ "$vol_fs" == "ext4" ]]; then
-                    _cctmpvol_result="lvm-ext4-fixed-inodes"
-                    echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
-                    echo "    recreated; conversion belongs to the migration tooling (#2611)."
+                if vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)"; then
+                    [[ -n "$vol_fs" ]] || vol_fs="ext4"
+                    if [[ "$vol_fs" == "ext4" ]]; then
+                        _cctmpvol_result="lvm-ext4-fixed-inodes"
+                        echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
+                        echo "    recreated; conversion belongs to the migration tooling (#2611)."
+                    fi
                 fi
             fi
         fi

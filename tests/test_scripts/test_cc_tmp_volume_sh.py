@@ -54,6 +54,10 @@ case "$1" in
         [ "${INCUS_DEVICE_ATTACHED:-0}" = "1" ] && { echo "${INCUS_VOL:-vol}"; exit 0; }
         exit 1
       fi
+      if [ "$key" = "pool" ]; then
+        [ "${INCUS_DEVICE_ATTACHED:-0}" = "1" ] && { echo "${INCUS_DEVICE_POOL:-${INCUS_POOL:-default}}"; exit 0; }
+        exit 1
+      fi
       exit 0
     fi
     [ "$2 $3" = "device add" ] && exit "${INCUS_ATTACH_RC:-0}"
@@ -63,6 +67,9 @@ case "$1" in
     if [ "$2" = "show" ]; then echo "driver: ${INCUS_DRIVER:-lvm}"; exit 0; fi
     if [ "$2 $3" = "volume show" ]; then exit "${INCUS_VOLUME_EXISTS:-1}"; fi
     if [ "$2 $3" = "volume get" ]; then
+      if [ "${INCUS_VOLUME_GET_RC:-0}" != "0" ]; then exit "${INCUS_VOLUME_GET_RC}"; fi
+      if [ -n "${INCUS_VOLUME_EXPECT_POOL:-}" ] && [ "$4" != "$INCUS_VOLUME_EXPECT_POOL" ]; then exit 1; fi
+      if [ -n "${INCUS_VOLUME_EXPECT_NAME:-}" ] && [ "$5" != "$INCUS_VOLUME_EXPECT_NAME" ]; then exit 1; fi
       if [ "$6" = "block.filesystem" ]; then echo "${INCUS_VOLUME_FS:-}"; fi
       exit 0; fi
     if [ "$2 $3" = "volume create" ]; then
@@ -474,6 +481,38 @@ def test_result_token_already_isolated(tmp_path):
     # (issue #2681).
     rc, res, _ = _result(_sandbox(tmp_path, INCUS_DEVICE_ATTACHED=1))
     assert rc == 0 and res == "lvm-ext4-fixed-inodes"
+
+
+def test_already_attached_custom_source_xfs_stays_already_isolated(tmp_path):
+    # Probe must read the attached device's actual pool and source (not the
+    # creation defaults), so a custom-named XFS volume stays already-isolated.
+    env = _sandbox(
+        tmp_path,
+        INCUS_DEVICE_ATTACHED=1,
+        INCUS_DEVICE_POOL="custom-pool",
+        INCUS_VOL="custom-cc-tmp-vol",
+        INCUS_VOLUME_EXPECT_POOL="custom-pool",
+        INCUS_VOLUME_EXPECT_NAME="custom-cc-tmp-vol",
+        INCUS_VOLUME_FS="xfs",
+    )
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "already-isolated"
+    log = _log(tmp_path)
+    assert "config device get genesis cc-tmp pool" in log
+    assert "storage volume get custom-pool custom-cc-tmp-vol block.filesystem" in log
+
+
+def test_already_attached_volume_lookup_failure_stays_already_isolated(tmp_path):
+    # A non-zero exit from `incus storage volume get` is treated as unknown,
+    # never defaulted to ext4.
+    env = _sandbox(
+        tmp_path,
+        INCUS_DEVICE_ATTACHED=1,
+        INCUS_VOL="custom-cc-tmp-vol",
+        INCUS_VOLUME_GET_RC=1,
+    )
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "already-isolated"
 
 
 def test_result_token_live_cc_reports_reason_and_count(tmp_path):
