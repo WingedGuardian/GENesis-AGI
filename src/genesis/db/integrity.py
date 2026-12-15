@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote_from_bytes
 
 from genesis.env import genesis_home
 from genesis.util.resolve import resolve_refusing_loops
@@ -48,8 +48,10 @@ def ro_uri(db_path: str | Path) -> str:
     Quoting is load-bearing: an unquoted ``?`` or ``#`` in the path would be
     read as the start of the URI query or fragment, so SQLite would open a
     DIFFERENT file than the one named. Pass the result with ``uri=True``.
+    The path is quoted as its filesystem bytes, so a non-UTF-8 name (held as
+    surrogate escapes) is spelled exactly rather than raising.
     """
-    return f"file:{quote(str(Path(db_path).resolve()), safe='/')}?mode=ro"
+    return f"file:{quote_from_bytes(os.fsencode(Path(db_path).resolve()), safe='/')}?mode=ro"
 
 
 def quarantine_path() -> Path:

@@ -35,6 +35,43 @@ Genesis differs from the ruleset below; it wins), then
 the smallest complete change: reuse what exists before writing anything new).
 Read both, in that order; they are not on-demand reference.
 
+### Rules at every step
+
+These hold at every step of a build, on top of the core's list in `genesis-development`. After a compaction this list may be all that is left of this skill. Each line quotes its rule word for word from the section it names, which stays authoritative; a CI test keeps the quotes in sync.
+
+- "An `implementation-defect` or a `design-decision` is the builder's to make: fixed or decided, built, and listed in the PR body under `Departures:`, one line each with its class. A `plan-change` or a `contract-discovery` is approved only by the owner's answer to a question prompt, asked before it is built; a departure the builder did not raise, which the reviewer found in code already built, is asked before the PR opens." (see "Building from a spec")
+- "When the builder cannot tell which class applies, or a spec line has two readings that lead to different results, it asks the owner; it never defaults to the class that needs no approval. **A builder never infers the owner's approval from silence, a passing test, the code as built, or an approval given for something else.**" (see "Building from a spec")
+- "For a candidate `plan-change` or `contract-discovery` caused by a failed step, first dispatch a fresh `genesis-investigator` with the failure output and the step. Do not ask the owner until its root cause is in the revision entry; if it finds none, the entry says so with what it tried, and you ask anyway." (see "Building from a spec")
+- "Return to plan mode and write, under "Changed in this revision": an id `PC-<n>` (from 1 in that plan, never reused); the class; the plan part and spec ids it affects; what failed, with evidence; the root cause; the replacement; each premise of the replacement with how it was checked; the consequences; `Kept:` naming the work that survives; `Failed approach:` naming what must not be tried again; and `Owner answer: pending`." (see "Building from a spec")
+- "An entry still reading `Owner answer: pending` approves nothing." (see "Building from a spec")
+- "After an approved `plan-change` or `contract-discovery`, undo the failed part and rebuild it from the revised plan, never patch it forward: save its diff as a patch under `~/.genesis/output/` (`git diff --binary <source> > <patch>`), restore the tracked files with `git restore --source=<source> --staged --worktree :/`, and send new untracked files through `genesis.trash`." (see "Building from a spec")
+- "The builder never edits a spec above that heading, and never writes a `Confirmed:` line: only the closing session does, on the owner's words to it." (see "Building from a spec")
+- "**Only a run you can undo qualifies.** A script that deletes, prunes, restores, deploys to the host, pushes, posts or sends a message, or writes to any live store (the database, Qdrant, the graph engine) does NOT run before it merges." (see "Verify BEFORE the PR")
+- "**Never run on the live install before it merges:** a branch's migration, privacy, egress or credential handling, anything that loosens a gate other sessions rely on, and anything whose verification needs days or a machine the owner does not control." (see "Verify BEFORE the PR")
+- "`GENESIS_HOOK_DEV_LOCAL=1` on that ONE launcher call switches it, and stderr announces the switch. Never set it session-wide or in `settings.json`: your own commits and pushes would then run under the gate you are still editing." (see "Verify BEFORE the PR")
+- "Read the file's imports before running it, and print `genesis.__file__` when in doubt." (see "Verify BEFORE the PR")
+- "So runtime code (`src/genesis/**`) is verified by tests, or by the options `.claude/skills/genesis-development/references/worktrees.md` lists for runtime checks, never by a live run, until there is a supported way to run a branch in the live runtime." (see "Verify BEFORE the PR")
+- "NEW behaviour on a risky surface (memory, graph, database) ships behind a shadow flag, and the session never flips it: the owner does, after verifying." (see "Verify BEFORE the PR")
+- "**Iterate with the owner.** When acceptance needs the owner's hands (a device, a chat channel, another machine they use, or something only they can see), do not open the PR on a guess." (see "Verify BEFORE the PR")
+- "**The owner says they cannot test it this session, or the session ends before they confirm:** a `follow_up_create` row naming the owner test still owed and where the code is (branch, worktree path, head SHA). Never write the change up as verified." (see "Verify BEFORE the PR")
+- "**Work built from a spec converges against it before the PR.**" (see "Verify BEFORE the PR")
+- "**So when a null result is handed to anyone — a subagent, a peer session, a PR body, the user — state the DENOMINATOR and the METHOD'S BLIND SPOT in the same breath as the number, and say in words that it is not proof.**" (see "Acceptance Bar")
+- "**Measure the REMEDY, not only the finding** (#2255). A finding has to be demonstrated; a fix is usually asserted, and review, tests and mutation all grade the finding rather than the fix. So run the original exploit against the fixed code, then run its ADJACENT spellings." (see "Acceptance Bar")
+- "**Scope first, because bounding is often correct.** What makes something an amputation is LOSS — the value cut here was the only copy. Nothing else." (see "Select, don't amputate")
+- "**There, do not truncate.** Not strings, not lists, not context, not output. Reaching for a character cap is a signal that a question was skipped, not answered." (see "Select, don't amputate")
+- "**A real need to truncate is a CONVERSATION to have, not a magic number to pick alone.** If you catch yourself choosing 300 or 200 or 1000, stop and raise it. **When there is nobody to raise it with** — an unattended background session — the rule is NOT "never pick a number". It is **never pick one silently.**" (see "Select, don't amputate")
+- "**Iron Law: no fix proposals until root-cause investigation completes.**" (see "Debugging Discipline")
+- "**A root cause is VERIFIED TO CERTAINTY, or it is not a root cause** (from #1605). A mechanism you have not tested is a HYPOTHESIS, and stating it in the grammar of a diagnosis is worse than saying nothing: the fix is then designed against fiction and looks correct while the real cause keeps firing." (see "Debugging Discipline")
+- "**Advisory is the default and the first step.** Escalating to a BLOCK needs a specific, credible, MEASURED reason — the risk is that severe, or that frequent." (see "Advisory is the default")
+- "**This governs GUARDS — advisory nudges and friction hooks — never APPROVAL BOUNDARIES.** Anything that gates autonomy expansion, spending, destruction of data, or publication to an external surface is a sovereignty boundary, not friction to be tuned: never a downgrade candidate, and proposing to relax one is itself the failure." (see "Advisory is the default")
+- "**Never replace a runtime the CURRENT session depends on — that is a HANDOFF, not a repair.**" (see "Common Traps")
+- "**No install-specific values in code.** IPs, hostnames, usernames, absolute `/home/<user>` paths, GitHub slugs, timezones: these belong in generated local config (`~/.genesis/config/genesis.yaml`, written by `setup-local-config.sh`) or config overlays — never in committed code, defaults, or tests." (see "Generalizability Gate")
+- "**A settings lever for every autonomous behavior.** Anything that acts without a user in the loop — detached workers, scheduled jobs, auto-writes — ships its operator lever in the SAME PR: a settings domain (`off | propose_only | live` or equivalent) plus an env kill switch, with invalid values degrading toward LESS write authority (precedents: `repo_pulse` domain + `GENESIS_REPO_PULSE_DISABLED`; `session_ledger_shadow` live-coerced to shadow)." (see "Generalizability Gate")
+- "**Retention for every unbounded store.** Any table, log, or directory that grows without bound ships its prune path in the SAME PR, wired into `disk_hygiene.sh` or an existing retention tick (precedents: repo-pulse 45d prune; ledger-shadow 45d prune; label-aware attention-snapshot GC; hook audit stores 5 MB size trim)." (see "Generalizability Gate")
+- "**A gate that says "ask the owner" means ask.** Do it even when you caused the block yourself and judge the block correct. Never rewrite history (reset, re-merge, sigils) to get past the gate: that judgment is the one the message reserves for the owner." (see "Public Repo & Release Workflow")
+- "**Once a branch is pushed: merge main IN, never rebase it** — force-push is banned, so a rebased pushed branch diverges from its remote with no way to publish the rewrite." (see "Public Repo & Release Workflow")
+- "**In a reconciliation merge, the base wins on policy.** The merge commit may DELETE from your branch (a rule main superseded, a test that pinned your now-dead behavior); it may never re-litigate main." (see "Public Repo & Release Workflow")
+
 ### Where your session ENDS — build sessions and closing sessions
 
 **A session that writes code and a session that drives a PR to merge are
@@ -2270,7 +2307,8 @@ python scripts/check_frozen_clock.py
 ```
 
 Do NOT run the full pytest suite locally (it is banned, and the concurrent-test
-guard blocks a second run anyway) — CI's `test` job is the blocking one.
+guard blocks a second run anyway) — CI's required `test` check, the aggregate of
+the `test-shard` jobs, is the blocking one.
 
 **Detecting a running pytest: match argv STRUCTURE, never a substring.** Any
 check that greps command lines for `pytest` matches ITS OWN command line —

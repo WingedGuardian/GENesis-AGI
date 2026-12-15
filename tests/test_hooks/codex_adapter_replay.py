@@ -171,12 +171,17 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # _run_merge_and_push_gates now call _owner_decision_line (which pulls in
 # _OWNER_DECISIONS); they print only on merge segments, so the allowances are
 # unchanged.
+# Re-pinned for #5028 over its merge with main (the owner-decision remedies): the
+# merge arm gains the `# cli-review=` stand-in (on the owner-only list, with its
+# CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
+# evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
+# merge segments, so the push allowances are unchanged.
 # Re-pinned for the review-object base-change check (#5746) over its merge with
-# main: `main` clears the per-process base-change memo, which pulls the
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
 # `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
 # `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
 # so the six push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "eeb361d3d4d9bc210223bc4fa16a56b639d423ecf8dc836ded75771a9f1e8995"
+PUBLISHING_GUARD_DIGEST = "db934fd5f2bd5f520c054ed1fe1bced6e51be5103ae3b044b1b5afb76fd70e54"
 
 
 def direct_publishing_allowance(request, guard):

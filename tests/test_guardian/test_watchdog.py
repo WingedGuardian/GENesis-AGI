@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -185,6 +186,80 @@ class TestStuckDetection:
         remote.reset_state.assert_called_once()
         # Tick 1: restart, Tick 2: restart + post-reset restart = 3 total
         assert remote.restart.call_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [
+        # An owner approval question is open: the Guardian sits in
+        # confirmed_dead on purpose while it waits for the answer.
+        {"current_state": "confirmed_dead", "first_failure_at": "t1",
+         "open_gate": {"stage": "gate1", "nonce": "0123456789ab"}},
+        # The owner denied recovery for this outage: the Deny holds until it ends.
+        {"current_state": "confirmed_dead", "first_failure_at": "t1",
+         "denied_incident": "t1"},
+    ])
+    async def test_an_open_or_denied_question_is_never_reset(self, watchdog, remote, status):
+        remote.status.return_value = status
+        probe_down = _make_probe_result(ProbeStatus.DOWN, staleness_s=600)
+        with patch("genesis.observability.health.probe_guardian", return_value=probe_down):
+            for _ in range(4):
+                watchdog._last_recovery_at = datetime.now(UTC) - timedelta(
+                    seconds=GuardianWatchdog.RECOVERY_COOLDOWN_S + 1,
+                )
+                await watchdog.check_and_recover()
+        remote.reset_state.assert_not_called()
+        assert watchdog._consecutive_stuck == 0
+
+    @pytest.mark.asyncio
+    async def test_a_reset_refused_because_a_check_runs_is_retried_not_escalated(
+        self, watchdog, remote,
+    ):
+        sentinel = MagicMock()
+        sentinel.escalate_direct = AsyncMock()
+        watchdog.set_sentinel(sentinel)
+        remote.status.return_value = {"current_state": "confirmed_dead"}
+        remote.reset_state.return_value = {"ok": False, "busy": True, "error": "running"}
+        probe_down = _make_probe_result(ProbeStatus.DOWN, staleness_s=600)
+        with patch("genesis.observability.health.probe_guardian", return_value=probe_down):
+            await watchdog.check_and_recover()
+            await watchdog.check_and_recover()
+            await asyncio.sleep(0)
+            assert remote.reset_state.call_count == 1
+            sentinel.escalate_direct.assert_not_called()
+            assert watchdog._last_reset_at is None  # no cooldown
+            await watchdog.check_and_recover()
+        assert remote.reset_state.call_count == 2  # retried at the next tick
+
+    @pytest.mark.asyncio
+    async def test_a_reset_the_gateway_refuses_as_held_is_not_escalated(self, watchdog, remote):
+        sentinel = MagicMock()
+        sentinel.escalate_direct = AsyncMock()
+        watchdog.set_sentinel(sentinel)
+        remote.status.return_value = {"current_state": "confirmed_dead"}
+        remote.reset_state.return_value = {"ok": False, "held": True, "error": "held"}
+        probe_down = _make_probe_result(ProbeStatus.DOWN, staleness_s=600)
+        with patch("genesis.observability.health.probe_guardian", return_value=probe_down):
+            await watchdog.check_and_recover()
+            await watchdog.check_and_recover()
+            await asyncio.sleep(0)
+        assert remote.reset_state.call_count == 1
+        sentinel.escalate_direct.assert_not_called()
+        assert watchdog._last_reset_at is None  # no cooldown
+        assert watchdog._consecutive_stuck == 0
+
+    @pytest.mark.asyncio
+    async def test_a_deny_for_an_earlier_outage_does_not_block_the_reset(self, watchdog, remote):
+        remote.status.return_value = {
+            "current_state": "confirmed_dead", "first_failure_at": "t2",
+            "denied_incident": "t1", "open_gate": None,
+        }
+        probe_down = _make_probe_result(ProbeStatus.DOWN, staleness_s=600)
+        with patch("genesis.observability.health.probe_guardian", return_value=probe_down):
+            await watchdog.check_and_recover()
+            watchdog._last_recovery_at = datetime.now(UTC) - timedelta(
+                seconds=GuardianWatchdog.RECOVERY_COOLDOWN_S + 1,
+            )
+            await watchdog.check_and_recover()
+        remote.reset_state.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_healthy_clears_stuck_counter(self, watchdog, remote):

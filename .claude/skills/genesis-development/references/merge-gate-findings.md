@@ -163,10 +163,11 @@
    prompt sit downstream of this guard and can still stop the command.
    Never any command text — the row is metadata only, because a trailing comment
    rides a Bash command that can carry a credential.
-   **Scope, stated so the log is not read as more complete than it is:** the seven
+   **Scope, stated so the log is not read as more complete than it is:** the eight
    PR-merge sigils are covered (`# review-override`, `# ci-override`,
    `# stale-review-override`, `# scheduled-review-override`,
-   `# substitute-review`, `# rework-override`, `# floor-accept`), from the point the
+   `# substitute-review`, `# rework-override`, `# floor-accept`,
+   `# cli-review`), from the point the
    PR is resolved onward. A merge rejected BEFORE that point writes nothing —
    no `--admin`, an unresolvable repo/PR, a compound carrying two publish/merge
    operations, or a merge compounded with a local `git merge` into main are the
@@ -183,6 +184,37 @@
    parser-compatible for stale worktrees but authorizes no current gate. Native round
    approvals are decisions rather than sigils and are deliberately not written as
    reusable receipts.
+   `# cli-review` is noted `codex-freshness` and amended to
+   `codex-freshness:cli:<reviewer>` (lowercase, non-alphanumerics as `-`, at most
+   32 characters) when its file stood in, so the row names the reviewer.
+
+## CLI review evidence (`# cli-review=<file>`, #5028)
+
+   The file lives in the override evidence directory
+   (`GENESIS_OVERRIDE_REVIEW_EVIDENCE_DIR`) as `<repo_slug>__<pr>__<head40>.txt`, the
+   repo slug being `owner_repo` of the repo the merge targets (with no `--repo`, the
+   working directory's; `--check-pr` resolves it the same way); the sigil's value must
+   equal that name. The gate opens it once without following a symlink
+   and checks: a regular file owned by the session's user, 200 to 65536 bytes,
+   strict UTF-8, and each of these lines exactly once (a second line starting with
+   the same key counts, and a line starting with a key spelled with non-ASCII
+   look-alike letters, such as `VERDİCT:`, is refused). After NFKD normalization, dropping invisible format
+   characters and combining marks, and casefolding, the substring "verdict" may occur only once in the
+   whole file, on its line, so a second verdict is refused when bolded, bulleted,
+   numbered, plural, joined with an underscore, in full-width letters, with a dotted
+   or dotless i, or split by a format character such as a zero-width space.
+   Look-alike letters from other scripts, other filler characters inside the word,
+   and a contrary conclusion that never says "verdict", are not caught:
+
+       Head: <40 lowercase hex, the live head>
+       Reviewer: <[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}>
+       Scope: full diff <base12>..<head12>
+       VERDICT: MERGE-SAFE        (or: VERDICT: no P1/P2)
+
+   `head12` must be the head's prefix and `base12` must not be the prefix of any of
+   the PR's own commits (one commit-list read; unreadable blocks). The hash the
+   receipt carries is of the same bytes that were checked. Like the hook-surface
+   evidence, the file is session-written: an anti-autopilot floor, not proof.
 
 ## Merge receipt
 
@@ -197,7 +229,8 @@
    | `Gate-verdict` | `PASSED` \| `PASSED-UNVERIFIED` \| `OVERRIDDEN` | derived from the rows: `OVERRIDDEN` when any row is `waived` or a sigil made a gate skip its read; else `PASSED-UNVERIFIED` when any row is `unverified`; else `PASSED` |
    | `Gate-rows` | `<row>=ok\|n/a\|unverified\|waived …` | each blocking gate's outcome, in the arm's order (`_RECEIPT_ROWS`), recorded by that gate as it decides |
    | `Gate-sigils` | `none` \| `<sigil>=<waived>,…` | each noted sigil with the override log's `waived` value, used or not |
-   | `Gate-stand-in` | `<login>[,…]@<head12>` | the substitute reviewer(s), when one stood in |
+   | `Gate-stand-in` | `<login>[,…]@<head12>` | the substitute reviewer(s), when one stood in; a CLI reviewer under `# cli-review` is written `cli-<reviewer>@<head12>` |
+   | `Gate-stand-in-evidence` | `sha256:<12 hex>` | only beside a CLI stand-in: the first 12 hex of the sha256 of the evidence file the gate validated |
    | `Gate-session` | 8 hex | the merging session: the hook payload's `session_id`, then `GENESIS_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID` |
    | `Gate-install` | 8 hex | the install id, the same prefix the `Install:` commit trailer carries |
    | `Gate-incomplete` | field names | a field that was unknown or failed its grammar, left out rather than written raw |
@@ -217,7 +250,7 @@
      still reads `OVERRIDDEN`, since the sigil, not a read, let them pass.
    - `waived`: a sigil let through what the gate would have blocked. `ci` under
      `# ci-override` on red or pending, or on absent or incomplete on the
-     canonical repo. `codex-at-head` when a substitute stood in.
+     canonical repo. `codex-at-head` when a substitute or a CLI review stood in.
      `inline-findings` when `# floor-accept` was used, or when `#
      review-override` let an unreadable scan or a score at the lane threshold
      through (that scan still runs under the sigil, so the gate knows).

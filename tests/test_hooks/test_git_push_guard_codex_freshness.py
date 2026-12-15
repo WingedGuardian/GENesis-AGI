@@ -73,7 +73,7 @@ def _scheduled_marker(head=HEAD, *, login="owner", author_association="OWNER"):
     markers = "\n".join(
         f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in ("code-review", "leaks")
     )
-    body = "Scheduled review complete.\n" + markers
+    body = "Scheduled review complete.\nVERDICT: PASS\n" + markers
     return json.dumps({"login": login, "author_association": author_association, "body": body})
 
 
@@ -1803,7 +1803,7 @@ class TestScheduledGateUsesRequiredKinds:
 
     @staticmethod
     def _marker(*kinds, head=HEAD):
-        body = "scheduled review done.\n" + "\n".join(
+        body = "scheduled review done.\nVERDICT: PASS\n" + "\n".join(
             f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in kinds
         )
         return json.dumps({"login": "owner", "author_association": "OWNER", "body": body})
@@ -1864,7 +1864,7 @@ class TestScheduledGateBlockMessageBranchesOnCause:
     """
 
     @staticmethod
-    def _marker_at(head, prose="scheduled review done."):
+    def _marker_at(head, prose="scheduled review done.\nVERDICT: PASS"):
         body = f"{prose}\n<!-- genesis-scheduled-review: head={head} kind=leaks -->"
         return json.dumps({"login": "owner", "author_association": "OWNER", "body": body})
 
@@ -1928,7 +1928,7 @@ class TestScheduledGateBlockMessageBranchesOnCause:
         message states the cause and stops.
         """
         msg = self._block_msg(monkeypatch, self._marker_at(HEAD, self.REFUSED_PROSE))
-        assert "no clean-verdict line overrides it" in msg
+        assert "REFUSED: the scan found something" in msg
         assert "VERDICT: PASS" not in msg
         assert "PII/Secrets/Wording: CLEAN" not in msg
 
@@ -1961,7 +1961,7 @@ class TestScheduledGateBlockMessageBranchesOnCause:
     # exact defect class this change exists to remove, one hop away from where it started.
 
     @staticmethod
-    def _marker_kind(head, kind, prose="scheduled review done."):
+    def _marker_kind(head, kind, prose="scheduled review done.\nVERDICT: PASS"):
         body = f"{prose}\n<!-- genesis-scheduled-review: head={head} kind={kind} -->"
         return json.dumps({"login": "owner", "author_association": "OWNER", "body": body})
 
@@ -2509,7 +2509,7 @@ class TestEveryMarkerFormIsAccountedFor:
         """The bullet contradicted the summary line two rows above it."""
         rows = "\n".join(
             [
-                self._row("clean run.\n" + self._marker(kind="leaks")),
+                self._row("clean run.\nVERDICT: PASS\n" + self._marker(kind="leaks")),
                 self._row("dup.\n" + self._marker(head=HEAD[:8], kind="leaks")),
             ]
         )
@@ -2836,12 +2836,12 @@ class TestARefusalAtHeadIsNotLaunderedByAPlainRepost:
 
     def test_a_refusal_at_another_head_does_not_taint_this_one(self, monkeypatch):
         """CONTROL: scoping. A [P1] on an OLDER commit is exactly what a new commit
-        fixes; a plain clean marker at the NEW head must count."""
+        fixes; a clean marker at the NEW head must count."""
         msg = self._gate(
             monkeypatch,
             [
                 self._row("[P1] finding on the old commit\n" + self._marker(head=OTHER_HEAD)),
-                self._row("scan done.\n" + self._marker()),
+                self._row("scan done.\nVERDICT: PASS\n" + self._marker()),
             ],
         )
         assert msg is None, f"a refusal at a different head must not block this one:\n{msg}"
