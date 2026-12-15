@@ -342,9 +342,10 @@ def _find_skill_path(name: str) -> Path | None:
     # Resolve the library too: GENESIS_HOME (or ~/.genesis) can be a symlink, and
     # `full` is already resolved, so an unresolved library would refuse a path
     # that really is inside it.
-    genesis_skill_lib = (genesis_home() / "skill-library").resolve()
-    if full.is_relative_to(genesis_skill_lib) and full.is_dir():
-        return full
+    if Path(path_str).is_absolute():
+        genesis_skill_lib = (genesis_home() / "skill-library").resolve()
+        if full.is_relative_to(genesis_skill_lib) and full.is_dir():
+            return full
     return None
 
 
@@ -396,21 +397,35 @@ async def load_step_resources(
         if skill_path is None:
             logger.warning("Skill '%s' not found in catalog", skill_name)
             continue
+        resolved_skill_dir = skill_path.resolve()
         for md_name in ("SKILL.md", "skill.md", "README.md"):
             md_file = skill_path / md_name
-            if md_file.exists():
-                try:
-                    content = md_file.read_text(encoding="utf-8", errors="replace")
-                    injected = _bounded_skill_content(
-                        content, _MAX_SKILL_CONTENT_CHARS, md_file,
-                    )
-                    parts.append(
-                        f"### Skill: {skill_name} (full skill dir: {skill_path})\n\n"
-                        f"{injected}"
-                    )
-                except OSError:
-                    logger.debug("Failed to read skill file %s", md_file)
+            if not md_file.exists():
+                continue
+            try:
+                resolved_md = md_file.resolve()
+            except OSError:
+                logger.warning("Refusing unreadable skill file %s", md_file)
                 break
+            if not resolved_md.is_relative_to(resolved_skill_dir) or not resolved_md.is_file():
+                logger.warning(
+                    "Refusing skill file %s resolving outside %s",
+                    md_file,
+                    resolved_skill_dir,
+                )
+                break
+            try:
+                content = resolved_md.read_text(encoding="utf-8", errors="replace")
+                injected = _bounded_skill_content(
+                    content, _MAX_SKILL_CONTENT_CHARS, resolved_md,
+                )
+                parts.append(
+                    f"### Skill: {skill_name} (full skill dir: {resolved_skill_dir})\n\n"
+                    f"{injected}"
+                )
+            except OSError:
+                logger.debug("Failed to read skill file %s", resolved_md)
+            break
 
     # Load assigned procedures
     for proc_type in step.get("procedures", []):
