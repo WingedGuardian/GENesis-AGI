@@ -1881,6 +1881,168 @@ async def test_memory_recall_time_range_reapplies_gate_after_corrective_recall(d
         mod._store, mod._db, mod._retriever, mod._qdrant = old
 
 
+@pytest.mark.parametrize("compact", [True, False])
+async def test_memory_recall_time_range_gates_graph_expanded_neighbors(db, compact):
+    """Graph-expanded neighbors must also be gated by the requested time_range
+    on both compact and full response paths."""
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    await memory_events.insert(
+        db, memory_id="may-root", subject="user", verb="deployed",
+        event_date="2026-05-03",
+    )
+    await memory_events.insert(
+        db, memory_id="may-neighbor", subject="user", verb="deployed",
+        event_date="2026-05-10",
+    )
+    await memory_events.insert(
+        db, memory_id="june-neighbor", subject="user", verb="deployed",
+        event_date="2026-06-15",
+    )
+
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = AsyncMock(return_value=[_res("may-root", 0.9)])
+    mock_retriever._embeddings = MagicMock()
+
+    async def _fake_expand(_db, _qdrant, base_results, **_kwargs):
+        return [
+            *base_results,
+            _res("may-neighbor", 0.5),
+            _res("june-neighbor", 0.8),
+        ]
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        tools = await _get_tools()
+        with patch(
+            "genesis.memory.graph_expansion.maybe_expand",
+            new=AsyncMock(side_effect=_fake_expand),
+        ):
+            results = await tools["memory_recall"].fn(
+                query="q",
+                time_range="2026-05-01/2026-05-31",
+                source="both",
+                limit=10,
+                compact=compact,
+                include_graph=False,
+                corrective=False,
+            )
+        assert [r["memory_id"] for r in results] == ["may-root", "may-neighbor"]
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
+async def test_memory_recall_time_range_defers_retrieval_credit_until_post_gate(db):
+    """Over-fetched candidates rejected by time_range or truncated beyond limit
+    must not receive retrieval credit; only final surviving items are credited."""
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    await memory_events.insert(
+        db, memory_id="in-1", subject="user", verb="seen", event_date="2026-05-02",
+    )
+    await memory_events.insert(
+        db, memory_id="in-2-surplus", subject="user", verb="seen", event_date="2026-05-03",
+    )
+    await memory_events.insert(
+        db, memory_id="off-window", subject="user", verb="seen", event_date="2026-06-15",
+    )
+
+    seen_skip_writebacks = []
+
+    async def _fake_recall(_query, **kwargs):
+        seen_skip_writebacks.append(kwargs.get("skip_writeback"))
+        return [
+            _res("off-window", 0.95),
+            _res("in-1", 0.8),
+            _res("in-2-surplus", 0.7),
+        ]
+
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = _fake_recall
+    mock_retriever._embeddings = MagicMock()
+
+    credited_ids: list[str] = []
+
+    def _capture_credit(_qdrant, res_list):
+        credited_ids.extend(r.memory_id for r in res_list)
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        tools = await _get_tools()
+        with patch("genesis.mcp.memory.core._increment_retrieved", side_effect=_capture_credit):
+            # Case 1: 1 surviving item after gate + limit=1 -> only in-1 credited
+            results = await tools["memory_recall"].fn(
+                query="q",
+                time_range="2026-05-01/2026-05-31",
+                source="both",
+                limit=1,
+                compact=True,
+            )
+            assert [r["memory_id"] for r in results] == ["in-1"]
+            assert seen_skip_writebacks[-1] is not None
+            assert seen_skip_writebacks[-1](_res("off-window", 0.95)) is True
+            assert credited_ids == ["in-1"]
+
+            # Case 2: empty range -> zero credits
+            credited_ids.clear()
+            empty_results = await tools["memory_recall"].fn(
+                query="q",
+                time_range="2026-08-01/2026-08-31",
+                source="both",
+                limit=5,
+                compact=True,
+            )
+            assert empty_results == []
+            assert credited_ids == []
+
+            # Case 3: direct drift mode under time_range -> pre-gate credit suppressed, only in-1 credited
+            credited_ids.clear()
+            with patch(
+                "genesis.memory.drift.drift_recall",
+                new=AsyncMock(return_value=[_res("off-window", 0.9), _res("in-1", 0.8), _res("in-2-surplus", 0.7)]),
+            ):
+                drift_results = await tools["memory_recall"].fn(
+                    query="q",
+                    time_range="2026-05-01/2026-05-31",
+                    source="both",
+                    mode="drift",
+                    limit=1,
+                    compact=True,
+                )
+            assert [r["memory_id"] for r in drift_results] == ["in-1"]
+            assert credited_ids == ["in-1"]
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
 async def test_memory_recall_defaults_to_both():
     """memory_recall with no explicit source should pass source='both' to retriever."""
     import genesis.mcp.memory_mcp as mod

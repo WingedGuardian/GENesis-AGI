@@ -36,6 +36,39 @@ def _memory_mod():
 logger = logging.getLogger(__name__)
 
 
+async def _filter_ids_in_time_range(
+    db,
+    memory_ids: list[str],
+    time_range_bounds: tuple[str, str],
+    *,
+    boosted_ids: set[str],
+    fallback_pool: set[str],
+    context: str,
+) -> set[str]:
+    """Return memory IDs allowed under ``time_range_bounds`` (degrading fail-closed)."""
+    if not memory_ids:
+        return set()
+    try:
+        from genesis.db.crud import memory_events
+
+        return boosted_ids | await memory_events.filter_memory_ids_in_range(
+            db,
+            memory_ids,
+            time_range_bounds[0],
+            time_range_bounds[1],
+        )
+    except Exception:
+        # Degraded mode only: fall back to the capped pool rather than
+        # dropping the gate entirely, so an off-window hit cannot win
+        # just because the membership lookup failed.
+        logger.warning(
+            "time_range membership check failed (%s); falling back to capped boost pool",
+            context,
+            exc_info=True,
+        )
+        return set(fallback_pool)
+
+
 def _increment_retrieved(qdrant, results) -> None:
     """Increment retrieved_count for results not tracked by HybridRetriever."""
     from genesis.env import memory_writebacks_off
@@ -221,25 +254,34 @@ async def memory_recall(
             include_subsystem=include_subsystem,
             only_subsystem=only_subsystem,
         )
-        _increment_retrieved(memory_mod._qdrant, results)
+        if not time_range_bounds:
+            _increment_retrieved(memory_mod._qdrant, results)
     else:
-        results = await memory_mod._retriever.recall(
-            query,
-            source=source,
-            limit=recall_limit,
-            min_activation=min_activation,
-            wing=wing,
-            room=room,
-            life_domain=life_domain,
-            expand_query_terms=expand_query_terms,
-            include_subsystem=include_subsystem,
-            only_subsystem=only_subsystem,
+        recall_kwargs: dict[str, object] = {
+            "source": source,
+            "limit": recall_limit,
+            "min_activation": min_activation,
+            "wing": wing,
+            "room": room,
+            "life_domain": life_domain,
+            "expand_query_terms": expand_query_terms,
+            "include_subsystem": include_subsystem,
+            "only_subsystem": only_subsystem,
             # Reranking is gated at this MCP tool boundary (config mode +
             # GENESIS_MEMORY_RERANK_OFF kill) so the switch never reaches the
             # hermetic LongMemEval harness or the internal runtime stack.
-            rerank=rerank and graph_expansion.reranker_enabled(),
-            include_deprecated=include_deprecated,
-            event_id_sink=recall_event_sink,
+            "rerank": rerank and graph_expansion.reranker_enabled(),
+            "include_deprecated": include_deprecated,
+            "event_id_sink": recall_event_sink,
+        }
+        if time_range_bounds:
+            # Defer retrieval credit until after the time_range hard-gate and
+            # final limit truncation so rejected off-window / surplus over-fetch
+            # candidates do not get access credit.
+            recall_kwargs["skip_writeback"] = lambda _r: True
+        results = await memory_mod._retriever.recall(
+            query,
+            **recall_kwargs,
         )
         pipeline_used = "standard"
 
@@ -268,7 +310,8 @@ async def memory_recall(
                         query[:80],
                     )
                     results = drift_results
-                    _increment_retrieved(memory_mod._qdrant, drift_results)
+                    if not time_range_bounds:
+                        _increment_retrieved(memory_mod._qdrant, drift_results)
                     pipeline_used = "auto_drift"
             except Exception:
                 logger.warning("drift_recall fallback failed", exc_info=True)
@@ -327,25 +370,15 @@ async def memory_recall(
     # excludes off-window results, and knowledge-base results and memories
     # with no event row are excluded under a range.
     if time_range_bounds:
-        try:
-            from genesis.db.crud import memory_events
-
-            in_range_ids = boosted_ids | await memory_events.filter_memory_ids_in_range(
-                memory_mod._db,
-                [r.memory_id for r in results],
-                time_range_bounds[0],
-                time_range_bounds[1],
-            )
-            results = [r for r in results if r.memory_id in in_range_ids]
-        except Exception:
-            # Degraded mode only: fall back to the capped pool rather than
-            # dropping the gate entirely, so an off-window hit cannot win
-            # just because the membership lookup failed.
-            logger.warning(
-                "time_range membership check failed; falling back to capped boost pool",
-                exc_info=True,
-            )
-            results = [r for r in results if r.memory_id in event_boost_ids]
+        in_range_ids = await _filter_ids_in_time_range(
+            memory_mod._db,
+            [r.memory_id for r in results],
+            time_range_bounds,
+            boosted_ids=boosted_ids,
+            fallback_pool=event_boost_ids,
+            context="initial gate",
+        )
+        results = [r for r in results if r.memory_id in in_range_ids]
 
     # KB noise control: when searching both collections, apply a score floor
     # to knowledge_base results to suppress low-relevance bulk intelligence.
@@ -365,9 +398,11 @@ async def memory_recall(
         )
 
     # Restore the caller's limit after the time-range over-fetch + gate
-    # above, preserving rank order.
+    # above, preserving rank order, then credit only the surviving items.
     if time_range_bounds:
         results = results[:limit]
+        if results:
+            _increment_retrieved(memory_mod._qdrant, results)
 
     # MCP-layer instrumentation: exactly ONE recall_fired per logical recall
     # (MEM-003). The standard / auto_drift paths already emitted one inside
@@ -436,6 +471,16 @@ async def memory_recall(
             surface="compact",
             recall_event_id=recall_event_id,
         )
+        if time_range_bounds and results:
+            allowed_ids = await _filter_ids_in_time_range(
+                memory_mod._db,
+                [r.memory_id for r in results],
+                time_range_bounds,
+                boosted_ids=boosted_ids,
+                fallback_pool=event_boost_ids,
+                context="compact graph expansion",
+            )
+            results = [r for r in results if r.memory_id in allowed_ids]
         # WS-3 B1 gate 4 (injection): the compact branch returns external
         # previews and RETURNS before the full-path wrap/emit below — record
         # here too so compact recalls are not undercounted (observe-only).
@@ -637,36 +682,24 @@ async def memory_recall(
             recall_event_id=recall_event_id,
         )
         if time_range_bounds and enriched:
-            try:
-                from genesis.db.crud import memory_events
-
-                candidate_ids = [
-                    d["memory_id"]
-                    for d in enriched
-                    if isinstance(d, dict) and d.get("memory_id")
-                ]
-                allowed_ids = boosted_ids | await memory_events.filter_memory_ids_in_range(
-                    memory_mod._db,
-                    candidate_ids,
-                    time_range_bounds[0],
-                    time_range_bounds[1],
-                )
-                enriched = [
-                    d
-                    for d in enriched
-                    if isinstance(d, dict) and d.get("memory_id") in allowed_ids
-                ]
-            except Exception:
-                logger.warning(
-                    "time_range membership check failed after corrective recall; "
-                    "falling back to capped boost pool",
-                    exc_info=True,
-                )
-                enriched = [
-                    d
-                    for d in enriched
-                    if isinstance(d, dict) and d.get("memory_id") in event_boost_ids
-                ]
+            candidate_ids = [
+                d["memory_id"]
+                for d in enriched
+                if isinstance(d, dict) and d.get("memory_id")
+            ]
+            allowed_ids = await _filter_ids_in_time_range(
+                memory_mod._db,
+                candidate_ids,
+                time_range_bounds,
+                boosted_ids=boosted_ids,
+                fallback_pool=event_boost_ids,
+                context="after corrective recall",
+            )
+            enriched = [
+                d
+                for d in enriched
+                if isinstance(d, dict) and d.get("memory_id") in allowed_ids
+            ]
     # Graph expansion (benchmark-proven +12.6pp): merge 1-hop linked neighbors
     # of the recalled top-K — seeded from the retriever's results exactly like
     # the LongMemEval graph arm. AFTER CRAG (additive: CRAG dedups/trims to
@@ -681,10 +714,21 @@ async def memory_recall(
             surface="full",
             recall_event_id=recall_event_id,
         )
+        _neighbors = _expanded[len(results) :]
+        if time_range_bounds and _neighbors:
+            allowed_neighbor_ids = await _filter_ids_in_time_range(
+                memory_mod._db,
+                [n.memory_id for n in _neighbors],
+                time_range_bounds,
+                boosted_ids=boosted_ids,
+                fallback_pool=event_boost_ids,
+                context="full graph expansion",
+            )
+            _neighbors = [n for n in _neighbors if n.memory_id in allowed_neighbor_ids]
         _existing_ids = {d.get("memory_id") for d in enriched if isinstance(d, dict)}
         enriched.extend(
             asdict(n) | {"via_graph": True}
-            for n in _expanded[len(results) :]
+            for n in _neighbors
             if n.memory_id not in _existing_ids  # CRAG may have re-added one
         )
     except Exception:
