@@ -3,7 +3,10 @@
 Genesis-originated messages use the [pull outbox](agent-outbox.md). A reply
 supplies the outgoing message's contextId and metadata.inReplyTo. The first
 distinct reply is reserved atomically with its native task; an exact retry
-reuses that task, and later conversation turns omit inReplyTo.
+reuses that task, and later conversation turns omit inReplyTo. For a same-owner peer, the
+turn a reply starts is told in its system prompt which outgoing message it
+answers, and is given that message's text when the bounded history no longer
+shows it, so the answer is not read as a fresh request.
 
 This is an asynchronous A2A 1.0 HTTP+JSON interface, using SDK 1.2.2 models on
 the existing Flask/runtime loop. Genesis reasons independently with its identity,
@@ -49,6 +52,26 @@ background autonomy remain in force. A changed/revoked relationship takes effect
 on the next request; no new admission or disclosure is allowed. Accepted work is
 Genesis-owned and can be canceled explicitly; revocation does not replay it or
 introduce new per-tool leases. See restore/epoch cautions in the registry guide.
+
+### What a peer turn can reach
+
+The owner's enrolment of a same-owner peer (registration plus its grants) is
+the explicit approval that roots the background sessions that peer's messages
+start. Revoking the peer withdraws it on the next request.
+
+A peer turn runs as a managed session, and every managed session is denied
+these tools:
+`campaign_create`, `campaign_update`, `campaign_resume`, `campaign_trigger`,
+`task_control`, `experiment_run`, `evo_run`, `reflex_signal_resolve`,
+`cognitive_modification_rollback`, `pr_verification_close`, `ego_goal_create`,
+`ego_goal_update`, `ego_goal_progress`, `ego_focus_reset`, `skill_replay_run`,
+`zero_drop_ack` and `document_delete` (`_NO_PEER_TURN_CONTROL` in
+`cc/direct_session.py`). `ego_decision` is denied too, unless the peer holds
+`owner_relay`. A relaying peer can then record a ruling the owner made through
+it. Owner and ego dispatches keep all of these. These denies come on top of the
+profile's own list, which already removes Bash, `task_submit` and
+`direct_session_run` from every background session. A cross-owner peer's
+contained turn runs with no tools at all.
 
 ### Owner relay (optional, per peer)
 
@@ -161,10 +184,12 @@ refuses to traverse. The agent's machine must resolve the configured host name
 (on a tailnet, enable the tailnet's DNS on that machine).
 
 Each `genesis_ask` runs a full Genesis background session on the owner's shared
-model limits, and at most two peer turns run at once. The client defaults to
-the read-only `observe` profile; pass `profile: "interact"` only when Genesis
-must act (send a message, file a report, browse), since `interact` runs on the
-largest model. Genesis starts each turn with no knowledge of the calling
+model limits, and at most two peer turns run at once. The client sends a
+`profile` only when the caller passes one, so Genesis's own default applies: a
+same-owner agent gets `interact` (it can act: send a message, file a report,
+browse; it runs on the largest model) when the autonomy level allows it, else
+`observe`; a cross-owner agent gets `observe`. Pass `profile: "observe"` to keep a
+question read-only. Genesis starts each turn with no knowledge of the calling
 session, so the caller writes a self-contained brief. A completed task whose reply looked like
 a credential comes back with `replyError: disclosure_refused` and no text; the
 client says so rather than returning an empty answer.

@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import NamedTuple
 
 import aiosqlite
 
+from genesis.db.credential_keys import CREDENTIAL_WHERE
 from genesis.db.crud._fts import fetch_fts
 
 # #2426: a credential reference's value is held out of knowledge_units.body
@@ -43,6 +46,37 @@ def _reference_row(project_type: str | None, domain: str | None) -> bool:
     return (project_type or "").strip().lower() == "reference" and (
         (domain or "").strip().lower().startswith("reference.")
     )
+
+
+# Every credential row's body with its held value: what a recall query is
+# checked against before it leaves the box (memory/query_embedding.py).
+_CREDENTIAL_SNAPSHOT = (
+    "SELECT k.body, k.secret_ref, s.value FROM knowledge_units k "  # noqa: S608 - static predicate
+    "LEFT JOIN reference_secrets s ON s.id = k.secret_ref "
+    f"WHERE {CREDENTIAL_WHERE}"
+)
+_CREDENTIAL_PARAMETERS = (CREDENTIAL_DOMAIN,)
+
+
+def read_credential_snapshot(reader: sqlite3.Connection) -> list[tuple]:
+    """The snapshot through a caller-owned synchronous connection."""
+    return reader.execute(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS).fetchall()
+
+
+async def credential_snapshot(db) -> list[tuple]:
+    """The snapshot on *db*'s own connection, as its transaction sees it."""
+    return list(await db.execute_fetchall(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS))
+
+
+async def committed_credential_snapshot(db) -> list[tuple]:
+    """The snapshot as committed, isolated from a shared writer's transaction."""
+    return list(await db.execute_committed_fetchall(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS))
+
+
+async def main_database_path(db: aiosqlite.Connection) -> Path | None:
+    """The file behind *db*'s main schema, or None for an in-memory database."""
+    databases = await db.execute_fetchall("PRAGMA database_list")
+    return next((Path(filename) for _, name, filename in databases if name == "main" and filename), None)
 
 
 async def _insert_secret(

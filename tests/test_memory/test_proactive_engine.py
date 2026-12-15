@@ -357,6 +357,7 @@ async def test_proactive_context_passes_file_keywords_as_extra_fts_terms():
         stats=None,
         defer_side_effects=False,
         trace=None,
+        prepared=None,
     ):
         captured["extra"] = extra_fts_terms
         captured["rerank"] = rerank
@@ -506,6 +507,7 @@ async def test_proactive_context_requests_noise_filter():
         stats=None,
         defer_side_effects=False,
         trace=None,
+        prepared=None,
     ):
         captured["filter_noise"] = filter_noise
         return []
@@ -536,6 +538,7 @@ async def test_proactive_context_surfaces_engine_stats():
         stats=None,
         defer_side_effects=False,
         trace=None,
+        prepared=None,
     ):
         if stats is not None:
             stats["rerank_executed"] = True
@@ -564,6 +567,7 @@ async def test_proactive_context_surfaces_engine_stats():
         stats=None,
         defer_side_effects=False,
         trace=None,
+        prepared=None,
     ):
         if stats is not None:
             stats["rerank_executed"] = False

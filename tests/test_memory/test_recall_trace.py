@@ -244,8 +244,9 @@ async def test_recall_fills_the_trace_sink_and_stamps_recall_fired(
 
     embed = MagicMock()
     embed.embed = AsyncMock(return_value=[0.1] * 1024)
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
     db.execute = AsyncMock()
+    db.execute_fetchall = AsyncMock(return_value=[])  # no held reference values
     db.commit = AsyncMock()
     retriever = HybridRetriever(embedding_provider=embed, qdrant_client=MagicMock(), db=db)
 
@@ -546,8 +547,9 @@ async def test_zero_hit_recall_still_fills_the_trace(mock_qdrant, mock_crud, moc
     mock_links.inter_candidate_links = AsyncMock(return_value=[])
     embed = MagicMock()
     embed.embed = AsyncMock(return_value=[0.1] * 1024)
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
     db.execute = AsyncMock()
+    db.execute_fetchall = AsyncMock(return_value=[])  # no held reference values
     db.commit = AsyncMock()
     retriever = HybridRetriever(embedding_provider=embed, qdrant_client=MagicMock(), db=db)
 

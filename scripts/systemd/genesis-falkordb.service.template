@@ -136,7 +136,8 @@ RestartSec=5
 # backstop that holds regardless.
 MemoryMax=1G
 LimitNOFILE=65536
-# No OOMScoreAdjust: lowering oom_score_adj needs CAP_SYS_RESOURCE, which an
+# No OOMScoreAdjust: lowering oom_score_adj below the inherited
+# oom_score_adj_min needs CAP_SYS_RESOURCE, which an
 # unprivileged `systemd --user` manager does not have. systemd treats the
 # failure as non-fatal, so the directive would sit here reporting itself as
 # configured (via `systemctl show`) while the process keeps the manager's

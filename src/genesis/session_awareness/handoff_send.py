@@ -85,9 +85,14 @@ def load_peers() -> dict[str, dict[str, Any]]:
         merged = merge_local_overlay(base if isinstance(base, dict) else {}, base_path, strict=True)
     except ConfigOverlayError as exc:
         raise PeerError(f"peers overlay unreadable: {exc}") from exc
-    peers = merged.get("peers") or {}
+    # Only an absent key means none: a present `peers: []`, null or 0 is
+    # malformed, not empty, so it must not read as "no peers configured" either.
+    peers = merged.get("peers", {})
     if not isinstance(peers, dict):
-        raise PeerError("peers config: `peers` must be a mapping keyed by peer name")
+        raise PeerError(
+            "peers config: `peers` must be a mapping keyed by peer name "
+            "(write `peers: {}` for none)"
+        )
     for k, v in peers.items():
         if not isinstance(v, dict):
             raise PeerError(f"peers config: peer {k!r} must be a mapping of settings")

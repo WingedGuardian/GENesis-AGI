@@ -1363,3 +1363,93 @@ def test_committed_policy_ships_manual_approval_required_true():
         f"Found {raw.get('manual_approval_required')!r}. The autonomous-CLI "
         "approval gate is mandatory & non-negotiable; never ship it default-off."
     )
+
+
+async def _sentinel_pending(approval_gate, policy_id: str, reason: str) -> str:
+    _, request_id, _ = await approval_gate.ensure_approval(
+        subsystem="sentinel", policy_id=policy_id,
+        action_label=f"Sentinel: {reason}",
+        action_type=policy_id,
+        invocation=None,
+        extra_context={"trigger_reason": reason},
+    )
+    return request_id
+
+
+@pytest.mark.asyncio
+async def test_approve_all_never_sweeps_sentinel_approvals(
+    runtime, approval_gate, approval_manager,
+):
+    """An "Approve all" tap must not approve a Sentinel row. A sentinel_action
+    row runs shell commands the owner has not read; a sentinel_dispatch row
+    starts a remediation session. Each is approved on its own card only."""
+    dispatch_id = await _sentinel_pending(approval_gate, "sentinel_dispatch", "OOM")
+    action_id = await _sentinel_pending(approval_gate, "sentinel_action", "restart qdrant")
+    # Control: an ordinary row the sweep must still approve.
+    await approval_gate.ensure_approval(
+        subsystem="ego", policy_id="ego_cycle", action_label="ego cycle",
+        invocation=None, api_call_site_id="7_ego_cycle", api_error=None,
+    )
+
+    swept = await approval_gate.approve_all_pending(resolved_by="telegram:batch:1")
+
+    assert swept == 1, "control: the sweep should approve the ordinary row"
+    for request_id in (dispatch_id, action_id):
+        row = await approval_manager.get_by_id(request_id)
+        assert row["status"] == "pending", (
+            f"{row['action_type']} was swept by Approve all"
+        )
+
+
+@pytest.mark.asyncio
+async def test_sentinel_card_has_no_approve_all_button(
+    runtime, approval_gate, approval_manager,
+):
+    """A Sentinel card offers only its own Approve: the batch button would
+    approve unrelated rows from a card that names one problem."""
+    await approval_gate.ensure_approval(
+        subsystem="ego", policy_id="ego_cycle", action_label="ego cycle",
+        invocation=None, api_call_site_id="7_ego_cycle", api_error=None,
+    )
+    await _sentinel_pending(approval_gate, "sentinel_action", "restart qdrant")
+
+    ego_markup = runtime.pipeline.sent[0][2]
+    sentinel_markup = runtime.pipeline.sent[1][2]
+    # Control: an ordinary card still carries the batch row.
+    assert len(ego_markup.inline_keyboard) == 2
+    assert [
+        b.callback_data for row in sentinel_markup.inline_keyboard for b in row
+    ] == [sentinel_markup.inline_keyboard[0][0].callback_data]
+    assert sentinel_markup.inline_keyboard[0][0].callback_data.startswith("cli_approve:")
+
+
+@pytest.mark.asyncio
+async def test_sentinel_card_text_matches_its_keyboard(
+    runtime, approval_gate, approval_manager,
+):
+    """A Sentinel card names only what works on it: no batch hint, no bare
+    "approve" in the topic (that resolves CLI fallback rows only)."""
+    await approval_gate.ensure_approval(
+        subsystem="ego", policy_id="ego_cycle", action_label="ego cycle",
+        invocation=None, api_call_site_id="7_ego_cycle", api_error=None,
+    )
+    await _sentinel_pending(approval_gate, "sentinel_dispatch", "OOM")
+    await approval_gate.ensure_approval(
+        subsystem="inbox", policy_id="inbox_evaluation",
+        action_label="inbox evaluation", invocation=_invocation(),
+        api_call_site_id=None, api_error=None,
+    )
+    sentinel_text = runtime.pipeline.sent[1][0]
+    later_text = runtime.pipeline.sent[2][0]
+    assert "batch button" not in sentinel_text
+    assert "in the Approvals topic" not in sentinel_text
+    assert "reply <code>approve</code>" in sentinel_text
+    # The count a batch tap would approve leaves the Sentinel row out: the
+    # third card sees one other (the ego row), not two.
+    assert "1 other approval(s) pending" in later_text
+
+
+@pytest.mark.asyncio
+async def test_pending_count_leaves_out_sentinel_rows(approval_gate, approval_manager):
+    await _sentinel_pending(approval_gate, "sentinel_action", "restart qdrant")
+    assert await approval_gate.get_pending_count() == 0

@@ -73,6 +73,14 @@ class NativeEnvironment:
         return MappingProxyType({**self.frozen, "INVOCATION_ID": invocation_id})
 
 
+def public_detail(error):
+    """A capacity shortfall's fixed, numbers-only reason (#5498); empty for anything else."""
+    reason = getattr(error, 'public_reason', None)
+    if isinstance(reason, str) and reason.isascii() and reason.isprintable() and len(reason) <= 200:
+        return ': ' + reason
+    return ''
+
+
 def sampled_owned_oom(scope):
     """Fresh validated samples may expose a later kill in either counter file."""
     facts = scope["facts"]
@@ -364,7 +372,9 @@ def reporter(snapshot, modules, ack_fd):
             '--persistence', options['persistence'], '--managed-config', options['managed_config']],
             queued_factory=bound_factory, queued_native_environment=environment)
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-        print('code-intel: captured reporter refused/failed: ' + type(error).__name__, file=sys.stderr)
+        # Class only, except a capacity shortfall's numbers-only reason (#5498).
+        print('code-intel: captured reporter refused/failed: ' + type(error).__name__
+              + public_detail(error), file=sys.stderr)
         return 125
     finally:
         if output is not None:
@@ -535,6 +545,9 @@ class QueuedRun:
                     registration_sha256=self.queue._native.digest(self.registration),
                     before_ns=time.monotonic_ns()))
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                if public_detail(error):
+                    print('code-intel: native intent refused: ' + type(error).__name__
+                          + public_detail(error), file=sys.stderr)
                 # The observer still owns Popen. A refused/unknown acknowledgement
                 # cannot create a child, including after a successful DB commit.
                 raise ValueError("native intent refused or unacknowledged") from error
