@@ -238,6 +238,17 @@ class GuardianWatchdog:
 
         current_state = status.get("current_state", "unknown")
 
+        # An owner approval question waiting for an answer, or the owner's Deny
+        # for this outage, keeps the Guardian in confirmed_dead ON PURPOSE: a
+        # reset would close the question as stale or wipe the Deny. A status
+        # without these keys (an older Guardian) is judged as before.
+        denied = status.get("denied_incident")
+        if status.get("open_gate") or (denied and denied == status.get("first_failure_at")):
+            if self._consecutive_stuck:
+                logger.info("Guardian is waiting on an owner approval question; not resetting")
+            self._consecutive_stuck = 0
+            return
+
         if current_state in ("confirmed_dead", "recovering", "recovered"):
             self._consecutive_stuck += 1
             logger.info(
@@ -253,6 +264,19 @@ class GuardianWatchdog:
                 result = await self._remote.reset_state()
                 self._last_reset_at = datetime.now(UTC)
 
+                if result.get("busy"):
+                    # A Guardian check was running: not a failed reset. Try
+                    # again at the next tick, without the cooldown.
+                    logger.info("Guardian check running; reset-state retried next tick")
+                    self._last_reset_at = None
+                    return
+                if result.get("held"):
+                    # The gateway found an owner question or Deny holding this
+                    # outage (opened after the status read above): leave it.
+                    logger.info("Guardian is waiting on an owner approval question; not resetting")
+                    self._last_reset_at = None
+                    self._consecutive_stuck = 0
+                    return
                 if result.get("ok"):
                     stuck_count = self._consecutive_stuck
                     self._consecutive_stuck = 0

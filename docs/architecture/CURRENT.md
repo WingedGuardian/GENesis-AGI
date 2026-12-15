@@ -3061,7 +3061,15 @@ verified: 204c69c1f 2026-11-22
   Proxmox disk/RAM provisioning verbs) and container side (`watchdog.py`
   monitors the host Guardian every awareness tick, incl. git-SHA code-drift
   detection; the drift comparison runs only on `main` and `live`, while the
-  host reconcilers that share its version probe run on any branch).
+  host reconcilers that share its version probe run on any branch; after two
+  reads of a Guardian stuck in confirmed_dead/recovering/recovered it runs the
+  gateway's `reset-state`, but never while the Guardian holds an owner approval
+  question open (`open_gate`) or a Deny for the current outage
+  (`denied_incident` == `first_failure_at`); `reset-state` makes the same
+  check itself with the Guardian timer stopped, refuses while a Guardian check
+  runs or its timer cannot be stopped, itself restarts only a timer it stopped
+  (the watchdog still restarts the timer after a successful reset), and
+  otherwise clears those fields with the outage).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
