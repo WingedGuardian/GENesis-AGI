@@ -59,7 +59,12 @@ def _bootstrap_qdrant_block() -> str:
 
 
 def _run_bootstrap_block(
-    tmp_path: Path, unit_text: str | None, *, runs: int = 1, lib_text: str | None = None
+    tmp_path: Path,
+    unit_text: str | None,
+    *,
+    runs: int = 1,
+    lib_text: str | None = None,
+    fail_try_restart: bool = False,
 ):
     """Run the bootstrap block `runs` times against an owned unit dir.
 
@@ -82,6 +87,11 @@ def _run_bootstrap_block(
     calls = tmp_path / "systemctl.calls"
     summary = tmp_path / "summary"
     block = _bootstrap_qdrant_block()
+    systemctl_stub = (
+        f"systemctl() {{ printf '%s\\n' \"$*\" >> {str(calls)!r}; "
+        + ('case "$*" in *try-restart*) return 1 ;; esac; ' if fail_try_restart else "")
+        + "}\n"
+    )
     script = (
         "set -euo pipefail\n"
         f"SYSTEMD_USER_DIR={str(units)!r}\n"
@@ -89,8 +99,8 @@ def _run_bootstrap_block(
         "SERVICES_UPDATED=0\n"
         "GENESIS_MU_CHANGED=0\n"
         f"GENESIS_DEPLOY_SUMMARY={str(summary)!r}\n"
-        f"systemctl() {{ printf '%s\\n' \"$*\" >> {str(calls)!r}; }}\n"
-        "genesis_mu_summary() { printf '%s\\n' \"$*\" >> \"$GENESIS_DEPLOY_SUMMARY\"; }\n"
+        + systemctl_stub
+        + "genesis_mu_summary() { printf '%s\\n' \"$*\" >> \"$GENESIS_DEPLOY_SUMMARY\"; }\n"
         + (block * runs)
         + 'echo "MIGRATED=${GENESIS_QDRANT_MIGRATED:-unset}"\n'
     )
@@ -282,6 +292,25 @@ def test_bootstrap_records_rc2_failure_with_nothing_migrated(tmp_path):
     assert "WARNING qdrant.service:" in text
     assert "updated qdrant.service:" not in text
     assert calls == ["--user daemon-reload"]
+
+
+def test_bootstrap_warns_when_qdrant_try_restart_fails_after_migration(tmp_path):
+    """If try-restart fails after migrating the unit, the next run will see the
+    migrated unit and skip restarting, so the deploy summary must carry a
+    WARNING qdrant.service: line noting the new limits are not live yet."""
+    result, calls, unit, summary = _run_bootstrap_block(
+        tmp_path,
+        UNIT_TEMPLATE.format(memory="4G", oom="-500"),
+        fail_try_restart=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unit.read_text() == UNIT_TEMPLATE.format(memory="25%", oom="100")
+    assert calls == ["--user daemon-reload", "--user try-restart qdrant.service"]
+    lines = summary.read_text().splitlines() if summary.exists() else []
+    assert any(
+        line.startswith("WARNING qdrant.service:") and "not live" in line
+        for line in lines
+    ), lines
 
 
 def test_bootstrap_leaves_a_unit_without_the_directives_alone(tmp_path):

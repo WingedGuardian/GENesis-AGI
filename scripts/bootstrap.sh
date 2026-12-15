@@ -1918,7 +1918,9 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     # restart to take effect. try-restart is a no-op when qdrant is not
     # running, and it is requested ONLY when the migration rewrote the unit.
     if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
-        systemctl --user try-restart qdrant.service 2>/dev/null || true
+        if ! systemctl --user try-restart qdrant.service 2>/dev/null; then
+            genesis_mu_summary "WARNING qdrant.service: migrated unit was written, but try-restart failed; new limits are not live yet"
+        fi
     fi
     # Retire graph engine copies no unit runs: everything under the deps dir
     # except this run's verified copy and the one the unit (as it now stands,
