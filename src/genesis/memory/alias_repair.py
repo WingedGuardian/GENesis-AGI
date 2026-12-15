@@ -13,8 +13,8 @@ anything decides, and two spellings there leave the token as it is):
 1. ``knowledge_unit``: the text of every knowledge unit linked to the memory
    (stored as written, never by the old rule);
 2. ``transcript``: the row's own source messages, the user and assistant text
-   the extractor read (cut where it cuts), without tool output or injected
-   recall, and only when every message there predates the row;
+   the extractor read (cut where it cuts), without tool or command output or
+   injected recall, and only when every message there predates the row;
 3. ``reference``: the install reference set (repo paths and branches, names
    under the Genesis and Claude homes, a few external slugs);
 4. ``source``: tokens in the install repo's committed text (event names such as
@@ -101,7 +101,19 @@ EXTERNAL_SLUGS = ("anthropics/claude-code", "@anthropic-ai/claude-code")
 _TC = r"[\w.~@:+/-]"
 _SOURCE_TOKEN = re.compile(_TC + "+")
 _TRAILING = ".:"  # sentence punctuation after a token, not part of it
-_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+#: Spans the extractor read but that are not what the user or assistant wrote:
+#: injected reminders, and command output a user record carries (``!`` shell
+#: passthrough, local slash-command output). The typed command (``<bash-input>``,
+#: ``<command-name>``, ``<command-args>``) stays. A span whose closer the cut
+#: removed runs to the end of the text.
+_NOT_SAID_TAGS = (
+    "system-reminder",
+    "bash-stdout",
+    "bash-stderr",
+    "local-command-stdout",
+    "local-command-stderr",
+)
+_NOT_SAID = re.compile(r"<(" + "|".join(_NOT_SAID_TAGS) + r")>.*?(?:</\1>|\Z)", re.DOTALL)
 _RECALL_TAG = re.compile(r"\[(?:Memory|KB|Procedure)[ ·|]")
 
 TranscriptReader = Callable[[str, tuple[int, int], "str | None"], "str | None"]
@@ -112,7 +124,7 @@ Span = tuple[int, int]
 class Row:
     """One stored text the old rule may have rewritten, with its proof sources."""
 
-    id: str
+    id: str  # the row's key in its store
     store: str
     content: str
     source: str = "unknown"
@@ -120,6 +132,7 @@ class Row:
     line_range: tuple[int, int] | None = None
     knowledge_text: str | None = None
     created_at: str | None = None  # ISO time the row was written
+    memory_id: str | None = None  # the memory this row is a copy of
 
 
 @dataclass(frozen=True)
@@ -254,7 +267,12 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
     an offset, gives no cutoff. Not detectable: an uncommitted local copy of the
     fix, removed before update.sh brought it. It moved no HEAD and left no row, so
     update.sh's later start is used and the cutoff falls after that copy's fixed
-    code first ran.
+    code first ran. Nor, when the reflog cannot be read and the migration ran once
+    or never, a checkout of the fix by hand, reverted before the update that
+    brought it: the update's start is then the cutoff, by owner ruling (update
+    history is enough without a reflog). If fixed code booted the server in that
+    window, the migration's first run precedes that start and the check above
+    gives no cutoff; a window in which no server booted the fix is not caught.
     """
     from genesis.observability.snapshots.deploy_health import resolve_commit
 
@@ -390,6 +408,11 @@ class ReferenceSet:
             if install and stem and stem != entry.rsplit("/", 1)[-1]:
                 self._stems.setdefault(stem.lower(), set()).add(stem)
 
+    def same_ignoring_case(self, token: str) -> set[str]:
+        """Entries equal to ``token`` except for letter case."""
+        first = next((seg for seg in token.split("/") if seg), "").lower()
+        return {e for e in self._by_segment.get(first, ()) if e.lower() == token.lower()}
+
     def proven(self, cand: str, spans: tuple[Span, ...]) -> frozenset[str]:
         key = (cand, spans)
         if key not in self._cache:
@@ -450,7 +473,8 @@ def _in_shape(token: str, s: int, e: int) -> bool:
 
 def _prose_shaped(token: str, canonical: str) -> bool:
     """One letters-only word joined by ``-`` or ``/`` (``Claude Code-native``,
-    ``MCP/Claude Code``): read as prose unless a source proves an identifier."""
+    ``MCP/Claude Code``): read as prose unless a tier proves an identifier; repo
+    source text proves one only when the repo never writes it capitalised."""
     c = re.escape(canonical)
     pattern = rf"[A-Za-z]+[-/]{c}|{c}[-/][A-Za-z]+"
     return re.fullmatch(pattern, token) is not None
@@ -513,6 +537,21 @@ def _is_slot(
         len(occs) == 1
         and re.fullmatch(re.escape(canonical) + r"-\d{1,2}", token) is not None
         and _SLOT_ALIAS in (a.lower() for a in spelled[canonical])
+    )
+
+
+def _capitalised_elsewhere(
+    restored: str, spans: tuple[Span, ...], *indexes: ReferenceSet | None
+) -> bool:
+    """Whether any index holds ``restored`` as a whole token spelled differently,
+    with an upper-case alias. The proving entry itself never counts, so a token
+    the repo writes only as ``Cc/Cf`` still restores; a capitalised spelling
+    inside a longer token (``blocked-on-Live-CC``) is not looked at."""
+    return any(
+        entry != restored and any(c.isupper() for c in "".join(_spelt(entry, spans)))
+        for index in indexes
+        if index is not None
+        for entry in index.same_ignoring_case(restored)
     )
 
 
@@ -595,6 +634,15 @@ def plan_row(
                     if name in _TEXT_TIERS and any(a.isupper() for a in spelling):
                         restored = tier = None
                         spelling, reason = (), "prose"
+                    elif (
+                        name == "source"
+                        and prose
+                        and _capitalised_elsewhere(restored, spans, index, veto)
+                    ):
+                        # The repo also writes this prose-shaped token with a
+                        # capitalised alias, so its casing here is not proven.
+                        restored = tier = None
+                        spelling, reason = (), "prose"
                 else:
                     reason = "ambiguous"
                 break
@@ -612,6 +660,17 @@ def plan_row(
     return RowPlan(row, "".join([*new, row.content[pos:]]), tuple(decisions))
 
 
+def extractor_view(text: str) -> str:
+    """``text`` as the extractor cut it (``format_chunk_for_extraction``), then
+    without ``_NOT_SAID`` spans or recall-tag lines. Cut first, so a span the cut
+    left open still goes; each span becomes a line break, so its neighbours never
+    join into one token."""
+    if len(text) > EXTRACT_MAX_CHARS:
+        text = text[:EXTRACT_KEEP_CHARS]
+    kept = _NOT_SAID.sub("\n", text).splitlines()
+    return "\n".join(ln for ln in kept if not _RECALL_TAG.search(ln))
+
+
 def read_source_messages(
     path: str, line_range: tuple[int, int], created_at: str | None
 ) -> str | None:
@@ -619,9 +678,10 @@ def read_source_messages(
     0-based, as the extractor stores them) of a transcript, parsed as
     ``util/jsonl`` parses it for extraction and cut where the extractor cuts a long
     message (``EXTRACT_MAX_CHARS``), so it holds only text the extractor saw. Tool
-    output, thinking, injected context records, ``<system-reminder>`` blocks and
-    recall-tag lines are left out. None when the file is missing or no longer holds
-    those lines, or when any user or assistant message there has no readable
+    output, thinking, injected context records, ``_NOT_SAID`` spans and recall-tag
+    lines are left out (``extractor_view``). Lines split on newline only, as the
+    extractor's byte reader splits them. None when the file is missing or no
+    longer holds those lines, or when any user or assistant message there has no readable
     timestamp at or before ``created_at`` (the row's): a transcript rewritten at the
     same path may hold other messages on the stored lines."""
     written = _when(created_at) if created_at else None
@@ -631,7 +691,7 @@ def read_source_messages(
     texts: list[str] = []
     last = -1
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for n, raw in enumerate(f):
                 if n > end:
                     break
@@ -643,11 +703,7 @@ def read_source_messages(
                     said = _when(msg.timestamp, naive_is_utc=False) if msg.timestamp else None
                     if said is None or said > written:
                         return None
-                    text = msg.text
-                    if len(text) > EXTRACT_MAX_CHARS:
-                        text = text[:EXTRACT_KEEP_CHARS]
-                    kept = _REMINDER.sub("", text).splitlines()
-                    texts.append("\n".join(ln for ln in kept if not _RECALL_TAG.search(ln)))
+                    texts.append(extractor_view(msg.text))
     except OSError:
         return None
     return "\n".join(texts) if last >= end else None
@@ -674,11 +730,13 @@ def repo_source_tokens(
     repo: Path, aliases: dict[str, str], *, about_rule: bool = False
 ) -> list[str]:
     """Tokens in ``repo``'s committed text holding an alias followed by a joiner
-    (``cc.invocation_failed``, ``cc-node-lockstep``), or ending the token after a
-    ``/`` or a dotted name (``lib/cc``, ``genesis.cc``), read at ``HEAD``, outside
+    (``cc.invocation_failed``, ``cc-node-lockstep``), or after a ``/``, a ``-`` or
+    a dotted name (``lib/cc``, ``tool-cc``, ``genesis.cc``): every shape
+    ``_in_shape`` accepts. Read at ``HEAD``, outside
     ``_NOT_SOURCE`` and outside every file that discusses the alias rule itself: one
     naming ``_RULE_SYMBOLS``, or quoting a canonical form in a path or identifier
-    (``/Claude Code``, ``Claude Code-tmp``), whose tokens may be the rule's examples.
+    (``/Claude Code``, ``x-Claude Code``, ``Claude Code-tmp``), whose tokens may be
+    the rule's examples.
     With ``about_rule``, the tokens of those files only: they may veto, never prove."""
     keys = [alias for alias, canonical in aliases.items() if alias != canonical]
     if not keys:
@@ -687,7 +745,7 @@ def repo_source_tokens(
     rule_text = "|".join(
         [
             *map(_ere, _RULE_SYMBOLS),
-            f"/({canon})",
+            f"[-/]({canon})",
             f"[[:alnum:]_]\\.({canon})",
             f"({canon})[-/._:][[:alnum:]]",
         ]
@@ -704,7 +762,7 @@ def repo_source_tokens(
     # A whole token (leftmost-longest), so the filter below sees ``lib/ccache``
     # whole and never keeps its ``lib/cc`` prefix.
     pattern = (
-        rf"[[:alnum:]_.~@:+/-]*(({alts})[-_.:/]|(/|[[:alnum:]_]\.)({alts}))[[:alnum:]_.~@:+/-]*"
+        rf"[[:alnum:]_.~@:+/-]*(({alts})[-_.:/]|([-/]|[[:alnum:]_]\.)({alts}))[[:alnum:]_.~@:+/-]*"
     )
     found = _git(
         repo,

@@ -37,6 +37,17 @@ def _load_script() -> types.ModuleType:
 _AFTER_FIX = "00000000-0000-4000-8000-000000000006"
 
 
+# 4921058708: the planner's spellings come from a test alias file (the seed's two
+# aliases), never the developer's; tests of the file itself set their own.
+@pytest.fixture(autouse=True)
+def _seed_aliases(tmp_path, monkeypatch):
+    from genesis.memory import entity_resolution
+
+    path = tmp_path / "entity_aliases.yaml"
+    path.write_text('aliases:\n  "CC": "Claude Code"\n  "claude-code": "Claude Code"\n')
+    monkeypatch.setattr(entity_resolution, "_ALIAS_PATH", path)
+
+
 _FIX_FILE = "src/genesis/db/data_migrations/d20261209155417_rekey_alias_entities.py"
 
 
@@ -388,3 +399,112 @@ def test_fenced_database_is_not_opened(tmp_path, capsys, monkeypatch):
     assert _run(script, repo, db_path) != 0
     captured = capsys.readouterr()
     assert "fenced" in captured.err and "Candidate tokens" not in captured.out
+    # 4921058638: the fence checks quarantine and readable admission state, not restores
+    assert "restoring" not in captured.err
+
+
+# 4920994312: a memory's not-yet-embedded pending copy is planned from the same
+# proof as its memory_fts copy (the linked knowledge unit outranks the reference).
+_KIT = "00000000-0000-4000-8000-000000000008"
+
+
+def _two_copies(db_path: pathlib.Path, mid: str, *, metadata: bool = True) -> None:
+    db = sqlite3.connect(db_path)
+    db.execute(
+        "INSERT INTO memory_fts VALUES (?, 'run bin/Claude Code-kit now', 'memory', '', "
+        "'knowledge_base')",
+        (mid,),
+    )
+    if metadata:
+        db.execute(
+            "INSERT INTO memory_metadata VALUES (?, NULL, '2027-10-26T18:42:37+00:00')", (mid,)
+        )
+    db.execute(
+        "INSERT INTO pending_embeddings VALUES ('p8', ?, 'run bin/Claude Code-kit now', "
+        "'pending', 'knowledge_ingest', NULL, NULL, '2027-10-26T18:42:37+00:00')",
+        (mid,),
+    )
+    db.execute(
+        "INSERT INTO knowledge_units VALUES ('k9', ?, 'Kit', 'run bin/claude-code-kit', NULL, "
+        "NULL, '2027-10-26T18:42:37+00:00')",
+        (mid,),
+    )
+    db.commit()
+    db.close()
+
+
+def test_every_copy_of_a_memory_is_planned_from_one_proof(tmp_path, capsys):
+    repo, db_path = _setup(tmp_path)
+    _two_copies(db_path, _KIT)
+    table = tmp_path / "table.tsv"
+    refs = ("src/genesis/cc/x.py", "bin/cc-kit")
+    assert _run(_load_script(), repo, db_path, "--table-out", str(table), references=refs) == 0
+    rows = [line.split("\t") for line in table.read_text().splitlines()[1:]]
+    kit = [r for r in rows if r[1] == "bin/Claude Code-kit"]
+    assert kit == [["2", "bin/Claude Code-kit", "bin/claude-code-kit", "knowledge_unit"]]
+    out = capsys.readouterr().out
+    assert "Memories whose copies of one text plan differently: 0" in out
+    assert "2 copies" in out
+
+
+def test_copies_of_a_memory_without_metadata_share_candidacy(tmp_path):
+    repo, db_path = _setup(tmp_path)
+    _two_copies(db_path, _KIT, metadata=False)
+    script = _load_script()
+    db = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        rows = script.read_rows(db, _fake_qdrant([]), ["Claude Code"])
+    finally:
+        db.close()
+    kit = [r for r in rows if "kit" in r.content]
+    assert sorted(r.store for r in kit) == ["knowledge_base", "pending_embeddings"]
+    assert {(r.memory_id, r.created_at, r.knowledge_text) for r in kit} == {
+        (_KIT, "2027-10-26T18:42:37+00:00", "Kit\nrun bin/claude-code-kit")
+    }
+
+
+# 4921058654: the requested report path is only ever created by a link that
+# cannot replace a file, and a failed run removes only its own staging file.
+def _interfere(script, monkeypatch, dest: pathlib.Path, *, fail: bool):
+    real = script._plan_and_report
+
+    def run(*args, **kwargs):
+        real(*args, **kwargs)
+        if dest.exists():
+            dest.rename(dest.with_name("moved-away"))  # the claimed file, if any, goes away
+        dest.write_text("another file\n")
+        if fail:
+            raise RuntimeError("the scan failed")
+
+    monkeypatch.setattr(script, "_plan_and_report", run)
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_a_file_placed_at_the_report_path_is_never_touched(tmp_path, capsys, monkeypatch, fail):
+    repo, db_path = _setup(tmp_path)
+    out_dir = tmp_path / "out"
+    dest = out_dir / "table.tsv"
+    script = _load_script()
+    _interfere(script, monkeypatch, dest, fail=fail)
+    if fail:
+        with pytest.raises(RuntimeError):
+            _run(script, repo, db_path, "--table-out", str(dest))
+    else:
+        assert _run(script, repo, db_path, "--table-out", str(dest)) != 0
+        assert str(dest) in capsys.readouterr().err
+    assert dest.read_text() == "another file\n"
+    assert sorted(p.name for p in out_dir.iterdir()) in (["table.tsv"], ["moved-away", "table.tsv"])
+
+
+def test_a_failed_run_leaves_no_report_and_no_staging_file(tmp_path, monkeypatch):
+    repo, db_path = _setup(tmp_path)
+    out_dir = tmp_path / "out"
+    script = _load_script()
+
+    def boom(*_a, **_k):
+        raise RuntimeError("the scan failed")
+
+    monkeypatch.setattr(script, "_plan_and_report", boom)
+    with pytest.raises(RuntimeError):
+        _run(script, repo, db_path, "--table-out", str(out_dir / "table.tsv"))
+    assert list(out_dir.iterdir()) == []

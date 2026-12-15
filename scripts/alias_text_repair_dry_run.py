@@ -17,8 +17,9 @@ It writes to no store. SQLite is opened with ``mode=ro``, after the admission
 fence (a fenced database is not opened); on a WAL database SQLite itself may
 create the ``-wal`` and ``-shm`` files a reader needs, and writes no page. The
 only Qdrant call is ``POST /collections/<name>/points`` by id, without vectors.
-The only other file it writes is ``--table-out``, when given: created owner-only
-and never over an existing file, the database, or one of its sidecars.
+The only other file it writes is ``--table-out``, when given: written owner-only
+to a staging file beside it, then linked into place, which never replaces an
+existing file; never the database or one of its sidecars.
 
 Usage:
     python scripts/alias_text_repair_dry_run.py [--table-out PATH] [--examples 30] [--seed 0]
@@ -31,6 +32,7 @@ import os
 import random
 import sqlite3
 import sys
+import tempfile
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -84,8 +86,10 @@ def _aliases() -> dict[str, str]:
 
 
 def _db_is_fenced(db_path: Path) -> bool:
-    """The admission fence, fail-closed: a quarantined or restoring database, or
-    one whose state cannot be read, is not opened."""
+    """The admission fence, fail-closed: a database the quarantine marker names, or
+    one whose admission state cannot be established (marker unreadable or
+    malformed, the check itself failing), is not opened. It does not detect a
+    restore in progress."""
     hooks = str(Path(__file__).resolve().parent / "hooks")
     if hooks not in sys.path:
         sys.path.insert(0, hooks)
@@ -105,12 +109,14 @@ def _nonnegative(value: str) -> int:
 
 
 _SIDECARS = ("", "-wal", "-shm", "-journal")
+_FENCED = "quarantined, or its admission state cannot be read"
 
 
-def _claim_table(dest: Path, db_path: Path) -> int:
-    """An owner-only file created at ``dest``, never over an existing one (``O_EXCL``
-    refuses any existing name, a link included) nor at the database or one of its
-    sidecars under any spelling or link. Raises ValueError with the reason."""
+def _claim_table(dest: Path, db_path: Path) -> tuple[int, Path]:
+    """An owner-only staging file, created exclusively beside ``dest``, for the table
+    ``_publish`` later links at ``dest``. Refused, with ValueError and the reason,
+    when ``dest`` already names anything (a link included), or names the database
+    or one of its sidecars under any spelling or link."""
     db = db_path.resolve()
     target = dest.resolve()
     for suffix in _SIDECARS:
@@ -120,11 +126,22 @@ def _claim_table(dest: Path, db_path: Path) -> int:
             same = os.path.samefile(dest, sidecar)
         if same:
             raise ValueError(f"--table-out {dest} is the database{suffix and ' ' + suffix}")
+    if os.path.lexists(dest):
+        raise ValueError(f"--table-out {dest} already exists; name a new file")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".partial", dir=dest.parent)
+    return fd, Path(staging)
+
+
+def _publish(staging: Path, dest: Path) -> None:
+    """``staging`` linked at ``dest``: ``os.link`` fails on any existing name, so a
+    file that took ``dest`` during the run is never replaced."""
     try:
-        return os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.link(staging, dest)
     except FileExistsError:
-        raise ValueError(f"--table-out {dest} already exists; name a new file") from None
+        raise ValueError(f"--table-out {dest} appeared during the run; not replaced") from None
+    except OSError as exc:  # parent moved, or no hard links here: report, never retry
+        raise ValueError(f"--table-out {dest} could not be published: {exc}") from None
 
 
 def _chunks(items: list[str], size: int = _BATCH):
@@ -187,22 +204,26 @@ def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str])
         return db.execute(query, canonicals).fetchall()
 
     memories = hits("SELECT memory_id, content, collection FROM memory_fts", "content")
-    ids = [m[0] for m in memories]
+    queued = hits(
+        "SELECT id, memory_id, content FROM pending_embeddings",
+        "content",
+        "status != 'embedded' AND ",
+    )
+    ids = sorted({m[0] for m in memories} | {q[1] for q in queued})
     by_collection: dict[str, list[str]] = defaultdict(list)
     for mid, _, collection in memories:
         by_collection[collection].append(mid)
     payloads: dict[str, dict] = {}
     for collection, cids in by_collection.items():
         payloads.update(_payloads(http, collection, cids))
-    pending = {
-        r[0]: r[1:]
-        for r in _by_id(
-            db,
-            "SELECT memory_id, source, transcript_path, source_line_range "
-            "FROM pending_embeddings WHERE memory_id IN ({marks})",
-            ids,
-        )
-    }
+    pending: dict[str, tuple] = {}
+    for r in _by_id(
+        db,
+        "SELECT memory_id, source, transcript_path, source_line_range, created_at "
+        "FROM pending_embeddings WHERE memory_id IN ({marks}) ORDER BY created_at, id",
+        ids,
+    ):
+        pending.setdefault(r[0], r[1:])
     meta = {
         r[0]: r[1:]
         for r in _by_id(
@@ -222,40 +243,24 @@ def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str])
     ):
         knowledge[r[0]].append("\n".join(t for t in r[1:] if t))
 
-    rows = []
-    for mid, content, collection in memories:
+    def proof(mid: str) -> dict:
+        """The one proof bundle every copy of memory ``mid`` is planned from."""
         payload = payloads.get(mid, {})
-        p_source, p_path, p_range = pending.get(mid, (None, None, None))
+        p_source, p_path, p_range, p_created = pending.get(mid, (None, None, None, None))
         subsystem, created_at = meta.get(mid, (None, None))
-        rows.append(
-            Row(
-                id=mid,
-                store=collection,
-                content=content,
-                source=payload.get("source") or p_source or subsystem or "unknown",
-                transcript_path=payload.get("transcript_path") or p_path,
-                line_range=_range(payload.get("source_line_range") or p_range),
-                knowledge_text="\n".join(knowledge[mid]) if mid in knowledge else None,
-                created_at=created_at,
-            )
-        )
-    for pid, content, source, path, line_range, created_at in hits(
-        "SELECT id, content, source, transcript_path, source_line_range, created_at "
-        "FROM pending_embeddings",
-        "content",
-        "status != 'embedded' AND ",
-    ):
-        rows.append(
-            Row(
-                pid,
-                "pending_embeddings",
-                content,
-                source or "unknown",
-                path,
-                _range(line_range),
-                created_at=created_at,
-            )
-        )
+        return {
+            "memory_id": mid,
+            "source": payload.get("source") or p_source or subsystem or "unknown",
+            "transcript_path": payload.get("transcript_path") or p_path,
+            "line_range": _range(payload.get("source_line_range") or p_range),
+            "knowledge_text": "\n".join(knowledge[mid]) if mid in knowledge else None,
+            "created_at": created_at or p_created,
+        }
+
+    rows = [Row(id=mid, store=s, content=c, **proof(mid)) for mid, c, s in memories]
+    rows += [
+        Row(id=pid, store="pending_embeddings", content=c, **proof(mid)) for pid, mid, c in queued
+    ]
     return rows
 
 
@@ -283,6 +288,11 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         r.store for r in before if not old_rule_could_produce(r.content, args.aliases)
     )
     table("Rows holding a canonical form, per store", scanned)
+    copies = Counter(r.memory_id or r.id for r in rows)
+    table(
+        "Memories by stored copies holding a canonical form",
+        Counter(f"{n} {'copy' if n == 1 else 'copies'}" for n in copies.values()),
+    )
     table("Rows left: written after the fix, or with no readable creation time", late)
     table("Rows skipped by the S3 guard (the old rule could not have produced them)", guarded)
     table("Rows with candidate tokens, per store", Counter(p.row.store for p in plans))
@@ -295,6 +305,12 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         "Rows the repair would change, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in changed),
     )
+
+    by_text: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for p in plans:
+        by_text[(p.row.memory_id or p.row.id, p.row.content)].add(p.new)
+    split = {mid for (mid, _), news in by_text.items() if len(news) > 1}
+    print(f"\nMemories whose copies of one text plan differently: {len(split)}", file=out)
 
     decisions = [d for p in plans for d in p.decisions]
     restored = [d for d in decisions if d.restored is not None]
@@ -323,7 +339,6 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         table_file.write(
             "count\tgarbled_token\trestored\ttier_or_reason\n" + "\n".join(lines) + "\n"
         )
-        print(f"\nToken table written to {args.table_out}", file=out)
 
     rng = random.Random(args.seed)
     sample = rng.sample(changed, min(args.examples, len(changed)))
@@ -363,30 +378,33 @@ def main(
 
     db_path = Path(args.db).expanduser() if args.db else env.genesis_db_path()
     if _db_is_fenced(db_path):
-        print(
-            f"{db_path} is fenced (quarantined, restoring, or unreadable); not opened",
-            file=sys.stderr,
-        )
+        print(f"{db_path} is fenced ({_FENCED}); not opened", file=sys.stderr)
         return 3
-    table = None
+    table = staging = None
     if args.table_out:
         args.table_out = Path(args.table_out).expanduser()
         try:
-            table = os.fdopen(_claim_table(args.table_out, db_path), "w")
+            fd, staging = _claim_table(args.table_out, db_path)
+            table = os.fdopen(fd, "w")
         except (ValueError, OSError) as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 2
     out = out or sys.stdout
     try:
         _plan_and_report(args, db_path, table, http, references, source, veto, repo, out)
-    except BaseException:
-        if table is not None:  # an empty table would refuse the next run's --table-out
-            table.close()
-            args.table_out.unlink(missing_ok=True)
-        raise
-    finally:
         if table is not None:
             table.close()
+            try:
+                _publish(staging, args.table_out)
+            except ValueError as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 2
+            print(f"\nToken table written to {args.table_out}", file=out)
+    finally:
+        # Only the staging name is ever removed; the requested path is never touched.
+        if table is not None:
+            table.close()
+            staging.unlink(missing_ok=True)
     return 0
 
 
@@ -448,7 +466,7 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
 def _open_read_only(db_path: Path):
     """``mode=ro``, behind the admission fence (``main`` checks it first as well)."""
     if _db_is_fenced(db_path):
-        raise SystemExit(f"{db_path} is fenced (quarantined, restoring, or unreadable)")
+        raise SystemExit(f"{db_path} is fenced ({_FENCED})")
     return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
 
 

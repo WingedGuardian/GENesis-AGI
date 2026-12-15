@@ -624,11 +624,13 @@ def test_reflog_move_past_the_expiry_cutoff_fails_closed(tmp_path):
         None,
         reflog=_PULLED + _THEN_UPDATE,
     )
+    # 4921058700: a fixed expiry after FIX_EARLIEST, not "now", so the clock cannot matter
     subprocess.run(
-        ["git", "-C", str(repo), "config", "gc.reflogExpireUnreachable", "now"], check=True
+        ["git", "-C", str(repo), "config", "gc.reflogExpireUnreachable", "2027-01-01 00:00 +0000"],
+        check=True,
     )
     cutoff, why = fix_cutoff(db, repo)
-    assert cutoff is None and why
+    assert cutoff is None and "expiry cutoff" in why
 
 
 T1 = "2027-11-08T00:48:48+02:00"  # 2027-11-07T22:48:48Z
@@ -1082,3 +1084,133 @@ def test_update_history_dates_a_candidate_deployed_before_its_squash(tmp_path):
     db, repo = _candidate_history(tmp_path, [("2027-11-06T16:42:37+02:00", "base", "live")], False)
     cutoff, why = fix_cutoff(db, repo)
     assert (cutoff, "update" in why) == (datetime(2027, 11, 6, 14, 42, 37, tzinfo=UTC), True)
+
+
+# ── round-2 review findings ─────────────────────────────────────────────
+
+
+# 4920994328 + 4921058680: a reminder that opens before the 1,800 cut and closes
+# after it lost its closing tag to the cut; its body is still not proof.
+def test_reminder_crossing_the_cut_proves_nothing(tmp_path):
+    said = _said(
+        "x" * 1700 + " <system-reminder>see x/claude-code-kit " + "y" * 400 + "</system-reminder>"
+    )
+    path = tmp_path / "t.jsonl"
+    _write_transcript(path, said)
+    text = read_source_messages(str(path), (0, 0), BEFORE)
+    assert text is not None and "claude-code-kit" not in text
+    plan = _from_transcript(tmp_path, "see x/claude-code-kit", said)
+    assert (_only(plan).restored, _only(plan).reason) == (None, "unproven")
+
+
+# Premise check P3: removing a reminder must not join its neighbours into a token.
+def test_removed_reminder_never_splices_its_neighbours(tmp_path):
+    said = _said("path x/<system-reminder>noise</system-reminder>cc-kit")
+    path = tmp_path / "t.jsonl"
+    _write_transcript(path, said)
+    assert "x/cc-kit" not in (read_source_messages(str(path), (0, 0), BEFORE) or "")
+    plan = _from_transcript(tmp_path, "x/cc-kit", said)
+    assert _only(plan).reason == "unproven"
+
+
+def test_complete_reminder_before_the_cut_is_still_removed(tmp_path):
+    said = _said(
+        "a <system-reminder>~/.genesis/cc-tmp</system-reminder> b " + "y" * 2100, role="user"
+    )
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", said)
+    assert _only(plan).reason == "unproven"
+
+
+# Owner ruling (ego 37457b8b): command output a user record carries (shell
+# passthrough and local slash-command output) is not proof; the typed command is.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<bash-input>ls</bash-input><bash-stdout>~/.genesis/cc-tmp</bash-stdout>",
+        "<bash-stderr>no such file ~/.genesis/cc-tmp</bash-stderr>",
+        "<local-command-stdout>cleaned ~/.genesis/cc-tmp</local-command-stdout>",
+        "<local-command-stderr>cleaned ~/.genesis/cc-tmp</local-command-stderr>",
+        "x" * 1700 + "<bash-stdout>~/.genesis/cc-tmp " + "y" * 400 + "</bash-stdout>",
+    ],
+    ids=["bash-stdout", "bash-stderr", "local-stdout", "local-stderr", "crossing-the-cut"],
+)
+def test_command_output_in_a_user_record_proves_nothing(tmp_path, text):
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", _said(text, role="user"))
+    assert _only(plan).reason == "unproven"
+
+
+def test_typed_shell_command_still_proves(tmp_path):
+    said = _said(
+        "<bash-input>ls ~/.genesis/cc-tmp</bash-input><bash-stdout>a</bash-stdout>", role="user"
+    )
+    plan = _from_transcript(tmp_path, "cleaned ~/.genesis/cc-tmp", said)
+    assert (_only(plan).restored, _only(plan).tier) == ("~/.genesis/cc-tmp", "transcript")
+
+
+# Premise check B8: a carriage return is JSON whitespace, never a line break, so
+# line numbers match the extractor's byte reader, which splits on newlines only.
+def test_carriage_return_inside_a_line_does_not_shift_line_numbers(tmp_path):
+    path = tmp_path / "t.jsonl"
+    first = '{"type": "system",\r"note": "x"}\n'
+    path.write_bytes((first + _line(_SAID)).encode())
+    assert read_source_messages(str(path), (1, 1), BEFORE) == "I cleaned ~/.genesis/cc-tmp"
+
+
+# 4921058689: committed text where the alias ends a token after a hyphen is
+# collected, as _in_shape accepts it; a longer word after the hyphen is not.
+def test_repo_source_tokens_collect_an_alias_after_a_hyphen(tmp_path):
+    repo = _git_repo(
+        tmp_path / "r", {"src/a.py": b"use tool-cc here; not tool-ccache or tool-acc\n"}
+    )
+    tokens = set(repo_source_tokens(repo, ALIASES))
+    assert "tool-cc" in tokens
+    assert not tokens & {"tool-ccache", "tool-acc"}
+    plan = _plan("run tool-cc now", refs=ReferenceSet([]), source=sorted(tokens))
+    assert (_only(plan).restored, _only(plan).tier) == ("tool-cc", "source")
+
+
+# 4921058662: owner ruling (ego 37457b8b): with the reflog unreadable, the start of
+# the update that brought the fix stays the cutoff when the migration ran once or
+# never. A hand checkout of the fix, reverted before that update, is the stated gap.
+@pytest.mark.parametrize("first_run", [None, "2027-11-08T05:42:37+00:00"])
+def test_unreadable_reflog_keeps_the_update_start(tmp_path, first_run):
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], first_run)
+    log = repo / ".git" / "logs" / "HEAD"
+    log.unlink()
+    log.mkdir()  # a read of it fails
+    cutoff, why = fix_cutoff(db, repo)
+    assert (cutoff, "update" in why) == (AT_T1, True)
+
+
+# Owner ruling (PC-8): repo text restores a prose-shaped token unless the repo
+# also writes that token with a capitalised alias.
+def test_source_text_leaves_a_prose_token_the_repo_also_capitalises():
+    plan = _plan("a live-cc run", refs=ReferenceSet([]), source=["live-cc", "Live-CC"])
+    assert (_only(plan).restored, _only(plan).reason) == (None, "prose")
+    assert plan.new == plan.row.content
+
+
+def test_a_capitalised_spelling_in_a_rule_file_also_counts():
+    plan = _plan("a live-cc run", refs=ReferenceSet([]), source=["live-cc"], veto=["LIVE-CC"])
+    assert (_only(plan).restored, _only(plan).reason) == (None, "prose")
+
+
+@pytest.mark.parametrize("original", ["a live-cc run", "pin node/cc now", "run cc-align now"])
+def test_source_text_restores_a_prose_token_the_repo_never_capitalises(original):
+    token = next(w for w in original.split() if "cc" in w)
+    plan = _plan(original, refs=ReferenceSet([]), source=[token])
+    assert (_only(plan).restored, _only(plan).tier) == (token, "source")
+
+
+def test_the_proving_spelling_never_counts_as_its_own_capitalised_variant():
+    plan = _plan("see Cc/Cf here", refs=ReferenceSet([]), source=["Cc/Cf"])
+    assert (_only(plan).restored, _only(plan).tier) == ("Cc/Cf", "source")
+
+
+def test_the_cut_comes_before_the_filters():
+    """A reminder longer than the kept part: the cut leaves it open, so nothing after
+    it is seen, as the extractor saw nothing after the cut."""
+    from genesis.memory.alias_repair import extractor_view
+
+    text = "<system-reminder>" + "a" * 1900 + "</system-reminder> x/claude-code-kit " + "b" * 200
+    assert "claude-code-kit" not in extractor_view(text)
