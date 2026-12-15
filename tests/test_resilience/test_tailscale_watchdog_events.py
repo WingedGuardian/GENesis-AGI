@@ -25,6 +25,7 @@ from genesis.resilience.tailscale_watchdog_events import (
     SOURCE,
     record_new_events,
 )
+from tests._mono_clock_shim import mono_offset_env
 
 # Real awareness ticks here: keep their git-health and bundle steps off the live install.
 pytestmark = pytest.mark.usefixtures("quiet_live_tick")
@@ -566,10 +567,6 @@ esac
 """
 
 
-# The helper's minimum rate limit (300 s), with a margin.
-_MIN_UPTIME_S = 330
-
-
 def _run_helper(tmp_path: Path, **env) -> Path:
     from datetime import UTC, datetime
 
@@ -609,6 +606,7 @@ def _run_helper(tmp_path: Path, **env) -> Path:
             "NETWD_TS_STATE_FILE": str(state),
             "NETWD_TS_STATUS_SNAPSHOT": str(tmp_path / "snap.json"),
             "NETWD_BOOT_ID_FILE": str(tmp_path / "boot_id"),
+            **mono_offset_env(tmp_path),
             **env,
         },
         capture_output=True,
@@ -637,15 +635,9 @@ def _run_helper(tmp_path: Path, **env) -> Path:
 )
 async def test_the_real_helpers_file_becomes_the_right_rows(db, tmp_path, env, expected):
     # The helper refuses a start time at or below 0 and rejects a rate limit
-    # below 300 s (this passes exactly 300), so the stub daemon "started at
-    # boot" (1 us) and this needs only that much uptime. A parallel run reaches these tests sooner after the
-    # runner boots than a serial one; the skip states the uptime it measured.
-    mono = time.clock_gettime(time.CLOCK_MONOTONIC)
-    if mono < _MIN_UPTIME_S:
-        pytest.skip(
-            f"this machine booted too recently ({mono:.0f}s < {_MIN_UPTIME_S}s) to show a "
-            "daemon that started long ago"
-        )
+    # below 300 s (this passes exactly 300); the stub daemon "started at boot"
+    # (1 us). _run_helper offsets the helper's monotonic clock, so a freshly
+    # booted machine behaves like one that has been up a while: no uptime needed.
     state = _run_helper(tmp_path, **env)
     await record_new_events(
         db,
