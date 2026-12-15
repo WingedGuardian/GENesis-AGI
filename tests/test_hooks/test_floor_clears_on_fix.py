@@ -1991,3 +1991,12 @@ class TestPossiblyDeleted:
         comment = _finding(1, _devin("🟡"), login=DEVIN) | {"review_id": 8}
         self._scan(guard, monkeypatch, [comment], [review])
         assert "[possibly deleted: 2 stated, 1 present] review 8" in capsys.readouterr().err
+
+    def test_a_planted_devin_marker_does_not_quiet_the_note(self, guard, monkeypatch, capsys):
+        """#5814 review: a marker that disagrees with its tags is not trusted, so
+        the body's own "found N" is compared with the comments present."""
+        body = self._devin_body(3, 1).replace(f"{'cd' * 32} 1 -->", f"{'cd' * 32} 999 -->")
+        assert " 999 -->" in body
+        review = {"id": 8, "login": DEVIN, "body": body, "state": "COMMENTED"}
+        self._scan(guard, monkeypatch, [], [review])
+        assert "[possibly deleted: 3 stated, 0 present] review 8" in capsys.readouterr().err

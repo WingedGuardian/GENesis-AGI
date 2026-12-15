@@ -588,10 +588,33 @@ def test_devin_body_tags_alone_count():
     assert rf.body_finding_count(DEVIN, devin_body_review(marker=None, tags=3)) == 3
 
 
-def test_a_devin_body_marker_outranks_extra_tags():
-    """Tags count only when no marker is present: a body that quotes extra tags
-    must not inflate the count and hide a deleted inline finding."""
-    assert rf.body_finding_count(DEVIN, devin_body_review(marker=1, tags=3)) == 1
+@pytest.mark.parametrize(
+    ("marker", "tags", "expected"),
+    [
+        pytest.param(1, 3, 3, id="more-tags"),
+        pytest.param(999, 1, 999, id="planted-marker"),
+    ],
+)
+def test_a_devin_marker_that_disagrees_with_its_tags_counts_the_larger(marker, tags, expected):
+    """A marker is trusted only when it matches the tag count; when the two
+    disagree the larger is counted, which can only open a round."""
+    body = devin_body_review(marker=marker, tags=tags)
+    assert rf.body_finding_count(DEVIN, body) == expected
+
+
+def test_devin_markers_and_tags_in_a_fence_are_not_read():
+    fenced = (
+        "**Devin Review** found 3 potential issues.\n\n```python\n"
+        f"# <!-- devin-review-body-findings {_DEVIN_HASH} 3 -->\n"
+        f"# {rf.DEVIN_META_PREFIX}{{}} -->\n```\n"
+    )
+    assert rf.body_finding_count(DEVIN, fenced) == 0
+    assert rf.stated_inline_count(DEVIN, fenced) == 3
+
+
+def test_a_huge_coderabbit_body_count_saturates_instead_of_raising():
+    body = f"<summary>⚠️ Outside diff range comments ({'9' * 5000})</summary>"
+    assert rf.body_finding_count(RABBIT, body) == 10**12
 
 
 def test_several_devin_body_markers_sum():
@@ -638,6 +661,9 @@ def test_coderabbit_body_counts_are_unchanged():
         pytest.param(devin_body_review(found=3, marker=None, tags=1), 3, id="tags-no-marker"),
         pytest.param(devin_body_review(found=1, marker=None, tags=1), 1, id="echoed-tag"),
         pytest.param(devin_body_review(found=1, marker=2, tags=2), 0, id="never-negative"),
+        # A marker that disagrees with the tags is not trusted (#5814 review).
+        pytest.param(devin_body_review(found=3, marker=999, tags=1), None, id="planted-marker"),
+        pytest.param(devin_body_review(found=3, marker=1, tags=2), None, id="marker-tag-mismatch"),
         pytest.param("**Devin Review** found 2 potential issues.", 2, id="inline-only"),
         pytest.param("**Devin Review** found 1 new potential issue.", 1, id="new"),
         pytest.param(

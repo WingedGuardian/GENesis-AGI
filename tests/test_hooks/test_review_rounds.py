@@ -917,12 +917,61 @@ def test_a_partial_devin_deletion_beside_a_body_finding_stays_readable():
 
 
 def test_a_huge_devin_body_count_is_one_key_not_a_billion():
+    """An inline comment survives, so the marker (which disagrees with the zero
+    tags) cannot read as a deletion; the body count is still one key."""
     body = (
         "**Devin Review** found 999999999 potential issues.\n"
         f"<!-- devin-review-body-findings {'ab' * 32} 999999999 -->"
     )
-    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=body), 31, []),))
-    assert got["open_keys"] == ["r31:999999999"]
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, _devin("🟡"), body=body), 31, [310]),))
+    assert got["open_keys"] == ["c310", "r31:999999999"]
+
+
+def _devin_marked(found: int, marker: int, tags: int) -> str:
+    return (
+        f"**Devin Review** found {found} potential issues.\n\n"
+        f"<!-- devin-review-body-findings {'ab' * 32} {marker} -->\n<details>\n\n"
+        + "\n".join(_devin("🐛", f"BUG_body_{i}") for i in range(tags))
+        + "\n</details>\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "found, marker, tags",
+    [
+        pytest.param(3, 999, 1, id="planted-marker"),
+        # Found 1, marker 1: read alone it says "no inline comment"; the second
+        # tag makes the body inconsistent, so that reading is not trusted.
+        pytest.param(1, 1, 2, id="marker-tag-mismatch"),
+    ],
+)
+def test_a_devin_marker_that_disagrees_with_its_tags_cannot_hide_a_deletion(found, marker, tags):
+    """#5814 review: a marker quoted from a reviewed file must not explain away
+    deleted inline comments; one that disagrees with the tags is not trusted."""
+    body = _devin_marked(found, marker, tags)
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=body), 30, []),))
+    assert got["status"] == "unknown" and "review_findings_deleted" in got["errors"]
+
+
+def test_an_inconsistent_devin_marker_beside_a_surviving_comment_stays_readable():
+    """Partial deletion stays uncaught, as for every reviewer: with an inline
+    comment left the review is a readable round, its body count the larger."""
+    body = _devin_marked(3, 999, 1)
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, _devin("🟡"), body=body), 30, [300]),))
+    assert got["status"] == "ok", got
+    assert got["open_keys"] == ["c300", "r30:999"]
+
+
+def test_a_huge_coderabbit_body_count_reads_instead_of_raising():
+    """A section count past int()'s 4,300-digit limit saturates: the round still
+    counts, and its body key is unknown rather than the lookup raising."""
+    body = (
+        "**Actionable comments posted: 0**\n<details>\n"
+        f"<summary>⚠️ Outside diff range comments ({'9' * 5000})</summary>\n</details>"
+    )
+    got = _ev(reviews=(_keyed(_rv(RABBIT, H5, body=body), 20, []),))
+    assert got["status"] == "ok", got
+    assert got["count"] == 1
 
 
 def test_a_changed_body_count_changes_the_key():

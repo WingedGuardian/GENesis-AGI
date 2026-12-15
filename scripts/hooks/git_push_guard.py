@@ -2269,13 +2269,21 @@ def _stated_inline_count(login: str, body: str, devin: frozenset, coderabbit: fr
 
     Devin's count is ``review_findings.stated_inline_count``, the one the round
     counter reads: its "found N" less the findings it delivered in the body
-    itself (#5789), which no inline comment carries.
+    itself (#5789), which no inline comment carries. When that reads None (a
+    body-findings marker that disagrees with its tags, or no single count), the
+    body's own "found N" is compared unreduced, as before #5789: an untrusted
+    marker never quiets the note.
     """
     if login in devin:
-        return _rf_stated_inline_count(login, body or "")
-    if login not in coderabbit:
+        stated = _rf_stated_inline_count(login, body or "")
+        if stated is not None:
+            return stated
+        rx = _DEVIN_FOUND_RE
+    elif login in coderabbit:
+        rx = _CR_POSTED_RE
+    else:
         return None
-    counts = _CR_POSTED_RE.findall(body or "")
+    counts = rx.findall(body or "")
     return int(counts[0]) if len(counts) == 1 else None
 
 

@@ -803,26 +803,39 @@ def is_blocking(login: str, body: str) -> bool | None:
 
 def body_finding_count(login: str, body: str) -> int:
     """Findings a known reviewer delivered in its review BODY: CodeRabbit's
-    outside-diff and duplicate sections, and Devin's body findings. For Devin
-    the count is the sum of its body-findings markers; only a body with no
-    marker falls back to counting its per-finding metadata tags, so a body that
-    quotes extra tags cannot inflate the count and hide an inline deletion
-    (``stated_inline_count``). Zero for every other format."""
+    outside-diff and duplicate sections, and Devin's body findings. Zero for
+    every other format.
+
+    For Devin (``_devin_body_counts``) the count is its body-findings marker
+    sum when that equals its metadata tag count (Devin's real shape: one tag
+    per body finding), the tag count when there is no marker, and the larger of
+    the two when they disagree: an over-count only opens a round, never hides
+    one."""
     fmt = _format_of(login)
     if fmt is None:
         return 0
     if fmt.parser == "devin-marker":
-        marked = _devin_marker_sum(body)
-        return body.count(DEVIN_META_PREFIX) if marked is None else marked
+        marked, tags = _devin_body_counts(body)
+        return tags if marked is None else max(marked, tags)
     if fmt.parser != "coderabbit-header":
         return 0
-    return sum(int(m.group(1)) for m in _CR_BODY_FINDINGS_RE.finditer(body))
+    return sum(_bounded_count(m.group(1)) for m in _CR_BODY_FINDINGS_RE.finditer(body))
 
 
-def _devin_marker_sum(body: str) -> int | None:
-    """The sum of a Devin body's body-findings markers, or None with no marker."""
-    markers = [m.group(1) for m in _DEVIN_BODY_FINDINGS_RE.finditer(body)]
-    return sum(_bounded_count(digits) for digits in markers) if markers else None
+def _devin_body_counts(body: str) -> tuple[int | None, int]:
+    """``(marker sum or None with no marker, metadata tag count)`` of a Devin
+    body, read outside fenced code blocks (``cr_masks``' fence half), so text
+    quoted in a fence counts as neither. The ``<details>`` half is not used:
+    Devin's real tags sit inside a ``<details>`` section. A marker or tag
+    quoted elsewhere (inline code, a blockquote) still reads; the consistency
+    rule in ``stated_inline_count`` is what keeps that from hiding a deletion."""
+    fence_mask, _ = cr_masks(body)
+    visible = "\n".join(
+        "" if masked else line for line, masked in zip(body.split("\n"), fence_mask, strict=True)
+    )
+    markers = [m.group(1) for m in _DEVIN_BODY_FINDINGS_RE.finditer(visible)]
+    marked = sum(_bounded_count(digits) for digits in markers) if markers else None
+    return marked, visible.count(DEVIN_META_PREFIX)
 
 
 def _bounded_count(digits: str) -> int:
@@ -836,23 +849,36 @@ def _bounded_count(digits: str) -> int:
 def stated_inline_count(login: str, body: str) -> int | None:
     """How many INLINE comments a Devin review body says it posted: its one
     "found N" count less the findings its body-findings markers say it
-    delivered in the body itself (#5789). Only a marker is subtracted: metadata
-    tags with no marker still count as body findings (``body_finding_count``),
-    but tags a body merely quotes must not explain away a deleted inline
-    comment. None when the body states no single count,
-    and for every other reviewer: CodeRabbit's count is not read here (its own
-    body sections and posted count are separate, and left as they are).
+    delivered in the body itself (#5789).
 
-    The round counter reads a positive value with no surviving top-level
-    comment as deleted findings, and the merge gate's ``[possibly deleted]``
-    note compares it with the comments present."""
+    The marker is trusted only when its sum equals the body's metadata tag
+    count (Devin's real shape, #5787: marker 1, one tag). A marker that
+    disagrees with the tags, such as one quoted from a reviewed file, makes the
+    body inconsistent and this None, so a planted large count cannot explain
+    away a deleted inline comment. With no marker nothing is subtracted:
+    tags alone still count as body findings (``body_finding_count``), but
+    quoted tags must not explain away a deletion either.
+
+    None also when the body states no single count, and for every other
+    reviewer: CodeRabbit's count is not read here (its own body sections and
+    posted count are separate, and left as they are).
+
+    The round counter reads a positive value, or a None from a Devin body that
+    declares findings and has body findings, with no surviving top-level
+    comment as deleted findings; with some comment surviving it stays a
+    readable round (partial deletion is not caught, as for every reviewer).
+    The merge gate's ``[possibly deleted]`` note compares a non-None value
+    with the comments present."""
     fmt = _format_of(login)
     if fmt is None or fmt.parser != "devin-marker":
         return None
     counts = _DECLARES_FINDINGS["devin-marker"].findall(body)
     if len(counts) != 1:
         return None
-    return max(0, _bounded_count(counts[0]) - (_devin_marker_sum(body) or 0))
+    marked, tags = _devin_body_counts(body)
+    if marked is not None and marked != tags:
+        return None
+    return max(0, _bounded_count(counts[0]) - (marked or 0))
 
 
 def declares_findings(login: str, body: str) -> bool:

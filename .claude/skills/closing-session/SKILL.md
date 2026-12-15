@@ -2714,11 +2714,14 @@ The review-findings gate specifically:
    comments than are present (CodeRabbit, Devin) is listed `[possibly deleted]`:
    advisory, never a block, like every review-body finding. Devin's stated count
    also covers findings it delivered in the review body itself
-   (`devin-review-body-findings`, #5789); the marker's count is subtracted first
-   (quoted metadata tags never are), and the round counter counts the body
-   findings as one body key (`r<review id>:<count>`). If the remaining stated
-   count is above zero, or the body states more than one count, and no inline
-   comment survives, the round budget reads `review_findings_deleted`.
+   (`devin-review-body-findings`, #5789). The marker's count is subtracted only
+   when it equals the body's `devin-review-comment` tag count (one tag per body
+   finding, read outside fenced code); tags are never subtracted. The round
+   counter counts the body findings as one body key (`r<review id>:<count>`),
+   the larger of marker and tags when they disagree. If no inline comment
+   survives and the remaining stated count is above zero, the body states more
+   than one count, or its marker disagrees with its tags, the round budget reads
+   `review_findings_deleted`; with an inline comment left it stays readable.
    It is a RULE because it used to be an ACCIDENT: before the lanes existed the
    single threshold was 1.0 and a P1 scores exactly 1.0, so the floor held by
    arithmetic, unnamed and untested — and raising any threshold would have
