@@ -1,0 +1,1 @@
+- The commit gate no longer lets a commit onto `main` when the command names the repository with more than one `git -C` (git applies them in turn, and the gate read only the first). Such a command is now refused as unresolvable; use a single `git -C <absolute path>`.

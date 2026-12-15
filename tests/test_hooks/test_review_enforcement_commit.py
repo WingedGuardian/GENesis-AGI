@@ -2466,3 +2466,54 @@ def test_depth_hint_covers_a_squash_merge(repo: Path, home: Path) -> None:
     assert res.returncode == 2
     assert "git integration sentinel is present" in res.stderr
     assert "squash merge" in res.stderr
+
+
+# ─── Rule 1 and more than one `git -C` (#5830) ────────────────────────────────
+#
+# git applies `-C` options one after another, so `git -C / -C <repo> commit`
+# commits in <repo>. Rule 1 read only the first `-C` and checked `/`, so the
+# direct-to-main block never fired. More than one global `-C` now makes the
+# commit's directory unknown, which Rule 1 refuses.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C / -C {repo} commit -m wip",
+        "git -C {repo} -C . commit -m wip",
+        "git -C {parent} -C repo commit -m wip",
+    ],
+)
+def test_more_than_one_dash_c_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, command: str
+) -> None:
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(repo=repo, parent=repo.parent), repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    assert "more than one `git -C`" in res.stderr
+
+
+def test_one_dash_c_on_a_feature_branch_still_commits(repo: Path, home: Path) -> None:
+    """NEGATIVE CONTROL: a single `-C` keeps resolving as before."""
+    _mark(repo, home)
+    res = _run_hook(f"git -C {repo} commit -m wip", repo, home)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    ("argv", "values"),
+    [
+        (["git", "-C", "/", "-c", "k=v", "-C", "/r", "commit"], ["/", "/r"]),
+        (["git", "--no-pager", "-C", "/a", "commit", "-C", "HEAD"], ["/a"]),
+        (["git", "commit", "-C", "HEAD"], []),
+        (["git", "-C", "", "-C", "/r", "commit"], ["", "/r"]),
+    ],
+)
+def test_every_global_dash_c_is_collected(argv: list[str], values: list[str]) -> None:
+    """Only the global `-C`s before the subcommand count; `commit -C <commit>` is the
+    subcommand's own flag. An interleaved `-c <value>` is skipped, not read."""
+    assert _invalidator._seg_dash_C_values(argv) == values
