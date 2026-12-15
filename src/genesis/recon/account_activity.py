@@ -43,6 +43,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -139,6 +140,50 @@ def _is_bot_login(login: str) -> bool:
     return isinstance(login, str) and login.lower().endswith("[bot]")
 
 
+def _is_reply_row(row: dict) -> bool:
+    """Whether a fetched thread row is a comment/review reply (not thread/timeline metadata)."""
+    if row.get(_THREAD_ROW_FLAG) or row.get("event"):
+        return False
+    return (
+        "body" in row
+        or "submitted_at" in row
+        or "commit_id" in row
+        or "author_association" in row
+    )
+
+
+def _has_unreadable_reply_author(rows: list[dict], since: str) -> bool:
+    """True if any in-window reply row lacks a readable login (e.g. deleted account)."""
+    for row in rows:
+        if not _in_window_time(row, since, "9999-12-31T23:59:59Z"):
+            continue
+        if _is_reply_row(row) and not _login(row):
+            return True
+    return False
+
+
+def _url_points_to_pull(url: str, owner: str, name: str) -> bool:
+    """True when ``url`` targets a pull request under ``owner/name``.
+
+    Inspects the resource segment after ``/{owner}/{name}/`` (and the REST
+    ``/repos/{owner}/{name}/pulls/...`` form) so a repository named ``pull``
+    with an issue URL like ``https://github.com/owner/pull/issues/5`` is not
+    misclassified as a pull request.
+    """
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    o, n = owner.lower(), name.lower()
+    if len(parts) >= 4 and parts[0].lower() == o and parts[1].lower() == n:
+        return parts[2] in ("pull", "pulls")
+    if (
+        len(parts) >= 5
+        and parts[0].lower() == "repos"
+        and parts[1].lower() == o
+        and parts[2].lower() == n
+    ):
+        return parts[3] in ("pull", "pulls")
+    return False
+
+
 def thread_reply_facts(
     rows: list[dict],
     *,
@@ -175,23 +220,23 @@ def thread_reply_facts(
     maintainer_replies = 0
     non_maintainer_human_replies = 0
     total_replies = 0
+    unreadable_author = False
 
     for row in rows:
         ts = _in_window_time(row, since, "9999-12-31T23:59:59Z")
         if not ts:
             continue
-        if row.get(_THREAD_ROW_FLAG) or row.get("event"):
-            # Thread object / timeline actions are not "replies".
+        if not _is_reply_row(row):
             continue
         login = _login(row)
         if not login:
+            # A fetched reply row with no readable author (e.g. deleted account)
+            # could be human or maintainer activity; preserve uncertainty.
+            unreadable_author = True
             continue
         key = login.lower()
         if key == contributor_key:
             # The contributor's own follow-up is not "someone engaging".
-            continue
-        # Count only comment/review rows as replies.
-        if "body" not in row and "submitted_at" not in row and "commit_id" not in row and "author_association" not in row:
             continue
         total_replies += 1
         assoc = row.get("author_association")
@@ -208,9 +253,10 @@ def thread_reply_facts(
         else:
             non_maintainer_human_replies += 1
 
-    if not complete and maintainer_replies == 0:
-        # No maintainer reply was FOUND, but a surface that failed to read
-        # might contain one. Absence and bot-only are unproven: unknown.
+    if (not complete or unreadable_author) and maintainer_replies == 0:
+        # No maintainer reply was FOUND, but an unread surface or an
+        # unattributable reply author might be one. Absence and bot-only are
+        # unproven: unknown.
         return {
             "maintainer_replied": None,
             "last_maintainer_reply_at": None,
@@ -1417,16 +1463,17 @@ class AccountActivityMonitor:
             if not subject_url or not stype:
                 return unknown
             rows, complete = await self._thread_comments({"url": subject_url, "type": stype})
+            effective_complete = complete and not _has_unreadable_reply_author(rows, ev.created_at or "")
             facts = thread_reply_facts(
                 rows,
                 since=ev.created_at or "",
                 contributor=ev.actor,
                 owner=owner,
                 bot_logins=await self._reply_bot_logins(rows, denylist),
-                complete=complete,
+                complete=effective_complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)
-            facts["reply_facts_complete"] = complete
+            facts["reply_facts_complete"] = effective_complete
             return facts
         except Exception:
             logger.debug("github steward: reply-facts lookup failed for %s", ev.url, exc_info=True)
@@ -1439,9 +1486,9 @@ class AccountActivityMonitor:
         if ev.kind == "issue":
             return f"https://api.github.com/repos/{owner}/{name}/issues/{ev.number}", "Issue"
         if ev.kind == "comment":
-            # Issue comments exist on both issues and PRs. Use the PR endpoint when
-            # the comment URL points at a pull request; otherwise issue endpoint.
-            if ev.url and "/pull/" in ev.url:
+            # Issue comments exist on both issues and PRs. Inspect the resource
+            # segment after /{owner}/{name}/ rather than substring-matching "/pull/".
+            if ev.url and _url_points_to_pull(ev.url, owner, name):
                 return f"https://api.github.com/repos/{owner}/{name}/pulls/{ev.number}", "PullRequest"
             return f"https://api.github.com/repos/{owner}/{name}/issues/{ev.number}", "Issue"
         if ev.kind in ("discussion", "discussion_comment"):
@@ -1472,16 +1519,19 @@ class AccountActivityMonitor:
         try:
             rows, complete = await self._thread_comments({"url": subject_url, "type": subject_type})
             owner = (item.get("repo") or "").partition("/")[0]
+            effective_complete = complete and not _has_unreadable_reply_author(
+                rows, item.get("updated_at") or ""
+            )
             facts = thread_reply_facts(
                 rows,
                 since=item.get("updated_at") or "",
                 contributor=item.get("actor") or "",
                 owner=owner,
                 bot_logins=await self._reply_bot_logins(rows, denylist),
-                complete=complete,
+                complete=effective_complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)
-            facts["reply_facts_complete"] = complete
+            facts["reply_facts_complete"] = effective_complete
             return facts
         except Exception:
             logger.debug("github steward: notification reply-facts failed", exc_info=True)

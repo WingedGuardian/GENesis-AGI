@@ -1198,6 +1198,78 @@ async def test_reply_facts_incomplete_read_is_unknown_not_bot_only(db, monkeypat
     assert facts["reply_facts_complete"] is False
 
 
+async def test_reply_facts_unreadable_author_preserves_uncertainty(db, monkeypatch):
+    """A reply row with no readable login (e.g. deleted account) alongside a bot
+    reply must mark reply facts incomplete/unknown instead of bot-only."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    ev = _ev(actor="outside-contributor", kind="pr", num=1, created_at="2026-11-14T10:00:00Z")
+    subject = "https://api.github.com/repos/owner/repo/pulls/1"
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            [[]],
+            surfaces={
+                f"{subject}/reviews": [
+                    {
+                        "user": {"login": "review-bot[bot]"},
+                        "author_association": "NONE",
+                        "submitted_at": "2026-11-14T11:00:00Z",
+                        "body": "automated review feedback",
+                    }
+                ],
+                f"{subject}/comments": [
+                    {
+                        "user": None,
+                        "author_association": "NONE",
+                        "created_at": "2026-11-14T11:30:00Z",
+                        "body": "reply from deleted account",
+                    }
+                ],
+            },
+            threads={subject: _rc("outside-contributor", "2026-11-14T10:00:00Z")},
+        ),
+    )
+    facts = await mon._reply_facts_for_event(ev, set())
+    assert facts["maintainer_replied"] is None
+    assert facts["only_bot_replies_since_event"] is None
+    assert facts["engagement_status"] == "reply facts unavailable"
+    assert facts["reply_facts_complete"] is False
+
+
+async def test_subject_for_event_does_not_misclassify_repo_named_pull(db):
+    """An issue comment in a repo named 'pull' must map to the Issue endpoint,
+    not PullRequest, while a PR comment in that same repo maps to PullRequest."""
+    mon, _ = _mon(db)
+    issue_ev = ActivityEvent(
+        repo="owner/pull",
+        kind="comment",
+        node_id="IC_1",
+        actor="outside-contributor",
+        number=5,
+        title="Issue comment",
+        url="https://github.com/owner/pull/issues/5#issuecomment-1",
+        created_at="2026-11-14T10:00:00Z",
+    )
+    url, stype = await mon._subject_for_event(issue_ev, "owner", "pull")
+    assert url == "https://api.github.com/repos/owner/pull/issues/5"
+    assert stype == "Issue"
+
+    pr_ev = ActivityEvent(
+        repo="owner/pull",
+        kind="comment",
+        node_id="IC_2",
+        actor="outside-contributor",
+        number=5,
+        title="PR comment",
+        url="https://github.com/owner/pull/pull/5#issuecomment-2",
+        created_at="2026-11-14T10:00:00Z",
+    )
+    url_pr, stype_pr = await mon._subject_for_event(pr_ev, "owner", "pull")
+    assert url_pr == "https://api.github.com/repos/owner/pull/pulls/5"
+    assert stype_pr == "PullRequest"
+
+
 async def test_notification_items_carry_subject_and_reply_facts(db, monkeypatch):
     """Items returned by _poll_notifications carry subject_url/subject_type,
     so the notification collector works on the normal polling path."""
