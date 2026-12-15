@@ -1492,3 +1492,49 @@ class TestALaterRuleKeyInsideAnEarlierPlaceholder:
             before, after = chain_only(text), s.scrub(text)
             for v in vals:
                 assert not (v not in before and v in after), (text, before, after)
+class TestTheExtraPassStaysOnTheLinesARedactionTouched:
+    """#5798 round 1 (Devin): on the whole original text, a rule that can match across
+    lines (header, quoted key, env) ran from a quoted field name and a bracket inside a
+    log message over every later record. The extra pass now reads only the lines a
+    redaction touched, each alone, so a line nothing redacted keeps its text."""
+
+    DEVIN = (
+        '{"level":"error","authorization":"Bearer x","msg":"expected \\"token\\": [ at start"}\n'
+        '{"msg":"database connection refused"}\n'
+        '{"msg":"process exited","code":1}'
+    )
+
+    def test_records_after_a_quoted_key_and_bracket_survive(self):
+        out = s.scrub(self.DEVIN)
+        assert "database connection refused" in out, out
+        assert "process exited" in out, out
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Authorization: denied, expected "token": [ at start\nkeep line two\nkeep line three',
+            'Cookie: x API_KEY="\nkeep line two\nkeep line three" tail',
+            "sk-abcdefghijklmnopqrstuv-cookie:\nkeep line two",
+        ],
+    )
+    def test_a_line_no_rule_redacts_keeps_its_text(self, text):
+        out = s.scrub(text)
+        assert "keep line two" in out, out
+
+    def test_a_value_on_the_next_line_is_a_known_gap(self):
+        """KNOWN GAP, pinned (#5827; main leaks it too): the extra pass reads one line
+        at a time, so a nested key and a value that starts on the next line are never
+        seen together. Fixing #5827 turns this test red; update it then."""
+        v = "Zq9SyntheticValue77"
+        assert v in s.scrub('Cookie: sid=1; {"password": [\n"' + v + '"]')
+
+    def test_a_crlf_line_ending_survives(self):
+        """The trailing ``\\r`` of a CRLF line is not part of the line the rule reads."""
+        text = '{"cookie":"sid=1","msg":"bad \\"secret\\": { here"}\r\nnext line'
+        out = s.scrub(text)
+        assert out.endswith("\r\nnext line"), out
+
+    def test_a_key_on_a_later_line_of_a_multi_line_placeholder(self):
+        """Every line a redaction touches is read, not only its first."""
+        v = "Zq9SyntheticValue78"
+        assert v not in s.scrub('password = "a\nb SECRET_KEY=x"y;' + v + " tail")
