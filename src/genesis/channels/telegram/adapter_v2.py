@@ -11,6 +11,7 @@ Improvements over V1:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import time
@@ -42,6 +43,7 @@ from genesis.channels.telegram.transport.send import (
 )
 from genesis.channels.telegram.transport.typing_breaker import TypingCircuitBreaker
 from genesis.channels.telegram.transport.update_dedupe import TelegramUpdateDedupe
+from genesis.util.tasks import tracked_task
 
 if TYPE_CHECKING:
     from genesis.cc.conversation import ConversationLoop
@@ -98,6 +100,11 @@ class TelegramAdapterV2(ChannelAdapter):
         self._dedupe = TelegramUpdateDedupe()
         self._typing_breaker = TypingCircuitBreaker()
         self._watchdog: PollingWatchdog | None = None
+        # One lock for every updater stop/start outside start()/stop(): the stall
+        # restart and the Guardian pause (pause_polling), so neither meets a
+        # half-started updater. _resume_task is set while a pause runs.
+        self._polling_lock = asyncio.Lock()
+        self._resume_task: asyncio.Task | None = None
         self._chat_locks: dict[str, asyncio.Lock] = {}
         # None = never persisted; first call must persist regardless of uptime.
         # Using 0.0 here would silently suppress the first persist on fresh
@@ -296,19 +303,22 @@ class TelegramAdapterV2(ChannelAdapter):
         # about to close — a heal during shutdown would just leak a client the
         # process is discarding.
         self._stopping = True
+        if self._resume_task is not None and not self._resume_task.done():
+            self._resume_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._resume_task
         if self._watchdog:
             await self._watchdog.stop()
         if self._app:
             # Persist offset before stopping so next restart skips replays
             self._persist_offset(force=True)
             log.info("Stopping Telegram bot V2...")
-            for step_name, coro in [
-                ("updater", self._app.updater.stop()),
-                ("app", self._app.stop()),
-                ("shutdown", self._app.shutdown()),
-            ]:
+            steps = [("app", self._app.stop), ("shutdown", self._app.shutdown)]
+            if self._app.updater.running:  # not running during a Guardian pause
+                steps.insert(0, ("updater", self._app.updater.stop))
+            for step_name, step in steps:
                 try:
-                    await coro
+                    await step()
                 except Exception:
                     log.exception("Failed to stop Telegram %s", step_name)
 
@@ -481,8 +491,72 @@ class TelegramAdapterV2(ChannelAdapter):
             allowed_updates=[], drop_pending_updates=False,
         )
 
+    async def pause_polling(self, seconds: float) -> str | None:
+        """Stop reading Telegram for *seconds*, then resume on its own.
+
+        The host Guardian shares this bot's token and can read the owner's tap
+        on its question only while nothing else reads Telegram
+        (``_guardian_relay.py``). ``Updater.stop`` confirms only the updates it
+        already fetched, which this bot still handles; anything sent during the
+        pause stays in Telegram for the Guardian, and for this bot on resume.
+        The watchdog is stopped so it does not restart polling, and restarted on
+        resume even if polling fails to start, so its stall restart retries it.
+        Returns ``"started"`` for a new pause, ``"already"`` when one is running,
+        None when nothing was paused.
+        """
+        async with self._polling_lock:
+            if self._resume_task is not None and not self._resume_task.done():
+                return "already"
+            if self._stopping or not self._app or not self._app.updater:
+                return None
+            if not self._app.updater.running:
+                return None
+            if self._watchdog:
+                await self._watchdog.stop()
+            try:
+                await self._app.updater.stop()
+            except Exception:
+                log.error("Could not stop Telegram polling for the Guardian", exc_info=True)
+                if self._watchdog:
+                    self._watchdog.start()
+                return None
+            try:  # best effort: the resume below must be armed either way
+                self._persist_offset(force=True)
+            except Exception:
+                log.error("Could not save the Telegram offset before the pause", exc_info=True)
+            if self._stopping:  # stop() began meanwhile; it shuts the rest down
+                return None
+            self._resume_task = tracked_task(
+                self._resume_polling_after(seconds), name="telegram-guardian-pause",
+            )
+        log.warning("Telegram polling paused for %.0fs so the Guardian can read a tap", seconds)
+        return "started"
+
+    async def _resume_polling_after(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+        async with self._polling_lock:
+            if self._stopping:
+                return
+            try:
+                await self._start_updater_polling()
+                log.info("Telegram polling resumed after the Guardian pause")
+            except Exception:
+                log.error(
+                    "Resuming Telegram polling failed; the stall watchdog retries it",
+                    exc_info=True,
+                )
+            if self._watchdog:
+                self._watchdog.start()
+
     async def _handle_polling_stall(self) -> None:
         """Called by watchdog when polling stalls — force restart polling."""
+        async with self._polling_lock:
+            if self._resume_task is not None and not self._resume_task.done():
+                log.info("Polling is paused for the Guardian; stall restart skipped")
+                return
+            await self._restart_stalled_updater()
+
+    async def _restart_stalled_updater(self) -> None:
         log.warning("Polling stall detected — restarting updater")
         if not self._app or not self._app.updater:
             return

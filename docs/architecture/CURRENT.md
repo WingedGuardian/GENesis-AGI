@@ -2358,7 +2358,16 @@ the shared banner is not an assertion about all concurrent sessions.
   status.json; the server hosts the same adapter via
   `hosting/standalone.py`. The polling stall watchdog records liveness
   from successful EMPTY getUpdates round trips too —
-  `LivenessHTTPXRequest` — so idle chat is not a stall); voice (HA,
+  `LivenessHTTPXRequest` — so idle chat is not a stall. A tap on a host
+  Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
+  the Guardian, which cannot read Telegram while this bot does: it is appended
+  to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
+  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
+  line answers its current question). When that write fails, or the owner taps
+  the Guardian's "Let me read directly", the adapter stops polling for 15 min
+  (`pause_polling`, serialised with the stall restart; the watchdog is stopped
+  and restarted with it) and records each pause in
+  `~/.genesis/telegram_pauses.jsonl` and as a `guardian.telegram_paused` event); voice (HA,
   OUTBOUND-only — inbound voice arrives via `dashboard/routes/voice_api.py`;
   uses `media_player.play_media`, never `assist_satellite.announce` which
   reopens the mic); Discord webhook; email SMTP. All env-gated. "OpenClaw" here
