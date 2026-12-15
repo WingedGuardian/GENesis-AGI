@@ -703,6 +703,20 @@ def _secret_env_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
+# The rules in the order ``scrub`` runs them, each returning its spans on a text.
+_RULES = (
+    lambda t: [m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(t)],
+    lambda t: [m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _HEADER_PATTERN.finditer(t)],
+    lambda t: [m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(t)],
+    _quoted_key_spans,
+    lambda t: [m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(t)],
+    _secret_env_spans,
+)
+
+
 def scrub(text: str) -> str:
     """Redact high-confidence secret shapes from ``text``.
 
@@ -717,17 +731,21 @@ def scrub(text: str) -> str:
         # glued after a key, a quote a header ate). Their spans are recorded, and
         # the "label is: value" spans, found on the text before any rule ran, are
         # joined to them once. So nothing a rule redacts is ever lost.
+        #
+        # An earlier placeholder can also HIDE a later rule's key: a password label
+        # whose value is `abcd/DB_PASSWORD=x;<v>` is claimed up to the `;`, and the
+        # env rule then never sees `DB_PASSWORD=`, so `<v>` stayed (#5777; a
+        # connection URL inside a label's value lost its password the same way).
+        # So once any rule has redacted something, each later rule also runs on the
+        # text before any rule ran, and those spans are joined too. Before the first
+        # redaction the two texts are the same, so that pass is skipped.
         done = _Redactions(text)
-        done.replace(m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(done.text))
-        done.replace(m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _HEADER_PATTERN.finditer(done.text))
-        done.replace(m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(done.text))
-        done.replace(_quoted_key_spans(done.text))
-        done.replace(m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(_secret_env_spans(done.text))
-        return _replaced(text, _merged(done.spans + _label_value_spans(text)))[0]
+        also: list[tuple[int, int]] = []
+        for rule in _RULES:
+            if done.spans:
+                also.extend(rule(text))
+            done.replace(rule(done.text))
+        return _replaced(text, _merged(done.spans + also + _label_value_spans(text)))[0]
     except Exception:  # noqa: BLE001 - never leak raw text on a scrub failure
         return "[scrub-error: content withheld]"
 
