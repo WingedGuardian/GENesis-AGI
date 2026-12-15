@@ -609,7 +609,7 @@ def test_an_allowed_merge_leaves_its_receipt_in_the_body_file(monkeypatch, capsy
     assert receipt == {
         "Gate-verdict": "PASSED",
         # pin-receipts and rework are out of scope for this PR (n/a), not ok.
-        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a",
+        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
         "Gate-sigils": "none",
         "Gate-session": "abcdef12",
         "Gate-install": "1234abcd",
@@ -976,6 +976,7 @@ def test_the_arm_writes_the_ci_row_it_decided(
         ("review-override", {"review-body"}),
         ("scheduled-review-override", {"scheduled-claude"}),
         ("rework-override", {"rework"}),
+        ("delivery-override", {"delivery"}),
     ],
 )
 def test_a_sigil_that_skips_a_gate_reads_unverified_and_overridden(
@@ -1205,6 +1206,7 @@ _GATE_ROW = {
     "_check_inline_review_findings": "inline-findings",
     "_check_scheduled_claude_reviewed_head": "scheduled-claude",
     "_check_rework": "rework",
+    "_check_delivery_read": "delivery",
 }
 _ADVISORY = {"_check_e2e_plan"}
 

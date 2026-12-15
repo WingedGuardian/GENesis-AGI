@@ -270,7 +270,8 @@ GRAPHQL_DOCUMENTS = {
     "delivery_changes": (
         "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!,$head:GitObjectID!)"
         "{repository(owner:$o,name:$r){object(oid:$head){... on Commit{committedDate}}"
-        " pullRequest(number:$pr){lastEditedAt timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
+        " pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
+        " nodes{editedAt editor{__typename}}} timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
         "RENAMED_TITLE_EVENT],last:100){filteredCount nodes{__typename"
         " ... on BaseRefChangedEvent{createdAt} ... on RenamedTitleEvent{createdAt}}}}"
         " issueOrPullRequest(number:$issue) @include(if:$has){__typename ... on Issue{"
@@ -556,7 +557,10 @@ def _api(args: list[str], state: dict) -> tuple[int, str, str]:
         # ``pr view`` record states, so a fixture states each one once. Only that exact
         # read: any other selection of this path is a read no record answers.
         view = state["pr_view"]
-        state["api"][key] = {"head": {"sha": view["headRefOid"]}, "body": view["body"]}
+        state["api"][key] = {
+            "head": {"sha": view["headRefOid"]},
+            "body": view["body"],
+        }
     if (
         key not in state["api"]
         and _CHECK_RUNS_KEY.fullmatch(key)

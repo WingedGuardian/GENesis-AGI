@@ -4836,7 +4836,10 @@ class TestReportRendersGateDetail:
         # `_check_mergeable` returns a bare status string with no message to render;
         # it is the only gate legitimately exempt. Anything else added to this set
         # needs its justification written beside it.
-        no_detail_gates = {"_check_mergeable"}
+        # `_check_delivery_read` returns ONE line by construction (line breaks are
+        # stripped so a gh error cannot print a forged `merge-with` line of its own),
+        # and the report prints that line plus the owner-decision line itself.
+        no_detail_gates = {"_check_mergeable", "_check_delivery_read"}
 
         body = ast.parse(
             textwrap.dedent(inspect.getsource(guard_module.check_pr_report))

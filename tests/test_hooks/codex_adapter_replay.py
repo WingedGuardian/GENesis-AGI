@@ -175,7 +175,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
 # evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
 # merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "0e4e27daf792a6a9819acdc81904535891048ec0e4c51dd96b1ba527d012c32e"
+# Re-pinned for #5029: the merge arm gains the blocking `delivery` gate and the
+# owner-only `# delivery-override` (on the owner-only list, with its delivery-read
+# waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
+# all run only on merge segments, so the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "f06857a1754bc6ce8e1cb7450f984807343148e79d98f73d914434a826b0c543"
 
 
 def direct_publishing_allowance(request, guard):

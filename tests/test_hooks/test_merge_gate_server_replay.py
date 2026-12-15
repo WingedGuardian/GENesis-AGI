@@ -119,6 +119,8 @@ GH_CALLERS = {
     "_rework_is_issue": "api issues/<n>",
     "_rework_timeline": "api pulls/<n> | issues/<n>/timeline",
     "_rework_ack_comments": "api issues/<n>/comments",
+    "_delivery_own_patch": "api compare/<base>...<sha> (a delivery read at an older head)",
+    "_graphql_reset_note": "api rate_limit (a delivery read refused on the rate limit)",
 }
 
 #: Outside the guard: the ``rounds`` row's evaluator.
@@ -226,8 +228,9 @@ def _owner_pr_facts() -> dict:
 
 
 def _green_state() -> dict:
-    """A PR every gate passes: green CI, a Codex review at head, the scheduled markers."""
-    return {
+    """A PR every gate passes: green CI, a Codex review at head, the scheduled markers,
+    and an owner's delivery read at head (the delivery row blocks without one, #5029)."""
+    state = {
         "repo": REPO,
         "pr": PR,
         "pr_view": {
@@ -250,7 +253,7 @@ def _green_state() -> dict:
         # contribution, so no review requirement is waived for it.
         "graphql": {"outside_pr": _owner_pr_facts()},
         "api": {
-            f"issues/{PR}/comments": [_scheduled_comment(HEAD)],
+            f"issues/{PR}/comments": [_scheduled_comment(HEAD), _delivery_marker()],
             f"pulls/{PR}/comments": [],
             f"pulls/{PR}/reviews": [_codex_review(HEAD)],
             f"pulls/{PR}/commits": [
@@ -273,6 +276,11 @@ def _green_state() -> dict:
             ],
         },
     }
+    # The delivery read's basis is the PR's own claim: no pointer line in the body and
+    # no linked issue, so it is re-derived through GitHub's links.
+    state["pr_view"]["closingIssuesReferences"] = []
+    state["graphql"]["delivery_changes"] = _delivery_changes(None)
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -465,14 +473,13 @@ def test_all_green_reports_mergeable_and_exits_zero(tmp_path):
     assert rows["review-body"] == "ok"
     assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
     assert rows["rework"].startswith("n/a"), rows["rework"]
-    assert rows["delivery"].startswith("advisory — no delivery check recorded"), rows["delivery"]
+    assert rows["delivery"].startswith("ok (DELIVERS at head"), rows["delivery"]
     assert f"--match-head-commit {HEAD}" in rows["merge-with"]
 
 
-def _delivery_state(body_edited_at: str | None) -> dict:
-    """The green PR with an owner's delivery read at head, against the PR's own claim."""
-    state = _green_state()
-    marker = {
+def _delivery_marker() -> dict:
+    """An owner's delivery read at head, against the PR's own claim, by a closing reader."""
+    return {
         "id": 8002,
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
@@ -483,20 +490,33 @@ def _delivery_state(body_edited_at: str | None) -> dict:
         "created_at": "2026-01-02T05:00:00Z",
         "updated_at": "2026-01-02T05:00:00Z",
     }
-    state["api"][f"issues/{PR}/comments"].append(marker)
-    # No pointer line in the body, so the basis is re-derived through GitHub's links.
-    state["pr_view"]["closingIssuesReferences"] = []
-    state["graphql"]["delivery_changes"] = {
+
+
+def _delivery_changes(body_edited_at: str | None, edits: list | None = None) -> dict:
+    """The delivery row's GraphQL change read: head committed 03:00Z, the body last
+    edited at *body_edited_at*, by *edits* ((time, editor typename), newest first;
+    default: one edit by a person at that time)."""
+    if edits is None:
+        edits = [(body_edited_at, "User")] if body_edited_at else []
+    nodes = [{"editedAt": t, "editor": {"__typename": k}} for t, k in edits]
+    return {
         "data": {
             "repository": {
                 "object": {"committedDate": "2026-01-02T03:00:00Z"},
                 "pullRequest": {
                     "lastEditedAt": body_edited_at,
+                    "userContentEdits": {"totalCount": len(nodes), "nodes": nodes},
                     "timelineItems": {"filteredCount": 0, "nodes": []},
                 },
             }
         }
     }
+
+
+def _delivery_state(body_edited_at: str | None, edits: list | None = None) -> dict:
+    """The green PR, whose delivery read stands against the PR's own claim."""
+    state = _green_state()
+    state["graphql"]["delivery_changes"] = _delivery_changes(body_edited_at, edits)
     return state
 
 
@@ -513,25 +533,45 @@ def test_a_delivery_read_at_head_reads_ok_and_moves_no_verdict(tmp_path, body_ed
     assert rows["verdict"] == "MERGEABLE (all gates pass)"
 
 
+def test_no_delivery_read_blocks_the_merge(tmp_path):
+    """#5029: a PR every other gate passes still blocks without an owner's read."""
+    state = _green_state()
+    state["api"][f"issues/{PR}/comments"] = [_scheduled_comment(HEAD)]
+    proc, rows, _ = _report(tmp_path, state)
+    assert proc.returncode == 1, proc.stdout
+    assert rows["delivery"].startswith("BLOCK — no delivery check recorded"), rows["delivery"]
+    assert rows["verdict"] == "1 gate(s) would block"
+
+
 def test_a_builders_own_read_on_code_owes_a_closing_read(tmp_path):
     """``checker=author-review`` on a code file: the row reads the PR's files (R1) and
-    asks for a closing read, still without moving the verdict."""
+    blocks until a closing read is recorded."""
     state = _delivery_state(None)
     marker = state["api"][f"issues/{PR}/comments"][-1]
     marker["body"] = marker["body"].replace("checker=other", "checker=author-review")
     proc, rows, _ = _report(tmp_path, state)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.returncode == 1, proc.stdout
     assert rows["delivery"].startswith(
-        "advisory — the builder's own read: a closing read (checker=other) is owed;"
+        "BLOCK — the builder's own read: a closing read (checker=other) is owed;"
     ), rows["delivery"]
-    assert rows["verdict"] == "MERGEABLE (all gates pass)"
+    assert rows["verdict"] == "1 gate(s) would block"
 
 
-def test_a_claim_edited_after_the_read_is_advisory_and_moves_no_verdict(tmp_path):
+def test_a_claim_edited_by_a_person_after_the_read_blocks(tmp_path):
     proc, rows, _ = _report(tmp_path, _delivery_state("2026-01-02T06:00:00Z"))
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert rows["delivery"].startswith("advisory — DELIVERS at head"), rows["delivery"]
+    assert proc.returncode == 1, proc.stdout
+    assert rows["delivery"].startswith("BLOCK — DELIVERS at head"), rows["delivery"]
     assert "the PR body (its claim) was edited since the check" in rows["delivery"]
+    assert rows["verdict"] == "1 gate(s) would block"
+
+
+def test_a_claim_edited_only_by_bots_after_the_read_stands(tmp_path):
+    """Owner ruling 0e146a33: a bot's rewrite of the PR body after a push (CodeRabbit,
+    Devin) is not a change to the claim; only a person's edit voids the read."""
+    edits = [("2026-01-02T06:00:00Z", "Bot"), ("2026-01-02T05:30:00Z", "Bot")]
+    proc, rows, _ = _report(tmp_path, _delivery_state("2026-01-02T06:00:00Z", edits))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert rows["delivery"].startswith("ok (DELIVERS at head"), rows["delivery"]
     assert rows["verdict"] == "MERGEABLE (all gates pass)"
 
 
@@ -856,7 +896,7 @@ def test_a_missing_leaks_marker_blocks_an_owner_pr(tmp_path):
     """Only the code-review marker is posted. The PR is the owner's own, not an
     outside contribution, so nothing exempts it from the leaks review."""
     state = _green_state()
-    state["api"][f"issues/{PR}/comments"] = [_code_review_only(HEAD)]
+    state["api"][f"issues/{PR}/comments"] = [_code_review_only(HEAD), _delivery_marker()]
     proc, rows, _ = _report(tmp_path, state)
     assert proc.returncode == 1, proc.stdout
     assert rows["scheduled-claude"].startswith("BLOCK"), rows["scheduled-claude"]
@@ -868,7 +908,11 @@ def test_a_leaks_review_of_an_ancestor_carries_when_the_scan_is_green(tmp_path):
     """The leaks review was accepted at an earlier commit of this branch, and CI's
     leak-detector is green at the head: the review carries, and the row says so."""
     state = _green_state()
-    state["api"][f"issues/{PR}/comments"] = [_scheduled_comment(STALE), _code_review_only(HEAD)]
+    state["api"][f"issues/{PR}/comments"] = [
+        _scheduled_comment(STALE),
+        _code_review_only(HEAD),
+        _delivery_marker(),
+    ]
     state["api"][f"compare/{STALE}...{HEAD}"] = {"status": "ahead"}
     state["pr_view"]["statusCheckRollup"] = [
         _check_run("test", "SUCCESS", 5001),

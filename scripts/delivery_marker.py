@@ -388,7 +388,12 @@ def _pr(repo: str, pr: int, *, timeout: float | None = None) -> dict:
     try:
         meta = json.loads(
             _gh(
-                ["api", f"repos/{repo}/pulls/{pr}", "--jq", "{head: .head.sha, body: .body}"],
+                [
+                    "api",
+                    f"repos/{repo}/pulls/{pr}",
+                    "--jq",
+                    "{head: .head.sha, body: .body}",
+                ],
                 timeout=timeout,
             )
         )
@@ -399,18 +404,24 @@ def _pr(repo: str, pr: int, *, timeout: float | None = None) -> dict:
     return meta
 
 
-_ROW = "{id, login: .user.login, author_association, body, stamp: %s}"
+#: ``stamp`` is the last edit (orders the blocks); ``created`` the posting time, which an
+#: edit does not move (the clock basis-issue changes are judged against: owner ruling
+#: 2026-12-14, #5029).
+_ROW = "{id, login: .user.login, author_association, body, stamp: %s, created: %s}"
 
 
 def _comments(
     repo: str, pr: int, *, reviews: bool = False, timeout: float | None = None
 ) -> list[dict]:
     if reviews:
-        path, stamp = f"repos/{repo}/pulls/{pr}/reviews", ".submitted_at"
+        path, stamp, created = f"repos/{repo}/pulls/{pr}/reviews", ".submitted_at", ".submitted_at"
     else:
-        path, stamp = f"repos/{repo}/issues/{pr}/comments", ".updated_at"
+        path, stamp, created = f"repos/{repo}/issues/{pr}/comments", ".updated_at", ".created_at"
     rows = _jsonl(
-        _gh(["api", path, "--paginate", "--jq", ".[] | " + _ROW % stamp], timeout=timeout)
+        _gh(
+            ["api", path, "--paginate", "--jq", ".[] | " + _ROW % (stamp, created)],
+            timeout=timeout,
+        )
     )
     for row in rows:
         # The id goes into a printed API path: only GitHub's integer ids are accepted.
@@ -467,6 +478,7 @@ def select(comments: list[dict], reviews: list[dict], owner: str, head: str) -> 
                     "id": row.get("id"),
                     "login": row.get("login"),
                     "stamp": row.get("stamp"),
+                    "created": row.get("created"),
                     "where": where,
                 }
                 label = _safe(f"{where} {row.get('id')} by {row.get('login')} ({row.get('stamp')})")
@@ -502,7 +514,8 @@ def select(comments: list[dict], reviews: list[dict], owner: str, head: str) -> 
 _CHANGES_Q = (
     "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!,$head:GitObjectID!)"
     "{repository(owner:$o,name:$r){object(oid:$head){... on Commit{committedDate}}"
-    " pullRequest(number:$pr){lastEditedAt timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
+    " pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
+    " nodes{editedAt editor{__typename}}} timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
     "RENAMED_TITLE_EVENT],last:100){filteredCount nodes{__typename"
     " ... on BaseRefChangedEvent{createdAt} ... on RenamedTitleEvent{createdAt}}}}"
     " issueOrPullRequest(number:$issue) @include(if:$has){__typename ... on Issue{"
@@ -525,23 +538,58 @@ def _after(nodes: list, stamp: str, key: str = "createdAt") -> list:
     return [n for n in nodes if str((n or {}).get(key) or "") > stamp]
 
 
+def _body_edited_by_a_person(pull: dict, read_at: str) -> tuple[str, bool] | None:
+    """The claim-basis body check: a voiding line when a non-bot account edited the PR
+    body after ``read_at``, else None (owner ruling 2026-12-14, #5029: CodeRabbit and
+    Devin rewrite PR bodies after pushes, MEASURED on #5761 and #5536, and their edits
+    do not change what the PR claims). ``userContentEdits`` lists edits newest first
+    (MEASURED on #5761: ``first:2`` returned the two newest), so the query takes
+    ``first:100``;
+    an editor that is missing (a deleted account) counts as a person. A list cut short
+    while its oldest listed edit is still after the read cannot be judged, so it voids."""
+    if str(pull.get("lastEditedAt") or "") <= read_at:
+        return None
+    edits = pull.get("userContentEdits") or {}
+    nodes = edits.get("nodes")
+    if not isinstance(nodes, list):
+        return ("the PR body (its claim) edits: could not check", True)
+    late = _after(nodes, read_at, "editedAt")
+    if any(((n or {}).get("editor") or {}).get("__typename") != "Bot" for n in late):
+        return ("the PR body (its claim) was edited since the check", True)
+    if edits.get("totalCount") != len(nodes) and len(late) == len(nodes):
+        return ("the PR body (its claim) edits: could not check", True)
+    return None
+
+
 def changes_since(
-    repo: str, pr: int, basis: str, head: str, read_at: str, *, timeout: float | None = None
+    repo: str,
+    pr: int,
+    basis: str,
+    head: str,
+    read_at: str,
+    *,
+    read_created: str | None = None,
+    timeout: float | None = None,
 ) -> list[tuple[str, bool]]:
     """What happened since a delivery read that a re-read should see, as
     ``[(line, voids)]``: ``voids`` is True for a change or a failed read (the read is no
     longer settled) and False for a note (a source nothing here can check).
 
-    Two clocks, both owner rulings of 2026-11-18. Base and issue changes are judged
-    against the read's head commit time, because a re-edited marker (a carry
-    re-recorded) would move its own time past a change the read never saw; a change
-    between the commit and the read is reported too, which costs one re-read. On a claim
-    basis the PR's body and title ARE the basis, and ``compose`` reads the body when it
-    writes the marker, so those are judged against ``read_at``, the marker comment's
-    edit time; judged by the commit they would flag almost every PR forever, since bots
-    rewrite PR bodies after each push (MEASURED: 34 of the last 40 PRs). That time is
-    when the marker was last posted or edited, not when ``compose`` ran, so a claim edit
-    between the two, or a hand edit of the marker after a claim edit, goes unseen.
+    Three clocks. Base changes are judged against the read's head commit time (owner
+    ruling 2026-11-18): a re-edited marker (a carry re-recorded) would move its own time
+    past a change the read never saw. Basis-issue changes are judged against
+    ``read_created``, the marker comment's POSTING time, when the caller passes it
+    (owner ruling 2026-12-14, #5029): once the delivery row blocks merges, a change
+    judged by the head commit could never be cleared by a fresh read at the same head,
+    while an edit does not move a comment's posting time. Without it they fall back to
+    the head commit time. On a claim basis the PR's body and title ARE the basis, and
+    ``compose`` reads the body when it writes the marker, so those are judged against
+    ``read_at``, the marker comment's edit time; judged by the commit they would flag
+    almost every PR forever, since bots rewrite PR bodies after each push (MEASURED: 34
+    of the last 40 PRs), and only an edit by a person voids the read
+    (``_body_edited_by_a_person``). ``read_at`` is when the marker was last posted or
+    edited, not when ``compose`` ran, so a claim edit between the two, or a hand edit of
+    the marker after a claim edit, goes unseen.
 
     A read that fails or comes back cut short is a voiding line, never silence. GitHub
     fails the whole query when the issue does not exist (MEASURED: exit 1, "Could not
@@ -579,8 +627,9 @@ def changes_since(
         )["data"]["repository"]
         stamp = data["object"]["committedDate"]
         pull = data["pullRequest"]
-    except (Refused, ValueError, KeyError, TypeError):
-        return out + [("base and issue changes: could not check", True)]
+    except (Refused, ValueError, KeyError, TypeError) as exc:
+        why = " (GitHub rate limit)" if "rate limit" in str(exc).lower() else ""
+        return out + [(f"base and issue changes: could not check{why}", True)]
     if not isinstance(stamp, str) or not stamp or not isinstance(pull, dict):
         return out + [("base and issue changes: could not check", True)]
     events = pull.get("timelineItems") or {}
@@ -595,10 +644,10 @@ def changes_since(
         renamed = [n for n in nodes if (n or {}).get("__typename") == "RenamedTitleEvent"]
         if kind == "claim" and _after(renamed, read_at):
             out.append(("the PR title (part of its claim) changed since the check", True))
-    if kind == "claim" and str(pull.get("lastEditedAt") or "") > read_at:
-        out.append(("the PR body (its claim) was edited since the check", True))
+    if kind == "claim" and (edited := _body_edited_by_a_person(pull, read_at)):
+        out.append(edited)
     if kind == "issue":
-        out += _issue_changes(data.get("issueOrPullRequest"), issue, stamp)
+        out += _issue_changes(data.get("issueOrPullRequest"), issue, read_created or stamp)
     return out
 
 
