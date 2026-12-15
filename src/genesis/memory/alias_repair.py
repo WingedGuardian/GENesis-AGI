@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import logging
 import math
 import os
 import re
@@ -54,6 +55,8 @@ from pathlib import Path
 
 from genesis.memory.entity_resolution import legacy_normalize_content
 from genesis.util.jsonl import EXTRACT_KEEP_CHARS, EXTRACT_MAX_CHARS, _parse_transcript_line
+
+logger = logging.getLogger(__name__)
 
 #: Tiers whose proof is written text, where an all-capitals alias is a prose word.
 _TEXT_TIERS = ("knowledge_unit", "transcript", "source")
@@ -206,25 +209,30 @@ def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
     less ``REFLOG_LEAD``, read from git's HEAD reflog; None, with the reason, when
     the reflog cannot say.
 
-    Trusted only under ``scripts/lib/serving_commit.py``'s rules, applied by its
-    own reader (loaded as ``graph_census`` loads it), asked about ``FIX_EARLIEST``,
-    before any tree could hold the fix (so a candidate merge that ran it before its
-    squash is seen): the moves from there to HEAD form an unbroken chain, that
-    second is newer than git's expiry cutoff for unreachable entries (else git may
-    have pruned an earlier stretch on the fix as a pair, leaving no gap), no move
-    shares it, and no earlier move is timed after it (a clock step back). Times must
-    also never go backwards from there to HEAD, so a clock step after the move onto
-    the fix cannot date later fixed-code rows before it.
+    Trusted only under ``scripts/lib/serving_commit.py``'s rules, read through
+    their one seam (``genesis.observability.head_reflog``), asked about
+    ``FIX_EARLIEST``, before any tree could hold the fix (so a candidate merge that
+    ran it before its squash is seen): the moves from there to HEAD form an
+    unbroken chain, that second is newer than git's expiry cutoff for unreachable
+    entries (else git may have pruned an earlier stretch on the fix as a pair,
+    leaving no gap), no move shares it, and no earlier move is timed after it (a
+    clock step back). Times must also never go backwards from there to HEAD, so a
+    clock step after the move onto the fix cannot date later fixed-code rows before
+    it. A seam that cannot be imported, loaded or read is "the reflog cannot say".
     """
-    from genesis.memory.graph_census import _expiry_cutoff, _load_serving_commit, _read_reflog
+    try:
+        from genesis.observability import head_reflog
 
-    reader, text, expiry = _load_serving_commit(), _read_reflog(repo), _expiry_cutoff(repo)
-    if reader is None or text is None or expiry is None:
+        log = head_reflog.read(repo)
+    except Exception as exc:  # noqa: BLE001 - any seam failure means the reflog is unknown
+        logger.warning("alias repair: the HEAD reflog reader is unusable", exc_info=True)
+        return None, f"the HEAD reflog reader is unusable ({type(exc).__name__})"
+    if log is None:
         return None, "the HEAD reflog or git's reflog expiry cannot be read"
     try:
-        moves = reader._moves(text)
+        moves = log.moves()
         head = _git(repo, "rev-parse", "HEAD").strip()
-        held = reader._since_boot(text, int(FIX_EARLIEST.timestamp()), head, expiry)
+        held = log.held_since(int(FIX_EARLIEST.timestamp()), head)
         # held[0] is HEAD at FIX_EARLIEST; held[k] is the commit move ``start + k`` left
         start = len(moves) - len(held)
         times = [w for _, _, w in moves[start:]]
@@ -233,7 +241,7 @@ def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
         if _has_fix(repo, held[0]):
             return None, "HEAD held the fix before its migration file was made"
         first = next((k for k in range(1, len(held)) if _has_fix(repo, held[k])), None)
-    except reader._Unknown as exc:
+    except head_reflog.ReflogUnknown as exc:
         return None, f"the HEAD reflog cannot date the fix: {exc}"
     except GitReadError as exc:
         return None, f"the HEAD reflog names a commit git cannot read: {exc}"

@@ -1214,3 +1214,43 @@ def test_the_cut_comes_before_the_filters():
 
     text = "<system-reminder>" + "a" * 1900 + "</system-reminder> x/claude-code-kit " + "b" * 200
     assert "claude-code-kit" not in extractor_view(text)
+
+
+# F-2: the reflog is read through one public seam; any failure to import or load it
+# is "the reflog cannot say", never an error out of fix_cutoff.
+@pytest.mark.parametrize("how", ["none", "import", "load", "raise"])
+def test_an_unusable_reflog_seam_is_reflog_unknown(tmp_path, monkeypatch, how):
+    """The reflog here DOES date the fix ("none" proves it), so only the injected
+    failure can take the answer away."""
+    import sys
+
+    import genesis.observability as obs_pkg
+    from genesis.observability import head_reflog
+
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
+        None,
+        reflog=_PULLED + _THEN_UPDATE,
+    )
+    if how == "import":
+        monkeypatch.setitem(sys.modules, "genesis.observability.head_reflog", None)
+        monkeypatch.delattr(obs_pkg, "head_reflog")
+    elif how == "load":
+        monkeypatch.setattr(head_reflog, "load_reader", lambda: None)
+    elif how == "raise":
+
+        def boom(_repo):
+            raise RuntimeError("broken reader")
+
+        monkeypatch.setattr(head_reflog, "read", boom)
+    cutoff, why = fix_cutoff(db, repo)
+    if how == "none":
+        assert cutoff == AT_PULL
+        return
+    expected = {
+        "import": "reader is unusable (ModuleNotFoundError)",
+        "load": "cannot be read",
+        "raise": "reader is unusable (RuntimeError)",
+    }[how]
+    assert cutoff is None and expected in why, why
