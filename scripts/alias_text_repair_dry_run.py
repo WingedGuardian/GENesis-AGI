@@ -52,6 +52,7 @@ from genesis.memory import (  # noqa: E402
     entity_resolution,  # noqa: F401 - tests set the alias file's path on it
 )
 from genesis.memory.alias_repair import (  # noqa: E402
+    CutoffUnreadable,
     Row,
     RowPlan,
     created_before,
@@ -323,7 +324,10 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
     db = _open_read_only(db_path)
     client = http or httpx.Client(base_url=args.qdrant_url or env.qdrant_url(), timeout=60)
     try:
-        args.cutoff, why = fix_cutoff(db, repo)
+        try:
+            args.cutoff, why = fix_cutoff(db, repo)
+        except CutoffUnreadable as exc:
+            args.cutoff, why = None, f"unreadable now, try again: {exc}"
         if args.cutoff is None:
             print(f"fix cutoff: UNKNOWN ({why}); nothing is planned", file=out)
         else:

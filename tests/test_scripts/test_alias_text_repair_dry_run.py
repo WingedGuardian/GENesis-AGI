@@ -508,3 +508,22 @@ def test_a_failed_run_leaves_no_report_and_no_staging_file(tmp_path, monkeypatch
     with pytest.raises(RuntimeError):
         _run(script, repo, db_path, "--table-out", str(out_dir / "table.tsv"))
     assert list(out_dir.iterdir()) == []
+
+
+# b2 re-review R-3: a cutoff that cannot be read now is printed as UNKNOWN, with
+# the reason, and nothing is planned.
+def test_an_unreadable_cutoff_is_reported_and_plans_nothing(tmp_path, capsys, monkeypatch):
+    from genesis.memory.alias_repair import CutoffUnreadable
+
+    repo, db_path = _setup(tmp_path)
+    script = _load_script()
+
+    def unreadable(db, repo_):
+        raise CutoffUnreadable("cannot read the fix's history: git exited 128")
+
+    monkeypatch.setattr(script, "fix_cutoff", unreadable)
+    assert _run(script, repo, db_path) == 0
+    out = capsys.readouterr().out
+    assert "fix cutoff: UNKNOWN (unreadable now, try again:" in out
+    assert "git exited 128" in out
+    assert "Candidate tokens: 0;" in out

@@ -97,6 +97,20 @@ _LINE_SUFFIX = re.compile(r":\d+(?:[-:]\d+)?$")  # file.py:123, :123:4 or :123-1
 class GitReadError(RuntimeError):
     """A git read the reference or source tier depends on failed."""
 
+    def __init__(self, message: str, returncode: int | None = None) -> None:
+        super().__init__(message)
+        self.returncode = returncode  # None when git could not be started
+
+
+class CommitMissing(GitReadError):
+    """This clone does not hold the commit (a definitive answer, not a failed read)."""
+
+
+class CutoffUnreadable(RuntimeError):
+    """``fix_cutoff`` could not read a record it needs now (the deploy history, a
+    git read, or an update's commit this clone cannot resolve). Unlike a None
+    answer, which the records give, a later try may succeed."""
+
 
 #: Spellings fixed upstream that no local file proves.
 EXTERNAL_SLUGS = ("anthropics/claude-code", "@anthropic-ai/claude-code")
@@ -194,7 +208,15 @@ def _has_fix(repo: Path, commit: str) -> bool:
     ancestry, so a merge that carries a branch's own commits (``live`` running a
     candidate before its squash lands) counts. An unreadable commit raises.
     (``git cat-file -e <commit>:<path>`` exits 128 both for a missing path and a
-    missing commit; ``ls-tree`` lists nothing for the one and fails on the other.)"""
+    missing commit; ``ls-tree`` lists nothing for the one and fails on the other.)
+    A commit this clone does not hold raises ``CommitMissing`` (``cat-file -e``
+    exits 1 for it, and 128 when the repository itself cannot be read)."""
+    try:
+        _git(repo, "cat-file", "-e", commit)
+    except GitReadError as exc:
+        if exc.returncode == 1:
+            raise CommitMissing(f"this clone does not hold {commit[:12]}", 1) from exc
+        raise
     listed = _git(repo, "ls-tree", "-z", "--name-only", commit, "--", FIX_MIGRATION_PATH)
     return FIX_MIGRATION_PATH in listed.split("\0")
 
@@ -218,17 +240,22 @@ def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
     leaving no gap), no move shares it, and no earlier move is timed after it (a
     clock step back). Times must also never go backwards from there to HEAD, so a
     clock step after the move onto the fix cannot date later fixed-code rows before
-    it. A seam that cannot be imported, loaded or read is "the reflog cannot say".
+    it. Those trust-rule refusals, and a reflog commit this clone does not hold,
+    are definitive answers (None, with the reason). A seam that cannot be imported,
+    loaded or read, or a git read that fails, raises ``CutoffUnreadable`` (PC-11):
+    a later try may succeed.
     """
     try:
         from genesis.observability import head_reflog
 
         log = head_reflog.read(repo)
-    except Exception as exc:  # noqa: BLE001 - any seam failure means the reflog is unknown
+    except Exception as exc:  # noqa: BLE001 - any seam failure is a failed read, retried
         logger.warning("alias repair: the HEAD reflog reader is unusable", exc_info=True)
-        return None, f"the HEAD reflog reader is unusable ({type(exc).__name__})"
+        raise CutoffUnreadable(
+            f"the HEAD reflog reader is unusable ({type(exc).__name__})"
+        ) from exc
     if log is None:
-        return None, "the HEAD reflog or git's reflog expiry cannot be read"
+        raise CutoffUnreadable("the HEAD reflog or git's reflog expiry cannot be read")
     try:
         moves = log.moves()
         head = _git(repo, "rev-parse", "HEAD").strip()
@@ -243,8 +270,10 @@ def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
         first = next((k for k in range(1, len(held)) if _has_fix(repo, held[k])), None)
     except head_reflog.ReflogUnknown as exc:
         return None, f"the HEAD reflog cannot date the fix: {exc}"
+    except CommitMissing as exc:
+        return None, f"the HEAD reflog names a commit this clone does not hold: {exc}"
     except GitReadError as exc:
-        return None, f"the HEAD reflog names a commit git cannot read: {exc}"
+        raise CutoffUnreadable(f"a git read on the HEAD reflog failed: {exc}") from exc
     if first is None:
         return None, "no HEAD reflog move reached the fix"
     when = moves[start + first][2]
@@ -272,7 +301,9 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
     resolve is read, whatever its time: one that began just before the merge can
     still fetch it. An update that began before ``FIX_EARLIEST``, and whose commit
     this clone lacks, is passed over; a later unresolvable one, or a time without
-    an offset, gives no cutoff. Not detectable: an uncommitted local copy of the
+    an offset, gives no cutoff, and so does a commit this clone does not hold. A
+    read that fails now (the database, a git read, a commit git could not check, the
+    reflog seam) raises ``CutoffUnreadable`` instead of answering (PC-11). Not detectable: an uncommitted local copy of the
     fix, removed before update.sh brought it. It moved no HEAD and left no row, so
     update.sh's later start is used and the cutoff falls after that copy's fixed
     code first ran. Nor, when the reflog cannot be read and the migration ran once
@@ -282,7 +313,7 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
     window, the migration's first run precedes that start and the check above
     gives no cutoff; a window in which no server booted the fix is not caught.
     """
-    from genesis.observability.snapshots.deploy_health import resolve_commit
+    from genesis.observability.snapshots.deploy_health import CommitUnchecked, resolve_commit
 
     try:
         migration = db.execute(
@@ -292,7 +323,7 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
             "SELECT started_at, old_commit, new_commit FROM update_history"
         ).fetchall()
     except sqlite3.Error as exc:
-        return None, f"cannot read the deploy history: {exc}"
+        raise CutoffUnreadable(f"cannot read the deploy history: {exc}") from exc
     timed = [(_when(at, naive_is_utc=False), old, new) for at, old, new in updates]
     if any(at is None for at, _, _ in timed):
         return None, "an update_history start time has no readable offset"
@@ -313,14 +344,14 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
         fix = added.split()[-1]
         delivered, missing = None, "no recorded update brought the fix"
         for at, old, new in sorted(timed, key=lambda u: u[0]):
-            new_sha, why = resolve_commit(repo, new)
+            new_sha, why = resolve_commit(repo, new, strict=True)
             if new_sha is None:
                 if at < FIX_EARLIEST:
                     continue  # began before any tree held the fix; this clone lacks its commit
                 return None, f"update at {at.isoformat()}: {why}"
             if not _has_fix(repo, new_sha):
                 continue
-            old_sha, why = resolve_commit(repo, old)
+            old_sha, why = resolve_commit(repo, old, strict=True)
             if old_sha is None:
                 return None, f"update at {at.isoformat()}: {why}"
             if _has_fix(repo, old_sha):
@@ -328,9 +359,22 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
             else:
                 delivered = at
             break
+    except CommitUnchecked as exc:
+        raise CutoffUnreadable(f"update history: {exc}") from exc
+    except CommitMissing as exc:
+        return None, f"the fix's history names a commit this clone does not hold: {exc}"
     except GitReadError as exc:
-        return None, f"cannot read the fix's history: {exc}"
-    pulled, unread = _reflog_move(repo)
+        raise CutoffUnreadable(f"cannot read the fix's history: {exc}") from exc
+    try:
+        pulled, unread = _reflog_move(repo)
+    except CutoffUnreadable as exc:
+        # PC-7 (ego 37457b8b): with the reflog unreadable, the update that brought
+        # the fix dates it alone when the migration ran once or never. Only when
+        # the reflog is the answer (no such update, or a re-run) is its failed
+        # read a reason to try again later (PC-11).
+        if delivered is None or rerun:
+            raise
+        pulled, unread = None, str(exc)
     if rerun and pulled is None:
         return None, (
             f"{FIX_MIGRATION} ran more than once, so its first run is unknown, "
@@ -726,7 +770,9 @@ def _git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> str:
         raise GitReadError(f"git {args[0]}: {exc}") from exc
     if result.returncode not in ok:
         err = result.stderr.decode("utf-8", "replace").strip()
-        raise GitReadError(f"git {args[0]} exited {result.returncode}: {err[:300]}")
+        raise GitReadError(
+            f"git {args[0]} exited {result.returncode}: {err[:300]}", result.returncode
+        )
     return result.stdout.decode("utf-8", "surrogateescape")
 
 
