@@ -13,6 +13,7 @@ the Sentinel is asked to find out why the signals fail.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -70,6 +71,10 @@ class HeldReporter:
 
     ``alert(topic=, context=, source_id=)`` returns True once the message was
     handed to outreach; a failed hand-off is retried at the next interval.
+    A held Deny's Sentinel investigation is tracked apart from its message: a
+    Sentinel that refuses it (busy, blocked) or fails is asked again at the next
+    interval, with one request in flight at a time and no second message to the
+    owner. A request parked for the owner's approval counts as accepted.
     State is in memory: a server restart may report a still-held hold again,
     which outreach's 24 h dedup drops (same topic).
     """
@@ -84,6 +89,8 @@ class HeldReporter:
         self._alert = alert
         self._sentinel = sentinel
         self.reported_key: tuple[str, str] | None = None
+        self.investigated_key: tuple[str, str] | None = None
+        self._investigation: asyncio.Task | None = None
         self.last_check: datetime | None = None
 
     async def check(self) -> None:
@@ -118,9 +125,13 @@ class HeldReporter:
             failing = _names(status.get("denied_signals"))
         held_s = (now - since).total_seconds()
         key = (kind, str(outage))
-        if held_s < HELD_REPORT_AFTER_S or key == self.reported_key:
+        if held_s < HELD_REPORT_AFTER_S:
             return
         hours = int(held_s // 3600)
+        if key == self.reported_key:
+            if kind == "deny":
+                self._investigate(key, failing, status)
+            return
         # The outage start names the hold in the topic and the first words of
         # the message: outreach's 24 h dedup then drops a repeat of the same
         # hold but never a different outage's report.
@@ -142,7 +153,7 @@ class HeldReporter:
             next_step = (
                 "The Sentinel has been asked to find out why (its approval request follows)."
                 if sentinel is not None
-                else "No Sentinel is running to look into it."
+                else "The Sentinel is not running; it will be asked once it is."
             )
             sent = await self._alert(
                 topic=f"Guardian Deny held while Genesis runs (outage since {when})",
@@ -154,24 +165,51 @@ class HeldReporter:
                 ),
                 source_id=f"guardian:held_deny:{outage}",
             )
-            if sent and sentinel is not None:
-                from genesis.util.tasks import tracked_task
-
-                tracked_task(
-                    sentinel.escalate_direct(
-                        trigger_source="guardian_deny_held",
-                        tier=1,
-                        reason=(
-                            f"The owner's Deny has held the Guardian for {hours} h while "
-                            f"Genesis's server runs; Guardian signals failing: {failing}"
-                        ),
-                        context={
-                            "first_failure_at": outage,
-                            "denied_signals": status.get("denied_signals"),
-                            "current_state": status.get("current_state"),
-                        },
-                    ),
-                    name="guardian-deny-held",
-                )
+            if sent:
+                self._investigate(key, failing, status)
         if sent:
             self.reported_key = key
+
+    def _investigate(self, key: tuple[str, str], failing: str, status: dict) -> None:
+        """Ask the Sentinel to investigate a held Deny, once it accepts."""
+        if key == self.investigated_key:
+            return
+        if self._investigation is not None and not self._investigation.done():
+            return
+        sentinel = self._sentinel()
+        if sentinel is None:
+            return
+        from genesis.util.tasks import tracked_task
+
+        self._investigation = tracked_task(
+            self._dispatch(sentinel, key, failing, status),
+            name="guardian-deny-held",
+        )
+
+    async def _dispatch(
+        self, sentinel: Any, key: tuple[str, str], failing: str, status: dict
+    ) -> None:
+        result = await sentinel.escalate_direct(
+            trigger_source="guardian_deny_held",
+            tier=1,
+            # Fixed per outage (no hour count), so an ask after a restart finds
+            # the approval row this hold already has instead of opening another.
+            reason=(
+                f"The owner's Deny has held the Guardian since {status.get('first_failure_at')} "
+                f"while Genesis's server runs; Guardian signals failing: {failing}"
+            ),
+            context={
+                "first_failure_at": status.get("first_failure_at"),
+                "denied_signals": status.get("denied_signals"),
+                "current_state": status.get("current_state"),
+            },
+        )
+        # A request parked for the owner's approval is accepted: asking again
+        # would open a second approval for the same investigation.
+        if getattr(result, "dispatched", False) or getattr(result, "parked", False):
+            self.investigated_key = key
+        else:
+            logger.info(
+                "Sentinel did not take the held-Deny investigation (%s); asking again next interval",
+                getattr(result, "reason", "no reason given"),
+            )

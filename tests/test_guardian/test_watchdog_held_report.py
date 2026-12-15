@@ -227,4 +227,92 @@ async def test_a_deny_report_without_a_sentinel_says_so():
     )
     w.set_sentinel(None)
     await w._held.check()
-    assert "No Sentinel" in _sent(pipeline)[0]
+    assert "Sentinel is not running" in _sent(pipeline)[0]
+
+
+def _held_deny():
+    outage = _iso(8)
+    return {"current_state": "confirmed_dead", "first_failure_at": outage,
+            "denied_incident": outage, "denied_signals": ["http_probe"]}
+
+
+async def _next_interval(w):
+    import asyncio
+
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    w._held.last_check = None
+    await w._held.check()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
+async def test_a_sentinel_that_refuses_the_deny_investigation_is_asked_again_without_a_second_message():
+    w, _, pipeline, sentinel = _watchdog(_held_deny())
+    sentinel.escalate_direct.side_effect = [
+        MagicMock(dispatched=False, parked=False, reason="another session is running"),
+        MagicMock(dispatched=True),
+    ]
+    await w._held.check()
+    await _next_interval(w)
+    await _next_interval(w)
+    assert sentinel.escalate_direct.await_count == 2
+    assert len(_sent(pipeline)) == 1
+
+
+async def test_an_accepted_deny_investigation_is_not_requested_again():
+    w, _, pipeline, sentinel = _watchdog(_held_deny())
+    sentinel.escalate_direct.return_value = MagicMock(dispatched=True)
+    await w._held.check()
+    await _next_interval(w)
+    assert sentinel.escalate_direct.await_count == 1
+    assert len(_sent(pipeline)) == 1
+
+
+async def test_a_deny_investigation_still_running_is_not_requested_twice():
+    import asyncio
+
+    w, _, _, sentinel = _watchdog(_held_deny())
+    gate = asyncio.Event()
+
+    async def slow(**_kwargs):
+        await gate.wait()
+        return MagicMock(dispatched=True)
+
+    sentinel.escalate_direct.side_effect = slow
+    await w._held.check()
+    await _next_interval(w)
+    assert sentinel.escalate_direct.await_count == 1
+    gate.set()
+    await asyncio.sleep(0)
+
+
+async def test_a_request_parked_for_the_owners_approval_is_not_asked_again():
+    from genesis.sentinel.dispatcher import SentinelResult
+
+    w, _, pipeline, sentinel = _watchdog(_held_deny())
+    sentinel.escalate_direct.return_value = SentinelResult(
+        dispatched=False, parked=True, reason="Dispatch approval pending: held Deny"
+    )
+    await w._held.check()
+    await _next_interval(w)
+    await _next_interval(w)
+    assert sentinel.escalate_direct.await_count == 1
+    assert len(_sent(pipeline)) == 1
+
+
+async def test_the_sentinel_request_reason_is_the_same_at_every_ask_for_one_hold():
+    w, remote, _, sentinel = _watchdog(_held_deny())
+    sentinel.escalate_direct.return_value = MagicMock(dispatched=False, parked=False)
+    await w._held.check()
+    status = dict(remote.status.return_value)
+    w._held.last_check = None
+    await _next_interval(w)
+    reasons = {c.kwargs["reason"] for c in sentinel.escalate_direct.await_args_list}
+    assert sentinel.escalate_direct.await_count == 2
+    assert len(reasons) == 1
+    reason = reasons.pop()
+    # The approval key hashes the reason: an hour count would make each later
+    # ask a new approval for the same investigation.
+    assert status["first_failure_at"] in reason
+    assert " h while" not in reason
