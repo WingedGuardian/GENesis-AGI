@@ -199,8 +199,17 @@ def _is_failure_envelope(obj: object) -> bool:
     return not ("ok" in obj and obj["ok"] is not False)
 
 
+def _is_non_mcp_tool(tool_name: str | None) -> bool:
+    """True when an originating tool is explicitly known and is not an MCP tool."""
+    return bool(tool_name) and not tool_name.startswith("mcp__")
+
+
 def classify(
-    text: str, *, is_error: bool | None, denial_kind: str | None
+    text: str,
+    *,
+    is_error: bool | None,
+    denial_kind: str | None,
+    tool_name: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Return (error_class, error_source) or (None, None) for a non-failure.
 
@@ -243,7 +252,7 @@ def classify(
         # explicit False, an empty error slot (e.g. provision_grow), or a status
         # payload carrying extra data keys (e.g. direct_session_status) stays a
         # success.
-        if _is_failure_envelope(error_object):
+        if not _is_non_mcp_tool(tool_name) and _is_failure_envelope(error_object):
             return "mcp_error", "text"
         return None, None
     if structural_error:

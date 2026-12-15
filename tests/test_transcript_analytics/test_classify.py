@@ -139,6 +139,24 @@ def test_explicit_false_with_json_error_object_is_still_a_failure():
         "mcp_error",
         "text",
     )
+    assert classify(
+        '{"error":"Invalid domain"}',
+        is_error=False,
+        denial_kind=None,
+        tool_name="mcp__genesis__web_fetch",
+    ) == ("mcp_error", "text")
+
+
+@pytest.mark.parametrize("tool_name", ["Bash", "Read", "Edit", "Grep"])
+def test_explicit_false_non_mcp_tool_error_shaped_stdout_stays_success(tool_name):
+    # A successful Bash/Read call that prints error-shaped JSON fixture data is
+    # not an MCP failure envelope and must stay unclassified when is_error=False.
+    assert classify(
+        '{"error":"example failure fixture"}',
+        is_error=False,
+        denial_kind=None,
+        tool_name=tool_name,
+    ) == (None, None)
 
 
 @pytest.mark.parametrize("text", ['{"error":null,"results":[1]}', '{"error": false}', '{"errors":[]}'])

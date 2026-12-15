@@ -634,6 +634,52 @@ class TestBuildActionSpineEdgeCases:
         assert tool_entries[1]["tool"] == "Read"
         assert all(e["outcome"] == "ok" for e in tool_entries)
 
+    def test_bash_success_with_error_shaped_json_stdout_stays_ok(self):
+        """A zero-exit Bash call printing error-shaped JSON data must stay ok
+        (score 0.0), not be reclassified as mcp_error."""
+        from genesis.learning.procedural.struggle_detector import (
+            build_action_spine,
+            score_struggle,
+        )
+
+        path = self._write_jsonl([
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "cat fixture.json"}, "id": "b1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "b1",
+                        "content": '{"error":"example failure fixture"}',
+                        "is_error": False,
+                    },
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Read", "input": {"file_path": "/a.py"}, "id": "r1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "r1", "content": "ok", "is_error": False},
+                ]},
+            },
+        ])
+        spine = build_action_spine(path)
+        tool_entries = [e for e in spine if e["type"] == "tool"]
+        assert len(tool_entries) == 2
+        assert tool_entries[0]["outcome"] == "ok"
+        assert tool_entries[0]["failure_class"] is None
+        assert score_struggle(spine) == 0.0
+
 
 class TestJudgeResponseParsingEdgeCases:
     """Additional Judge parsing tests (from testing specialist)."""

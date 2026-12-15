@@ -132,11 +132,13 @@ def _record_result(entry: dict, block: dict, content: object, rec: dict) -> None
     flag = block.get("is_error")
     denial = rec.get("toolDenialKind")
     text = _content_text(content)
+    tool_name = entry.get("tool")
     try:
         cls, _source = classify(
             text,
             is_error=flag if isinstance(flag, bool) else None,
             denial_kind=denial if isinstance(denial, str) else None,
+            tool_name=tool_name if isinstance(tool_name, str) else None,
         )
     except Exception:  # noqa: BLE001 - never let the writer's fields cut the spine short
         logger.warning("tool-result classification failed; call left unrecorded", exc_info=True)
