@@ -146,6 +146,18 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
   sigil applies (`scripts/hooks/shell_parse.py` `_has_trailing_override`).
 - **`--no-verify` is blocked before any override is even considered.** There is
   no way to skip the native hooks; fix the cause.
+- **A commit on `main` in a repository that is not Genesis's** (a profile
+  README, a scratch repo) is refused once, and the refusal names
+  `# other-repo-main`; the same commit with that trailing sigil lands, and the
+  use is recorded in the override log. "Not Genesis's" is decided by
+  `scripts/hooks/repo_scope.py` from the repository's remotes and the declared
+  list in `genesis.yaml` (`github.public_repo`, `private_repo`,
+  `companion_repos`), and only for ONE plain `git commit …` (optionally
+  `git -C <dir> commit …`, at most one `-C`): a `cd`
+  before it, a branch switch, a wrapper or a repo-selecting variable (`GH_REPO`,
+  `GIT_DIR`) keeps the hard block. The sigil does nothing on a Genesis
+  repository or one it cannot classify, and it never waives the review or depth
+  rules.
 - **Chained commits are heavily restricted** — across worktrees, blocked
   outright; within one, later commits must be pure `--amend` with no intervening
   git command. `cd "$VAR" && git commit` fails closed with a *branch-verification*

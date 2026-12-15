@@ -36,6 +36,15 @@ github:
   # this on first use — you usually don't need to set it manually.
   # Override here only if your fork has a non-default name.
   private_repo: ""
+  # Other repositories that belong to this Genesis install (a voice repo, a
+  # backups repo), so the commit and merge gates treat them as Genesis's own.
+  # Any repository not named here, nor above, counts as "other": a commit on its
+  # main is allowed with `# other-repo-main`. "owner/repo" matches exactly; a bare
+  # "repo" matches that name under any owner. A malformed entry makes every
+  # repository unclassifiable, which keeps the gates as strict as before.
+  # companion_repos:
+  #   - YOUR_GITHUB_USER/your-voice-repo
+  #   - your-backups-repo
 
 # Approval prompts you have chosen to turn off on THIS install.
 #

@@ -121,6 +121,13 @@ except Exception:  # noqa: BLE001 — GUARDED ON PURPOSE. An unguarded import th
     # (git_push_guard.py's push_allowlist).
     discarded_write = None  # type: ignore[assignment]
 
+try:  # noqa: E402
+    import repo_scope
+except Exception:  # noqa: BLE001 — guarded for the same reason as discarded_write.
+    # Without the classifier every repository reads as `unknown`, which keeps every
+    # rule as strict as it was before repositories were classified.
+    repo_scope = None  # type: ignore[assignment]
+
 # Sentinel: the commit's effective cwd cannot be confidently resolved (a cd into
 # a variable/command-substitution, a subshell, or a commit nested at depth>0).
 # Fail closed on it — treat as main (block Rule 1) and do NOT take the docs skip.
@@ -1735,83 +1742,98 @@ def _current_branch_pr_identity(raw: str) -> tuple[str, int] | None | dict:
     return match.group(1), number
 
 
-def _normalize_public_repo(value: str) -> str | None:
-    """A plain ``owner/repo``, or None. Mirrors ``git_push_guard._normalize_repo``;
-    ``test_canonical_public_repo_matches_the_push_guards_reading`` locks the two
-    readings of the config together."""
-    if not value or "$" in value or "`" in value:
-        return None
-    v = value.strip().split("://", 1)[-1]
-    parts = [p for p in v.split("/") if p]
-    if parts and parts[0] == "github.com":
-        parts = parts[1:]
-    if len(parts) != 2:
-        return None
-    return f"{parts[0]}/{parts[1]}"
-
-
-def _canonical_public_repo() -> str | None:
-    """The configured public repo (``github.user``/``github.public_repo`` in
-    ``~/.genesis/config/genesis.yaml``) as ``owner/repo``, or None when it cannot
-    be determined. Same source, seam (``_TEST_CANONICAL_PUBLIC_REPO``) and result
-    as the push guard's ``_canonical_public_repo``; kept local because importing
-    that module would load the whole push guard onto the commit path."""
-    override = os.environ.get("_TEST_CANONICAL_PUBLIC_REPO")
-    if override is not None:
-        return _normalize_public_repo(override) if override.strip() else None
-    try:
-        import yaml  # lazy: the genesis venv has pyyaml; absence → None → engage.
-
-        with open(os.path.expanduser("~/.genesis/config/genesis.yaml")) as fh:
-            cfg = yaml.safe_load(fh) or {}
-        gh = cfg.get("github") or {}
-        user = (gh.get("user") or "").strip()
-        repo = (gh.get("public_repo") or "").strip()
-        if user and repo:
-            return _normalize_public_repo(f"{user}/{repo}")
-    except Exception:  # noqa: BLE001 — undeterminable is None, and None engages.
-        return None
-    return None
+def _repo_class(repo: str) -> str:
+    """``repo_scope.classify_slug(repo)``, or ``unknown`` without the classifier."""
+    return repo_scope.classify_slug(repo) if repo_scope is not None else "unknown"
 
 
 def _outside_public_repo(repo: str) -> bool:
-    """True only when ``repo`` is PROVABLY not the configured public repo.
+    """True only when ``repo`` is PROVABLY not the configured public repo: it
+    classifies ``own`` or ``other`` (``repo_scope``).
 
-    An undeterminable public repo returns False — the budget still applies, which
-    is the direction the gate had before it was scoped (uncertain → engage).
+    ``unknown`` returns False — the budget still applies, which is the direction the
+    gate had before it was scoped (uncertain → engage).
 
     Proof requires a different repository NAME, not merely a different slug. The
     configured OWNER is the weak half of that config: the shipped example carries
     a placeholder, setup can default it to a display name, and a contributor
     install names its own fork. Any of those would otherwise read the real public
-    repo's PRs as "unrelated" and switch the budget off. Comparing names keeps a
-    same-named fork in scope, which is the conservative direction."""
-    canonical = _canonical_public_repo()
-    if canonical is None:
-        return False
-    target = str(repo).strip().lower().removesuffix(".git")
-    wanted = canonical.lower().removesuffix(".git")
-    return target != wanted and target.rsplit("/", 1)[-1] != wanted.rsplit("/", 1)[-1]
-
-
-#: Remote URL prefixes that are filesystem paths. gh resolves a repository only
-#: from remotes on a GitHub host, so a remote spelled like this can never yield a
-#: pull request. Deliberately a short closed set: any other spelling (including a
-#: bare relative path) is treated as possibly-GitHub, so a miss here keeps the
-#: pre-existing unknown result rather than dropping the budget.
-#:
-#: The set EXCLUDES two spellings that look like paths but carry a host: gh parses
-#: ``//host/owner/repo`` and ``file://host/owner/repo`` to that host (MEASURED on
-#: gh 2.100 — both resolved the public repo's PRs). Hence ``file:///`` (empty
-#: host) rather than ``file://``, and a lone leading ``/`` checked separately.
-_LOCAL_REMOTE_PREFIXES = ("./", "../", "file:///")
+    repo's PRs as "unrelated" and switch the budget off. ``repo_scope`` compares
+    names, so a same-named fork stays in scope, which is the conservative direction."""
+    return _repo_class(repo) in ("own", "other")
 
 
 def _is_local_remote_url(url: str) -> bool:
-    """Whether ``url`` is a filesystem path gh cannot resolve to any host."""
-    if url.startswith(_LOCAL_REMOTE_PREFIXES):
-        return True
-    return url.startswith("/") and not url.startswith("//")
+    """Whether ``url`` is a filesystem path gh cannot resolve to any host
+    (``repo_scope.is_local_remote_url``). Without the classifier nothing counts as
+    local, which keeps the pre-existing unknown result rather than dropping the
+    budget."""
+    return repo_scope is not None and repo_scope.is_local_remote_url(url)
+
+
+#: The trailing sigil that lets a commit land on main/master in a repository that is
+#: positively NOT Genesis's (``repo_scope`` class ``other``). Owner ruling on #2500:
+#: refuse the first attempt, then allow the same commit with this sigil. It clears
+#: Rule 1 only, and only on ``other``: on a Genesis repository, or one this gate
+#: cannot classify, Rule 1 stays a hard block and the sigil does nothing.
+_OTHER_REPO_MAIN = "other-repo-main"
+
+#: Set when the sigil cleared Rule 1, so the exit path can record the override with
+#: the verdict this hook finally returned (see ``_record_other_repo_main``).
+_OTHER_REPO_MAIN_SESSION: list[str | None] = []
+
+#: The hook's aggregate deadline, set by main(). The record imports the push guard
+#: (MEASURED: 0.08-0.11 s warm, 0.61-0.68 s with a cold pycache) before the exit
+#: code is printed, and a hook killed at its deadline FAILS OPEN. So the record is
+#: written only with at least this much of the budget left; otherwise it is skipped,
+#: and the skip is said on stderr. Two seconds is the cold import plus the write,
+#: rounded up, on top of the deadline's own 0.5 s exit reserve.
+_RECORD_MIN_REMAINING_S = 2.0
+_HOOK_BUDGET: list[Deadline] = []
+
+
+def _commit_repo_class(segs, command: str, cwd, deadline) -> str:
+    """The ``repo_scope`` class of the repository this commit lands in.
+
+    ``unknown`` unless the command is ONE plain ``git commit`` (``_exemption_shape_ok``):
+    only then is the hook-time remote read provably about the repository committed to.
+    A ``cd … && git commit`` or a branch switch before the commit therefore keeps Rule 1
+    a hard block; ``git -C <dir> commit`` is the form that can be classified."""
+    if repo_scope is None or not isinstance(cwd, str) or not _exemption_shape_ok(segs, command):
+        return "unknown"
+    return repo_scope.classify_remotes(cwd, deadline)
+
+
+def _record_other_repo_main(outcome: str) -> None:
+    """Write the durable override row for ``# other-repo-main``, if it was used.
+
+    Same store, writer and closed field set as the merge gate's override sigils
+    (``git_push_guard._note_override`` / ``_flush_overrides``), so one reader sees every
+    override. The push guard is imported only on this rare path, never on an ordinary
+    commit. ``outcome`` is this hook's own verdict. Best effort: a logging failure
+    never changes the verdict, and it is said on stderr rather than swallowed."""
+    if not _OTHER_REPO_MAIN_SESSION:
+        return
+    session_id = _OTHER_REPO_MAIN_SESSION.pop()
+    remaining = _HOOK_BUDGET[0].remaining() if _HOOK_BUDGET else None
+    if remaining is not None and remaining < _RECORD_MIN_REMAINING_S:
+        print(
+            f"WARNING (review_enforcement_commit): `# {_OTHER_REPO_MAIN}` was not recorded: "
+            "the hook's time budget is nearly spent, and the verdict comes first.",
+            file=sys.stderr,
+        )
+        return
+    try:
+        import git_push_guard as guard  # noqa: PLC0415 — rare path; see docstring.
+
+        guard._note_override(_OTHER_REPO_MAIN, waived="commit:main", session_id=session_id)
+        guard._flush_overrides(outcome)
+    except Exception as exc:  # noqa: BLE001 — the record must never change the verdict.
+        print(
+            f"WARNING (review_enforcement_commit): could not record `# {_OTHER_REPO_MAIN}` "
+            f"({type(exc).__name__}).",
+            file=sys.stderr,
+        )
 
 
 #: Git GLOBAL options the exemption tolerates before the subcommand: ``-c`` sets a
@@ -2247,6 +2269,7 @@ def main() -> None:
     # room to print the decision and exit before the kill lands.
     hook_budget = Deadline.after(_COMMIT_HOOK_REGISTERED_TIMEOUT - 0.5)
     hook_deadline = hook_budget.expires_at
+    _HOOK_BUDGET[:] = [hook_budget]
 
     # Resolve the dir the commit actually targets (git -C / the LAST cd before
     # the commit segment / payload cwd). A decoy `cd A && …; cd B && git commit`
@@ -2372,6 +2395,30 @@ def main() -> None:
             cwd=seg_cwd if isinstance(seg_cwd, str) else None, deadline=hook_deadline
         )
         if seg_branch in ("main", "master"):
+            # Classified only here, so an ordinary branch commit pays nothing.
+            scope = _commit_repo_class(segs, command, seg_cwd, hook_budget)
+            if scope == "other" and has_trailing_override(seg.raw, _OTHER_REPO_MAIN):
+                print(
+                    f"NOTE: `# {_OTHER_REPO_MAIN}` honored — not a Genesis repository, so "
+                    "a commit on main is allowed. Recorded.",
+                    file=sys.stderr,
+                )
+                _ADVISORIES.append(
+                    f"`# {_OTHER_REPO_MAIN}` honored: this repository is not a Genesis "
+                    "repository, so the commit on main is allowed (recorded). The review "
+                    "and depth rules still apply."
+                )
+                _OTHER_REPO_MAIN_SESSION.append(payload.get("session_id"))
+                continue
+            if scope == "other":
+                _deny(
+                    "BLOCKED: Direct commits to main are not allowed. This repository is "
+                    "not a Genesis repository (none of its remotes names one), so a commit "
+                    "on main is allowed once you confirm it: re-run the same command with "
+                    f"the trailing comment `# {_OTHER_REPO_MAIN}` outside any quotes. "
+                    "Otherwise create a branch first: git checkout -b <scope>/<description>"
+                )
+                return
             _deny(
                 "BLOCKED: Direct commits to main are not allowed. "
                 "Create a branch first: git checkout -b <scope>/<description>"
@@ -2517,7 +2564,9 @@ def main() -> None:
                 return
             if _ADVISORIES:
                 reason += "\n\n" + "\n".join(_ADVISORIES)
+            _record_other_repo_main("asked")
             _native_ask(reason)
+        _record_other_repo_main("allowed")
         _emit_advisories()
         sys.exit(0)
 
@@ -2530,6 +2579,7 @@ def main() -> None:
     if verdict == "reflection":
         # An admitted reflection is empty and is the step a round past its
         # budget should take, so it skips the round-approval ask (plan N7).
+        _record_other_repo_main("allowed")
         _emit_advisories()
         sys.exit(0)
 
@@ -2707,6 +2757,7 @@ def _deny(message: str) -> None:
     print(message, file=sys.stderr)
     if discarded_write is not None:
         discarded_write.warn()
+    _record_other_repo_main("blocked")
     sys.exit(2)
 
 
