@@ -515,6 +515,19 @@ def test_already_attached_volume_lookup_failure_stays_already_isolated(tmp_path)
     assert rc == 0 and res == "already-isolated"
 
 
+def test_existing_unattached_volume_lookup_failure_reports_applied(tmp_path):
+    # A non-zero exit from `incus storage volume get` on an existing unattached
+    # LVM volume must not default to ext4 or report lvm-ext4-fixed-inodes.
+    env = _sandbox(
+        tmp_path,
+        INCUS_VOLUME_EXISTS=0,
+        INCUS_VOLUME_FS="xfs",
+        INCUS_VOLUME_GET_RC=1,
+    )
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
+
+
 def test_result_token_live_cc_reports_reason_and_count(tmp_path):
     # The whole point of the token: report WHY (blocked on a live session) AND how
     # many, so the awareness posture can mark the gap "converging" not "broken".

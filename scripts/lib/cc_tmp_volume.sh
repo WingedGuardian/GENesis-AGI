@@ -260,12 +260,13 @@ cc_tmp_volume_apply() {
         # outcome for the guardian/health surface instead of converting.
         # Conversion belongs to the migration tooling (#2611).
         local vol_fs
-        vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)" || vol_fs=""
-        [[ -n "$vol_fs" ]] || vol_fs="ext4"  # Incus LVM default when unset
-        if [[ "$vol_fs" == "ext4" ]]; then
-            _cctmpvol_result="lvm-ext4-fixed-inodes"
-            echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
-            echo "    recreated; conversion belongs to the migration tooling (#2611)."
+        if vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)"; then
+            [[ -n "$vol_fs" ]] || vol_fs="ext4"  # Incus LVM default when unset
+            if [[ "$vol_fs" == "ext4" ]]; then
+                _cctmpvol_result="lvm-ext4-fixed-inodes"
+                echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
+                echo "    recreated; conversion belongs to the migration tooling (#2611)."
+            fi
         fi
     fi
 
