@@ -94,7 +94,15 @@ def resolve_ordered_tts_providers(
     from genesis.providers.types import ProviderCategory
 
     loader = config_loader if config_loader is not None else TTSConfigLoader()
-    configured_name = loader.load().provider
+    configured_name = None
+    try:
+        configured_name = loader.load().provider
+    except Exception as exc:
+        err_log = log if log is not None else logging.getLogger("genesis.bridge")
+        err_log.warning(
+            "Failed to load TTS config; falling back to registration order: %s",
+            exc,
+        )
     providers = provider_registry.list_by_category(ProviderCategory.TTS)
 
     names = (

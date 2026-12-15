@@ -221,3 +221,39 @@ def test_resolve_ordered_tts_providers_no_registry_returns_nothing():
 
     assert ordered is None
     assert loader is None
+
+
+def test_resolve_ordered_tts_providers_isolates_config_load_errors(caplog):
+    """A parse or validation error in tts.yaml must not prevent Telegram
+    startup: log a warning locally and retain registration-order selection."""
+    import logging
+
+    from genesis.channels.bridge import resolve_ordered_tts_providers
+
+    class _BrokenLoader:
+        def load(self):
+            raise ValueError("invalid sanitization.max_chars: bad")
+
+    registered = [
+        _FakeTTSProvider("fish_audio_tts"),
+        _FakeTTSProvider("elevenlabs_tts"),
+    ]
+    registry = _FakeRegistry(registered)
+    loader = _BrokenLoader()
+    test_log = logging.getLogger("test.bridge.tts_error")
+
+    with caplog.at_level(logging.WARNING, logger="test.bridge.tts_error"):
+        ordered, used_loader = resolve_ordered_tts_providers(
+            registry, config_loader=loader, log=test_log
+        )
+
+    assert used_loader is loader
+    assert [p.name for p in ordered] == ["fish_audio_tts", "elevenlabs_tts"]
+    assert any("Failed to load TTS config" in r.getMessage() for r in caplog.records)
+
+    empty_registry = _FakeRegistry([])
+    ordered_empty, used_loader_empty = resolve_ordered_tts_providers(
+        empty_registry, config_loader=loader, log=test_log
+    )
+    assert ordered_empty is None
+    assert used_loader_empty is loader
