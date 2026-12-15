@@ -62,10 +62,14 @@ _paused_for: dict[str, float] = {}
 
 # Taps are handled concurrently (adapter_v2 concurrent_updates) and written in a
 # worker thread, so appends and the prune serialise on a thread lock. Each write
-# has ONE deadline covering the lock wait and the work, re-checked just before the
-# append, so a write reported failed almost never lands later. Only a write or
-# fsync already under way at the deadline can still land: the host reader treats
-# the first decision per nonce as final and dedupes by update_id.
+# has ONE deadline covering the lock wait and the work, re-checked before the
+# open and again before the first byte, so a write reported failed never starts
+# late. A write or fsync already under way at the deadline can still land, and on
+# the shared mount a line is visible to the host before fsync returns. So the
+# host reader (a separate change) must let the tap with the HIGHEST update_id per
+# question nonce win, relayed or read directly, never the first one it sees, so
+# the owner's re-tap beats a late line the Guardian has not yet acted on. A line
+# made visible during an fsync stall can still be acted on before any re-tap.
 _write_lock = threading.Lock()
 
 
@@ -189,6 +193,8 @@ def _append_sync(line: bytes, path: Path, deadline: float) -> bool:
             return False
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
+            if time.monotonic() >= deadline:  # the open stalled past it: write nothing
+                return False
             view = memoryview(line)
             while view:
                 written = os.write(fd, view)

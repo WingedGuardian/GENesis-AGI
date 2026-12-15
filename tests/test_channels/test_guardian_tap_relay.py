@@ -474,3 +474,22 @@ def test_a_file_of_whole_fresh_records_is_never_rewritten(_relay_dir, monkeypatc
     monkeypatch.setattr(relay, "atomic_write_text", writer)
     relay._prune(path, 10)
     assert writer.call_count == 0
+
+
+def test_a_stalled_open_past_the_deadline_never_writes_the_tap(_relay_dir, monkeypatch):
+    """Codex round 2: the deadline check passed, os.open stalled past it, and the
+    tap landed after the failure was reported. A late open writes nothing."""
+    import os as _os
+    import time as _time
+
+    path = _relay_dir / "guardian" / "taps.jsonl"
+    real_open = _os.open
+    deadline = _time.monotonic() + 0.2
+
+    def slow_open(*a, **k):
+        _time.sleep(0.3)  # past the deadline
+        return real_open(*a, **k)
+
+    monkeypatch.setattr(relay.os, "open", slow_open)
+    assert relay._append_sync(b'{"ts": 1}\n', path, deadline) is False
+    assert not path.exists() or path.read_bytes() == b""
