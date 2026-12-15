@@ -550,6 +550,14 @@ class CCSessionExecutor:
                         task_description=description,
                         planned_step_count=len(steps),
                     )
+                    if recovered is not None and recovered.status == "blocked":
+                        await self._persist_blocker(
+                            task_id,
+                            recovered.blocker_description or "Blocked during workaround retry",
+                            TaskPhase.EXECUTING,
+                            step_idx=step["idx"],
+                        )
+                        return False
                     if recovered is not None:
                         step_results[-1] = recovered
                         if trace:
@@ -594,6 +602,14 @@ class CCSessionExecutor:
                             planned_step_count=len(steps),
                         )
                     )
+                    if researched is not None and researched.status == "blocked":
+                        await self._persist_blocker(
+                            task_id,
+                            researched.blocker_description or "Blocked during research retry",
+                            TaskPhase.EXECUTING,
+                            step_idx=step["idx"],
+                        )
+                        return False
                     if researched is not None:
                         step_results[-1] = researched
                         if trace:
@@ -714,6 +730,14 @@ class CCSessionExecutor:
                         task_description=description,
                         planned_step_count=len(steps),
                     )
+                    if fixup_result.status == "blocked":
+                        await self._persist_blocker(
+                            task_id,
+                            fixup_result.blocker_description or "Blocked during review fixup",
+                            TaskPhase.EXECUTING,
+                            step_idx=fixup["idx"],
+                        )
+                        return False
                     step_results.append(fixup_result)
                     deliverable = _dispatch.synthesize_deliverable(step_results)
 

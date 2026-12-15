@@ -443,7 +443,7 @@ class StepDispatcher:
         task_description: str | None = None,
         planned_step_count: int | None = None,
     ) -> StepResult | None:
-        """Attempt workaround for a failed step. Returns new result or None."""
+        """Attempt workaround for a failed step. Returns a completed or blocked retry, else None."""
         if not self._workaround:
             return None
 
@@ -470,7 +470,8 @@ class StepDispatcher:
             task_description=task_description,
             planned_step_count=planned_step_count,
         )
-        return retry if retry.status == "completed" else None
+        # A blocked retry goes back too: the caller stops for the owner.
+        return retry if retry.status in ("completed", "blocked") else None
 
     async def try_due_diligence(
         self,
@@ -508,7 +509,8 @@ class StepDispatcher:
         """Dispatch research session. Returns (retry_result, research_result).
 
         If research finds an approach, retries the step with that context.
-        Returns (successful_retry, research_result) or (None, research_result).
+        Returns (retry, research_result) when the retry completed or blocked,
+        else (None, research_result).
         """
         if not self._research:
             return None, None
@@ -537,6 +539,6 @@ class StepDispatcher:
             task_description=task_description,
             planned_step_count=planned_step_count,
         )
-        if retry.status == "completed":
+        if retry.status in ("completed", "blocked"):
             return retry, research_result
         return None, research_result
