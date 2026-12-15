@@ -850,6 +850,81 @@ def test_a_huge_body_count_is_one_key_not_a_billion():
     assert got["open_keys"] == ["r20:999999999"]
 
 
+# Devin's body-delivered finding in the shape PR #5787 showed (#5789): the
+# "found N" line, the body-findings marker, one metadata tag, no inline comment.
+_DEVIN_BODY_FINDING = (
+    "**Devin Review** found 1 potential issue.\n\n"
+    f"<!-- devin-review-body-findings {'ab' * 32} 1 -->\n"
+    "<details><summary>🐛 1 issue in files not directly in the diff</summary>\n\n"
+    f"{_devin('🐛')}\n</details>\n"
+)
+
+
+def test_a_devin_body_finding_is_a_readable_round_not_a_deletion():
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=_DEVIN_BODY_FINDING), 30, []),))
+    assert got["status"] == "ok", got
+    assert got["count"] == 1
+    assert got["open_keys"] == ["r30:1"]
+
+
+def _devin_found(found: int) -> str:
+    return _DEVIN_BODY_FINDING.replace("found 1 potential issue", f"found {found} potential issues")
+
+
+def test_deleted_devin_inline_findings_beside_a_body_finding_are_unknown():
+    """Found 3, one delivered in the body, and neither inline comment survives:
+    the body finding must not hide the deletion (#5789 review, round 1)."""
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=_devin_found(3)), 30, []),))
+    assert got["status"] == "unknown" and "review_findings_deleted" in got["errors"]
+
+
+def test_a_devin_body_with_two_counts_and_no_inline_comment_is_unknown():
+    """Two "found" lines state no single inline count, so a deletion cannot be
+    ruled out: it reads as it did before body findings counted."""
+    body = "**Devin Review** found 2 potential issues.\n" + _DEVIN_BODY_FINDING
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=body), 30, []),))
+    assert got["status"] == "unknown" and "review_findings_deleted" in got["errors"]
+
+
+def test_echoed_devin_tags_without_a_marker_do_not_hide_a_deletion():
+    """No body-findings marker: the tags still count as a body finding, but they
+    are not subtracted from "found N", so N with no inline comment is deleted."""
+    body = "**Devin Review** found 1 potential issue.\n\n" + _devin("🐛")
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=body), 30, []),))
+    assert got["status"] == "unknown" and "review_findings_deleted" in got["errors"]
+
+
+def test_a_coderabbit_body_only_review_stays_readable():
+    """CodeRabbit is not read through the Devin deletion checks: a posted count
+    with only body findings left reads as it always did."""
+    body = (
+        "**Actionable comments posted: 1**\n<details>\n"
+        "<summary>⚠️ Outside diff range comments (2)</summary>\n</details>"
+    )
+    got = _ev(reviews=(_keyed(_rv(RABBIT, H5, body=body), 20, []),))
+    assert got["status"] == "ok", got
+    assert got["open_keys"] == ["r20:2"]
+
+
+def test_a_partial_devin_deletion_beside_a_body_finding_stays_readable():
+    """One of the two inline comments survives: partial deletion is not caught,
+    as for every reviewer (see the deletion branch in `evaluate_evidence`)."""
+    review = _keyed(_rv(DEVIN, H5, _devin("🟡"), body=_devin_found(3)), 30, [300])
+    got = _ev(reviews=(review,))
+    assert got["status"] == "ok", got
+    assert got["count"] == 1
+    assert got["open_keys"] == ["c300", "r30:1"]
+
+
+def test_a_huge_devin_body_count_is_one_key_not_a_billion():
+    body = (
+        "**Devin Review** found 999999999 potential issues.\n"
+        f"<!-- devin-review-body-findings {'ab' * 32} 999999999 -->"
+    )
+    got = _ev(reviews=(_keyed(_rv(DEVIN, H5, body=body), 31, []),))
+    assert got["open_keys"] == ["r31:999999999"]
+
+
 def test_a_changed_body_count_changes_the_key():
     def body(n):
         return (

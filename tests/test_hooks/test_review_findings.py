@@ -546,3 +546,118 @@ def test_the_round_counters_default_is_the_primary():
 )
 def test_is_reply_wrapper(state, body, top_level, wrapper):
     assert rf.is_reply_wrapper(state, body, top_level) is wrapper
+
+
+# ── Devin findings delivered in the review BODY (#5789) ──────────────
+
+_DEVIN_HASH = "0123abcd" * 8  # synthetic; the shape of Devin's 64-hex hash
+
+
+def _devin_body_tag(n: int) -> str:
+    meta = {"id": f"BUG_synthetic_{n:04d}", "file_path": "src/example.py", "kind": "bug"}
+    return (
+        f"{rf.DEVIN_META_PREFIX}{json.dumps(meta)} -->\n\n"
+        f"### 🐛 Example finding {n}\n\nA made-up defect description.\n"
+    )
+
+
+def devin_body_review(*, marker: int | None = 1, tags: int = 1, found: int | None = None) -> str:
+    """A Devin review body in the shape PR #5787 showed: the "found N" line, the
+    body-findings marker, then a `<details>` block holding one metadata tag per
+    finding. ``found`` defaults to the body findings alone (no inline comment)."""
+    if found is None:
+        found = max(marker or 0, tags)
+    parts = [f"**Devin Review** found {found} potential issue.\n"]
+    if marker is not None:
+        parts.append(f"<!-- devin-review-body-findings {_DEVIN_HASH} {marker} -->")
+    parts.append("<details><summary>🐛 1 issue in files not directly in the diff</summary>\n")
+    parts.extend(_devin_body_tag(i) for i in range(tags))
+    parts.append("</details>\n\n<!-- devin-review-badge-begin -->\n<!-- devin-review-badge-end -->")
+    return "\n".join(parts)
+
+
+def test_devin_body_findings_in_the_5787_shape_count():
+    assert rf.body_finding_count(DEVIN, devin_body_review()) == 1
+
+
+def test_devin_body_marker_alone_counts():
+    assert rf.body_finding_count(DEVIN, devin_body_review(marker=2, tags=0)) == 2
+
+
+def test_devin_body_tags_alone_count():
+    assert rf.body_finding_count(DEVIN, devin_body_review(marker=None, tags=3)) == 3
+
+
+def test_a_devin_body_marker_outranks_extra_tags():
+    """Tags count only when no marker is present: a body that quotes extra tags
+    must not inflate the count and hide a deleted inline finding."""
+    assert rf.body_finding_count(DEVIN, devin_body_review(marker=1, tags=3)) == 1
+
+
+def test_several_devin_body_markers_sum():
+    body = devin_body_review(marker=1, tags=1) + devin_body_review(marker=2, tags=0)
+    assert rf.body_finding_count(DEVIN, body) == 3
+
+
+def test_a_huge_devin_body_marker_count_saturates_instead_of_raising():
+    """The count is reviewer text: a digit run int() would refuse (past 4,300
+    digits) saturates, and a large one passes through for the round counter to
+    bound (`review_budget._round_source`)."""
+    big = f"<!-- devin-review-body-findings {_DEVIN_HASH} {'9' * 5000} -->"
+    assert rf.body_finding_count(DEVIN, big) == 10**12
+    nine = f"<!-- devin-review-body-findings {_DEVIN_HASH} 999999999 -->"
+    assert rf.body_finding_count(DEVIN, nine) == 999999999
+
+
+def test_devin_body_findings_are_read_only_for_devin():
+    body = devin_body_review(marker=2, tags=2)
+    for login in (CODEX, RABBIT, CODEQL, "acme-review[bot]"):
+        assert rf.body_finding_count(login, body) == 0
+
+
+def test_a_devin_review_with_no_body_findings_counts_none():
+    assert rf.body_finding_count(DEVIN, "**Devin Review** found 2 potential issues.") == 0
+
+
+def test_coderabbit_body_counts_are_unchanged():
+    body = (
+        "**Actionable comments posted: 0**\n<details>\n"
+        "<summary>⚠️ Outside diff range comments (2)</summary>\n</details>\n<details>\n"
+        "<summary>♻️ Duplicate comments (3)</summary>\n</details>\n"
+        f"<!-- devin-review-body-findings {_DEVIN_HASH} 7 -->\n{rf.DEVIN_META_PREFIX}{{}} -->"
+    )
+    assert rf.body_finding_count(RABBIT, body) == 5
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(devin_body_review(), 0, id="5787-body-only"),
+        pytest.param(devin_body_review(found=3, marker=1, tags=1), 2, id="marker"),
+        # Tags are never subtracted: only a marker explains away an inline finding.
+        pytest.param(devin_body_review(found=3, marker=None, tags=1), 3, id="tags-no-marker"),
+        pytest.param(devin_body_review(found=1, marker=None, tags=1), 1, id="echoed-tag"),
+        pytest.param(devin_body_review(found=1, marker=2, tags=2), 0, id="never-negative"),
+        pytest.param("**Devin Review** found 2 potential issues.", 2, id="inline-only"),
+        pytest.param("**Devin Review** found 1 new potential issue.", 1, id="new"),
+        pytest.param(
+            "**Devin Review** found 2 potential issues.\n**Devin Review** found 1 potential issue.",
+            None,
+            id="two-counts",
+        ),
+        pytest.param("**Devin Review** found 0 potential issues.", None, id="zero"),
+        pytest.param("No issues found.", None, id="no-count"),
+        pytest.param(f"**Devin Review** found {'9' * 5000} potential issues.", 10**12, id="huge"),
+    ],
+)
+def test_stated_inline_count_for_devin(body, expected):
+    assert rf.stated_inline_count(DEVIN, body) == expected
+
+
+def test_stated_inline_count_is_devin_only():
+    for login, body in (
+        (RABBIT, "**Actionable comments posted: 2**"),
+        (CODEX, "**Devin Review** found 2 potential issues."),
+        ("acme-review[bot]", "**Devin Review** found 2 potential issues."),
+    ):
+        assert rf.stated_inline_count(login, body) is None

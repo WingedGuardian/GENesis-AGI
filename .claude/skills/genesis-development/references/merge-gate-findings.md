@@ -31,7 +31,8 @@
    floor finding whatever it now says (off-diff and doc exclusions still apply),
    cleared only by that sigil (#5001). No agent deletes or minimizes a comment on an
    open PR (the push guard refuses it, #5065), and a review stating more inline comments than
-   are present is a `[possibly deleted]` NOTE, never a block. MEASURED over the 739 floor findings on the 862 PRs merged
+   are present is a `[possibly deleted]` NOTE, never a block (Devin's body-delivered
+   findings, #5789, are subtracted from its stated count first). MEASURED over the 739 floor findings on the 862 PRs merged
    2026-10-01 to 2026-11-20, two readers agreed that 73 replies did not fix a
    leak, destructive or fail-open finding they had cleared. This rule blocks 72; the
    73rd (#2878) turned out to be a real fix, cited in Devin's own reply.

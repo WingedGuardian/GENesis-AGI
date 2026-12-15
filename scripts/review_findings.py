@@ -671,6 +671,17 @@ _CR_SOURCE_FOOTER_RE = re.compile(r"_Sources?: [^_]+_")
 _CR_BODY_FINDINGS_RE = re.compile(
     r"<summary>[^<\n]{0,40}?(?:Outside diff range|Duplicate) comments \((\d+)\)</summary>"
 )
+# Devin, too, can deliver findings in its review BODY with no inline comment
+# (#5789, PR #5787): a `devin-review-body-findings <hash> <N>` marker, then one
+# `devin-review-comment` metadata tag per finding. Its heading says "not directly
+# in the diff", but #5787's finding sat inside the diff, so these are not treated
+# as off-diff. The hash is bounded and holds no space, and the count is a plain
+# digit run, so the scan stays linear on a third-party body.
+_DEVIN_BODY_FINDINGS_RE = re.compile(r"<!-- devin-review-body-findings [^\s>]{1,200} ([0-9]+) -->")
+# A count written with more digits than this saturates rather than reaching
+# int(): a run past 4,300 digits makes int() raise, and the round counter
+# already bounds the count before formatting it (`review_budget._round_source`).
+_BODY_COUNT_MAX_DIGITS = 12
 # What each known format writes in a review body when it posted findings. A
 # review that declares findings but has no top-level comment left had them
 # DELETED, and must not read as a clean review. MEASURED 2026-10-01 over 368 PRs:
@@ -678,7 +689,9 @@ _CR_BODY_FINDINGS_RE = re.compile(
 _DECLARES_FINDINGS = {
     "codex-badge": re.compile(r"\A\s*### 💡 Codex Review"),
     "coderabbit-header": re.compile(r"\*\*Actionable comments posted: [1-9]\d*\*\*"),
-    "devin-marker": re.compile(r"\*\*Devin Review\*\* found [1-9]\d* (?:new )?potential issues?"),
+    # The group is the count `stated_inline_count` reads; `declares_findings`
+    # only searches, so it changes nothing there.
+    "devin-marker": re.compile(r"\*\*Devin Review\*\* found ([1-9]\d*) (?:new )?potential issues?"),
 }
 # Codex sometimes posts findings as an ISSUE comment ("💡 Codex Review" with P1/P2
 # badges and permalinks) rather than a review. It names no `Reviewed commit:`;
@@ -789,12 +802,57 @@ def is_blocking(login: str, body: str) -> bool | None:
 
 
 def body_finding_count(login: str, body: str) -> int:
-    """Findings a known reviewer delivered in its review BODY (CodeRabbit's
-    outside-diff and duplicate sections). Zero for every other format."""
+    """Findings a known reviewer delivered in its review BODY: CodeRabbit's
+    outside-diff and duplicate sections, and Devin's body findings. For Devin
+    the count is the sum of its body-findings markers; only a body with no
+    marker falls back to counting its per-finding metadata tags, so a body that
+    quotes extra tags cannot inflate the count and hide an inline deletion
+    (``stated_inline_count``). Zero for every other format."""
     fmt = _format_of(login)
-    if fmt is None or fmt.parser != "coderabbit-header":
+    if fmt is None:
+        return 0
+    if fmt.parser == "devin-marker":
+        marked = _devin_marker_sum(body)
+        return body.count(DEVIN_META_PREFIX) if marked is None else marked
+    if fmt.parser != "coderabbit-header":
         return 0
     return sum(int(m.group(1)) for m in _CR_BODY_FINDINGS_RE.finditer(body))
+
+
+def _devin_marker_sum(body: str) -> int | None:
+    """The sum of a Devin body's body-findings markers, or None with no marker."""
+    markers = [m.group(1) for m in _DEVIN_BODY_FINDINGS_RE.finditer(body)]
+    return sum(_bounded_count(digits) for digits in markers) if markers else None
+
+
+def _bounded_count(digits: str) -> int:
+    """A reviewer-written digit run as an int, saturating instead of reaching
+    int() past ``_BODY_COUNT_MAX_DIGITS`` (int() raises past 4,300 digits)."""
+    if len(digits) > _BODY_COUNT_MAX_DIGITS:
+        return 10**_BODY_COUNT_MAX_DIGITS
+    return int(digits)
+
+
+def stated_inline_count(login: str, body: str) -> int | None:
+    """How many INLINE comments a Devin review body says it posted: its one
+    "found N" count less the findings its body-findings markers say it
+    delivered in the body itself (#5789). Only a marker is subtracted: metadata
+    tags with no marker still count as body findings (``body_finding_count``),
+    but tags a body merely quotes must not explain away a deleted inline
+    comment. None when the body states no single count,
+    and for every other reviewer: CodeRabbit's count is not read here (its own
+    body sections and posted count are separate, and left as they are).
+
+    The round counter reads a positive value with no surviving top-level
+    comment as deleted findings, and the merge gate's ``[possibly deleted]``
+    note compares it with the comments present."""
+    fmt = _format_of(login)
+    if fmt is None or fmt.parser != "devin-marker":
+        return None
+    counts = _DECLARES_FINDINGS["devin-marker"].findall(body)
+    if len(counts) != 1:
+        return None
+    return max(0, _bounded_count(counts[0]) - (_devin_marker_sum(body) or 0))
 
 
 def declares_findings(login: str, body: str) -> bool:
