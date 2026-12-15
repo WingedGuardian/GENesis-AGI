@@ -502,7 +502,8 @@ class TestWiredIntoTheMergePath:
                 {
                     "login": "owner",
                     "author_association": "OWNER",
-                    "body": f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
+                    "body": "VERDICT: PASS\n"
+                    f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
                     f"<!-- genesis-scheduled-review: head={HEAD} kind=leaks -->",
                 }
             ),

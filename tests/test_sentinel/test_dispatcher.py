@@ -82,13 +82,14 @@ def _make_dispatcher(**kwargs):
         defaults["db"].commit = AsyncMock()
 
     d = SentinelDispatcher(**defaults)
-    # A dispatcher built with NO approval mechanism (no gate, no outreach
-    # pipeline) used to dispatch anyway, so tests of the dispatch flow itself
-    # relied on that hole. Dispatch now refuses in that state unless manual
-    # approval is turned off, so those tests state that precondition: they model
-    # the owner's explicit "manual approval not required" switch.
-    # TestApprovalFailsClosed covers the refusal with _require_approval = True.
-    if defaults.get("approval_gate") is None and defaults.get("outreach_pipeline") is None:
+    # A dispatcher built with NO approval gate used to dispatch anyway, so tests
+    # of the dispatch flow itself relied on that hole. Dispatch now refuses in
+    # that state unless manual approval is turned off (the outreach pipeline is
+    # no approval mechanism: its blocking ask was removed), so those tests state
+    # that precondition: they model the owner's explicit "manual approval not
+    # required" switch. TestApprovalFailsClosed covers the refusal with
+    # _require_approval = True.
+    if defaults.get("approval_gate") is None:
         d._require_approval = False
     return d
 
@@ -1260,9 +1261,8 @@ class TestDegradedMcpConfig:
 
     def _make_with_outreach(self):
         outreach = AsyncMock()
-        # The dispatch approval gate runs before _dispatch_cc_session: grant it
-        # so the flow reaches the MCP-config build we're testing.
-        outreach.submit_raw_and_wait = AsyncMock(return_value=(MagicMock(), "approve"))
+        # No approval gate and manual approval off (_make_dispatcher): the flow
+        # reaches the MCP-config build we're testing.
         outreach.submit_raw = AsyncMock()
         d = _make_dispatcher(outreach_pipeline=outreach)
         d._state.started_at = "2020-01-01T00:00:00+00:00"
@@ -1782,25 +1782,27 @@ class TestHonestActionResults:
         assert d._state.state == SentinelState.ESCALATED
 
     @pytest.mark.asyncio
-    async def test_legacy_path_stays_unresolved_when_nothing_runs(self):
-        d = _make_dispatcher(outreach_pipeline=AsyncMock())
+    async def test_no_gate_runs_no_actions_and_stays_unresolved(self):
+        """Without an approval gate nothing approves actions, so none runs and
+        a session's self-reported resolution is not trusted."""
+        outreach = AsyncMock()
+        d = _make_dispatcher(outreach_pipeline=outreach)
         d._state.started_at = "2020-01-01T00:00:00+00:00"
         d._invoker.run = AsyncMock(return_value=self._resolved_and_proposing_output())
-        approve_and_execute = AsyncMock(return_value=[])
+        mock_execute = AsyncMock(return_value=[])
 
         with patch("genesis.sentinel.dispatcher.write_last_run"), \
              patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
              patch("genesis.sentinel.dispatcher.append_log"), \
-             patch.object(d, "_request_dispatch_approval", AsyncMock(return_value=True)), \
-             patch.object(d, "_approve_and_execute_actions", approve_and_execute):
+             patch.object(d, "_execute_approved_actions", mock_execute):
             result = await d.dispatch(SentinelRequest(
                 trigger_source="test", trigger_reason="test alarm", tier=2,
             ))
 
-        approve_and_execute.assert_awaited_once()
-        assert result.dispatched is True
+        d._invoker.run.assert_awaited()  # control: the session did run
+        mock_execute.assert_not_awaited()
+        outreach.submit_raw_and_wait.assert_not_called()
         assert result.resolved is False
-        assert d._state.state == SentinelState.ESCALATED
 
     @pytest.mark.asyncio
     async def test_resume_stays_unresolved_when_no_action_starts(self):
@@ -2279,6 +2281,87 @@ class TestApprovalFailsClosed:
         )
 
     @pytest.mark.asyncio
+    async def test_no_gate_never_falls_back_to_a_timed_ask(self):
+        """No approval gate but an outreach pipeline (a degraded boot): the
+        dispatch is refused and the owner is told why. There is no blocking
+        5-minute ask whose silence would count as a rejection."""
+        outreach = AsyncMock()
+        d = _make_dispatcher(outreach_pipeline=outreach)
+        d._require_approval = True
+        d._state.started_at = "2020-01-01T00:00:00+00:00"
+        with patch("genesis.sentinel.dispatcher.write_last_run"), \
+             patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
+             patch("genesis.sentinel.dispatcher.append_log"):
+            result = await d.dispatch(SentinelRequest(
+                trigger_source="test", trigger_reason="test alarm", tier=2,
+            ))
+        d._invoker.run.assert_not_awaited()
+        assert result.dispatched is False
+        assert "no approval mechanism" in result.reason.lower()
+        outreach.submit_raw_and_wait.assert_not_called()
+        assert d._state.rejected_patterns == {}
+        from genesis.outreach.pipeline import OutreachCategory
+
+        outreach.submit_raw.assert_awaited_once()
+        assert outreach.submit_raw.call_args.args[1].category == OutreachCategory.BLOCKER
+
+    @pytest.mark.asyncio
+    async def test_no_gate_alert_is_sent_once_per_process(self):
+        """The missing gate is one condition of this process, so the owner is
+        told once; later refused dispatches (any alarm) are only logged. No
+        loop of alerts, unlike a per-dispatch message."""
+        from types import SimpleNamespace
+
+        from genesis.outreach.types import OutreachStatus
+
+        outreach = AsyncMock()
+        outreach.submit_raw = AsyncMock(
+            return_value=SimpleNamespace(status=OutreachStatus.DELIVERED),
+        )
+        d = _make_dispatcher(outreach_pipeline=outreach)
+        d._require_approval = True
+        d._state.started_at = "2020-01-01T00:00:00+00:00"
+        with patch("genesis.sentinel.dispatcher.write_last_run"), \
+             patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
+             patch("genesis.sentinel.dispatcher.append_log"):
+            # Distinct sources = distinct backoff keys, so each dispatch reaches
+            # the refusal itself (one key would be held back by its backoff).
+            for source in ("first", "second", "third"):
+                result = await d.dispatch(SentinelRequest(
+                    trigger_source=source, trigger_reason="alarm", tier=2,
+                ))
+                assert "no approval mechanism" in result.reason.lower()
+        d._invoker.run.assert_not_awaited()
+        outreach.submit_raw.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_no_gate_alert_that_was_not_sent_is_tried_again(self):
+        """A refused or failed send does not use up the one alert."""
+        from types import SimpleNamespace
+
+        from genesis.outreach.types import OutreachStatus
+
+        outreach = AsyncMock()
+        outreach.submit_raw = AsyncMock(side_effect=[
+            SimpleNamespace(status=OutreachStatus.REJECTED),
+            SimpleNamespace(status=OutreachStatus.DELIVERED),
+            SimpleNamespace(status=OutreachStatus.DELIVERED),
+        ])
+        d = _make_dispatcher(outreach_pipeline=outreach)
+        d._require_approval = True
+        d._state.started_at = "2020-01-01T00:00:00+00:00"
+        with patch("genesis.sentinel.dispatcher.write_last_run"), \
+             patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
+             patch("genesis.sentinel.dispatcher.append_log"):
+            for source in ("first", "second", "third"):
+                result = await d.dispatch(SentinelRequest(
+                    trigger_source=source, trigger_reason="alarm", tier=2,
+                ))
+                assert "no approval mechanism" in result.reason.lower()
+        # refused, then delivered, then silent
+        assert outreach.submit_raw.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_approval_disabled_by_config_still_dispatches(self):
         """Control: the owner's explicit off switch (manual approval not
         required) is honoured, not treated as a missing mechanism."""
@@ -2368,6 +2451,49 @@ class TestApprovalIsConsumedOnUse:
         d._invoker.run.assert_awaited()
         mock_execute.assert_not_awaited()
         assert result.resolved is False
+
+    @pytest.mark.asyncio
+    async def test_reused_action_approval_runs_nothing_once_alarms_cleared(self):
+        """A reused action approval was given before this session ran; like a
+        resumed one, it acts only while the alarms it answers are still there."""
+        gate = self._gate()
+        d = _make_dispatcher(approval_gate=gate)
+        d._state.started_at = "2020-01-01T00:00:00+00:00"
+        d._invoker.run = AsyncMock(return_value=_proposed_actions_output())
+        mock_execute = AsyncMock(return_value=[])
+        with patch("genesis.sentinel.dispatcher.write_last_run"), \
+             patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
+             patch("genesis.sentinel.dispatcher.append_log"), \
+             patch.object(d, "_re_verify_alarms", AsyncMock(return_value=False)), \
+             patch.object(d, "_execute_approved_actions", mock_execute):
+            result = await d.dispatch(SentinelRequest(
+                trigger_source="test", trigger_reason="test alarm", tier=2,
+            ))
+        d._invoker.run.assert_awaited()  # control: the session ran
+        mock_execute.assert_not_awaited()
+        assert "cleared" in result.reason
+        assert d._state.state == SentinelState.HEALTHY
+
+    @pytest.mark.asyncio
+    async def test_config_off_switch_never_re_verifies(self):
+        """Manual approval off: ("approved", None, ...) has no row, so the
+        reused-row re-check is not consulted and the actions run."""
+        gate = self._gate(dispatch_id=None, action_id=None)
+        d = _make_dispatcher(approval_gate=gate)
+        d._state.started_at = "2020-01-01T00:00:00+00:00"
+        d._invoker.run = AsyncMock(return_value=_proposed_actions_output())
+        mock_execute = AsyncMock(return_value=[])
+        re_verify = AsyncMock(return_value=False)
+        with patch("genesis.sentinel.dispatcher.write_last_run"), \
+             patch("genesis.sentinel.dispatcher.write_state_for_guardian"), \
+             patch("genesis.sentinel.dispatcher.append_log"), \
+             patch.object(d, "_re_verify_alarms", re_verify), \
+             patch.object(d, "_execute_approved_actions", mock_execute):
+            await d.dispatch(SentinelRequest(
+                trigger_source="test", trigger_reason="test alarm", tier=2,
+            ))
+        re_verify.assert_not_awaited()
+        mock_execute.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_config_off_switch_approval_has_nothing_to_consume(self):

@@ -950,7 +950,7 @@ async def get_recently_completed(
     dom_clause, dom_params = _domain_eq(domain)
     kind_and = "" if include_tabled else "AND kind = 'follow_up' "
     cursor = await db.execute(
-        "SELECT content, resolution_notes FROM follow_ups "
+        "SELECT content, resolution_notes, source FROM follow_ups "
         "WHERE status = 'completed' "
         f"{kind_and}"
         f"AND completed_at >= datetime('now', ? || ' hours'){dom_clause} "

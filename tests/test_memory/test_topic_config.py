@@ -466,6 +466,14 @@ def _break_peers_file_yaml(ctx):
     _fake_repo(ctx["tmp_path"], ctx["monkeypatch"], b"peers: [unclosed\n")
 
 
+def _break_peers_file_root_list(ctx):
+    _fake_repo(ctx["tmp_path"], ctx["monkeypatch"], b"[]\n")
+
+
+def _break_peers_file_root_text(ctx):
+    _fake_repo(ctx["tmp_path"], ctx["monkeypatch"], b"just text\n")
+
+
 def _break_peers_file_raises(ctx):
     ctx["monkeypatch"].setattr(topic_config, "load_peers", _raise)
 
@@ -535,6 +543,8 @@ UNREADABLE = {
     "peers-file-undecodable": ("peer:", True, _break_peers_file_undecodable),
     "peers-file-yaml-error": ("peer:", True, _break_peers_file_yaml),
     "peers-file-raises": ("peer:", True, _break_peers_file_raises),
+    "peers-file-root-list": ("peer:", True, _break_peers_file_root_list),
+    "peers-file-root-text": ("peer:", True, _break_peers_file_root_text),
     "peers-overlay-undecodable": ("peer:", True, _break_peers_overlay_undecodable),
     "peers-overlay-yaml-error": ("peer:", True, _break_peers_overlay_yaml),
     "peers-overlay-empty-list": ("peer:", True, _break_peers_overlay_list),

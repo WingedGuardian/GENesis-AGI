@@ -1,0 +1,1 @@
+- **Two rebuild workers running at the same time could each take a session's last lesson slot and store two lessons over the per-session cap.** The cap is now reserved atomically for the session before a builder runs, so the second worker leaves its rebuild queued for a later cycle instead of storing over the cap.

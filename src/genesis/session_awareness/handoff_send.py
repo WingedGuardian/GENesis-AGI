@@ -76,13 +76,21 @@ def load_peers() -> dict[str, dict[str, Any]]:
     """``{name: {ssh_host, ssh_key, container, remote_user, root}}``."""
     base_path = repo_root() / "config" / "peers.yaml"
     try:
-        base = yaml.safe_load(base_path.read_text()) or {}
+        base = yaml.safe_load(base_path.read_text())
     except (OSError, yaml.YAMLError) as exc:
         raise PeerError(f"peers config unreadable at {base_path}: {exc}") from exc
+    # An empty file means no settings; any other non-mapping root is malformed,
+    # and reading it as {} would read as "no peers configured" too.
+    if base is None:
+        base = {}
+    elif not isinstance(base, dict):
+        raise PeerError(
+            f"peers config at {base_path} must be a mapping (write `peers: {{}}` for none)"
+        )
     try:
         # Strict: peers exist only in the overlay, so a malformed one must not
         # read as "no peers configured".
-        merged = merge_local_overlay(base if isinstance(base, dict) else {}, base_path, strict=True)
+        merged = merge_local_overlay(base, base_path, strict=True)
     except ConfigOverlayError as exc:
         raise PeerError(f"peers overlay unreadable: {exc}") from exc
     # Only an absent key means none: a present `peers: []`, null or 0 is
