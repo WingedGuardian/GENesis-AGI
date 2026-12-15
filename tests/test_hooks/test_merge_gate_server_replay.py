@@ -179,7 +179,7 @@ def _scheduled_comment(head: str) -> dict:
         "id": 8001,
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
-        "body": "Scheduled review complete.\n" + markers,
+        "body": "Scheduled review complete.\nVERDICT: PASS\n" + markers,
         "created_at": "2026-01-02T04:00:00Z",
         "updated_at": "2026-01-02T04:00:00Z",
     }
@@ -446,6 +446,7 @@ def _codex_thread(bodies: list[str]) -> dict:
                 "pullRequest": {
                     "comments": {"totalCount": len(nodes), "nodes": nodes},
                     "timelineItems": {"filteredCount": 0, "nodes": []},
+                    "baseChanges": {"filteredCount": 0, "nodes": []},
                 }
             }
         }
@@ -675,7 +676,11 @@ def test_a_coderabbit_withdrawal_reports_both_scores_without_clearing_the_floor(
     )
     assert f"/pull/{PR}#discussion_r9101" in proc.stdout
     assert f"/pull/{PR}#discussion_r9102" in proc.stdout
-    assert ("owner approval for # floor-accept=9101" in proc.stdout) == (other_block is None)
+    assert (
+        "To clear finding(s) 9101: get the owner's floor-finding acceptance (closing-session skill)."
+        in proc.stdout
+    ) == (other_block is None)
+    assert "# floor-accept" not in proc.stdout  # named in words, never as syntax
 
 
 @pytest.mark.parametrize("edited", [True, False])

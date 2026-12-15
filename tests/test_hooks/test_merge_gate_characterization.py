@@ -148,7 +148,7 @@ def _scheduled_marker(
     ``login == <repo owner>`` OR ``author_association == "OWNER"``. The repo owner here is
     ``owner`` (``REPO = "owner/repo"``), so the default satisfies BOTH arms."""
     markers = "\n".join(f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in kinds)
-    body = "Scheduled review complete.\n" + markers
+    body = "Scheduled review complete.\nVERDICT: PASS\n" + markers
     return json.dumps({"login": login, "author_association": author_association, "body": body})
 
 
@@ -1976,7 +1976,7 @@ def test_without_the_sigil_a_substitute_review_changes_nothing(monkeypatch, caps
     rc = _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
     captured = capsys.readouterr()
     assert rc == 2, "a Devin review at head satisfied freshness with no sigil and no ask"
-    assert "substitute-review" in captured.err  # the block names the route
+    assert "substitute-review approval" in captured.err  # the block names the route
 
 
 def test_stale_review_override_wins_over_substitute(monkeypatch, capsys):
