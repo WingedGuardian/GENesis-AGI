@@ -57,7 +57,7 @@ _MEMORY_KWARGS = frozenset(
 # remain in default recall.
 USER_CONTEXT_ALLOWLIST: dict[str, str] = {
     "bookmark/manager.py::create_explicit": "user-saved bookmark (user content)",
-    "bookmark/manager.py::create_micro": "user-saved bookmark (user content)",
+    "bookmark/manager.py::persist_micro": "user-saved bookmark (user content)",
     "bookmark/manager.py::create_topic": "user-saved bookmark (user content)",
     "bookmark/manager.py::enrich": "user-saved bookmark enrichment (user content)",
     "channels/telegram/_handler_messages.py::_try_ego_correction_store": "user-authored ego correction (user content; ego must recall it)",
