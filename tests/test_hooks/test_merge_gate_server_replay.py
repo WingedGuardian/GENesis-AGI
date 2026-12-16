@@ -97,6 +97,7 @@ GH_CALLERS = {
     "_run_failed_jobs": "run view --json jobs",
     "_pr_base_sha": "api graphql, stored document base_ref",
     "_codex_signal_evidence": "api graphql, stored document codex_signal",
+    "_base_change_ready_at": "api graphql, stored document base_changes",
     "_pr_outside_facts": "api graphql, stored document outside_pr",
     "_fetch_comments_paged": "api pulls|issues/N/<endpoint> -X GET page=",
     "_pr_review_records": "api pulls/N/reviews --paginate",
@@ -227,6 +228,17 @@ def _owner_pr_facts() -> dict:
     }
 
 
+def _no_base_change() -> dict:
+    """The base-change read of a PR whose base never changed."""
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {"timelineItems": {"filteredCount": 0, "nodes": []}}
+            }
+        }
+    }
+
+
 def _green_state() -> dict:
     """A PR every gate passes: green CI, a Codex review at head, the scheduled markers,
     and an owner's delivery read at head (the delivery row blocks without one, #5029)."""
@@ -251,7 +263,7 @@ def _green_state() -> dict:
         "run_view": {},
         # The owner opened it from a branch of the repository: not an outside
         # contribution, so no review requirement is waived for it.
-        "graphql": {"outside_pr": _owner_pr_facts()},
+        "graphql": {"outside_pr": _owner_pr_facts(), "base_changes": _no_base_change()},
         "api": {
             f"issues/{PR}/comments": [_scheduled_comment(HEAD), _delivery_marker()],
             f"pulls/{PR}/comments": [],
@@ -1217,8 +1229,9 @@ def test_a_no_break_space_is_not_graphql_whitespace(tmp_path):
         ("review_budget", ["-f", f"owner={_OWNER}", "-f", f"name={_NAME}", "-f", f"number={PR}"]),
         ("outside_pr", ["-f", f"owner={_OWNER}", "-f", f"name={_NAME}", "-f", f"num={PR}"]),
         ("codex_signal", ["-f", f"owner={_OWNER}", "-F", f"name={_NAME}", "-F", f"number={PR}"]),
+        ("base_changes", ["-f", f"owner={_OWNER}", "-f", f"name={_NAME}", "-f", f"number={PR}"]),
     ],
-    ids=["number-as-string", "num-as-string", "name-by-other-flag"],
+    ids=["number-as-string", "num-as-string", "name-by-other-flag", "base-number-as-string"],
 )
 def test_a_variable_sent_by_another_flag_is_refused(tmp_path, route, variables):
     """``-f`` sends a raw string, ``-F`` a coerced value; an ``Int!`` sent with ``-f``
@@ -1307,6 +1320,7 @@ def _live_graphql_documents() -> dict[str, str]:
     live = {
         "base_ref": base_ref[0],
         "codex_signal": guard["_CODEX_SIGNAL_QUERY"],
+        "base_changes": guard["_BASE_CHANGES_QUERY"],
         "edit_history": guard["_EDIT_HISTORY_QUERY"],
         "blob_oids": guard["_BLOB_OIDS_QUERY"],
         "outside_pr": guard["_OUTSIDE_PR_QUERY"],

@@ -87,6 +87,7 @@ PUBLISHING_TEST_SHA256 = (
 #: command, so it also runs `_cd_target` on the target and every later segment,
 #: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
+    "_BaseHistoryUnreadable",
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
@@ -175,11 +176,16 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
 # evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
 # merge segments, so the push allowances are unchanged.
-# Re-pinned for #5029: the merge arm gains the blocking `delivery` gate and the
+# Re-pinned for the review-object base-change check (#5746) over its merge with
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
+# `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
+# `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
+# so the six push allowances are unchanged.
+# Re-pinned again for #5029 (over its merge with main): the merge arm gains the blocking `delivery` gate and the
 # owner-only `# delivery-override` (on the owner-only list, with its delivery-read
 # waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
 # all run only on merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "f06857a1754bc6ce8e1cb7450f984807343148e79d98f73d914434a826b0c543"
+PUBLISHING_GUARD_DIGEST = "e655648d5103e12f11a8f57386a12cb0a2823e76c6264f7c30be5cd7b729c626"
 
 
 def direct_publishing_allowance(request, guard):

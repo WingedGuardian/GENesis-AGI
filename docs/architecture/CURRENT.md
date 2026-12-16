@@ -2358,7 +2358,16 @@ the shared banner is not an assertion about all concurrent sessions.
   status.json; the server hosts the same adapter via
   `hosting/standalone.py`. The polling stall watchdog records liveness
   from successful EMPTY getUpdates round trips too —
-  `LivenessHTTPXRequest` — so idle chat is not a stall); voice (HA,
+  `LivenessHTTPXRequest` — so idle chat is not a stall. A tap on a host
+  Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
+  the Guardian, which cannot read Telegram while this bot does: it is appended
+  to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
+  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
+  line answers its current question). When that write fails, or the owner taps
+  the Guardian's "Let me read directly", the adapter stops polling for 15 min
+  (`pause_polling`, serialised with the stall restart; the watchdog is stopped
+  and restarted with it) and records each pause in
+  `~/.genesis/telegram_pauses.jsonl` and as a `guardian.telegram_paused` event); voice (HA,
   OUTBOUND-only — inbound voice arrives via `dashboard/routes/voice_api.py`;
   uses `media_player.play_media`, never `assist_satellite.announce` which
   reopens the mic); Discord webhook; email SMTP. All env-gated. "OpenClaw" here
@@ -3061,7 +3070,15 @@ verified: 204c69c1f 2026-11-22
   Proxmox disk/RAM provisioning verbs) and container side (`watchdog.py`
   monitors the host Guardian every awareness tick, incl. git-SHA code-drift
   detection; the drift comparison runs only on `main` and `live`, while the
-  host reconcilers that share its version probe run on any branch).
+  host reconcilers that share its version probe run on any branch; after two
+  reads of a Guardian stuck in confirmed_dead/recovering/recovered it runs the
+  gateway's `reset-state`, but never while the Guardian holds an owner approval
+  question open (`open_gate`) or a Deny for the current outage
+  (`denied_incident` == `first_failure_at`); `reset-state` makes the same
+  check itself with the Guardian timer stopped, refuses while a Guardian check
+  runs or its timer cannot be stopped, itself restarts only a timer it stopped
+  (the watchdog still restarts the timer after a successful reset), and
+  otherwise clears those fields with the outage).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per

@@ -6153,13 +6153,16 @@ def _pr_base_sha(pr_num: str, repo: str | None = None) -> str | None:
 
 
 def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY review record ``{login, type, commit_id, state, has_body, body}`` on the PR,
-    oldest-first, or
-    None on any API/parse error. The one implementation behind both the Codex reader
+    """EVERY review record ``{login, type, commit_id, state, has_body, submitted_at,
+    body}`` on the PR, oldest-first, or
+    None on any API/parse error. ``submitted_at`` is GitHub's time as an aware
+    datetime (``_github_time``), or None when the record carries none or it does not
+    parse; after a base change a review counts only when it was submitted late
+    enough (``_base_change_ready_at``), and a review with no time never does. The one implementation behind both the Codex reader
     below and the substitute-review lookup, so they parse GitHub's answer the same
     way. It is NOT one fetch: the substitute path calls it again after the Codex
     check, which costs a second read on that path only. Same seam as before: ``_TEST_GH_CODEX_REVIEWS`` (one JSON object
-    per line, ``{login, commit_id[, state][, type][, body]}``; missing ``state`` =
+    per line, ``{login, commit_id[, state][, type][, submitted_at][, body]}``; missing ``state`` =
     active; missing ``type`` reads as a Bot exactly when the login carries the
     ``[bot]`` suffix, which a human login cannot; ``body`` is kept only when the
     line carries the key, so a record without one is never read as blank)."""
@@ -6174,7 +6177,8 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, type: .user.type, commit_id: .commit_id, "
-                    "state: .state, has_body: (((.body // \"\") | length) > 0), body: .body}",
+                    "state: .state, has_body: (((.body // \"\") | length) > 0), "
+                    "submitted_at: .submitted_at, body: .body}",
                 ],
                 capture_output=True,
                 text=True,
@@ -6218,6 +6222,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                 # Codex reader keeps its exact behaviour; only the substitute
                 # lookup consults it.
                 "has_body": bool(obj.get("has_body", True)),
+                "submitted_at": _github_time(obj.get("submitted_at")),
             }
         )
         if "body" in obj:
@@ -6226,7 +6231,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
 
 
 def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY Codex review record ``{commit_id, state, reply_wrapper}`` on the PR, oldest-first,
+    """EVERY Codex review record ``{commit_id, state, reply_wrapper, submitted_at}`` on the PR, oldest-first,
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
@@ -6258,37 +6263,58 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
             "commit_id": r["commit_id"],
             "state": r["state"],
             "reply_wrapper": "body" in r and is_reply_wrapper(r["state"], r["body"], None),
+            "submitted_at": r["submitted_at"],
         }
         for r in records
         if r["login"] == primary
     ]
 
 
-def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] | None:
-    """NON-DISMISSED Codex review commit oids, oldest-first, or None on error.
+def _counted_codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
+    """Codex review records that vouch for a commit, oldest-first, or None on error.
 
-    Freshness identity — a dismissed review vouches for no commit, so the #1366
+    The ONE freshness filter: a dismissed review vouches for no commit, so the #1366
     reviewed-head gate must not treat its sha as reviewed. Neither does a
-    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND COUNTING
-    (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s, not
-    this function's. Consumer: ``_latest_codex_reviewed_sha`` (last entry).
+    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND
+    COUNTING (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s,
+    not this function's.
     """
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         return None
     return [
-        r["commit_id"]
+        r
         for r in reviews
         if r["state"] != "DISMISSED" and not r["reply_wrapper"] and r["commit_id"]
     ]
 
 
+def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] | None:
+    """NON-DISMISSED, non-wrapper Codex review commit oids, oldest-first, or None on
+    error. See ``_counted_codex_reviews`` for the filter."""
+    counted = _counted_codex_reviews(pr_num, repo=repo)
+    return None if counted is None else [r["commit_id"] for r in counted]
+
+
+def _latest_codex_review(
+    pr_num: str, repo: str | None = None
+) -> tuple[str, _dt.datetime | None] | None:
+    """``(commit_id, submitted_at)`` of Codex's MOST RECENT counted review (see
+    ``_counted_codex_reviews``), or None when there is none or the read fails.
+    ``submitted_at`` is None when GitHub gave no readable time. The freshness gate
+    reads this ONCE and takes both the reviewed commit and its time from it."""
+    counted = _counted_codex_reviews(pr_num, repo=repo)
+    if not counted:
+        return None
+    return counted[-1]["commit_id"], counted[-1].get("submitted_at")
+
+
 def _latest_codex_reviewed_sha(pr_num: str, repo: str | None = None) -> str | None:
     """The FULL commit oid of Codex's MOST RECENT review, or None if Codex has
-    posted no review (or on any API/parse error). See
-    ``_codex_review_commit_ids`` for the query/identity model."""
-    ids = _codex_review_commit_ids(pr_num, repo=repo)
-    return ids[-1] if ids else None
+    posted no review (or on any API/parse error). Delegates to
+    ``_latest_codex_review``."""
+    latest = _latest_codex_review(pr_num, repo=repo)
+    return latest[0] if latest else None
 
 
 # Value-taking flags whose SEPARATED value must not be read as the positional
@@ -8738,6 +8764,91 @@ def _github_time(value: object) -> _dt.datetime | None:
     return when if when.tzinfo is not None else None
 
 
+#: The base-change timeline alone, each change with its time, read when a Codex
+#: review object (or a substitute review) is about to be accepted. Narrow on
+#: purpose: ``_CODEX_SIGNAL_QUERY`` also reads every comment and its edit
+#: history, and fails on more than 100 comments, so reusing it would tie every
+#: review-object pass to comment state that has nothing to do with the base.
+_BASE_CHANGES_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
+    "name: $name) { pullRequest(number: $number) { timelineItems(itemTypes: "
+    "[BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on "
+    "BaseRefChangedEvent { createdAt } } } } } }"
+)
+
+#: What ``_base_change_ready_at`` returns when the base-change history could not be
+#: read in full. Callers that were about to accept a review refuse on it.
+_BASE_CHANGES_UNREADABLE = "unreadable"
+
+#: Readable answers of ``_base_change_ready_at``, per (PR, repo, test seam), for the
+#: rest of the process: the freshness gate, the substitute lookup and the report all
+#: ask the same question. A failed read is not kept, so a later caller retries it.
+_BASE_CHANGE_CACHE: dict[tuple[str, str | None, str | None], _dt.datetime | None] = {}
+
+
+def _base_change_ready_at(
+    pr_num: str, repo: str | None = None
+) -> _dt.datetime | None | str:
+    """When a review of PR ``pr_num`` must have been posted to describe its current base.
+
+    The newest base change's time plus ``_CODEX_BASE_CHANGE_COOLDOWN``, or None when
+    the base never changed. ``_BASE_CHANGES_UNREADABLE`` when the read fails, its JSON
+    does not parse, ``filteredCount`` is not an int or differs from the nodes returned
+    (more than one page, or the two readings disagree), or any ``createdAt`` is not a
+    GitHub time. A review object names a commit, not the base it was computed against
+    (``_check_base_is_default``), so after a retarget only a review posted once every
+    review of the old base has finished can vouch for the diff as it now stands.
+    Test seam: ``_TEST_GH_BASE_CHANGES`` (the raw GraphQL response).
+    """
+    seam = os.environ.get("_TEST_GH_BASE_CHANGES")
+    key = (pr_num, repo, seam)
+    if key in _BASE_CHANGE_CACHE:
+        return _BASE_CHANGE_CACHE[key]
+    raw = seam
+    if raw is None:
+        owner, _, name = (repo or "{owner}/{repo}").partition("/")
+        name_flag = "-f" if repo else "-F"
+        try:
+            result = subprocess.run(
+                [
+                    "gh", "api", "graphql",
+                    "-f", f"query={_BASE_CHANGES_QUERY}",
+                    name_flag, f"owner={owner}",
+                    name_flag, f"name={name}",
+                    "-F", f"number={pr_num}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_gh_timeout(8),
+            )
+            if result.returncode != 0:
+                return _BASE_CHANGES_UNREADABLE
+            raw = result.stdout
+        except Exception:
+            return _BASE_CHANGES_UNREADABLE
+    try:
+        payload = json.loads(raw or "")
+        if payload.get("errors"):
+            return _BASE_CHANGES_UNREADABLE
+        based = payload["data"]["repository"]["pullRequest"]["timelineItems"]
+        count, nodes = based["filteredCount"], based["nodes"]
+        if type(count) is not int or not isinstance(nodes, list) or count != len(nodes):
+            return _BASE_CHANGES_UNREADABLE
+        times = [_github_time(n.get("createdAt")) for n in nodes]
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return _BASE_CHANGES_UNREADABLE
+    if any(t is None for t in times):
+        return _BASE_CHANGES_UNREADABLE
+    ready_at = max(times) + _CODEX_BASE_CHANGE_COOLDOWN if times else None
+    _BASE_CHANGE_CACHE[key] = ready_at
+    return ready_at
+
+
+def _utc_label(when: _dt.datetime) -> str:
+    """``when`` as the gate's messages print a time: ``YYYY-MM-DD HH:MM:SS UTC``."""
+    return when.astimezone(_dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 # ── Hook-surface merge teeth (2026-08-23, user decision) ─────────────────────
 # The ENFORCEMENT-HOOK surface is the code the merge/push/commit gates themselves
 # run on: an unreviewed change here disarms every other gate, so it gets stricter
@@ -10264,6 +10375,123 @@ def _classify_base_advance_delta(
 #: reason instead of re-deriving it from a second read that could disagree.
 _FRESHNESS_PASS: dict[str, str] = {}
 
+#: What ``_FRESHNESS_PASS``' reason gains when a review object passed the
+#: base-change rule, so the report says the review postdates a retarget.
+_AFTER_BASE_CHANGE = ", after base change"
+
+
+def _review_object_base_check(
+    pr_num: str,
+    reviewed: str,
+    submitted_at: _dt.datetime | None,
+    repo: str | None = None,
+) -> tuple[str, str, _dt.datetime | None]:
+    """May Codex's review of ``reviewed``, submitted at ``submitted_at``, be accepted,
+    given the PR's base changes?
+
+    Asked only when a freshness arm is about to accept that review, so a PR the gate
+    blocks anyway costs no extra read. The review and its time come from the
+    caller's one ``_latest_codex_review`` read. Returns ``(verdict, text, ready_at)``:
+
+    - ``("ok", "", None)``: the base never changed; the arm passes exactly as before.
+    - ``("ok", _AFTER_BASE_CHANGE, ready_at)``: it changed, and the review was
+      submitted at or after ``ready_at`` (newest base change plus
+      ``_CODEX_BASE_CHANGE_COOLDOWN``); the text is the pass-reason suffix.
+    - ``("early", <lines>, ready_at)``: it changed, and the review was submitted
+      before ``ready_at`` or carries no time, so it may describe the old base
+      (owner ruling 2026-12-13). The text is two whole lines stating when.
+    - ``("unreadable", <message>, None)``: the base-change history could not be
+      read; the arm refuses (fail closed).
+
+    Every line of the text stays under ``_GATE_TEXT_MAX_CHARS``, so the report never
+    cuts a time or a sha out of the middle of one.
+    """
+    ready_at = _base_change_ready_at(pr_num, repo=repo)
+    if ready_at is not None and not isinstance(ready_at, _dt.datetime):
+        return (
+            "unreadable",
+            (
+                f"PR #{pr_num}'s base-change history could not be read in full, so "
+                f"Codex's review of {reviewed[:12]} cannot be checked against a retarget.\n"
+                f"Retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
+            ),
+            None,
+        )
+    if ready_at is None:
+        return "ok", "", None
+    if submitted_at is not None and submitted_at >= ready_at:
+        return "ok", _AFTER_BASE_CHANGE, ready_at
+    when = f"at {_utc_label(submitted_at)}" if submitted_at is not None else "at no readable time"
+    minutes = int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)
+    return (
+        "early",
+        (
+            f"That review was submitted {when}, before {_utc_label(ready_at)} "
+            f"({minutes} minutes after this PR's newest base change).\n"
+            f"A review object names a commit, not the base it was computed against, "
+            f"so it may describe the old base."
+        ),
+        ready_at,
+    )
+
+
+def _base_change_route(
+    pr_num: str,
+    repo: str | None,
+    ready_at: _dt.datetime,
+    *,
+    steps: str,
+    then: str = "",
+    also: str = "",
+) -> str:
+    """The remedy lines of a base-change refusal of a review object, worded for who
+    can act (PR #5746 round 1). *steps* is what clears it ("push an empty commit,
+    then comment '@codex review'"); *then* (what follows a request) and *also* (a
+    second earliest-time line) print only where the reader can request a review.
+    Read at call time, never frozen at import:
+    - a session that cannot push (``_is_dispatched``: dispatched, and the
+      owner-attended channel sessions too) hands the PR back;
+    - past the terminal review round the push guard refuses the push, and a
+      request once the head moves, so it is the owner's call;
+    - below terminal the agent can do it, from the earliest time that counts;
+    - an unreadable budget cannot tell the two apart, so it says so.
+    Every line stays under ``_GATE_TEXT_MAX_CHARS``, each time on its own line. The
+    last line names the override as the owner's decision, never its syntax."""
+    when = _utc_label(ready_at)
+    if _is_dispatched():
+        route = (
+            "This session can neither push nor request a review.\n"
+            f"Leave the PR for a foreground session or the owner to decide whether to {steps}.\n"
+            f"Earliest '@codex review' that can count for them: {when}\n"
+        )
+    else:
+        budget = _terminal_budget(pr_num, repo)
+        state = budget.get("terminal_state") if budget.get("status") == "ok" else None
+        if state == "past":
+            route = (
+                "This PR is past its terminal review round: the push guard refuses the "
+                "push.\n"
+                f"The owner decides whether to {steps}.\n"
+            )
+        elif state == "below":
+            route = (
+                f"To clear it: {steps}.\n"
+                f"Earliest '@codex review' that can count: {when}\n"
+                f"{then}{also.lstrip(chr(10)) + chr(10) if also else ''}"
+            )
+        else:
+            route = (
+                "The PR's review budget could not be read.\n"
+                f"Below the terminal round: {steps}, at or after {when}.\n"
+                "Past it, that is the owner's call.\n"
+            )
+    return route + _owner_decision_line(
+        "stale-review-override", "To merge without a current Codex review"
+    )
+
 
 def _check_codex_reviewed_head_core(
     pr_num: str, *, force: bool = False, repo: str | None = None
@@ -10288,6 +10516,18 @@ def _check_codex_reviewed_head_core(
     requires recorded fallback-review evidence regardless of head-freshness — the
     same sigil waives ``_check_base_is_default`` and the evidence identity binds the
     BASE, which a head-only review cannot vouch for (see Codex #9 disposition below).
+
+    A base change (retarget) narrows every arm that accepts a review OBJECT — the
+    review at head, and a stale review with a trivial or base-advance delta: a
+    review names a commit, not the base it was computed against, so after a base
+    change it counts only when its ``submitted_at`` is at or after the newest base
+    change plus ``_CODEX_BASE_CHANGE_COOLDOWN`` (owner ruling 2026-12-13; the same
+    measured bound as the clean-comment rule). An earlier or untimed review blocks
+    and names that time; at head the remedy is an empty commit plus a fresh
+    ``@codex review``, because a review object at head vetoes the clean signal. An
+    unreadable base-change history blocks (fail closed). The history is read only
+    when an arm is about to accept (``_review_object_base_check``), and with no base
+    change every verdict is as before; a pass after one says so in its reason.
 
     Returns ``(should_block, message, verified_head)`` — ``verified_head`` is the
     full head oid this check verified/classified against (when not blocked and
@@ -10378,9 +10618,39 @@ def _check_codex_reviewed_head_core(
     # reasoning was wrong (a force-push or a delete/rename breaks it) and the
     # correction lives at that arm.
     _bind_pr_files_cache_head(head)
-    reviewed = _latest_codex_reviewed_sha(pr_num, repo=repo)
+    # ONE read: the reviewed commit and its submitted time come from the same record.
+    latest = _latest_codex_review(pr_num, repo=repo)
+    reviewed, submitted_at = latest if latest else (None, None)
     if reviewed == head:
-        _FRESHNESS_PASS.update(head=head, reason="current")
+        verdict, why, ready_at = _review_object_base_check(
+            pr_num, reviewed, submitted_at, repo=repo
+        )
+        if verdict == "unreadable":
+            return True, why, None
+        if verdict == "early":
+            return (
+                True,
+                (
+                    f"Codex's review at head {head[:12]} of PR #{pr_num} came before the "
+                    f"{int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)}-minute "
+                    f"cool-down after its newest base change ended, so it does "
+                    f"not count.\n"
+                    f"{why}\n"
+                    + _base_change_route(
+                        pr_num,
+                        repo,
+                        ready_at,
+                        steps="push an empty commit, then comment '@codex review'",
+                        then=(
+                            "Codex's clean answer then counts (a review with findings "
+                            "posts a new review object at the new head, which counts "
+                            "too).\n"
+                        ),
+                    )
+                ),
+                None,
+            )
+        _FRESHNESS_PASS.update(head=head, reason="current" + why)
         return False, "", head
     # Codex posts no review object when it finds nothing; its word on a clean head is
     # a comment naming an abbreviated id. That counts only when the id resolves
@@ -10420,13 +10690,16 @@ def _check_codex_reviewed_head_core(
                     else ", or the owner's substitute-review approval or stale-review override."
                 )
             )
-        if refused.get("ready_at"):
-            # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
-            # by cutting the middle, which is where the time sits in the reason.
-            clean_note += (
-                "\nEarliest '@codex review' that can count: "
-                f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
-            )
+    # Kept apart from clean_note so the stale-review early block, which knows whether
+    # its reader can request a review at all, decides whether to print it.
+    clean_time = ""
+    if refused.get("signal") and refused.get("ready_at"):
+        # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
+        # by cutting the middle, which is where the time sits in the reason.
+        clean_time = (
+            "\nEarliest '@codex review' that can count: "
+            f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
     if not reviewed:
         return (
             True,
@@ -10447,7 +10720,7 @@ def _check_codex_reviewed_head_core(
                 f"— so treat each surface as independently available until proven otherwise: "
                 f"post '@codex review' and check for a review at head BEFORE concluding "
                 f"Codex is unavailable."
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
@@ -10471,6 +10744,36 @@ def _check_codex_reviewed_head_core(
                 if refined == "inline":
                     level, base_advance = "inline", True
         if level == "inline":
+            # A stale review vouches for the delta since only if it describes the
+            # current base: after a retarget it must have posted late enough.
+            verdict, why, ready_at = _review_object_base_check(
+                pr_num, reviewed, submitted_at, repo=repo
+            )
+            if verdict == "unreadable":
+                return True, why + clean_note + clean_time, None
+            if verdict == "early":
+                # The refused clean signal's time (clean_time) is left out of clean_note
+                # here: the route prints a time only where a request can follow, and
+                # the clean signal's own time only when its read of the base changes
+                # disagrees with this one (a retarget between the two reads).
+                return (
+                    True,
+                    (
+                        f"Codex's latest review is STALE: it reviewed {reviewed[:12]}, but "
+                        f"PR #{pr_num} head is {head[:12]}.\n"
+                        f"{why}\n"
+                        f"It cannot vouch for the delta since.\n"
+                        + _base_change_route(
+                            pr_num,
+                            repo,
+                            ready_at,
+                            steps="comment '@codex review' on the PR, then wait",
+                            also=clean_time if refused.get("ready_at") != ready_at else "",
+                        )
+                        + clean_note
+                    ),
+                    None,
+                )
             if base_advance:
                 print(
                     f"NOTE: Codex's review on PR #{pr_num} is on {reviewed[:12]} (head "
@@ -10482,7 +10785,7 @@ def _check_codex_reviewed_head_core(
                 )
                 _FRESHNESS_PASS.update(
                     head=head,
-                    reason=f"STALE review of {reviewed[:12]}, base-advance delta inline",
+                    reason=f"STALE review of {reviewed[:12]}, base-advance delta inline{why}",
                 )
                 return False, "", head
             # The unreviewed delta is provably review-trivial — allow, but still
@@ -10495,7 +10798,7 @@ def _check_codex_reviewed_head_core(
                 file=sys.stderr,
             )
             _FRESHNESS_PASS.update(
-                head=head, reason=f"STALE review of {reviewed[:12]}, delta since is trivial"
+                head=head, reason=f"STALE review of {reviewed[:12]}, delta since is trivial{why}"
             )
             return False, "", head
         delta_note = (
@@ -10526,7 +10829,7 @@ def _check_codex_reviewed_head_core(
                 f"\n"
                 f"  (inspect the unreviewed commits: git log {reviewed[:12]}..{head[:12]} "
                 f"--oneline)"
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
@@ -10566,7 +10869,9 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
 
     Through the SAME lookup the merge gate uses, so the report can never offer a
     substitute the gate would refuse. Only logins `is_substitute_candidate`
-    validated reach this raw row — never reviewer-controlled text.
+    validated reach this raw row — never reviewer-controlled text. A review the
+    base-change rule set aside, or a base-change history that could not be read,
+    is said rather than left silent, which would read as "nobody reviewed".
     """
     head = _pr_head_sha(pr_num, repo=repo)
     if not head:
@@ -10579,17 +10884,41 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
             f" — {' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
             f"head; only a session the owner is in can merge on that review"
         )
+    if found is None and _SUBSTITUTE_BASE_UNREADABLE:
+        return " — substitute not ruled out: base-change history unreadable"
     if not (found and found[0]):
         # Said here too: --check-pr is what a session reads first, and a silent
         # row reads as "nobody reviewed", the road to an override (#4927).
+        notes = []
+        early = _substitute_early_note() if found is not None else ""
+        if early:
+            notes.append(early)
         trouble = _check_run_trouble() if found is not None else ""
-        return f" — substitute not ruled out: {trouble}" if trouble else ""
+        if trouble:
+            notes.append(f"substitute not ruled out: {trouble}")
+        return "".join(f" — {n}" for n in notes)
     return (
         f" — substitute available: "
         f"{' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
         f"head (merging on that review needs the owner's substitute-review approval; "
         f"closing-session skill)"
     )
+
+
+def _substitute_early_note() -> str:
+    """``<logins> reviewed this head before the base-change cool-down ended (<time>)``
+    for the reviewers the last substitute lookup set aside, or ``""``."""
+    if not (_SUBSTITUTE_EARLY and _SUBSTITUTE_READY_AT):
+        return ""
+    # Time first: the logins list can grow, and the report cuts a long line's middle.
+    return (
+        f"before the base-change cool-down ended ({_utc_label(_SUBSTITUTE_READY_AT[0])}), "
+        f"{' and '.join(_SUBSTITUTE_EARLY)} reviewed this head"
+    )
+
+
+class _BaseHistoryUnreadable(Exception):
+    """The base-change history was needed and could not be read."""
 
 
 def _substitute_reviewers_at_head(
@@ -10608,54 +10937,108 @@ def _substitute_reviewers_at_head(
     findings scans' job. ``reviewers_at_head`` is in order of first appearance and
     holds only logins `is_substitute_candidate` validated against GitHub's App
     login alphabet, so it is safe to print raw.
+
+    After a base change, the rule Codex's review objects follow applies here too
+    (owner ruling 2026-12-13): a review at head counts only when its
+    ``submitted_at`` is at or after the newest base change plus
+    ``_CODEX_BASE_CHANGE_COOLDOWN``, and a check run only when its ``completed_at``
+    is. One that is earlier, or carries no time, is not counted and its login is
+    noted in ``_SUBSTITUTE_EARLY``. The history is read only when a review or run
+    at head would otherwise count; unreadable then, this is None (as for an
+    unreadable review list) and ``_SUBSTITUTE_BASE_UNREADABLE`` says why.
     """
+    _SUBSTITUTE_EARLY.clear()
+    _SUBSTITUTE_BASE_UNREADABLE.clear()
+    _SUBSTITUTE_READY_AT.clear()
     records = _pr_review_records(pr_num, repo=repo)
     if records is None or _REVIEW_FINDINGS_ERROR:
         return None
+    read: list[_dt.datetime | None] = []
+
+    def ready_at() -> _dt.datetime | None:
+        """The ready time, read on first need; raises when it cannot be read."""
+        if not read:
+            got = _base_change_ready_at(pr_num, repo=repo)
+            if got is not None and not isinstance(got, _dt.datetime):
+                _SUBSTITUTE_BASE_UNREADABLE.append(pr_num)
+                raise _BaseHistoryUnreadable
+            read.append(got)
+            if got is not None:
+                _SUBSTITUTE_READY_AT.append(got)
+        return read[0]
+
     at_head: list[str] = []
     elsewhere: list[tuple[str, str]] = []
     dismissed_at_head: set[str] = set()
-    for r in records:
-        login = r["login"]
-        if not is_substitute_candidate(login, r["type"]):
-            continue
-        if r["state"] == "DISMISSED" and r["commit_id"] == head:
-            dismissed_at_head.add(login)
-        if r["state"] in ("DISMISSED", "PENDING"):
-            continue
-        # A review record with an EMPTY body is, on this repo, the wrapper
-        # GitHub creates when the bot replies inside a thread — stamped with
-        # the head at reply time. MEASURED 2026-09-24: of the empty records
-        # at head sampled, every one held only replies ("agreed, I withdraw
-        # this finding", "same finding re-anchored…"), and on 4 of 23 open
-        # PRs such wrappers were the ONLY substitute record at head. Counting
-        # them would tell the owner "<bot> reviewed this exact head" when it
-        # only replied in a thread. A real review carries its summary body
-        # ("Devin Review found N potential issues", "Actionable comments
-        # posted: N") — 19 of 29 open PRs had one at head.
-        if not r.get("has_body", True):
-            continue
-        if r["commit_id"] == head:
-            if login not in at_head:
+    try:
+        for r in records:
+            login = r["login"]
+            if not is_substitute_candidate(login, r["type"]):
+                continue
+            if r["state"] == "DISMISSED" and r["commit_id"] == head:
+                dismissed_at_head.add(login)
+            if r["state"] in ("DISMISSED", "PENDING"):
+                continue
+            # A review record with an EMPTY body is, on this repo, the wrapper
+            # GitHub creates when the bot replies inside a thread — stamped with
+            # the head at reply time. MEASURED 2026-09-24: of the empty records
+            # at head sampled, every one held only replies ("agreed, I withdraw
+            # this finding", "same finding re-anchored…"), and on 4 of 23 open
+            # PRs such wrappers were the ONLY substitute record at head. Counting
+            # them would tell the owner "<bot> reviewed this exact head" when it
+            # only replied in a thread. A real review carries its summary body
+            # ("Devin Review found N potential issues", "Actionable comments
+            # posted: N") — 19 of 29 open PRs had one at head.
+            if not r.get("has_body", True):
+                continue
+            if r["commit_id"] == head:
+                if login in at_head:
+                    continue
+                limit = ready_at()
+                submitted = r.get("submitted_at")
+                if limit is not None and (submitted is None or submitted < limit):
+                    if login not in _SUBSTITUTE_EARLY:
+                        _SUBSTITUTE_EARLY.append(login)
+                    continue
                 at_head.append(login)
-        elif r["commit_id"] and (login, r["commit_id"]) not in elsewhere:
-            elsewhere.append((login, r["commit_id"]))
-    # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
-    # #4634), so a reviewer whose finished review is a check run counts by that.
-    # A reviewer the review objects already counted needs no read: it could not
-    # change the answer and would spend shared merge budget. A reviewer whose
-    # review at this head was dismissed is not revived by its check run: the run
-    # cannot say which review it records, so a dismissal at the head blocks it
-    # (a clean re-review of the same head is then refused too, the safe side).
-    pending = [
-        login
-        for login in _check_run_logins()
-        if login not in at_head and login not in dismissed_at_head
-    ]
-    for login in _check_run_reviewers_at_head(head, pr_num, repo=repo, logins=pending):
-        if login not in at_head and is_substitute_candidate(login, "Bot"):
-            at_head.append(login)
+            elif r["commit_id"] and (login, r["commit_id"]) not in elsewhere:
+                elsewhere.append((login, r["commit_id"]))
+        # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
+        # #4634), so a reviewer whose finished review is a check run counts by that.
+        # A reviewer the review objects already counted needs no read: it could not
+        # change the answer and would spend shared merge budget. A reviewer whose
+        # review at this head was dismissed is not revived by its check run: the run
+        # cannot say which review it records, so a dismissal at the head blocks it
+        # (a clean re-review of the same head is then refused too, the safe side).
+        pending = [
+            login
+            for login in _check_run_logins()
+            if login not in at_head and login not in dismissed_at_head
+        ]
+        for login in _check_run_reviewers_at_head(
+            head, pr_num, repo=repo, logins=pending, ready_at=ready_at
+        ):
+            if login not in at_head and is_substitute_candidate(login, "Bot"):
+                at_head.append(login)
+    except _BaseHistoryUnreadable:
+        return None
+    for login in _CHECK_RUN_EARLY:
+        if login not in _SUBSTITUTE_EARLY:
+            _SUBSTITUTE_EARLY.append(login)
+    # A login a later review or run counted is no longer "early".
+    _SUBSTITUTE_EARLY[:] = [x for x in _SUBSTITUTE_EARLY if x not in at_head]
     return at_head, elsewhere
+
+
+#: Substitute reviewers whose review or check run at the head predates the
+#: base-change cool-down (or carries no time), so it was not counted. Cleared on
+#: each ``_substitute_reviewers_at_head`` call; read by both consumers' wording.
+_SUBSTITUTE_EARLY: list[str] = []
+#: Non-empty when the last substitute lookup returned None because the
+#: base-change history it needed could not be read (the row says so).
+_SUBSTITUTE_BASE_UNREADABLE: list[str] = []
+#: The ready time the last substitute lookup read, when it read one.
+_SUBSTITUTE_READY_AT: list[_dt.datetime] = []
 
 
 #: Reviewers whose check-run read failed in the last check-run lookup, so a
@@ -10669,6 +11052,9 @@ _CHECK_RUN_UNBOUND: list[str] = []
 #: Finished runs at the head whose link names another repository (a rename or a
 #: transfer): not counted, and said as what they are.
 _CHECK_RUN_OTHER_REPO: list[str] = []
+#: Reviewers whose only qualifying run at the head finished before the base-change
+#: cool-down ended (or carries no ``completed_at``): not counted.
+_CHECK_RUN_EARLY: list[str] = []
 
 
 def _check_run_trouble() -> str:
@@ -10721,7 +11107,12 @@ def _check_run_repo(run: dict) -> str | None:
 
 
 def _check_run_reviewers_at_head(
-    head: str, pr_num: str, repo: str | None = None, *, logins: list[str] | None = None
+    head: str,
+    pr_num: str,
+    repo: str | None = None,
+    *,
+    logins: list[str] | None = None,
+    ready_at: _dt.datetime | Callable[[], _dt.datetime | None] | None = None,
 ) -> list[str]:
     """Logins in ``CHECK_RUN_REVIEWS`` with a finished review of PR ``pr_num`` at
     exactly ``head``.
@@ -10734,11 +11125,17 @@ def _check_run_reviewers_at_head(
     another base) would count here. A read that fails, or a full page that may
     hide more runs, counts nothing and is noted in ``_CHECK_RUN_UNREADABLE``.
     One gh call per reviewer asked about, clamped by ``_gh_timeout``.
+    ``ready_at`` (given when the PR's base changed) also requires the run's
+    ``completed_at`` to be at or after it: a run that finished earlier may have
+    reviewed the old base, and one without a readable time is not counted either
+    (noted in ``_CHECK_RUN_EARLY``). It may be a zero-argument callable, called
+    only when a run would otherwise count, so the history is read lazily.
     Test seam: ``_TEST_GH_CHECK_RUNS``, a JSON object ``{"check_runs": [...]}``
     (``"null"`` reads as a failed call)."""
     _CHECK_RUN_UNREADABLE.clear()
     _CHECK_RUN_UNBOUND.clear()
     _CHECK_RUN_OTHER_REPO.clear()
+    _CHECK_RUN_EARLY.clear()
     found: list[str] = []
     for sig in _CHECK_RUN_REVIEWS:
         if logins is not None and sig.login not in logins:
@@ -10747,7 +11144,7 @@ def _check_run_reviewers_at_head(
         if runs is None:
             _CHECK_RUN_UNREADABLE.append(sig.login)
             continue
-        unbound = False
+        unbound = early = False
         for run in runs:
             app = run.get("app")
             if not (
@@ -10775,11 +11172,18 @@ def _check_run_reviewers_at_head(
                 _CHECK_RUN_OTHER_REPO.append(sig.login)
                 continue
             if link[1] == str(pr_num):
+                completed = _github_time(run.get("completed_at"))
+                limit = ready_at() if callable(ready_at) else ready_at
+                if limit is not None and (completed is None or completed < limit):
+                    early = True
+                    continue
                 found.append(sig.login)
                 break
         else:
             if unbound:
                 _CHECK_RUN_UNBOUND.append(sig.login)
+            if early:
+                _CHECK_RUN_EARLY.append(sig.login)
     return found
 
 
@@ -10865,6 +11269,12 @@ def _check_codex_reviewed_head(
     is carried by the substitute review itself — a body-bearing review record at
     the exact head — and by the owner's per-merge approval. The owner ruled
     (2026-09-24) that this bar applies on the hook surface too.
+
+    A retarget binds the substitute as it binds Codex (owner ruling 2026-12-13):
+    after a base change, a substitute review or check run at head counts only when
+    it was posted at or after the newest base change plus
+    ``_CODEX_BASE_CHANGE_COOLDOWN`` (``_substitute_reviewers_at_head``), and the
+    refusal names any it set aside. An unreadable base-change history refuses.
     """
     blocked, msg, verified = _check_codex_reviewed_head_core(pr_num, force=force, repo=repo)
     if not blocked or force:
@@ -10898,7 +11308,11 @@ def _check_codex_reviewed_head(
     if found is None:
         return (
             True,
-            msg + "\n'# substitute-review' could not be evaluated: the review list was unreadable.",
+            msg
+            + (
+                "\n'# substitute-review' could not be evaluated: the review list, or the "
+                "PR's base-change history, was unreadable."
+            ),
             None,
         )
     at_head, elsewhere = found
@@ -10914,6 +11328,10 @@ def _check_codex_reviewed_head(
     )
     trouble = _check_run_trouble()
     unread = f" Also: {trouble}." if trouble else ""
+    early = _substitute_early_note()
+    if early:
+        # Its own line: it carries the time, which the report must not cut.
+        unread += f"\nNot counted: {early}, so that review may describe the old base."
     msg += (
         f"\n'# substitute-review' found no other reviewer's review at head "
         f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
@@ -18759,6 +19177,7 @@ def main() -> int:
     _RECEIPT_SKIPPED.clear()
     _PIN_PASS.clear()
     _MERGE_READ_CACHE.clear()  # nor reads cached during another invocation
+    _BASE_CHANGE_CACHE.clear()
     _ASK_EMITTED = False
     outcome = "error"
     try:
