@@ -143,7 +143,7 @@ def test_the_events_read_are_exactly_the_ci_workflows_main_triggers():
     ci = yaml.safe_load((_GUARD.parents[2] / ".github" / "workflows" / "ci.yml").read_text())
     triggers = set(ci.get("on", ci.get(True)))
     assert triggers - {"pull_request"} == set(gpg._MAIN_SETTLED_EVENTS)
-    assert gpg._MAIN_SETTLED_WORKFLOW == ci["name"]
+    assert ci["name"] == gpg._MAIN_SETTLED_WORKFLOW
 
 
 @pytest.mark.parametrize(
