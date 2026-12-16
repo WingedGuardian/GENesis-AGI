@@ -140,6 +140,10 @@ class TelegramAlertChannel(AlertChannel):
         else:
             self._chat_numeric = None
             self._chat_username = str(chat_id).lstrip("@").lower()
+        # The numeric chat id Telegram named in the last send_gate's response
+        # (None after a failed send): an @name config has no other numeric id,
+        # and the gate record keeps it to match relayed taps (check.py).
+        self.last_gate_chat_id: int | None = None
 
     async def send(self, alert: Alert) -> bool:
         """Format and send alert as HTML message to Telegram.
@@ -211,13 +215,15 @@ class TelegramAlertChannel(AlertChannel):
         Without ``nonce`` (the frozen-lock gate, provisioning) a tap is read by
         `poll_for_keyword`, as is a typed APPROVE/DENY reply to the message
         (kept as a backup route). With one (Gates 1 and 2) each button carries
-        it and `read_gate_updates` reads the taps.
+        it and `read_gate_updates` reads the taps. The chat the message landed
+        in is left in `last_gate_chat_id`.
         """
         keyboard = _nonce_keyboard(nonce) if nonce else _GATE_KEYBOARD
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._send_message, text, "HTML", keyboard,
+        msg_id, self.last_gate_chat_id = await loop.run_in_executor(
+            None, self._send_message_and_chat, text, "HTML", keyboard,
         )
+        return msg_id
 
     async def edit_gate(self, gate_message_id: int, text: str) -> bool:
         """Replace a gate's text and drop its buttons (a closed or re-sent
@@ -249,7 +255,9 @@ class TelegramAlertChannel(AlertChannel):
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def chat_matches_id(self, chat_id: object) -> bool:
-        """A relayed tap's numeric chat id is this channel's chat."""
+        """A relayed tap's numeric chat id is this channel's chat, judged from
+        the config alone (an @name config matches none). The fallback for a
+        gate record saved without the chat id its send returned."""
         return self._chat_numeric is not None and chat_id == self._chat_numeric
 
     async def close_gate(self, gate_message_id: int) -> None:
@@ -464,6 +472,14 @@ class TelegramAlertChannel(AlertChannel):
         Returns the sent message_id on success, or None on failure. The
         message_id is what the approval gate polls taps and replies for.
         """
+        return self._send_message_and_chat(text, parse_mode, reply_markup)[0]
+
+    def _send_message_and_chat(
+        self, text: str, parse_mode: str = "HTML",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> tuple[int | None, int | None]:
+        """`_send_message`, plus the numeric chat id from the response
+        (Message.chat.id), or None where it is missing or the send failed."""
         url = f"{self._api_base}/sendMessage"
         payload: dict[str, Any] = {
             "chat_id": self._chat_id,
@@ -486,10 +502,15 @@ class TelegramAlertChannel(AlertChannel):
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310 - stdlib-only guardian; https endpoint from config
                 result = json.loads(resp.read())
                 if result.get("ok"):
-                    msg_id = result.get("result", {}).get("message_id")
-                    return int(msg_id) if msg_id is not None else None
+                    sent = result.get("result") or {}
+                    msg_id = sent.get("message_id")
+                    chat = sent.get("chat")
+                    chat_id = chat.get("id") if isinstance(chat, dict) else None
+                    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+                        chat_id = None
+                    return (int(msg_id) if msg_id is not None else None), chat_id
                 logger.warning("Telegram API returned not ok: %s", result)
-                return None
+                return None, None
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             logger.error(
@@ -499,15 +520,15 @@ class TelegramAlertChannel(AlertChannel):
             # Retry without HTML on parse error
             if exc.code == 400 and "can't parse" in body.lower() and parse_mode == "HTML":
                 logger.info("Retrying as plain text")
-                return self._send_message(
+                return self._send_message_and_chat(
                     _display_text(text),
                     parse_mode="",
                     reply_markup=reply_markup,
                 )
-            return None
+            return None, None
         except Exception as exc:
             logger.error("Telegram sendMessage failed: %s", exc, exc_info=True)
-            return None
+            return None, None
 
     def _poll_for_keyword_sync(
         self,

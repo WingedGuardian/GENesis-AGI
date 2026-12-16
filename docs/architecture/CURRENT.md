@@ -3096,9 +3096,10 @@ verified: 204c69c1f 2026-11-22
   host state (`StateData.open_gate`, shape in `guardian/gate_record.py`): stage
   (`gate1`, `diagnosing`, `gate2`, `executing`), the outage it is about (its
   `first_failure_at`), a 12-hex nonce carried by both buttons
-  (`guardian:APPROVE:<nonce>`), the message id and the bot/chat it was sent
-  through; for Gate 2 the proposal, its stored raw diagnosis and a digest of
-  (action, drop candidate, escalation). It is saved BEFORE its message is
+  (`guardian:APPROVE:<nonce>`), the message id, the numeric chat id Telegram
+  returned for that send, and the bot/chat it was sent through; for Gate 2
+  the proposal, its stored raw diagnosis and a digest of (action, drop
+  candidate, escalation). It is saved BEFORE its message is
   sent, so a killed tick never loses it; a failed send is retried every tick.
   Each later tick, before the state dispatch (`check._service_gate`): Genesis
   paused, all signals alive, or another outage closes it (the message edited,
@@ -3108,7 +3109,9 @@ verified: 204c69c1f 2026-11-22
   every read with no symlink followed, non-blocking, nothing but a regular
   file read, a malformed line skipped on its own, never written by the host;
   `gate_record.read_relay`), merged by update id: a tap counts only for the
-  current nonce and message in the configured chat, and, when the creds bridge
+  current nonce and message in the chat it was sent to (a relayed line by that
+  saved numeric chat id, so an `@name` chat works; a record saved without one
+  falls back to the configured chat), and, when the creds bridge
   carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
   anyone else is answered "Not authorised."; a relayed one is ignored);
   a DENY among one check's taps for the current nonce wins, relayed or
@@ -3127,9 +3130,11 @@ verified: 204c69c1f 2026-11-22
   escalates, the same one is saved as `executing` before anything runs, and
   the engine's pre-action checkpoint clears the record. A tick that wakes on
   `executing` (killed before that checkpoint) runs nothing and asks Gate 1
-  again. DENY holds for the outage (`denied_incident` + the failing signals):
-  no new question until every signal is alive again, a signal not in that
-  set fails, or the host reboots. A pause and unpause (or a probe while
+  again. DENY holds for the outage (`denied_incident` + `denied_signals`, the
+  signals recorded when Gate 1 opened, which Gate 2 carries, together with
+  those failing at the Deny tick, S8): no new question until every signal is alive again, a signal that
+  neither showed failing fails (a flapping signal the owner was told about
+  does not re-ask), or the host reboots. A pause and unpause (or a probe while
   paused) is no recovery: with a Deny held, the outage resumes in
   `confirmed_dead` (`state_machine.process`) instead of re-running the ladder
   into a new diagnosis and question. A close that clears the alert latch

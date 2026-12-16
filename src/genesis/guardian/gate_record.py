@@ -136,6 +136,12 @@ def clean_gate(raw: object) -> dict | None:
     mid = raw.get("message_id")
     if mid is not None and not _int(mid):
         return None
+    # Absent in a record saved before it was kept. Only a matching hint: an
+    # unreadable value is dropped (decide() falls back to the configured chat),
+    # never the whole question.
+    chat_id = raw.get("chat_id")
+    if not _int(chat_id):
+        chat_id = None
     for key in ("incident", "dest", "sent_at", "last_sent_at", "text"):
         if not _opt_text(raw.get(key)):
             return None
@@ -164,6 +170,7 @@ def clean_gate(raw: object) -> dict | None:
         "stale_nonces": list(stale)[-MAX_STALE_NONCES:],
         "answered_nonces": list(answered)[-MAX_STALE_NONCES:],
         "message_id": mid,
+        "chat_id": chat_id,
         "dest": raw.get("dest"),
         "sent_at": raw.get("sent_at"),
         "last_sent_at": raw.get("last_sent_at"),
@@ -286,8 +293,10 @@ def decide(
     anyone else is answered "Not authorised." and never counts; without it,
     the chat alone decides (as before). Relayed lines (Genesis's own bot read
     the tap) merge in by update id, so one tap seen by both routes is one
-    vote; one counts only for the current nonce, the gate's message, a chat
-    ``chat_ok`` accepts and, with ``allowed``, a listed sender. A line for any
+    vote; one counts only for the current nonce, the gate's message, the chat
+    the message was sent to (the gate's ``chat_id``, from Telegram's answer to
+    the send, so an @name config works too; a record without one falls back to
+    ``chat_ok``, the configured chat) and, with ``allowed``, a listed sender. A line for any
     other nonce never acts (an acted-on decision rotated or closed it) and is
     skipped silently: the file keeps lines for a day and is read each check."""
     done = set(handled)
@@ -339,9 +348,12 @@ def decide(
         word, nonce = parsed
         if nonce != gate["nonce"]:
             continue  # another question's: never acts, never logged each check
-        if line["message_id"] != gate.get("message_id") or not (
-            chat_ok is not None and chat_ok(line["chat_id"])
-        ):
+        sent_to = gate.get("chat_id")
+        if sent_to is not None:
+            chat_matches = line["chat_id"] == sent_to
+        else:  # a record saved before the send's chat id was kept
+            chat_matches = chat_ok is not None and chat_ok(line["chat_id"])
+        if line["message_id"] != gate.get("message_id") or not chat_matches:
             reason = "names another message or chat"
         elif allowed is not None and line["from_id"] not in allowed:
             reason = "is from a user not on the allowed list"

@@ -942,6 +942,99 @@ async def test_relay_a_wrong_line_is_ignored(world: World, bad: dict):
     assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1
 
 
+def _at_name_chat(w: World) -> None:
+    """The Guardian chat set as @name: the config has no numeric id to compare
+    a relayed line with, but the send's response named the chat."""
+    w.channel.chat_matches_id = lambda _chat_id: False
+    w.channel.last_gate_chat_id = CHAT
+
+
+async def test_c4951179932_an_at_name_chat_accepts_a_relayed_tap_from_the_chat_it_was_sent_to(
+    world: World,
+):
+    w = world
+    _at_name_chat(w)
+    await w.tick()
+    assert w.on_disk()["open_gate"]["chat_id"] == CHAT  # saved, and reloaded next tick
+    w.write_relay(w.relayed("APPROVE"))
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+
+
+async def test_c4951179932_an_at_name_chat_still_refuses_a_relayed_tap_from_another_chat(
+    world: World,
+):
+    w = world
+    _at_name_chat(w)
+    await w.tick()
+    w.write_relay(w.relayed("APPROVE", chat_id=-100999))
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1
+
+
+@pytest.mark.parametrize("configured_ok", [True, False])
+async def test_c4951179932_a_gate_saved_without_a_chat_id_matches_the_config_as_before(
+    world: World, configured_ok: bool,
+):
+    """A record written before the chat id was kept: the configured chat
+    decides, as it did (a numeric config matches; an @name one cannot)."""
+    w = world
+    await w.tick()
+    disk = w.on_disk()
+    disk["open_gate"].pop("chat_id", None)
+    w.path.write_text(json.dumps(disk))
+    w.channel.chat_matches_id = lambda chat_id: configured_ok and chat_id == CHAT
+    w.write_relay(w.relayed("APPROVE"))
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == ("gate2" if configured_ok else "gate1")
+
+
+def test_c4951179932_the_gate_chat_id_survives_save_and_reload():
+    gate = {
+        "stage": "gate1", "nonce": "0123456789ab", "message_id": 7, "chat_id": CHAT,
+        "incident": _ago(60), "text": "q", "failing": ["health_api"],
+    }
+    data = StateData.from_dict({"current_state": "confirmed_dead", "open_gate": gate})
+    again = StateData.from_dict(json.loads(json.dumps(data.to_dict())))
+    assert again.open_gate["chat_id"] == CHAT
+    # An unreadable chat id is only a lost matching hint: the question stays
+    # open and the relay falls back to the configured chat.
+    for bad in ("-1001234567890", True, 1.5):
+        kept = StateData.from_dict({"open_gate": {**gate, "chat_id": bad}})
+        assert kept.open_gate is not None, bad
+        assert kept.open_gate["chat_id"] is None, bad
+
+
+async def test_c4951179940_a_deny_covers_every_signal_the_question_or_the_deny_tick_showed(
+    world: World,
+):
+    """S8: a flapping signal the owner was shown does not re-ask. The question
+    opens with container_exists and health_api failing; health_api recovers
+    before the Deny; when it fails again the hold stays. A signal neither
+    showed (heartbeat_canary) asks again. Documents the behaviour as built."""
+    w = world
+    await w.tick()
+    assert sorted(w.on_disk()["open_gate"]["failing"]) == ["container_exists", "health_api"]
+    w.failed = {"container_exists"}
+    await w.tick()
+    w.load()
+    w.channel.tap("DENY")
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["open_gate"] is None and disk["denied_incident"] is not None
+    assert disk["denied_signals"] == ["container_exists", "health_api"]
+    w.failed = {"container_exists", "health_api"}
+    for _ in range(3):
+        await w.tick()
+    assert w.on_disk()["denied_incident"] is not None and len(w.channel.sends) == 1
+    w.failed = w.failed | {"heartbeat_canary"}
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["denied_incident"] is None
+    assert disk["open_gate"] is not None and disk["open_gate"]["stage"] == "gate1"
+    assert len(w.channel.sends) == 2
+
+
 async def test_relay_an_already_handled_update_id_is_ignored(world: World):
     w = world
     await w.tick()

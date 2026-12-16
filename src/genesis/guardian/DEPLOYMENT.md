@@ -66,6 +66,6 @@ Subdirectories:
 - `findings/` — Guardian→Genesis (diagnosis results for post-recovery learning)
 - `guardian/` — Genesis→Guardian (Telegram credentials; `taps.jsonl`, the owner's taps on a
   Guardian question that Genesis's bot caught and passed on: the host reads it every check
-  and never writes it. A relayed tap counts only when the Guardian's alert chat is set as a
-  numeric chat id; with an `@name` chat every relayed line is ignored and logged)
+  and never writes it. A relayed tap counts only from the chat the question was sent to, by
+  the numeric chat id Telegram returned for that send, so an `@name` chat works too)
 - `sentinel/` — Sentinel→Guardian (state, last run, logs)

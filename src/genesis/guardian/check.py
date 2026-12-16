@@ -2692,17 +2692,26 @@ async def _close_gate(
 
 
 async def _send_gate_record(sm: ConfirmationStateMachine, channel, prefix: str = "") -> bool:
-    """Send the open question with its nonce's buttons; its message id saved."""
+    """Send the open question with its nonce's buttons; its message id and the
+    numeric chat id Telegram answered with are saved (every send, a re-send
+    too): relayed taps are matched against that chat, which an @name config
+    cannot name by number."""
     gate = sm.state.open_gate
     text = _with_line(prefix, gate["text"]) if prefix else gate["text"]
     mid = await channel.send_gate(text, nonce=gate["nonce"])
+    # Read before any await: it is the chat of this send.
+    chat_id = getattr(channel, "last_gate_chat_id", None)
+    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+        chat_id = None
     if mid is None:
         logger.error(
             "Could not send the %s approval prompt; retrying at the next check", gate["stage"]
         )
         return False
     now = _now_iso()
-    gate.update(message_id=mid, dest=channel.dest_fingerprint, last_sent_at=now)
+    gate.update(
+        message_id=mid, chat_id=chat_id, dest=channel.dest_fingerprint, last_sent_at=now,
+    )
     gate["sent_at"] = gate.get("sent_at") or now
     sm.persist()
     return True
@@ -2733,6 +2742,7 @@ async def _open_gate(
         "stale_nonces": list(stale)[-gate_record.MAX_STALE_NONCES :],
         "answered_nonces": list(answered)[-gate_record.MAX_STALE_NONCES :],
         "message_id": None,
+        "chat_id": None,
         "dest": channel.dest_fingerprint,
         "sent_at": None,
         "last_sent_at": None,
@@ -3156,7 +3166,9 @@ async def _execute_approved(config, sm, recovery_engine, channel, diagnosis) -> 
 
 async def _deny_gate(sm, channel, decision, snapshot) -> None:
     """DENY holds for this outage: no question until every signal is alive
-    again, or one fails that was not failing when the owner said no (S8)."""
+    again, or one fails that neither the question nor the Deny tick showed
+    failing (S8: a flapping signal the owner was told about does not re-ask,
+    so the hold covers the question's signals and this tick's)."""
     gate = sm.state.open_gate
     sm.state.denied_incident = sm.state.first_failure_at
     sm.state.denied_signals = sorted(

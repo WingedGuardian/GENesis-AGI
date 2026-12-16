@@ -642,6 +642,21 @@ class TestTelegramNonceGates:
         assert buttons == ["guardian:APPROVE:0123456789ab", "guardian:DENY:0123456789ab"]
         assert all(len(b.encode()) <= 64 for b in buttons)
 
+    async def test_c4951179932_send_gate_keeps_the_numeric_chat_id_of_an_at_name_chat(
+        self,
+    ) -> None:
+        """An @name chat has no numeric id in the config; the send's own
+        response names it, and the gate keeps it for matching relayed taps."""
+        channel = TelegramAlertChannel(bot_token="123:abc", chat_id="@example_chat")
+        reply = {"ok": True, "result": {"message_id": 5, "chat": {"id": -1001234567890}}}
+        with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(reply)):
+            assert await channel.send_gate("<b>Gate</b>", nonce="0123456789ab") == 5
+        assert channel.last_gate_chat_id == -1001234567890
+        # A failed send names no chat, so a stale id is never carried forward.
+        with patch.object(urllib.request, "urlopen", side_effect=OSError("down")):
+            assert await channel.send_gate("<b>Gate</b>", nonce="0123456789ab") is None
+        assert channel.last_gate_chat_id is None
+
     def test_one_read_returns_every_gate_tap_and_reply_in_the_chat(self, channel) -> None:
         captured: dict = {}
         updates = [
