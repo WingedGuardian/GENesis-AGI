@@ -750,6 +750,10 @@ def _local_health_frontend(args, argv, transport_kwargs):
             or args.external_client is not None):
         return None
     try:
+        from genesis.caller_context import caller_context_from_env
+
+        if caller_context_from_env().profile:
+            return None
         from genesis.mcp.shared_settings import load_health_read_settings
 
         root = Path(__file__).resolve().parents[1]
@@ -757,7 +761,6 @@ def _local_health_frontend(args, argv, transport_kwargs):
         settings = load_health_read_settings(root, dict(os.environ), stdio)
         if settings is None:
             return None
-        from genesis.caller_context import caller_context_from_env
         from genesis.caller_credentials import forwarder_headers
         from genesis.mcp.shared_http import require_qualified_stack
         from genesis.mcp.shared_runner import require_source_checkout

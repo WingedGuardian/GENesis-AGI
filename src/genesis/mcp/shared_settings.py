@@ -93,8 +93,7 @@ def load_shared_settings(root, service, env):
 def load_health_read_settings(root, env, stdio, *, ready=None):
     """Re-decide an ordinary health spawn; no inherited handoff state or ABI."""
     root = Path(root)
-    if (env.get("GENESIS_CALLER_PROFILE")
-            or list(stdio[1:]) != [str(root / "scripts/genesis_mcp_server.py"), "--server", "health"]):
+    if list(stdio[1:]) != [str(root / "scripts/genesis_mcp_server.py"), "--server", "health"]:
         return None
     try:
         with _rollout_program(root) as module:
