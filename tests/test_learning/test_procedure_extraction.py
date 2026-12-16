@@ -680,6 +680,195 @@ class TestBuildActionSpineEdgeCases:
         assert tool_entries[0]["failure_class"] is None
         assert score_struggle(spine) == 0.0
 
+    def test_unflagged_child_status_lookup_with_error_data_leaves_struggle_score_unchanged(self):
+        """A successful MCP direct_session_status call with omitted is_error
+        returning a child's error field as data must leave the struggle score
+        unchanged (>=3 tool calls so score_struggle is active), while a real
+        MCP failure envelope still counts and raises the score."""
+        from genesis.learning.procedural.struggle_detector import (
+            build_action_spine,
+            score_struggle,
+        )
+
+        child_status_payload = json.dumps({
+            "session_id": "child-1",
+            "status": "failed",
+            "tools_summary": {"Bash": 2},
+            "stream_lines_dropped": 0,
+            "error": "child process exited 1",
+            "duration_s": 12.4,
+            "caller_context": None,
+        })
+        path = self._write_jsonl([
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {
+                        "type": "tool_use",
+                        "name": "mcp__genesis__direct_session_status",
+                        "input": {"session_id": "child-1"},
+                        "id": "ds1",
+                    },
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "ds1",
+                        "content": child_status_payload,
+                    },
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Read", "input": {"file_path": "/a.py"}, "id": "r1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "r1", "content": "ok"},
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "echo ok"}, "id": "b1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "b1", "content": "ok"},
+                ]},
+            },
+        ])
+        spine = build_action_spine(path)
+        tool_entries = [e for e in spine if e["type"] == "tool"]
+        assert len(tool_entries) == 3
+        assert tool_entries[0]["outcome"] == "ok"
+        assert tool_entries[0]["failure_class"] is None
+        assert score_struggle(spine) == 0.0
+
+        mcp_fail_path = self._write_jsonl([
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {
+                        "type": "tool_use",
+                        "name": "mcp__genesis__web_fetch",
+                        "input": {"url": "https://example.invalid"},
+                        "id": "m1",
+                    },
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "m1",
+                        "content": '{"error":"Invalid domain"}',
+                    },
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Read", "input": {"file_path": "/a.py"}, "id": "r2"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "r2", "content": "ok"},
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "echo ok"}, "id": "b2"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "b2", "content": "ok"},
+                ]},
+            },
+        ])
+        fail_spine = build_action_spine(mcp_fail_path)
+        fail_entries = [e for e in fail_spine if e["type"] == "tool"]
+        assert len(fail_entries) == 3
+        assert fail_entries[0]["outcome"] == "error"
+        assert fail_entries[0]["failure_class"] == "mcp_error"
+        assert score_struggle(fail_spine) > 0.0
+
+    def test_unflagged_file_read_with_json_error_field_leaves_struggle_score_unchanged(self):
+        """A successful Read returning JSON with a top-level error field and
+        omitted is_error must stay ok and leave the struggle score unchanged."""
+        from genesis.learning.procedural.struggle_detector import (
+            build_action_spine,
+            score_struggle,
+        )
+
+        path = self._write_jsonl([
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Read",
+                        "input": {"file_path": "/fixtures/sample_error.json"},
+                        "id": "r_err",
+                    },
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "r_err",
+                        "content": '{"error":"example failure fixture"}',
+                    },
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "echo ok"}, "id": "b1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "b1", "content": "ok"},
+                ]},
+            },
+            {
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Grep", "input": {"pattern": "ok"}, "id": "g1"},
+                ]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "g1", "content": "match"},
+                ]},
+            },
+        ])
+        spine = build_action_spine(path)
+        tool_entries = [e for e in spine if e["type"] == "tool"]
+        assert len(tool_entries) == 3
+        assert tool_entries[0]["outcome"] == "ok"
+        assert tool_entries[0]["failure_class"] is None
+        assert score_struggle(spine) == 0.0
+
 
 class TestJudgeResponseParsingEdgeCases:
     """Additional Judge parsing tests (from testing specialist)."""

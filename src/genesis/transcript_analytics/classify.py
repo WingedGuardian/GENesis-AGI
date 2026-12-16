@@ -13,9 +13,11 @@ does not mean success (plan §14):
   whose ``error`` is a string (2 measured results, 2026-10-04, carried
   ``is_error: false`` and such a body); otherwise never a failure.
 * unflagged (``None``): only STRONG, start-anchored patterns that a
-  successful result does not produce, plus explicit denial kinds. A generic
-  ``Error``/``Exit code``/``Traceback`` prefix is NOT enough here: a successful
-  Read of a log file can start that way.
+  successful result does not produce, explicit denial kinds, and MCP (or
+  unknown-origin) minimal/JSON-RPC failure envelopes. Non-MCP tools and status
+  payloads with extra data keys stay successes. A generic ``Error``/``Exit
+  code``/``Traceback`` prefix is NOT enough here: a successful Read of a log
+  file can start that way.
 """
 
 from __future__ import annotations
@@ -172,18 +174,24 @@ def _hook_script(command: str) -> str:
 
 
 _FAILURE_ENVELOPE_OPTIONAL_KEYS = frozenset({"ok", "code", "message"})
+_JSONRPC_ENVELOPE_OPTIONAL_KEYS = frozenset({"jsonrpc", "id"})
 
 
-def _is_error_value(value) -> bool:
-    """A nonempty string error, or a JSON-RPC error object (integer ``code``, string ``message``)."""
-    if isinstance(value, str):
-        return bool(value.strip())
+def _is_jsonrpc_error_object(value: object) -> bool:
+    """A JSON-RPC error object: integer (non-bool) ``code`` and string ``message``."""
     return (
         isinstance(value, dict)
         and isinstance(value.get("code"), int)
         and not isinstance(value.get("code"), bool)
         and isinstance(value.get("message"), str)
     )
+
+
+def _is_error_value(value) -> bool:
+    """A nonempty string error, or a JSON-RPC error object (integer ``code``, string ``message``)."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    return _is_jsonrpc_error_object(value)
 
 
 def _is_failure_envelope(obj: object) -> bool:
@@ -197,6 +205,18 @@ def _is_failure_envelope(obj: object) -> bool:
     if not extra_keys.issubset(_FAILURE_ENVELOPE_OPTIONAL_KEYS):
         return False
     return not ("ok" in obj and obj["ok"] is not False)
+
+
+def _is_jsonrpc_failure_envelope(obj: object) -> bool:
+    """A JSON-RPC error envelope: JSON-RPC ``error`` object plus at most ``jsonrpc`` (2.0) and ``id``."""
+    if not isinstance(obj, dict):
+        return False
+    if not _is_jsonrpc_error_object(obj.get("error")):
+        return False
+    extra_keys = set(obj.keys()) - {"error"}
+    if not extra_keys.issubset(_JSONRPC_ENVELOPE_OPTIONAL_KEYS):
+        return False
+    return "jsonrpc" not in obj or obj["jsonrpc"] == "2.0"
 
 
 def _is_non_mcp_tool(tool_name: str | None) -> bool:
@@ -255,9 +275,14 @@ def classify(
         if not _is_non_mcp_tool(tool_name) and _is_failure_envelope(error_object):
             return "mcp_error", "text"
         return None, None
-    if structural_error:
+    # Absent flag: strong evidence only. Apply the same tool-origin and
+    # failure-envelope checks as explicit False (plus JSON-RPC envelopes) so
+    # successful status lookups carrying a child's error or non-MCP file reads
+    # containing an "error" key stay successes.
+    if not _is_non_mcp_tool(tool_name) and (
+        _is_failure_envelope(error_object) or _is_jsonrpc_failure_envelope(error_object)
+    ):
         return "mcp_error", "text"
-    # Absent flag: strong evidence only.
     if is_hook:
         return "hook_block", "text"
     if denial_kind:

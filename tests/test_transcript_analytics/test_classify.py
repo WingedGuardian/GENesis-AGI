@@ -147,13 +147,21 @@ def test_explicit_false_with_json_error_object_is_still_a_failure():
     ) == ("mcp_error", "text")
 
 
+@pytest.mark.parametrize("flag", [False, None])
 @pytest.mark.parametrize("tool_name", ["Bash", "Read", "Edit", "Grep"])
-def test_explicit_false_non_mcp_tool_error_shaped_stdout_stays_success(tool_name):
-    # A successful Bash/Read call that prints error-shaped JSON fixture data is
-    # not an MCP failure envelope and must stay unclassified when is_error=False.
+def test_non_mcp_tool_error_shaped_stdout_stays_success(tool_name, flag):
+    # A successful Bash/Read call that returns error-shaped JSON fixture data is
+    # not an MCP failure envelope and must stay unclassified for both explicit
+    # False and omitted is_error.
     assert classify(
         '{"error":"example failure fixture"}',
-        is_error=False,
+        is_error=flag,
+        denial_kind=None,
+        tool_name=tool_name,
+    ) == (None, None)
+    assert classify(
+        '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}',
+        is_error=flag,
         denial_kind=None,
         tool_name=tool_name,
     ) == (None, None)
@@ -172,22 +180,30 @@ def test_empty_json_error_is_not_an_error(text, flag):
     assert classify(text, is_error=flag, denial_kind=None) == (None, None)
 
 
-def test_explicit_false_status_payload_with_error_field_stays_success():
+@pytest.mark.parametrize("flag", [False, None])
+def test_status_payload_with_error_field_stays_success(flag):
     # direct_session_status returns a successful lookup of a failed child session
     # with an "error" data field alongside status/output keys.
     payload = (
-        '{"session_id":"child-1","status":"failed","output":"partial",'
-        '"error":"child process exited 1"}'
+        '{"session_id":"child-1","status":"failed","tools_summary":{},'
+        '"stream_lines_dropped":0,"error":"child process exited 1","duration_s":4.2}'
     )
-    assert classify(payload, is_error=False, denial_kind=None) == (None, None)
-    assert classify('{"ok":true,"error":"child failed"}', is_error=False, denial_kind=None) == (
+    assert classify(payload, is_error=flag, denial_kind=None) == (None, None)
+    assert classify(
+        payload,
+        is_error=flag,
+        denial_kind=None,
+        tool_name="mcp__genesis__direct_session_status",
+    ) == (None, None)
+    assert classify('{"ok":true,"error":"child failed"}', is_error=flag, denial_kind=None) == (
         None,
         None,
     )
     assert classify(
         '{"ok":false,"error":"Invalid domain","code":400,"message":"bad input"}',
-        is_error=False,
+        is_error=flag,
         denial_kind=None,
+        tool_name="mcp__genesis__web_fetch",
     ) == ("mcp_error", "text")
 
 

@@ -57,13 +57,13 @@ def test_structural_error_respects_explicit_success(raw, flag):
     [
         (True, ("mcp_error", "flag")),
         (False, (None, None)),
-        (None, ("mcp_error", "text")),
+        (None, (None, None)),
     ],
 )
-def test_extra_key_json_error_stays_success_under_explicit_false(flag, expected):
-    # Status payloads with extra data keys (e.g. direct_session_status) keep an
-    # explicit is_error=False as a success, while flagged or unflagged results
-    # still classify as mcp_error.
+def test_extra_key_json_error_stays_success_without_true_flag(flag, expected):
+    # Status payloads with extra data keys (e.g. direct_session_status) stay
+    # successes when is_error is False or omitted, while flagged results still
+    # classify as mcp_error.
     assert classify('{"other":1,"error":"bad"}', is_error=flag, denial_kind=None) == expected
 
 
