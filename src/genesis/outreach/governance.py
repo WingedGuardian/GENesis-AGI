@@ -48,6 +48,13 @@ _DEDUP_WINDOWS: dict[str, int] = {
     # Volume is bounded by the per-cycle question cap + the ego's own judgment.
     "ego_question": 0,
     "cli_approval": 0,  # Never dedup — every approval request must be delivered
+    # A blocked task's owner card (autonomy/task_unblock.py). The topic is fixed
+    # per task, so any window would drop the 4 h reminder or the card for a
+    # later block of the same task. The card's own row (delivery_id,
+    # last_sent_at) is what limits re-sends. The 4 h reminder goes out as
+    # blocked_task_reminder, a type off the voice allowlist (never spoken).
+    "task_unblock": 0,
+    "blocked_task_reminder": 0,
     # Provisioning approvals + outcomes — same "must always deliver" class as
     # cli_approval (#143). A synchronous, user-initiated grow approval that
     # times out UNANSWERED still leaves a delivered_at row; at the 24h default

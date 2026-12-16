@@ -96,6 +96,34 @@ async def create(
     return id
 
 
+async def _chain_hashes(
+    db: aiosqlite.Connection,
+    *,
+    action_type: str,
+    action_class: str,
+    description: str,
+    context: str | None,
+) -> tuple[str, str | None, str]:
+    """``(content_hash, previous_hash, chain_hash)`` for a new chained row."""
+    from genesis.ego.integrity import canonical_json, chained_hash, content_hash
+
+    c_hash = content_hash(canonical_json({
+        "action_type": action_type,
+        "action_class": action_class,
+        "description": description,
+        "context": context or "",
+    }))
+
+    cursor = await db.execute(
+        "SELECT chain_hash FROM approval_requests "
+        "WHERE chain_hash IS NOT NULL "
+        "ORDER BY created_at DESC, id DESC LIMIT 1"
+    )
+    row = await cursor.fetchone()
+    prev_chain = row[0] if row else None
+    return c_hash, prev_chain, chained_hash(c_hash, prev_chain)
+
+
 async def create_chained(
     db: aiosqlite.Connection,
     *,
@@ -115,24 +143,10 @@ async def create_chained(
     and detectable: two records sharing the same previous_hash indicates
     a fork (concurrent write), not tampering. verify_chain() catches it.
     """
-    from genesis.ego.integrity import canonical_json, chained_hash, content_hash
-
-    c_hash = content_hash(canonical_json({
-        "action_type": action_type,
-        "action_class": action_class,
-        "description": description,
-        "context": context or "",
-    }))
-
-    cursor = await db.execute(
-        "SELECT chain_hash FROM approval_requests "
-        "WHERE chain_hash IS NOT NULL "
-        "ORDER BY created_at DESC, id DESC LIMIT 1"
+    c_hash, prev_chain, chain = await _chain_hashes(
+        db, action_type=action_type, action_class=action_class,
+        description=description, context=context,
     )
-    row = await cursor.fetchone()
-    prev_chain = row[0] if row else None
-
-    chain = chained_hash(c_hash, prev_chain)
 
     await db.execute(
         """INSERT INTO approval_requests
@@ -147,6 +161,66 @@ async def create_chained(
     )
     await db.commit()
     return id
+
+
+async def create_chained_unless_pending_block(
+    db: aiosqlite.Connection,
+    *,
+    id: str,
+    action_type: str,
+    action_class: str,
+    description: str,
+    context: str,
+    task_id: str,
+    blocked_at: str,
+    created_at: str,
+) -> bool:
+    """Insert a pending, never-expiring chained row unless one is already
+    pending for this block (``$.task_id`` + ``$.blocked_at``).
+
+    The check and the insert are ONE statement, so two producers racing on
+    the same block (the engine's inline send and the dispatcher's scan) make
+    one row, never two. True iff this call inserted.
+    """
+    c_hash, prev_chain, chain = await _chain_hashes(
+        db, action_type=action_type, action_class=action_class,
+        description=description, context=context,
+    )
+    cursor = await db.execute(
+        """INSERT INTO approval_requests
+           (id, action_type, action_class, description, context,
+            status, timeout_at, created_at,
+            content_hash, previous_hash, chain_hash)
+           SELECT ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM approval_requests
+                 WHERE status = 'pending'
+                   AND action_type = ?
+                   AND (CASE WHEN json_valid(context)
+                             THEN json_extract(context, '$.task_id') END) = ?
+                   AND (CASE WHEN json_valid(context)
+                             THEN json_extract(context, '$.blocked_at') END) = ?
+            )""",
+        (id, action_type, action_class, description, context, created_at,
+         c_hash, prev_chain, chain, action_type, task_id, blocked_at),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def list_for_task(
+    db: aiosqlite.Connection, *, task_id: str, action_type: str,
+) -> list[dict]:
+    """Every row of *action_type* for *task_id* (``$.task_id``), newest first."""
+    cursor = await db.execute(
+        """SELECT * FROM approval_requests
+           WHERE action_type = ?
+             AND (CASE WHEN json_valid(context)
+                       THEN json_extract(context, '$.task_id') END) = ?
+           ORDER BY created_at DESC, id DESC""",
+        (action_type, task_id),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
 
 
 async def get_by_id(db: aiosqlite.Connection, id: str) -> dict | None:
