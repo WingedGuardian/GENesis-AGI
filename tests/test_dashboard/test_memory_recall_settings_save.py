@@ -205,3 +205,23 @@ def test_the_snapshot_itself_is_never_written(env):
     resp = env["client"].put("/api/genesis/settings/memory_recall", json=body)
     assert resp.status_code == 200, resp.get_json()
     assert "__shown" not in _overlay(env)
+
+
+def test_graphstore_changed_keys_diffs_nested_blocks_key_by_key():
+    """`_changed_keys` also serves `graphstore`: editing one key inside a
+    nested block forwards only that changed leaf rather than the whole block."""
+    from genesis.dashboard.routes.settings import _changed_keys
+
+    shown = {
+        "enabled": True,
+        "mode": "falkordb",
+        "falkordb": {"socket": "/run/falkordb.sock", "timeout_ms": 500},
+    }
+    submitted = {
+        "enabled": True,
+        "mode": "falkordb",
+        "falkordb": {"socket": "/run/falkordb.sock", "timeout_ms": 1000},
+    }
+    assert _changed_keys("graphstore.yaml", submitted, shown=shown) == {
+        "falkordb": {"timeout_ms": 1000}
+    }
