@@ -4687,7 +4687,7 @@ class TestReportRendersGateDetail:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(
@@ -5735,7 +5735,7 @@ class TestPerLaneThreshold:
 
         monkeypatch.setattr(guard_module, "_pr_changed_files_uncached", _fake)
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda *a, **k: "b" * 40)
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda *a, **k: "b" * 40)
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda *a, **k: ("b" * 40, None))
 
         # The pin-receipt gate's read, before any head is known.
         assert guard_module._pr_changed_files("100") == ["src/old.py"]
@@ -6395,7 +6395,7 @@ class TestUncountedFindingsReachTheRow:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(

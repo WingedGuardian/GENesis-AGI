@@ -30,6 +30,12 @@ class Archive:
         return root.with_name(root.name + "-continuation")
 
 
+def record(plan, report, exit_code):
+    """The saved `screen-report --record` result that `read` accepts as its report reference."""
+    return {"plan_sha256": digest(plan), "source_commit": plan["source"]["source_commit"],
+            "exit_code": exit_code, "report": report}
+
+
 def _freeze(stack, references):
     return {name: stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
             for name, ref in references.items()}

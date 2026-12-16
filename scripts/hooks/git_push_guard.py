@@ -404,6 +404,7 @@ try:
         push_arg_stream,
         split_segments,
         trailing_sigil_ids,
+        trailing_sigil_value,
         unresolved_verb_programs,
     )
 except Exception as _exc:  # noqa: BLE001 — exit 1 is NON-blocking; see degraded_exit.
@@ -2050,6 +2051,21 @@ _CLEAN_PATTERNS = [
     re.compile(r"^Pre-Landing Review:\s*No issues found", re.IGNORECASE | re.MULTILINE),
     re.compile(r"VERDICT:\s*PASS", re.IGNORECASE),
 ]
+
+# The OVERALL verdicts among _CLEAN_PATTERNS: the only lines that make an owner's
+# scheduled scan clean. The `PII/Secrets/Wording: CLEAN` line is a verdict on ONE pass
+# of the scan, and the scan writes it beside its structural pass in the same body; read
+# as a whole-scan verdict, it cleared that body's own `### ERROR` (#2489: 16 of 587 scan
+# markers, measured 2026-12-14). Picked from the shared list, so the two cannot drift;
+# the bot finding scanner keeps the full list.
+_SCHEDULED_OVERALL_CLEAN = [
+    _pat
+    for _pat in _CLEAN_PATTERNS
+    if _pat.pattern.lstrip("^").startswith(("VERDICT", "Pre-Landing"))
+]
+# A scan that requests changes may say so in words. It refuses even beside an overall
+# clean verdict: a body carrying both contradicts itself, and that fails closed.
+_SCHEDULED_REFUSED_VERDICT = re.compile(r"VERDICT:\s*CHANGES\s+REQUESTED\b", re.IGNORECASE)
 
 
 def _enforced_logins_or_block() -> tuple[dict[str, frozenset[str]], str]:
@@ -6132,13 +6148,16 @@ def _pr_base_sha(pr_num: str, repo: str | None = None) -> str | None:
 
 
 def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY review record ``{login, type, commit_id, state, has_body, body}`` on the PR,
-    oldest-first, or
-    None on any API/parse error. The one implementation behind both the Codex reader
+    """EVERY review record ``{login, type, commit_id, state, has_body, submitted_at,
+    body}`` on the PR, oldest-first, or
+    None on any API/parse error. ``submitted_at`` is GitHub's time as an aware
+    datetime (``_github_time``), or None when the record carries none or it does not
+    parse; after a base change a review counts only when it was submitted late
+    enough (``_base_change_ready_at``), and a review with no time never does. The one implementation behind both the Codex reader
     below and the substitute-review lookup, so they parse GitHub's answer the same
     way. It is NOT one fetch: the substitute path calls it again after the Codex
     check, which costs a second read on that path only. Same seam as before: ``_TEST_GH_CODEX_REVIEWS`` (one JSON object
-    per line, ``{login, commit_id[, state][, type][, body]}``; missing ``state`` =
+    per line, ``{login, commit_id[, state][, type][, submitted_at][, body]}``; missing ``state`` =
     active; missing ``type`` reads as a Bot exactly when the login carries the
     ``[bot]`` suffix, which a human login cannot; ``body`` is kept only when the
     line carries the key, so a record without one is never read as blank)."""
@@ -6153,7 +6172,8 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, type: .user.type, commit_id: .commit_id, "
-                    "state: .state, has_body: (((.body // \"\") | length) > 0), body: .body}",
+                    "state: .state, has_body: (((.body // \"\") | length) > 0), "
+                    "submitted_at: .submitted_at, body: .body}",
                 ],
                 capture_output=True,
                 text=True,
@@ -6197,6 +6217,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                 # Codex reader keeps its exact behaviour; only the substitute
                 # lookup consults it.
                 "has_body": bool(obj.get("has_body", True)),
+                "submitted_at": _github_time(obj.get("submitted_at")),
             }
         )
         if "body" in obj:
@@ -6205,7 +6226,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
 
 
 def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY Codex review record ``{commit_id, state, reply_wrapper}`` on the PR, oldest-first,
+    """EVERY Codex review record ``{commit_id, state, reply_wrapper, submitted_at}`` on the PR, oldest-first,
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
@@ -6237,37 +6258,58 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
             "commit_id": r["commit_id"],
             "state": r["state"],
             "reply_wrapper": "body" in r and is_reply_wrapper(r["state"], r["body"], None),
+            "submitted_at": r["submitted_at"],
         }
         for r in records
         if r["login"] == primary
     ]
 
 
-def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] | None:
-    """NON-DISMISSED Codex review commit oids, oldest-first, or None on error.
+def _counted_codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
+    """Codex review records that vouch for a commit, oldest-first, or None on error.
 
-    Freshness identity — a dismissed review vouches for no commit, so the #1366
+    The ONE freshness filter: a dismissed review vouches for no commit, so the #1366
     reviewed-head gate must not treat its sha as reviewed. Neither does a
-    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND COUNTING
-    (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s, not
-    this function's. Consumer: ``_latest_codex_reviewed_sha`` (last entry).
+    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND
+    COUNTING (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s,
+    not this function's.
     """
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         return None
     return [
-        r["commit_id"]
+        r
         for r in reviews
         if r["state"] != "DISMISSED" and not r["reply_wrapper"] and r["commit_id"]
     ]
 
 
+def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] | None:
+    """NON-DISMISSED, non-wrapper Codex review commit oids, oldest-first, or None on
+    error. See ``_counted_codex_reviews`` for the filter."""
+    counted = _counted_codex_reviews(pr_num, repo=repo)
+    return None if counted is None else [r["commit_id"] for r in counted]
+
+
+def _latest_codex_review(
+    pr_num: str, repo: str | None = None
+) -> tuple[str, _dt.datetime | None] | None:
+    """``(commit_id, submitted_at)`` of Codex's MOST RECENT counted review (see
+    ``_counted_codex_reviews``), or None when there is none or the read fails.
+    ``submitted_at`` is None when GitHub gave no readable time. The freshness gate
+    reads this ONCE and takes both the reviewed commit and its time from it."""
+    counted = _counted_codex_reviews(pr_num, repo=repo)
+    if not counted:
+        return None
+    return counted[-1]["commit_id"], counted[-1].get("submitted_at")
+
+
 def _latest_codex_reviewed_sha(pr_num: str, repo: str | None = None) -> str | None:
     """The FULL commit oid of Codex's MOST RECENT review, or None if Codex has
-    posted no review (or on any API/parse error). See
-    ``_codex_review_commit_ids`` for the query/identity model."""
-    ids = _codex_review_commit_ids(pr_num, repo=repo)
-    return ids[-1] if ids else None
+    posted no review (or on any API/parse error). Delegates to
+    ``_latest_codex_review``."""
+    latest = _latest_codex_review(pr_num, repo=repo)
+    return latest[0] if latest else None
 
 
 # Value-taking flags whose SEPARATED value must not be read as the positional
@@ -8561,6 +8603,91 @@ def _github_time(value: object) -> _dt.datetime | None:
     return when if when.tzinfo is not None else None
 
 
+#: The base-change timeline alone, each change with its time, read when a Codex
+#: review object (or a substitute review) is about to be accepted. Narrow on
+#: purpose: ``_CODEX_SIGNAL_QUERY`` also reads every comment and its edit
+#: history, and fails on more than 100 comments, so reusing it would tie every
+#: review-object pass to comment state that has nothing to do with the base.
+_BASE_CHANGES_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
+    "name: $name) { pullRequest(number: $number) { timelineItems(itemTypes: "
+    "[BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on "
+    "BaseRefChangedEvent { createdAt } } } } } }"
+)
+
+#: What ``_base_change_ready_at`` returns when the base-change history could not be
+#: read in full. Callers that were about to accept a review refuse on it.
+_BASE_CHANGES_UNREADABLE = "unreadable"
+
+#: Readable answers of ``_base_change_ready_at``, per (PR, repo, test seam), for the
+#: rest of the process: the freshness gate, the substitute lookup and the report all
+#: ask the same question. A failed read is not kept, so a later caller retries it.
+_BASE_CHANGE_CACHE: dict[tuple[str, str | None, str | None], _dt.datetime | None] = {}
+
+
+def _base_change_ready_at(
+    pr_num: str, repo: str | None = None
+) -> _dt.datetime | None | str:
+    """When a review of PR ``pr_num`` must have been posted to describe its current base.
+
+    The newest base change's time plus ``_CODEX_BASE_CHANGE_COOLDOWN``, or None when
+    the base never changed. ``_BASE_CHANGES_UNREADABLE`` when the read fails, its JSON
+    does not parse, ``filteredCount`` is not an int or differs from the nodes returned
+    (more than one page, or the two readings disagree), or any ``createdAt`` is not a
+    GitHub time. A review object names a commit, not the base it was computed against
+    (``_check_base_is_default``), so after a retarget only a review posted once every
+    review of the old base has finished can vouch for the diff as it now stands.
+    Test seam: ``_TEST_GH_BASE_CHANGES`` (the raw GraphQL response).
+    """
+    seam = os.environ.get("_TEST_GH_BASE_CHANGES")
+    key = (pr_num, repo, seam)
+    if key in _BASE_CHANGE_CACHE:
+        return _BASE_CHANGE_CACHE[key]
+    raw = seam
+    if raw is None:
+        owner, _, name = (repo or "{owner}/{repo}").partition("/")
+        name_flag = "-f" if repo else "-F"
+        try:
+            result = subprocess.run(
+                [
+                    "gh", "api", "graphql",
+                    "-f", f"query={_BASE_CHANGES_QUERY}",
+                    name_flag, f"owner={owner}",
+                    name_flag, f"name={name}",
+                    "-F", f"number={pr_num}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_gh_timeout(8),
+            )
+            if result.returncode != 0:
+                return _BASE_CHANGES_UNREADABLE
+            raw = result.stdout
+        except Exception:
+            return _BASE_CHANGES_UNREADABLE
+    try:
+        payload = json.loads(raw or "")
+        if payload.get("errors"):
+            return _BASE_CHANGES_UNREADABLE
+        based = payload["data"]["repository"]["pullRequest"]["timelineItems"]
+        count, nodes = based["filteredCount"], based["nodes"]
+        if type(count) is not int or not isinstance(nodes, list) or count != len(nodes):
+            return _BASE_CHANGES_UNREADABLE
+        times = [_github_time(n.get("createdAt")) for n in nodes]
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return _BASE_CHANGES_UNREADABLE
+    if any(t is None for t in times):
+        return _BASE_CHANGES_UNREADABLE
+    ready_at = max(times) + _CODEX_BASE_CHANGE_COOLDOWN if times else None
+    _BASE_CHANGE_CACHE[key] = ready_at
+    return ready_at
+
+
+def _utc_label(when: _dt.datetime) -> str:
+    """``when`` as the gate's messages print a time: ``YYYY-MM-DD HH:MM:SS UTC``."""
+    return when.astimezone(_dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 # ── Hook-surface merge teeth (2026-08-23, user decision) ─────────────────────
 # The ENFORCEMENT-HOOK surface is the code the merge/push/commit gates themselves
 # run on: an unreviewed change here disarms every other gate, so it gets stricter
@@ -9029,6 +9156,251 @@ def _override_evidence_dir() -> str:
     return os.environ.get("GENESIS_OVERRIDE_REVIEW_EVIDENCE_DIR") or os.path.expanduser(
         "~/.genesis/override_review_evidence"
     )
+
+
+# ── `# cli-review=<file>`: a CLI reviewer stands in for Codex (#5028) ──
+# The owner says yes in conversation to one CLI review (a model run outside
+# GitHub), the session writes its report to the evidence directory under the
+# name this gate computes, and the sigil names that file. Like the hook-surface
+# evidence above it is an anti-autopilot floor, not tamper-proof: the session
+# writes the file. What it adds is a fixed shape the gate checks, a head binding,
+# and a reviewer the override log and the merge receipt name.
+
+#: The sigil's value: a file name in the evidence directory, never a path.
+_CLI_REVIEW_VALUE_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}"
+_CLI_REVIEW_MIN_BYTES = 200
+_CLI_REVIEW_MAX_BYTES = 65536
+#: The required lines, each whole-line and present exactly once.
+_CLI_REVIEW_LINES = {
+    "Head": re.compile(r"Head: ([0-9a-f]{40})"),
+    "Reviewer": re.compile(r"Reviewer: ([A-Za-z0-9][A-Za-z0-9 ._-]{0,63})"),
+    "Scope": re.compile(r"Scope: full diff ([0-9a-f]{12})\.\.([0-9a-f]{12})"),
+    "VERDICT": re.compile(r"VERDICT: (MERGE-SAFE|no P1/P2)"),
+}
+#: Any line that starts like one of them counts toward "exactly once", so a
+# second, contrary line (`VERDICT: NOT MERGE-SAFE`) is caught, not skipped.
+_CLI_REVIEW_KEY_RE = re.compile(r"\s*(head|reviewer|scope|verdict)\s*:", re.IGNORECASE)
+#: Unicode IGNORECASE also matches look-alike keys (`REVİEWER:`, `ſcope:`, `VERDİCT:`)
+# that no ASCII name lowers to. Such a line is refused, never ignored: ignored, a
+# second `VERDİCT:` line would slip past the verdict count too (#5676 round 2).
+_CLI_REVIEW_CANON = {k.lower(): k for k in _CLI_REVIEW_LINES}
+#: The verdict is the one line whose duplicate matters, and a contrary one can be
+# spelled in more ways than any prefix list covers (`**Final verdict:**`, `1. VERDICT`,
+# `VERDICTS:`, `final_verdict:`, full-width letters, a format character such as a
+# zero-width space inside the word). So the text is normalized (NFKD, format
+# characters and combining marks dropped, casefolded) and the bare substring
+# "verdict" may occur once: on the required line. Look-alike letters from other
+# scripts, other filler characters inside the word, and a contrary conclusion that
+# never says "verdict", are not caught: the file is session-written, an anti-autopilot floor, not proof.
+# A duplicate Head, Reviewer or Scope needs no such rule, because the counted one
+# must still name the live head.
+def _cli_review_verdict_mentions(text: str) -> int:
+    # NFKD splits `İ` into `I` plus a combining dot; dropping marks (Mn) with the
+    # format characters and folding the dotless `ı` makes `VERDİCT` and `verdıct`
+    # count too, wherever they sit on a line (#5676 round 2).
+    norm = unicodedata.normalize("NFKD", text)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return norm.casefold().replace("ı", "i").count("verdict")
+
+
+def _cli_review_file_name(pr_num: str, head: str, repo: str | None) -> str:
+    """The evidence file `# cli-review=` must name: ``<repo>__<pr>__<head40>.txt``,
+    with the repo slug the hook-surface evidence uses."""
+    repo_slug = (_normalize_repo(repo) or "local").replace("/", "_")
+    return f"{repo_slug}__{pr_num}__{head}.txt"
+
+
+def _cli_review_slug(reviewer: str) -> str:
+    """The reviewer as a lowercase token for the log and the receipt (may be "")."""
+    return re.sub(r"[^a-z0-9]+", "-", reviewer.lower()).strip("-")[:32].strip("-")
+
+
+def _cli_review_schema(head: str) -> str:
+    return (
+        f"  Head: {head}\n"
+        f"  Reviewer: <name: letters, digits, space, '.', '_', '-'>\n"
+        f"  Scope: full diff <base12>..{head[:12]}   (base12: where the branch "
+        f"starts, never one of the PR's own commits)\n"
+        f"  VERDICT: MERGE-SAFE   (or: VERDICT: no P1/P2)\n"
+        f"Each line once, at the start of its line; 200 to 65536 bytes of UTF-8; a "
+        f"regular file you own, not a symlink."
+    )
+
+
+def _cli_review_evidence(
+    pr_num: str, head: str, repo: str | None = None
+) -> tuple[dict | None, str]:
+    """``(evidence, "")`` when the head's CLI-review file is valid, else
+    ``(None, the first failing check)``.
+
+    The file is opened ONCE, without following a symlink, and the bytes that
+    were checked are the bytes hashed for the receipt. The PR's commit list is
+    read last, only for a file that passed every local check (one gh call,
+    clamped by `_gh_timeout`; unreadable blocks)."""
+    name = _cli_review_file_name(pr_num, head, repo)
+    path = os.path.join(_override_evidence_dir(), name)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, f"there is no evidence file {name}"
+    except OSError as exc:
+        if os.path.islink(path):
+            return None, f"the evidence file {name} is a symbolic link"
+        return None, f"the evidence file {name} could not be opened ({exc.strerror or exc})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"the evidence file {name} is not a regular file"
+        if st.st_uid != os.getuid():
+            return None, f"the evidence file {name} is not owned by this user"
+        if not _CLI_REVIEW_MIN_BYTES <= st.st_size <= _CLI_REVIEW_MAX_BYTES:
+            return None, (
+                f"the evidence file {name} is {st.st_size} bytes, outside "
+                f"{_CLI_REVIEW_MIN_BYTES} to {_CLI_REVIEW_MAX_BYTES}"
+            )
+        chunks: list[bytes] = []
+        left = st.st_size
+        while left > 0:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    except OSError as exc:
+        return None, f"the evidence file {name} could not be read ({exc.strerror or exc})"
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) != st.st_size:
+        return None, f"the evidence file {name} changed size while it was read"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, f"the evidence file {name} is not UTF-8"
+    found: dict[str, list[str]] = {k: [] for k in _CLI_REVIEW_LINES}
+    for line in text.split("\n"):
+        line = line.rstrip()
+        key = _CLI_REVIEW_KEY_RE.match(line)
+        if key:
+            canon = _CLI_REVIEW_CANON.get(key.group(1).lower())
+            if canon is None:
+                return None, (
+                    f"the evidence file has a header line {key.group(1)!a} spelled with "
+                    f"non-ASCII letters; write the required lines in plain ASCII"
+                )
+            found[canon].append(line)
+    values: dict[str, re.Match] = {}
+    for key, pattern in _CLI_REVIEW_LINES.items():
+        if len(found[key]) != 1:
+            return None, (
+                f"the evidence file has {len(found[key])} '{key}:' lines; exactly one is required"
+            )
+        m = pattern.fullmatch(found[key][0])
+        if m is None:
+            return None, f"the evidence file's '{key}:' line is not in the required form"
+        values[key] = m
+    verdict_words = _cli_review_verdict_mentions(text)
+    if verdict_words != 1:
+        return None, (
+            f"the evidence file mentions a verdict {verdict_words} times; only its one "
+            f"'VERDICT:' line may"
+        )
+    if values["Head"].group(1) != head:
+        return None, f"the evidence file's Head is not the PR's head {head[:12]}"
+    base12, scope_head12 = values["Scope"].groups()
+    if scope_head12 != head[:12]:
+        return None, f"the evidence file's Scope does not end at the head {head[:12]}"
+    reviewer = values["Reviewer"].group(1).rstrip()
+    slug = _cli_review_slug(reviewer)
+    if not slug:
+        return None, "the evidence file's Reviewer has no letter or digit to name it by"
+    commits, why = _pr_commit_list(pr_num, repo)
+    if commits is None:
+        return None, f"could not check the Scope base: {why}"
+    if any(sha.lower().startswith(base12) for sha, _parents in commits):
+        return None, (
+            f"the Scope base {base12} is one of the PR's own commits, so the review "
+            f"did not cover the full diff"
+        )
+    return {
+        "reviewer": reviewer,
+        "slug": slug,
+        "digest": hashlib.sha256(data).hexdigest()[:12],
+    }, ""
+
+
+def _cli_review_stand_in(
+    pr_num: str,
+    head: str,
+    repo: str | None,
+    cli_review: tuple[str | None, bool],
+    msg: str,
+    cli_out: list[dict] | None,
+) -> tuple[bool, str, str | None]:
+    """The `# cli-review=` half of `_check_codex_reviewed_head`, run only when the
+    core blocked and no substitute review stood in."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return True, msg + "\n'# cli-review' could not be evaluated: the PR head read back malformed.", None
+    value, malformed = cli_review
+    name = _cli_review_file_name(pr_num, head, repo)
+    evidence = None
+    if malformed or value is None:
+        why = "the sigil carries no valid file name"
+    elif value != name:
+        why = f"the sigil names {value}, which is not this head's evidence file"
+    else:
+        evidence, why = _cli_review_evidence(pr_num, head, repo=repo)
+    if evidence:
+        if cli_out is not None:
+            cli_out.append({**evidence, "head": head})
+        return False, "", head
+    return (
+        True,
+        msg
+        + (
+            f"\n'# cli-review' did not stand in: {why}. The sigil's value must be the "
+            f"file name {name}, at {os.path.join(_override_evidence_dir(), name)}, "
+            f"which must hold:\n"
+            + _cli_review_schema(head)
+        ),
+        None,
+    )
+
+
+def _cli_review_available_note(pr_num: str, repo: str | None = None) -> str:
+    """The ``--check-pr`` freshness row's note on the current head's CLI-review file:
+    ``""`` when there is none, the reviewer when it is valid, and the first failing
+    check when it is present but unusable, so "could not check" never reads as "no
+    file". The same validator as the merge gate; the reviewer name it prints passed
+    the file's closed grammar, and every reason is composed by the gate. Without
+    ``--repo`` the file is named for the working directory's repo, resolved once here,
+    as the merge arm derives it (#5676 round 2)."""
+    repo = repo or _derive_repo_from_cwd(os.getcwd())
+    if not repo:
+        return " — cli review file not checked: the working directory's repo could not be resolved"
+    head = _pr_head_sha(pr_num, repo=repo)
+    head = (head or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return ""
+    name = _cli_review_file_name(pr_num, head, repo)
+    if not os.path.lexists(os.path.join(_override_evidence_dir(), name)):
+        return ""
+    evidence, why = _cli_review_evidence(pr_num, head, repo=repo)
+    if evidence and _owner_absent():
+        # The merge arm refuses '# cli-review' with no owner present, as it does
+        # '# substitute-review': offering it here would advertise a refused merge.
+        return (
+            f" — cli review file present for {evidence['reviewer']}; only a session "
+            f"the owner is in can merge on it"
+        )
+    if evidence:
+        # The decision in words, never the sigil's syntax (`_OWNER_DECISIONS`): CI
+        # prints this row on every PR.
+        return (
+            f" — cli review file present for {evidence['reviewer']} (merging on it "
+            f"needs the owner's {_OWNER_DECISIONS['cli-review']}; closing-session skill)"
+        )
+    return f" — cli review file not usable: {why}"
 
 
 def _pr_changed_files(pr_num: str, repo: str | None = None) -> list[str] | None:
@@ -9842,6 +10214,123 @@ def _classify_base_advance_delta(
 #: reason instead of re-deriving it from a second read that could disagree.
 _FRESHNESS_PASS: dict[str, str] = {}
 
+#: What ``_FRESHNESS_PASS``' reason gains when a review object passed the
+#: base-change rule, so the report says the review postdates a retarget.
+_AFTER_BASE_CHANGE = ", after base change"
+
+
+def _review_object_base_check(
+    pr_num: str,
+    reviewed: str,
+    submitted_at: _dt.datetime | None,
+    repo: str | None = None,
+) -> tuple[str, str, _dt.datetime | None]:
+    """May Codex's review of ``reviewed``, submitted at ``submitted_at``, be accepted,
+    given the PR's base changes?
+
+    Asked only when a freshness arm is about to accept that review, so a PR the gate
+    blocks anyway costs no extra read. The review and its time come from the
+    caller's one ``_latest_codex_review`` read. Returns ``(verdict, text, ready_at)``:
+
+    - ``("ok", "", None)``: the base never changed; the arm passes exactly as before.
+    - ``("ok", _AFTER_BASE_CHANGE, ready_at)``: it changed, and the review was
+      submitted at or after ``ready_at`` (newest base change plus
+      ``_CODEX_BASE_CHANGE_COOLDOWN``); the text is the pass-reason suffix.
+    - ``("early", <lines>, ready_at)``: it changed, and the review was submitted
+      before ``ready_at`` or carries no time, so it may describe the old base
+      (owner ruling 2026-12-13). The text is two whole lines stating when.
+    - ``("unreadable", <message>, None)``: the base-change history could not be
+      read; the arm refuses (fail closed).
+
+    Every line of the text stays under ``_GATE_TEXT_MAX_CHARS``, so the report never
+    cuts a time or a sha out of the middle of one.
+    """
+    ready_at = _base_change_ready_at(pr_num, repo=repo)
+    if ready_at is not None and not isinstance(ready_at, _dt.datetime):
+        return (
+            "unreadable",
+            (
+                f"PR #{pr_num}'s base-change history could not be read in full, so "
+                f"Codex's review of {reviewed[:12]} cannot be checked against a retarget.\n"
+                f"Retry.\n"
+                + _owner_decision_line(
+                    "stale-review-override", "To merge without a current Codex review"
+                )
+            ),
+            None,
+        )
+    if ready_at is None:
+        return "ok", "", None
+    if submitted_at is not None and submitted_at >= ready_at:
+        return "ok", _AFTER_BASE_CHANGE, ready_at
+    when = f"at {_utc_label(submitted_at)}" if submitted_at is not None else "at no readable time"
+    minutes = int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)
+    return (
+        "early",
+        (
+            f"That review was submitted {when}, before {_utc_label(ready_at)} "
+            f"({minutes} minutes after this PR's newest base change).\n"
+            f"A review object names a commit, not the base it was computed against, "
+            f"so it may describe the old base."
+        ),
+        ready_at,
+    )
+
+
+def _base_change_route(
+    pr_num: str,
+    repo: str | None,
+    ready_at: _dt.datetime,
+    *,
+    steps: str,
+    then: str = "",
+    also: str = "",
+) -> str:
+    """The remedy lines of a base-change refusal of a review object, worded for who
+    can act (PR #5746 round 1). *steps* is what clears it ("push an empty commit,
+    then comment '@codex review'"); *then* (what follows a request) and *also* (a
+    second earliest-time line) print only where the reader can request a review.
+    Read at call time, never frozen at import:
+    - a session that cannot push (``_is_dispatched``: dispatched, and the
+      owner-attended channel sessions too) hands the PR back;
+    - past the terminal review round the push guard refuses the push, and a
+      request once the head moves, so it is the owner's call;
+    - below terminal the agent can do it, from the earliest time that counts;
+    - an unreadable budget cannot tell the two apart, so it says so.
+    Every line stays under ``_GATE_TEXT_MAX_CHARS``, each time on its own line. The
+    last line names the override as the owner's decision, never its syntax."""
+    when = _utc_label(ready_at)
+    if _is_dispatched():
+        route = (
+            "This session can neither push nor request a review.\n"
+            f"Leave the PR for a foreground session or the owner to decide whether to {steps}.\n"
+            f"Earliest '@codex review' that can count for them: {when}\n"
+        )
+    else:
+        budget = _terminal_budget(pr_num, repo)
+        state = budget.get("terminal_state") if budget.get("status") == "ok" else None
+        if state == "past":
+            route = (
+                "This PR is past its terminal review round: the push guard refuses the "
+                "push.\n"
+                f"The owner decides whether to {steps}.\n"
+            )
+        elif state == "below":
+            route = (
+                f"To clear it: {steps}.\n"
+                f"Earliest '@codex review' that can count: {when}\n"
+                f"{then}{also.lstrip(chr(10)) + chr(10) if also else ''}"
+            )
+        else:
+            route = (
+                "The PR's review budget could not be read.\n"
+                f"Below the terminal round: {steps}, at or after {when}.\n"
+                "Past it, that is the owner's call.\n"
+            )
+    return route + _owner_decision_line(
+        "stale-review-override", "To merge without a current Codex review"
+    )
+
 
 def _check_codex_reviewed_head_core(
     pr_num: str, *, force: bool = False, repo: str | None = None
@@ -9866,6 +10355,18 @@ def _check_codex_reviewed_head_core(
     requires recorded fallback-review evidence regardless of head-freshness — the
     same sigil waives ``_check_base_is_default`` and the evidence identity binds the
     BASE, which a head-only review cannot vouch for (see Codex #9 disposition below).
+
+    A base change (retarget) narrows every arm that accepts a review OBJECT — the
+    review at head, and a stale review with a trivial or base-advance delta: a
+    review names a commit, not the base it was computed against, so after a base
+    change it counts only when its ``submitted_at`` is at or after the newest base
+    change plus ``_CODEX_BASE_CHANGE_COOLDOWN`` (owner ruling 2026-12-13; the same
+    measured bound as the clean-comment rule). An earlier or untimed review blocks
+    and names that time; at head the remedy is an empty commit plus a fresh
+    ``@codex review``, because a review object at head vetoes the clean signal. An
+    unreadable base-change history blocks (fail closed). The history is read only
+    when an arm is about to accept (``_review_object_base_check``), and with no base
+    change every verdict is as before; a pass after one says so in its reason.
 
     Returns ``(should_block, message, verified_head)`` — ``verified_head`` is the
     full head oid this check verified/classified against (when not blocked and
@@ -9956,9 +10457,39 @@ def _check_codex_reviewed_head_core(
     # reasoning was wrong (a force-push or a delete/rename breaks it) and the
     # correction lives at that arm.
     _bind_pr_files_cache_head(head)
-    reviewed = _latest_codex_reviewed_sha(pr_num, repo=repo)
+    # ONE read: the reviewed commit and its submitted time come from the same record.
+    latest = _latest_codex_review(pr_num, repo=repo)
+    reviewed, submitted_at = latest if latest else (None, None)
     if reviewed == head:
-        _FRESHNESS_PASS.update(head=head, reason="current")
+        verdict, why, ready_at = _review_object_base_check(
+            pr_num, reviewed, submitted_at, repo=repo
+        )
+        if verdict == "unreadable":
+            return True, why, None
+        if verdict == "early":
+            return (
+                True,
+                (
+                    f"Codex's review at head {head[:12]} of PR #{pr_num} came before the "
+                    f"{int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)}-minute "
+                    f"cool-down after its newest base change ended, so it does "
+                    f"not count.\n"
+                    f"{why}\n"
+                    + _base_change_route(
+                        pr_num,
+                        repo,
+                        ready_at,
+                        steps="push an empty commit, then comment '@codex review'",
+                        then=(
+                            "Codex's clean answer then counts (a review with findings "
+                            "posts a new review object at the new head, which counts "
+                            "too).\n"
+                        ),
+                    )
+                ),
+                None,
+            )
+        _FRESHNESS_PASS.update(head=head, reason="current" + why)
         return False, "", head
     # Codex posts no review object when it finds nothing; its word on a clean head is
     # a comment naming an abbreviated id. That counts only when the id resolves
@@ -9998,13 +10529,16 @@ def _check_codex_reviewed_head_core(
                     else ", or the owner's substitute-review approval or stale-review override."
                 )
             )
-        if refused.get("ready_at"):
-            # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
-            # by cutting the middle, which is where the time sits in the reason.
-            clean_note += (
-                "\nEarliest '@codex review' that can count: "
-                f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
-            )
+    # Kept apart from clean_note so the stale-review early block, which knows whether
+    # its reader can request a review at all, decides whether to print it.
+    clean_time = ""
+    if refused.get("signal") and refused.get("ready_at"):
+        # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
+        # by cutting the middle, which is where the time sits in the reason.
+        clean_time = (
+            "\nEarliest '@codex review' that can count: "
+            f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
     if not reviewed:
         return (
             True,
@@ -10025,7 +10559,7 @@ def _check_codex_reviewed_head_core(
                 f"— so treat each surface as independently available until proven otherwise: "
                 f"post '@codex review' and check for a review at head BEFORE concluding "
                 f"Codex is unavailable."
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
@@ -10049,6 +10583,36 @@ def _check_codex_reviewed_head_core(
                 if refined == "inline":
                     level, base_advance = "inline", True
         if level == "inline":
+            # A stale review vouches for the delta since only if it describes the
+            # current base: after a retarget it must have posted late enough.
+            verdict, why, ready_at = _review_object_base_check(
+                pr_num, reviewed, submitted_at, repo=repo
+            )
+            if verdict == "unreadable":
+                return True, why + clean_note + clean_time, None
+            if verdict == "early":
+                # The refused clean signal's time (clean_time) is left out of clean_note
+                # here: the route prints a time only where a request can follow, and
+                # the clean signal's own time only when its read of the base changes
+                # disagrees with this one (a retarget between the two reads).
+                return (
+                    True,
+                    (
+                        f"Codex's latest review is STALE: it reviewed {reviewed[:12]}, but "
+                        f"PR #{pr_num} head is {head[:12]}.\n"
+                        f"{why}\n"
+                        f"It cannot vouch for the delta since.\n"
+                        + _base_change_route(
+                            pr_num,
+                            repo,
+                            ready_at,
+                            steps="comment '@codex review' on the PR, then wait",
+                            also=clean_time if refused.get("ready_at") != ready_at else "",
+                        )
+                        + clean_note
+                    ),
+                    None,
+                )
             if base_advance:
                 print(
                     f"NOTE: Codex's review on PR #{pr_num} is on {reviewed[:12]} (head "
@@ -10060,7 +10624,7 @@ def _check_codex_reviewed_head_core(
                 )
                 _FRESHNESS_PASS.update(
                     head=head,
-                    reason=f"STALE review of {reviewed[:12]}, base-advance delta inline",
+                    reason=f"STALE review of {reviewed[:12]}, base-advance delta inline{why}",
                 )
                 return False, "", head
             # The unreviewed delta is provably review-trivial — allow, but still
@@ -10073,7 +10637,7 @@ def _check_codex_reviewed_head_core(
                 file=sys.stderr,
             )
             _FRESHNESS_PASS.update(
-                head=head, reason=f"STALE review of {reviewed[:12]}, delta since is trivial"
+                head=head, reason=f"STALE review of {reviewed[:12]}, delta since is trivial{why}"
             )
             return False, "", head
         delta_note = (
@@ -10104,7 +10668,7 @@ def _check_codex_reviewed_head_core(
                 f"\n"
                 f"  (inspect the unreviewed commits: git log {reviewed[:12]}..{head[:12]} "
                 f"--oneline)"
-                f"{clean_note}"
+                f"{clean_note}{clean_time}"
             ),
             None,
         )
@@ -10144,7 +10708,9 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
 
     Through the SAME lookup the merge gate uses, so the report can never offer a
     substitute the gate would refuse. Only logins `is_substitute_candidate`
-    validated reach this raw row — never reviewer-controlled text.
+    validated reach this raw row — never reviewer-controlled text. A review the
+    base-change rule set aside, or a base-change history that could not be read,
+    is said rather than left silent, which would read as "nobody reviewed".
     """
     head = _pr_head_sha(pr_num, repo=repo)
     if not head:
@@ -10157,17 +10723,41 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
             f" — {' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
             f"head; only a session the owner is in can merge on that review"
         )
+    if found is None and _SUBSTITUTE_BASE_UNREADABLE:
+        return " — substitute not ruled out: base-change history unreadable"
     if not (found and found[0]):
         # Said here too: --check-pr is what a session reads first, and a silent
         # row reads as "nobody reviewed", the road to an override (#4927).
+        notes = []
+        early = _substitute_early_note() if found is not None else ""
+        if early:
+            notes.append(early)
         trouble = _check_run_trouble() if found is not None else ""
-        return f" — substitute not ruled out: {trouble}" if trouble else ""
+        if trouble:
+            notes.append(f"substitute not ruled out: {trouble}")
+        return "".join(f" — {n}" for n in notes)
     return (
         f" — substitute available: "
         f"{' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
         f"head (merging on that review needs the owner's substitute-review approval; "
         f"closing-session skill)"
     )
+
+
+def _substitute_early_note() -> str:
+    """``<logins> reviewed this head before the base-change cool-down ended (<time>)``
+    for the reviewers the last substitute lookup set aside, or ``""``."""
+    if not (_SUBSTITUTE_EARLY and _SUBSTITUTE_READY_AT):
+        return ""
+    # Time first: the logins list can grow, and the report cuts a long line's middle.
+    return (
+        f"before the base-change cool-down ended ({_utc_label(_SUBSTITUTE_READY_AT[0])}), "
+        f"{' and '.join(_SUBSTITUTE_EARLY)} reviewed this head"
+    )
+
+
+class _BaseHistoryUnreadable(Exception):
+    """The base-change history was needed and could not be read."""
 
 
 def _substitute_reviewers_at_head(
@@ -10186,54 +10776,108 @@ def _substitute_reviewers_at_head(
     findings scans' job. ``reviewers_at_head`` is in order of first appearance and
     holds only logins `is_substitute_candidate` validated against GitHub's App
     login alphabet, so it is safe to print raw.
+
+    After a base change, the rule Codex's review objects follow applies here too
+    (owner ruling 2026-12-13): a review at head counts only when its
+    ``submitted_at`` is at or after the newest base change plus
+    ``_CODEX_BASE_CHANGE_COOLDOWN``, and a check run only when its ``completed_at``
+    is. One that is earlier, or carries no time, is not counted and its login is
+    noted in ``_SUBSTITUTE_EARLY``. The history is read only when a review or run
+    at head would otherwise count; unreadable then, this is None (as for an
+    unreadable review list) and ``_SUBSTITUTE_BASE_UNREADABLE`` says why.
     """
+    _SUBSTITUTE_EARLY.clear()
+    _SUBSTITUTE_BASE_UNREADABLE.clear()
+    _SUBSTITUTE_READY_AT.clear()
     records = _pr_review_records(pr_num, repo=repo)
     if records is None or _REVIEW_FINDINGS_ERROR:
         return None
+    read: list[_dt.datetime | None] = []
+
+    def ready_at() -> _dt.datetime | None:
+        """The ready time, read on first need; raises when it cannot be read."""
+        if not read:
+            got = _base_change_ready_at(pr_num, repo=repo)
+            if got is not None and not isinstance(got, _dt.datetime):
+                _SUBSTITUTE_BASE_UNREADABLE.append(pr_num)
+                raise _BaseHistoryUnreadable
+            read.append(got)
+            if got is not None:
+                _SUBSTITUTE_READY_AT.append(got)
+        return read[0]
+
     at_head: list[str] = []
     elsewhere: list[tuple[str, str]] = []
     dismissed_at_head: set[str] = set()
-    for r in records:
-        login = r["login"]
-        if not is_substitute_candidate(login, r["type"]):
-            continue
-        if r["state"] == "DISMISSED" and r["commit_id"] == head:
-            dismissed_at_head.add(login)
-        if r["state"] in ("DISMISSED", "PENDING"):
-            continue
-        # A review record with an EMPTY body is, on this repo, the wrapper
-        # GitHub creates when the bot replies inside a thread — stamped with
-        # the head at reply time. MEASURED 2026-09-24: of the empty records
-        # at head sampled, every one held only replies ("agreed, I withdraw
-        # this finding", "same finding re-anchored…"), and on 4 of 23 open
-        # PRs such wrappers were the ONLY substitute record at head. Counting
-        # them would tell the owner "<bot> reviewed this exact head" when it
-        # only replied in a thread. A real review carries its summary body
-        # ("Devin Review found N potential issues", "Actionable comments
-        # posted: N") — 19 of 29 open PRs had one at head.
-        if not r.get("has_body", True):
-            continue
-        if r["commit_id"] == head:
-            if login not in at_head:
+    try:
+        for r in records:
+            login = r["login"]
+            if not is_substitute_candidate(login, r["type"]):
+                continue
+            if r["state"] == "DISMISSED" and r["commit_id"] == head:
+                dismissed_at_head.add(login)
+            if r["state"] in ("DISMISSED", "PENDING"):
+                continue
+            # A review record with an EMPTY body is, on this repo, the wrapper
+            # GitHub creates when the bot replies inside a thread — stamped with
+            # the head at reply time. MEASURED 2026-09-24: of the empty records
+            # at head sampled, every one held only replies ("agreed, I withdraw
+            # this finding", "same finding re-anchored…"), and on 4 of 23 open
+            # PRs such wrappers were the ONLY substitute record at head. Counting
+            # them would tell the owner "<bot> reviewed this exact head" when it
+            # only replied in a thread. A real review carries its summary body
+            # ("Devin Review found N potential issues", "Actionable comments
+            # posted: N") — 19 of 29 open PRs had one at head.
+            if not r.get("has_body", True):
+                continue
+            if r["commit_id"] == head:
+                if login in at_head:
+                    continue
+                limit = ready_at()
+                submitted = r.get("submitted_at")
+                if limit is not None and (submitted is None or submitted < limit):
+                    if login not in _SUBSTITUTE_EARLY:
+                        _SUBSTITUTE_EARLY.append(login)
+                    continue
                 at_head.append(login)
-        elif r["commit_id"] and (login, r["commit_id"]) not in elsewhere:
-            elsewhere.append((login, r["commit_id"]))
-    # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
-    # #4634), so a reviewer whose finished review is a check run counts by that.
-    # A reviewer the review objects already counted needs no read: it could not
-    # change the answer and would spend shared merge budget. A reviewer whose
-    # review at this head was dismissed is not revived by its check run: the run
-    # cannot say which review it records, so a dismissal at the head blocks it
-    # (a clean re-review of the same head is then refused too, the safe side).
-    pending = [
-        login
-        for login in _check_run_logins()
-        if login not in at_head and login not in dismissed_at_head
-    ]
-    for login in _check_run_reviewers_at_head(head, pr_num, repo=repo, logins=pending):
-        if login not in at_head and is_substitute_candidate(login, "Bot"):
-            at_head.append(login)
+            elif r["commit_id"] and (login, r["commit_id"]) not in elsewhere:
+                elsewhere.append((login, r["commit_id"]))
+        # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
+        # #4634), so a reviewer whose finished review is a check run counts by that.
+        # A reviewer the review objects already counted needs no read: it could not
+        # change the answer and would spend shared merge budget. A reviewer whose
+        # review at this head was dismissed is not revived by its check run: the run
+        # cannot say which review it records, so a dismissal at the head blocks it
+        # (a clean re-review of the same head is then refused too, the safe side).
+        pending = [
+            login
+            for login in _check_run_logins()
+            if login not in at_head and login not in dismissed_at_head
+        ]
+        for login in _check_run_reviewers_at_head(
+            head, pr_num, repo=repo, logins=pending, ready_at=ready_at
+        ):
+            if login not in at_head and is_substitute_candidate(login, "Bot"):
+                at_head.append(login)
+    except _BaseHistoryUnreadable:
+        return None
+    for login in _CHECK_RUN_EARLY:
+        if login not in _SUBSTITUTE_EARLY:
+            _SUBSTITUTE_EARLY.append(login)
+    # A login a later review or run counted is no longer "early".
+    _SUBSTITUTE_EARLY[:] = [x for x in _SUBSTITUTE_EARLY if x not in at_head]
     return at_head, elsewhere
+
+
+#: Substitute reviewers whose review or check run at the head predates the
+#: base-change cool-down (or carries no time), so it was not counted. Cleared on
+#: each ``_substitute_reviewers_at_head`` call; read by both consumers' wording.
+_SUBSTITUTE_EARLY: list[str] = []
+#: Non-empty when the last substitute lookup returned None because the
+#: base-change history it needed could not be read (the row says so).
+_SUBSTITUTE_BASE_UNREADABLE: list[str] = []
+#: The ready time the last substitute lookup read, when it read one.
+_SUBSTITUTE_READY_AT: list[_dt.datetime] = []
 
 
 #: Reviewers whose check-run read failed in the last check-run lookup, so a
@@ -10247,6 +10891,9 @@ _CHECK_RUN_UNBOUND: list[str] = []
 #: Finished runs at the head whose link names another repository (a rename or a
 #: transfer): not counted, and said as what they are.
 _CHECK_RUN_OTHER_REPO: list[str] = []
+#: Reviewers whose only qualifying run at the head finished before the base-change
+#: cool-down ended (or carries no ``completed_at``): not counted.
+_CHECK_RUN_EARLY: list[str] = []
 
 
 def _check_run_trouble() -> str:
@@ -10299,7 +10946,12 @@ def _check_run_repo(run: dict) -> str | None:
 
 
 def _check_run_reviewers_at_head(
-    head: str, pr_num: str, repo: str | None = None, *, logins: list[str] | None = None
+    head: str,
+    pr_num: str,
+    repo: str | None = None,
+    *,
+    logins: list[str] | None = None,
+    ready_at: _dt.datetime | Callable[[], _dt.datetime | None] | None = None,
 ) -> list[str]:
     """Logins in ``CHECK_RUN_REVIEWS`` with a finished review of PR ``pr_num`` at
     exactly ``head``.
@@ -10312,11 +10964,17 @@ def _check_run_reviewers_at_head(
     another base) would count here. A read that fails, or a full page that may
     hide more runs, counts nothing and is noted in ``_CHECK_RUN_UNREADABLE``.
     One gh call per reviewer asked about, clamped by ``_gh_timeout``.
+    ``ready_at`` (given when the PR's base changed) also requires the run's
+    ``completed_at`` to be at or after it: a run that finished earlier may have
+    reviewed the old base, and one without a readable time is not counted either
+    (noted in ``_CHECK_RUN_EARLY``). It may be a zero-argument callable, called
+    only when a run would otherwise count, so the history is read lazily.
     Test seam: ``_TEST_GH_CHECK_RUNS``, a JSON object ``{"check_runs": [...]}``
     (``"null"`` reads as a failed call)."""
     _CHECK_RUN_UNREADABLE.clear()
     _CHECK_RUN_UNBOUND.clear()
     _CHECK_RUN_OTHER_REPO.clear()
+    _CHECK_RUN_EARLY.clear()
     found: list[str] = []
     for sig in _CHECK_RUN_REVIEWS:
         if logins is not None and sig.login not in logins:
@@ -10325,7 +10983,7 @@ def _check_run_reviewers_at_head(
         if runs is None:
             _CHECK_RUN_UNREADABLE.append(sig.login)
             continue
-        unbound = False
+        unbound = early = False
         for run in runs:
             app = run.get("app")
             if not (
@@ -10353,11 +11011,18 @@ def _check_run_reviewers_at_head(
                 _CHECK_RUN_OTHER_REPO.append(sig.login)
                 continue
             if link[1] == str(pr_num):
+                completed = _github_time(run.get("completed_at"))
+                limit = ready_at() if callable(ready_at) else ready_at
+                if limit is not None and (completed is None or completed < limit):
+                    early = True
+                    continue
                 found.append(sig.login)
                 break
         else:
             if unbound:
                 _CHECK_RUN_UNBOUND.append(sig.login)
+            if early:
+                _CHECK_RUN_EARLY.append(sig.login)
     return found
 
 
@@ -10406,8 +11071,17 @@ def _check_codex_reviewed_head(
     repo: str | None = None,
     substitute: bool = False,
     substitute_out: list[dict] | None = None,
+    cli_review: tuple[str | None, bool] | None = None,
+    cli_out: list[dict] | None = None,
 ) -> tuple[bool, str, str | None]:
     """The Codex freshness gate, plus the owner-approved SUBSTITUTE path.
+
+    ``cli_review`` (``(value, malformed)`` from ``# cli-review=<file>``, None when
+    absent) is the second stand-in (#5028): tried only when the core blocked and no
+    substitute review is at the head, it accepts a CLI reviewer's evidence file at
+    the exact head (`_cli_review_evidence`), returns the head so the merge is bound
+    to it, and records the evidence in ``cli_out``. Same owner-approval model as the
+    substitute; the merge arm refuses it with no owner present.
 
     Everything the core does is unchanged; see
     ``_check_codex_reviewed_head_core``. What this adds runs ONLY when the core
@@ -10434,11 +11108,17 @@ def _check_codex_reviewed_head(
     is carried by the substitute review itself — a body-bearing review record at
     the exact head — and by the owner's per-merge approval. The owner ruled
     (2026-09-24) that this bar applies on the hook surface too.
+
+    A retarget binds the substitute as it binds Codex (owner ruling 2026-12-13):
+    after a base change, a substitute review or check run at head counts only when
+    it was posted at or after the newest base change plus
+    ``_CODEX_BASE_CHANGE_COOLDOWN`` (``_substitute_reviewers_at_head``), and the
+    refusal names any it set aside. An unreadable base-change history refuses.
     """
     blocked, msg, verified = _check_codex_reviewed_head_core(pr_num, force=force, repo=repo)
     if not blocked or force:
         return blocked, msg, verified
-    if not substitute:
+    if not substitute and cli_review is None:
         return (
             True,
             msg
@@ -10450,19 +11130,28 @@ def _check_codex_reviewed_head(
             ),
             None,
         )
+    # One head read serves both stand-ins.
     head = _pr_head_sha(pr_num, repo=repo)
     if not head:
+        if cli_review is not None:
+            msg += "\n'# cli-review' could not be evaluated: the PR head could not be read."
         return blocked, msg, verified
     head = head.strip().lower()
     # The lane and the off-diff scoping downstream must judge the file list of
     # the head this path returns (and `--match-head-commit` then binds), not a
     # memo populated against an earlier read. Same reason the core binds it.
     _bind_pr_files_cache_head(head)
+    if not substitute:
+        return _cli_review_stand_in(pr_num, head, repo, cli_review, msg, cli_out)
     found = _substitute_reviewers_at_head(pr_num, head, repo=repo)
     if found is None:
         return (
             True,
-            msg + "\n'# substitute-review' could not be evaluated: the review list was unreadable.",
+            msg
+            + (
+                "\n'# substitute-review' could not be evaluated: the review list, or the "
+                "PR's base-change history, was unreadable."
+            ),
             None,
         )
     at_head, elsewhere = found
@@ -10478,16 +11167,19 @@ def _check_codex_reviewed_head(
     )
     trouble = _check_run_trouble()
     unread = f" Also: {trouble}." if trouble else ""
-    return (
-        True,
-        msg
-        + (
-            f"\n'# substitute-review' found no other reviewer's review at head "
-            f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
-            f"must have reviewed the EXACT head being merged.{unread}"
-        ),
-        None,
+    early = _substitute_early_note()
+    if early:
+        # Its own line: it carries the time, which the report must not cut.
+        unread += f"\nNot counted: {early}, so that review may describe the old base."
+    msg += (
+        f"\n'# substitute-review' found no other reviewer's review at head "
+        f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
+        f"must have reviewed the EXACT head being merged.{unread}"
     )
+    if cli_review is not None:
+        # Substitute first; with no review at the head, the CLI file is tried.
+        return _cli_review_stand_in(pr_num, head, repo, cli_review, msg, cli_out)
+    return True, msg, None
 
 
 # ── Scheduled Claude review FRESHNESS (a review by the repo OWNER, at HEAD) ──
@@ -11062,7 +11754,8 @@ def _scheduled_review_marker_scan(
     # Additive: the three return shapes above are unchanged.
     blocking_residue: dict[str, set[str]] = {}
     # Every owner statement about a (head, kind), in CHRONOLOGICAL order, classified as
-    # "clean" (explicit verdict line), "refused" (blocking finding, no verdict) or "plain"
+    # "clean" (an overall verdict), "refused" (a finding with no overall verdict, an
+    # explicit changes-requested verdict, or a CHANGES_REQUESTED review) or "plain"
     # (neither). The verdict for the pair is resolved AFTER the loop from this list -- see
     # there for the rule and why the order matters.
     stmts: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -11130,9 +11823,9 @@ def _scheduled_review_marker_scan(
                 unusable.append((_marker_kind_or_none(block), why, True))
             continue
         # The marker must mean "ran CLEAN", not merely "ran": a scheduled review whose body
-        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR, unless a clean marker
-        # overrides — same "clean wins" rule the finding scanners use) does NOT satisfy the
-        # gate. Owner-authored review bodies are never seen by _check_pr_review_findings
+        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR, unless an OVERALL verdict
+        # overrides -- a narrower list than the bot finding scanners' "clean wins", see
+        # below) does NOT satisfy the gate. Owner-authored review bodies are never seen by _check_pr_review_findings
         # (bots only), so without this a scheduled reviewer that explicitly BLOCKED would
         # still stamp its marker and slip the merge through.
         #
@@ -11141,8 +11834,21 @@ def _scheduled_review_marker_scan(
         # measured 2026-08-28: those two produced the identical `present: none` line, and
         # the only signal distinguishing an accepted marker from a rejected one was
         # whether its prose happened to contain a _CLEAN_PATTERNS phrase.
-        has_clean = any(c.search(body) for c in _CLEAN_PATTERNS)
-        not_clean = any(p.search(body) for p in _BLOCKING_PATTERNS) and not has_clean
+        #
+        # Only an OVERALL verdict (_SCHEDULED_OVERALL_CLEAN) makes a scan clean, and it
+        # overrides a blocking finding in the same body (a "no hard blocks found" prose
+        # negation is the measured reason). An explicit `VERDICT: CHANGES REQUESTED`, or a
+        # review the owner submitted as CHANGES_REQUESTED (reachable only on a PR the
+        # owner did not author: GitHub refuses a request-changes review by the PR's
+        # author), refuses the markers in that body whatever else it says. A body with
+        # neither verdict nor finding is "plain", and a plain marker does not count
+        # (resolution below): the scan ran and did not say it passed. (#2489)
+        has_clean = any(c.search(body) for c in _SCHEDULED_OVERALL_CLEAN)
+        not_clean = (
+            _state == "CHANGES_REQUESTED"
+            or bool(_SCHEDULED_REFUSED_VERDICT.search(body))
+            or (any(p.search(body) for p in _BLOCKING_PATTERNS) and not has_clean)
+        )
         verdict = "refused" if not_clean else ("clean" if has_clean else "plain")
         # Defense-in-depth follow-up: for rows from /pulls/N/reviews we could ALSO
         # cross-check GitHub's authoritative `commit_id` vs the marker sha (issue comments
@@ -11222,6 +11928,16 @@ def _scheduled_review_marker_scan(
                     blocking_residue.setdefault("", set()).add(
                         _residue_kind if _residue_kind in _KNOWN_SCHEDULED_REVIEW_KINDS else "*"
                     )
+                elif verdict == "plain":
+                    # A scan that ran and did not state that it passed stops relief
+                    # and the exemption like a refusal (#2489, owner 2026-12-14), and
+                    # a malformed field must not turn it back into silence. Keyed the
+                    # same way as a blocking body above.
+                    why += ", and its body states no overall verdict"
+                    _residue_kind = _marker_kind_or_none(block)
+                    blocking_residue.setdefault("", set()).add(
+                        _residue_kind if _residue_kind in _KNOWN_SCHEDULED_REVIEW_KINDS else "*"
+                    )
                 unusable.append((_marker_kind_or_none(block), why, True))
                 continue
             _kind = kind_m.group(1).lower()
@@ -11244,6 +11960,10 @@ def _scheduled_review_marker_scan(
                     # A blocking body under a kind nothing knows about cannot be
                     # credited to any kind -- so it is residue against ALL of them.
                     blocking_residue.setdefault("", set()).add("*")
+                elif verdict == "plain":
+                    # Same rule for a scan with no overall verdict (#2489).
+                    _why += ", and its body states no overall verdict"
+                    blocking_residue.setdefault("", set()).add("*")
                 unusable.append((_kind, _why, True))
                 continue
             stmts.setdefault((head_m.group(1).lower(), _kind), []).append(
@@ -11257,10 +11977,12 @@ def _scheduled_review_marker_scan(
     #
     #   THE OWNER'S LATEST DECISIVE STATEMENT ABOUT (head, kind) GOVERNS.
     #
-    # Decisive = an explicit clean-verdict line, or a blocking finding. Plain rows (neither)
-    # are not decisive in either direction: they count only when nothing decisive was ever
-    # said. So a plain re-post never overrides a refusal, the documented remedy (re-post
-    # WITH a verdict) still clears a prose-tripped refusal, and a re-run that finds
+    # Decisive = an overall clean verdict, or a refusal. Plain rows (neither) are not
+    # decisive in either direction, and since #2489 a pair with ONLY plain rows does not
+    # count at all (below). Known gap, stated: a plain row posted AFTER a clean verdict at
+    # the same head is outranked by that verdict. So a plain re-post never overrides a
+    # refusal, the documented remedy (re-post WITH a verdict) still clears a prose-tripped
+    # refusal, and a re-run that finds
     # something after a verdict is heard. Scoped to the head -- a finding on an older
     # commit is what a new commit fixes. Every superseded row is still LISTED, so the
     # report never says one block where two exist.
@@ -11279,8 +12001,29 @@ def _scheduled_review_marker_scan(
         else:
             ambiguous = False
             final = "plain"
-        if not ambiguous:
+        if not ambiguous and final != "plain":
             (rejected if final == "refused" else accepted).setdefault(h, set()).add(k)
+        if final == "plain":
+            # Nothing decisive was ever said about this pair: the scan ran and never
+            # stated that it passed. It used to be ACCEPTED, which passed two scans
+            # carrying CRITICAL wording findings in no blocking pattern's words (#2489).
+            # It is now counted nowhere -- so it blocks -- and it is blocking residue. Like
+            # every residue it is read across ALL heads (_kind_has_blocking_evidence), so
+            # it stops relief and the outside-contribution exemption even when a later
+            # head carries a clean verdict: a scan that did not pass stops the carry-over
+            # the same way a refusal does (owner, 2026-12-14); a re-run at the current head
+            # is the remedy.
+            blocking_residue.setdefault(h, set()).add(k)
+            for _ in seq:
+                unusable.append(
+                    (
+                        k,
+                        f"a marker at {h[:12]} with no clean-verdict line, so it does not "
+                        f"count: a scan counts only when it states that it passed",
+                        True,
+                    )
+                )
+            continue
         if ambiguous:
             # Failing closed is right; describing it as an ordinary refusal is not. On a
             # tie the clean verdict IS present and NEITHER statement is later, so both
@@ -11546,10 +12289,11 @@ def _kind_has_blocking_evidence(
         residue_kinds |= kinds
     if kind in residue_kinds or "*" in residue_kinds:
         return (
-            "a marker in this PR carries a blocking finding that could not be "
-            "credited to a head or a kind (a malformed field, or a verdict tied "
-            "with a clean one)",
-            "resolve that finding first",
+            "a marker in this PR blocks the carry-over: one of a blocking finding "
+            "that could not be credited to a head or a kind (a malformed field, or a "
+            "verdict tied with a clean one), or a scan that ran without stating that it "
+            "passed (the rows above name which)",
+            "resolve that finding, or have the scan re-run at the current head",
         )
     return None
 
@@ -12030,9 +12774,9 @@ def _check_scheduled_claude_reviewed_head(
         if kind in refused_here:
             rows.append(
                 (
-                    "a marker IS present at THIS head but was REFUSED: its body reads as "
-                    "carrying a blocking finding ([P1] / HARD BLOCK / an '### ERROR' "
-                    "heading) and no clean-verdict line overrides it",
+                    "a marker IS present at THIS head but was REFUSED: the scan found "
+                    "something (a blocking finding with no clean-verdict line over it, an "
+                    "explicit changes-requested verdict, or a changes-requested review)",
                     True,
                 )
             )
@@ -13357,7 +14101,9 @@ def _pr_commit_rows(pr_num: str, repo: str | None = None) -> tuple[list[dict] | 
             return None, "the PR's commit list could not be read (gh error)"
         raw = result.stdout
     commits: list[dict] = []
-    for line in (raw or "").splitlines():
+    # One JSON record per "\n": str.splitlines() also breaks on U+0085 and U+2028,
+    # which gh leaves raw inside a commit message, and would split one record.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -15167,10 +15913,16 @@ def _receipt_install() -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> str:
+def _merge_receipt(
+    payload: object, head: str, substitute_used: list[dict], cli_used: list[dict] | None = None
+) -> str:
     """The ``Gate-*`` lines for the merge this arm is about to allow, from the
     outcomes each gate recorded. A row no gate recorded makes both the rows and the
-    verdict unknown (named in ``Gate-incomplete``), never a silent ``ok``."""
+    verdict unknown (named in ``Gate-incomplete``), never a silent ``ok``.
+
+    A CLI stand-in (``# cli-review=``) is written ``cli-<reviewer>@<head12>``, which
+    no App substitute can collide with (those all end in ``[bot]``), beside
+    ``Gate-stand-in-evidence`` naming the hash of the file the gate validated."""
     outcomes = [_RECEIPT_OUTCOMES.get(r) for r in _RECEIPT_ROWS]
     rows = verdict = None
     if all(outcomes):
@@ -15182,9 +15934,12 @@ def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> s
         else:
             verdict = "PASSED"
     sigils = ",".join(f"{r['sigil']}={r['waived']}" for r in _PENDING_OVERRIDES if r.get("sigil")) or "none"
-    stand_in = None
+    stand_in = evidence = None
     if substitute_used and substitute_used[0].get("reviewers"):
         stand_in = ",".join(substitute_used[0]["reviewers"]) + "@" + head[:12]
+    elif cli_used and cli_used[0].get("slug"):
+        stand_in = f"cli-{cli_used[0]['slug']}@{head[:12]}"
+        evidence = f"sha256:{cli_used[0].get('digest', '')}"
     return compose_receipt(
         {
             "Gate-verdict": verdict,
@@ -15195,6 +15950,7 @@ def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> s
             # Present only when a substitute stood in: absent means not applicable,
             # whereas a None value means unknown and is named in Gate-incomplete.
             **({"Gate-stand-in": stand_in} if stand_in else {}),
+            **({"Gate-stand-in-evidence": evidence} if evidence else {}),
         }
     )
 
@@ -15357,6 +16113,7 @@ _OWNER_ONLY_MERGE_SIGILS = (
     "review-override",
     "scheduled-review-override",
     "substitute-review",
+    "cli-review",
     "rework-override",
     "floor-accept",
 )
@@ -15378,6 +16135,7 @@ _OWNER_DECISIONS = {
     "review-override": "findings override",
     "scheduled-review-override": "scheduled-review override",
     "substitute-review": "substitute-review approval",
+    "cli-review": "CLI-review approval",
     "rework-override": "rework override",
     "floor-accept": "floor-finding acceptance",
 }
@@ -18255,6 +19013,7 @@ def main() -> int:
     _RECEIPT_SKIPPED.clear()
     _PIN_PASS.clear()
     _MERGE_READ_CACHE.clear()  # nor reads cached during another invocation
+    _BASE_CHANGE_CACHE.clear()
     _ASK_EMITTED = False
     outcome = "error"
     try:
@@ -19438,6 +20197,13 @@ def _run_merge_and_push_gates() -> int:
                 floor_accept_ids, floor_accept_bad = trailing_sigil_ids(
                     merge_seg.raw, "floor-accept"
                 )
+                # A CLI reviewer's evidence file in Codex's place (#5028). Noted as
+                # `codex-freshness`; amended to `codex-freshness:cli:<reviewer>`
+                # only when the file actually stood in.
+                cli_review_present = has_trailing_override(merge_seg.raw, "cli-review")
+                cli_review_value, cli_review_bad = trailing_sigil_value(
+                    merge_seg.raw, "cli-review", _CLI_REVIEW_VALUE_RE
+                )
                 for _sigil, _present, _waives in (
                     ("ci-override", ci_override, "ci-status"),
                     ("stale-review-override", stale_override, "codex-freshness+base-invariant"),
@@ -19450,6 +20216,7 @@ def _run_merge_and_push_gates() -> int:
                     ),
                     ("rework-override", rework_override, "rework-contract"),
                     ("floor-accept", floor_accept_present, "floor-findings"),
+                    ("cli-review", cli_review_present, "codex-freshness"),
                 ):
                     if _present:
                         # `repo` is BLANK on one path, deliberately: a legacy
@@ -19485,6 +20252,7 @@ def _run_merge_and_push_gates() -> int:
                     "review-override": force_override,
                     "scheduled-review-override": sched_override,
                     "substitute-review": substitute_review,
+                    "cli-review": cli_review_present,
                     "rework-override": rework_override,
                     "floor-accept": floor_accept_present,
                 }
@@ -19594,7 +20362,11 @@ def _run_merge_and_push_gates() -> int:
                 # branch swaps freshness+delta for its hook-surface evidence
                 # reads, files 8 + head 6 = strictly less; a `# substitute-review`
                 # merge whose core freshness blocked adds head 6 + reviews 8 +
-                # one check-run read 8 per CHECK_RUN_REVIEWS entry (#4927),
+                # one check-run read 8 per CHECK_RUN_REVIEWS entry (#4927), and a
+                # `# cli-review=` merge whose core freshness blocked adds head 6
+                # (the substitute path's read when both sigils run) + commits 15
+                # for its Scope base, read only for a file that passed every local
+                # check, plus local file I/O (#5028),
                 # each clamped by `_gh_timeout` to what is left, so an overrun
                 # still fail-closes rather than running past the wall) each reach
                 # their own block/allow decision at or inside the budget, and
@@ -19915,6 +20687,21 @@ def _run_merge_and_push_gates() -> int:
                 fresh_kwargs: dict = {}
                 if substitute_review:
                     fresh_kwargs = {"substitute": True, "substitute_out": substitute_used}
+                cli_used: list[dict] = []
+                if cli_review_present:
+                    if stale_override:
+                        # Two routes for one question; the stale one would win
+                        # silently and leave the CLI review unrecorded.
+                        print(
+                            f"BLOCKED: PR #{pr_num} — '# stale-review-override' and "
+                            f"'# cli-review' were both given; use one route: with the "
+                            f"stale override dropped, the CLI review at the head is "
+                            f"checked and recorded.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    fresh_kwargs["cli_review"] = (cli_review_value, cli_review_bad)
+                    fresh_kwargs["cli_out"] = cli_used
                 should_block, fresh_msg, verified_head = _check_codex_reviewed_head(
                     pr_num,
                     force=stale_override,
@@ -19933,7 +20720,9 @@ def _run_merge_and_push_gates() -> int:
                     _receipt_skip("codex-at-head")
                 else:
                     # A dispatched session's substitute is refused just below.
-                    _RECEIPT_OUTCOMES["codex-at-head"] = "waived" if substitute_used else "ok"
+                    _RECEIPT_OUTCOMES["codex-at-head"] = (
+                        "waived" if substitute_used or cli_used else "ok"
+                    )
                 bind_source = "Codex-verified"
                 if substitute_used:
                     # A stand-in satisfied freshness. The owner approves each use IN
@@ -19967,6 +20756,30 @@ def _run_merge_and_push_gates() -> int:
                         f"stands in for Codex under '# substitute-review' (the owner's "
                         f"approval, given in conversation). Every other merge gate still "
                         f"applies.",
+                        file=sys.stderr,
+                    )
+                elif cli_used:
+                    # A CLI reviewer's evidence file stood in (#5028). Same approval
+                    # model as the substitute above, so the same no-owner refusal.
+                    _cli = cli_used[0]
+                    bind_source = f"cli-{_cli['slug']}-verified"
+                    if _owner_absent():
+                        print(
+                            f"BLOCKED: PR #{pr_num} — '# cli-review' records the "
+                            f"owner's approval given in conversation, and no owner is "
+                            f"present in this session (a dispatched session or a detached "
+                            f"builder) who could have given it. Codex has not reviewed head "
+                            f"{verified_head[:12]}; {_cli['reviewer']} (CLI review) has.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    _amend_note("cli-review", waived=f"codex-freshness:cli:{_cli['slug']}")
+                    print(
+                        f"NOTE: PR #{pr_num} — Codex has not reviewed head "
+                        f"{verified_head[:12]}; {_cli['reviewer']} reviewed that exact head "
+                        f"(CLI evidence file sha256:{_cli['digest']}) and stands in for "
+                        f"Codex under '# cli-review' (the owner's approval, given in "
+                        f"conversation). Every other merge gate still applies.",
                         file=sys.stderr,
                     )
 
@@ -20193,7 +21006,7 @@ def _run_merge_and_push_gates() -> int:
                         late_msg = _write_merge_receipt(
                             body_file,
                             body_expected[0],
-                            _merge_receipt(payload, merge_head, substitute_used),
+                            _merge_receipt(payload, merge_head, substitute_used, cli_used),
                         )
                     if late_msg:
                         print(f"BLOCKED: PR #{pr_num} — {late_msg}", file=sys.stderr)
@@ -20776,6 +21589,7 @@ def check_pr_report(
     if blocked:
         label = "BLOCK — " + msg.splitlines()[0]
         label += _substitute_available_note(pr_num, repo=repo)
+        label += _cli_review_available_note(pr_num, repo=repo)
     else:
         # The label comes from the gate's own record for the head it verified. A
         # later head move is stated below, not used to relabel that verified pass.

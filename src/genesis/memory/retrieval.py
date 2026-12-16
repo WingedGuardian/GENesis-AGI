@@ -40,6 +40,12 @@ from genesis.memory.intent import (
     rank_by_intent,
 )
 from genesis.memory.provenance import ORIGIN_EXTERNAL_UNTRUSTED, RELAY_VOICE_SOURCE
+from genesis.memory.query_embedding import (
+    QueryEmbeddingWithheld,
+    RecallQuery,
+    embed_prepared,
+    resolve_recall_query,
+)
 from genesis.memory.reranker import VoyageReranker
 from genesis.memory.types import RetrievalResult
 from genesis.observability.call_site_recorder import record_last_run
@@ -847,8 +853,15 @@ class HybridRetriever:
         stats: dict | None = None,
         defer_side_effects: bool = False,
         trace: dict | None = None,
+        prepared: RecallQuery | None = None,
     ) -> list[RetrievalResult]:
         """Hybrid retrieval: Qdrant + FTS5 + activation, fused via RRF.
+
+        ``prepared``: the request's decision about this query from
+        ``prepare_recall_query``, when the caller already made it for other
+        outbound uses. ``None`` makes it here. Only its ``outbound`` text
+        reaches the embedding provider or the reranker; a withheld query
+        skips both and recalls by keyword.
 
         ``trace``: optional caller-owned sink for the per-recall retrieval trace
         (``genesis.memory.recall_trace``). Only REFERENCES and one dict copy are
@@ -936,10 +949,12 @@ class HybridRetriever:
         collections = _SOURCE_TO_COLLECTIONS[source]
         candidate_limit = limit * 3
 
-        # 1. Embed query (with fallback to FTS5-only). Timed: on the proactive
-        # path this is the SECOND embed of the same text (a cache hit when warm).
+        # 1. Decide once what of the query may leave the box, then embed it
+        # (with fallback to FTS5-only). Timed: on the proactive path this is
+        # the SECOND embed of the same text (a cache hit when warm).
         _ts = time.monotonic()
-        vector, embedding_available = await self._embed_query(query)
+        recall_query = await resolve_recall_query(query, self._db, prepared)
+        vector, embedding_available = await self._embed_query(recall_query)
         if stats is not None:
             stats["reembed_ms"] = round((time.monotonic() - _ts) * 1000, 1)
 
@@ -1131,7 +1146,7 @@ class HybridRetriever:
         # 7.5 Cross-encoder reranking (optional, off by default) — the ONLY
         # post-fusion point where ``fused`` is reassigned rather than mutated.
         fused = await self._maybe_rerank(
-            query=query,
+            query=recall_query.outbound,
             fused=fused,
             qdrant_by_id=qdrant_by_id,
             fts_by_id=fts_by_id,
@@ -1300,7 +1315,8 @@ class HybridRetriever:
 
             recall_event_id = await emit_recall_fired(
                 self._db,
-                query=query,
+                query=recall_query.outbound,
+                query_withheld=recall_query.withheld,
                 result_count=len(results),
                 top_scores=[r.retrieval_score for r in results[:5]],
                 memory_ids=[r.memory_id for r in results[:10]],
@@ -1382,16 +1398,17 @@ class HybridRetriever:
 
     async def _embed_query(
         self,
-        query: str,
+        recall_query: RecallQuery,
     ) -> tuple[list[float] | None, bool]:
-        """Stage 1: embed the query, degrading to FTS5-only on failure.
+        """Stage 1: embed the request's authorized query text, degrading to
+        FTS5-only when it is withheld or embedding fails.
 
         Returns ``(vector, embedding_available)``.
         """
         embedding_available = True
         vector = None
         try:
-            vector = await self._embeddings.embed(query)
+            vector = await embed_prepared(self._embeddings, recall_query)
             # Fire the call-site heartbeat OFF the hot path (ac27b693): it's
             # best-effort telemetry, and blocking embed_ms on this write — which
             # queues behind the whole server's writes under load — is pure
@@ -1405,12 +1422,15 @@ class HybridRetriever:
                         "21b_query_embedding",
                         provider="embedding",
                         model_id="cloud-primary",
-                        response_text=f"Query embed: {query[:60]}",
+                        response_text="Query embedding completed",
                     ),
                     name="embed_last_run",
                 )
             except DatabaseScopeError:
                 logger.debug("Embedding heartbeat refused by database admission")
+        except QueryEmbeddingWithheld as exc:
+            embedding_available = False
+            logger.debug("Recall query embedding withheld: %s", exc)
         except EmbeddingUnavailableError:
             embedding_available = False
             logger.warning("Embedding unavailable, falling back to FTS5-only retrieval")
@@ -1790,7 +1810,7 @@ class HybridRetriever:
     async def _maybe_rerank(
         self,
         *,
-        query: str,
+        query: str | None,
         fused: dict[str, float],
         qdrant_by_id: dict[str, dict],
         fts_by_id: dict[str, dict],
@@ -1801,6 +1821,9 @@ class HybridRetriever:
         trace: dict | None = None,
     ) -> dict[str, float]:
         """Stage 7.5: cross-encoder reranking (optional, off by default).
+
+        ``query`` is the request's authorized outbound text. ``None`` (the
+        query was withheld) keeps RRF order without calling the reranker.
 
         Voyage scores live in a different range (0.0–1.0) than RRF scores
         (~0.01–0.05). To keep the score space uniform for graph boost and
@@ -1822,6 +1845,10 @@ class HybridRetriever:
         if stats is not None:
             stats.setdefault("rerank_executed", False)
         if rerank and self._reranker and self._reranker.enabled and fused:
+            if query is None:
+                if stats is not None:
+                    stats["rerank_skipped_query_withheld"] = True
+                return fused
             rerank_candidates = sorted(
                 fused,
                 key=fused.get,

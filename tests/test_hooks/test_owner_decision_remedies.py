@@ -219,7 +219,8 @@ GPG_ALLOWED = [
     # A typed '# substitute-review' that found no stand-in.
     (
         "_check_codex_reviewed_head",
-        "\n'# substitute-review' could not be evaluated: the review list was unreadable.",
+        "\n'# substitute-review' could not be evaluated: the review list, or the "
+        "PR's base-change history, was unreadable.",
         "",
     ),
     (
@@ -227,6 +228,18 @@ GPG_ALLOWED = [
         "\n'# substitute-review' found no other reviewer's review at head ",
         "",
     ),
+    # A typed '# cli-review' whose stand-in could not be evaluated, or did not stand in.
+    (
+        "_check_codex_reviewed_head",
+        "\n'# cli-review' could not be evaluated: the PR head could not be read.",
+        "",
+    ),
+    (
+        "_cli_review_stand_in",
+        "\n'# cli-review' could not be evaluated: the PR head read back malformed.",
+        "",
+    ),
+    ("_cli_review_stand_in", "\n'# cli-review' did not stand in: ", ""),
     # The rework row under a typed '# rework-override' (force).
     ("_check_rework", "waived by # rework-override (logged)", ""),
     # The up-front refusal: names each sigil the command carried (`x` over the
@@ -248,6 +261,28 @@ GPG_ALLOWED = [
         "_run_merge_and_push_gates",
         " reviewed that exact head and stands in for Codex under '# substitute-review' (the "
         "owner's approval, given in conversation). Every other merge gate still applies.",
+        "",
+    ),
+    # Both '# stale-review-override' and '# cli-review' typed on one merge; the
+    # backstop refusal of a typed '# cli-review' with no owner present; and the NOTE
+    # when a typed one stands in.
+    (
+        "_run_merge_and_push_gates",
+        " — '# stale-review-override' and '# cli-review' were both given; use one route: "
+        "with the stale override dropped, the CLI review at the head is checked and "
+        "recorded.",
+        "",
+    ),
+    (
+        "_run_merge_and_push_gates",
+        " — '# cli-review' records the owner's approval given in conversation, and "
+        f"{_NO_OWNER} who could have given it. Codex has not reviewed head ",
+        "",
+    ),
+    (
+        "_run_merge_and_push_gates",
+        ") and stands in for Codex under '# cli-review' (the owner's approval, given in "
+        "conversation). Every other merge gate still applies.",
         "",
     ),
     # A typed '# floor-accept' in the wrong form.
@@ -297,7 +332,7 @@ def test_no_remedy_literal_spells_an_owner_only_sigil():
         "x = f\"or append '#  {s}' to merge\"",
         # Named slots filled by keyword.
         "x = \"or append '# {kind}' to merge\".format(kind=s)",
-        "x = \"or append '# %(kind)s' to merge\" % {\"kind\": s}",
+        'x = "or append \'# %(kind)s\' to merge" % {"kind": s}',
     ],
     ids=[
         "literal",
