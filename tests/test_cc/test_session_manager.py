@@ -333,12 +333,11 @@ async def test_new_session_does_not_wait_for_the_previous_sessions_bookmark(db, 
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def slow_bookmark():
+    async def slow_bookmark(*, include_pending):
         started.set()
         await release.wait()
-        return "bm"
 
-    manager.process_pending_bookmark = slow_bookmark
+    manager._drain_pending_bookmarks = slow_bookmark
     sess = await asyncio.wait_for(
         manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM),
         timeout=5,
@@ -433,3 +432,57 @@ async def test_a_bookmark_whose_index_write_failed_is_dropped_not_rerun(manager,
     _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
     assert await manager.process_pending_bookmark() is None
     assert list(tmp_path.glob("pending_bookmark.json*")) == []
+
+
+def _write_left_claim(pending, dead_pid, session_id):
+    claim = pending.with_name(f"pending_bookmark.json.claim-{dead_pid}-left")
+    claim.write_text(json.dumps({"session_id": session_id, "messages": [{"text": "hi"}]}))
+    return claim
+
+
+async def test_a_new_session_bookmarks_a_left_claim_and_the_pending_request(
+    manager, tmp_path, monkeypatch
+):
+    """A claim a stopped server left must not use up the pickup: the pending
+    request beside it is bookmarked too, and first, because a later SessionEnd
+    can overwrite it while the left claim waits safely."""
+    import asyncio
+
+    calls: list[str] = []
+
+    async def create_micro(cc_session_id, context_messages, *, transcript_path="", on_indexed=None):
+        calls.append(cc_session_id)
+        await on_indexed()
+        return f"bm-{cc_session_id}"
+
+    pending, dead_pid = _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
+    _write_left_claim(pending, dead_pid, "left-1")
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    await asyncio.gather(*manager._background)
+    assert calls == ["prev-1", "left-1"]
+    assert list(tmp_path.glob("pending_bookmark.json*")) == []
+
+
+async def test_a_reused_session_recovers_a_left_claim_but_not_the_pending_file(
+    manager, tmp_path, monkeypatch
+):
+    """After a restart a long-lived thread reuses its session, so the reuse path
+    recovers a left claim. It leaves the pending file, which a SessionEnd may
+    still be writing, to the next new session."""
+    import asyncio
+
+    calls: list[str] = []
+
+    async def create_micro(cc_session_id, context_messages, *, transcript_path="", on_indexed=None):
+        calls.append(cc_session_id)
+        await on_indexed()
+        return f"bm-{cc_session_id}"
+
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    await asyncio.gather(*manager._background)
+    pending, dead_pid = _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
+    _write_left_claim(pending, dead_pid, "left-1")
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    await asyncio.gather(*manager._background)
+    assert calls == ["left-1"]
+    assert pending.exists()

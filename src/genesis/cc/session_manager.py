@@ -108,19 +108,17 @@ class SessionManager:
             if existing.get("status") == "checkpointed":
                 await cc_sessions.update_status(self._db, existing["id"], status="active")
                 existing["status"] = "active"
+            # A reused session never takes the pending file (a SessionEnd may
+            # be writing it), but it recovers a claim a stopped server left,
+            # so a long-lived thread does not strand one until a new session.
+            self._drain_pending_bookmarks_in_background(include_pending=False)
             return existing
 
         # Bookmark the previous session in the background. The pending file is
         # written by whichever session ended last, and bookmarking it runs an
         # LLM extraction (104 s once, after a provider fallback) that the new
         # session's first reply must not wait for.
-        task = tracked_task(
-            self.process_pending_bookmark(),
-            name="pending-bookmark",
-            logger=logger,
-        )
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
+        self._drain_pending_bookmarks_in_background(include_pending=True)
         now = datetime.now(UTC).isoformat()
         sess_id = str(uuid.uuid4())
         await cc_sessions.create(
@@ -386,7 +384,25 @@ class SessionManager:
             )
         return count
 
-    def _claim_pending_bookmark(self) -> Path | None:
+    def _drain_pending_bookmarks_in_background(self, *, include_pending: bool) -> None:
+        task = tracked_task(
+            self._drain_pending_bookmarks(include_pending=include_pending),
+            name="pending-bookmark",
+            logger=logger,
+        )
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _drain_pending_bookmarks(self, *, include_pending: bool) -> None:
+        """Bookmark every request there is to claim, not only the first.
+
+        Each claim is released or dropped before the next is taken, and a
+        claim this process holds is never re-taken, so the loop ends.
+        """
+        while (claim := self._claim_pending_bookmark(include_pending=include_pending)) is not None:
+            await self._process_bookmark_claim(claim)
+
+    def _claim_pending_bookmark(self, *, include_pending: bool = True) -> Path | None:
         """Take the pending request, or a claim a stopped process left behind.
 
         The request is renamed to a claim named after this process, so two new
@@ -401,7 +417,9 @@ class SessionManager:
             owner = path.name[len(prefix):].split("-", 1)[0]
             if owner.isdigit() and int(owner) != os.getpid() and not _pid_alive(int(owner)):
                 leftovers.append(path)
-        for path in [*sorted(leftovers), pending]:
+        # The pending file first: a SessionEnd can overwrite it, while a left
+        # claim waits safely, so it must not sit behind slow leftover work.
+        for path in [*([pending] if include_pending else []), *sorted(leftovers)]:
             claim = pending.with_name(f"{prefix}{os.getpid()}-{uuid.uuid4().hex[:8]}")
             try:
                 os.rename(path, claim)
@@ -422,7 +440,9 @@ class SessionManager:
         claim = self._claim_pending_bookmark()
         if claim is None:
             return None
+        return await self._process_bookmark_claim(claim)
 
+    async def _process_bookmark_claim(self, claim: Path) -> str | None:
         def drop() -> None:
             with contextlib.suppress(OSError):
                 claim.unlink(missing_ok=True)
