@@ -7347,38 +7347,59 @@ def test_put_back_merges_into_a_session_that_reclaimed_meanwhile():
 
     inv_mod._reset_failure_event_state()
     key = ("CCTimeoutError", "inbox.eval", "", "batch-a")
-    inv_mod._failure_event_state[key] = [2000.0, 0, 2000.0]  # re-claimed during the await
-    inv_mod._put_back_owed(key, [1000.0, 1, 1010.0])
-    assert inv_mod._failure_event_state[key] == [2000.0, 1, 2000.0]
+    # re-claimed during the await: owes nothing yet, so its first-suppressed slot is unset
+    inv_mod._failure_event_state[key] = [2000.0, 0, 2000.0, 2000.0]
+    inv_mod._put_back_owed(key, [1000.0, 1, 1010.0, 1010.0])
+    assert inv_mod._failure_event_state[key] == [2000.0, 1, 2000.0, 1010.0]
+    inv_mod._put_back_owed(key, [900.0, 2, 950.0, 920.0])  # an older window merges in
+    assert inv_mod._failure_event_state[key] == [2000.0, 3, 2000.0, 920.0]
     inv_mod._reset_failure_event_state()
 
 
-async def test_sweeper_declares_a_quiet_sessions_count_without_a_later_failure(
-    monkeypatch, fail_bus
-):
-    """Review on #4433 (CodeRabbit): a session that swallows a failure and then
-    goes quiet makes no further claim. The sweep declares its count anyway,
-    against its own session, and only once the window has passed."""
+async def test_timer_leaves_a_sessions_count_to_its_owner(monkeypatch, fail_bus):
+    """#5141: the timer covers only unscoped entries. A session-scoped count is
+    flushed by the session's owner when it ends, window open or not, and is
+    declared once only."""
     import genesis.cc.invoker as inv_mod
     from genesis.observability.session_context import session_scope
 
     clock = {"t": 1000.0}
     monkeypatch.setattr(inv_mod.time, "monotonic", lambda: clock["t"])
     inv = CCInvocation(prompt="x", caller_tag="inbox.eval")
-    for _ in range(2):  # batch-a owes 1, then never fails again
+    for _ in range(2):  # batch-a owes 1
         with session_scope("batch-a"):
             await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
 
-    clock["t"] += 30.0
-    assert await inv_mod.declare_settled_failure_counts() == 0  # window still open
+    clock["t"] += 61.0
+    assert await inv_mod.declare_settled_failure_counts() == 0  # not the timer's
     assert not [e for e in fail_bus.events if e[4].get("retired")]
 
-    clock["t"] += 31.0
-    assert await inv_mod.declare_settled_failure_counts() == 1
+    assert await inv_mod.flush_session_failure_counts("batch-a") == 1
     declared = [e[4] for e in fail_bus.events if e[4].get("retired")]
     assert [(d["session_id"], d["coalesced"]) for d in declared] == [("batch-a", 1)]
     assert inv_mod._failure_event_state == {}
-    assert await inv_mod.declare_settled_failure_counts() == 0  # declared once only
+    assert await inv_mod.flush_session_failure_counts("batch-a") == 0  # declared once only
+
+
+async def test_session_flush_takes_only_that_session_and_ignores_none(monkeypatch, fail_bus):
+    """An owner's flush declares its own session's counts with the window still
+    open, leaves other sessions and unscoped callers alone, and a None session
+    (which never ends) is never flushed this way."""
+    import genesis.cc.invoker as inv_mod
+    from genesis.observability.session_context import session_scope
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(inv_mod.time, "monotonic", lambda: clock["t"])
+    inv = CCInvocation(prompt="x", caller_tag="inbox.eval")
+    for session in ("batch-a", "batch-a", "batch-b", "batch-b", None, None):
+        with session_scope(session):
+            await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
+    clock["t"] += 5.0  # every window still open
+
+    assert await inv_mod.flush_session_failure_counts(None) == 0
+    assert await inv_mod.flush_session_failure_counts("batch-a") == 1
+    owed = {k[3]: s[1] for k, s in inv_mod._failure_event_state.items()}
+    assert owed == {"batch-b": 1, None: 1}
 
 
 async def test_sweeper_declares_a_quiet_unscoped_callers_count(monkeypatch, fail_bus):
@@ -7449,22 +7470,25 @@ async def test_an_unscoped_retired_count_is_not_stored_against_the_claiming_sess
     inv_mod._reset_failure_event_state()
 
 
-async def test_sweeper_keeps_counts_when_there_is_no_bus(monkeypatch, fail_bus):
-    """Without a bus nothing could be declared, so nothing is retired."""
+async def test_no_count_is_taken_when_there_is_no_bus(monkeypatch, fail_bus):
+    """Without a bus nothing could be declared, so the timer, an owner's flush
+    and the shutdown flush all keep every count."""
     import genesis.cc.invoker as inv_mod
     from genesis.observability.session_context import session_scope
 
     clock = {"t": 1000.0}
     monkeypatch.setattr(inv_mod.time, "monotonic", lambda: clock["t"])
     inv = CCInvocation(prompt="x", caller_tag="inbox.eval")
-    for _ in range(2):
-        with session_scope("batch-a"):
+    for session in ("batch-a", "batch-a", None, None):
+        with session_scope(session):
             await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
     clock["t"] += 61.0
     monkeypatch.setattr(inv_mod, "_runtime_event_bus", lambda: None)
     assert await inv_mod.declare_settled_failure_counts() == 0
+    assert await inv_mod.flush_session_failure_counts("batch-a") == 0
+    assert await inv_mod.flush_all_failure_counts() == 0
     owed = {k[3]: s[1] for k, s in inv_mod._failure_event_state.items() if s[1]}
-    assert owed == {"batch-a": 1}
+    assert owed == {"batch-a": 1, None: 1}
 
 
 async def test_sweeper_loop_sweeps_each_interval_and_survives_errors(monkeypatch):
@@ -7489,30 +7513,66 @@ async def test_sweeper_loop_sweeps_each_interval_and_survives_errors(monkeypatch
     assert calls["n"] >= 3
 
 
-async def test_retired_count_is_dated_to_the_sessions_last_failure(monkeypatch, fail_bus):
-    """Review on #4433 (Codex): a count declared long after its failures must
-    not read as a fresh error. The declaration is back-dated to the session's
-    last failure (the swallowed one, not the first emit)."""
+def _iso_age_s(iso: str) -> float:
+    from datetime import UTC, datetime
+
+    return (datetime.now(UTC) - datetime.fromisoformat(iso)).total_seconds()
+
+
+async def test_a_crashed_sessions_count_is_reported_with_its_window(monkeypatch, fail_bus):
+    """#5141: a session that crashes never flushes. A later unrelated claim
+    retires its entry and reports the count, stamped now (no back-dating) with
+    the window of the swallowed failures in the payload. Never dropped."""
     import genesis.cc.invoker as inv_mod
     from genesis.observability.session_context import session_scope
 
     clock = {"t": 1000.0}
     monkeypatch.setattr(inv_mod.time, "monotonic", lambda: clock["t"])
     inv = CCInvocation(prompt="x", caller_tag="inbox.eval")
-    with session_scope("batch-a"):
-        await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
-    clock["t"] += 20.0  # the swallowed failure, at t=1020
-    with session_scope("batch-a"):
-        await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
+    for at in (1000.0, 1010.0, 1020.0):  # one emitted, two swallowed at 1010 and 1020
+        clock["t"] = at
+        with session_scope("batch-a"):
+            await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
 
-    clock["t"] = 1000.0 + 3 * 3600  # declared hours later, by an unrelated claim
+    clock["t"] = 1000.0 + 3600  # an hour later, an unrelated failure claims
     with session_scope("batch-b"):
         await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
     retired = [e[4] for e in fail_bus.events if e[4].get("retired")]
-    assert len(retired) == 1
-    assert retired[0]["occurred_seconds_ago"] == pytest.approx(3 * 3600 - 20.0)
-    fresh = [e[4] for e in fail_bus.events if not e[4].get("retired")]
-    assert all("occurred_seconds_ago" not in d for d in fresh)
+    assert [(d["session_id"], d["coalesced"]) for d in retired] == [("batch-a", 2)]
+    assert "occurred_seconds_ago" not in retired[0]
+    assert _iso_age_s(retired[0]["first_failure_at"]) == pytest.approx(3600 - 10.0, abs=5)
+    assert _iso_age_s(retired[0]["last_failure_at"]) == pytest.approx(3600 - 20.0, abs=5)
+
+
+async def test_an_unscoped_count_is_reported_by_the_timer_not_back_dated(monkeypatch):
+    """#5141: a tagged call outside any session has no owner, so the timer
+    reports its count. The event is stamped when written (the bus clock, not a
+    back-dated time) and carries the swallowed failures' window instead."""
+    from datetime import UTC, datetime
+
+    import genesis.cc.invoker as inv_mod
+    from genesis.observability.events import GenesisEventBus
+
+    wall = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    bus = GenesisEventBus(clock=lambda: wall)
+    monkeypatch.setattr(inv_mod, "_runtime_event_bus", lambda: bus)
+    inv_mod._reset_failure_event_state()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(inv_mod.time, "monotonic", lambda: clock["t"])
+    inv = CCInvocation(prompt="x", caller_tag="surplus.scan")
+    for at in (1000.0, 1015.0):  # one emitted, one swallowed
+        clock["t"] = at
+        await inv_mod._emit_invocation_failed_event(CCTimeoutError("slow"), inv, streaming=False)
+
+    clock["t"] = 1000.0 + 600
+    assert await inv_mod.declare_settled_failure_counts() == 1
+    summary = [e for e in bus._ring if e.details.get("retired")]
+    assert len(summary) == 1
+    assert summary[0].timestamp == wall.isoformat()  # stamped now, never back-dated
+    assert summary[0].details["session_id"] is None
+    assert summary[0].details["coalesced"] == 1
+    assert _iso_age_s(summary[0].details["last_failure_at"]) == pytest.approx(585.0, abs=5)
+    inv_mod._reset_failure_event_state()
 
 
 async def test_cancelled_declaration_puts_back_the_undeclared_counts(monkeypatch, fail_bus):

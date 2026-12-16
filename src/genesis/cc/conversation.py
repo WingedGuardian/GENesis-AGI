@@ -619,7 +619,29 @@ class ConversationLoop:
         /task or flip the model. When set, control tokens + task-intent content
         come ONLY from ``intent_text`` while *text* stays the LLM prompt (so the
         quoted context is preserved). ``None`` → scan *text* itself (unchanged).
+
+        The turn ends with this call: the CC failure counts the conversation's
+        session still owes are flushed, however the turn ends (#5141).
         """
+        from genesis.cc.invoker import flushing_session_failure_counts
+
+        async with flushing_session_failure_counts():
+            return await self._handle_message_turn(
+                text, user_id=user_id, channel=channel, thread_id=thread_id,
+                chat_id=chat_id, intent_text=intent_text,
+            )
+
+    async def _handle_message_turn(
+        self,
+        text: str,
+        *,
+        user_id: str,
+        channel: ChannelType,
+        thread_id: str | None = None,
+        chat_id: str | None = None,
+        intent_text: str | None = None,
+    ) -> str:
+        """The body of :meth:`handle_message`, which owns the turn's end."""
         try:
             from genesis.runtime import GenesisRuntime
             rt = GenesisRuntime.instance()
@@ -932,8 +954,12 @@ class ConversationLoop:
         """Like handle_message but uses streaming for live progress; keyword
         arguments as :meth:`_stream_turn`. A terminal reply is kept for the
         session's next learned-rules capture."""
+        from genesis.cc.invoker import flushing_session_failure_counts
+
         turn: dict[str, str] = {}
-        reply = await self._stream_turn(text, turn=turn, **kwargs)
+        # The turn's end flushes the session's owed CC failure counts (#5141).
+        async with flushing_session_failure_counts():
+            reply = await self._stream_turn(text, turn=turn, **kwargs)
         session_id = turn.get("terminal_session")
         if session_id:
             # One entry per turn: the text the terminal showed (the reply is

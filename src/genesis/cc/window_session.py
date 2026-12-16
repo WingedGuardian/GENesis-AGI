@@ -13,7 +13,12 @@ from tempfile import TemporaryDirectory
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from genesis.cc.checkout_lock import checkout_admission
-from genesis.cc.invoker import CCInvoker, _settings_env_pins, cost_is_cumulative_for
+from genesis.cc.invoker import (
+    CCInvoker,
+    _settings_env_pins,
+    cost_is_cumulative_for,
+    flush_session_failure_counts,
+)
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, SessionType, clamp_effort, model_supports_effort
 from genesis.cc.window_process import (
@@ -206,7 +211,14 @@ class WindowSession:
                 await asyncio.shield(self._close_task)
             except asyncio.CancelledError:
                 cancelled = True
-        self._close_task.result()
+        try:
+            self._close_task.result()
+        finally:
+            # The window's session ends here, however the close went: declare
+            # any CC failure count it still owes (#5141). Idempotent, and
+            # observability only: it must not mask the close's own outcome.
+            with contextlib.suppress(Exception):
+                await flush_session_failure_counts(self.session_row_id)
         if cancelled:
             raise asyncio.CancelledError
 
