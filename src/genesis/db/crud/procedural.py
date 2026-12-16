@@ -413,6 +413,60 @@ async def list_active(
     return [dict(r) for r in await cursor.fetchall()]
 
 
+# The columns the hourly promoter actually reads (learning/procedural/
+# promoter.py: tier computation, demotion evidence, quarantine guard and
+# draft clearing). ``list_promotion_candidates`` projects exactly these
+# instead of the unbounded ``SELECT *`` it replaces (which also returned
+# e.g. the 4 KB ``principle_embedding`` blob and steps/principle JSON the
+# promoter never looks at). #4960 measured the old hourly candidate read at
+# 12.1 s, 8.1 s and 3.0 s in three consecutive runs against a 2 s target and
+# leaves the cause open; local before/after timings are in the PR discussion.
+_PROMOTION_CANDIDATE_COLUMNS = (
+    "confidence",
+    "id",
+    "task_type",
+    "activation_tier",
+    "success_count",
+    "failure_count",
+    "failure_modes",
+    "promotion_history",
+    "draft",
+    "invocation_count",
+    "tool_trigger",
+    "lesson",
+)
+
+
+async def list_promotion_candidates(db: aiosqlite.Connection) -> list[dict]:
+    """Every promotion candidate, narrow columns only.
+
+    Population is exactly ``list_active(db, lessons=False, limit=None)`` plus
+    ``list_lessons(db)``: both filter ``deprecated = 0 AND quarantined = 0``
+    and partition on ``lesson`` NULL vs NOT NULL, so the union is the single
+    predicate below. Unbounded on purpose, like both listings it replaces --
+    the promoter must evaluate every active row, so no LIMIT may be added to
+    make this read faster (#4960). Ordered by confidence DESC, the earned
+    rows' previous order; lessons interleave by confidence now instead of
+    trailing by created_at, which changes no decision (each row is evaluated
+    independently of the others).
+
+    Backed by the covering partial index ``idx_procedural_promotion_candidates``
+    (the projected columns in confidence order plus the predicate columns
+    ``deprecated``/``quarantined`` after ``id``, same predicate), so the read
+    is an index-only scan in confidence order with no sorter and no
+    table-page fetches. The predicate columns must be in the index key:
+    without them SQLite 3.40 plans this read as USING INDEX, not
+    USING COVERING INDEX. ``_PROMOTION_CANDIDATE_COLUMNS`` leads with
+    ``confidence`` so the SELECT list matches the index key order.
+    """
+    sql = (  # noqa: S608 - column list is the module constant above, never caller input
+        f"SELECT {', '.join(_PROMOTION_CANDIDATE_COLUMNS)} FROM procedural_memory "
+        "WHERE deprecated = 0 AND quarantined = 0 ORDER BY confidence DESC"
+    )
+    cursor = await db.execute(sql)
+    return [dict(r) for r in await cursor.fetchall()]
+
+
 async def list_quarantined(db: aiosqlite.Connection) -> list[dict]:
     """List all quarantined procedures."""
     cursor = await db.execute(

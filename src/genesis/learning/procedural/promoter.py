@@ -107,10 +107,12 @@ async def promote_and_demote(db: aiosqlite.Connection) -> dict:
 
     Returns summary: {"promotions": N, "demotions": N, "quarantined": N}.
     """
-    # Earned rows and lessons are listed apart, so lessons (all at the same
-    # authored confidence) never push earned rows out of the earned window.
-    # Every lesson is checked for quarantine; none is ever promoted.
-    rows = await procedural.list_active(db, lessons=False, limit=None) + await procedural.list_lessons(db)
+    # One narrow, unbounded read of every candidate (earned rows and lessons
+    # together; see procedural.list_promotion_candidates for why the union of
+    # the two old listings is the single predicate there, and why no LIMIT may
+    # be added). Every lesson is checked for quarantine below; none is ever
+    # promoted.
+    rows = await procedural.list_promotion_candidates(db)
     promotions = 0
     demotions = 0
     quarantined = 0
