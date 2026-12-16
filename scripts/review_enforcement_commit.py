@@ -238,8 +238,8 @@ def _is_docs_or_config(path: str) -> bool:
     return ext.lower() in _DOCS_CONFIG_EXTS
 
 
-def _seg_dash_C(argv) -> str | None:
-    """The dir named by a GLOBAL ``git -C <dir>`` in a segment's argv, else None.
+def _seg_dash_C_values(argv) -> list[str]:
+    """Every dir named by a GLOBAL ``git -C <dir>`` in a segment's argv, in order.
 
     Only the ``-C`` that precedes the git SUBCOMMAND is the "run as if started in
     <dir>" global option. A ``-C`` AFTER the subcommand is that subcommand's own
@@ -250,11 +250,14 @@ def _seg_dash_C(argv) -> str | None:
     bogus ``<cwd>/HEAD`` dir. So walk only the global-option prefix and stop at
     the first non-option token (the subcommand)."""
     argv = argv or []
+    values: list[str] = []
     i = 1  # argv[0] is the executable ("git")
     while i < len(argv):
         tok = argv[i]
         if tok == "-C" and i + 1 < len(argv):
-            return argv[i + 1]
+            values.append(argv[i + 1])
+            i += 2
+            continue
         if tok in _GIT_GLOBAL_VALUE_FLAGS:  # another global value-flag: skip flag+value
             i += 2
             continue
@@ -262,7 +265,15 @@ def _seg_dash_C(argv) -> str | None:
             i += 1
             continue
         break  # reached the subcommand — any later -C belongs to it, not to git
-    return None
+    return values
+
+
+def _seg_dash_C(argv) -> str | None:
+    """The dir named by the FIRST global ``git -C <dir>``, else None. A caller that
+    decides which repository a command acts in must also refuse more than one
+    (``_seg_dash_C_values``): git applies them one after another (#5830)."""
+    values = _seg_dash_C_values(argv)
+    return values[0] if values else None
 
 
 def _cd_target(raw: str):
@@ -410,6 +421,11 @@ def _effective_diff_cwd(command: str, payload: dict, segs: list, commit_seg=None
             elif cd is not None:
                 cur = _resolve_against(cur, cd)
     if commit_seg is not None:
+        if len(_seg_dash_C_values(getattr(commit_seg, "argv", None))) > 1:
+            # git applies every `-C` in turn (an absolute one replaces, a relative
+            # one joins), and reading only the first let `git -C / -C <repo>
+            # commit` be checked against `/` (#5830). More than one: unknown.
+            return _CWD_UNKNOWN
         dash_c = _seg_dash_C(getattr(commit_seg, "argv", None))
         if dash_c is not None:
             if dash_c.startswith("~") or any(ch in dash_c for ch in "$`\\*?[{()<>"):
@@ -1817,7 +1833,7 @@ def _is_local_remote_url(url: str) -> bool:
 #: Git GLOBAL options the exemption tolerates before the subcommand: ``-c`` sets a
 #: config value for that one invocation; ``-C`` changes directory. Neither can
 #: point git at a repository other than the one the effective cwd resolves to,
-#: provided ``-C`` appears at most once (``_effective_diff_cwd`` reads the first).
+#: provided ``-C`` appears at most once (``_effective_diff_cwd`` refuses more).
 #: (A ``-c core.hooksPath=…`` hook could itself commit elsewhere; so could a
 #: repository's own hooks, on the base code too. That is arbitrary code the
 #: operator installed, outside what a pre-command check can model.)
@@ -2361,7 +2377,7 @@ def main() -> None:
             _deny(
                 "BLOCKED: cannot verify which branch this commit lands on — its "
                 "working directory comes from a shell variable, command "
-                "substitution, subshell, or unexpanded/nonexistent path that this "
+                "substitution, subshell, more than one `git -C`, or unexpanded/nonexistent path that this "
                 "guard cannot safely evaluate, so it fails closed. Re-run with a "
                 "LITERAL absolute path: `cd /abs/path && git commit …` or "
                 '`git -C /abs/path commit …` (not `cd "$VAR"`).'
