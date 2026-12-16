@@ -320,7 +320,9 @@ def _commit_files(
 ) -> tuple[set[str], set[str]]:
     """(all_files, new_files) a commit would include."""
     files, new = set(), set()
-    for line in _git(git_dir, ["diff", "--cached", "--name-status"], timeout).splitlines():
+    for line in _git(
+        git_dir, ["diff", "--cached", "--name-status", "--no-relative"], timeout
+    ).splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
             continue
@@ -335,7 +337,9 @@ def _commit_files(
         a in ("-a", "--all") or (a.startswith("-") and not a.startswith("--") and "a" in a)
         for a in args
     ):
-        for line in _git(git_dir, ["diff", "HEAD", "--name-status"], timeout).splitlines():
+        for line in _git(
+            git_dir, ["diff", "HEAD", "--name-status", "--no-relative"], timeout
+        ).splitlines():
             parts = line.split("\t")
             if len(parts) < 2 or parts[0].startswith("D"):
                 continue
@@ -530,7 +534,11 @@ def main() -> int:
             if not files:
                 continue
             cur_allow = repos.get(key, {}).get("allow_paths", []) or []
-            s, w = _classify(files, new_files, git_dir, cur_allow, foreign, settings)
+            # Porcelain and diff paths are relative to the repository root, not to
+            # the directory the command ran in, so content is read from the root;
+            # from a subdirectory the join named nothing and the check was skipped.
+            root = _git(git_dir, ["rev-parse", "--show-toplevel"], timeout).strip() or git_dir
+            s, w = _classify(files, new_files, root, cur_allow, foreign, settings)
             strong.extend(s)
             weak.extend(w)
             cur_key = key
