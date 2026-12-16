@@ -149,8 +149,12 @@ axis only: `kind:defect` for a bug report (the bug form also applies it), and
 `source:contributor` for an outside author. Whatever is still missing gets
 `labels-missing` until a hand fix completes it; issues opened before the rule are
 not labelled. A typical session filing: `-l kind:gap -l area:memory
--l source:session -l priority:normal`. `area:tooling` covers the development
-machinery (hooks, gates, CI, review and merge, dev scripts); `area:other` is for
+-l source:session -l priority:normal`. `area:gates` covers the review, merge,
+push, commit and PR-open gates and the review tooling: that work is maintainers-only,
+always, so every filing path refuses an invitation beside it and the premise gate
+strips one (owner, 2026-12-16; the autonomous-CLI approval gate stays
+`area:autonomy`). `area:tooling` covers the rest of the development machinery
+(other hooks, CI, dev scripts); `area:other` is for
 work that truly has no single domain. If gh says a label was not found, run
 `python3 scripts/sync_issue_labels.py` once: it creates the missing labels and
 never edits an existing one.

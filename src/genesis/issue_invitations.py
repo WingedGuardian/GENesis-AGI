@@ -9,7 +9,9 @@ up", and gap, hardening and tracking work waits on a maintainer's design call.
 
 So a runtime proposal may carry an invitation only beside ``kind:defect`` or
 ``kind:docs`` and no gated kind, and may never carry ``design-decided``, which is a
-maintainer's act on GitHub. ``maintainers-only`` is the non-inviting value. The
+maintainer's act on GitHub. Nor beside ``area:gates`` at all: review-gate work is
+maintainers-only, always (owner, 2026-12-16). ``maintainers-only`` is the
+non-inviting value. The
 session filing script (``scripts/file_tracker_issue.py``) applies the same kinds
 with its own copy of these names; ``scripts/premise_gate.py`` rule 5 is the
 server-side backstop for issues its workflow sees (not one a workflow opens with its
@@ -32,6 +34,8 @@ HOLD_LABELS = frozenset(
 DESIGN_LABEL = "design-decided"
 DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
 INVITABLE_KINDS = frozenset({"kind:defect", "kind:docs"})
+#: Held equal to the gate's ``MAINTAINER_AREAS`` and the filing script's by a contract test.
+MAINTAINER_AREAS = frozenset({"area:gates"})
 
 
 def invitation_refusal(labels: list[str]) -> str | None:
@@ -55,6 +59,12 @@ def invitation_refusal(labels: list[str]) -> str | None:
     invites = sorted(folded & INVITATION_LABELS)
     if not invites:
         return None
+    reserved = sorted(folded & MAINTAINER_AREAS)
+    if reserved:
+        return (
+            f"{', '.join(invites)} invites outside contributors, but {', '.join(reserved)} "
+            f"is review-gate work, which is maintainers-only; use {WAITING_LABEL!r}"
+        )
     held = sorted(folded & HOLD_LABELS)
     if held:
         return (

@@ -1811,3 +1811,45 @@ def test_evidence_the_hook_blocks_when_the_server_labels_or_the_rule_finds_a_pro
     code, _, err = _call(monkeypatch, capsys, _create(_filed(tmp_path, text)))
     assert (code == 2) == (bool(labelled) or rule), (body, plan.add, rule, err)
     assert ("BLOCKED (issue evidence)" in err) == rule
+
+
+# -- area:gates advisory (owner, 2026-12-16): a NOTE, never a block ---------------
+
+_GATE_BODY = NEW_PROBLEM.replace("`scripts/x.py`", "`scripts/hooks/git_push_guard.py`")
+_GATES_LABELS = ("kind:gap", "area:gates", "source:session", "priority:normal")
+
+
+def _advisory(out: str) -> str:
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def test_a_gate_file_outside_area_gates_gets_a_note_and_still_files(monkeypatch, capsys, tmp_path):
+    command = _create("-F", str(_file(tmp_path, _GATE_BODY)))
+    code, out, err = _call(monkeypatch, capsys, command)
+    assert (code, err) == (0, "")
+    note = _advisory(out)
+    assert "NOTE (issue area)" in note and "scripts/hooks/git_push_guard.py" in note
+    assert "area:gates" in note
+
+
+def test_a_gate_file_under_area_gates_gets_no_note(monkeypatch, capsys, tmp_path):
+    command = _create("-F", str(_file(tmp_path, _GATE_BODY)), labels=_GATES_LABELS)
+    assert _call(monkeypatch, capsys, command) == (0, "", "")
+
+
+def test_a_file_off_the_hook_surface_gets_no_note(monkeypatch, capsys, tmp_path):
+    command = _create("-F", str(_file(tmp_path, NEW_PROBLEM)))
+    assert _call(monkeypatch, capsys, command) == (0, "", "")
+
+
+def test_a_gate_file_in_the_title_gets_a_note(monkeypatch, capsys, tmp_path):
+    command = _create("-F", str(_file(tmp_path, NEW_PROBLEM)))
+    command = command.replace("-t 'A title'", "-t 'scripts/review_state.py drifts'")
+    code, out, err = _call(monkeypatch, capsys, command)
+    assert (code, err) == (0, "") and "scripts/review_state.py" in _advisory(out)
+
+
+def test_the_note_rides_along_with_a_block(monkeypatch, capsys, tmp_path):
+    body = MISSING + " See scripts/hooks/git_push_guard.py."
+    code, _, err = _call(monkeypatch, capsys, _create("-F", str(_file(tmp_path, body))))
+    assert code == 2 and "NOTE (issue area)" in err

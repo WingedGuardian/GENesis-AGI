@@ -66,6 +66,7 @@ gate-surface:
           - 'scripts/premise_gate.py'
           - 'scripts/issue_labels.py'
           - 'scripts/issue_evidence.py'
+          - 'scripts/issue_gates_note.py'
           - 'config/issue_labels.yaml'
           - 'scripts/delivery_marker.py'
           - 'scripts/review_budget.py'
