@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
 """Undo the alias-text repair (data migration d20261215064530) from its backups.
 
+It restores memory text (``memory_fts``) and Qdrant points only: the repair
+never rewrites a pending embedding (it waits until the recovery worker has
+embedded it), so there is none to restore. If the embedding recovery worker
+publishes a point while this runs, run the script again once it settles: a
+re-run restores that point.
+
 Each repair attempt wrote its own append-only backup,
-``~/.genesis/backups/alias-text-repair-<ts>-<attempt>.jsonl``: a row per copy it
-was about to change, with the old text and, for a memory with a Qdrant point,
+``~/.genesis/backups/alias-text-repair-<ts>-<attempt>.jsonl``: a row per memory
+it was about to change, with the old text and, for a memory with a Qdrant point,
 the point's old payload ``content`` and old vector. With no file arguments every
-backup in that directory is read. Each copy is restored to the EARLIEST state
+backup in that directory is read. Each memory is restored to the EARLIEST state
 any of them recorded: its earliest text, and the earliest point state backed up
 (a later attempt may have backed up a point its predecessor had already
 rewritten). A torn last line (an append that did not finish) is skipped; any
 other unreadable line stops the script before it changes anything.
 
-Guarded, and a copy is never split: its text is restored only while it holds a
+Guarded, and a memory is never split: its text is restored only while it holds a
 text one of the attempts wrote, its point only while the point shows such a text
 (or still its earliest one), and when either has changed since the repair, both
-are left as they are and counted (``left_changed_since``). Qdrant first (vector
-and payload content of the existing point; never an upsert), then SQLite.
-Running it twice changes nothing the second time.
+are left as they are and counted (``left_changed_since``). A point that exists
+now although none was backed up (made after the repair) is such a change when
+it shows a text the repair wrote, since its old vector is not on record. Qdrant
+first (vector and payload content of the existing point; never an upsert), then
+SQLite, committed per memory, so no SQLite write lock is held across the next
+Qdrant call. Running it twice changes nothing the second time.
 
 It refuses (exit 2) unless the migration's ``data_migrations`` row is
 ``completed``: before that, the next boot would repair the restored texts again.
@@ -43,8 +52,8 @@ from genesis.db.data_migrations import (  # noqa: E402
 )
 
 
-def load(paths: list[Path]) -> dict[tuple[str, str], list[dict]]:
-    """Every recorded row per copy, earliest first (by attempt, then file order).
+def load(paths: list[Path]) -> dict[str, list[dict]]:
+    """Every recorded row per memory, earliest first (by attempt, then file order).
     Reads every file in full first, so a corrupt one stops the script before any write."""
     rows = []
     for path in paths:
@@ -52,32 +61,28 @@ def load(paths: list[Path]) -> dict[tuple[str, str], list[dict]]:
             if "applied" not in row:
                 rows.append((row["attempt"], row["at"], str(path), n, row))
     rows.sort(key=lambda r: r[:4])
-    copies: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    copies: dict[str, list[dict]] = defaultdict(list)
     for *_, row in rows:
-        key = row["memory_id"] if row["store"] == "memory_fts" else row["row"]
-        copies[(row["store"], key)].append(row)
+        copies[row["memory_id"]].append(row)
     return copies
 
 
-def _text_state(db: sqlite3.Connection, store: str, key: str, old: str, written: set[str]) -> str:
+def _text_state(db: sqlite3.Connection, mid: str, old: str, written: set[str]) -> str:
     """``restore`` (holds a text the repair wrote), ``done`` (holds the old text,
-    or the copy is gone) or ``changed`` (anything else)."""
-    sql = (
-        "SELECT content FROM memory_fts WHERE memory_id = ?"
-        if store == "memory_fts"
-        else "SELECT content FROM pending_embeddings WHERE id = ?"
-    )
-    texts = [r[0] for r in db.execute(sql, (key,))]
+    or the memory is gone) or ``changed`` (anything else)."""
+    texts = [r[0] for r in db.execute("SELECT content FROM memory_fts WHERE memory_id = ?", (mid,))]
     if any(t in written for t in texts):
         return "restore"
     return "done" if all(t == old for t in texts) else "changed"
 
 
-def _point_state(client, first: dict | None, written: set[str]) -> tuple[str, str | None]:
-    """(``restore`` | ``done`` | ``changed``, the collection holding the point)."""
-    if first is None:
-        return "done", None
-    mid, labelled = first["memory_id"], first["collection"]
+def _point_state(
+    client, mid: str, labelled: str | None, first: dict | None, written: set[str]
+) -> tuple[str, str | None]:
+    """(``restore`` | ``done`` | ``changed``, the collection holding the point).
+    With no point backed up (``first`` None), a point that exists now and shows a
+    text the repair wrote is ``changed``: its old vector is not on record."""
+    labelled = labelled or "episodic_memory"
     for collection in (labelled, repair._OTHER.get(labelled)):
         if collection is None:
             continue
@@ -86,6 +91,8 @@ def _point_state(client, first: dict | None, written: set[str]) -> tuple[str, st
         )
         if got:
             shown = (got[0].payload or {}).get("content")
+            if first is None:
+                return ("changed" if shown in written else "done"), collection
             if shown == first["payload_content"] and got[0].vector == first["vector"]:
                 return "done", collection
             if shown in written or shown == first["payload_content"]:
@@ -94,20 +101,21 @@ def _point_state(client, first: dict | None, written: set[str]) -> tuple[str, st
     return "done", None  # the point is gone
 
 
-def revert(copies: dict[tuple[str, str], list[dict]], db: sqlite3.Connection, client) -> Counter:
+def revert(copies: dict[str, list[dict]], db: sqlite3.Connection, client) -> Counter:
     from qdrant_client.models import PointVectors
 
     counts: Counter = Counter()
-    for (store, key), recorded in copies.items():
+    for mid, recorded in copies.items():
         old, written = recorded[0]["old_text"], {r["new_text"] for r in recorded}
         point = next((r for r in recorded if r.get("vector") is not None), None)
-        text = _text_state(db, store, key, old, written)
-        pstate, collection = _point_state(client, point, written)
+        text = _text_state(db, mid, old, written)
+        pstate, collection = _point_state(
+            client, mid, recorded[0].get("collection"), point, written
+        )
         if "changed" in (text, pstate):
             counts["left_changed_since"] += 1
             continue
         if pstate == "restore":
-            mid = point["memory_id"]
             client.update_vectors(
                 collection_name=collection, points=[PointVectors(id=mid, vector=point["vector"])]
             )
@@ -119,15 +127,14 @@ def revert(copies: dict[tuple[str, str], list[dict]], db: sqlite3.Connection, cl
             counts["points_restored"] += 1
         if text == "restore":
             marks = ",".join("?" * len(written))
-            column = "memory_id" if store == "memory_fts" else "id"
             db.execute(
-                f"UPDATE {store} SET content = ? WHERE {column} = ? AND content IN ({marks})",  # noqa: S608 - fixed names
-                (old, key, *sorted(written)),
+                f"UPDATE memory_fts SET content = ? WHERE memory_id = ? AND content IN ({marks})",  # noqa: S608 - fixed names
+                (old, mid, *sorted(written)),
             )
+            db.commit()  # per memory: the write lock is never held across a Qdrant call
             counts["texts_restored"] += 1
         if text == pstate == "done":
             counts["already_restored"] += 1
-    db.commit()
     return counts
 
 

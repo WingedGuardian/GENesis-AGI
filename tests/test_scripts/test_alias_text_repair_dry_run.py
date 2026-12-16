@@ -522,8 +522,33 @@ def test_an_unreadable_cutoff_is_reported_and_plans_nothing(tmp_path, capsys, mo
         raise CutoffUnreadable("cannot read the fix's history: git exited 128")
 
     monkeypatch.setattr(script, "fix_cutoff", unreadable)
-    assert _run(script, repo, db_path) == 0
+    calls: list = []
+    rc = script.main(
+        ["--db", str(db_path)],
+        http=_fake_qdrant(calls),
+        references=["src/genesis/cc/x.py"],
+        source=[],
+        veto=[],
+        repo=repo,
+    )
+    assert rc == 0
     out = capsys.readouterr().out
     assert "fix cutoff: UNKNOWN (unreadable now, try again:" in out
     assert "git exited 128" in out
     assert "Candidate tokens: 0;" in out
+    # 4940620116: nothing can be planned, so Qdrant (perhaps down too) is not read
+    assert calls == []
+
+
+# PC-13 (a): a pending embedding not yet embedded is planned but never rewritten;
+# the report counts the memories the repair waits on instead.
+def test_pending_embeddings_are_reported_as_waiting_not_as_changes(tmp_path, capsys):
+    repo, db_path = _setup(tmp_path)
+    refs = ("src/genesis/cc/x.py", "scripts/cc-slot.sh")
+    assert _run(_load_script(), repo, db_path, references=refs) == 0
+    out = capsys.readouterr().out
+    assert "Memories the repair waits on (" in out
+    assert re.search(r"Memories the repair waits on \(.*\): 1\n", out)
+    changes = out.split("## Rows the repair would change, per store and source", 1)[1]
+    changes = changes.split("\n\n", 1)[0]
+    assert "pending_embeddings" not in changes and "episodic_memory" in changes

@@ -25,6 +25,7 @@ from genesis.memory.alias_repair import (
     ReferenceSet,
     Row,
     fix_cutoff,
+    fix_dates,
     install_references,
     plan_row,
     read_source_messages,
@@ -493,7 +494,8 @@ def _history(
     attempts: int = 1,
 ) -> tuple[sqlite3.Connection, Path, dict[str, str]]:
     """A repo whose commit "fix" adds the fix's migration, and a DB recording
-    ``updates`` as (started_at, old, new) by commit label, plus the migration's first run.
+    ``updates`` as (started_at, old, new[, completed_at]) by commit label, plus the
+    migration's first run.
     ``reflog`` replaces HEAD's reflog with (old, new, ISO time) moves by label; by
     default it is empty, so only update_history can date the fix."""
     repo = _git_repo(tmp_path / "r", {"README": b"x\n"})
@@ -520,7 +522,8 @@ def _history(
         ).stdout.strip()
     db = sqlite3.connect(tmp_path / "g.db")
     db.execute(
-        "CREATE TABLE update_history (id TEXT, started_at TEXT, old_commit TEXT, new_commit TEXT)"
+        "CREATE TABLE update_history (id TEXT, started_at TEXT, old_commit TEXT, new_commit TEXT,"
+        " completed_at TEXT)"
     )
     db.execute("CREATE TABLE data_migrations (id TEXT, started_at TEXT, attempts INTEGER)")
 
@@ -528,8 +531,11 @@ def _history(
         return shas.get(label, label)[:9] if label else None
 
     db.executemany(
-        "INSERT INTO update_history VALUES (?, ?, ?, ?)",
-        [(str(i), at, short(old), short(new)) for i, (at, old, new) in enumerate(updates)],
+        "INSERT INTO update_history VALUES (?, ?, ?, ?, ?)",
+        [
+            (str(i), at, short(old), short(new), done[0] if done else None)
+            for i, (at, old, new, *done) in enumerate(updates)
+        ],
     )
     if first_run is not None:
         db.execute(
@@ -1321,4 +1327,74 @@ def test_an_unreadable_deploy_history_or_git_is_unreadable(tmp_path):
         fix_cutoff(db, tmp_path / "not-a-repo")
     db.execute("DROP TABLE update_history")
     with pytest.raises(CutoffUnreadable, match="deploy history"):
+        fix_cutoff(db, repo)
+
+
+# ── PR #5842 round 1: the fix's arrival (PC-13 (b)) and bounded git reads ────
+
+
+def test_the_arrival_is_when_the_delivering_update_completed(tmp_path):
+    done = "2027-11-08T01:12:37+02:00"  # 2027-11-07T23:12:37Z
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None)
+    cutoff, why, arrival = fix_dates(db, repo)
+    assert (cutoff, "update" in why) == (AT_T1, True)  # the row cutoff is unchanged
+    assert arrival == datetime(2027, 11, 7, 23, 12, 37, tzinfo=UTC)
+    assert fix_cutoff(db, repo) == (cutoff, why)
+
+
+@pytest.mark.parametrize("done", [None, "2027-11-07T23:12:37"])
+def test_an_unreadable_completion_puts_the_arrival_at_now(tmp_path, done):
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None)
+    asked = datetime.now(UTC)
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == AT_T1 and asked <= arrival <= datetime.now(UTC)
+
+
+def test_the_reflog_arrival_is_the_move_itself_with_no_lead(tmp_path):
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later", "2027-11-08T04:12:37+00:00")],
+        None,
+        reflog=_PULLED + _THEN_UPDATE,
+    )
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == AT_PULL
+    assert arrival == AT_PULL + timedelta(seconds=60)
+
+
+def test_with_both_records_the_later_arrival_stands(tmp_path):
+    reflog = [
+        ("zero", "base", "2026-11-06T19:42:37+00:00"),
+        ("base", "fix", "2027-11-07T21:42:37+00:00"),
+        *_THEN_UPDATE,
+    ]
+    done = "2027-11-07T23:12:37+00:00"
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None, reflog=reflog)
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == datetime(2027, 11, 7, 21, 41, 37, tzinfo=UTC)
+    assert arrival == datetime(2027, 11, 7, 23, 12, 37, tzinfo=UTC)
+
+
+def test_no_cutoff_has_no_arrival(tmp_path):
+    db, repo, _ = _history(tmp_path, [], "2027-11-07T23:28:55+00:00")
+    cutoff, why, arrival = fix_dates(db, repo)
+    assert (cutoff, arrival) == (None, None) and why
+
+
+def test_a_git_read_past_its_timeout_is_a_failed_read(tmp_path, monkeypatch):
+    """4940620168: a stalled git read is bounded, and a failed read (a deferral),
+    never a wait without end."""
+    import genesis.memory.alias_repair as ar
+
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], None)
+
+    def stall(cmd, **kwargs):
+        assert kwargs.get("timeout") == ar.GIT_TIMEOUT_S
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(ar.subprocess, "run", stall)
+    with pytest.raises(GitReadError, match="timed out") as caught:
+        ar._git(repo, "rev-parse", "HEAD")
+    assert caught.value.returncode is None
+    with pytest.raises(CutoffUnreadable, match="timed out"):
         fix_cutoff(db, repo)

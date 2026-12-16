@@ -7,6 +7,8 @@ pending embeddings, the stores ``MemoryStore.store`` wrote through it), and
 prints what the repair would do:
 
 - rows per store and per source, and rows the S3 guard skips;
+- memories the repair waits on: a pending embedding not yet embedded is planned
+  but never rewritten, and the memory is repaired once it is embedded (PC-13);
 - tokens restored per original spelling and per proving tier;
 - tokens left, by reason;
 - the full table of distinct garbled tokens with their restoration and the
@@ -192,10 +194,15 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         "Rows with candidate tokens, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in plans),
     )
-    changed = [p for p in plans if p.new != p.row.content]
+    changed = alias_repair_rows.targets(plans)
     table(
         "Rows the repair would change, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in changed),
+    )
+    print(
+        "\nMemories the repair waits on (a pending embedding not yet embedded; "
+        f"never rewritten, repaired once embedded): {len(alias_repair_rows.waiting(rows, plans))}",
+        file=out,
     )
 
     by_text: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -324,15 +331,19 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
     db = _open_read_only(db_path)
     client = http or httpx.Client(base_url=args.qdrant_url or env.qdrant_url(), timeout=60)
     try:
+        unreadable = False
         try:
             args.cutoff, why = fix_cutoff(db, repo)
         except CutoffUnreadable as exc:
-            args.cutoff, why = None, f"unreadable now, try again: {exc}"
+            args.cutoff, why, unreadable = None, f"unreadable now, try again: {exc}", True
         if args.cutoff is None:
             print(f"fix cutoff: UNKNOWN ({why}); nothing is planned", file=out)
         else:
             print(f"fix cutoff: {args.cutoff.isoformat()} ({why})", file=out)
-        rows = read_rows(db, client, list(spelled))
+        if unreadable:  # nothing can be planned: no Qdrant read, which may be down too
+            rows = alias_repair_rows.read_rows(db, lambda _c, _ids: {}, list(spelled))
+        else:
+            rows = read_rows(db, client, list(spelled))
     finally:
         db.close()
         if http is None:

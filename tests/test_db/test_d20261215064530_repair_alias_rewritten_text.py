@@ -39,7 +39,7 @@ _MEMORIES = {
     M2: ("cleared ~/.genesis/Claude Code-tmp/old files", BEFORE, None),  # text-index-only
     M3: ("edit src/genesis/Claude Code/x.py again", BEFORE, "a different text"),
     M4: ("edit src/genesis/Claude Code/x.py later", BEFORE, "same"),  # tombstoned
-    M5: ("ran scripts/Claude Code-slot.sh", BEFORE, None),  # pending embed
+    M5: ("ran scripts/Claude Code-slot.sh", BEFORE, None),  # its pending row embedded
     M6: ("Claude Code is the CLI", BEFORE, "same"),  # prose
     M7: ("edit src/genesis/Claude Code/x.py after", AFTER, "same"),  # after the fix
     M8: ("see src/genesis/Claude Code/x.py here", BEFORE, "same"),
@@ -158,7 +158,7 @@ def _seed(path: pathlib.Path) -> dict:
                 "vector": [0.1 * n, 0.2, 0.3],
             }
     db.execute(
-        "INSERT INTO pending_embeddings VALUES ('p5', ?, ?, 'pending', 'conversation', NULL, "
+        "INSERT INTO pending_embeddings VALUES ('p5', ?, ?, 'embedded', 'conversation', NULL, "
         "NULL, ?)",
         (M5, _MEMORIES[M5][0], BEFORE),
     )
@@ -209,7 +209,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(mig, "_backup_dir", lambda: box["backups"])
     monkeypatch.setattr(mig, "_repo", lambda: tmp_path)
     monkeypatch.setattr(mig, "_planning_inputs", lambda repo, aliases: (REFS, [], []))
-    monkeypatch.setattr(mig, "fix_cutoff", lambda db, repo: box["cutoff"].pop(0))
+    monkeypatch.setattr(mig, "fix_dates", lambda db, repo: _dated(box["cutoff"].pop(0)))
     monkeypatch.setattr(mig, "_PROC", box["proc"])
     monkeypatch.setattr(mig, "_PROVIDER", box["provider"])
     monkeypatch.setattr(mig, "_PAUSE_S", 0.0)
@@ -239,6 +239,11 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mig, "connect_sqlite_rw", connect)
     return box
+
+
+def _dated(answer: tuple) -> tuple:
+    """A (cutoff, why) answer gains the arrival, by default the cutoff itself."""
+    return answer if len(answer) == 3 else (*answer, answer[0])
 
 
 #: Boot 1,000 s before the cutoff, so a start in ticks maps onto either side of it.
@@ -281,7 +286,7 @@ def test_repairs_proven_tokens_in_both_stores_and_verifies(env):
     texts = _texts(env["db"])
     for mid, fixed in FIXED.items():
         assert texts[mid] == fixed
-    assert texts["p5"] == FIXED[M5]
+    assert texts["p5"] == _MEMORIES[M5][0]  # a pending copy is never rewritten (PC-13)
     # left: the payload disagreed, a delete is pending, prose, written after the fix
     for mid in (M3, M4, M6, M7):
         assert texts[mid] == before[mid]
@@ -327,7 +332,7 @@ def test_backup_is_written_and_fsynced_before_the_first_change(env):
         [0.1, 0.2, 0.3],
     )
     assert by_id[("memory_fts", M2)]["vector"] is None  # no point to back up
-    assert ("pending_embeddings", M5) in by_id
+    assert {r["store"] for r in rows} == {"memory_fts"}  # no pending copy is backed up
 
 
 def test_qdrant_is_written_before_sqlite_and_never_by_upsert(env):
@@ -572,8 +577,8 @@ def test_rows_of_an_attempt_that_never_applied_do_not_fail_verify(env, monkeypat
 
 
 def test_a_point_rebuilt_from_the_old_text_is_reconciled(env):
-    """SF-2 (the reviewer's race): M5 had no point when phase 1 ran; the recovery
-    worker read the old pending text and built the point after phase 2."""
+    """SF-2: M5 had no point when phase 1 ran; a point built from text read before
+    the repair (a queue row re-queued after planning, say) shows the old text."""
     mig.migrate()
     _points(env)[M5] = {
         "payload": {"content": _MEMORIES[M5][0], "memory_type": "episodic", "tags": []},
@@ -652,7 +657,7 @@ def test_a_cutoff_that_cannot_be_read_now_defers_instead_of_completing(env, monk
         raise CutoffUnreadable("cannot read the fix's history: git exited 128")
 
     before = _texts(env["db"])
-    monkeypatch.setattr(mig, "fix_cutoff", unreadable)
+    monkeypatch.setattr(mig, "fix_dates", unreadable)
     with pytest.raises(MigrationDependencyUnavailable, match="cutoff unreadable"):
         mig.migrate()
     assert _texts(env["db"]) == before
@@ -685,7 +690,7 @@ def test_a_stored_cutoff_without_an_offset_is_recomputed(env, stored):
     (env["backups"] / "alias-text-repair-state.json").write_text(json.dumps({"cutoff": stored}))
     summary = mig.migrate()
     assert summary["cutoff"] == CUTOFF.isoformat()
-    assert env["cutoff"] == []  # fix_cutoff was asked
+    assert env["cutoff"] == []  # fix_dates was asked
 
 
 def test_revert_reads_every_backup_by_default_and_never_splits_a_copy(env):
@@ -707,18 +712,31 @@ def test_a_point_left_ahead_of_its_text_goes_back_when_the_proof_is_gone(env, mo
     SQLite write; attempt 2 no longer proves the token, so M1's point returns to
     its backed-up state and both stores agree again."""
     snapshot = json.loads(json.dumps(_points(env)[M1]))
+    snapshot8 = json.loads(json.dumps(_points(env)[M8]))
     env["client"].fail_after = 1  # M1 completes, M8's payload write fails
     with pytest.raises(MigrationDependencyUnavailable):
         mig.migrate()
     assert _points(env)[M1]["payload"]["content"] == FIXED[M1]
+    # M8: update_vectors ran, set_payload did not: a new vector under the old text
+    assert _points(env)[M8]["payload"] == snapshot8["payload"]
+    assert _points(env)[M8]["vector"] != snapshot8["vector"]
     assert mig.verify() is False  # the point is ahead of its text
     env["client"].fail_after = None
     monkeypatch.setattr(mig, "_planning_inputs", lambda repo, aliases: ([], [], []))
     env["cutoff"].append((CUTOFF, "again"))
     summary = mig.migrate()
-    assert summary["points_rolled_back"] == 1
+    assert summary["points_rolled_back"] == 2
     assert _points(env)[M1] == snapshot
+    assert _points(env)[M8] == snapshot8
+    # each rollback backed up the point it overwrote, first
+    reconciled = {r["memory_id"]: r for r in _backup_rows(env) if r.get("reconcile")}
+    assert reconciled[M8]["vector"] != snapshot8["vector"]
+    assert reconciled[M1]["payload_content"] == FIXED[M1]
     assert mig.verify() is True
+    # a re-run finds both in step and writes nothing more
+    log_len = len(env["log"])
+    assert mig.migrate()["points_rolled_back"] == 0
+    assert not [e for e in env["log"][log_len:] if e[0].startswith("qdrant")]
 
 
 def test_any_deferral_older_than_a_week_is_reported(env, monkeypatch):
@@ -742,9 +760,18 @@ def test_any_deferral_older_than_a_week_is_reported(env, monkeypatch):
         db.close()
     [(kind, content)] = rows  # deduplicated
     assert kind == "init_degradation" and "embedder unavailable" in content
-    # a run that completes clears the wait
+    # a run that returns does not yet clear the wait: verify, the last step, does
     monkeypatch.setattr(mig, "_PROVIDER", env["provider"])
     mig.migrate()
+    state = json.loads((env["backups"] / "alias-text-repair-state.json").read_text())
+    assert "first_deferred_at" in state
+    db = sqlite3.connect(env["db"])
+    try:
+        [(resolved,)] = db.execute("SELECT resolved FROM observations").fetchall()
+    finally:
+        db.close()
+    assert resolved == 0
+    assert mig.verify() is True
     state = json.loads((env["backups"] / "alias-text-repair-state.json").read_text())
     assert "first_deferred_at" not in state
     # ...and resolves the observation, so it no longer reads as a live problem
@@ -779,3 +806,200 @@ def test_revert_refuses_while_the_migration_has_not_completed(env, capsys, statu
     assert _texts(env["db"]) == texts
     assert revert.main([*files, "--force"], db_path=env["db"], client=env["client"]) == 0
     assert _texts(env["db"])[M1] == _MEMORIES[M1][0]
+
+
+# ── PR #5842 round 1 ────────────────────────────────────────────────────────────
+
+
+def _queue(env, mid: str, text: str, status: str = "pending", qid: str = "q1") -> None:
+    db = sqlite3.connect(env["db"])
+    db.execute(
+        "INSERT INTO pending_embeddings VALUES (?, ?, ?, ?, 'conversation', NULL, NULL, ?)",
+        (qid, mid, text, status, BEFORE),
+    )
+    db.commit()
+    db.close()
+
+
+def _set_status(env, qid: str, status: str) -> None:
+    db = sqlite3.connect(env["db"])
+    db.execute("UPDATE pending_embeddings SET status = ? WHERE id = ?", (status, qid))
+    db.commit()
+    db.close()
+
+
+def _state(env) -> dict:
+    return json.loads((env["backups"] / "alias-text-repair-state.json").read_text())
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+def test_a_candidate_with_a_pending_embedding_waits_until_it_is_embedded(env, status):
+    """PC-13 (a): the recovery worker publishes the text it read, so a memory with
+    a queue row not yet embedded is not repaired, in either copy, until it is."""
+    before = _texts(env["db"])
+    snapshot = json.dumps(env["client"].points, sort_keys=True)
+    _set_status(env, "p5", status)
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.migrate()
+    assert _texts(env["db"]) == before and not _backups(env)
+    assert json.dumps(env["client"].points, sort_keys=True) == snapshot
+    assert "first_deferred_at" in _state(env)
+    # the worker embeds it: it publishes the text it read and marks the row embedded
+    _points(env)[M5] = {
+        "payload": {"content": _MEMORIES[M5][0], "memory_type": "episodic", "tags": []},
+        "vector": [7.0, 7.0, 7.0],
+    }
+    _set_status(env, "p5", "embedded")
+    mig.migrate()
+    texts = _texts(env["db"])
+    assert texts[M5] == FIXED[M5] and texts["p5"] == _MEMORIES[M5][0]
+    assert _points(env)[M5]["payload"]["content"] == FIXED[M5]
+    assert _points(env)[M5]["vector"] == [float(len(f"episodic: {FIXED[M5]}")), 0.25, -1.5]
+    assert mig.verify() is True
+
+
+def test_a_pending_embedding_queued_after_planning_stops_its_chunk(env, monkeypatch):
+    """The chunk checks again before its backup: nothing of it is written."""
+    before = _texts(env["db"])
+    snapshot = json.dumps(env["client"].points, sort_keys=True)
+    real = mig._reconcile
+
+    def queue_then_reconcile(*args, **kwargs):
+        _queue(env, M1, _MEMORIES[M1][0])  # re-queued with the old text
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mig, "_reconcile", queue_then_reconcile)
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.migrate()
+    assert _texts(env["db"]) == before
+    assert json.dumps(env["client"].points, sort_keys=True) == snapshot
+
+
+def test_the_attempt_waits_before_reconciling_a_memory_with_a_pending_embedding(env):
+    """The check at the start covers backed-up memories too: a repaired memory
+    whose point shows the old text is not reconciled while a queue row for it
+    may still publish (the next attempt reconciles it once embedded)."""
+    mig.migrate()
+    stale = {"payload": {**_points(env)[M1]["payload"], "content": _MEMORIES[M1][0]}}
+    _points(env)[M1] = {**stale, "vector": [9.0, 9.0, 9.0]}
+    _queue(env, M1, _MEMORIES[M1][0])
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.migrate()
+    assert _points(env)[M1]["vector"] == [9.0, 9.0, 9.0]
+    _set_status(env, "q1", "embedded")
+    assert mig.migrate()["points_reconciled"] == 1
+    assert _points(env)[M1]["payload"]["content"] == FIXED[M1]
+    assert mig.verify() is True
+
+
+def test_verify_waits_while_a_repaired_memory_has_a_pending_embedding(env):
+    """A row queued after the repair may yet publish text read before it: verify
+    defers (and the wait is noted) until the worker has embedded it."""
+    mig.migrate()
+    _queue(env, M1, _MEMORIES[M1][0])
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.verify()
+    assert "first_deferred_at" in _state(env)
+    _set_status(env, "q1", "embedded")
+    assert mig.verify() is True
+    assert "first_deferred_at" not in _state(env)
+
+
+def test_a_server_started_after_the_cutoff_but_before_the_fix_arrived_defers(env):
+    """PC-13 (b): the cutoff is a lower bound; the server check uses the arrival,
+    which is stored with the cutoff and reused."""
+    arrival = CUTOFF + timedelta(seconds=300)
+    env["cutoff"][:] = [(CUTOFF, "the start of the update that brought it", arrival)]
+    argv = ["/v/bin/python", "/r/scripts/genesis_mcp_server.py", "--server", "memory"]
+    _proc(env["proc"], 46, argv, ticks=_at(+100))
+    with pytest.raises(MigrationDependencyUnavailable, match="pre-fix memory servers alive: 1"):
+        mig.migrate()
+    state = _state(env)
+    assert (state["cutoff"], state["arrival"]) == (CUTOFF.isoformat(), arrival.isoformat())
+    for name in ("cmdline", "stat"):
+        (env["proc"] / "46" / name).unlink()
+    _proc(env["proc"], 47, argv, ticks=_at(+400))  # after the arrival: fixed code
+    summary = mig.migrate()  # fix_dates is not asked again (its answers are used up)
+    assert summary["cutoff"] == CUTOFF.isoformat()
+    assert _texts(env["db"])[M1] == FIXED[M1]
+
+
+def test_a_failed_planning_git_read_defers(env, monkeypatch):
+    """A stalled or failed git read while planning is a deferral, not a failure."""
+    from genesis.memory.alias_repair import GitReadError
+
+    def stalled(repo, aliases):
+        raise GitReadError("git grep timed out after 600 s")
+
+    monkeypatch.setattr(mig, "_planning_inputs", stalled)
+    with pytest.raises(MigrationDependencyUnavailable, match="planning git read failed"):
+        mig.migrate()
+    assert "first_deferred_at" in _state(env)
+
+
+def test_revert_leaves_a_memory_whose_point_was_made_after_the_repair(env):
+    """4940620124: M2 had no point to back up; one made later from the repaired
+    text cannot be put back (its old vector is not on record), so M2 stays whole."""
+    mig.migrate()
+    _points(env)[M2] = {"payload": {"content": FIXED[M2]}, "vector": [5.0, 5.0, 5.0]}
+    revert = _load_revert(env)
+    files = [str(f) for f in _backups(env)]
+    assert revert.main(files, db_path=env["db"], client=env["client"]) == 0
+    texts = _texts(env["db"])
+    assert texts[M2] == FIXED[M2]
+    assert _points(env)[M2]["payload"]["content"] == FIXED[M2]
+    assert texts[M1] == _MEMORIES[M1][0]
+
+
+def test_revert_holds_no_sqlite_write_across_a_qdrant_call(env, monkeypatch):
+    """4940561991: each memory's text is committed before the next Qdrant call."""
+    from genesis.db import connection
+
+    mig.migrate()
+    conns: list = []
+    real = connection.connect_sqlite_rw
+
+    def connect(*args, **kwargs):
+        conns.append(real(*args, **kwargs))
+        return conns[-1]
+
+    monkeypatch.setattr(connection, "connect_sqlite_rw", connect)
+    held: list[bool] = []
+    client = env["client"]
+    for name in ("retrieve", "update_vectors", "set_payload"):
+        original = getattr(client, name)
+
+        def wrapped(*args, _original=original, **kwargs):
+            held.append(any(c.in_transaction for c in conns))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(client, name, wrapped)
+    revert = _load_revert(env)
+    assert revert.main([str(f) for f in _backups(env)], db_path=env["db"], client=client) == 0
+    assert held and not any(held)
+    assert _texts(env["db"])[M1] == _MEMORIES[M1][0]
+    assert _texts(env["db"])[M8] == _MEMORIES[M8][0]
+
+
+def test_a_state_write_cut_short_never_replaces_the_saved_state(env, monkeypatch):
+    """4940620132: a short write must not publish a torn state file, and a write
+    that fails leaves the previous state and no temp file behind."""
+    real_write = os.write
+
+    def short(fd, data):
+        return real_write(fd, data[:1024])
+
+    monkeypatch.setattr(mig.os, "write", short)
+    state = {"cutoff": CUTOFF.isoformat(), "pad": "y" * 5000}
+    mig._save_state(state)
+    assert mig._read_state() == state
+    monkeypatch.setattr(mig.os, "write", real_write)
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(mig.os, "fsync", full)
+    with pytest.raises(OSError):
+        mig._save_state({"cutoff": "replaced"})
+    assert mig._read_state() == state
+    assert sorted(p.name for p in env["backups"].iterdir()) == ["alias-text-repair-state.json"]

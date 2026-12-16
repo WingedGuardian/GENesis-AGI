@@ -6,30 +6,38 @@ This migration puts back each token whose original spelling the planner
 (``memory/alias_repair.py``) proves, with exactly the rows and the planning the
 read-only dry run uses (``memory/alias_repair_rows.py``). A token that is not
 proven stays as it is. The targets are what ``MemoryStore.store`` wrote through
-the old rule: memory text (``memory_fts``) and its Qdrant point, and pending
-embeddings not yet embedded.
+the old rule: memory text (``memory_fts``) and its Qdrant point. A pending
+embedding is never rewritten (PC-13): the embedding recovery worker publishes
+the text it read when it fetched the row, so a repaired pending copy could still
+be published as the old text after completion. The repair waits for the worker
+instead.
 
 Order of an attempt (plan ``memory-alias-text-repair``, revision 2):
 
-1. The cutoff (``fix_cutoff``): when the fix reached disk; only rows written
-   before it are candidates. It is computed once and stored with its reason in
-   ``<backups>/alias-text-repair-state.json`` (0600), and every later attempt
-   reuses the stored value: the HEAD reflog that may date it ages out of git's
-   trust window, so a deferral past that must not lose it. With no cutoff
-   nothing is repaired and the migration completes, saying why; a record that
-   cannot be read now (``CutoffUnreadable``) defers to the next boot instead.
-2. B3: while any memory MCP server that started before the cutoff is alive (it
+1. The cutoff and the arrival (``fix_dates``). The cutoff is when the fix reached
+   disk at the earliest; only rows written before it are candidates. The arrival
+   is when the fix had surely arrived (PC-13 (b)). Both are computed once and
+   stored with the reason in ``<backups>/alias-text-repair-state.json`` (0600),
+   and every later attempt reuses them: the HEAD reflog that may date them ages
+   out of git's trust window, so a deferral past that must not lose them. With no
+   cutoff nothing is repaired and the migration completes, saying why; a record
+   that cannot be read now (``CutoffUnreadable``) defers to the next boot instead.
+2. B3: while any memory MCP server that started before the arrival is alive (it
    may still run the old rule), raise ``MigrationDependencyUnavailable``; the
-   runner retries at the next boot (PC-9: a server started after the fix reached
-   disk runs fixed code, whatever genesis-server's own start). Read from
+   runner retries at the next boot (PC-9: a server started after the fix arrived
+   runs fixed code, whatever genesis-server's own start). Read from
    ``/proc/stat`` (boot time) and each process's ``stat`` and ``cmdline`` only;
-   a start that cannot be placed counts as before the cutoff. Any deferral, of
-   any cause, older than 7 days raises a health observation (PC-11).
-3. Reconcile (``_reconcile``): a backed-up point out of step with its text is
-   put back in step first (a repaired text whose point the embedding recovery
-   worker rebuilt from the old text; a point an unfinished attempt wrote ahead
-   of its text).
-4. Plan every row, then work in chunks of 100 memories (S5). For each chunk:
+   a start that cannot be placed counts as before the arrival. Any deferral, of
+   any cause, older than 7 days raises a health observation (PC-11), which
+   ``verify`` resolves once it passes.
+3. Plan every row (read only). While any memory the plan would change, or any
+   backed-up memory, has a pending embedding not yet embedded, raise
+   ``MigrationDependencyUnavailable`` (PC-13 (a)); each chunk checks again
+   before its backup, and ``verify`` before it passes.
+4. Reconcile (``_reconcile``): a backed-up point out of step with its text is
+   put back in step (a repaired text whose point shows the old text; a point an
+   unfinished attempt wrote ahead of its text, or whose vector alone it wrote).
+5. Work in chunks of 100 memories (S5). For each chunk:
    - B1: append a row per copy to be changed (memory id, store, old text, the
      point's old payload ``content`` and old vector) to this attempt's own
      backup file, ``<backups>/alias-text-repair-<ts>-<attempt>.jsonl`` (0600),
@@ -81,8 +89,9 @@ from genesis.db.data_migrations._util import MigrationDependencyUnavailable
 from genesis.db.integrity import ro_uri
 from genesis.env import genesis_db_path
 from genesis.memory import alias_repair_rows
-from genesis.memory.alias_repair import CutoffUnreadable, fix_cutoff, spellings
+from genesis.memory.alias_repair import CutoffUnreadable, GitReadError, fix_dates, spellings
 from genesis.qdrant.collections import get_client
+from genesis.util.atomic import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -142,16 +151,10 @@ def _record_anchors(items: list[tuple[str, str]], db_path: str) -> None:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """``text`` at ``path``, owner-only, fsynced, replaced in one rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, text.encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    """``text`` at ``path``, owner-only, fsynced, replaced in one rename. A write
+    the disk cuts short raises before the rename (the buffered writer retries a
+    short write), so the previous state stays whole; the temp file is removed."""
+    atomic_write_text(path, text, encoding="utf-8", mode=0o600)
     _fsync_dir(path.parent)
 
 
@@ -175,39 +178,54 @@ def _save_state(state: dict) -> None:
     _write_private(_backup_dir() / _STATE_NAME, json.dumps(state, sort_keys=True))
 
 
-def _cutoff(state: dict, ro: sqlite3.Connection) -> tuple[datetime | None, str]:
-    """The stored cutoff, or, the first time, ``fix_cutoff``'s answer, stored. A
-    stored value that is not an offset-aware time is ignored (and recomputed). A
-    record ``fix_cutoff`` cannot read now defers the attempt rather than giving no
-    cutoff, which would complete the migration with nothing repaired."""
-    stored = state.get("cutoff")
-    if isinstance(stored, str):
-        try:
-            moment = datetime.fromisoformat(stored)
-        except ValueError:
-            moment = None
-        if moment is not None and moment.tzinfo is not None:
-            return moment, str(state.get("cutoff_reason", ""))
+def _stored_time(state: dict, key: str) -> datetime | None:
+    stored = state.get(key)
+    try:
+        moment = datetime.fromisoformat(stored) if isinstance(stored, str) else None
+    except ValueError:
+        moment = None
+    return moment if moment is not None and moment.tzinfo is not None else None
+
+
+def _dates(state: dict, ro: sqlite3.Connection) -> tuple[datetime | None, str, datetime | None]:
+    """The stored cutoff and arrival, or, the first time, ``fix_dates``' answer,
+    stored. A stored pair that is not two offset-aware times is ignored (and
+    recomputed). A record ``fix_dates`` cannot read now defers the attempt rather
+    than giving no cutoff, which would complete the migration with nothing repaired."""
+    cutoff, arrival = _stored_time(state, "cutoff"), _stored_time(state, "arrival")
+    if cutoff is not None and arrival is not None:
+        return cutoff, str(state.get("cutoff_reason", "")), arrival
+    if "cutoff" in state:
         logger.warning(
-            "%s: stored cutoff %r is not an offset-aware time; recomputing", MIGRATION_ID, stored
+            "%s: stored cutoff %r / arrival %r are not offset-aware times; recomputing",
+            MIGRATION_ID,
+            state.get("cutoff"),
+            state.get("arrival"),
         )
     try:
-        cutoff, why = fix_cutoff(ro, _repo())
+        cutoff, why, arrival = fix_dates(ro, _repo())
     except CutoffUnreadable as exc:
         raise MigrationDependencyUnavailable(f"cutoff unreadable now: {exc}") from exc
     if cutoff is not None:
-        state.update(cutoff=cutoff.isoformat(), cutoff_reason=why, computed_at=_now().isoformat())
+        state.update(
+            cutoff=cutoff.isoformat(),
+            arrival=arrival.isoformat(),
+            cutoff_reason=why,
+            computed_at=_now().isoformat(),
+        )
         _save_state(state)
-    return cutoff, why
+    return cutoff, why, arrival
 
 
 # ── B3: memory servers that may still run the old rule ────────────────────────
 
 
-def _pre_fix_servers(cutoff: datetime) -> int:
-    """Live memory MCP servers that started before ``cutoff`` (or whose start
-    cannot be placed). Reads ``/proc/stat`` and each process's ``stat`` and
-    ``cmdline`` only, never its environment."""
+def _pre_fix_servers(arrival: datetime) -> int:
+    """Live memory MCP servers that started before the fix's ``arrival`` (or whose
+    start cannot be placed). Not the row cutoff, a lower bound: a server started
+    between it and the arrival may run the old rule (PC-13 (b)). Reads
+    ``/proc/stat`` and each process's ``stat`` and ``cmdline`` only, never its
+    environment."""
     from genesis.memory.graph_telemetry import mcp_server_name
     from genesis.runtime.init.process_reaper import proc_starttime_ticks
 
@@ -235,7 +253,7 @@ def _pre_fix_servers(cutoff: datetime) -> int:
         ticks = proc_starttime_ticks(pid, _PROC)
         if ticks is None and not (_PROC / str(pid)).exists():
             continue  # exited mid-scan
-        if boot is None or ticks is None or boot + ticks / hz < cutoff.timestamp():
+        if boot is None or ticks is None or boot + ticks / hz < arrival.timestamp():
             count += 1
     return count
 
@@ -265,7 +283,8 @@ def _note_deferral(state: dict, db_path: Path, reason: str) -> None:
         content=(
             f"Data migration {MIGRATION_ID} (alias-text repair) has been deferring for "
             f"{waited.days} days; the latest reason: {reason}. Pre-fix memory servers end "
-            "with the Claude Code sessions started before the alias fix."
+            "with the Claude Code sessions started before the alias fix; a pending "
+            "embedding ends when the recovery worker embeds it."
         ),
         content_hash=f"{MIGRATION_ID}:deferred",
     )
@@ -475,14 +494,10 @@ def backup_files(directory: Path) -> list[Path]:
     return sorted(files, key=lambda p: (int(_BACKUP_RE.fullmatch(p.name).group(2)), p.name))
 
 
-def _copy_key(row: dict) -> tuple[str, str]:
-    return row["store"], row["memory_id"] if row["store"] == "memory_fts" else row["row"]
-
-
-def _backup_index() -> dict[tuple[str, str], dict]:
-    """Per backed-up copy, the latest attempt's row (without its vector), with
-    ``applied``: whether a marker of that attempt names its memory."""
-    latest: dict[tuple[str, str], dict] = {}
+def _backup_index() -> dict[str, dict]:
+    """Per backed-up memory, the latest attempt's row (without its vector), with
+    ``applied``: whether a marker of that attempt names it."""
+    latest: dict[str, dict] = {}
     for path in backup_files(_backup_dir()):
         rows, applied = {}, set()
         for line in iter_backup(path):
@@ -490,19 +505,25 @@ def _backup_index() -> dict[tuple[str, str], dict]:
                 applied.update(line["applied"])
                 continue
             line.pop("vector", None)
-            rows[_copy_key(line)] = line
-        for key, row in rows.items():
-            latest[key] = {**row, "applied": row["memory_id"] in applied}
+            rows[line["memory_id"]] = line
+        for mid, row in rows.items():
+            latest[mid] = {**row, "applied": mid in applied}
     return latest
 
 
-def _earliest_points(memory_ids: set[str]) -> dict[str, dict]:
-    """Per memory, the earliest backed-up point state (a row with a vector)."""
+def _earliest_points(old_texts: dict[str, str]) -> dict[str, dict]:
+    """Per memory, the earliest backed-up point state (a row with a vector) taken
+    while its text was ``old_texts[memory]``, the text it holds again now."""
     found: dict[str, dict] = {}
     for path in backup_files(_backup_dir()):
         for line in iter_backup(path):
             mid = line.get("memory_id")
-            if mid in memory_ids and mid not in found and line.get("vector") is not None:
+            if (
+                mid in old_texts
+                and mid not in found
+                and line.get("vector") is not None
+                and line.get("old_text") == old_texts[mid]
+            ):
                 found[mid] = line
     return found
 
@@ -519,6 +540,30 @@ def _open_tombstones(ro: sqlite3.Connection, ids: list[str]) -> set[str]:
     return {r[0] for r in rows if r[0] in wanted}
 
 
+def _unembedded(ro: sqlite3.Connection, mids: list[str]) -> int:
+    """How many of ``mids`` have a pending embedding not yet embedded (``pending``,
+    or ``failed``, which a retry puts back to ``pending``): the recovery worker
+    may still publish the text it read before a repair (PC-13 (a))."""
+    return len(
+        {
+            r[0]
+            for r in alias_repair_rows.by_id(
+                ro,
+                "SELECT memory_id FROM pending_embeddings "
+                "WHERE status != 'embedded' AND memory_id IN ({marks})",
+                mids,
+            )
+        }
+    )
+
+
+def _wait_for_embeddings(ro: sqlite3.Connection, mids: list[str]) -> None:
+    if waiting := _unembedded(ro, mids):
+        raise MigrationDependencyUnavailable(
+            f"memories with a pending embedding not yet embedded: {waiting}"
+        )
+
+
 def _fts_texts(ro: sqlite3.Connection, mids: list[str]) -> dict[str, list[str]]:
     fts: dict[str, list[str]] = defaultdict(list)
     for mid, content in alias_repair_rows.by_id(
@@ -531,30 +576,48 @@ def _fts_texts(ro: sqlite3.Connection, mids: list[str]) -> dict[str, list[str]]:
 # ── reconcile: a point out of step with its repaired or unrepaired text ────────
 
 
-def _reconcile(client, db_path: Path, backup: _Backup, counts: Counter) -> None:
-    """Bring each backed-up point back in step with its text before planning.
+def _reconcile_row(collection: str, mid: str, row: dict, point) -> dict:
+    """A backup row for a point the reconcile step is about to write."""
+    return {
+        "memory_id": mid,
+        "store": "memory_fts",
+        "row": None,
+        "old_text": row["old_text"],
+        "new_text": row["new_text"],
+        "payload_content": (point.payload or {}).get("content"),
+        "vector": point.vector,
+        "collection": collection,
+        "reconcile": True,
+    }
 
-    - SF-2: the text is repaired but the point shows the old text (the embedding
-      recovery worker read the pending copy before phase 2 and built the point
-      after it): the new text is embedded and written to the point, update-only,
-      backed up first.
+
+def _reconcile(client, db_path: Path, backup: _Backup, counts: Counter) -> None:
+    """Bring each backed-up point back in step with its text before the chunks.
+
+    - SF-2: the text is repaired but the point shows the old text (a point built
+      from text read before the repair): the new text is embedded and written to
+      the point, update-only, backed up first.
     - SF-1: the attempt that wrote the point never applied its text (it failed
       mid-chunk) and the text is still old: the point goes back to its earliest
-      backed-up state, so a plan that no longer proves the token leaves both
-      stores as they were. A plan that still proves it repairs both again.
+      backed-up state, backed up first, so a plan that no longer proves the token
+      leaves both stores as they were. A plan that still proves it repairs both
+      again. That covers a point ahead of its text (its payload shows the repair)
+      and a point whose vector alone was written (``update_vectors`` ran, then
+      ``set_payload`` failed): its payload still shows the old text, but its
+      vector is no longer the one backed up.
     """
-    index = {k: r for k, r in _backup_index().items() if k[0] == "memory_fts"}
+    index = _backup_index()
     if not index:
         return
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
-        fts = _fts_texts(ro, sorted(k for _, k in index))
-        tombstoned = _open_tombstones(ro, sorted(k for _, k in index))
+        fts = _fts_texts(ro, sorted(index))
+        tombstoned = _open_tombstones(ro, sorted(index))
     by_collection: dict[str, list[str]] = defaultdict(list)
-    for (_, mid), row in index.items():
+    for mid, row in index.items():
         by_collection[row.get("collection") or "episodic_memory"].append(mid)
     points = _find_points(client, by_collection, True, True)
-    behind, ahead = [], set()
-    for (_, mid), row in index.items():
+    behind, ahead, unapplied = [], set(), set()
+    for mid, row in index.items():
         if mid in tombstoned or mid not in points:
             continue
         collection, point = points[mid]
@@ -562,25 +625,13 @@ def _reconcile(client, db_path: Path, backup: _Backup, counts: Counter) -> None:
         texts = fts.get(mid, ())
         if row["new_text"] in texts and shown == row["old_text"]:
             behind.append((collection, mid, row, point))
-        elif not row["applied"] and row["old_text"] in texts and shown == row["new_text"]:
-            ahead.add(mid)
+        elif not row["applied"] and row["old_text"] in texts:
+            if shown == row["new_text"]:
+                ahead.add(mid)
+            elif shown == row["old_text"]:
+                unapplied.add(mid)
     if behind:
-        backup.append(
-            [
-                {
-                    "memory_id": mid,
-                    "store": "memory_fts",
-                    "row": None,
-                    "old_text": row["old_text"],
-                    "new_text": row["new_text"],
-                    "payload_content": (point.payload or {}).get("content"),
-                    "vector": point.vector,
-                    "collection": collection,
-                    "reconcile": True,
-                }
-                for collection, mid, row, point in behind
-            ]
-        )
+        backup.append([_reconcile_row(*item) for item in behind])
         vectors = _embed_new(
             [(c, mid, row["new_text"], point.payload or {}) for c, mid, row, point in behind]
         )
@@ -590,7 +641,17 @@ def _reconcile(client, db_path: Path, backup: _Backup, counts: Counter) -> None:
                 counts["points_reconciled"] += 1
                 done.add(mid)
         backup.mark_applied(done)
-    for mid, first in _earliest_points(ahead).items():
+    earliest = _earliest_points({mid: index[mid]["old_text"] for mid in ahead | unapplied})
+    back = {
+        mid: first
+        for mid, first in earliest.items()
+        if mid in ahead or points[mid][1].vector != first["vector"]
+    }
+    if back:
+        backup.append(
+            [_reconcile_row(points[mid][0], mid, index[mid], points[mid][1]) for mid in back]
+        )
+    for mid, first in back.items():
         collection = points[mid][0]
         if _write_point(client, collection, mid, first["vector"], first["payload_content"]):
             counts["points_rolled_back"] += 1
@@ -610,31 +671,15 @@ def migrate() -> dict:
     """Repair proven tokens (see module docstring); a summary of what was done.
 
     Every deferral (``MigrationDependencyUnavailable``, whatever its cause) records
-    when the waiting began, and a wait past 7 days raises a health observation; a
-    run that returns clears it."""
+    when the waiting began, and a wait past 7 days raises a health observation;
+    ``verify`` clears both once it passes."""
     db_path = genesis_db_path()
     state = _read_state()
     try:
-        summary = _migrate(state, db_path)
+        return _migrate(state, db_path)
     except MigrationDependencyUnavailable as exc:
         _note_deferral(state, db_path, str(exc))
         raise
-    if state.pop("first_deferred_at", None) is not None:
-        _save_state(state)
-        from genesis.db.crud.observations import resolve_by_content_hash_sync
-
-        if (
-            resolve_by_content_hash_sync(
-                str(db_path),
-                source="data_migration",
-                content_hash=f"{MIGRATION_ID}:deferred",
-                resolution_notes="the migration completed",
-                timeout=10.0,  # a completed migration never runs again: no later retry
-            )
-            is None
-        ):
-            logger.warning("%s: the long-deferral observation could not be resolved", MIGRATION_ID)
-    return summary
 
 
 def _migrate(state: dict, db_path: Path) -> dict:
@@ -643,11 +688,11 @@ def _migrate(state: dict, db_path: Path) -> dict:
     if not spelled:
         return {"cutoff": None, "reason": "no alias rewrites anything", "copies_written": 0}
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
-        cutoff, why = _cutoff(state, ro)
+        cutoff, why, arrival = _dates(state, ro)
     if cutoff is None:
         logger.info("%s: no cutoff, nothing repaired (%s)", MIGRATION_ID, why)
         return {"cutoff": None, "reason": why, "copies_written": 0}
-    servers = _pre_fix_servers(cutoff)
+    servers = _pre_fix_servers(arrival)
     if servers:
         raise MigrationDependencyUnavailable(f"pre-fix memory servers alive: {servers}")
 
@@ -655,7 +700,6 @@ def _migrate(state: dict, db_path: Path) -> dict:
     counts: Counter = Counter()
     skipped: Counter = Counter()
     backup = _Backup(_backup_dir())
-    _reconcile(client, db_path, backup, counts)
 
     def payloads(collection: str, ids: list[str]) -> dict[str, dict]:
         found = _find_points(client, {collection: ids}, alias_repair_rows.PAYLOAD_KEYS, False)
@@ -663,11 +707,18 @@ def _migrate(state: dict, db_path: Path) -> dict:
 
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
         rows = alias_repair_rows.read_rows(ro, payloads, list(spelled))
-    references, source, veto = _planning_inputs(_repo(), aliases)
+    try:
+        references, source, veto = _planning_inputs(_repo(), aliases)
+    except GitReadError as exc:  # a stalled or failed git read is retried next boot
+        raise MigrationDependencyUnavailable(f"planning git read failed: {exc}") from exc
     plans = alias_repair_rows.plan_rows(
         rows, aliases=aliases, cutoff=cutoff, references=references, source=source, veto=veto
     )
-    changed = [p for p in plans if p.new != p.row.content]
+    candidates = {p.row.memory_id or p.row.id for p in plans if p.new != p.row.content}
+    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
+        _wait_for_embeddings(ro, sorted(candidates | set(_backup_index())))  # PC-13 (a)
+    _reconcile(client, db_path, backup, counts)
+    changed = alias_repair_rows.targets(plans)
     by_memory: dict[str, list] = defaultdict(list)
     for plan in changed:
         by_memory[plan.row.memory_id or plan.row.id].append(plan)
@@ -693,9 +744,7 @@ def _migrate(state: dict, db_path: Path) -> dict:
         "cutoff_reason": why,
         "rows_planned": len(plans),
         "copies_to_change": len(changed),
-        "copies_written": counts["fts"] + counts["pending"],
-        "fts_written": counts["fts"],
-        "pending_written": counts["pending"],
+        "copies_written": counts["fts"],
         "points_updated": counts["points"],
         "points_reconciled": counts["points_reconciled"],
         "points_rolled_back": counts["points_rolled_back"],
@@ -711,7 +760,6 @@ def _migrate(state: dict, db_path: Path) -> dict:
 
 def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> None:
     mids = sorted({p.row.memory_id or p.row.id for p in plans})
-    pending_ids = [p.row.id for p in plans if p.row.store == "pending_embeddings"]
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
         fts = defaultdict(list)
         for rowid, mid, content in alias_repair_rows.by_id(
@@ -720,20 +768,12 @@ def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> 
             mids,
         ):
             fts[mid].append((rowid, content))
-        pending = {
-            pid: (content, status)
-            for pid, content, status in alias_repair_rows.by_id(
-                ro,
-                "SELECT id, content, status FROM pending_embeddings WHERE id IN ({marks})",
-                pending_ids,
-            )
-        }
         tombstoned = _open_tombstones(ro, mids)
+        _wait_for_embeddings(ro, mids)  # one queued since planning: nothing of this chunk
 
     by_collection = defaultdict(list)
     for p in plans:
-        if p.row.store != "pending_embeddings":
-            by_collection[p.row.store].append(p.row.id)
+        by_collection[p.row.store].append(p.row.id)
     points = _find_points(client, by_collection, True, True)
 
     sql_items, qdrant_items, rows = [], [], []
@@ -741,25 +781,6 @@ def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> 
         mid, old, new = p.row.memory_id or p.row.id, p.row.content, p.new
         if mid in tombstoned:
             skipped["tombstoned"] += 1
-            continue
-        if p.row.store == "pending_embeddings":
-            content, status = pending.get(p.row.id, (None, None))
-            if content != old or status == "embedded":
-                counts["changed_since"] += 1
-                continue
-            sql_items.append(("pending", p.row.id, mid, old, new))
-            rows.append(
-                {
-                    "memory_id": mid,
-                    "store": "pending_embeddings",
-                    "row": p.row.id,
-                    "old_text": old,
-                    "new_text": new,
-                    "payload_content": None,
-                    "vector": None,
-                    "collection": None,
-                }
-            )
             continue
         rowids = [rowid for rowid, content in fts.get(mid, ()) if content == old]
         if not rowids:
@@ -772,7 +793,7 @@ def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> 
             continue
         if point is not None:
             qdrant_items.append((collection, mid, new, payload))
-        sql_items += [("fts", rowid, mid, old, new) for rowid in rowids]
+        sql_items += [(rowid, mid, old, new) for rowid in rowids]
         rows.append(
             {
                 "memory_id": mid,
@@ -802,24 +823,16 @@ def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> 
     # Phase 2: SQLite, guarded on the old text, in paced batches.
     repaired: dict[str, str] = {}
     started, pending_writes = time.monotonic(), 0
-    for kind, key, mid, old, new in sql_items:
+    for rowid, mid, old, new in sql_items:
         if mid in gone:
             continue
-        if kind == "fts":
-            cur = write.execute(
-                "UPDATE memory_fts SET content = ? WHERE rowid = ? AND memory_id = ? AND content = ?",
-                (new, key, mid, old),
-            )
-        else:
-            cur = write.execute(
-                "UPDATE pending_embeddings SET content = ? "
-                "WHERE id = ? AND content = ? AND status != 'embedded'",
-                (new, key, old),
-            )
+        cur = write.execute(
+            "UPDATE memory_fts SET content = ? WHERE rowid = ? AND memory_id = ? AND content = ?",
+            (new, rowid, mid, old),
+        )
         if cur.rowcount:
-            counts[kind] += 1
-            if kind == "fts":
-                repaired[mid] = new
+            counts["fts"] += 1
+            repaired[mid] = new
         else:
             counts["changed_since"] += 1
         pending_writes += 1
@@ -843,46 +856,68 @@ def _repair_chunk(plans, *, db_path, client, backup, write, counts, skipped) -> 
 
 def verify() -> bool:
     """True when every copy an attempt APPLIED (its chunk's marker names it) holds
-    its repair in both stores: the FTS text is the repaired text and an existing
-    point's payload agrees with it. A copy is excused only by its current state:
-    deleted, changed since (neither the old nor the repaired text), a pending
-    delete, or a payload that already disagreed with the old text. A copy whose
-    chunk never applied is judged only for a point ahead of its text (the old text
-    with a repaired point), which the next attempt's reconcile puts back. Qdrant
-    unreachable raises ``MigrationDependencyUnavailable``."""
+    its repair in both stores (``_verify``). Being the last step before the runner
+    records completion, a True here ends the deferral wait and resolves its health
+    observation; a deferral raised here is noted like one from ``migrate``."""
+    db_path = genesis_db_path()
+    state = _read_state()
+    try:
+        verified = _verify(db_path)
+    except MigrationDependencyUnavailable as exc:
+        _note_deferral(state, db_path, str(exc))
+        raise
+    if verified and state.pop("first_deferred_at", None) is not None:
+        _save_state(state)
+        from genesis.db.crud.observations import resolve_by_content_hash_sync
+
+        # Once the runner records completion it never calls migrate or verify
+        # again, so a resolve that fails here (a 10 s lock wait, say) is not
+        # retried; the observation's type (init_degradation) expires on its own
+        # after 7 days (crud/observations.py _TTL_BY_TYPE).
+        if (
+            resolve_by_content_hash_sync(
+                str(db_path),
+                source="data_migration",
+                content_hash=f"{MIGRATION_ID}:deferred",
+                resolution_notes="the migration completed",
+                timeout=10.0,
+            )
+            is None
+        ):
+            logger.warning("%s: the long-deferral observation could not be resolved", MIGRATION_ID)
+    return verified
+
+
+def _verify(db_path: Path) -> bool:
+    """The FTS text is the repaired text and an existing point's payload agrees
+    with it. A copy is excused only by its current state: deleted, changed since
+    (neither the old nor the repaired text), a pending delete, or a payload that
+    already disagreed with the old text. A copy whose chunk never applied is judged
+    only for a point ahead of its text (the old text with a repaired point), which
+    the next attempt's reconcile puts back. Qdrant unreachable, or a backed-up
+    memory with a pending embedding not yet embedded (the recovery worker may yet
+    publish text read before the repair; the next attempt reconciles once it has),
+    raises ``MigrationDependencyUnavailable``."""
     latest = _backup_index()
     if not latest:
         return True
     client = _client()
-    mids = sorted(k for s, k in latest if s == "memory_fts")
-    pids = sorted(k for s, k in latest if s == "pending_embeddings")
-    with closing(sqlite3.connect(ro_uri(genesis_db_path()), uri=True)) as ro:
+    mids = sorted(latest)
+    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
+        _wait_for_embeddings(ro, mids)
         fts = _fts_texts(ro, mids)
-        pending = {
-            pid: (content, status)
-            for pid, content, status in alias_repair_rows.by_id(
-                ro, "SELECT id, content, status FROM pending_embeddings WHERE id IN ({marks})", pids
-            )
-        }
-        tombstoned = _open_tombstones(ro, mids + [r["memory_id"] for r in latest.values()])
+        tombstoned = _open_tombstones(ro, mids)
     by_collection = defaultdict(list)
-    for (store, key), row in latest.items():
-        if store == "memory_fts":
-            by_collection[row.get("collection") or "episodic_memory"].append(key)
+    for mid, row in latest.items():
+        by_collection[row.get("collection") or "episodic_memory"].append(mid)
     points = _find_points(client, by_collection, ["content"], False)
 
-    for (store, key), row in latest.items():
+    for mid, row in latest.items():
         old, new = row["old_text"], row["new_text"]
-        if store == "pending_embeddings":
-            content, status = pending.get(key, (None, None))
-            stuck = content == old and status != "embedded"
-            if row["applied"] and stuck and row["memory_id"] not in tombstoned:
-                return False
-            continue
-        point = points.get(key, (None, None))[1]
+        point = points.get(mid, (None, None))[1]
         shown = (point.payload or {}).get("content") if point is not None else None
-        for content in fts.get(key, ()):
-            if key in tombstoned:
+        for content in fts.get(mid, ()):
+            if mid in tombstoned:
                 continue
             if not row["applied"]:
                 if content == old and shown == new:

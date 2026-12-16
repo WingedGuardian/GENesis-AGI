@@ -228,8 +228,9 @@ REFLOG_LEAD = timedelta(seconds=60)
 
 def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
     """When HEAD first moved onto a commit whose tree holds the fix (``_has_fix``),
-    less ``REFLOG_LEAD``, read from git's HEAD reflog; None, with the reason, when
-    the reflog cannot say.
+    the move's own time (``fix_dates`` takes ``REFLOG_LEAD`` off it for the row
+    cutoff), read from git's HEAD reflog; None, with the reason, when the reflog
+    cannot say.
 
     Trusted only under ``scripts/lib/serving_commit.py``'s rules, read through
     their one seam (``genesis.observability.head_reflog``), asked about
@@ -277,11 +278,44 @@ def _reflog_move(repo: Path) -> tuple[datetime | None, str]:
     if first is None:
         return None, "no HEAD reflog move reached the fix"
     when = moves[start + first][2]
-    return datetime.fromtimestamp(when, UTC) - REFLOG_LEAD, "the HEAD reflog's move onto it"
+    return datetime.fromtimestamp(when, UTC), "the HEAD reflog's move onto it"
 
 
 def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str]:
-    """When the fix reached this install's disk, and how that was read; None when unknown.
+    """``fix_dates`` without the arrival: the row cutoff and how it was read."""
+    cutoff, why, _ = fix_dates(db, repo)
+    return cutoff, why
+
+
+def _completed(db: sqlite3.Connection, started_at: str, new_commit: str) -> datetime | None:
+    """The ``completed_at`` of the update recorded with this start and new commit;
+    None when it cannot be read or has no offset."""
+    try:
+        row = db.execute(
+            "SELECT completed_at FROM update_history WHERE started_at = ? AND new_commit = ?",
+            (started_at, new_commit),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return _when(row[0], naive_is_utc=False) if row and row[0] else None
+
+
+def fix_dates(
+    db: sqlite3.Connection, repo: Path
+) -> tuple[datetime | None, str, datetime | None]:
+    """When the fix reached this install's disk, and how that was read; None when
+    unknown. Third, when the fix had surely ARRIVED, for the memory-server check
+    (PC-13 (b)); None exactly when the cutoff is.
+
+    The arrival is an upper bound where the cutoff is a lower one: the delivering
+    update's ``completed_at`` (update.sh records its row when it finishes, after
+    its checkout), and the reflog move's own time, with no ``REFLOG_LEAD``. With
+    both, the later stands, so a server started between a hand checkout of the
+    fix, a revert and the update counts as pre-fix. When the delivering update's
+    completion cannot be read (missing, or without an offset), the time of this
+    computation stands in: the update's row exists, so it had finished by now.
+    Waiting longer only defers the repair; an early arrival would let a server
+    running the old rule outlive it.
 
     The fix is ``FIX_MIGRATION_PATH``: a commit holds it when its tree does
     (``_has_fix``), so the squash on main and a ``live`` merge carrying the branch's
@@ -324,9 +358,10 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
         ).fetchall()
     except sqlite3.Error as exc:
         raise CutoffUnreadable(f"cannot read the deploy history: {exc}") from exc
-    timed = [(_when(at, naive_is_utc=False), old, new) for at, old, new in updates]
+    raw = {(_when(at, naive_is_utc=False), old, new): at for at, old, new in updates}
+    timed = list(raw)
     if any(at is None for at, _, _ in timed):
-        return None, "an update_history start time has no readable offset"
+        return None, "an update_history start time has no readable offset", None
     first_run, rerun = None, False
     if migration and migration[0]:
         if migration[1] is None or migration[1] > 1:
@@ -334,35 +369,36 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
         else:
             first_run = _when(migration[0], naive_is_utc=False)
             if first_run is None:
-                return None, f"{FIX_MIGRATION}'s first run has no readable offset"
+                return None, f"{FIX_MIGRATION}'s first run has no readable offset", None
     try:
         added = _git(
             repo, "log", "--diff-filter=A", "--format=%H", "HEAD", "--", FIX_MIGRATION_PATH
         )
         if not added.split():
-            return None, f"no commit in this clone adds {FIX_MIGRATION_PATH}"
+            return None, f"no commit in this clone adds {FIX_MIGRATION_PATH}", None
         fix = added.split()[-1]
-        delivered, missing = None, "no recorded update brought the fix"
+        delivered, missing, landed = None, "no recorded update brought the fix", None
         for at, old, new in sorted(timed, key=lambda u: u[0]):
             new_sha, why = resolve_commit(repo, new, strict=True)
             if new_sha is None:
                 if at < FIX_EARLIEST:
                     continue  # began before any tree held the fix; this clone lacks its commit
-                return None, f"update at {at.isoformat()}: {why}"
+                return None, f"update at {at.isoformat()}: {why}", None
             if not _has_fix(repo, new_sha):
                 continue
             old_sha, why = resolve_commit(repo, old, strict=True)
             if old_sha is None:
-                return None, f"update at {at.isoformat()}: {why}"
+                return None, f"update at {at.isoformat()}: {why}", None
             if _has_fix(repo, old_sha):
                 missing = f"the fix was on disk before the update at {at.isoformat()}"
             else:
                 delivered = at
+                landed = _completed(db, raw[(at, old, new)], new) or datetime.now(UTC)
             break
     except CommitUnchecked as exc:
         raise CutoffUnreadable(f"update history: {exc}") from exc
     except CommitMissing as exc:
-        return None, f"the fix's history names a commit this clone does not hold: {exc}"
+        return None, f"the fix's history names a commit this clone does not hold: {exc}", None
     except GitReadError as exc:
         raise CutoffUnreadable(f"cannot read the fix's history: {exc}") from exc
     try:
@@ -376,26 +412,34 @@ def fix_cutoff(db: sqlite3.Connection, repo: Path) -> tuple[datetime | None, str
             raise
         pulled, unread = None, str(exc)
     if rerun and pulled is None:
-        return None, (
+        return (
+            None,
             f"{FIX_MIGRATION} ran more than once, so its first run is unknown, "
-            f"and the reflog cannot date the fix: {unread}"
+            f"and the reflog cannot date the fix: {unread}",
+            None,
         )
+    moved = pulled - REFLOG_LEAD if pulled else None
     bounds = [
         (t, why)
-        for t, why in ((delivered, "the start of the update that brought it"), (pulled, unread))
+        for t, why in ((delivered, "the start of the update that brought it"), (moved, unread))
         if t
     ]
     if not bounds:
-        return None, f"cannot date the fix ({fix[:9]}): {missing}; {unread}"
+        return None, f"cannot date the fix ({fix[:9]}): {missing}; {unread}", None
     arrived = min(t for t, _ in bounds)
     if first_run is not None:
         if first_run < arrived:
-            return None, f"{FIX_MIGRATION} ran before any record of the fix arriving"
+            return None, f"{FIX_MIGRATION} ran before any record of the fix arriving", None
         earlier = [at for at, _, _ in timed if at <= first_run]
         if earlier:
             bounds.append((max(earlier), "the last update before its migration ran"))
     cutoff, why = min(bounds, key=lambda b: b[0])
-    return cutoff.astimezone(UTC), f"the fix ({fix[:9]}) reached disk: {why}"
+    arrival = max(t for t in (landed, pulled) if t)
+    return (
+        cutoff.astimezone(UTC),
+        f"the fix ({fix[:9]}) reached disk: {why}",
+        arrival.astimezone(UTC),
+    )
 
 
 def _segment_bounds(text: str, span: Span) -> Span:
@@ -761,11 +805,26 @@ def read_source_messages(
     return "\n".join(texts) if last >= end else None
 
 
+#: A git read that runs longer is a stalled one (a hung filesystem or a held
+#: lock), which would otherwise keep the boot migration waiting for good. The
+#: heaviest read here (``log --all --name-only``) takes about 2 s on this repo,
+#: warm (measured 2026-12-15), so 600 s leaves ~300x for a cold, IO-pressed disk.
+GIT_TIMEOUT_S = 600
+
+
 def _git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> str:
-    """stdout of a git read; raises GitReadError on any exit outside ``ok``.
-    Bytes that are not UTF-8 decode as surrogates, so no path or line is lost."""
+    """stdout of a git read; raises GitReadError on any exit outside ``ok``, and on
+    a read past ``GIT_TIMEOUT_S`` (``returncode`` None, as for a git that could not
+    start). Bytes that are not UTF-8 decode as surrogates, so no path or line is lost."""
     try:
-        result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitReadError(f"git {args[0]} timed out after {GIT_TIMEOUT_S} s") from exc
     except OSError as exc:
         raise GitReadError(f"git {args[0]}: {exc}") from exc
     if result.returncode not in ok:
