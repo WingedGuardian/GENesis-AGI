@@ -100,6 +100,24 @@ def _touches_gate(path: Path) -> bool:
     return False
 
 
+def created_by_mkdir(path: Path) -> list[Path]:
+    """The directories ``path.mkdir(parents=True)`` would create, deepest first.
+
+    A write site judges each of them with ``_touches_gate``: creating a
+    missing ancestor (an uploads root, say) can make a dormant overlay link
+    that runs through it readable. The walk is on the resolved path, the one
+    mkdir acts on, so a dangling link's missing target is listed too; a path
+    that cannot be resolved is returned as is, which ``_touches_gate`` refuses."""
+    resolved = _resolve_or_none(path)
+    if resolved is None:
+        return [path]
+    created = []
+    while not os.path.lexists(resolved) and resolved != resolved.parent:
+        created.append(resolved)
+        resolved = resolved.parent
+    return created
+
+
 def on_gate_chain(entry: Path) -> bool:
     """Replacing or removing *entry* (the entry itself, a link as a link)
     would change what the gate loads: it, or the file it resolves to, is one

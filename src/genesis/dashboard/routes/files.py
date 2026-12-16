@@ -27,6 +27,7 @@ from genesis.dashboard._gate_paths import (  # noqa: F401
     _lookup_entries,
     _resolve_or_none,
     _touches_gate,
+    created_by_mkdir,
     on_gate_chain,
 )
 from genesis.dashboard.auth import (
@@ -1170,10 +1171,13 @@ def file_upload():
     # A gate overlay may be a dangling link into the uploads dir: creating its
     # target would create the overlay, and could turn the gate off silently.
     # Each gate check is on a path this request actually creates: every
-    # subdirectory mkdir may make, then the final, deduplicated file name.
-    if any(
-        _touches_gate(_UPLOAD_DIR.joinpath(*subdirs[: i + 1])) for i in range(len(subdirs))
-    ):
+    # directory mkdir may make (the uploads root itself included), every
+    # subdirectory, then the final, deduplicated file name.
+    created = [
+        *created_by_mkdir(dest_dir),
+        *(_UPLOAD_DIR.joinpath(*subdirs[: i + 1]) for i in range(len(subdirs))),
+    ]
+    if any(_touches_gate(path) for path in created):
         return jsonify(_GATE_REFUSAL), 403
 
     # Create the validated destination and write. Guard the filesystem ops: a

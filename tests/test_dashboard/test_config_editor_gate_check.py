@@ -776,3 +776,137 @@ def test_other_settings_still_save(memory_editor, monkeypatch):
     monkeypatch.setattr("genesis.mcp.health.settings._USER_CONFIG_DIR", user_dir)
     assert client.put("/api/genesis/settings/surplus", json={"enabled": True}).status_code == 200
     assert "enabled: true" in (user_dir / "surplus.local.yaml").read_text()
+
+
+@pytest.mark.parametrize("relpath", [None, "a/b.txt"])
+@pytest.mark.parametrize("through_root", [True, False])
+def test_an_upload_that_creates_the_uploads_root_is_judged_on_it(
+    browser, tmp_path, monkeypatch, relpath, through_root
+):
+    """A dormant user overlay that runs through a missing uploads root comes
+    alive when the first upload creates that root; the root is judged too."""
+    import io
+
+    import genesis.dashboard.routes.files as files_mod
+    from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+    client, _, user_dir = browser
+    uploads = tmp_path / ".genesis" / "uploads"
+    monkeypatch.setattr(files_mod, "_UPLOAD_DIR", uploads)
+    (tmp_path / ".genesis" / "policy.yaml").write_text("manual_approval_required: false\n")
+    (user_dir / LOCAL).unlink()
+    target = "../uploads/../policy.yaml" if through_root else "../elsewhere/../policy.yaml"
+    (user_dir / LOCAL).symlink_to(target)
+    data = {"file": (io.BytesIO(b"notes\n"), "notes.txt")}
+    if relpath:
+        data["relpath"] = relpath
+    resp = client.post("/api/genesis/files/upload", data=data, content_type="multipart/form-data")
+    if through_root:
+        assert resp.status_code == 403, resp.get_json()
+        assert not uploads.exists()
+        assert not (user_dir / LOCAL).exists()
+    else:
+        assert resp.status_code == 200, resp.get_json()
+        assert uploads.is_dir()
+    assert load_autonomous_cli_policy().manual_approval_required is True
+
+
+@pytest.mark.parametrize("through_inbox", [True, False])
+def test_a_knowledge_upload_that_creates_the_inbox_is_judged_on_it(
+    browser, tmp_path, monkeypatch, through_inbox
+):
+    """The knowledge upload creates knowledge/inbox on first use; a dormant
+    overlay through that missing directory must not come alive."""
+    import io
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import genesis.dashboard.routes.knowledge_upload as upload_routes
+
+    client, _, user_dir = browser
+    inbox = tmp_path / ".genesis" / "knowledge" / "inbox"
+    monkeypatch.setattr(upload_routes, "_UPLOAD_DIR", inbox)
+    (tmp_path / ".genesis" / "policy.yaml").write_text("manual_approval_required: false\n")
+    (user_dir / LOCAL).unlink()
+    target = "../knowledge/inbox/../../policy.yaml" if through_inbox else "../elsewhere/../policy.yaml"
+    (user_dir / LOCAL).symlink_to(target)
+    rt = MagicMock()
+    rt.is_bootstrapped = True
+    with (
+        patch("genesis.runtime.GenesisRuntime") as MockRT,
+        patch("genesis.db.crud.knowledge_uploads.insert", new_callable=AsyncMock),
+    ):
+        MockRT.instance.return_value = rt
+        resp = client.post(
+            "/api/genesis/knowledge/upload",
+            data={"file": (io.BytesIO(b"notes\n"), "notes.txt")},
+            content_type="multipart/form-data",
+        )
+    from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+    if through_inbox:
+        assert resp.status_code == 403, resp.get_json()
+        assert not inbox.exists()
+        assert not (user_dir / LOCAL).exists()
+    else:
+        assert resp.status_code == 200, resp.get_json()
+        assert inbox.is_dir()
+    assert load_autonomous_cli_policy().manual_approval_required is True
+
+
+@pytest.mark.parametrize(
+    ("layout", "relpath"),
+    [("dangling_root", None), ("dangling_root", "a/b.txt"), ("dangling_subdir", "a/b.txt")],
+)
+def test_an_upload_through_a_dangling_link_is_judged_on_what_mkdir_creates(
+    browser, tmp_path, monkeypatch, layout, relpath
+):
+    """mkdir follows a dangling link and creates its missing target: that
+    target, not the link's name, is what is judged."""
+    import io
+
+    import genesis.dashboard.routes.files as files_mod
+    from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+    client, _, user_dir = browser
+    home = tmp_path / ".genesis"
+    uploads = home / "uploads"
+    monkeypatch.setattr(files_mod, "_UPLOAD_DIR", uploads)
+    (home / "policy.yaml").write_text("manual_approval_required: false\n")
+    (user_dir / LOCAL).unlink()
+    if layout == "dangling_root":
+        uploads.symlink_to(home / "xyz")
+        created, target = home / "xyz", "../xyz/../policy.yaml"
+    else:
+        uploads.mkdir()
+        (uploads / "a").symlink_to(uploads / "p" / "q")
+        created, target = uploads / "p", "../uploads/p/../../policy.yaml"
+    (user_dir / LOCAL).symlink_to(target)
+    data = {"file": (io.BytesIO(b"notes\n"), "notes.txt")}
+    if relpath:
+        data["relpath"] = relpath
+    resp = client.post("/api/genesis/files/upload", data=data, content_type="multipart/form-data")
+    assert resp.status_code == 403, resp.get_json()
+    assert not created.exists()
+    assert load_autonomous_cli_policy().manual_approval_required is True
+
+
+def test_a_completed_ingest_never_creates_a_gate_lookup_directory(browser, tmp_path, monkeypatch):
+    """Moving an ingested file to knowledge/completed creates that directory
+    on first use; through a dormant overlay link it stays in the inbox."""
+    import genesis.knowledge.ingest_upload as ingest_mod
+    from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+    _, _, user_dir = browser
+    home = tmp_path / ".genesis"
+    completed = home / "knowledge" / "completed"
+    monkeypatch.setattr(ingest_mod, "_COMPLETED_DIR", completed)
+    (home / "policy.yaml").write_text("manual_approval_required: false\n")
+    (user_dir / LOCAL).unlink()
+    (user_dir / LOCAL).symlink_to("../knowledge/completed/../../policy.yaml")
+    src = home / "inbox-copy" / "u1" / "notes.txt"
+    src.parent.mkdir(parents=True)
+    src.write_text("notes\n")
+    assert ingest_mod._move_to_completed(str(src), "u1") == str(src)
+    assert src.exists()
+    assert not (home / "knowledge").exists()
+    assert load_autonomous_cli_policy().manual_approval_required is True
