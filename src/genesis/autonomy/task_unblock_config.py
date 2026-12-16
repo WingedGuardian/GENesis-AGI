@@ -7,8 +7,9 @@ Its own module, matching the house pattern for approval action types —
 ``executor/types.py``, whose scope is phases, step types, results and the
 state transition table; the sole consumer is ``autonomy/dispatcher``.
 
-Nothing PRODUCES this type yet — the producer is a separate change. This
-module is where it should grow.
+The producer is ``autonomy/task_unblock.py``: one row per block of a task,
+with the owner's card. This module stays the constant's home so the gate
+and the dispatcher can import it without the producer.
 """
 
 from __future__ import annotations

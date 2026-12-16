@@ -93,6 +93,24 @@ async def update(
     return cursor.rowcount > 0
 
 
+async def set_phase_unless_cancelled(
+    db: aiosqlite.Connection, task_id: str, phase: str, now: str,
+) -> bool:
+    """Write ``current_phase`` unless the row is already ``cancelled``.
+
+    True iff a row was updated. False means the task does not exist or a
+    cancel landed first; the caller tells the two apart.
+    """
+    cursor = await db.execute(
+        """UPDATE task_states
+           SET current_phase = ?, updated_at = ?
+           WHERE task_id = ? AND current_phase != 'cancelled'""",
+        (phase, now, task_id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
 async def claim_for_dispatch(db: aiosqlite.Connection, task_id: str) -> bool:
     """Atomically claim a PENDING task for dispatch (at-most-once).
 
@@ -111,6 +129,25 @@ async def claim_for_dispatch(db: aiosqlite.Connection, task_id: str) -> bool:
         """UPDATE task_states
            SET current_phase = 'dispatching', updated_at = ?
            WHERE task_id = ? AND current_phase = 'pending'""",
+        (now, task_id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def cancel_if_blocked(
+    db: aiosqlite.Connection, task_id: str, now: str,
+) -> bool:
+    """Move a BLOCKED task to ``cancelled``; True iff this call did it.
+
+    One guarded UPDATE, so a task a resume has already moved out of
+    ``blocked`` is left alone. BLOCKED -> CANCELLED is an allowed transition
+    (``executor/types.py``). The caller emits ``task.phase_changed``.
+    """
+    cursor = await db.execute(
+        """UPDATE task_states
+           SET current_phase = 'cancelled', updated_at = ?
+           WHERE task_id = ? AND current_phase = 'blocked'""",
         (now, task_id),
     )
     await db.commit()

@@ -358,12 +358,13 @@ class TestAmendment1Blocker:
         # is already persisted in the DB (proving DB-before-notify).
         blocker_in_db_at_notify_time = {"value": None}
 
-        async def check_db_at_notify_time(request):
+        async def check_db_at_notify_time(text, request, *, reply_markup=None):
             task = await task_states.get_by_id(db, "t-001")
             blocker_in_db_at_notify_time["value"] = task.get("blockers")
 
         outreach = AsyncMock()
-        outreach.submit = AsyncMock(side_effect=check_db_at_notify_time)
+        # The block sends the owner card (submit_raw), not a plain message.
+        outreach.submit_raw = AsyncMock(side_effect=check_db_at_notify_time)
 
         await _seed_task(db, plan_path=plan_file)
         engine = _make_engine(
@@ -748,6 +749,101 @@ class TestStepExecution:
         assert task["current_phase"] == "blocked"
         blocker = json.loads(task["blockers"])
         assert "Need API key" in blocker["description"]
+        assert blocker["kind"] == "question"
+
+
+# ---------------------------------------------------------------------------
+# Blocker kinds (#2124): each block site names its kind; the card's buttons
+# follow it (task_unblock.choices_for).
+# ---------------------------------------------------------------------------
+
+_EXPECTED_KINDS = {
+    "Plan review found gaps": "gate",
+    "Pre-mortem confidence": "gate",
+    "Step blocked": "question",
+    "Blocked during due diligence retry": "question",
+    "Blocked during exit gate retry": "question",
+    "verify.review_error": "review_error",
+    "escalation": "gate",
+    "blocker_msg": "gate",
+}
+
+
+def test_every_block_site_passes_its_kind():
+    """Each ``_persist_blocker`` call names the kind the owner ruled for it."""
+    import ast
+    import inspect
+
+    from genesis.autonomy.executor import engine as engine_mod
+
+    tree = ast.parse(inspect.getsource(engine_mod))
+    seen: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_persist_blocker"):
+            continue
+        kinds = [k.value for k in node.keywords if k.arg == "kind"]
+        assert len(kinds) == 1 and isinstance(kinds[0], ast.Constant), ast.unparse(node)
+        description = ast.unparse(node.args[1])
+        key = next((k for k in _EXPECTED_KINDS if k in description), description)
+        seen[key] = kinds[0].value
+    assert seen == _EXPECTED_KINDS
+
+
+@pytest.mark.asyncio
+class TestBlockSendsTheCard:
+    async def test_plan_review_gap_writes_gate_kind_and_sends_a_cancel_only_card(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        from genesis.outreach.types import OutreachResult, OutreachStatus
+
+        mock_reviewer.review_plan = AsyncMock(
+            return_value=ReviewResult(passed=False, gaps=["Missing tests"]),
+        )
+        sent = []
+
+        async def submit_raw(text, request, *, reply_markup=None):
+            task = await task_states.get_by_id(db, "t-001")
+            sent.append((text, request, reply_markup, task["current_phase"]))
+            return OutreachResult(outreach_id="o", status=OutreachStatus.DELIVERED,
+                                  channel="telegram", message_content=text,
+                                  delivery_id="d1")
+
+        outreach = AsyncMock()
+        outreach.submit_raw = AsyncMock(side_effect=submit_raw)
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer,
+                              outreach_pipeline=outreach)
+
+        assert await engine.execute("t-001") is False
+
+        blocker = json.loads((await task_states.get_by_id(db, "t-001"))["blockers"])
+        assert blocker["kind"] == "gate"
+        # card only: no plain "Blocked:" text goes out
+        outreach.submit.assert_not_called()
+        assert len(sent) == 1
+        text, request, markup, phase_at_send = sent[0]
+        assert phase_at_send == "blocked"
+        assert "Missing tests" in text
+        assert request.voice_text == "A task is blocked and needs your input."
+        data = [b.callback_data for row in markup.inline_keyboard for b in row]
+        assert len(data) == 1 and data[0].startswith("tunblock:cancel:")
+
+    async def test_a_card_failure_never_breaks_the_block(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        mock_reviewer.review_plan = AsyncMock(
+            return_value=ReviewResult(passed=False, gaps=["gap"]),
+        )
+        outreach = AsyncMock()
+        outreach.submit_raw = AsyncMock(side_effect=RuntimeError("down"))
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer,
+                              outreach_pipeline=outreach)
+        assert await engine.execute("t-001") is False
+        assert (await task_states.get_by_id(db, "t-001"))["current_phase"] == "blocked"
 
 
 # ---------------------------------------------------------------------------
@@ -1854,12 +1950,12 @@ async def test_review_error_blocks_without_fixup_and_resumes_completed_steps(
                        fresh_eyes_feedback=None, adversarial_feedback=None)
     mock_reviewer.verify_deliverable.return_value = result
     seen = []
-    async def notified(request):
+    async def notified(text, request, *, reply_markup=None):
         task = await task_states.get_by_id(db, "t-001")
         if task["current_phase"] == "blocked":
             seen.append(json.loads(task["blockers"]))
     outreach = AsyncMock()
-    outreach.submit.side_effect = notified
+    outreach.submit_raw.side_effect = notified
     engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer,
                           outreach_pipeline=outreach)
     with patch("genesis.autonomy.executor.engine._dispatch.create_fixup_step") as fixup:
@@ -1868,6 +1964,7 @@ async def test_review_error_blocks_without_fixup_and_resumes_completed_steps(
     mock_reviewer.verify_deliverable.assert_awaited_once()
     assert seen and seen[-1]["resume_phase"] == "verifying"
     assert seen[-1]["description"] == result.review_error
+    assert seen[-1]["kind"] == "review_error"
     steps = await task_steps.get_steps_for_task(db, "t-001")
     assert len(steps) == 3 and all(s["status"] == "completed" for s in steps)
     before = mock_invoker.run.await_count
@@ -1875,3 +1972,55 @@ async def test_review_error_blocks_without_fixup_and_resumes_completed_steps(
     assert await engine.execute("t-001") is True
     assert mock_invoker.run.await_count == before
     assert mock_decomposer.decompose.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# A cancel written to the database is never overwritten by a run that read the
+# task before it (#2124 review N1). ``cancel_blocked`` only refuses while the
+# task is in ``_active_tasks``, and ``execute`` enters it after awaiting its
+# first read, so a cancel can land between the two.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_transition_never_overwrites_a_cancelled_phase(
+    db, mock_invoker, mock_decomposer, mock_reviewer,
+):
+    from genesis.autonomy.executor.types import TaskCancelledInStoreError
+
+    await _seed_task(db, phase="blocked")
+    engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+    engine._active_tasks["t-001"] = TaskPhase.BLOCKED
+    await task_states.update(db, "t-001", current_phase="cancelled")
+    with pytest.raises(TaskCancelledInStoreError):
+        await engine._transition("t-001", TaskPhase.EXECUTING)
+    assert (await task_states.get_by_id(db, "t-001"))["current_phase"] == "cancelled"
+    # control: an ordinary transition still writes
+    await _seed_task(db, task_id="t-002", phase="blocked")
+    engine._active_tasks["t-002"] = TaskPhase.BLOCKED
+    await engine._transition("t-002", TaskPhase.EXECUTING)
+    assert (await task_states.get_by_id(db, "t-002"))["current_phase"] == "executing"
+
+
+@pytest.mark.asyncio
+async def test_a_resume_that_read_blocked_stops_when_the_cancel_landed_first(
+    db, plan_file, mock_invoker, mock_decomposer, mock_reviewer, mock_subprocess,
+):
+    """The run read ``blocked``; the owner's Cancel wrote ``cancelled`` before
+    the run's first transition. The run stops and the cancel stands."""
+    await _seed_task(db, plan_path=plan_file, phase="blocked")
+    stale = await task_states.get_by_id(db, "t-001")
+    await task_states.update(db, "t-001", current_phase="cancelled")
+    real_get = task_states.get_by_id
+    calls = {"n": 0}
+
+    async def first_read_is_stale(conn, task_id):
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else await real_get(conn, task_id)
+
+    engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+    with patch.object(task_states, "get_by_id", side_effect=first_read_is_stale):
+        assert await engine.execute("t-001") is False
+    assert (await task_states.get_by_id(db, "t-001"))["current_phase"] == "cancelled"
+    mock_invoker.run.assert_not_called()
+    assert "t-001" not in engine._active_tasks
