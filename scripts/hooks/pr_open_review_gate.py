@@ -65,7 +65,8 @@ WHY NOTHING IS STORED. Everything needed already exists when the question is ask
 this adds no marker, no receipt and nothing to retire. The threat model is autopilot,
 not an adversary: hooks run as the session's user, so a session could forge a file.
 
-SCOPE. Only where ``genesis.yaml`` declares a public repo and the create targets it (an
+SCOPE. Only where ``genesis.yaml`` declares a public repo, and the create targets it or a
+repository proven not Genesis's (below). The target is read from (an
 explicit ``--repo`` or ``GH_REPO``, else what `gh repo set-default` stored, else any remote of
 the checkout). No declared repo
 means out of scope, as for ``_no_pr_block_applies`` and for its reason: a clone that
@@ -75,6 +76,10 @@ predicate is what confines it. OUT OF SCOPE IS A POSITIVE ANSWER: another repo n
 command this can read in full, the stored default or every remote naming another repo, or git
 saying this directory is no repository or has no
 remote. A target that could not be established is "could not verify", never out of scope.
+A target named another repo is IN scope when ``repo_scope.classify_slug`` proves it is not
+Genesis's (``other``: a profile README, a scratch repo), so a PR there also follows a
+review (spec AM-3). Genesis's own repositories (``own``), a same-named repository under
+another owner, and anything the classifier cannot prove (``unknown``) stay out of scope.
 
 FAIL DIRECTION. Evidence that cannot be read blocks and says "could not verify", since
 failing open would retire the gate silently on a Claude Code format change. The repair
@@ -914,33 +919,69 @@ def _stored_default(guard, listing: str, cwd) -> list[tuple[str, str]] | None:
     return found or None
 
 
-def _targets_public_repo(
+def _on_github(identity: tuple[str, str]) -> bool:
+    return identity[0] == "github.com" or identity[0].endswith(".github.com")
+
+
+def _other_scope(slugs: list[str]) -> str:
+    """``"other"`` when any of these GitHub repositories is proven not Genesis's, else
+    ``"out"``: an own or unclassifiable repository, or a same-named one under another owner
+    (``public`` here, which AM-4 keeps out), is out of scope as before (spec AM-3)."""
+    try:
+        import repo_scope  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 — an unreadable classifier leaves today's scope
+        return "out"
+    found = any(repo_scope.classify_slug(s) == "other" for s in slugs)
+    # The classifier swallows its own read errors as `unknown`, an alarm that fired
+    # during its config read included, so a spent budget is checked here rather
+    # than read as "out" (W3: a spent budget is "could not verify").
+    _time_left()
+    return "other" if found else "out"
+
+
+def _selector_scope(guard, value: str) -> str:
+    """The scope of a repo selector that does not name the public repo."""
+    identity = guard._repo_identity_from_url(value)
+    if identity is not None:
+        return _other_scope([identity[1]]) if _on_github(identity) else "out"
+    normalized = guard._normalize_repo(value)
+    return _other_scope([normalized]) if normalized else "out"
+
+
+def _target_scope(
     guard, flags: _CreateFlags, cmd: str, cwd, canonical: str, *, retargeted: bool
-) -> bool:
+) -> str:
+    """``"public"``, ``"other"`` (both gated) or ``"out"``; raises ``_Unverifiable``."""
     if flags.repo is not None:
-        return _repo_is_public(guard, flags.repo, canonical)
+        if _repo_is_public(guard, flags.repo, canonical):
+            return "public"
+        return _selector_scope(guard, flags.repo)
     if _SETS_GH_REPO.search(_QUOTED.sub("", cmd)) or _QUOTED_GH_REPO.search(cmd):
         raise _Unverifiable("GH_REPO is changed in the command")
     if os.environ.get("GH_REPO"):
-        return _repo_is_public(guard, os.environ["GH_REPO"], canonical)
+        if _repo_is_public(guard, os.environ["GH_REPO"], canonical):
+            return "public"
+        return _selector_scope(guard, os.environ["GH_REPO"])
     if cwd is guard._CWD_UNKNOWN or cwd is None:
         raise _Unverifiable("the directory this command runs in could not be resolved")
     listing = _remotes(cwd)
     default = _stored_default(guard, listing, cwd)
     if default is not None and not retargeted:
-        return any(_identity_is_public(i, canonical) for i in default)
+        if any(_identity_is_public(i, canonical) for i in default):
+            return "public"
+        return _other_scope([repo for _, repo in default])  # every row is on GitHub
     # By URL: a remote configured with none (say in global config) lists its name alone.
     urls = [w[1] for w in _fetch_rows(listing)]
     identities = [i for i in map(guard._repo_identity_from_url, urls) if i is not None]
     if any(_identity_is_public(i, canonical) for i in identities):
-        return True
+        return "public"
     # gh follows an ssh alias from ~/.ssh/config to github.com (measured), so a remote with
     # this repo's name on a host it does not recognise is unproven either way.
     if any(repo == canonical.casefold() for _, repo in identities):
         raise _Unverifiable("a remote has this repository's name on a host that may be an alias")
     if retargeted:  # read before the step ran, so "another repo" may no longer hold
         raise _Unverifiable("an earlier step may change which repository this is")
-    return False
+    return _other_scope([repo for host, repo in identities if _on_github((host, repo))])
 
 
 def _git_step_only_reads(argv: list[str]) -> bool:
@@ -1443,7 +1484,7 @@ def _judge(
         if flags.repo is None and untracked:
             raise _Unverifiable("a step changes directory in a way this cannot follow")
         retargeted = _retargeted_before(segs, seg)
-        if not _targets_public_repo(guard, flags, cmd, cwd, canonical, retargeted=retargeted):
+        if _target_scope(guard, flags, cmd, cwd, canonical, retargeted=retargeted) == "out":
             named = flags.repo is not None or os.environ.get("GH_REPO")
             if not named and _cd_may_not_have_run(segs, seg):
                 raise _Unverifiable("a `cd` after another step may not have run; use --repo")
