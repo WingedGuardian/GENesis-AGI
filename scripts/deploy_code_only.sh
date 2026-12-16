@@ -918,7 +918,7 @@ _sync_git_hooks() {
 _queue_code_intel_index() {
     [ -n "${_PULL_FROM:-}" ] && [ "$_PULL_FROM" != "$SHA" ] || return 0
     [ -f "$GENESIS_ROOT/scripts/lib/index_marker.py" ] || return 0
-    if python3 -I "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
+    if python3 -I -S "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
             --tools both --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
         echo "  Code-intel reindex queued for the idle-gated runner."
     else
