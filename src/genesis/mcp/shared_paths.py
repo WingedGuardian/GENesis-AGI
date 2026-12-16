@@ -10,6 +10,8 @@ from genesis.caller_context import in_shared_service
 
 BASE_ENDPOINT = "/mcp"
 FORWARDER_ENDPOINT = "/mcp/v1"
+HEALTH_READ_ENDPOINT = "/mcp/health/v2"
+HEALTH_CATALOG_HEADER = "x-genesis-health-catalog"
 IDENTITY_META = "genesis/callerPath"
 INPUT_META = "genesis/callerFileIntent"
 RESUME_FILE = "resume-file"
@@ -49,11 +51,12 @@ def _registry():
     return build_default_registry()
 
 
-def forwarder_url(base):
+def forwarder_url(base, *, health_reads=False):
     """Derive one protocol endpoint after trusted base configuration validation."""
     if not isinstance(base, str) or not base.endswith(BASE_ENDPOINT):
         raise SharedPathError("Invalid shared MCP base endpoint")
-    return base + "/v1"
+    endpoint = HEALTH_READ_ENDPOINT if health_reads else FORWARDER_ENDPOINT
+    return base.removesuffix(BASE_ENDPOINT) + endpoint
 
 
 def task_submit_input_error(plan_path, description):

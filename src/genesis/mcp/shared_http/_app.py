@@ -14,15 +14,15 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from genesis.caller_context import enter_shared_service
+from genesis.caller_context import CallerContext, enter_shared_service
 from genesis.db.crud.update_history import last_successful_update
 from genesis.db.request_database import RequestDatabase
 from genesis.mcp.external_profiles import ExternalProfileMiddleware
-from genesis.mcp.shared_paths import FORWARDER_ENDPOINT
+from genesis.mcp.shared_paths import FORWARDER_ENDPOINT, HEALTH_READ_ENDPOINT
 from genesis.observability.commit_identity import is_stale
 from genesis.observability.mcp_middleware import InstrumentationMiddleware
 
-from ._admission import EnvelopeGuard, ExactAuthority
+from ._admission import EnvelopeGuard, ExactAuthority, HealthReadRoute
 from ._auth import CallerAuth, authenticated_caller, usable_credentials
 from ._catalog import Catalog
 from ._execution import SharedInstrumentation, SharedMessages, caller_scope
@@ -118,10 +118,16 @@ async def build_http_app(server, *, config, resolver, database, tracker,
                     except Exception:
                         logger.debug("Shared MCP transport termination failed", exc_info=True)
 
+    routes = [
+        Route("/mcp", transport, methods=["GET", "POST", "DELETE"]),
+        Route(FORWARDER_ENDPOINT, transport, methods=["GET", "POST", "DELETE"]),
+        Route("/status", status, methods=["GET", "HEAD"]),
+    ]
+    if config.service == "health":
+        health_reads = HealthReadRoute(transport, catalog.revision(CallerContext()), enabled)
+        routes.append(Route(HEALTH_READ_ENDPOINT, health_reads, methods=["HEAD", "GET", "POST", "DELETE"]))
     app = create_base_app(
-        routes=[Route("/mcp", transport, methods=["GET", "POST", "DELETE"]),
-                Route(FORWARDER_ENDPOINT, transport, methods=["GET", "POST", "DELETE"]),
-                Route("/status", status, methods=["GET", "HEAD"])],
+        routes=routes,
         middleware=[Middleware(ExactAuthority, authority=config.authority, origin=config.origin),
                     *auth.get_middleware(), Middleware(RequireAuthMiddleware, required_scopes=[]),
                     Middleware(RequestBodyLimitMiddleware, max_body_size=config.max_body_bytes),

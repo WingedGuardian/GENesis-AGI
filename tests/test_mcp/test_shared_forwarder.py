@@ -36,8 +36,8 @@ async def send(child, message):
     await child.stdin.drain()
 
 
-async def receive(child):
-    raw = await asyncio.wait_for(child.stdout.readline(), 30)
+async def receive(child, *, timeout=30):
+    raw = await asyncio.wait_for(child.stdout.readline(), timeout)
     assert raw, ("frontend exited", child.returncode)
     return json.loads(raw)
 

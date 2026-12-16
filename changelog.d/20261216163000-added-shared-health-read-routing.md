@@ -1,0 +1,1 @@
+- Add an opt-in ordinary health frontend that can share health reads while keeping the local tools available. Shared routing remains off by default.

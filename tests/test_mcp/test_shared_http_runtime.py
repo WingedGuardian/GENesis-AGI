@@ -114,18 +114,44 @@ async def runtime(tmp_path, monkeypatch, request):
         await db.close()
 
 
-async def rpc(runtime, method, params=None, **options):
+async def rpc(runtime, method, params=None, *, path="/mcp", **options):
     params = {**(params or {}), "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                                         "io.modelcontextprotocol/clientCapabilities": {}}}
     headers = {"mcp-method": method, **options.pop("headers", {})}
     if method == "tools/call":
         headers["mcp-name"] = params["name"]
-    return await runtime.client.post("/mcp", json={"jsonrpc": "2.0", "id": 7, "method": method,
+    return await runtime.client.post(path, json={"jsonrpc": "2.0", "id": 7, "method": method,
                                                  "params": params}, headers=headers, **options)
 
 
 async def call(runtime, name="health_status", arguments=None, **options):
     return await rpc(runtime, "tools/call", {"name": name, "arguments": arguments or {}}, **options)
+
+
+async def test_health_read_route_binds_catalog_at_dispatch(runtime):
+    headers = {
+        "authorization": "Bearer " + "f" * 43,
+        "x-genesis-caller": json.dumps({
+            "dispatched": True, "supervised": False, "session_id": "fixture-slot",
+            "origin": None, "transcript_id": None, "legacy_session_id": None,
+        }),
+    }
+    status = await runtime.client.get("/status", headers=headers)
+    assert status.status_code == 200
+    revision = status.json()["catalog_revision"]
+    path = "/mcp/health/v2"
+    probe_headers = {**headers, "x-genesis-health-catalog": revision}
+    assert (await runtime.client.head(path, headers=probe_headers)).status_code == 204
+    assert (await runtime.client.head(path, headers=headers)).status_code == 409
+    assert runtime.state.calls == 0
+    result = await call(runtime, path=path, headers={**headers, "x-genesis-health-catalog": revision})
+    assert result.status_code == 200
+    assert unpack(result)["result"]["structuredContent"]["session_id"] == "fixture-slot"
+    assert runtime.state.calls == 1
+
+    result = await call(runtime, path=path, headers={**headers, "x-genesis-health-catalog": "0" * 64})
+    assert result.status_code == 409
+    assert runtime.state.calls == 1
 
 
 async def persisted(runtime):

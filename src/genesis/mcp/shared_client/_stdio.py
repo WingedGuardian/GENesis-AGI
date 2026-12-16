@@ -3,7 +3,7 @@
 import logging
 import os
 import sys
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 
 import anyio
 from mcp.server.stdio import (
@@ -99,7 +99,27 @@ class _PipeTextOutput:
         pass  # os.write has no userspace buffer.
 
 
-async def serve(settings, header_factory):
+@asynccontextmanager
+async def _frontend(owners, settings, header_factory, local_health, dispatcher):
+    peer = None
+    try:
+        if local_health is None:
+            peer = RemotePeer(owners, settings, header_factory)
+            peer.front = dispatcher
+            yield peer
+        else:
+            from ._local import local_peer
+
+            async with local_peer(owners, settings, header_factory, local_health, dispatcher) as peer:
+                yield peer
+    finally:
+        # Leave the local SDK lifespan before retiring its outbound peer.
+        if peer is not None:
+            with anyio.CancelScope(shield=True):
+                await peer.close()
+
+
+async def serve(settings, header_factory, *, local_health=None):
     ready, peer = anyio.Event(), None
     refusals, pending_refusals = anyio.create_memory_object_stream[SessionMessage](_REFUSAL_CAPACITY)
 
@@ -153,14 +173,10 @@ async def serve(settings, header_factory):
         with anyio.CancelScope() as stdio_owner:
             async with stdio_server(stdin=RawInput(), stdout=_PipeTextOutput(output_fd)) as (incoming, outgoing):
                 async with anyio.create_task_group() as owners:
-                    peer = RemotePeer(owners, settings, header_factory)
-                    peer.front = JSONRPCDispatcher(incoming, outgoing)
-                    owners.start_soon(send_refusals, outgoing)
-                    ready.set()
-                    try:
-                        await peer.front.run(peer.request, peer.notify)
-                    finally:
-                        with anyio.CancelScope(shield=True):
-                            await peer.close()
+                    dispatcher = JSONRPCDispatcher(incoming, outgoing)
+                    async with _frontend(owners, settings, header_factory, local_health, dispatcher) as peer:
+                        owners.start_soon(send_refusals, outgoing)
+                        ready.set()
+                        await dispatcher.run(peer.request, peer.notify)
                     owners.cancel_scope.cancel()
                 stdio_owner.cancel()

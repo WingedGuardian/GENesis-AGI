@@ -80,22 +80,27 @@ class _Generation:
 
 @dataclass
 class _Negotiation:
+    expected_version: str | None = None
     done: anyio.Event = field(default_factory=anyio.Event)
     succeeded: bool = False
 
+    @classmethod
+    def replacement(cls, current, expected_version=None):
+        if current is not None and not current.done.is_set():
+            raise ValueError("Concurrent initialize is unavailable")
+        return cls(expected_version)
+
 
 class RemotePeer:
-    def __init__(self, group, settings, header_factory):
+    def __init__(self, group, settings, header_factory, health_reads=False):
         self.group, self.settings, self.header_factory = group, settings, header_factory
-        self.url = forwarder_url(settings.http.url)
+        self.url = forwarder_url(settings.http.url, health_reads=health_reads)
         self.current, self.front, self.initialization, self.version = None, None, None, None
         self.initialized, self.negotiation = False, None
         self.lock = anyio.Lock()
 
-    def arm_initialize(self):
-        if self.negotiation is not None and not self.negotiation.done.is_set():
-            raise ValueError("Concurrent initialize is unavailable")
-        self.negotiation = _Negotiation()
+    def arm_initialize(self, expected_version=None):
+        self.negotiation = _Negotiation.replacement(self.negotiation, expected_version)
 
     async def _wait_initialize(self):
         gate = self.negotiation
@@ -114,8 +119,10 @@ class RemotePeer:
             except UnicodeError:
                 raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers") from None
         meta = params.get("_meta")
-        version = (meta.get("io.modelcontextprotocol/protocolVersion", version or self.version)
-                   if isinstance(meta, dict) else version or self.version)
+        if method != "initialize" or version is None:
+            version = version or self.version
+            if isinstance(meta, dict):
+                version = meta.get("io.modelcontextprotocol/protocolVersion", version)
         if isinstance(version, str):
             headers["mcp-protocol-version"] = version
         if not all(_http_field_value(value) for value in headers.values()):
@@ -221,13 +228,15 @@ class RemotePeer:
                     async with anyio.create_task_group() as active:
                         await active.start(run_dispatcher)
                         if self.initialization is not None:
-                            request_id, params = self.initialization
+                            request_id, params, initialize_version = self.initialization
                             reply = await generation.dispatcher.send_raw_request(
                                 "initialize", copy.deepcopy(params),
-                                {"request_id": request_id, "headers": self._stamp("initialize", params),
+                                {"request_id": request_id, "headers": self._stamp("initialize", params, initialize_version),
                                  "cancel_on_abandon": False},
                             )
                             generation.version = _negotiated_version(reply)
+                            if initialize_version is not None:
+                                self._compatible(generation)
                             if self.initialized:
                                 await generation.dispatcher.notify(
                                     "notifications/initialized", None,
@@ -258,11 +267,12 @@ class RemotePeer:
 
     async def request(self, context, method, params):
         generation, gate = None, self.negotiation if method == "initialize" else None
+        initialize_version = gate.expected_version if gate is not None else None
         try:
             params = prepare_params(self.settings.http.service, method, params)
             if method != "initialize":
                 await self._wait_initialize()
-            headers = self._stamp(method, params)
+            headers = self._stamp(method, params, initialize_version)
             generation = await self._get()
             reply = await generation.dispatcher.send_raw_request(method, params, {
                 "request_id": context.request_id, "headers": headers,
@@ -271,11 +281,13 @@ class RemotePeer:
             if method == "initialize":
                 try:
                     version = _negotiated_version(reply)
+                    if initialize_version is not None and version != initialize_version:
+                        raise MCPError(INVALID_REQUEST, "Shared MCP protocol differs from the local handshake")
                 except MCPError:
                     generation.failed = True
                     generation.stop.set()
                     raise
-                self.initialization = (context.request_id, copy.deepcopy(params))
+                self.initialization = (context.request_id, copy.deepcopy(params), initialize_version)
                 self.version = generation.version = version
                 if gate is not None:
                     gate.succeeded = True
