@@ -22,6 +22,8 @@ Order of an attempt (plan ``memory-alias-text-repair``, revision 2):
    out of git's trust window, so a deferral past that must not lose them. With no
    cutoff nothing is repaired and the migration completes, saying why; a record
    that cannot be read now (``CutoffUnreadable``) defers to the next boot instead.
+   Only a missing state file reads as no state; any other read error defers, and
+   a valid stored cutoff is kept (PC-16).
 2. B3: while any memory MCP server that started before the arrival is alive (it
    may still run the old rule), raise ``MigrationDependencyUnavailable``; the
    runner retries at the next boot (PC-9: a server started after the fix arrived
@@ -29,14 +31,23 @@ Order of an attempt (plan ``memory-alias-text-repair``, revision 2):
    ``/proc/stat`` (boot time) and each process's ``stat`` and ``cmdline`` only;
    a start that cannot be placed counts as before the arrival. Any deferral, of
    any cause, older than 7 days raises a health observation (PC-11), which
-   ``verify`` resolves once it passes.
+   ``verify`` resolves once it passes. PC-16: "before" means before the arrival
+   plus 1 s (the reflog's resolution); a ``--server`` value that cannot be read
+   counts as memory; and the attempt defers while ``/proc`` hides processes
+   (``hidepid`` other than 0/off, or ``subset``, read from ``/proc/self/mountinfo``)
+   or a live process's ``cmdline`` cannot be read. Accepted residual (PC-16): a
+   server started inside a reverted interval (the fix, a revert, its start, the
+   fix again) is not caught, because the arrival is the first move onto the fix;
+   it can only write garbled duplicates of text the repair fixes.
 3. Plan every row (read only). While any memory the plan would change, or any
    backed-up memory, has a pending embedding not yet embedded, raise
    ``MigrationDependencyUnavailable`` (PC-13 (a)); each chunk checks again
-   before its backup, and ``verify`` before it passes.
+   before its backup, and ``verify`` before it passes. Steps 1 to 3 decide in
+   ``readiness``, one read-only check the dry run calls too, after planning.
 4. Reconcile (``_reconcile``): a backed-up point out of step with its text is
    put back in step (a repaired text whose point shows the old text; a point an
    unfinished attempt wrote ahead of its text, or whose vector alone it wrote).
+   It runs on every path with backups, the early returns included (PC-16).
 5. Work in chunks of 100 memories (S5). For each chunk:
    - B1: append a row per copy to be changed (memory id, store, old text, the
      point's old payload ``content`` and old vector) to this attempt's own
@@ -82,6 +93,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 
 from genesis.db.connection import MIGRATION_BUSY_TIMEOUT_MS, connect_sqlite_rw
@@ -167,11 +179,50 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _read_state() -> dict:
+    """The saved state, ``{}`` only when there is no file; a file that cannot be
+    read or is not a JSON object defers rather than lose its cutoff (PC-16)."""
     try:
         data = json.loads((_backup_dir() / _STATE_NAME).read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise MigrationDependencyUnavailable(f"state file unreadable: {exc}") from exc
+    if not isinstance(data, dict):
+        raise MigrationDependencyUnavailable("state file unreadable: not a JSON object")
+    return data
+
+
+def _boot_state() -> dict:
+    """``_read_state`` for boot (migrate, verify), which also reports an unreadable
+    file at once. The dry run calls ``_read_state`` and writes nothing."""
+    try:
+        return _read_state()
+    except MigrationDependencyUnavailable as exc:
+        _report_unreadable_state(str(exc))
+        raise
+
+
+def _report_unreadable_state(reason: str) -> None:
+    """A state file that cannot be read or written holds the deferral's own start
+    time, so the 7-day observation could never fire: report it at once
+    (deduplicated)."""
+    from genesis.db.crud.observations import create_sync_status
+
+    status = create_sync_status(
+        str(genesis_db_path()),
+        source="data_migration",
+        type="init_degradation",
+        category="infrastructure",
+        priority="high",
+        content=(
+            f"Data migration {MIGRATION_ID} (alias-text repair) is deferring: its state "
+            f"file {_backup_dir() / _STATE_NAME} cannot be read or written ({reason}). It holds the "
+            "saved fix cutoff, so the repair waits rather than lose it."
+        ),
+        content_hash=f"{MIGRATION_ID}:state-unreadable",
+    )
+    if status == "failed":
+        logger.warning("%s: the unreadable-state observation could not be written", MIGRATION_ID)
 
 
 def _save_state(state: dict) -> None:
@@ -187,14 +238,19 @@ def _stored_time(state: dict, key: str) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
-def _dates(state: dict, ro: sqlite3.Connection) -> tuple[datetime | None, str, datetime | None]:
+def _dates(
+    state: dict, ro: sqlite3.Connection, save: bool = True, repo: Path | None = None
+) -> tuple[datetime | None, str, datetime | None]:
     """The stored cutoff and arrival, or, the first time, ``fix_dates``' answer,
     stored. A stored pair that is not two offset-aware times is ignored (and
     recomputed). A record ``fix_dates`` cannot read now defers the attempt rather
-    than giving no cutoff, which would complete the migration with nothing repaired."""
-    cutoff, arrival = _stored_time(state, "cutoff"), _stored_time(state, "arrival")
-    if cutoff is not None and arrival is not None:
-        return cutoff, str(state.get("cutoff_reason", "")), arrival
+    than giving no cutoff, which would complete the migration with nothing repaired.
+    A valid stored cutoff is kept (PC-16): only the arrival is computed again, and
+    the time of that computation stands in for one it cannot find (the fix is on
+    disk now). The dry run passes ``save=False``."""
+    kept, arrival = _stored_time(state, "cutoff"), _stored_time(state, "arrival")
+    if kept is not None and arrival is not None:
+        return kept, str(state.get("cutoff_reason", "")), arrival
     if "cutoff" in state:
         logger.warning(
             "%s: stored cutoff %r / arrival %r are not offset-aware times; recomputing",
@@ -203,9 +259,11 @@ def _dates(state: dict, ro: sqlite3.Connection) -> tuple[datetime | None, str, d
             state.get("arrival"),
         )
     try:
-        cutoff, why, arrival = fix_dates(ro, _repo())
+        cutoff, why, arrival = fix_dates(ro, repo or _repo())
     except CutoffUnreadable as exc:
         raise MigrationDependencyUnavailable(f"cutoff unreadable now: {exc}") from exc
+    if kept is not None:  # never replaced by a recomputed answer
+        cutoff, why, arrival = kept, str(state.get("cutoff_reason", "")), arrival or _now()
     if cutoff is not None:
         state.update(
             cutoff=cutoff.isoformat(),
@@ -213,22 +271,42 @@ def _dates(state: dict, ro: sqlite3.Connection) -> tuple[datetime | None, str, d
             cutoff_reason=why,
             computed_at=_now().isoformat(),
         )
-        _save_state(state)
+        if save:
+            _save_state(state)
     return cutoff, why, arrival
 
 
 # ── B3: memory servers that may still run the old rule ────────────────────────
 
 
-def _pre_fix_servers(arrival: datetime) -> int:
+def _proc_hidden() -> str | None:
+    """The ``/proc`` mount option that hides processes from this scan (``hidepid``
+    other than 0/off, or ``subset``), or None. The last mount on ``/proc`` is the
+    one in effect. A mount table that cannot be read is logged, not a deferral."""
+    try:
+        lines = (_PROC / "self" / "mountinfo").read_text().splitlines()
+    except OSError as exc:
+        logger.warning("%s: /proc mount options unreadable (%s)", MIGRATION_ID, exc)
+        return None
+    options = []
+    for mount, _, fs in (line.partition(" - ") for line in lines):
+        if mount.split()[4:5] == [str(_PROC)] and fs.split()[:1] == ["proc"]:
+            options = ",".join(mount.split()[5:6] + fs.split()[2:3]).split(",")
+    hiding = [o for o in options if o.startswith(("hidepid=", "subset="))]
+    hiding = [o for o in hiding if o not in ("hidepid=0", "hidepid=off")]
+    return f"/proc is mounted with {hiding[0]}" if hiding else None
+
+
+def _pre_fix_servers(arrival: datetime) -> tuple[int, str | None]:
     """Live memory MCP servers that started before the fix's ``arrival`` (or whose
     start cannot be placed). Not the row cutoff, a lower bound: a server started
     between it and the arrival may run the old rule (PC-13 (b)). Reads
     ``/proc/stat`` and each process's ``stat`` and ``cmdline`` only, never its
-    environment."""
+    environment. Second, why the process table is incomplete, or None (PC-16)."""
     from genesis.memory.graph_telemetry import mcp_server_name
     from genesis.runtime.init.process_reaper import proc_starttime_ticks
 
+    hidden = _proc_hidden()
     boot = None
     try:
         for line in (_PROC / "stat").read_text().splitlines():
@@ -241,35 +319,38 @@ def _pre_fix_servers(arrival: datetime) -> int:
     try:
         pids = [int(p.name) for p in _PROC.iterdir() if p.name.isdigit()]
     except OSError as exc:
-        raise MigrationDependencyUnavailable(f"cannot list processes: {exc}") from exc
+        return 0, f"cannot list processes: {exc}"
     for pid in pids:
         try:
             raw = (_PROC / str(pid) / "cmdline").read_bytes()
-        except OSError:
-            continue  # gone, or not ours to read
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone
+        except OSError as exc:
+            hidden = hidden or f"cmdline of pid {pid} unreadable: {exc}"
+            continue
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
-        if mcp_server_name(argv) != "memory":
+        if mcp_server_name(argv) not in ("memory", ""):
             continue
         ticks = proc_starttime_ticks(pid, _PROC)
         if ticks is None and not (_PROC / str(pid)).exists():
             continue  # exited mid-scan
-        if boot is None or ticks is None or boot + ticks / hz < arrival.timestamp():
+        if boot is None or ticks is None or boot + ticks / hz < arrival.timestamp() + 1:
             count += 1
-    return count
+    return count, hidden
 
 
 def _note_deferral(state: dict, db_path: Path, reason: str) -> None:
     """Record when the waiting began; once it is older than a week, whatever the
     cause (PC-11), raise one health observation (deduplicated while unresolved)."""
-    first = state.get("first_deferred_at")
-    if not isinstance(first, str):
+    first = _stored_time(state, "first_deferred_at")  # None: absent, or not an aware time
+    if first is None:
         state["first_deferred_at"] = _now().isoformat()
-        _save_state(state)
+        try:
+            _save_state(state)
+        except OSError as exc:  # the deferral still stands; the wait cannot be timed
+            _report_unreadable_state(str(exc))
         return
-    try:
-        waited = _now() - datetime.fromisoformat(first)
-    except ValueError:
-        return
+    waited = _now() - first
     if waited < _REPORT_DEFERRAL_AFTER:
         return
     from genesis.db.crud.observations import create_sync_status
@@ -564,6 +645,36 @@ def _wait_for_embeddings(ro: sqlite3.Connection, mids: list[str]) -> None:
         )
 
 
+def readiness(ro: sqlite3.Connection, state: dict, plan, save=True, repo=None) -> dict:
+    """Whether an attempt may write (PC-16), read only unless ``save``: the
+    migration acts on it and the dry run prints it, so the two cannot disagree.
+    ``plan(cutoff)``, called only with a cutoff, plans the rows and returns the
+    memory ids the plan changes. ``waiting`` counts those and the backed-up
+    memories with a pending embedding not yet embedded, by memory id;
+    ``blocker`` is why the attempt defers, or None."""
+    cutoff, why, arrival = _dates(state, ro, save, repo)
+    servers, hidden = _pre_fix_servers(arrival) if cutoff is not None else (0, None)
+    candidates = plan(cutoff) if cutoff is not None else set()
+    backed_up = set(_backup_index())
+    waiting = _unembedded(ro, sorted(candidates | backed_up))
+    blocker = (
+        (hidden and f"process table incomplete: {hidden}")
+        or (servers and f"pre-fix memory servers alive: {servers}")
+        or (waiting and f"memories with a pending embedding not yet embedded: {waiting}")
+        or None
+    )
+    return {
+        "cutoff": cutoff,
+        "why": why,
+        "arrival": arrival,
+        "servers": servers,
+        "hidden": hidden,
+        "backed_up": len(backed_up),
+        "waiting": waiting,
+        "blocker": blocker,
+    }
+
+
 def _fts_texts(ro: sqlite3.Connection, mids: list[str]) -> dict[str, list[str]]:
     fts: dict[str, list[str]] = defaultdict(list)
     for mid, content in alias_repair_rows.by_id(
@@ -674,7 +785,7 @@ def migrate() -> dict:
     when the waiting began, and a wait past 7 days raises a health observation;
     ``verify`` clears both once it passes."""
     db_path = genesis_db_path()
-    state = _read_state()
+    state = _boot_state()
     try:
         return _migrate(state, db_path)
     except MigrationDependencyUnavailable as exc:
@@ -685,39 +796,48 @@ def migrate() -> dict:
 def _migrate(state: dict, db_path: Path) -> dict:
     aliases = _aliases()
     spelled = spellings(aliases)
-    if not spelled:
-        return {"cutoff": None, "reason": "no alias rewrites anything", "copies_written": 0}
-    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
-        cutoff, why, arrival = _dates(state, ro)
-    if cutoff is None:
-        logger.info("%s: no cutoff, nothing repaired (%s)", MIGRATION_ID, why)
-        return {"cutoff": None, "reason": why, "copies_written": 0}
-    servers = _pre_fix_servers(arrival)
-    if servers:
-        raise MigrationDependencyUnavailable(f"pre-fix memory servers alive: {servers}")
-
-    client = _client()
     counts: Counter = Counter()
     skipped: Counter = Counter()
     backup = _Backup(_backup_dir())
+    client = cache(_client)  # connected on first use: an early exit may need none
+
+    def done(reason: str) -> dict:
+        logger.info("%s: nothing repaired (%s)", MIGRATION_ID, reason)
+        return {"cutoff": None, "reason": reason, "copies_written": 0, **counts}
+
+    if not spelled:  # PC-16: an earlier attempt's backups are reconciled even so
+        if backed_up := sorted(_backup_index()):
+            with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
+                _wait_for_embeddings(ro, backed_up)  # PC-13 (a)
+            _reconcile(client(), db_path, backup, counts)
+        return done("no alias rewrites anything")
+
+    plans: list = []
 
     def payloads(collection: str, ids: list[str]) -> dict[str, dict]:
-        found = _find_points(client, {collection: ids}, alias_repair_rows.PAYLOAD_KEYS, False)
+        found = _find_points(client(), {collection: ids}, alias_repair_rows.PAYLOAD_KEYS, False)
         return {mid: point.payload or {} for mid, (_, point) in found.items()}
 
-    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
+    def plan_all(cutoff: datetime) -> set[str]:
         rows = alias_repair_rows.read_rows(ro, payloads, list(spelled))
-    try:
-        references, source, veto = _planning_inputs(_repo(), aliases)
-    except GitReadError as exc:  # a stalled or failed git read is retried next boot
-        raise MigrationDependencyUnavailable(f"planning git read failed: {exc}") from exc
-    plans = alias_repair_rows.plan_rows(
-        rows, aliases=aliases, cutoff=cutoff, references=references, source=source, veto=veto
-    )
-    candidates = {p.row.memory_id or p.row.id for p in plans if p.new != p.row.content}
+        try:
+            references, source, veto = _planning_inputs(_repo(), aliases)
+        except GitReadError as exc:  # a stalled or failed git read is retried next boot
+            raise MigrationDependencyUnavailable(f"planning git read failed: {exc}") from exc
+        plans[:] = alias_repair_rows.plan_rows(
+            rows, aliases=aliases, cutoff=cutoff, references=references, source=source, veto=veto
+        )
+        return {p.row.memory_id or p.row.id for p in plans if p.new != p.row.content}
+
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as ro:
-        _wait_for_embeddings(ro, sorted(candidates | set(_backup_index())))  # PC-13 (a)
-    _reconcile(client, db_path, backup, counts)
+        ready = readiness(ro, state, plan_all)
+    if ready["blocker"]:
+        raise MigrationDependencyUnavailable(ready["blocker"])
+    cutoff, why = ready["cutoff"], ready["why"]
+    if cutoff is not None or ready["backed_up"]:
+        _reconcile(client(), db_path, backup, counts)
+    if cutoff is None:
+        return done(why)
     changed = alias_repair_rows.targets(plans)
     by_memory: dict[str, list] = defaultdict(list)
     for plan in changed:
@@ -731,7 +851,7 @@ def _migrate(state: dict, db_path: Path) -> dict:
             _repair_chunk(
                 [p for mid in memories[i : i + _CHUNK] for p in by_memory[mid]],
                 db_path=db_path,
-                client=client,
+                client=client(),
                 backup=backup,
                 write=write,
                 counts=counts,
@@ -860,12 +980,14 @@ def verify() -> bool:
     records completion, a True here ends the deferral wait and resolves its health
     observation; a deferral raised here is noted like one from ``migrate``."""
     db_path = genesis_db_path()
-    state = _read_state()
+    state = _boot_state()
     try:
         verified = _verify(db_path)
     except MigrationDependencyUnavailable as exc:
         _note_deferral(state, db_path, str(exc))
         raise
+    if not verified:  # the runner retries next boot: time the wait like a deferral
+        _note_deferral(state, db_path, "verify found applied copies out of step")
     if verified and state.pop("first_deferred_at", None) is not None:
         _save_state(state)
         from genesis.db.crud.observations import resolve_by_content_hash_sync

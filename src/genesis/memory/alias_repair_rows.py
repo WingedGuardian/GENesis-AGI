@@ -11,8 +11,9 @@ not yet embedded. Observations and knowledge units were stored as written and ar
 not read (PC-5); a knowledge unit linked to a memory is its proof. Every copy of
 one memory is planned from one proof bundle (PC-7). A pending embedding is
 planned but never rewritten (PC-13): the recovery worker publishes the text it
-read when it fetched the row, so the repair waits for it (``waiting``) and then
-repairs the memory's text and point (``targets``).
+read when it fetched the row, so the repair waits for it (the migration's
+``readiness``, by memory id) and then repairs the memory's text and point
+(``targets``).
 """
 
 from __future__ import annotations
@@ -161,13 +162,6 @@ def _changed(plans: list[RowPlan]) -> list[RowPlan]:
 def targets(plans: list[RowPlan]) -> list[RowPlan]:
     """The copies the repair rewrites: memory text whose plan changes it."""
     return [p for p in _changed(plans) if p.row.store != PENDING]
-
-
-def waiting(rows: list[Row], plans: list[RowPlan]) -> set[str]:
-    """Memories the repair would change that hold a pending embedding not yet
-    embedded: it waits until the recovery worker has embedded them (PC-13)."""
-    changed = {p.row.memory_id or p.row.id for p in _changed(plans)}
-    return {r.memory_id for r in rows if r.store == PENDING and r.memory_id in changed}
 
 
 def planning_inputs(

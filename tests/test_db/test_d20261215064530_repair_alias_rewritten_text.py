@@ -1003,3 +1003,233 @@ def test_a_state_write_cut_short_never_replaces_the_saved_state(env, monkeypatch
         mig._save_state({"cutoff": "replaced"})
     assert mig._read_state() == state
     assert sorted(p.name for p in env["backups"].iterdir()) == ["alias-text-repair-state.json"]
+
+
+# ── PR #5842 round 2 (PC-16) ────────────────────────────────────────────────────
+
+_MEMORY_SERVER = ["/v/bin/python", "/r/scripts/genesis_mcp_server.py", "--server", "memory"]
+
+
+def _ahead_and_vector_only(env) -> tuple[dict, dict]:
+    """Attempt 1 rewrites M1's point, then M8's vector alone, and fails before any
+    SQLite write: both points are out of step with their text. The snapshots."""
+    snapshot = json.loads(json.dumps(_points(env)[M1]))
+    snapshot8 = json.loads(json.dumps(_points(env)[M8]))
+    env["client"].fail_after = 1
+    with pytest.raises(MigrationDependencyUnavailable):
+        mig.migrate()
+    env["client"].fail_after = None
+    assert mig.verify() is False
+    return snapshot, snapshot8
+
+
+@pytest.mark.parametrize("exit_by", ["no alias", "no cutoff"])
+def test_an_early_exit_still_reconciles_an_unapplied_chunk(env, exit_by):
+    """4947449569: the no-alias and no-cutoff returns reconcile the backups first;
+    before, the point ahead of its text kept verify False on every boot."""
+    from genesis.memory import entity_resolution
+
+    snapshot, snapshot8 = _ahead_and_vector_only(env)
+    if exit_by == "no alias":
+        entity_resolution._ALIAS_PATH.write_text("aliases: {}\n")
+    else:  # the stored dates are gone and cannot be computed again
+        (env["backups"] / "alias-text-repair-state.json").unlink()
+        env["cutoff"].append((None, "the HEAD reflog cannot date the fix"))
+    summary = mig.migrate()
+    assert summary["cutoff"] is None and summary["points_rolled_back"] == 2
+    assert _points(env)[M1] == snapshot and _points(env)[M8] == snapshot8
+    assert mig.verify() is True
+
+
+def test_an_early_exit_waits_for_a_backed_up_memory_s_pending_embedding(env):
+    """The PC-13 (a) wait stays ahead of the early exit's reconcile."""
+    from genesis.memory import entity_resolution
+
+    _ahead_and_vector_only(env)
+    entity_resolution._ALIAS_PATH.write_text("aliases: {}\n")
+    _queue(env, M1, _MEMORIES[M1][0])
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.migrate()
+    assert _points(env)[M1]["payload"]["content"] == FIXED[M1]  # not rolled back yet
+
+
+@pytest.mark.parametrize("how", ["unreadable", "corrupt json", "not an object"])
+def test_a_state_file_that_cannot_be_read_defers(env, how):
+    """4947449598: only a missing state file means no state. Read as absent, the
+    cutoff would be computed again, and once the reflog ages out it is None."""
+    state = env["backups"] / "alias-text-repair-state.json"
+    env["backups"].mkdir()
+    if how == "unreadable":
+        state.mkdir()  # reading it raises IsADirectoryError, an OSError
+    else:
+        state.write_text('{"cutoff": ' if how == "corrupt json" else "[1, 2]")
+    env["cutoff"][:] = [(None, "the HEAD reflog cannot date the fix")]
+    before = _texts(env["db"])
+    for step in (mig.migrate, mig.verify):
+        with pytest.raises(MigrationDependencyUnavailable, match="state file unreadable"):
+            step()
+    assert env["cutoff"] != []  # fix_dates was never asked
+    assert _texts(env["db"]) == before
+    # the deferral's start time lives in this file, so it is reported at once
+    db = sqlite3.connect(env["db"])
+    try:
+        rows = db.execute("SELECT content_hash FROM observations").fetchall()
+    finally:
+        db.close()
+    assert rows == [(f"{mig.MIGRATION_ID}:state-unreadable",)]  # deduplicated
+
+
+def _observation_hashes(env) -> list:
+    db = sqlite3.connect(env["db"])
+    try:
+        return [r[0] for r in db.execute("SELECT content_hash FROM observations")]
+    finally:
+        db.close()
+
+
+def test_reading_the_state_writes_nothing_outside_boot(env):
+    """SF-2R1: the dry run reads the state through _read_state, which must stay
+    read-only; only boot's migrate and verify report an unreadable file."""
+    env["backups"].mkdir()
+    (env["backups"] / "alias-text-repair-state.json").write_text("[1, 2]")
+    with pytest.raises(MigrationDependencyUnavailable, match="state file unreadable"):
+        mig._read_state()
+    assert _observation_hashes(env) == []
+
+
+def test_a_deferral_that_cannot_be_saved_is_reported(env, monkeypatch):
+    """N-2R2 (a): a failed save of the wait's start still leaves the deferral in
+    place, and is reported at once instead of replacing it with an OSError."""
+
+    def unwritable(_state):
+        raise PermissionError("backups unwritable")
+
+    monkeypatch.setattr(mig, "_save_state", unwritable)
+    mig._note_deferral({}, env["db"], "embedder unavailable")  # never raises
+    assert _observation_hashes(env) == [f"{mig.MIGRATION_ID}:state-unreadable"]
+
+
+def test_a_verify_that_fails_starts_the_wait(env, monkeypatch):
+    """N-2R2 (b): verify returning False is retried at the next boot, so it is
+    timed like a deferral and reaches the 7-day observation."""
+    monkeypatch.setattr(mig, "_verify", lambda _db: False)
+    assert mig.verify() is False
+    state = json.loads((env["backups"] / "alias-text-repair-state.json").read_text())
+    assert "first_deferred_at" in state
+
+
+def test_a_valid_stored_cutoff_is_kept_when_its_arrival_is_not(env):
+    """C-4: a stored cutoff with an invalid arrival keeps the cutoff; only the
+    arrival is computed again, and a recomputation that finds no cutoff stands in
+    the time of the computation, never None."""
+    env["backups"].mkdir()
+    stored = {"cutoff": CUTOFF.isoformat(), "arrival": "not a time", "cutoff_reason": "kept"}
+    (env["backups"] / "alias-text-repair-state.json").write_text(json.dumps(stored))
+    env["cutoff"][:] = [(None, "the HEAD reflog cannot date the fix")]
+    summary = mig.migrate()
+    assert summary["cutoff"] == CUTOFF.isoformat() and summary["cutoff_reason"] == "kept"
+    assert env["cutoff"] == []  # the arrival was computed again
+    state = _state(env)
+    assert state["cutoff"] == CUTOFF.isoformat()
+    assert datetime.fromisoformat(state["arrival"]).tzinfo is not None
+    assert _texts(env["db"])[M1] == FIXED[M1]
+
+
+@pytest.mark.parametrize("first", ["2027-11-01T00:00:00", 12345, "soon"])
+def test_a_malformed_deferral_start_restarts_the_wait(env, first):
+    """C-6: a naive, non-string or unparsable ``first_deferred_at`` restarts the
+    wait instead of raising TypeError or never reporting."""
+    env["backups"].mkdir()
+    stored = {
+        "cutoff": CUTOFF.isoformat(),
+        "arrival": CUTOFF.isoformat(),
+        "first_deferred_at": first,
+    }
+    (env["backups"] / "alias-text-repair-state.json").write_text(json.dumps(stored))
+    _proc(env["proc"], 42, _MEMORY_SERVER, ticks=_at(-500))
+    with pytest.raises(MigrationDependencyUnavailable, match="alive: 1"):
+        mig.migrate()
+    assert datetime.fromisoformat(_state(env)["first_deferred_at"]).tzinfo is not None
+
+
+def _mountinfo(env, options: str) -> None:
+    (env["proc"] / "self").mkdir()
+    (env["proc"] / "self" / "mountinfo").write_text(
+        "22 1 0:21 / /sys rw,nosuid - sysfs sysfs rw\n"
+        f"638 636 0:60 / {env['proc']} rw,nosuid,relatime shared:4 - proc proc {options}\n"
+    )
+
+
+@pytest.mark.parametrize("options", ["rw,hidepid=2", "rw,hidepid=invisible", "rw,subset=pid"])
+def test_a_proc_mount_that_hides_processes_defers(env, options):
+    """4947538905: with hidepid or subset=pid the process table is incomplete."""
+    _mountinfo(env, options)
+    with pytest.raises(MigrationDependencyUnavailable, match="process table incomplete"):
+        mig.migrate()
+    assert not _backups(env)
+
+
+@pytest.mark.parametrize("options", ["rw", "rw,hidepid=0", "rw,hidepid=off"])
+def test_a_proc_mount_that_hides_nothing_does_not_defer(env, options):
+    _mountinfo(env, options)
+    mig.migrate()
+    assert _texts(env["db"])[M1] == FIXED[M1]
+
+
+def test_an_unreadable_proc_mount_table_is_logged_not_deferred(env, caplog):
+    (env["proc"] / "self").mkdir()
+    (env["proc"] / "self" / "mountinfo").mkdir()  # reading it raises an OSError
+    mig.migrate()
+    assert _texts(env["db"])[M1] == FIXED[M1]
+    assert "mount options unreadable" in caplog.text
+
+
+def test_a_live_process_whose_cmdline_cannot_be_read_defers(env):
+    """4947538905: only a process that is gone is skipped."""
+    _proc(env["proc"], 48, ["python"], ticks=_at(-500))
+    (env["proc"] / "48" / "cmdline").unlink()
+    mig.migrate()  # no cmdline file: the process is gone
+    _proc(env["proc"], 49, ["python"], ticks=_at(-500))
+    (env["proc"] / "49" / "cmdline").unlink()
+    (env["proc"] / "49" / "cmdline").mkdir()  # reading it raises IsADirectoryError
+    env["cutoff"].append((CUTOFF, "again"))
+    with pytest.raises(MigrationDependencyUnavailable, match="cmdline of pid 49 unreadable"):
+        mig.migrate()
+
+
+def test_a_memory_server_whose_server_name_cannot_be_read_counts(env):
+    """S-1b: ``--server`` with no value is a genesis MCP server that may be memory."""
+    _proc(env["proc"], 50, _MEMORY_SERVER[:-1], ticks=_at(-500))
+    with pytest.raises(MigrationDependencyUnavailable, match="pre-fix memory servers alive: 1"):
+        mig.migrate()
+
+
+def test_a_server_started_within_a_second_of_the_arrival_counts(env):
+    """4947538935: the reflog dates the arrival to the whole second, so a server
+    started in that second may predate the move; one a second later does not."""
+    hz = os.sysconf("SC_CLK_TCK")
+    _proc(env["proc"], 51, _MEMORY_SERVER, ticks=int(1000.5 * hz))
+    with pytest.raises(MigrationDependencyUnavailable, match="pre-fix memory servers alive: 1"):
+        mig.migrate()
+    for name in ("cmdline", "stat"):
+        (env["proc"] / "51" / name).unlink()
+    _proc(env["proc"], 52, _MEMORY_SERVER, ticks=int(1001.5 * hz))
+    mig.migrate()
+    assert _texts(env["db"])[M1] == FIXED[M1]
+
+
+def test_readiness_counts_waits_by_memory_id_and_saves_nothing_when_asked(env):
+    """4947538985: the shared check counts a planned memory whose queue row holds
+    no canonical form, and with save=False leaves no state file."""
+    _queue(env, M1, "a queued text with nothing to repair")
+    ro = sqlite3.connect(mig.ro_uri(env["db"]), uri=True)
+    try:
+        ready = mig.readiness(ro, {}, lambda cutoff: {M1}, save=False)
+    finally:
+        ro.close()
+    assert (ready["waiting"], ready["servers"], ready["hidden"]) == (1, 0, None)
+    assert "not yet embedded: 1" in ready["blocker"]
+    assert not (env["backups"] / "alias-text-repair-state.json").exists()
+    env["cutoff"].append((CUTOFF, "again"))
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 1"):
+        mig.migrate()  # the boot counts it the same way

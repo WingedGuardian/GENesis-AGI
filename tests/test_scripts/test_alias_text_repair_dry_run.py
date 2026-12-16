@@ -48,6 +48,17 @@ def _seed_aliases(tmp_path, monkeypatch):
     monkeypatch.setattr(entity_resolution, "_ALIAS_PATH", path)
 
 
+# The readiness check reads the migration's backups and the process table: a
+# tmp backup directory and an empty fake /proc, never the developer's.
+@pytest.fixture(autouse=True)
+def _readiness_sandbox(tmp_path, monkeypatch):
+    from genesis.db.data_migrations import d20261215064530_repair_alias_rewritten_text as mig
+
+    (tmp_path / "proc").mkdir()
+    monkeypatch.setattr(mig, "_backup_dir", lambda: tmp_path / "backups")
+    monkeypatch.setattr(mig, "_PROC", tmp_path / "proc")
+
+
 _FIX_FILE = "src/genesis/db/data_migrations/d20261209155417_rekey_alias_entities.py"
 
 
@@ -513,6 +524,7 @@ def test_a_failed_run_leaves_no_report_and_no_staging_file(tmp_path, monkeypatch
 # b2 re-review R-3: a cutoff that cannot be read now is printed as UNKNOWN, with
 # the reason, and nothing is planned.
 def test_an_unreadable_cutoff_is_reported_and_plans_nothing(tmp_path, capsys, monkeypatch):
+    from genesis.db.data_migrations import d20261215064530_repair_alias_rewritten_text as mig
     from genesis.memory.alias_repair import CutoffUnreadable
 
     repo, db_path = _setup(tmp_path)
@@ -521,7 +533,7 @@ def test_an_unreadable_cutoff_is_reported_and_plans_nothing(tmp_path, capsys, mo
     def unreadable(db, repo_):
         raise CutoffUnreadable("cannot read the fix's history: git exited 128")
 
-    monkeypatch.setattr(script, "fix_cutoff", unreadable)
+    monkeypatch.setattr(mig, "fix_dates", unreadable)
     calls: list = []
     rc = script.main(
         ["--db", str(db_path)],
@@ -552,3 +564,38 @@ def test_pending_embeddings_are_reported_as_waiting_not_as_changes(tmp_path, cap
     changes = out.split("## Rows the repair would change, per store and source", 1)[1]
     changes = changes.split("\n\n", 1)[0]
     assert "pending_embeddings" not in changes and "episodic_memory" in changes
+
+
+# 4947538985: the dry run and the boot share one readiness check, so a planned
+# memory whose queue row holds no canonical form is a wait in both.
+def test_the_dry_run_counts_the_waits_the_boot_defers_on(tmp_path, capsys, monkeypatch):
+    from genesis.db.data_migrations import d20261215064530_repair_alias_rewritten_text as mig
+    from genesis.db.data_migrations._util import MigrationDependencyUnavailable
+
+    repo, db_path = _setup(tmp_path)
+    db = sqlite3.connect(db_path)
+    db.execute(
+        "INSERT INTO pending_embeddings VALUES ('p2', '00000000-0000-4000-8000-000000000001', "
+        "'a queued text with nothing to repair', 'pending', 'session_extraction', NULL, NULL, "
+        "'2027-10-26T18:42:37+00:00')"
+    )
+    db.commit()
+    db.close()
+    refs = ("src/genesis/cc/x.py", "scripts/cc-slot.sh")
+    assert _run(_load_script(), repo, db_path, references=refs) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"Memories the repair waits on \(.*\): 2\n", out)
+    assert "boot would: defer (memories with a pending embedding not yet embedded: 2)" in out
+    assert "fix arrival: " in out and "computed now, not saved" in out
+    assert not (tmp_path / "backups").exists()  # the dry run saved no state
+
+    class _Client:
+        def retrieve(self, *, collection_name, ids, **_):
+            return [types.SimpleNamespace(id=i, payload={"source": "session"}) for i in ids]
+
+    monkeypatch.setattr(mig, "genesis_db_path", lambda: db_path)
+    monkeypatch.setattr(mig, "get_client", _Client)
+    monkeypatch.setattr(mig, "_repo", lambda: repo)
+    monkeypatch.setattr(mig, "_planning_inputs", lambda repo_, aliases: (list(refs), [], []))
+    with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 2"):
+        mig.migrate()
