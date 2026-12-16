@@ -3080,7 +3080,14 @@ verified: 204c69c1f 2026-11-22
   check itself with the Guardian timer stopped, refuses while a Guardian check
   runs or its timer cannot be stopped, itself restarts only a timer it stopped
   (the watchdog still restarts the timer after a successful reset), and
-  otherwise clears those fields with the outage).
+  otherwise clears those fields with the outage). Every 10 minutes, whatever the
+  heartbeat, it also reads the Guardian status: a question or Deny held for over
+  6 h while Genesis's server runs is reported to the owner once per hold (a
+  question: a Guardian pause stands it down; a Deny: the failing signals are
+  named and the Sentinel is asked to investigate, once the owner approves, and
+  asked again each interval until it accepts; `guardian/held_report.py`). The
+  host only publishes those hold fields once the persisted Guardian gate ships
+  (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
