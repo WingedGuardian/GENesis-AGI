@@ -155,7 +155,7 @@ async def test_the_contributor_lane_refuses_a_follow_up_already_on_the_board(db,
         db,
         title="Other title",
         body="b",
-        labels=["area:runtime", "good first issue"],  # the tracker requires both kinds
+        labels=["area:runtime", "good first issue", "kind:defect"],  # the tracker requires both kinds
         repo="owner/repo",
         source="follow_up",
         source_follow_up_id=FOLLOW,
@@ -601,3 +601,28 @@ async def test_propose_and_the_drain_share_the_one_function(db, monkeypatch):
     assert row["status"] == "expired"
     refused = await board_crud.list_events(db, event="promotion_refused")
     assert "sentinel refusal" in refused["items"][0]["reason"]
+
+
+# ── invitations only on decided kinds (owner rulings 2026-12-12 / 2026-12-13) ──
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["help wanted"],
+        ["good first issue", "kind:gap"],
+        ["help wanted", "kind:defect", "design-decided"],
+    ],
+)
+async def test_an_invitation_without_an_invitable_kind_is_refused(db, labels):
+    out = await _propose(db, labels=labels)
+    assert out["status"] == "error"
+    assert "maintainers-only" in out["reason"] or "design-decided" in out["reason"]
+    assert await _holds(db) == []
+
+
+@pytest.mark.parametrize("labels", [["help wanted", "kind:defect"], ["maintainers-only"]])
+async def test_an_invitable_or_waiting_label_set_is_held(db, monkeypatch, labels):
+    # Positive control for the refusal above: a well-formed set reaches the hold.
+    _labels_on_repo(monkeypatch, set(labels))
+    assert (await _propose(db, labels=labels))["status"] == "held"
