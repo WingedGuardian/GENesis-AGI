@@ -21,6 +21,23 @@ from datetime import UTC
 from genesis.mcp.health import mcp
 from genesis.security import ContentSanitizer, ContentSource
 from genesis.security.sanitizer import strip_boundary_markers
+from genesis.web.fetch import (
+    _AMBIGUOUS_CHALLENGE_MARKERS as _AMBIGUOUS_CHALLENGE_MARKERS,
+)
+from genesis.web.fetch import (
+    _SECOND_SIGNAL_MARKERS as _SECOND_SIGNAL_MARKERS,
+)
+from genesis.web.fetch import _TAG_RE as _TAG_RE
+from genesis.web.fetch import (
+    _UNAMBIGUOUS_CHALLENGE_MARKERS as _UNAMBIGUOUS_CHALLENGE_MARKERS,
+)
+from genesis.web.fetch import (
+    _WEAK_CHALLENGE_MARKERS as _WEAK_CHALLENGE_MARKERS,
+)
+from genesis.web.fetch import _markup_ratio as _markup_ratio
+from genesis.web.fetch import (
+    is_challenge_response as _is_challenge_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +76,6 @@ def _get_searcher():
         _searcher = WebSearcher()
     return _searcher
 
-
-from genesis.web.fetch import (
-    _AMBIGUOUS_CHALLENGE_MARKERS,
-    _SECOND_SIGNAL_MARKERS,
-    _TAG_RE,
-    _UNAMBIGUOUS_CHALLENGE_MARKERS,
-    _WEAK_CHALLENGE_MARKERS,
-    _markup_ratio,
-    is_challenge_response as _is_challenge_response,
-)
 
 _WRAPPED_WEB_FETCH_RE = re.compile(
     r'\A<external-content source="web_fetch"[^<>]* id="([0-9a-f]+)"[^<>]*>\n(.*)\n</external-content id="\1">\Z',
