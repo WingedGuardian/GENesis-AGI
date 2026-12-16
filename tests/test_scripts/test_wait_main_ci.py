@@ -16,8 +16,14 @@ import wait_main_ci as w  # noqa: E402
 MERGE = "a" * 40
 
 
-def _run(rid, head, status="completed", conclusion="success"):
-    return {"databaseId": rid, "headSha": head, "status": status, "conclusion": conclusion}
+def _run(rid, head, status="completed", conclusion="success", event="push"):
+    return {
+        "databaseId": rid,
+        "headSha": head,
+        "status": status,
+        "conclusion": conclusion,
+        "event": event,
+    }
 
 
 # Fake ancestry for decide(): heads "new*" and MERGE contain the merge; "old" does not.
@@ -63,16 +69,58 @@ def test_conclusion_sets_match_the_merge_gate():
     assert w.RED == gate._MAIN_CI_RED
 
 
-def test_run_list_reads_main_push_runs_of_ci():
+def test_run_list_reads_main_runs_of_ci_with_their_event():
+    """gh's --event takes one value, so every event is read and filtered here."""
     args = w._run_list_args("o/r")
     for pair in (
         ["--workflow", "ci.yml"],
         ["--branch", "main"],
-        ["--event", "push"],
         ["--repo", "o/r"],
     ):
         i = args.index(pair[0])
         assert args[i + 1] == pair[1]
+    assert "--event" not in args
+    assert "event" in args[args.index("--json") + 1].split(",")
+
+
+def test_events_match_the_merge_gate_row():
+    """Once the gate's main-settled row is satisfied on the tip, this script must
+    see the run that satisfied it (PR #5908, round 1)."""
+    import git_push_guard as gate
+
+    assert w.EVENTS == gate._MAIN_SETTLED_EVENTS
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_a_scheduled_or_dispatched_green_run_on_the_tip_is_the_verdict(offline, monkeypatch, event):
+    """The tip's push run was replaced by a scheduled or manual run in the same
+    concurrency group; that run's green is the verdict, as the gate reads it."""
+    rows = [_run(2, MERGE, conclusion="success", event=event), _run(1, MERGE, conclusion="cancelled")]
+    monkeypatch.setattr(w, "_runs", lambda repo, limit=30: rows)
+    assert w.main([MERGE, "--wait=0"], sleep=lambda s: None) == 0
+
+
+def test_another_events_run_on_main_never_decides(offline, monkeypatch):
+    rows = [_run(2, MERGE, conclusion="success", event="pull_request")]
+    monkeypatch.setattr(w, "_runs", lambda repo, limit=30: rows)
+    assert w.search(None, _contains) == ("wait", None, True)
+
+
+def test_an_unknown_head_of_another_event_at_the_window_edge_is_never_checked(monkeypatch):
+    """A fork PR run listed on main can carry a commit this checkout does not know;
+    the ancestry check uses the oldest run of a counted event instead."""
+
+    def contains(head):
+        if head == "fork":
+            raise w.Unknown("unknown object")
+        return _contains(head)
+
+    def runs(repo, limit=30):
+        page = [_run(i, "new1", status="in_progress", conclusion="") for i in range(limit - 1)]
+        return [*page, _run(0, "fork", event="pull_request")] if limit == 30 else [*page, _run(0, "old")]
+
+    monkeypatch.setattr(w, "_runs", runs)
+    assert w.search(None, contains) == ("wait", None, True)
 
 
 # --- real git: ancestry and resolution ---------------------------------------------
@@ -289,3 +337,50 @@ def test_main_fails_fast_with_3_on_a_commit_it_cannot_check(monkeypatch):
 
     monkeypatch.setattr(w, "_resolve", refuse)
     assert w.main([MERGE], sleep=lambda s: pytest.fail("must not wait")) == 3
+
+
+def test_a_full_page_with_another_events_rows_is_not_the_end_of_history(monkeypatch):
+    """Filtered rows make the page look short; only the listed count says the end."""
+
+    def runs(repo, limit=30):
+        if limit == 30:
+            page = [_run(i, "new1", status="in_progress", conclusion="") for i in range(limit - 1)]
+            return [*page, _run(0, "new1", event="pull_request")]
+        return [_run(1, "new1", conclusion="success")]
+
+    monkeypatch.setattr(w, "_runs", runs)
+    state, run, complete = w.search(None, _contains)
+    assert (state, run["databaseId"], complete) == ("verdict", 1, True)
+
+
+def test_a_full_window_of_only_other_events_widens_and_never_probes_them(monkeypatch):
+    """A full window with no counted row proves nothing: widen, never probe a fork head."""
+
+    def contains(head):
+        if head == "fork":
+            raise w.Unknown("unknown object")
+        return _contains(head)
+
+    def runs(repo, limit=30):
+        if limit == 30:
+            return [_run(i, "fork", event="pull_request") for i in range(limit)]
+        return [_run(1, "new1", conclusion="success")]
+
+    monkeypatch.setattr(w, "_runs", runs)
+    state, run, complete = w.search(None, contains)
+    assert (state, run["databaseId"], complete) == ("verdict", 1, True)
+
+
+def test_every_window_full_of_other_events_is_incomplete(monkeypatch):
+    monkeypatch.setattr(
+        w, "_runs", lambda repo, limit=30: [_run(i, "fork", event="pull_request") for i in range(limit)]
+    )
+    assert w.search(None, _contains) == ("wait", None, False)
+
+
+def test_a_row_with_no_event_never_decides(monkeypatch):
+    row = _run(2, MERGE, conclusion="success")
+    del row["event"]
+    rows = [row]
+    monkeypatch.setattr(w, "_runs", lambda repo, limit=30: rows)
+    assert w.search(None, _contains) == ("wait", None, True)

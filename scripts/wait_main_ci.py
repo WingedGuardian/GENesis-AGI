@@ -14,17 +14,20 @@ established by the deadline (the last read failed, or the search ran out of
 pages before reaching a run older than the commit). Exit 2 means main's CI WAS
 read, so it is never returned on a read this script could not complete.
 
-WHICH RUN COUNTS. main's ``ci.yml`` push runs share one concurrency group that
-never cancels the run in progress, but a newer push replaces the run still
-PENDING (``ci.yml``, ``concurrency``). Measured 2026-11-13: 17 of main's last 30
-push runs were cancelled while several sessions merged. So a merge's own run
+WHICH RUN COUNTS. main's ``ci.yml`` runs share one concurrency group that never
+cancels the run in progress, but a newer run replaces the run still PENDING
+(``ci.yml``, ``concurrency``); a scheduled or manually dispatched run can replace a
+pending push run too, so those count like push runs (``EVENTS``). Measured
+2026-11-13: 17 of main's last 30 push runs were cancelled while several sessions
+merged. So a merge's own run
 often never runs. A cancelled run, or one that concluded without a signal
 (skipped, neutral, stale, action_required), says nothing. Any run whose head
 DESCENDS from the commit runs the whole-tree jobs (lint, the test suite) on it,
 so the verdict is the newest containing run that concluded WITH a signal; newer
-containing runs still queued are not waited for. This is the rule the merge
-gate's main-CI note uses (``_main_ci_red_block`` in ``scripts/hooks/
-git_push_guard.py``), with the same conclusion sets, pinned by a test.
+containing runs still queued are not waited for. The events and the conclusion
+sets are the merge gate's ``main-settled`` row's (``scripts/hooks/git_push_guard.py``),
+pinned equal by tests. Unlike the row, a re-run with no conclusion of its own is
+not judged by its earlier attempt; it is waited for.
 
 NOT COVERED: jobs that diff a push against its ``before`` commit (leak-detector,
 migration-check, changelog-fragments, collected-floor) check only the newest
@@ -52,6 +55,11 @@ RUN_LIMIT = 30
 #: Widening windows searched for a containing verdict, newest first. A window
 #: whose oldest run still contains the commit may be hiding the deciding run.
 RUN_WINDOWS = (RUN_LIMIT, 100, 300, 1000)
+
+#: The events whose runs test main itself; must equal git_push_guard's
+#: _MAIN_SETTLED_EVENTS (a test pins it). gh's ``--event`` takes one value, so the
+#: list is read unfiltered and filtered here.
+EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 
 #: Conclusions that say nothing about the commit; must equal git_push_guard's
 #: _MAIN_CI_NO_SIGNAL (a test pins it).
@@ -100,12 +108,10 @@ def _run_list_args(repo: str | None, limit: int = RUN_LIMIT) -> list[str]:
         WORKFLOW,
         "--branch",
         "main",
-        "--event",
-        "push",
         "--limit",
         str(limit),
         "--json",
-        "databaseId,headSha,status,conclusion",
+        "databaseId,headSha,status,conclusion,event",
     ]
     return args + (["--repo", repo] if repo else [])
 
@@ -117,7 +123,7 @@ def _runs(repo: str | None, limit: int = RUN_LIMIT) -> list[dict]:
 def search(
     repo: str | None, contains: Callable[[str], bool]
 ) -> tuple[str, Mapping[str, str] | None, bool]:
-    """``decide`` over widening windows of main's push runs.
+    """``decide`` over widening windows of main's runs of ``EVENTS``.
 
     Returns ``(state, run, complete)``. ``complete`` is True when the search saw
     every run that could hold the verdict: the window reached a run that does
@@ -126,12 +132,17 @@ def search(
     the commit at its oldest row is widened; if the widest one is too, the
     search is incomplete and its "no verdict" proves nothing."""
     for limit in RUN_WINDOWS:
-        runs = _runs(repo, limit)
+        listed = _runs(repo, limit)
+        # Another event's run listed on main (a fork PR from a branch named main)
+        # never decides, and its head may be a commit this checkout does not know.
+        runs = [r for r in listed if r.get("event") in EVENTS]
         state, run = decide(runs, contains)
         if state == "verdict":
             return state, run, True
-        if len(runs) < limit:
+        if len(listed) < limit:
             return "wait", None, True
+        if not runs:
+            continue
         oldest = str(runs[-1].get("headSha") or "")
         # Only a KNOWN commit that predates the merge proves nothing older can
         # contain it; a row with no commit id proves nothing, so keep widening.

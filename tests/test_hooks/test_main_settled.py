@@ -131,7 +131,7 @@ def test_three_unsettled_commits_block_and_name_them_and_the_wait(monkeypatch):
     assert f"{OLD[:12]} (#101)" in body
     assert f"{MID[:12]} (no PR number)" in body
     assert f"{TIP[:12]} (#103)" in body
-    assert f"python3 scripts/wait_main_ci.py {TIP}" in body
+    assert f"python3 scripts/wait_main_ci.py {TIP} --repo {REPO}" in body
 
 
 def test_the_events_read_are_exactly_the_ci_workflows_main_triggers():

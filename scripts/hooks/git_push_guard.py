@@ -14901,7 +14901,10 @@ def _main_settled_text(pr_num: str, repo: str | None, head: str | None) -> tuple
         lines += (
             [stuck_head, stuck_fix]
             if stuck
-            else [f"Wait for {default}'s CI to conclude on its tip: python3 scripts/wait_main_ci.py {tip}"]
+            else [
+                f"Wait for {default}'s CI to conclude on its tip: "
+                + " ".join(["python3 scripts/wait_main_ci.py", tip, *_repo_args(repo)])
+            ]
         )
         lines.append(
             "A red after a burst of merges cannot be pinned to one PR, so merges are "
