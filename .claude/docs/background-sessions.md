@@ -120,6 +120,18 @@ whose allowlist it cannot arm, including when `bare` or `safe_mode` would
 disable hooks, and verifies the registered guard actually refuses and permits
 before launching.
 
+The same injected settings deny fork subagents: `permissions.deny` carries
+`Agent(fork)` (`genesis.cc.invoker.FORK_DENY`), also when the settings file cannot
+be written and the invoker passes the pins inline. A deny rule holds under
+`--dangerously-skip-permissions` and matches only the fork type, so named
+subagents still run (MEASURED 2026-12-16 on Claude Code 2.1.299: a fork refused
+"by permission rule 'Agent(fork)'", with and without that flag; a
+`general-purpose` agent launched; without the rule a fork launched). Detached
+builders get the same rule from `config/builder_settings.json`; the live voice and
+attach agent, Guardian diagnosis and its canary, and remote module sessions pass
+`--disallowedTools 'Agent(fork)'`.
+Terminal sessions the owner starts are not launched by Genesis and keep forks.
+
 A profile grants a scoped shell by appearing in `_PROFILE_BASH_ALLOWLIST`
 (`src/genesis/cc/direct_session.py`); without an entry there, a Bash-granting
 profile's shell is governed only by the global destructive-op blocks. The

@@ -1180,7 +1180,9 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
     (or `-r` to resume), `--model opus` (Claude Code's alias for the latest Opus,
     so no version is pinned and a saved `/model` default cannot change it), the
     interactive slots' permission mode, and `config/builder_settings.json` for
-    its subagent caps. A missing or malformed caps file refuses the launch.
+    its subagent caps and its `Agent(fork)` permission deny (no fork subagents in a
+    session with no owner present). A missing or malformed caps file refuses the
+    launch.
   - **Attach:** builders share the slot numbers, so an operator's
     `ssh <host>-N` joins a running builder in `cc-N` (the intended attach path).
 
