@@ -184,6 +184,15 @@ def test_effective_cwd_cd_is_logical_and_dash_c_physical():
     assert hook._effective_cwd("git -C /a/link/.. push", "/main") == "/a/link/.."
 
 
+def test_effective_cwd_chains_every_dash_c_as_git_does():
+    # git applies each -C in turn (measured, git 2.43): a relative one joins the
+    # previous -C, an absolute one replaces it, an empty one is a no-op (#5850).
+    assert hook._effective_cwd("git -C /a -C b push", "/main") == "/a/b"
+    assert hook._effective_cwd("git -C /a -C /c push", "/main") == "/c"
+    assert hook._effective_cwd('git -C /a -C "" push', "/main") == "/a"
+    assert hook._effective_cwd("git -C sub push", "/main") == "/main/sub"
+
+
 def test_effective_cwd_leading_cd():
     # `cd <dir> && git push` runs in <dir>.
     assert hook._effective_cwd("cd /wt && git push origin br", "/main") == "/wt"

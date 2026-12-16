@@ -1,0 +1,1 @@
+- Warn in installer diagnostics when a systemd user namespace failure may leave the indexing runner's filesystem sandbox ineffective.
