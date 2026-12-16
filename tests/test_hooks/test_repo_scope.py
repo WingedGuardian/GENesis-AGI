@@ -122,6 +122,18 @@ def test_private_fork_from_config_is_own(tmp_path):
     assert repo_scope.classify_slug("Owner/Unrelated") == "other"
 
 
+@pytest.mark.parametrize("user", ["''", "YOUR_GITHUB_USER", "'Display Name'", "SomeoneElse", "123"])
+@pytest.mark.parametrize("private", ["Fork", "' Fork '", "Fork.git"])
+def test_the_private_fork_is_own_whatever_the_user_says(tmp_path, user, private):
+    """The fork matches by name: a blank, placeholder, display-name or wrong `user`
+    must never let the declared fork read as `other`."""
+    _config(
+        tmp_path, f"github:\n  user: {user}\n  public_repo: Project\n  private_repo: {private}\n"
+    )
+    assert repo_scope.classify_slug("RealOwner/Fork") == "own"
+    assert repo_scope.classify_slug("RealOwner/Unrelated") == "other"
+
+
 def test_companions_from_config(tmp_path):
     _config(
         tmp_path,
@@ -181,6 +193,9 @@ def test_malformed_companions_make_everything_unknown(tmp_path, capsys, companio
         "github:\n  user: Owner\n  public_repo: $X\n",
         "github:\n  user: Owner\n  public_repo: github.com/Owner/Project\n",
         "github:\n  user: Owner\n  public_repo: Project\n  private_repo: a/b\n",
+        # A number YAML reads as an int must not be dropped as if absent.
+        "github:\n  user: Owner\n  public_repo: Project\n  private_repo: 12345\n",
+        "github:\n  user: Owner\n  public_repo: Project\n  private_repo: [Fork]\n",
     ],
 )
 def test_unreadable_or_malformed_config_is_unknown(tmp_path, text):
@@ -216,8 +231,8 @@ def test_own_repos_lists_the_declaration(tmp_path):
         "  companion_repos: [Owner/Voice.git, backups]\n",
     )
     assert repo_scope.own_repos() == (
-        frozenset({"owner/fork", "owner/voice"}),
-        frozenset({"backups"}),
+        frozenset({"owner/voice"}),
+        frozenset({"fork", "backups"}),
     )
     _config(tmp_path, "github:\n  user: Owner\n  public_repo: Project\n  companion_repos: x\n")
     assert repo_scope.own_repos() is None
@@ -345,6 +360,35 @@ def test_a_rewrite_from_the_public_url_to_a_local_path_stays_public(monkeypatch,
     _remote(repo, "origin", "git@github.com:Owner/Project.git")
     _git(repo, "config", "url./srv/mirror/.insteadOf", "git@github.com:")
     assert _remotes(repo) == "public"
+
+
+@pytest.mark.parametrize("sub", ["remotes", "branches"])
+def test_a_legacy_remote_file_is_unknown(monkeypatch, repo, sub):
+    """git resolves a remote from `.git/remotes/<name>` or `.git/branches/<name>`,
+    and neither `git remote -v` nor `git config` lists it."""
+    _seams(monkeypatch)
+    legacy = repo / ".git" / sub
+    legacy.mkdir(exist_ok=True)
+    (legacy / "origin").write_text("URL: https://github.com/Owner/Project.git\n")
+    assert _remotes(repo) == "unknown"
+
+
+@pytest.mark.parametrize("rule", ["insteadOf", "pushInsteadOf"])
+def test_a_raw_branch_target_beside_a_rewrite_rule_is_unknown(monkeypatch, repo, rule):
+    """A raw URL in a branch target is rewritten only when git uses it, and
+    `ls-remote --get-url` applies insteadOf without pushInsteadOf, so the two
+    together are not modelled: unknown."""
+    _seams(monkeypatch)
+    _git(repo, "config", "branch.main.remote", "/srv/plain/Project.git")
+    _git(repo, "config", f"url.git@github.com:Owner/.{rule}", "/srv/plain/")
+    assert _remotes(repo) == "unknown"
+
+
+def test_a_raw_local_branch_target_without_rewrites_stays_other(monkeypatch, repo):
+    """CONTROL: no rewrite rule, so the local path is what git uses."""
+    _seams(monkeypatch)
+    _git(repo, "config", "branch.main.remote", "/srv/plain/Project.git")
+    assert _remotes(repo) == "other"
 
 
 def test_a_rewrite_to_the_public_url_is_public(monkeypatch, repo):

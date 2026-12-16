@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1823,15 +1824,28 @@ def _record_other_repo_main(outcome: str) -> None:
             file=sys.stderr,
         )
         return
-    try:
-        import git_push_guard as guard  # noqa: PLC0415 — rare path; see docstring.
+    failed: list[str] = []
 
-        guard._note_override(_OTHER_REPO_MAIN, waived="commit:main", session_id=session_id)
-        guard._flush_overrides(outcome)
-    except Exception as exc:  # noqa: BLE001 — the record must never change the verdict.
+    def _write() -> None:
+        try:
+            import git_push_guard as guard  # noqa: PLC0415 — rare path; see docstring.
+
+            guard._note_override(_OTHER_REPO_MAIN, waived="commit:main", session_id=session_id)
+            guard._flush_overrides(outcome)
+        except Exception as exc:  # noqa: BLE001 — the record must never change the verdict.
+            failed.append(type(exc).__name__)
+
+    # The write runs on a daemon thread joined for a bounded time, so a stalled
+    # import or disk write cannot hold the hook past its kill deadline: a killed
+    # hook FAILS OPEN, which would turn a refusal or an ask into a silent allow.
+    # Leaving the join early abandons the row (the process exits with the verdict).
+    writer = threading.Thread(target=_write, daemon=True)
+    writer.start()
+    writer.join(timeout=max(0.0, (remaining if remaining is not None else 3.0) - 1.0))
+    if writer.is_alive() or failed:
+        why = failed[0] if failed else "it did not finish within the hook's time budget"
         print(
-            f"WARNING (review_enforcement_commit): could not record `# {_OTHER_REPO_MAIN}` "
-            f"({type(exc).__name__}).",
+            f"WARNING (review_enforcement_commit): could not record `# {_OTHER_REPO_MAIN}` ({why}).",
             file=sys.stderr,
         )
 
@@ -1997,7 +2011,14 @@ def _no_pr_possible_or_unknown(
     claim is about what gh can resolve, not about GitHub at large, so it is only
     made when the command provably commits in the probed repository
     (``_exemption_shape_ok``). Any doubt keeps the unknown result, which asks in
-    the foreground and denies when dispatched."""
+    the foreground and denies when dispatched.
+
+    A repository ``repo_scope`` PROVES is not the public one (``own`` or ``other``:
+    every remote parsed and none names the public repository) has no budget either,
+    as ``_outside_public_repo`` already says when gh succeeds: the budget belongs to
+    the public repository's pull requests, and none of these remotes is that
+    repository. Without this, a commit in, say, a GitLab-hosted repository fell to
+    the unknown result whenever gh could not resolve it."""
     if os.environ.get("GH_REPO", "").strip():
         return _unknown_budget(reason)
     if any(os.environ.get(name) for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
@@ -2005,6 +2026,8 @@ def _no_pr_possible_or_unknown(
     if not _exemption_shape_ok(segs, command):
         return _unknown_budget(reason)
     if _has_possibly_github_remote(cwd, deadline) is False:
+        return None
+    if repo_scope is not None and repo_scope.classify_remotes(cwd, deadline) in ("own", "other"):
         return None
     return _unknown_budget(reason)
 

@@ -9,9 +9,9 @@ a session could set:
 
 * ``public``  -- the repository NAME equals ``github.public_repo``, under any owner
   (a same-named fork stays in scope; ``github.user`` is not needed for this).
-* ``own``     -- ``github.user``/``github.private_repo``, or a ``github.companion_repos``
-  entry: ``owner/repo`` matches exactly, a bare ``repo`` matches that name under any
-  owner (widening own is the safe direction).
+* ``own``     -- ``github.private_repo`` (by name, under any owner), or a
+  ``github.companion_repos`` entry: ``owner/repo`` matches exactly, a bare ``repo``
+  matches that name under any owner (widening own is the safe direction).
 * ``other``   -- POSITIVELY proven to be neither.
 * ``unknown`` -- anything else: an unreadable or malformed config, an unparseable
   slug or remote, a read that failed or ran out of time.
@@ -60,7 +60,12 @@ _URL_SCHEMES = frozenset({"ssh", "https", "http", "git", "git+ssh", "ssh+git"})
 #: and ``pushInsteadOf`` rewrites, the raw values are before them, and classifying
 #: both means a rewrite in either direction cannot hide the public repo (MEASURED
 #: with git 2.43: the listing shows the rewritten URL, the config the written one).
-_CONFIG_KEYS = r"^(remote\..*\.(url|pushurl)|branch\..*\.(remote|pushremote)|remote\.pushdefault)$"
+#: It also reads the url.*.insteadof/pushinsteadof rules themselves: a raw branch
+#: target URL beside any rewrite rule is unknown (see ``classify_remotes``).
+_CONFIG_KEYS = (
+    r"^(remote\..*\.(url|pushurl)|branch\..*\.(remote|pushremote)|remote\.pushdefault"
+    r"|url\..*\.(insteadof|pushinsteadof))$"
+)
 
 #: Environment that points git or gh at a repository other than the one the remotes
 #: describe. ``GH_REPO`` retargets gh; the ``GIT_DIR`` family retargets git.
@@ -143,17 +148,20 @@ def _load() -> _Scope | None:
     if companions is None:
         _note("github.companion_repos is malformed; every repository reads as unknown")
         return None
-    own_slugs = set(companions[0])
-    user = gh.get("user") if isinstance(gh.get("user"), str) else ""
-    private = gh.get("private_repo") if isinstance(gh.get("private_repo"), str) else ""
-    if private.strip():
-        if not _NAME_RE.match(_clean(private)):
+    own_names = set(companions[1])
+    private = gh.get("private_repo")
+    # Absent, null or blank: no private fork. Anything else must NAME the fork, or
+    # the fork could read as `other`: a non-string (YAML reads `private_repo: 123`
+    # as an int) or a slug where a name belongs is unknown. The fork matches by
+    # NAME under any owner, like a bare companion: `github.user` may be blank, the
+    # example's placeholder or a display name, and the fork must not read as
+    # `other` because of it. Widening own is the safe direction.
+    if private is not None and not (isinstance(private, str) and not private.strip()):
+        if not isinstance(private, str) or not _NAME_RE.match(_clean(private)):
             _note("github.private_repo is malformed; every repository reads as unknown")
             return None
-        slug = _normalize_slug(f"{user}/{private}")
-        if slug:  # with `user` empty the private fork cannot be named; L2
-            own_slugs.add(slug)
-    return _Scope(_clean(public), frozenset(own_slugs), companions[1])
+        own_names.add(_clean(private))
+    return _Scope(_clean(public), companions[0], frozenset(own_names))
 
 
 def public_name() -> str | None:
@@ -164,8 +172,8 @@ def public_name() -> str | None:
 
 def own_repos() -> tuple[frozenset[str], frozenset[str]] | None:
     """The declared own repositories, lower-cased, as ``(exact owner/repo slugs,
-    bare repo names)``: the private fork and exact companions, then companions
-    matched by name under any owner. Kept apart so no caller tests a slug against a
+    bare repo names)``: exact ``owner/repo`` companions, then the private fork and
+    bare companions, matched by name under any owner. Kept apart so no caller tests a slug against a
     bare name; for "is this repository own?" use ``classify_slug(...) == "own"``.
     None when the declaration cannot be read, as for ``classify_slug``'s
     ``unknown``."""
@@ -222,6 +230,31 @@ def _url_class(url: str, scope: _Scope) -> str:
     return _classify(_url_slug(url), scope)
 
 
+def _legacy_remote_files(repo_dir: str, deadline) -> bool:
+    """Whether git's legacy remote files exist (``$GIT_COMMON_DIR/remotes/*`` or
+    ``branches/*``). git still resolves a remote from them, and neither ``git remote
+    -v`` nor ``git config`` lists them (MEASURED, git 2.43), so a repository that has
+    any cannot be proven ``other``. ``git init`` leaves an EMPTY ``branches/``;
+    only entries count. Any failure to tell counts as present."""
+    try:
+        common = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=deadline.timeout(3.0),
+            check=False,
+        )
+        if common.returncode != 0 or not common.stdout.strip():
+            return True
+        base = os.path.join(repo_dir, common.stdout.strip())
+        return any(
+            os.path.isdir(os.path.join(base, sub)) and os.listdir(os.path.join(base, sub))
+            for sub in ("remotes", "branches")
+        )
+    except Exception:  # noqa: BLE001 — cannot tell: treat as present, so unknown.
+        return True
+
+
 def classify_remotes(repo_dir: str | None, deadline) -> str:
     """Classify the repository at ``repo_dir`` by every URL git may push or fetch.
 
@@ -256,10 +289,13 @@ def classify_remotes(repo_dir: str | None, deadline) -> str:
         return UNKNOWN
     if listed.returncode != 0:
         return UNKNOWN
+    if _legacy_remote_files(repo_dir, deadline):
+        return UNKNOWN
     # `git config --get-regexp` exits 1 when nothing matches; anything else is an error.
     if config.returncode not in (0, 1) or (config.returncode == 1 and config.stdout.strip()):
         return UNKNOWN
     urls: list[str] = []
+    rewrites = branch_urls = False
     names: set[str] = set()
     for line in listed.stdout.splitlines():
         if not line.strip():
@@ -283,6 +319,9 @@ def classify_remotes(repo_dir: str | None, deadline) -> str:
         ):
             urls.append(value)
             continue
+        if key.startswith("url."):
+            rewrites = True
+            continue
         # A branch target: "." is this repository; a listed remote NAME resolves to
         # URLs already collected. Anything else is a URL in its own right, or a name
         # git does not list, which cannot be resolved here.
@@ -290,8 +329,16 @@ def classify_remotes(repo_dir: str | None, deadline) -> str:
             continue
         if ":" in value or "/" in value:
             urls.append(value)
+            branch_urls = True
         else:
             return UNKNOWN
+    # `git remote -v` lists a remote's URLs after insteadOf/pushInsteadOf, but a
+    # raw URL in a branch target is rewritten only when git uses it, and
+    # `ls-remote --get-url` applies insteadOf without pushInsteadOf (MEASURED, git
+    # 2.43). Rather than model the rewrite, a raw branch-target URL beside any
+    # rewrite rule is unknown, as the push guard's `_no_url_rewrite_rules` does.
+    if rewrites and branch_urls:
+        return UNKNOWN
     # An empty listed URL gives gh nothing to resolve (one global `remote.origin.*`
     # key lists a URL-less origin in every repository); see the same skip in
     # review_enforcement_commit._has_possibly_github_remote.

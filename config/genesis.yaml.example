@@ -37,7 +37,8 @@ github:
   # Override here only if your fork has a non-default name.
   private_repo: ""
   # Other repositories that belong to this Genesis install (a voice repo, a
-  # backups repo), so the commit and merge gates treat them as Genesis's own.
+  # backups repo), so the commit gate treats them as Genesis's own (the merge
+  # gate reads this list in a later change).
   # Any repository not named here, nor above, counts as "other": a commit on its
   # main is allowed with `# other-repo-main`. "owner/repo" matches exactly; a bare
   # "repo" matches that name under any owner. A malformed entry makes every

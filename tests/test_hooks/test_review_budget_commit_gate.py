@@ -827,6 +827,64 @@ def test_the_sigil_record_is_skipped_when_the_hook_budget_is_nearly_spent(
     assert len(list(log_dir.glob("*.jsonl"))) == 1
 
 
+def test_a_proven_other_repo_gh_cannot_resolve_has_no_budget(monkeypatch, repo, home, tmp_path):
+    """A GitLab-only checkout: gh cannot resolve it, and every remote is proven not
+    Genesis's, so there is no public-repo budget to consult. Allow in both session
+    kinds (Devin finding on #5834)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/someone/notes.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "lab"', repo, home)) == "allow"
+    assert _decision(_run('git commit -m "lab"', repo, home, dispatched=True)) == "allow"
+
+
+def test_a_companion_repo_gh_cannot_resolve_has_no_budget(monkeypatch, repo, home, tmp_path):
+    """An `own` repository is not the public one either (as `_outside_public_repo`
+    says when gh succeeds): a companion hosted where gh cannot resolve it gets no
+    budget, not the unknown ask/deny on every commit."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "voice")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/owner/voice.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "allow"
+
+
+def test_an_unclassifiable_repo_gh_cannot_resolve_keeps_the_unknown_budget(
+    monkeypatch, repo, home, tmp_path
+):
+    """CONTROL: the same checkout with the public repo undeterminable is unknown, so
+    the failed lookup keeps the ask (foreground) and the deny (dispatched)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/someone/notes.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "lab"', repo, home)) == "ask"
+    assert _decision(_run('git commit -m "lab"', repo, home, dispatched=True)) == "deny"
+
+
+def test_a_stalled_sigil_record_cannot_hold_the_hook(monkeypatch, tmp_path, capsys):
+    """The record runs on a bounded thread: a write that never returns is
+    abandoned and reported, and the verdict exits on time."""
+    import sys as _sys
+    import time as _time
+    import types
+
+    from review_deadline import Deadline
+
+    stalled = types.ModuleType("git_push_guard")
+    stalled._note_override = lambda *a, **k: _time.sleep(30)
+    stalled._flush_overrides = lambda *a, **k: None
+    monkeypatch.setitem(_sys.modules, "git_push_guard", stalled)
+    monkeypatch.setattr(_guard, "_HOOK_BUDGET", [Deadline.after(2.5)])
+    monkeypatch.setattr(_guard, "_OTHER_REPO_MAIN_SESSION", [None])
+    started = _time.monotonic()
+    _guard._record_other_repo_main("blocked")
+    assert _time.monotonic() - started < 2.5
+    assert "did not finish" in capsys.readouterr().err
+
+
 def test_malformed_companions_keep_the_budget_on_another_repository(monkeypatch, repo, home):
     """An undeterminable own-list makes every repository `unknown`, and unknown
     engages the budget (the fail-closed direction)."""
