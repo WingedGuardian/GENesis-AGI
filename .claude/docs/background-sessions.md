@@ -128,8 +128,9 @@ subagents still run (MEASURED 2026-12-16 on Claude Code 2.1.299: a fork refused
 "by permission rule 'Agent(fork)'", with and without that flag; a
 `general-purpose` agent launched; without the rule a fork launched). Detached
 builders get the same rule from `config/builder_settings.json`; the live voice and
-attach agent, Guardian diagnosis and its canary, and remote module sessions pass
-`--disallowedTools 'Agent(fork)'`.
+attach agent, Guardian diagnosis and its canary, the dashboard update's resolver
+sessions, and remote module sessions pass `--disallowedTools 'Agent(fork)'`. The
+continuous ego window session takes the invoker's settings, so it carries the rule too.
 Terminal sessions the owner starts are not launched by Genesis and keep forks.
 
 A profile grants a scoped shell by appearing in `_PROFILE_BASH_ALLOWLIST`

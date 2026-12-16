@@ -896,6 +896,9 @@ def _spawn_detached_cc(
     if effort:
         cmd += ["--effort", effort]
     cmd.append("--dangerously-skip-permissions")
+    # No fork subagents in an unattended session (genesis.cc.invoker.FORK_DENY);
+    # last, after the positional prompt, so the variadic flag swallows nothing.
+    cmd += ["--disallowedTools", "Agent(fork)"]
     proc = subprocess.Popen(
         cmd,
         stdout=log_fh,
@@ -970,6 +973,8 @@ def spawn_cc(prompt, model, effort=None):
         if effort:
             cmd += ["--effort", effort]
         cmd.append("--dangerously-skip-permissions")
+        # No fork subagents (genesis.cc.invoker.FORK_DENY); last, after the prompt.
+        cmd += ["--disallowedTools", "Agent(fork)"]
         # Mirrors genesis.cc.child_env.pin_dispatched_env (this script avoids
         # genesis imports): function hooks stay off in dispatched sessions.
         # GENESIS_UPDATE_TIER mirrors _update_tier_env: these sessions resolve the
