@@ -408,9 +408,12 @@ Easy-to-forget mechanisms:
   install reference set, repo source text, slot names) and only in rows written
   before the fix reached disk (`fix_cutoff`, computed once and kept in
   `~/.genesis/backups/alias-text-repair-state.json`). It waits (retrying at boot)
-  while a memory MCP server that started before that cutoff is alive, or a read it
-  needs fails now (Qdrant, the embedder, a git or database read behind the cutoff),
-  and reports any wait past 7 days as a health observation. Each attempt first appends the old
+  while a memory MCP server that started before the fix's arrival (the later of the
+  delivering update's completion and the HEAD reflog move, plus 1 s) is alive, while the
+  process table cannot be fully read, while a candidate memory still has a pending
+  embedding the recovery worker has not embedded, or while a read it needs fails
+  now (Qdrant, the embedder, a git or database read behind the cutoff), and
+  reports any wait past 7 days as a health observation. Each attempt first appends the old
   text, payload content and vector of every copy it will change to its own 0600
   backup (`alias-text-repair-<ts>-<attempt>.jsonl`), then updates existing Qdrant
   points only (`update_vectors` + `set_payload`, never an upsert), then SQLite
