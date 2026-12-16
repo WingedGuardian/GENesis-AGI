@@ -616,6 +616,35 @@ def _mask_steps(text: str, steps: str | None) -> str:
                     start = haystack.find(needle, end)
                 if all(masked):
                     break
+        # Mixed-boundary wraps break at spaces on one line and mid-token on
+        # another (e.g. "import calc;" / "print(calc." / "f())"); stripping
+        # whitespace from both needles and output lines catches any combination
+        # while keeping per-line segment spans.
+        if not all(masked):
+            compact_segments: list[tuple[int, int, int]] = []
+            compact_parts: list[str] = []
+            pos = 0
+            for idx, flat in enumerate(hay_flats):
+                part = "".join(flat.split())
+                compact_segments.append((pos, pos + len(part), idx))
+                compact_parts.append(part)
+                pos += len(part)
+            compact_haystack = "".join(compact_parts)
+            for needle in needles:
+                compact_needle = "".join(needle.split())
+                if not compact_needle:
+                    continue
+                start = compact_haystack.find(compact_needle)
+                while start != -1:
+                    end = start + len(compact_needle)
+                    for seg_start, seg_end, idx in compact_segments:
+                        if seg_start < end and start < seg_end:
+                            masked[idx] = True
+                    if all(masked):
+                        break
+                    start = compact_haystack.find(compact_needle, end)
+                if all(masked):
+                    break
     return "\n".join(MASKED_STEP_LINE if m else ln for ln, m in zip(lines, masked, strict=True))
 
 

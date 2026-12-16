@@ -2142,3 +2142,16 @@ def test_a_git_that_ignores_sigterm_is_killed_after_the_grace(tmp_path, monkeypa
     while hr._group_alive(proc.pid):
         assert time.monotonic() < end, "a SIGKILL'd member is still running"
         time.sleep(0.02)
+
+
+def test_mask_steps_masks_mixed_boundary_wrapped_copy():
+    steps = "import calc; print(calc.f())"
+    wrapped = "prefix\nimport calc;\nprint(calc.\nf())\nsuffix"
+    masked = hr._mask_steps(wrapped, steps)
+    assert masked.splitlines() == [
+        "prefix",
+        hr.MASKED_STEP_LINE,
+        hr.MASKED_STEP_LINE,
+        hr.MASKED_STEP_LINE,
+        "suffix",
+    ]
