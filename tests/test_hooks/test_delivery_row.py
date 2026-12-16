@@ -60,9 +60,16 @@ def block(
     return ("(aside)\n" + text) if aside else text
 
 
-def comment(body, cid=1, stamp=STAMP, login="o", assoc="OWNER", created=None):
+_POSTED_AT_STAMP = object()
+
+
+def comment(body, cid=1, stamp=STAMP, login="o", assoc="OWNER", created=_POSTED_AT_STAMP):
+    """An owner comment, posted at *stamp* unless *created* says otherwise; ``None``
+    leaves the posting time out (no GitHub row looks like that)."""
     row = {"id": cid, "login": login, "author_association": assoc, "body": body, "stamp": stamp}
-    if created is not None:
+    if created is _POSTED_AT_STAMP:
+        row["created"] = stamp
+    elif created is not None:
         row["created"] = created
     return row
 
@@ -94,7 +101,6 @@ class World:
         self.issue = issue()
         self.pr_renames = []  # PR retitle times
         self.graphql = None  # "error" to fail the GraphQL read
-        self.head_time = STAMP  # the read's head commit time; None: the commit is unknown
         self.pr_edited = None  # the PR body's lastEditedAt
         # The body's edit history, newest first: [(editedAt, editor typename)]. None:
         # one edit by a person at pr_edited.
@@ -127,11 +133,6 @@ class World:
                 {
                     "data": {
                         "repository": {
-                            "object": (
-                                None
-                                if self.head_time is None
-                                else {"committedDate": self.head_time}
-                            ),
                             "pullRequest": {
                                 "lastEditedAt": self.pr_edited,
                                 "userContentEdits": self._edits(),
@@ -304,25 +305,17 @@ def test_a_new_issue_comment_after_the_check_blocks(guard, world):
     assert "the issue has new comments since the check" in got
 
 
-def test_changes_are_judged_against_the_heads_commit_time_not_the_marker_edit(guard, world):
-    """Owner ruling 2026-11-18: a re-edited marker (a carry re-recorded) must not hide
-    an issue edit made after the read's head was committed."""
-    world.comments = [comment(block(head=OLD), stamp=LATER)]  # marker last edited late
+def test_a_reedited_marker_does_not_hide_a_change_made_before_its_edit(guard, world):
+    """Owner ruling d522abfe: a re-edited marker (a carry re-recorded) keeps its posting
+    time, so an issue edit between the posting and the edit is still unseen. The read
+    no longer asks GitHub for the head commit at all."""
+    world.comments = [comment(block(head=OLD), stamp=LATER, created=EARLIER)]
     world.carry = "inline"
-    world.head_time = EARLIER  # the read's head was committed early
     world.issue = issue(edited=STAMP)
     got = row(guard)
     assert "the issue was edited since the check" in got, got
     graphql = [args for args, _t in world.calls if args[:2] == ["api", "graphql"]]
-    assert graphql and f"head={OLD}" in graphql[0], graphql
-
-
-def test_an_unknown_head_commit_is_could_not_check(guard, world):
-    world.comments = [comment(block())]
-    world.head_time = None
-    got = row(guard)
-    assert "base and issue changes: could not check" in got
-    assert not got.startswith("ok")
+    assert graphql and not any(a.startswith("head=") for a in graphql[0]), graphql
 
 
 def test_a_missing_issue_is_reported_not_skipped(guard, world):
@@ -553,12 +546,11 @@ def test_an_unreadable_pr_body_leaves_the_basis_unchecked_and_says_so(guard, wor
 
 
 def test_a_claim_body_edit_before_the_read_is_not_flagged(guard, world):
-    """On a claim basis the body is judged against the marker's own edit time, so a
-    bot's body edit between the head commit and the read clears on a re-read."""
+    """On a claim basis the body is judged against when the marker was posted, so an
+    edit made before the read was posted clears on a re-read."""
     world.pr_body = "The change, no pointer."
     world.comments = [comment(block(basis="claim"), stamp=LATER)]
-    world.head_time = EARLIER
-    world.pr_edited = STAMP  # after the commit, before the read
+    world.pr_edited = STAMP  # before the read was posted
     got = row(guard)
     assert got.startswith("ok (DELIVERS at head"), got
 
@@ -655,7 +647,7 @@ def test_a_huge_issue_number_fails_closed_inside_the_read(guard, world):
     'lookup failed' on a pathological basis."""
     import delivery_marker as dm
 
-    got = dm.changes_since(REPO, 12, "issue:" + "9" * 5000, HEAD, STAMP, timeout=1)
+    got = dm.changes_since(REPO, 12, "issue:" + "9" * 5000, STAMP, timeout=1)
     assert got == [("base and issue changes: could not check", True)]
 
 
@@ -679,7 +671,6 @@ def test_an_issue_comment_after_the_commit_but_before_the_read_is_cleared_by_it(
     """Owner ruling 0e146a33: basis-issue changes are judged against when the read was
     POSTED. A comment made before the read is one the read saw, even though it came
     after the head commit, so a fresh read at the same head clears it."""
-    world.head_time = EARLIER
     world.comments = [comment(block(), stamp=LATER, created=LATER)]
     world.issue = issue(comments=[{"createdAt": STAMP, "lastEditedAt": None}])
     got = row(guard)
@@ -703,13 +694,71 @@ def test_editing_an_old_marker_does_not_move_the_issue_clock(guard, world):
     assert "the issue was edited since the check" in got, got
 
 
-def test_a_row_with_no_posting_time_keeps_the_head_commit_clock(guard, world):
-    """Never the edit time: without ``created`` the old clock (the head commit) holds."""
-    world.head_time = EARLIER
-    world.comments = [comment(block(), stamp=LATER)]  # no created
-    world.issue = issue(edited=STAMP)
+def test_a_row_with_no_posting_time_is_could_not_check(guard, world):
+    """Never another clock: a read with no posting time cannot be judged, so it voids,
+    and nothing is asked of GitHub for it."""
+    world.comments = [comment(block(), stamp=LATER, created=None)]
     got = row(guard)
-    assert "the issue was edited since the check" in got, got
+    assert got.startswith("BLOCK —"), got
+    assert "changes since the read: could not check (no posting time)" in got, got
+    assert not [args for args, _t in world.calls if args[:2] == ["api", "graphql"]]
+
+
+def test_a_retarget_after_the_commit_but_before_the_read_is_cleared_by_it(guard, world):
+    """#5849 round 1 (Codex): a PR retargeted after its last commit is cleared by a
+    fresh read at that same head, which is posted after the retarget."""
+    world.comments = [comment(block(), stamp=LATER)]
+    world.base_events = [STAMP]  # after any commit time, before the read was posted
+    got = row(guard)
+    assert got.startswith("ok (DELIVERS at head"), got
+
+
+def test_editing_an_old_marker_does_not_hide_a_retarget(guard, world):
+    world.comments = [comment(block(), stamp=LATER, created=EARLIER)]
+    world.base_events = [STAMP]
+    got = row(guard)
+    assert "base changed since the check" in got, got
+
+
+def test_editing_an_old_claim_marker_does_not_hide_a_retitle(guard, world):
+    world.pr_body = "The change, no pointer."
+    world.comments = [comment(block(basis="claim"), stamp=LATER, created=EARLIER)]
+    world.pr_renames = [STAMP]
+    got = row(guard)
+    assert "the PR title (part of its claim) changed since the check" in got, got
+
+
+def test_editing_an_old_claim_marker_does_not_hide_a_body_edit(guard, world):
+    world.pr_body = "The change, no pointer."
+    world.comments = [comment(block(basis="claim"), stamp=LATER, created=EARLIER)]
+    world.pr_edited = STAMP
+    got = row(guard)
+    assert "the PR body (its claim) was edited since the check" in got, got
+
+
+def test_a_basis_issue_that_does_not_exist_names_its_exit(guard, world, monkeypatch):
+    import delivery_marker as dm
+
+    world.comments = [comment(block())]
+    real = world.gh
+
+    def gh(args, *, timeout=None):
+        if args[:2] == ["api", "graphql"]:
+            raise dm.Refused("gh api graphql failed: Could not resolve to an issue")
+        return real(args, timeout=timeout)
+
+    monkeypatch.setattr(dm, "_gh", gh)
+    got = row(guard)
+    assert got.startswith("BLOCK —"), got
+    assert "issue #7 does not exist here: fix the PR's pointer line" in got, got
+
+
+def test_a_basis_naming_a_pull_request_names_its_exit(guard, world):
+    world.comments = [comment(block())]
+    world.issue = {"__typename": "PullRequest"}
+    got = row(guard)
+    assert got.startswith("BLOCK —"), got
+    assert "#7 is a pull request, not an issue: fix the PR's pointer line" in got, got
 
 
 def _claim(world):

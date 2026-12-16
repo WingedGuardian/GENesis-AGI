@@ -504,17 +504,15 @@ def select(comments: list[dict], reviews: list[dict], owner: str, head: str) -> 
     return {"governing": governing, "later_unusable": later, "blocks": blocks, "notes": notes}
 
 
-#: One read for everything that may void a delivery read since it was made: the read's
-#: head commit time; the PR's base retargets and retitles and its body's last edit; and,
-#: on an issue basis, the issue's edit, retitles, closures, reopenings and comments.
-#: ``filteredCount`` counts the matching events; ``totalCount`` on the timeline counts
-#: every item (MEASURED on #4611: 27 against 0 matching), so nodes are compared with
-#: ``filteredCount``. ``committedDate`` is the committer date (MEASURED: it equals REST
-#: ``commit.committer.date`` on 1430e874).
+#: One read for everything that may void a delivery read since it was made: the PR's
+#: base retargets and retitles and its body's edits; and, on an issue basis, the issue's
+#: edit, retitles, closures, reopenings and comments. ``filteredCount`` counts the
+#: matching events; ``totalCount`` on the timeline counts every item (MEASURED on #4611:
+#: 27 against 0 matching), so nodes are compared with ``filteredCount``.
 _CHANGES_Q = (
-    "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!,$head:GitObjectID!)"
-    "{repository(owner:$o,name:$r){object(oid:$head){... on Commit{committedDate}}"
-    " pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
+    "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!)"
+    "{repository(owner:$o,name:$r){"
+    "pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
     " nodes{editedAt editor{__typename}}} timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
     "RENAMED_TITLE_EVENT],last:100){filteredCount nodes{__typename"
     " ... on BaseRefChangedEvent{createdAt} ... on RenamedTitleEvent{createdAt}}}}"
@@ -565,40 +563,38 @@ def changes_since(
     repo: str,
     pr: int,
     basis: str,
-    head: str,
-    read_at: str,
+    posted_at: str,
     *,
-    read_created: str | None = None,
     timeout: float | None = None,
 ) -> list[tuple[str, bool]]:
     """What happened since a delivery read that a re-read should see, as
     ``[(line, voids)]``: ``voids`` is True for a change or a failed read (the read is no
     longer settled) and False for a note (a source nothing here can check).
 
-    Three clocks. Base changes are judged against the read's head commit time (owner
-    ruling 2026-11-18): a re-edited marker (a carry re-recorded) would move its own time
-    past a change the read never saw. Basis-issue changes are judged against
-    ``read_created``, the marker comment's POSTING time, when the caller passes it
-    (owner ruling 2026-12-14, #5029): once the delivery row blocks merges, a change
-    judged by the head commit could never be cleared by a fresh read at the same head,
-    while an edit does not move a comment's posting time. Without it they fall back to
-    the head commit time. On a claim basis the PR's body and title ARE the basis, and
-    ``compose`` reads the body when it writes the marker, so those are judged against
-    ``read_at``, the marker comment's edit time; judged by the commit they would flag
-    almost every PR forever, since bots rewrite PR bodies after each push (MEASURED: 34
-    of the last 40 PRs), and only an edit by a person voids the read
-    (``_body_edited_by_a_person``). ``read_at`` is when the marker was last posted or
-    edited, not when ``compose`` ran, so a claim edit between the two, or a hand edit of
-    the marker after a claim edit, goes unseen.
+    One clock: ``posted_at``, the marker comment's POSTING time (owner ruling d522abfe,
+    #5849 round 1, replacing the 2026-11-18 head-commit clock). A fresh read always
+    posts a new comment (``compose`` refuses any head but the current one), so it
+    clears every change made before it, at the same head; an edit of an old marker
+    never moves its posting time, so the edit cannot hide a change that read never saw.
+    The head commit's date is not used: a PR retargeted after its last commit could
+    then never be cleared by a fresh read, and that date is the author's to set. A read
+    with no posting time cannot be judged, so it voids. On a claim basis the PR's body
+    and title ARE the basis; bots rewrite PR bodies after each push (MEASURED: 34 of the
+    last 40 PRs), so only an edit by a person voids the read
+    (``_body_edited_by_a_person``).
 
     A read that fails or comes back cut short is a voiding line, never silence. GitHub
     fails the whole query when the issue does not exist (MEASURED: exit 1, "Could not
-    resolve to an issue"), so that case reads as the whole read failing.
+    resolve to an issue"); that case is named, since only fixing the PR's pointer line
+    clears it.
     """
     kind = basis.split(":", 1)[0]
     out: list[tuple[str, bool]] = []
     if kind in _UNCHECKED_SOURCE:
         out.append((f"changes to {_UNCHECKED_SOURCE[kind]} since the read: not checked", False))
+    if not isinstance(posted_at, str) or not posted_at:
+        return out + [("changes since the read: could not check (no posting time)", True)]
+    issue = 0
     try:
         owner, name = repo.split("/", 1)
         issue = int(basis.split(":", 1)[1]) if kind == "issue" else 0
@@ -619,18 +615,19 @@ def changes_since(
                     f"issue={issue}",
                     "-F",
                     f"has={'true' if issue else 'false'}",
-                    "-f",
-                    f"head={head}",
                 ],
                 timeout=timeout,
             )
         )["data"]["repository"]
-        stamp = data["object"]["committedDate"]
         pull = data["pullRequest"]
     except (Refused, ValueError, KeyError, TypeError) as exc:
-        why = " (GitHub rate limit)" if "rate limit" in str(exc).lower() else ""
+        text = str(exc).lower()
+        if issue and "could not resolve to an issue" in text:
+            line = f"issue #{str(issue)[:20]} does not exist here: fix the PR's pointer line"
+            return out + [(line, True)]
+        why = " (GitHub rate limit)" if "rate limit" in text else ""
         return out + [(f"base and issue changes: could not check{why}", True)]
-    if not isinstance(stamp, str) or not stamp or not isinstance(pull, dict):
+    if not isinstance(pull, dict):
         return out + [("base and issue changes: could not check", True)]
     events = pull.get("timelineItems") or {}
     nodes = events.get("nodes")
@@ -638,20 +635,24 @@ def changes_since(
         out.append(("base changes: could not check", True))
     else:
         if _after(
-            [n for n in nodes if (n or {}).get("__typename") == "BaseRefChangedEvent"], stamp
+            [n for n in nodes if (n or {}).get("__typename") == "BaseRefChangedEvent"],
+            posted_at,
         ):
             out.append(("base changed since the check", True))
         renamed = [n for n in nodes if (n or {}).get("__typename") == "RenamedTitleEvent"]
-        if kind == "claim" and _after(renamed, read_at):
+        if kind == "claim" and _after(renamed, posted_at):
             out.append(("the PR title (part of its claim) changed since the check", True))
-    if kind == "claim" and (edited := _body_edited_by_a_person(pull, read_at)):
+    if kind == "claim" and (edited := _body_edited_by_a_person(pull, posted_at)):
         out.append(edited)
     if kind == "issue":
-        out += _issue_changes(data.get("issueOrPullRequest"), issue, read_created or stamp)
+        out += _issue_changes(data.get("issueOrPullRequest"), issue, posted_at)
     return out
 
 
 def _issue_changes(got: object, issue: int, stamp: str) -> list[tuple[str, bool]]:
+    if isinstance(got, dict) and got.get("__typename") == "PullRequest":
+        line = f"#{str(issue)[:20]} is a pull request, not an issue: fix the PR's pointer line"
+        return [(line, True)]
     if not isinstance(got, dict) or got.get("__typename") != "Issue":
         return [(f"issue #{str(issue)[:20]} unreadable", True)]
     out = []

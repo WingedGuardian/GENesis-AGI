@@ -505,7 +505,7 @@ def _delivery_marker() -> dict:
 
 
 def _delivery_changes(body_edited_at: str | None, edits: list | None = None) -> dict:
-    """The delivery row's GraphQL change read: head committed 03:00Z, the body last
+    """The delivery row's GraphQL change read: the body last
     edited at *body_edited_at*, by *edits* ((time, editor typename), newest first;
     default: one edit by a person at that time)."""
     if edits is None:
@@ -514,7 +514,6 @@ def _delivery_changes(body_edited_at: str | None, edits: list | None = None) -> 
     return {
         "data": {
             "repository": {
-                "object": {"committedDate": "2026-01-02T03:00:00Z"},
                 "pullRequest": {
                     "lastEditedAt": body_edited_at,
                     "userContentEdits": {"totalCount": len(nodes), "nodes": nodes},
@@ -532,8 +531,8 @@ def _delivery_state(body_edited_at: str | None, edits: list | None = None) -> di
     return state
 
 
-# A body edit between the head commit (03:00Z) and the marker (05:00Z) is one the
-# read saw: a claim is judged by the marker's time, not the commit's.
+# A body edit before the marker was posted (05:00Z) is one the read saw: every
+# change is judged by the marker's posting time.
 @pytest.mark.parametrize("body_edited_at", [None, "2026-01-02T04:00:00Z"])
 def test_a_delivery_read_at_head_reads_ok_and_moves_no_verdict(tmp_path, body_edited_at):
     proc, rows, _ = _report(tmp_path, _delivery_state(body_edited_at))

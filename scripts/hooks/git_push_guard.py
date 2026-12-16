@@ -7128,11 +7128,9 @@ def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> tuple
         target,
         pr,
         f["basis"],
-        f["head"],
-        str(gov["stamp"] or ""),
-        # The posting time, which an edit cannot move. A row without one (none comes
-        # from GitHub that way) keeps the head-commit clock, never the edit time.
-        read_created=str(gov.get("created") or "") or None,
+        # The posting time, which an edit cannot move (owner ruling d522abfe). A row
+        # without one (none comes from GitHub that way) voids, never another clock.
+        str(gov.get("created") or ""),
         timeout=t(),
     )
     if sel["later_unusable"]:

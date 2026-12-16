@@ -1997,13 +1997,14 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   `BLOCK —` and names why: no read recorded, another verdict (with its `Asked:`
   line), a carry the PR's diff cannot confirm, the builder's own read, a changed or
   underivable basis, or a later owner block that does not parse. It also names what
-  changed after the read: a base retarget, or on an issue basis the issue edited,
-  retitled, closed or reopened, or a comment added or edited, judged against when
-  the read was POSTED (so a fresh read clears it; editing an old marker does not);
-  on a claim basis the PR title edited, or the PR body edited by a person, after
-  the marker was last posted or edited (a bot's rewrite of the body does not count;
-  post the composed marker promptly, since an edit between `compose` and the post
-  goes unseen). It names, without demoting, a
+  changed after the read: a base retarget; on an issue basis the issue edited,
+  retitled, closed or reopened, or a comment added or edited; on a claim basis the
+  PR title edited, or the PR body edited by a person (a bot's rewrite of the body
+  does not count). All of these are judged against when the read was POSTED, so a
+  fresh read clears them and editing an old marker does not; post the composed
+  marker promptly, since an edit between `compose` and the post goes unseen. A
+  basis issue that does not exist, or a pointer line naming a pull request, is
+  named with its exit: fix the PR's pointer line. It names, without demoting, a
   weak basis (a ledger row, a follow-up or the PR's own claim), a source it cannot
   check (a spec, plan, ledger row or follow-up), and issue comments past the newest
   100. A failed or cut-short read is named (`... could not check`) and blocks; when
