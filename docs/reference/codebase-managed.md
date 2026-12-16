@@ -1198,10 +1198,10 @@ To change any of them for typed runs, set it on the runner unit (a drop-in under
 `~/.config/systemd/user/genesis-code-intel.service.d/`, then
 `systemctl --user daemon-reload`), not in the calling shell. A grant issued
 before such a change refuses acceptance afterwards, as any other changed input
-does. The Codebase `inherit` route still takes its slice from the calling
-process's control group (#5507), and the calling process's `GENESIS_HOME` still
-selects which queue and lock files it uses; neither enters the native
-environment.
+does. The Codebase `inherit` route takes its slice from the runner unit's
+`Slice=`, read in the same service read as these switches (#5507). The calling
+process's `GENESIS_HOME` still selects which queue and lock files it uses; it
+does not enter the native environment.
 
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
@@ -1242,8 +1242,9 @@ validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload
 children. Only the first acknowledged reservation releases its sealed runtime.
 For the typed Codebase `inherit` route, the installed indexing runner service
-supplies the slice. Grant, claim, accept, and timer policy use that same
-service property, and launch explicitly targets the reserved slice. The
+supplies the slice. Grant, claim, accept, and timer policy read that service
+property in the same service read as the runner's switches, and launch
+explicitly targets the reserved slice. The
 boot/PID/start identity remains bound through reservation. The child and
 reporter independently verify their original parent, route and scope before
 preparation.

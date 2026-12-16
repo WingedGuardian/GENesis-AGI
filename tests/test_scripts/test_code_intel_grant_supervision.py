@@ -38,10 +38,6 @@ def configured(selection, tmp_path, monkeypatch, version):
         def require_no_batch(self, physical):
             calls.append("global")
 
-        def runner_slice(self, unit):
-            assert unit == "genesis-code-intel.service"
-            return "app-capped.slice"
-
         def require_slice_capacity(self, name, observe):
             assert name == "app-capped.slice"
             calls.append("capacity")
@@ -60,6 +56,7 @@ def configured(selection, tmp_path, monkeypatch, version):
     runner = dict(environment, CODE_INTEL_WATCHDOG_LOAD_MAX="14")
     runner.pop("INVOCATION_ID", None)
     monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(runner))
+    monkeypatch.setattr(modules["unit"], "runner_configuration", lambda: (dict(runner), "app-capped.slice"))
     monkeypatch.setattr(modules["admission"], "_host_available", lambda path: 64 * 1024**3)
     monkeypatch.setenv("CODE_INTEL_INDEX_DISABLE", "0")
     monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "0")
@@ -110,7 +107,7 @@ def test_grant_policy_comes_from_the_runner_unit_not_the_caller(selection, tmp_p
     monkeypatch.setenv("TERM", "caller-terminal")
     grant = supervisor.request_retry(request)
     admission = modules["owner_admission"]
-    expected = admission.policy(modules, "gitnexus", "full", None, modules["unit"].runner_environment())
+    expected = admission.policy(modules, "gitnexus", "full", *modules["unit"].runner_configuration())
     assert expected["watchdog"]["load_max"] == "14"
     assert grant["policy_sha256"] == modules["queue"]._native.digest(expected)
     assert not activity.exists()
@@ -119,18 +116,18 @@ def test_grant_policy_comes_from_the_runner_unit_not_the_caller(selection, tmp_p
 def test_grant_and_claim_build_inputs_from_their_policy_read(selection, tmp_path, monkeypatch):
     """CodeRabbit on #5538: one runner read per decision feeds policy and inputs."""
     supervisor, request, _, activity, modules = configured(selection, tmp_path, monkeypatch, 5)
-    source = modules["unit"].runner_environment
+    source = modules["unit"].runner_configuration
     reads, used = [], []
 
     def read():
-        reads.append(source())  # a distinct object per read
+        reads.append(source())  # a distinct environment per read
         return reads[-1]
 
     admission = modules["owner_admission"]
     prepare, policy = admission.prepared_inputs, admission.policy
 
     def recorded_policy(*args):
-        used.append(("policy", args[-1]))
+        used.append(("policy", args[-2]))
         return policy(*args)
 
     @contextmanager
@@ -139,11 +136,11 @@ def test_grant_and_claim_build_inputs_from_their_policy_read(selection, tmp_path
         with prepare(*args, **kwargs) as inputs:
             yield inputs
 
-    monkeypatch.setattr(modules["unit"], "runner_environment", read)
+    monkeypatch.setattr(modules["unit"], "runner_configuration", read)
     monkeypatch.setattr(admission, "policy", recorded_policy)
     monkeypatch.setattr(admission, "prepared_inputs", recorded_inputs)
     grant = supervisor.request_retry(request)
-    assert len(reads) == 1 and used and all(runner is reads[0] for _, runner in used)
+    assert len(reads) == 1 and used and all(runner is reads[0][0] for _, runner in used)
 
     class Owner:
         def __init__(self, *args):
@@ -158,7 +155,7 @@ def test_grant_and_claim_build_inputs_from_their_policy_read(selection, tmp_path
     supervisor.claim_selected(dict(repo_path=request["repo_path"], provider="gitnexus",
                                    nonce=grant["nonce"], managed_config="/unused"))
     assert len(reads) == 1 and {kind for kind, _ in used} == {"policy", "inputs"}
-    assert all(runner is reads[0] for _, runner in used)
+    assert all(runner is reads[0][0] for _, runner in used)
     assert not activity.exists()
 
 
@@ -294,8 +291,7 @@ def test_selected_supervisor_runs_only_its_first_acknowledged_actual_owner(
         raise AssertionError("ordinary owner reached selected metadata")
 
     admission = modules["owner_admission"]
-    policy = admission.policy(modules, "gitnexus", grant["run_mode"],
-                              modules["scope"].ScopeManager(), {})
+    policy = admission.policy(modules, "gitnexus", grant["run_mode"], {}, "app.slice")
     monkeypatch.setattr(admission, "prepared_inputs", forbidden)
     with pytest.raises(ValueError, match="selected"):
         admission.reserve_runtime(supervisor.snapshot, modules, duplicate["trial"],

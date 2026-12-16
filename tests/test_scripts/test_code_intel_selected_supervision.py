@@ -216,8 +216,8 @@ def test_changed_runner_slice_refuses_claim_and_preserves_the_grant(selection, t
     calls = inert_owner(modules, monkeypatch)
     queue = modules['queue']
     before = tables(queue)
-    manager = modules['scope'].ScopeManager
-    monkeypatch.setattr(manager, 'runner_slice', lambda self, unit: 'changed.slice')
+    manager, configuration = modules['scope'].ScopeManager, modules['unit'].runner_configuration
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', lambda: (configuration()[0], 'changed.slice'))
 
     def capacity(self, name, observe):
         assert name == 'changed.slice'

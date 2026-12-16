@@ -32,19 +32,18 @@ class Bus:
                       'KillMode': variant('s', 'control-group'), 'SendSIGKILL': variant('b', True)}
         self.unit_reads = 0
         self.lookup_reads = 0
-        self.lookup_unit = UNIT + '.scope'
         self.drift = None
 
     def __call__(self, path, interface, method, *args, timeout):
         assert timeout > 0 and timeout <= 1.0 - self.now + 1e-9
         self.calls.append((path, interface, method, args, timeout))
         self.now += 0.1
-        if method in {'GetUnit', 'GetUnitByPID', 'LoadUnit'}:
+        if method in {'GetUnit', 'GetUnitByPID'}:
             self.lookup_reads += 1
-            if (self.drift == 'lookup' and method != 'GetUnitByPID'
-                    and [call[2] for call in self.calls].count(method) > 1):
+            if (self.drift == 'lookup' and method == 'GetUnit'
+                    and [call[2] for call in self.calls].count('GetUnit') > 1):
                 return variant('o', ['/org/freedesktop/systemd1/unit/replacement'])
-            assert args == ('u', '123') if method == 'GetUnitByPID' else args == ('s', self.lookup_unit)
+            assert args == ('s', UNIT + '.scope') if method == 'GetUnit' else args == ('u', '123')
             return variant('o', ['/org/freedesktop/systemd1/unit/owned'])
         assert method == 'GetAll' and interface == 'org.freedesktop.DBus.Properties'
         assert path == '/org/freedesktop/systemd1/unit/owned'
@@ -184,29 +183,6 @@ def test_two_stop_phases_must_fit_the_effective_existing_wall_cap():
     bus = Bus()
     with pytest.raises(ValueError):
         manager(bus).registration(UNIT, _facts(CLAIM), wall_seconds=100)
-
-
-@pytest.mark.parametrize('invocation', [[], [1] * 16], ids=['never-started', 'previously-started'])
-@pytest.mark.parametrize('fault', [None, 'wrong-unit', 'invalid-slice', 'root-slice', 'invocation', 'lookup'])
-def test_runner_slice_comes_from_the_named_service(fault, invocation):
-    bus = Bus()
-    runner = 'genesis-code-intel.service'
-    bus.lookup_unit = runner
-    bus.unit['Id'] = variant('s', 'other.service' if fault == 'wrong-unit' else runner)
-    bus.unit['InvocationID'] = variant('ay', invocation)
-    if fault == 'invalid-slice':
-        bus.scope['Slice'] = variant('s', '../app.slice')
-    if fault == 'root-slice':
-        bus.scope['Slice'] = variant('s', '-.slice')
-    bus.drift = fault
-    if fault is None:
-        assert manager(bus).runner_slice(runner) == 'genesis-workload.slice'
-    else:
-        with pytest.raises(ValueError):
-            manager(bus).runner_slice(runner)
-    assert any(call[3] == ('s', 'org.freedesktop.systemd1.Service') for call in bus.calls)
-    assert [call[2] for call in bus.calls][:1] == ['LoadUnit']
-    assert all(call[2] in ('LoadUnit', 'GetAll') for call in bus.calls)
 
 
 def test_each_call_uses_one_remaining_deadline():
