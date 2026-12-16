@@ -301,7 +301,13 @@ class TestCommitGuardFailsClosedOnCrash:
         # ever reached, so the wrapper cannot catch it — see
         # test_import_time_failure_is_a_documented_gap below. To exercise the
         # wrapper the failure has to originate inside main().
-        (hooks / "hook_input.py").write_text((_HOOKS_DIR / "hook_input.py").read_text())
+        # Every real sibling the gate imports, so the exit comes from the induced
+        # crash inside main() and not from a missing module at import time.
+        for dep in ("hook_input.py", "native_approval.py", "git_repo_selection.py"):
+            (hooks / dep).write_text((_HOOKS_DIR / dep).read_text())
+        (scripts / "review_deadline.py").write_text(
+            (_WORKTREE / "scripts" / "review_deadline.py").read_text()
+        )
         # Delegate every name to the real parser and poison exactly one, rather than
         # hand-listing the guard's imports. A hand-written list goes stale the moment
         # the guard imports one more symbol, and it fails in disguise: the import
@@ -337,6 +343,7 @@ class TestCommitGuardFailsClosedOnCrash:
             "a crash in the commit gate must fail CLOSED (exit 2); "
             f"got {r.returncode}\n{r.stdout}{r.stderr}"
         )
+        assert "induced failure inside the real guard" in r.stderr, r.stderr
 
     # test_import_time_failure_is_a_documented_gap was DELETED here, on that test's
     # own written instruction: it asserted exit 1 and said "If this is now 2 the gap
@@ -379,7 +386,13 @@ class TestCommitGuardFailsClosedOnCrash:
         hooks = scripts / "hooks"
         hooks.mkdir(parents=True)
         (scripts / _COMMIT_GUARD.name).write_text(_COMMIT_GUARD.read_text())
-        for dep in ("hook_input.py", "shell_parse.py", "shell_words.py", "native_approval.py"):
+        for dep in (
+            "hook_input.py",
+            "shell_parse.py",
+            "shell_words.py",
+            "native_approval.py",
+            "git_repo_selection.py",
+        ):
             (hooks / dep).write_text((_HOOKS_DIR / dep).read_text())
         (scripts / "review_deadline.py").write_text(
             (_WORKTREE / "scripts" / "review_deadline.py").read_text()

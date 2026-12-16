@@ -90,6 +90,9 @@ except Exception as _deadline_exc:  # noqa: BLE001 — a broken deadline can fai
 _DEGRADED_GATED = r"\bcommit\b"
 
 try:
+    # Same failure domain as shell_parse (it imports only shell_parse), so it
+    # degrades with it rather than through a fallback of its own.
+    from git_repo_selection import raw_sets_repo_env, seg_redirects_repo  # noqa: E402
     from shell_parse import (  # noqa: E402
         analyze_checked,
         commit_skips_hooks,
@@ -409,18 +412,33 @@ def _effective_diff_cwd(command: str, payload: dict, segs: list, commit_seg=None
         ]
         occ = next((i for i, s in enumerate(same_raw) if s is commit_seg), 0)
         seen = 0
+        repo_env_set = False
         for raw in split_segments(command):
             if raw == target_raw:
                 if seen == occ:
                     break
                 seen += 1
                 continue  # an earlier same-raw occurrence (a commit, never a cd)
+            if raw_sets_repo_env(raw):
+                # An earlier `export GIT_DIR=…` points the commit at another
+                # repository without moving the shell, and a later absolute
+                # `cd` does not undo it, so it is remembered past the walk.
+                repo_env_set = True
             cd = _cd_target(raw)
             if cd is _CWD_UNKNOWN:
                 cur = _CWD_UNKNOWN
             elif cd is not None:
                 cur = _resolve_against(cur, cd)
+        if repo_env_set:
+            return _CWD_UNKNOWN
     if commit_seg is not None:
+        # `--git-dir`/`--work-tree`, or a GIT_DIR-family variable on this command,
+        # makes git commit in a repository the cwd does not name, so the branch
+        # read below would judge the wrong one (#5830). A variable inherited from
+        # the session's own environment is not visible here: genesis-hook unsets
+        # the family before running this gate.
+        if seg_redirects_repo(commit_seg):
+            return _CWD_UNKNOWN
         if len(_seg_dash_C_values(getattr(commit_seg, "argv", None))) > 1:
             # git applies every `-C` in turn (an absolute one replaces, a relative
             # one joins), and reading only the first let `git -C / -C <repo>
@@ -2378,8 +2396,10 @@ def main() -> None:
                 "BLOCKED: cannot verify which branch this commit lands on — its "
                 "working directory comes from a shell variable, command "
                 "substitution, subshell, more than one `git -C`, or unexpanded/nonexistent path that this "
-                "guard cannot safely evaluate, so it fails closed. Re-run with a "
-                "LITERAL absolute path: `cd /abs/path && git commit …` or "
+                "guard cannot safely evaluate, or the repository is redirected by "
+                "`--git-dir`/`--work-tree` or a `GIT_DIR`-family variable, so it fails "
+                "closed. Re-run with a LITERAL absolute path and no redirect: "
+                "`cd /abs/path && git commit …` or "
                 '`git -C /abs/path commit …` (not `cd "$VAR"`).'
             )
             return

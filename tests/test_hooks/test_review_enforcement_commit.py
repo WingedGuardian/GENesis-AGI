@@ -2517,3 +2517,34 @@ def test_every_global_dash_c_is_collected(argv: list[str], values: list[str]) ->
     """Only the global `-C`s before the subcommand count; `commit -C <commit>` is the
     subcommand's own flag. An interleaved `-c <value>` is skipped, not read."""
     assert _invalidator._seg_dash_C_values(argv) == values
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git --git-dir={other}/.git --work-tree={other} commit -m wip",
+        "git --git-dir={other}/.git commit -m wip",
+        "GIT_DIR={other}/.git git commit -m wip",
+        "env GIT_DIR={other}/.git git commit -m wip",
+        "git --git-dir {other}/.git commit -m wip",
+        "export GIT_DIR={other}/.git; git commit -m wip",
+        "export GIT_DIR={other}/.git; cd {repo} && git commit -m wip",
+    ],
+)
+def test_a_repository_redirect_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, tmp_path: Path, command: str
+) -> None:
+    """`--git-dir`/`GIT_DIR` make git commit in a repository the cwd does not
+    name; Rule 1 read the cwd's branch (feature/x here) and let a commit onto
+    the other repository's main through (measured on main, #5830 review)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "-c", "init.defaultBranch=main", "init", "-q")
+    (other / "f.py").write_text("x = 1\n")
+    _git(other, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(other=other, repo=repo), repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    # The refusal names the redirect, not only cwd causes, so the session drops it.
+    assert "GIT_DIR" in res.stderr
