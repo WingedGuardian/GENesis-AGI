@@ -810,3 +810,112 @@ async def test_concurrent_persist_claims_handoff_once(db, manager, monkeypatch, 
     task = manager._pending_bookmark_task
     assert task is not None
     await task
+
+
+@pytest.mark.asyncio
+async def test_unremovable_claimed_handoff_a_does_not_starve_pending_handoff_b(
+    db, tmp_path, monkeypatch
+):
+    """If unlinking claimed handoff A fails after persistence while handoff B
+    is pending, A must not be re-claimed ahead of B and B must persist cleanly."""
+    from unittest.mock import MagicMock, patch
+
+    from genesis.cc.session_manager import SessionManager
+
+    mgr = SessionManager(db=db)
+    pending_file = tmp_path / "pending_bookmark.json"
+    monkeypatch.setattr(mgr, "_PENDING_BOOKMARK_FILE", pending_file)
+
+    persisted_sessions: list[str] = []
+    extracted_sessions: list[str] = []
+    extraction_done = asyncio.Event()
+    b_written = False
+
+    async def fake_persist_micro(self, *, cc_session_id, context_messages, transcript_path=""):
+        persisted_sessions.append(cc_session_id)
+        return f"bm-{cc_session_id}"
+
+    async def fake_run_micro_extraction(
+        self, *, bookmark_id, cc_session_id, context_messages, transcript_path=""
+    ):
+        nonlocal b_written
+        extracted_sessions.append(cc_session_id)
+        if cc_session_id == "sess-a" and not b_written:
+            b_written = True
+            pending_file.write_text(
+                json.dumps(
+                    {
+                        "session_id": "sess-b",
+                        "messages": [{"role": "user", "content": "handoff B"}],
+                    }
+                )
+            )
+        if len(extracted_sessions) >= 2:
+            extraction_done.set()
+
+    orig_unlink = Path.unlink
+    failed_once = {"a": False}
+
+    def flaky_unlink(self, *args, **kwargs):
+        if ".claimed-" in self.name and not failed_once["a"]:
+            failed_once["a"] = True
+            raise OSError("simulated busy unlink for A")
+        if ".claimed-" in self.name and self.name in mgr._pending_bookmark_unremovable:
+            raise OSError("A still unremovable")
+        return orig_unlink(self, *args, **kwargs)
+
+    pending_file.write_text(
+        json.dumps(
+            {
+                "session_id": "sess-a",
+                "messages": [{"role": "user", "content": "handoff A"}],
+            }
+        )
+    )
+
+    fake_rt = MagicMock()
+    fake_rt.memory_store = MagicMock()
+    fake_rt.hybrid_retriever = MagicMock()
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    with (
+        patch("genesis.runtime.GenesisRuntime.instance", return_value=fake_rt),
+        patch("genesis.bookmark.manager.BookmarkManager.persist_micro", new=fake_persist_micro),
+        patch(
+            "genesis.bookmark.manager.BookmarkManager.run_micro_extraction",
+            new=fake_run_micro_extraction,
+        ),
+    ):
+        bm_id = await mgr.process_pending_bookmark()
+        assert bm_id == "bm-sess-a"
+        await asyncio.wait_for(extraction_done.wait(), timeout=5.0)
+        await asyncio.sleep(0.05)
+        await mgr.aclose()
+
+    assert persisted_sessions == ["sess-a", "sess-b"]
+    assert extracted_sessions == ["sess-a", "sess-b"]
+    assert not pending_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_runtime_shutdown_calls_session_manager_aclose_before_db_close():
+    """GenesisRuntime.shutdown() must close SessionManager while the DB is still open."""
+    from genesis.runtime._core import GenesisRuntime
+
+    order: list[str] = []
+
+    class _FakeSessionManager:
+        async def aclose(self) -> None:
+            order.append("session_manager.aclose")
+
+    class _FakeDB:
+        async def close(self) -> None:
+            order.append("db.close")
+
+    rt = GenesisRuntime()
+    rt._bootstrapped = True
+    rt._session_manager = _FakeSessionManager()  # type: ignore[assignment]
+    rt._db = _FakeDB()  # type: ignore[assignment]
+
+    await rt.shutdown()
+    assert order == ["session_manager.aclose", "db.close"]

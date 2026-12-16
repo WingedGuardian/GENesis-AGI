@@ -54,6 +54,9 @@ class SessionManager:
         # The claimed file is deleted only after persistence succeeds, so
         # cancellation/failure leaves it recoverable (#5679).
         self._pending_bookmark_claimed_file: Path | None = None
+        # Claimed files whose removal failed after persistence/discard: skipped
+        # on subsequent claims so an unremovable file cannot starve new handoffs.
+        self._pending_bookmark_unremovable: set[str] = set()
         # Set by aclose() before cancelling any task: done callbacks and
         # schedulers must not start replacement work during shutdown.
         self._pending_bookmark_closed = False
@@ -427,8 +430,20 @@ class SessionManager:
         never block foreground session creation.
         """
         pending = self._PENDING_BOOKMARK_FILE
+        if self._pending_bookmark_unremovable:
+            for name in list(self._pending_bookmark_unremovable):
+                try:
+                    (pending.parent / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                else:
+                    self._pending_bookmark_unremovable.discard(name)
         try:
-            orphans = sorted(pending.parent.glob(f"{pending.name}.claimed-*"))
+            orphans = [
+                p
+                for p in sorted(pending.parent.glob(f"{pending.name}.claimed-*"))
+                if p.name not in self._pending_bookmark_unremovable
+            ]
         except OSError:
             logger.warning("Cannot scan for claimed pending bookmark files", exc_info=True)
             return None
@@ -451,6 +466,9 @@ class SessionManager:
         try:
             claimed.unlink(missing_ok=True)
         except OSError:
+            self._pending_bookmark_unremovable.add(claimed.name)
+            if self._pending_bookmark_claimed_file == claimed:
+                self._pending_bookmark_claimed_file = None
             logger.warning(
                 "Failed to discard claimed pending bookmark %s", claimed.name, exc_info=True
             )
@@ -528,9 +546,12 @@ class SessionManager:
         try:
             claimed.unlink(missing_ok=True)
         except OSError:
+            self._pending_bookmark_unremovable.add(claimed.name)
+            if self._pending_bookmark_claimed_file == claimed:
+                self._pending_bookmark_claimed_file = None
             logger.warning(
                 "Failed to remove claimed pending bookmark %s; "
-                "left for retry on the next foreground creation",
+                "skipping further re-claims so newer handoffs are not blocked",
                 claimed.name,
                 exc_info=True,
             )
