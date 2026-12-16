@@ -7053,7 +7053,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 9665e4a35 2026-12-08
+verified: f4b0f62fa 2026-12-16
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7284,7 +7284,14 @@ verified: 9665e4a35 2026-12-08
   `.agents/skills/validating-merges` links to the canonical skill with explicit
   Codex MCP mapping, no lifecycle enrollment and no deploy/fix/push/merge rules.
   Discovery alone does not qualify or activate the dedicated validator.
-  The same project configuration exposes 15 explicitly named GitNexus tools
+  Scoped verification at this stamp covers foreground discovery. The
+  code-intelligence skill gives explicit lookup routes. Claude's optional
+  `.claude/code-intelligence-pilot.json` adds question-specific guidance
+  for foreground work and supported exploration subagents. It can point to
+  calls in Python text already returned by Read and records private session
+  counters. It grants no tools and starts no provider. See
+  `.claude/docs/code-intelligence.md` for scope and fallback.
+  The Codex project configuration exposes 15 explicitly named GitNexus tools
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and

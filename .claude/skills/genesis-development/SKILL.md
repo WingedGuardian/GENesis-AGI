@@ -441,9 +441,15 @@ never receive the value.
 
 ### Code Intelligence
 
-CLAUDE.md "Code Intelligence" picks the tool by the question. The decision
-matrix and freshness model: `.claude/docs/code-intelligence.md`; syntax, the
-`CodeRelation` edge model and Cypher examples: `.claude/docs/code-intelligence-guide.md`.
+At first exploration use the route in CLAUDE.md “Code Intelligence”.
+For a Python caller check, discover a deferred tool with
+`ToolSearch select:mcp__serena__find_referencing_symbols` and call it with
+the definition file and name. Give a development subagent the target
+checkout and question. A client started on main can still serve main
+while editing a linked tree. Verify branch-sensitive results locally and
+use local search immediately if the tool is unavailable or slow.
+See `.claude/docs/code-intelligence.md` for the decision matrix and
+`.claude/docs/code-intelligence-guide.md` for graph syntax.
 
 ### Anti-Rationalization
 

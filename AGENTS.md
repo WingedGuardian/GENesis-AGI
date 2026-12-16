@@ -249,6 +249,13 @@ Executable code is unaffected by this section — review it in full.
 
 ## GitNexus — Code Intelligence (advisory)
 
+When the preferred graph tools are unavailable or cover a different
+revision, use a live provider attached to the target checkout or local
+search. Ripwire's `explore` and `situational_awareness`, when exposed,
+can orient a session and suggest tests for a diff. Confirm aliases,
+dynamic imports and test callers in the actual tree. Claude-specific
+discovery and pilot settings are in `.claude/docs/code-intelligence.md`.
+
 This repo is indexed by GitNexus. The MCP tools (`impact`, `query`,
 `context`, `explain`, `trace`, `detect_changes`) give call-graph, blast-radius,
 and execution-flow answers that grep can't. Use them when they fit the
@@ -290,7 +297,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **build-session** (`.claude/skills/build-session/SKILL.md`) — This skill should be used when a session BUILDS one Genesis item: implementing a change in a worktree through to opening its PR, including rework from a send-back spec. Load `genesis-development` (the shared core) first. Do NOT load it for driving open PRs to merge (`closing-session`), post-merge verification (`validating-merges`), or specifying a change before it is planned (`spec-session`).
 - **cc-update** (`.claude/skills/cc-update/SKILL.md`) — Update Claude Code (the CC CLI / "clog code") to a new version, or bump the pinned CC version. Use when the user asks to update Claude Code, bump the CC pin, evaluate a new CC release, or says "clog code update". Routes to the canonical, standardized process in docs/reference/cc-compatibility.md — do NOT re-derive the update mechanism by grepping every time. Do NOT use for general "what changed in CC" trivia with no intent to update.
 - **closing-session** (`.claude/skills/closing-session/SKILL.md`) — This skill should be used when a session's job is to DRIVE OPEN PRs TO MERGE rather than to write new code — "close out the open PRs", "review and fix the open PRs", "what's blocking our PRs", "which PRs are mergeable". It owns the In Review column: it reads each PR's gate status, verifies and fixes review findings on PRs OTHER sessions built, replies in-thread, and merges a PR only under the owner's authorization: a per-PR yes, or the owner's request for closing work covering a PR whose every gate passes. Do NOT load it for building a feature and opening its PR — that is a build session (`build-session`).
-- **code-intelligence** (`.claude/skills/code-intelligence/SKILL.md`) — Code understanding tool selection. Use when exploring architecture, finding definitions, tracing call chains, assessing blast radius of changes, or debugging code paths in the Genesis codebase.
+- **code-intelligence** (`.claude/skills/code-intelligence/SKILL.md`) — Pick a code lookup for caller discovery, dependency tracing, architecture, change impact or test selection in Genesis.
 - **content-publish** (`.claude/skills/content-publish/SKILL.md`) — End-to-end content creation and publishing. Takes a topic (or generates one), drafts in the user's voice, gets approval via Telegram, and publishes to Medium via browser automation. Invoke with "publish a post about X", "write and publish to Medium", "content-publish", or when an ego-dispatched session needs to create and distribute content.
 - **debugging** (`src/genesis/skills/debugging/SKILL.md`) — Systematic debugging of issues — use when a test fails, runtime error occurs, unexpected behavior is reported, or an awareness tick produces anomalous results
 - **deliverable-builder** (`.claude/skills/deliverable-builder/SKILL.md`) — Produce a professional, send-ready deliverable on the user's behalf — in the correct file format (never raw markdown), in the user's voice, structured to lead with the strongest material, and free of document-level AI tells. Runs a gated pipeline with a fresh-context verification policeman and a Stop-hook that won't let the session finish without a verified PASS. Use when producing a job take-home, client report, executive one-pager, slide deck, proposal, or anything going out under the user's name.

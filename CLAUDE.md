@@ -130,16 +130,22 @@ systemctl --user status genesis-server            # Verify server running
 
 ## Code Intelligence
 
-Pick the tool by the question (full matrix + freshness model:
-`.claude/docs/code-intelligence.md`): **Grep/Glob/Read** for text/configs;
-**Serena** (Python LSP) for symbols/references/rename — **always live**, the
-default for "who calls X / what breaks if I change Z"; **codebase-memory-mcp**
-for architecture/graph; **GitNexus** for deep blast-radius/flows/coupling —
-**snapshot-based**. From the main checkout, refresh with
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when freshness matters.
-Linked worktrees are deliberately not indexed; use Serena for live branch truth.
-GitNexus also drifts after pulling merged PRs. Prefer these over manual reads for dependency
-questions; none is a mandatory pre-edit gate.
+For a code question, use one relevant lookup early. If deferred, use
+`ToolSearch` with `select:` and the exact name, then call the tool.
+
+- Orient with `mcp__ripwire__explore` in the smallest relevant directory.
+  Verify partial results against source. For a changed tree
+  check `mcp__ripwire__situational_awareness` for affected tests.
+- Find Python callers with `mcp__serena__find_referencing_symbols` using the
+  definition file and name. Confirm the server is attached to the target checkout.
+- Trace graph edges with `mcp__codebase-memory-mcp__trace_path` or use
+  `mcp__gitnexus__impact` for upstream impact. Both use snapshots of main.
+
+Keep normal permissions. If a provider is absent, slow, stale or serving
+another tree, fall back immediately to local search. Follow import aliases and
+dynamic test loading. Use text search directly for literals, config and docs.
+No lookup gates an edit. Never index linked worktrees.
+See `.claude/docs/code-intelligence.md` for freshness checks and the pilot.
 
 ## Skill Library
 
