@@ -11,9 +11,8 @@ CI WAS read and no run containing the commit has concluded within the ceiling;
 3 when the commit cannot be checked (unknown here, or not on ``origin/main``:
 pass the merge commit, not the PR's head) or main's CI state could not be
 established by the deadline (the last read failed, or the search ran out of
-pages before reaching a run older than the commit). Exit 2 is the closing-session
-skill's trigger for batching merges, so it is never returned on a read this
-script could not complete.
+pages before reaching a run older than the commit). Exit 2 means main's CI WAS
+read, so it is never returned on a read this script could not complete.
 
 WHICH RUN COUNTS. main's ``ci.yml`` push runs share one concurrency group that
 never cancels the run in progress, but a newer push replaces the run still
@@ -33,8 +32,8 @@ push's own diff, so a merge whose run was cancelled is never diff-checked on
 main by them. That gap is in CI, not here; a later run's green says nothing
 about it.
 
-The closing-session skill's merge pacing (one merge per concluded main run)
-names this script.
+The merge gate's ``main-settled`` row (#5026) names this script when it blocks
+on commits main's CI has not concluded on: pass it main's tip.
 """
 
 from __future__ import annotations

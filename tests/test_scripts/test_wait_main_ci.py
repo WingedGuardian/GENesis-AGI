@@ -168,7 +168,7 @@ def test_main_gives_up_with_2_when_nothing_concludes_with_a_signal(offline, monk
 
 
 def test_an_unreadable_run_list_exits_3_never_the_batching_code_2(offline, monkeypatch):
-    """Exit 2 licenses batching merges (closing-session skill), so a CI state
+    """Exit 2 says main's CI WAS read and nothing concluded in time, so a CI state
     that could not be read must end in 3, not 2."""
 
     def broken(repo, limit=30):
