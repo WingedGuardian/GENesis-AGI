@@ -119,7 +119,8 @@ plus the main repo's existing CBM/GitNexus graphs.
 
 Indexing flows through a **request queue, not per-commit spawns** (fire-and-forget
 full indexes on every commit stormed the container twice in 2026-07). Triggers
-(post-commit hook, setup, the gitnexus surplus job, disk_reclaim) drop a marker
+(post-commit hook, setup, a code-only deploy or pull that moves HEAD, the gitnexus
+surplus job, disk_reclaim) drop a marker
 via `scripts/lib/index_marker.py`; the idle-gated runner
 (`genesis-code-intel.timer` → `scripts/code_intel_runner.sh`) is the ONLY thing
 that consumes a marker and invokes `scripts/lib/code_intel_index.sh` — the single
