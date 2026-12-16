@@ -148,6 +148,18 @@ def test_worktree_dash_C_blocks(agi_repo, topology, tmp_path):
     assert r.returncode == 2
 
 
+def test_a_relative_second_dash_C_joins_the_first(agi_repo, topology, tmp_path):
+    """git joins a relative `-C` onto the previous one, so `git -C <parent> -C agi`
+    runs in <parent>/agi; reading it against the shell cwd named a directory
+    that does not exist and the guard failed open (#5850)."""
+    _write(agi_repo, "firmware/boot.py")
+    elsewhere = tmp_path / "elsewhere3"
+    elsewhere.mkdir()
+    cmd = f"git -C {agi_repo.parent} -C {agi_repo.name} add firmware/boot.py"
+    r = _run(cmd, elsewhere, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
 def test_cd_prefix_blocks(agi_repo, topology, tmp_path):
     _write(agi_repo, "ambient_bridge/x.py")
     elsewhere = tmp_path / "elsewhere2"

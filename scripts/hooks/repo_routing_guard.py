@@ -232,7 +232,9 @@ def _parse_git_invocations(cmd: str) -> list[tuple[str, list[str], str | None]]:
             git_dir = cur_dir
             while i < n:
                 if toks[i] == "-C" and i + 1 < n:
-                    git_dir = _resolve_dir(cur_dir, toks[i + 1])
+                    # git applies each -C in turn: a relative one joins the
+                    # directory the previous -C chose, not the shell's (#5850).
+                    git_dir = _resolve_dir(git_dir, toks[i + 1])
                     i += 2
                     continue
                 if toks[i] == "-c" and i + 1 < n:
