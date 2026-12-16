@@ -112,6 +112,8 @@ class WatchdogChecker:
         liveness_lag_suppress_ms: float = 1000.0,
         liveness_sample_stale_s: float = 120.0,
         liveness_max_starved_skips: int = 6,
+        liveness_db_busy_s: float = 30.0,
+        liveness_db_progress_s: float = 600.0,
         max_bootstrap_grace_skips: int = 4,
         remediation_registry: RemediationRegistry | None = None,
         outreach_fn: OutreachFn | None = None,
@@ -134,6 +136,8 @@ class WatchdogChecker:
         self._liveness_lag_suppress_ms = liveness_lag_suppress_ms
         self._liveness_sample_stale_s = liveness_sample_stale_s
         self._liveness_max_starved_skips = liveness_max_starved_skips
+        self._liveness_db_busy_s = liveness_db_busy_s
+        self._liveness_db_progress_s = liveness_db_progress_s
         self._max_bootstrap_grace_skips = max_bootstrap_grace_skips
         self._remediation_registry = remediation_registry
         self._outreach_fn = outreach_fn
@@ -186,6 +190,8 @@ class WatchdogChecker:
                 liveness_lag_suppress_ms=wd.get("liveness_lag_suppress_ms", 1000.0),
                 liveness_sample_stale_s=wd.get("liveness_sample_stale_s", 120.0),
                 liveness_max_starved_skips=wd.get("liveness_max_starved_skips", 6),
+                liveness_db_busy_s=wd.get("liveness_db_busy_s", 30.0),
+                liveness_db_progress_s=wd.get("liveness_db_progress_s", 600.0),
                 max_bootstrap_grace_skips=wd.get("max_bootstrap_grace_skips", 4),
             )
         except (yaml.YAMLError, OSError, AttributeError):
@@ -525,7 +531,9 @@ class WatchdogChecker:
         if reason in ("stale_status_restart", "zombie_scheduler") and self._targets_server():
             verdict, detail = self._probe_liveness()
             d = detail or {}
-            if verdict == "starved":
+            # "db_busy" shares the starved run's counter and bound: one budget of
+            # consecutive suppressed restarts covers both kinds of "slow, not dead".
+            if verdict in ("starved", "db_busy"):
                 skips = self._coerce_counter(state.get("starved_skips")) + 1
                 if skips <= self._liveness_max_starved_skips:
                     state["starved_skips"] = skips
@@ -539,6 +547,18 @@ class WatchdogChecker:
                             "could not be persisted — proceeding to normal "
                             "restart logic.",
                         )
+                    elif verdict == "db_busy":
+                        self._alert_db_busy(reason, d, skips)
+                        db = d.get("db") or {}
+                        logger.warning(
+                            "Liveness probe: server UP, a database statement has run "
+                            "%ss (the previous one finished %ss ago) — holding '%s' "
+                            "restart (%d/%d); a restart would re-run the startup "
+                            "integrity check on the same busy disk.",
+                            db.get("busy_s", "?"), db.get("last_done_age_s", "?"),
+                            reason, skips, self._liveness_max_starved_skips,
+                        )
+                        return WatchdogAction.SKIP
                     else:
                         self._alert_starved(reason, d, skips)
                         logger.warning(
@@ -557,9 +577,10 @@ class WatchdogChecker:
                 # keep pressing to restart. Flap-damping/backoff below may still
                 # defer the actual restart, so this is "proceed", not a guarantee.
                 logger.error(
-                    "Liveness probe: loop still STARVED past the suppression bound "
+                    "Liveness probe: still %s past the suppression bound "
                     "(%d skips, bound %d) — no longer suppressing; proceeding to the "
                     "restart path (flap-damping/backoff may still defer it).",
+                    "busy on the database" if verdict == "db_busy" else "STARVED",
                     skips - 1, self._liveness_max_starved_skips,
                 )
                 # fall through to restart
@@ -1170,6 +1191,10 @@ class WatchdogChecker:
           - ``"unknown"``    — timeout / non-200 / unparseable / no loop sample
           - ``"wedged"``     — 200 but the loop-health sample is STALE (sampler stopped)
           - ``"starved"``    — 200, fresh sample, lag at/over the suppress threshold
+          - ``"db_busy"``    — 200, fresh sample, low lag, but a statement has held
+            the shared database connection for ``liveness_db_busy_s`` or more,
+            and the statement before it finished within
+            ``liveness_db_progress_s``: slow on its disk, not dead
           - ``"responsive"`` — 200, fresh sample, low lag
 
         Fail-closed: every ambiguous outcome is ``"unknown"``, which the caller
@@ -1220,7 +1245,33 @@ class WatchdogChecker:
         # and hold back a restart on a merely-mildly-laggy server (bias to restart).
         if lag >= self._liveness_lag_suppress_ms:
             return "starved", loop_block
+        db_block = body.get("db")
+        if self._db_busy_and_progressing(db_block):
+            return "db_busy", {**loop_block, "db": db_block}
         return "responsive", loop_block
+
+    def _db_busy_and_progressing(self, db_block: object) -> bool:
+        """A statement holds the connection now, AND the one before it finished
+        recently.
+
+        While a statement holds the serialized connection nothing else finishes
+        on it, so ``last_done_age_s`` is at least ``busy_s``: the second half
+        means the long statement began within ``liveness_db_progress_s`` of the
+        previous completion, so a statement that never ends stops holding the
+        restart once that window passes. The first half is needed too: the
+        Guardian's own health probe completes quick statements every minute, so
+        "something finished recently" alone is true of a server whose scheduler
+        is dead and whose database is idle. Missing, malformed or boolean fields
+        read as not busy, which leaves the restart allowed.
+        """
+        if not isinstance(db_block, dict):
+            return False
+        busy = db_block.get("busy_s")
+        done_age = db_block.get("last_done_age_s")
+        for value in (busy, done_age):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+        return busy >= self._liveness_db_busy_s and done_age < self._liveness_db_progress_s
 
     def _alert_grace_exhausted(self, service_uptime: float, skips: int) -> None:
         """Surface ONE durable alert that the bootstrap grace ran out — the
@@ -1278,6 +1329,35 @@ class WatchdogChecker:
             )
         except Exception:
             logger.debug("starved alert enqueue failed", exc_info=True)
+
+    def _alert_db_busy(self, reason: str, detail: dict, count: int) -> None:
+        """One durable alert that a restart was held because the server is busy
+        on its database, not down. Same queue and dedupe as ``_alert_starved``.
+        Best-effort — never raises."""
+        try:
+            from genesis.env import alert_queue_root
+            from genesis.guardian.alert.queue import enqueue_alert
+
+            db = detail.get("db") or {}
+            enqueue_alert(
+                alert_queue_root(),
+                severity="warning",
+                source="watchdog",
+                title="Watchdog held a restart — database busy, not down",
+                body=(
+                    f"'{reason}' restart held ({count}/"
+                    f"{self._liveness_max_starved_skips}): the server is up and a "
+                    f"database statement has been running {db.get('busy_s', '?')}s "
+                    f"(the one before it finished {db.get('last_done_age_s', '?')}s ago). "
+                    f"A restart would re-run the startup integrity check on the same busy "
+                    f"disk. The hold lifts by itself if no statement finishes for "
+                    f"{self._liveness_db_progress_s:g}s, and the watchdog restarts anyway "
+                    f"once its bound is reached."
+                ),
+                dedupe_key="watchdog:db_busy",
+            )
+        except Exception:
+            logger.debug("db_busy alert enqueue failed", exc_info=True)
 
     def _reset_state(self) -> None:
         if not self._state_path.exists():
