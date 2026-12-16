@@ -58,31 +58,37 @@ class WalkBudget:
         return True
 
 
-def entry_size(path: Path, budget: WalkBudget | None = None) -> int:
-    """Bytes held by ``path``: a file's size, or the sum of a directory's contents.
+def measure_entry(path: Path, budget: WalkBudget | None = None) -> tuple[int, bool]:
+    """Return ``(bytes, complete)`` for ``path`` under ``budget``.
 
-    With a shared ``budget`` the walk stops when that budget is spent (the
-    caller bounds the whole scan); without one it gets a fresh
-    ``_MAX_ENTRIES`` budget, bounding this single entry as before.
+    ``complete`` is ``True`` only when the measurement was not cut short by
+    ``budget`` exhaustion or an unreadable top-level stat. Callers comparing
+    start and end snapshots must stay silent about entries that were not
+    measured completely at both ends.
     """
     if budget is None:
         budget = WalkBudget()
     if not budget.consume():
-        return 0
+        return 0, False
     try:
         st = path.stat()
     except OSError:
-        return 0
+        return 0, False
     if not stat.S_ISDIR(st.st_mode):
-        return st.st_size
+        return st.st_size, True
     total = 0
+    complete = True
     stack = [path]
-    while stack and not budget.exhausted:
+    while stack:
+        if budget.exhausted:
+            complete = False
+            break
         current = stack.pop()
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
                     if not budget.consume():
+                        complete = False
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -93,4 +99,17 @@ def entry_size(path: Path, budget: WalkBudget | None = None) -> int:
                         continue
         except OSError:
             continue
-    return total
+        if not complete:
+            break
+    return total, complete
+
+
+def entry_size(path: Path, budget: WalkBudget | None = None) -> int:
+    """Bytes held by ``path``: a file's size, or the sum of a directory's contents.
+
+    With a shared ``budget`` the walk stops when that budget is spent (the
+    caller bounds the whole scan); without one it gets a fresh
+    ``_MAX_ENTRIES`` budget, bounding this single entry as before.
+    """
+    size, _complete = measure_entry(path, budget)
+    return size

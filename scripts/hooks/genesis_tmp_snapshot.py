@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hook_input import read_payload, session_id, session_path  # noqa: E402
 from hook_output import BoundedStdout  # noqa: E402
-from tmp_usage import WalkBudget, entry_size  # noqa: E402
+from tmp_usage import WalkBudget, measure_entry  # noqa: E402
 
 _TMP_DIR = Path.home() / "tmp"
 _SESSIONS_DIR = Path.home() / ".genesis" / "sessions"
@@ -47,38 +47,73 @@ _SESSIONS_DIR = Path.home() / ".genesis" / "sessions"
 _OUT = BoundedStdout(label="tmp-receipt")
 
 
-def _snapshot_tmp_dir() -> dict:
-    """Return a dict mapping entry names to (size, mtime) for ~/tmp top-level items."""
-    snapshot: dict[str, tuple[int, float]] = {}
+def _scan_tmp_dir() -> tuple[dict[str, tuple[int, float, bool]], bool]:
+    """Scan ~/tmp top-level entries, returning ``(entries, scan_complete)``.
+
+    Each entry maps name -> ``(size, mtime, complete)``. ``scan_complete`` is
+    ``True`` only when every non-symlink top-level file/directory was reached
+    and measured completely without exhausting the shared ``WalkBudget``.
+    """
+    snapshot: dict[str, tuple[int, float, bool]] = {}
     if not _TMP_DIR.exists():
-        return snapshot
+        return snapshot, True
     # One shared budget for the whole scan: _MAX_ENTRIES visited entries in
     # total, however many top-level entries ~/tmp has (a per-entry cap alone
     # would leave the total unbounded).
     budget = WalkBudget()
+    scan_complete = True
     try:
         entries = sorted(_TMP_DIR.iterdir())
         for entry in entries:
-            if budget.exhausted:
-                break
             if entry.is_symlink():
                 continue
-            if entry.is_dir() or entry.is_file():
-                try:
-                    snapshot[entry.name] = (
-                        entry_size(entry, budget),
-                        entry.stat().st_mtime,
-                    )
-                except OSError:
-                    continue
+            if not (entry.is_dir() or entry.is_file()):
+                continue
+            if budget.exhausted:
+                scan_complete = False
+                break
+            try:
+                size, entry_complete = measure_entry(entry, budget)
+                mtime = entry.stat().st_mtime
+            except OSError:
+                scan_complete = False
+                continue
+            snapshot[entry.name] = (size, mtime, entry_complete)
+            if not entry_complete:
+                scan_complete = False
     except OSError:
-        pass
+        scan_complete = False
+    return snapshot, scan_complete
+
+
+def _snapshot_tmp_dir() -> dict[str, tuple[int, float, bool]]:
+    """Return a dict mapping entry names to (size, mtime, complete) for ~/tmp items."""
+    snapshot, _scan_complete = _scan_tmp_dir()
     return snapshot
 
 
-def _serialize_snapshot(snapshot: dict[str, tuple[int, float]]) -> dict:
-    """Convert (size, mtime) tuples to a JSON-serializable dict."""
-    return {name: {"size": size, "mtime": mtime} for name, (size, mtime) in snapshot.items()}
+def _serialize_snapshot(
+    snapshot: dict[str, tuple[int, float, bool] | tuple[int, float]],
+    *,
+    scan_complete: bool = True,
+) -> dict:
+    """Convert scanned entries to a JSON-serializable snapshot payload."""
+    serialized_entries: dict[str, dict] = {}
+    for name, info in snapshot.items():
+        if len(info) == 3:
+            size, mtime, complete = info
+        else:
+            size, mtime = info
+            complete = True
+        serialized_entries[name] = {
+            "size": size,
+            "mtime": mtime,
+            "complete": complete,
+        }
+    return {
+        "scan_complete": scan_complete,
+        "entries": serialized_entries,
+    }
 
 
 def _deliver_pending_receipts(sid: str = "") -> None:
@@ -125,8 +160,8 @@ def main() -> None:
     # its own state directory. Another session's receipt is left untouched.
     _deliver_pending_receipts(sid)
 
-    snapshot = _snapshot_tmp_dir()
-    serialized = _serialize_snapshot(snapshot)
+    snapshot, scan_complete = _scan_tmp_dir()
+    serialized = _serialize_snapshot(snapshot, scan_complete=scan_complete)
 
     # Write to the per-session state directory
     session_dir = session_path(_SESSIONS_DIR, sid)

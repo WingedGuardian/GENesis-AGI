@@ -35,7 +35,7 @@ from pathlib import Path
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 from hook_input import session_path  # noqa: E402
-from tmp_usage import WalkBudget, entry_size  # noqa: E402
+from tmp_usage import WalkBudget, measure_entry  # noqa: E402
 
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _GENESIS_DIR = Path.home() / ".genesis"
@@ -312,54 +312,75 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
     if not snap_file.exists():
         # No prior snapshot — nothing to diff against; exit silently.
         return
-    prior: dict[str, int] = {}  # name -> size in bytes
     try:
         data = json.loads(snap_file.read_text())
     except (json.JSONDecodeError, OSError):
         return  # corrupt/invalid snapshot — treat as no snapshot
     if not isinstance(data, dict):
         return  # corrupt/invalid snapshot — treat as no snapshot
-    prior = {
-        name: info["size"]
-        for name, info in data.items()
-        if isinstance(info, dict) and isinstance(info.get("size"), int)
-    }
 
-    # Record current snapshot of ~/tmp for future sessions
-    current: dict[str, int] = {}  # name -> size in bytes
+    if isinstance(data.get("scan_complete"), bool) and isinstance(data.get("entries"), dict):
+        prior_scan_complete = data["scan_complete"]
+        raw_entries = data["entries"]
+    else:
+        prior_scan_complete = True
+        raw_entries = data
+
+    prior: dict[str, tuple[int, bool]] = {}  # name -> (size in bytes, complete)
+    for name, info in raw_entries.items():
+        if not isinstance(info, dict) or not isinstance(info.get("size"), int):
+            continue
+        raw_complete = info.get("complete", True)
+        if not isinstance(raw_complete, bool):
+            raw_complete = False
+        prior[name] = (info["size"], raw_complete)
+
+    # Measure current ~/tmp entries with the same shared walk budget.
+    current: dict[str, tuple[int, bool]] = {}  # name -> (size in bytes, complete)
     if _TMP_DIR.exists():
         # One shared budget for the whole scan (see WalkBudget): the total
         # walk is bounded even when ~/tmp has many top-level entries.
         budget = WalkBudget()
         try:
             for entry in sorted(_TMP_DIR.iterdir()):
-                if budget.exhausted:
-                    break
                 if entry.is_symlink():
                     continue
-                if entry.is_dir() or entry.is_file():
-                    current[entry.name] = entry_size(entry, budget)
+                if not (entry.is_dir() or entry.is_file()):
+                    continue
+                if budget.exhausted:
+                    break
+                current[entry.name] = measure_entry(entry, budget)
         except OSError:
             pass
 
-    # Diff: find new entries and entries that grew by at least 100 MB
+    # Diff: report "new" or "grew" ONLY for entries measured completely at both
+    # ends. If a scan hit its WalkBudget, stay silent about unreached or
+    # partially measured entries rather than emitting a false receipt.
     growth_lines: list[tuple[int, str, str]] = []  # (growth_bytes, label, desc)
+    threshold_bytes = _GROWTH_THRESHOLD * 1024 * 1024
 
-    all_names = set(current) | set(prior)
-
-    for name in all_names:
-        cur_size = current.get(name, 0)
-        pri_size = prior.get(name, 0)
-        growth = cur_size - pri_size
+    for name, (cur_size, cur_complete) in current.items():
+        if not cur_complete:
+            continue
 
         if name not in prior:
-            # New entry: include only if >= 100 MB growth (its full size)
-            if cur_size >= _GROWTH_THRESHOLD * 1024 * 1024:
+            if not prior_scan_complete:
+                continue
+            if cur_size >= threshold_bytes:
                 growth_lines.append((cur_size, name, f"new ({_format_size(cur_size)})"))
-        elif growth >= _GROWTH_THRESHOLD * 1024 * 1024:
-            # Grew by at least 100 MB
-            growth_lines.append((growth, name, f"grew from {_format_size(pri_size)} to {_format_size(cur_size)}, +{_format_size(growth)}"))
-        # else: shrunk or unchanged — omit
+        else:
+            pri_size, pri_complete = prior[name]
+            if not pri_complete:
+                continue
+            growth = cur_size - pri_size
+            if growth >= threshold_bytes:
+                growth_lines.append(
+                    (
+                        growth,
+                        name,
+                        f"grew from {_format_size(pri_size)} to {_format_size(cur_size)}, +{_format_size(growth)}",
+                    )
+                )
 
     # Sort by growth amount descending
     growth_lines.sort(key=lambda x: x[0], reverse=True)

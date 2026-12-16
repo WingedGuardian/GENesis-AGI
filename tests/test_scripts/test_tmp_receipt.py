@@ -312,3 +312,84 @@ def test_session_start_tmp_snapshot_hook_matches_startup_and_resume_only():
     ]
     assert len(snap_entries) == 1
     assert snap_entries[0].get("matcher") == "startup|resume"
+
+
+def test_truncated_start_scan_does_not_report_unchanged_large_file_as_new(
+    tmp_path, monkeypatch
+):
+    """When the start scan exhausts its budget before an unchanged file, stay silent."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys.modules["tmp_usage"], "_MAX_ENTRIES", 3)
+
+    # Three small entries sorted before z_big.bin consume the entire start budget.
+    for i in range(3):
+        (tmp / f"a{i}.txt").write_text("x")
+    _sparse(tmp / "z_big.bin", 105 * _MB)
+
+    # SessionStart snapshots ~/tmp; budget runs out before z_big.bin is reached.
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+
+    saved = json.loads((sdir / "tmp_snapshot.json").read_text())
+    assert saved["scan_complete"] is False
+    assert "z_big.bin" not in saved["entries"]
+
+    # Earlier entries disappear before SessionEnd, so the end scan now reaches z_big.bin.
+    for i in range(3):
+        (tmp / f"a{i}.txt").unlink()
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_partially_measured_directory_at_start_does_not_report_false_growth(
+    tmp_path, monkeypatch
+):
+    """A directory only partly walked at start must not be reported as grown at end."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys.modules["tmp_usage"], "_MAX_ENTRIES", 3)
+
+    # Two small entries spend 2 units; dir_partial gets only 1 unit (incomplete walk).
+    (tmp / "a0.txt").write_text("x")
+    (tmp / "a1.txt").write_text("x")
+    _sparse(tmp / "dir_partial" / "blob.bin", 105 * _MB)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+
+    saved = json.loads((sdir / "tmp_snapshot.json").read_text())
+    assert saved["scan_complete"] is False
+    assert saved["entries"]["dir_partial"]["complete"] is False
+
+    # Remove the earlier files so the end scan can walk dir_partial completely.
+    (tmp / "a0.txt").unlink()
+    (tmp / "a1.txt").unlink()
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_partially_measured_directory_at_end_is_omitted_while_complete_entries_report(
+    tmp_path, monkeypatch
+):
+    """End-scan budget truncation skips the partial entry but reports complete ones."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys.modules["tmp_usage"], "_MAX_ENTRIES", 3)
+
+    # Complete empty start snapshot.
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+    saved = json.loads((sdir / "tmp_snapshot.json").read_text())
+    assert saved["scan_complete"] is True
+
+    # a_complete.bin uses 1 unit (complete); b_partial_dir uses 1 for dir + 1 for
+    # first child, leaving the second child unwalked (complete=False).
+    _sparse(tmp / "a_complete.bin", 105 * _MB)
+    _sparse(tmp / "b_partial_dir" / "c1.bin", 105 * _MB)
+    _sparse(tmp / "b_partial_dir" / "c2.bin", 105 * _MB)
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    text = _receipt(sdir)
+    assert "a_complete.bin" in text
+    assert "b_partial_dir" not in text
+    assert "Total: 105 MB" in text
