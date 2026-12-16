@@ -22,6 +22,13 @@ INVITATION_LABELS = frozenset(
     {"good first issue", "first-timers-only", "needs-genesis-instance", "help wanted"}
 )
 WAITING_LABEL = "maintainers-only"
+#: The labels that say an issue is waiting; ``scripts/premise_gate.py`` rule 5 strips an
+#: invitation beside any of them, so a proposal never pairs the two (PR #5769 round 3).
+#: Held equal to the gate's ``HOLD_LABELS`` by a contract test.
+HOLD_LABELS = frozenset(
+    {"blocked", "proposal", "needs-architecture-session", "parked", "premises-missing",
+     WAITING_LABEL}
+)
 DESIGN_LABEL = "design-decided"
 DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
 INVITABLE_KINDS = frozenset({"kind:defect", "kind:docs"})
@@ -29,7 +36,9 @@ INVITABLE_KINDS = frozenset({"kind:defect", "kind:docs"})
 
 def invitation_refusal(labels: list[str]) -> str | None:
     """Why *labels* may not be proposed as they stand, or None when they may.
-    Names compare without case, as GitHub's do. An entry holding a comma is refused:
+    Names compare without case, as GitHub's do. An invitation is refused beside any
+    hold label (``HOLD_LABELS``), as well as on a gated or missing kind. An entry
+    holding a comma is refused:
     `gh issue create --label` splits on commas, so "kind:gap,help wanted" would
     reach GitHub as two labels this check never saw (PR #5769 round 1)."""
     joined = [name for name in labels if "," in name]
@@ -46,6 +55,13 @@ def invitation_refusal(labels: list[str]) -> str | None:
     invites = sorted(folded & INVITATION_LABELS)
     if not invites:
         return None
+    held = sorted(folded & HOLD_LABELS)
+    if held:
+        return (
+            f"{', '.join(invites)} invites outside contributors, but {', '.join(held)} "
+            "says the work is waiting, and the premise gate strips an invitation beside "
+            "it; propose one or the other"
+        )
     if folded & DESIGN_KINDS or not folded & INVITABLE_KINDS:
         return (
             f"{', '.join(invites)} invites outside contributors, which needs kind:defect "

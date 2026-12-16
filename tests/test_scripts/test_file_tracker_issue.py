@@ -353,6 +353,10 @@ def test_the_gated_and_invitable_kinds_cover_the_kind_axis(monkeypatch):
         (["maintainers-only", "design-decided"], True),
         (["area:runtime", "maintainers-only", "kind:gap,help wanted"], True),
         (["maintainers-only,design-decided"], True),
+        (["area:runtime", "kind:defect", "maintainers-only", "help wanted"], True),
+        (["kind:docs", "Blocked", "good first issue"], True),
+        (["kind:defect", "premises-missing", "needs-genesis-instance"], True),
+        (["kind:defect", "parked"], False),
     ],
 )
 def test_invitation_refusal_unit(labels, refused):
@@ -368,6 +372,22 @@ def test_the_session_and_runtime_rules_name_the_same_labels():
     assert inv.INVITATION_LABELS == fti.INVITATION_LABELS
     assert inv.DESIGN_KINDS == fti.DESIGN_KINDS
     assert inv.WAITING_LABEL == fti.WAITING_DIFFICULTY
+
+
+def test_the_runtime_rule_names_the_premise_gates_labels():
+    """Drift-lock against the server side (scripts/premise_gate.py rule 5): a label the
+    gate holds on or counts as an invitation, and the runtime lanes do not, would let a
+    proposal through that the gate then strips in public (PR #5769 round 3)."""
+    from genesis import issue_invitations as inv  # noqa: PLC0415
+
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import premise_gate as pg  # noqa: PLC0415
+
+    assert frozenset(pg.HOLD_LABELS) == inv.HOLD_LABELS
+    assert frozenset(pg.INVITE_LABELS) == inv.INVITATION_LABELS
+    assert frozenset(pg.DESIGN_KINDS) == inv.DESIGN_KINDS
+    assert inv.DESIGN_LABEL == pg.DESIGN_LABEL
+    assert inv.WAITING_LABEL == pg.MAINTAINERS_ONLY_LABEL
 
 
 def test_a_gap_filing_without_difficulty_dry_runs_with_maintainers_only(tmp_path, capsys):
