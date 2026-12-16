@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -28,6 +30,17 @@ OnSessionStart = Callable[
     [str, str, str], Awaitable[None]
 ]  # (session_id, session_type, source_tag)
 OnSessionEnd = Callable[[str], Awaitable[None]]  # (session_id,)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether a process with this pid exists (another user's counts as alive)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class SessionManager:
@@ -373,33 +386,64 @@ class SessionManager:
             )
         return count
 
+    def _claim_pending_bookmark(self) -> Path | None:
+        """Take the pending request, or a claim a stopped process left behind.
+
+        The request is renamed to a claim named after this process, so two new
+        sessions can never both take it. The claim is deleted only once the
+        bookmark is indexed: a server stopped mid-bookmark leaves it, and the
+        next start (a new process) picks it up.
+        """
+        pending = self._PENDING_BOOKMARK_FILE
+        prefix = f"{pending.name}.claim-"
+        leftovers = []
+        for path in pending.parent.glob(f"{prefix}*"):
+            owner = path.name[len(prefix):].split("-", 1)[0]
+            if owner.isdigit() and int(owner) != os.getpid() and not _pid_alive(int(owner)):
+                leftovers.append(path)
+        for path in [*sorted(leftovers), pending]:
+            claim = pending.with_name(f"{prefix}{os.getpid()}-{uuid.uuid4().hex[:8]}")
+            try:
+                os.rename(path, claim)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.warning("Failed to claim pending bookmark %s", path.name, exc_info=True)
+                continue
+            return claim
+        return None
+
     async def process_pending_bookmark(self) -> str | None:
         """Check for and process a pending auto-bookmark from the previous session.
 
         Returns the bookmark_id if created, None otherwise.
         Called on foreground session creation to pick up SessionEnd hook data.
         """
-        if not self._PENDING_BOOKMARK_FILE.exists():
+        claim = self._claim_pending_bookmark()
+        if claim is None:
             return None
+
+        def drop() -> None:
+            with contextlib.suppress(OSError):
+                claim.unlink(missing_ok=True)
 
         try:
-            raw = self._PENDING_BOOKMARK_FILE.read_text()
-            data = json.loads(raw)
+            data = json.loads(claim.read_text())
         except (json.JSONDecodeError, OSError):
             logger.warning("Failed to read pending bookmark file", exc_info=True)
+            drop()
             return None
-        finally:
-            # Always clean up the file to avoid reprocessing
-            import contextlib
-
-            with contextlib.suppress(OSError):
-                self._PENDING_BOOKMARK_FILE.unlink(missing_ok=True)
+        if not isinstance(data, dict):
+            logger.warning("Pending bookmark file is not an object; dropped")
+            drop()
+            return None
 
         session_id = data.get("session_id", "")
         messages = data.get("messages", [])
         transcript_path = data.get("transcript_path", "")
 
         if not session_id or not messages:
+            drop()
             return None
 
         try:
@@ -408,6 +452,7 @@ class SessionManager:
 
             rt = GenesisRuntime.instance()
             if rt.memory_store is None or rt.hybrid_retriever is None:
+                drop()
                 return None
 
             mgr = BookmarkManager(
@@ -415,11 +460,29 @@ class SessionManager:
                 hybrid_retriever=rt.hybrid_retriever,
                 db=self._db,
             )
+
+            indexed = False
+
+            async def release_claim() -> None:
+                nonlocal indexed
+                indexed = True
+                drop()
+
             bookmark_id = await mgr.create_micro(
                 cc_session_id=session_id,
                 context_messages=messages,
                 transcript_path=transcript_path,
+                on_indexed=release_claim,
             )
+            if not indexed:
+                # create_micro logged the failed index write and returned; a
+                # claim kept now would be re-run on every restart.
+                logger.error(
+                    "Auto-bookmark for previous session %s was not indexed; request dropped",
+                    session_id[:8],
+                )
+                drop()
+                return None
             logger.info(
                 "Auto-created bookmark %s for previous session %s",
                 bookmark_id[:8],
@@ -427,5 +490,8 @@ class SessionManager:
             )
             return bookmark_id
         except Exception:
+            # An ordinary failure drops the request, as before, so a broken
+            # one is not retried forever; only an interruption leaves the claim.
             logger.error("Failed to create auto-bookmark", exc_info=True)
+            drop()
             return None

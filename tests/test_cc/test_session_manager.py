@@ -348,3 +348,88 @@ async def test_new_session_does_not_wait_for_the_previous_sessions_bookmark(db, 
     release.set()
     await asyncio.gather(*manager._background)
     assert manager._background == set()  # the finished task let go of its reference
+
+
+def _pending_bookmark_env(tmp_path, monkeypatch, fake_create_micro):
+    """Point the manager at a temp pending file and fake the bookmark backend."""
+    import subprocess
+    from types import SimpleNamespace
+
+    pending = tmp_path / "pending_bookmark.json"
+    pending.write_text(json.dumps(
+        {"session_id": "prev-1", "messages": [{"text": "hi"}], "transcript_path": ""},
+    ))
+    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
+
+    class FakeBookmarkManager:
+        def __init__(self, **_kw):
+            pass
+
+        create_micro = staticmethod(fake_create_micro)
+
+    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", FakeBookmarkManager)
+    runtime = SimpleNamespace(memory_store=object(), hybrid_retriever=object())
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: runtime)
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return pending, proc.pid  # a pid that has exited
+
+
+async def test_an_interrupted_bookmark_is_saved_once_after_a_restart(manager, tmp_path, monkeypatch):
+    """The pending request is released only once the bookmark is indexed, so a
+    server stopped mid-bookmark leaves a claim the next start picks up."""
+    import asyncio
+
+    calls: list[str] = []
+
+    async def create_micro(cc_session_id, context_messages, *, transcript_path="", on_indexed=None):
+        calls.append(cc_session_id)
+        if len(calls) == 1:
+            raise asyncio.CancelledError  # the server stopped before the index write
+        await on_indexed()
+        return "bm-1"
+
+    pending, dead_pid = _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
+    with pytest.raises(asyncio.CancelledError):
+        await manager.process_pending_bookmark()
+    claims = list(tmp_path.glob("pending_bookmark.json.claim-*"))
+    assert not pending.exists() and len(claims) == 1  # claimed, not deleted
+
+    # After a restart the claim's owner is gone.
+    claims[0].rename(claims[0].with_name(f"pending_bookmark.json.claim-{dead_pid}-left"))
+    assert await manager.process_pending_bookmark() == "bm-1"
+    assert calls == ["prev-1", "prev-1"]
+    assert list(tmp_path.glob("pending_bookmark.json*")) == []  # released after indexing
+
+
+async def test_two_new_sessions_never_bookmark_the_same_request(manager, tmp_path, monkeypatch):
+    import asyncio
+
+    calls: list[str] = []
+    gate = asyncio.Event()
+
+    async def create_micro(cc_session_id, context_messages, *, transcript_path="", on_indexed=None):
+        calls.append(cc_session_id)
+        await gate.wait()
+        await on_indexed()
+        return "bm-1"
+
+    _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
+    first = asyncio.create_task(manager.process_pending_bookmark())
+    second = asyncio.create_task(manager.process_pending_bookmark())
+    await asyncio.sleep(0.05)
+    gate.set()
+    results = await asyncio.gather(first, second)
+    assert calls == ["prev-1"]
+    assert set(results) == {"bm-1", None}
+
+
+async def test_a_bookmark_whose_index_write_failed_is_dropped_not_rerun(manager, tmp_path, monkeypatch):
+    """create_micro logs a failed index write and returns without calling
+    on_indexed; the request is dropped rather than kept to re-run forever."""
+    async def create_micro(cc_session_id, context_messages, *, transcript_path="", on_indexed=None):
+        return "bm-unindexed"
+
+    _pending_bookmark_env(tmp_path, monkeypatch, create_micro)
+    assert await manager.process_pending_bookmark() is None
+    assert list(tmp_path.glob("pending_bookmark.json*")) == []
