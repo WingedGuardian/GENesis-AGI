@@ -2257,7 +2257,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: d70924fb5 2026-11-15
+verified: 4a48c6138 2026-12-16
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
@@ -2463,7 +2463,11 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Provider upgrades require a drained, disabled sharing window;
+  remain in place. Scoped verification at this stamp covers the optional
+  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  expiry errors and simultaneous clients on disposable providers. It uses
+  the qualified provider SDK. Default clients continue through Terse.
+  Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.
   External Codebase has pinned configuration staging/diagnostics and bounded
