@@ -177,7 +177,8 @@ Not active in V3. Infrastructure only.
 
 #### Runtime Assignments (2026-03-07)
 
-The agentic runtime design (`docs/plans/2026-03-07-agentic-runtime-design.md`)
+The dual-runtime architecture (originally specified in `2026-03-07-agentic-runtime-design.md`,
+removed in #499; see `docs/architecture/CURRENT.md` and `config/model_routing.yaml`)
 assigns each call site to a runtime. "Effort" is now a routing dimension alongside
 model selection (e.g., "Sonnet high thinking" vs just "Sonnet").
 
@@ -336,7 +337,7 @@ from "how we ask for it" and serves as acceptance tests for model changes.
   loaded by `genesis.routing.config.load_config()`.
 - **Routing implementation:** `src/genesis/routing/` — Phase 2 package (router, circuit
   breaker, cost tracker, dead-letter queue, degradation tracker, retry logic)
-- **Runtime operations (config, failures, degradation):** `docs/plans/2026-03-03-model-routing-operations-design.md`
+- **Runtime operations (config, failures, degradation):** `docs/architecture/routing-deep-dive.md` and `docs/architecture/genesis-v3-resilience-architecture.md` (the standalone `2026-03-03-model-routing-operations-design.md` plan was removed in #499)
 - **Resilience patterns (retry, circuit breaker, dead-letter):** `docs/architecture/genesis-v3-resilience-patterns.md`
 - **Compute hierarchy (design context):** `docs/architecture/genesis-v3-autonomous-behavior-design.md` → Pattern 1
 - **Build plan:** `docs/architecture/genesis-v3-build-phases.md` → Phase 2
