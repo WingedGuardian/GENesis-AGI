@@ -40,13 +40,31 @@ def test_sanitized_key_collision_withheld(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "raw", ['{ "error" : "bad" }', '{"other":1,"error":"bad"}', '{\n"error":"bad"\n}']
+    "raw", ['{ "error" : "bad" }', '{\n"error":"bad"\n}']
 )
 @pytest.mark.parametrize("flag", [True, False, None])
 def test_structural_error_respects_explicit_success(raw, flag):
+    # Minimal whole-result JSON failure envelopes with a nonempty string "error"
+    # override an explicit False (2 measured results, 2026-10-04), so the
+    # structural error is reported for every flag; only the source differs.
     assert classify(raw, is_error=flag, denial_kind=None) == (
-        (None, None) if flag is False else ("mcp_error", "flag" if flag else "text")
+        "mcp_error", "flag" if flag else "text"
     )
+
+
+@pytest.mark.parametrize(
+    "flag,expected",
+    [
+        (True, ("mcp_error", "flag")),
+        (False, (None, None)),
+        (None, ("mcp_error", "text")),
+    ],
+)
+def test_extra_key_json_error_stays_success_under_explicit_false(flag, expected):
+    # Status payloads with extra data keys (e.g. direct_session_status) keep an
+    # explicit is_error=False as a success, while flagged or unflagged results
+    # still classify as mcp_error.
+    assert classify('{"other":1,"error":"bad"}', is_error=flag, denial_kind=None) == expected
 
 
 def test_custom_title_is_retained(tmp_path):

@@ -507,7 +507,12 @@ def extract_source(path: Path, rel: str, stop_at: int | None = None, *, fh=None)
                 content = _block_text(b.get("content"))
                 is_error = b["is_error"] if isinstance(b.get("is_error"), bool) else None
                 denial = _str(r.get("toolDenialKind"))
-                cls, source = classify(content, is_error=is_error, denial_kind=denial)
+                cls, source = classify(
+                    content,
+                    is_error=is_error,
+                    denial_kind=denial,
+                    tool_name=row.get("tool"),
+                )
                 failed = cls is not None
                 err_text, err_failed = scrub_text(content) if failed else (None, False)
                 tur_text = None

@@ -133,6 +133,64 @@ def test_unflagged_json_without_error_message_is_not_an_error(text, flag):
     assert classify(text, is_error=flag, denial_kind=None) == (None, None)
 
 
+def test_explicit_false_with_json_error_object_is_still_a_failure():
+    # Measured: 2 results carried is_error=False with a {"error": "..."} body.
+    assert classify('{"error":"Invalid domain"}', is_error=False, denial_kind=None) == (
+        "mcp_error",
+        "text",
+    )
+    assert classify(
+        '{"error":"Invalid domain"}',
+        is_error=False,
+        denial_kind=None,
+        tool_name="mcp__genesis__web_fetch",
+    ) == ("mcp_error", "text")
+
+
+@pytest.mark.parametrize("tool_name", ["Bash", "Read", "Edit", "Grep"])
+def test_explicit_false_non_mcp_tool_error_shaped_stdout_stays_success(tool_name):
+    # A successful Bash/Read call that prints error-shaped JSON fixture data is
+    # not an MCP failure envelope and must stay unclassified when is_error=False.
+    assert classify(
+        '{"error":"example failure fixture"}',
+        is_error=False,
+        denial_kind=None,
+        tool_name=tool_name,
+    ) == (None, None)
+
+
+@pytest.mark.parametrize("text", ['{"error":null,"results":[1]}', '{"error": false}', '{"errors":[]}'])
+def test_explicit_false_json_without_error_message_is_not_an_error(text):
+    assert classify(text, is_error=False, denial_kind=None) == (None, None)
+
+
+@pytest.mark.parametrize("text", ['{"ok":true,"error":""}', '{"ok":true,"error":"   "}'])
+@pytest.mark.parametrize("flag", [False, None])
+def test_empty_json_error_is_not_an_error(text, flag):
+    # A successful provision_grow result is {"ok": true, "error": ""}; an
+    # empty error slot must not classify as an error with explicit False or omitted flag.
+    assert classify(text, is_error=flag, denial_kind=None) == (None, None)
+
+
+def test_explicit_false_status_payload_with_error_field_stays_success():
+    # direct_session_status returns a successful lookup of a failed child session
+    # with an "error" data field alongside status/output keys.
+    payload = (
+        '{"session_id":"child-1","status":"failed","output":"partial",'
+        '"error":"child process exited 1"}'
+    )
+    assert classify(payload, is_error=False, denial_kind=None) == (None, None)
+    assert classify('{"ok":true,"error":"child failed"}', is_error=False, denial_kind=None) == (
+        None,
+        None,
+    )
+    assert classify(
+        '{"ok":false,"error":"Invalid domain","code":400,"message":"bad input"}',
+        is_error=False,
+        denial_kind=None,
+    ) == ("mcp_error", "text")
+
+
 def test_flagged_classification_ignores_the_toolUseResult_prefix_form():
     # CC's toolUseResult is usually "Error: " + content; callers classify the
     # CONTENT block. This pins that the content form classifies correctly and
