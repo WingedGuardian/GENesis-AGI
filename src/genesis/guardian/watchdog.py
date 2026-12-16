@@ -14,6 +14,7 @@ commit hash with the host's deployed version, alerting if they diverge.
 
 from __future__ import annotations
 
+import functools
 import logging
 import subprocess
 from datetime import UTC, datetime
@@ -101,9 +102,13 @@ class GuardianWatchdog:
         # A Guardian question or Deny held while this server runs (held_report).
         from genesis.guardian.held_report import HeldReporter
 
-        self._held = HeldReporter(remote, self._alert_user, lambda: self._sentinel)
+        self._held = HeldReporter(
+            remote, functools.partial(self._alert_user, own_retry=True), lambda: self._sentinel
+        )
 
-    async def _alert_user(self, *, topic: str, context: str, source_id: str) -> bool:
+    async def _alert_user(
+        self, *, topic: str, context: str, source_id: str, own_retry: bool = False
+    ) -> bool:
         """Deliver a user-facing (Telegram) alert about a Guardian degradation.
 
         Uses the outreach pipeline's ``submit_raw`` — the idiomatic urgent-infra
@@ -113,13 +118,19 @@ class GuardianWatchdog:
         watchdog tick. Each call site passes a DISTINCT ``topic`` so the
         pipeline's (signal_type, topic, category) dedup never cross-suppresses
         one Guardian alert with another.
+
+        Returns whether the alert was handed off. With ``own_retry`` the caller
+        retries a send itself: the request carries ``defer_retry=False`` so
+        outreach's deferred queue does not also retry it (the two paths do not
+        dedup each other), and a FAILED send returns False. Without it, any
+        result counts, and a failed send is left to the deferred queue.
         """
         if not self._outreach_pipeline:
             return False
         try:
-            from genesis.outreach.types import OutreachCategory, OutreachRequest
+            from genesis.outreach.types import OutreachCategory, OutreachRequest, OutreachStatus
 
-            await self._outreach_pipeline.submit_raw(
+            result = await self._outreach_pipeline.submit_raw(
                 context,
                 OutreachRequest(
                     category=OutreachCategory.BLOCKER,
@@ -128,8 +139,15 @@ class GuardianWatchdog:
                     salience_score=1.0,
                     signal_type="guardian_alert",
                     source_id=source_id,
+                    defer_retry=not own_retry,
                 ),
             )
+            status = getattr(result, "status", None)
+            if own_retry and status == OutreachStatus.FAILED:
+                logger.warning("Guardian alert not delivered (%s); retrying later", source_id)
+                return False
+            if status in (OutreachStatus.HELD, OutreachStatus.IGNORED):
+                logger.warning("Guardian alert %s was %s, not delivered", source_id, status)
             return True
         except Exception:
             logger.warning(

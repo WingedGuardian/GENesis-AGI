@@ -316,3 +316,48 @@ async def test_the_sentinel_request_reason_is_the_same_at_every_ask_for_one_hold
     # ask a new approval for the same investigation.
     assert status["first_failure_at"] in reason
     assert " h while" not in reason
+
+
+def _result(status):
+    """What submit_raw really returns: an OutreachResult carrying the status."""
+    from genesis.outreach.types import OutreachResult
+
+    return OutreachResult(outreach_id="o1", status=status, channel="telegram", message_content="")
+
+
+async def test_a_failed_send_is_retried_and_owned_by_the_report_alone():
+    """FAILED means outreach did not deliver; the report sends with
+    defer_retry=False so its own next-interval retry is the only one."""
+    from genesis.outreach.types import OutreachStatus
+
+    w, _, pipeline, _ = _watchdog(
+        {"current_state": "confirmed_dead", "first_failure_at": _iso(7),
+         "open_gate": {"stage": "gate1"}},
+    )
+    pipeline.submit_raw.side_effect = [_result(OutreachStatus.FAILED), _result(OutreachStatus.DELIVERED)]
+    await w._held.check()
+    assert w._held.reported_key is None
+    request = pipeline.submit_raw.await_args_list[0].args[1]
+    assert request.defer_retry is False
+    w._held.last_check = None
+    await w._held.check()
+    assert pipeline.submit_raw.await_count == 2
+    assert w._held.reported_key is not None
+
+
+async def test_a_deduplicated_send_counts_as_reported():
+    from genesis.outreach.types import OutreachStatus
+
+    w, _, pipeline, _ = _watchdog(
+        {"current_state": "confirmed_dead", "first_failure_at": _iso(7),
+         "open_gate": {"stage": "gate1"}},
+    )
+    pipeline.submit_raw.return_value = _result(OutreachStatus.REJECTED)
+    await w._held.check()
+    assert w._held.reported_key is not None
+
+
+async def test_other_guardian_alerts_keep_the_deferred_retry():
+    w, _, pipeline, _ = _watchdog({})
+    await w._alert_user(topic="t", context="c", source_id="s")
+    assert pipeline.submit_raw.await_args.args[1].defer_retry is True
