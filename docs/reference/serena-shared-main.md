@@ -60,6 +60,33 @@ launcher uses Terse's existing URL transport for main; it does not implement
 MCP or Serena tools. Existing stdio sessions stay alive until their clients
 reconnect using the updated configuration.
 
+### Claude transport pilot
+
+For one foreground Claude process, set `GENESIS_SERENA_SDK_STDIO=1` in its
+launch environment. The flag applies only when the launcher selects the
+already running shared Claude service for its verified main checkout.
+Codex, native worktree providers and other clients keep their usual transport.
+Omit the variable and reconnect to roll back. Neither change requires a
+provider restart. Check the environment passed to the launcher if an MCP
+registration filters inherited variables.
+
+The pilot uses the isolated Serena interpreter and requires MCP 2.2.0.
+It forwards the SDK's stdio and HTTP streams without Terse transformations.
+An open GET suspends this server's 30-minute idle timer. The SDK also
+correlates a session-lost HTTP error with the pending request, forwards
+cancellation alongside pending requests and requests cleanup on EOF.
+The HTTP cleanup budget is two seconds. An input frame over 128 MiB
+closes the pilot connection without forwarding a partial message.
+Cancellation delivery does not establish that a running language-server
+operation stopped. On a service restart, reconnect the client and verify
+any pending edit against source before retrying. The relay never replays it.
+An incompatible SDK fails startup. Do not install a second provider as fallback.
+
+Use Serena's Python to run `scripts/ci/serena_expiry_smoke.py` for a disposable
+loopback test of cancellation, expiry, request IDs and cleanup. Run
+`scripts/ci/serena_native_smoke.py --root "$PWD" --provider "$(readlink -f "$(command -v serena)")" --proxy "$(command -v terse)"`
+with the same interpreter for the disposable two-profile provider test.
+
 ## Upgrade from 1.7.0
 
 Coordinate the upgrade before deploying this version: a code-only deploy does
@@ -94,7 +121,7 @@ limits are based on the measured main-checkout experiment, not a guarantee for
 arbitrary repository growth. Measure again before provider upgrades; service
 startup refuses versions other than 2.1.0. Shared queries serialize through
 Serena's native task executor.
-Terse's native HTTP forwarding waits for each response before forwarding the
+The default Terse HTTP forwarding waits for each response before forwarding the
 next message from that client. Cancellation therefore does not promptly
 interrupt an outstanding provider call; this integration preserves that stock
 behavior. Another client's connection remains usable.
