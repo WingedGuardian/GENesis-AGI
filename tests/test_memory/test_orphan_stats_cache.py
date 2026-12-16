@@ -249,3 +249,31 @@ async def test_cancelling_the_refresh_stops_the_running_count(tmp_path, monkeypa
         await task
     assert await asyncio.to_thread(finished.wait, 5), "the count kept running after cancel"
     assert health_mod._orphan_refresh_in_flight is False
+
+
+@pytest.mark.asyncio()
+async def test_cancellation_while_resolving_the_path_releases_the_flag(empty_db, monkeypatch):
+    async def _cancel(_db):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(health_mod, "_main_db_path", _cancel)
+    health_mod._orphan_next_due = 0.0
+    with pytest.raises(asyncio.CancelledError):
+        await health_mod.orphan_stats_cached(empty_db)
+    assert health_mod._orphan_refresh_in_flight is False
+
+
+@pytest.mark.asyncio()
+async def test_the_memory_health_snapshot_uses_the_cache(tmp_path, monkeypatch):
+    """The health snapshot no longer runs the orphan query on its connection."""
+    from genesis.observability.snapshots.memory_health import memory_health
+
+    db = await _file_db(tmp_path / "mh.db")
+    try:
+        _capture(monkeypatch)
+        rec = _Recording(db)
+        result = await memory_health(rec)
+        assert result["orphans"] == {"pending": True}
+        assert not any("NOT EXISTS" in sql for sql in rec.executed)
+    finally:
+        await db.close()
