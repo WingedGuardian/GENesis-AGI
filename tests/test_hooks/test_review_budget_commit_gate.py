@@ -851,6 +851,20 @@ def test_a_companion_repo_gh_cannot_resolve_has_no_budget(monkeypatch, repo, hom
     assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "allow"
 
 
+def test_a_companion_beside_an_unparseable_remote_keeps_the_unknown_budget(
+    monkeypatch, repo, home, tmp_path
+):
+    """The unparseable remote could be the public repository, so a companion remote
+    beside it proves nothing and the failed lookup keeps the deny (Codex, #5834)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "voice")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/owner/voice.git")
+    _git(repo, "remote", "add", "mirror", "https://gitlab.example.org/group/sub/repo.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "deny"
+
+
 def test_an_unclassifiable_repo_gh_cannot_resolve_keeps_the_unknown_budget(
     monkeypatch, repo, home, tmp_path
 ):

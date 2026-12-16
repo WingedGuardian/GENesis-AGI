@@ -313,6 +313,15 @@ def test_mixed_own_and_other_is_own(monkeypatch, repo):
     assert _remotes(repo) == "own"
 
 
+def test_an_unparseable_remote_beside_an_own_one_is_unknown(monkeypatch, repo):
+    """The unreadable remote could be the public repository, and ``own`` drops the
+    review budget, so doubt outranks ``own`` (Codex, #5834 round 2)."""
+    _seams(monkeypatch, companions="Owner/Voice")
+    _remote(repo, "voice", "git@github.com:Owner/Voice.git")
+    _remote(repo, "mirror", "https://gitlab.example.org/group/sub/project.git")
+    assert _remotes(repo) == "unknown"
+
+
 def test_public_wins_over_own_and_other(monkeypatch, repo):
     _seams(monkeypatch, companions="Owner/Voice")
     _remote(repo, "a", "https://github.com/Someone/Profile.git")

@@ -16,7 +16,8 @@ a session could set:
 * ``unknown`` -- anything else: an unreadable or malformed config, an unparseable
   slug or remote, a read that failed or ran out of time.
 
-Gates skip a rule only on ``other``, so every doubt must land on ``unknown``. Match
+Rule 1 relaxes only on ``other``, and the review budget is dropped on ``own`` or
+``other``, so both mean "proven not public" and every doubt must land on ``unknown``. Match
 case-insensitively, ignoring a ``.git`` suffix. Stdlib only, apart from the lazy
 ``yaml`` import every reader of this config already makes; a missing ``yaml`` reads
 as an unreadable config, which is ``unknown``.
@@ -260,8 +261,9 @@ def classify_remotes(repo_dir: str | None, deadline) -> str:
 
     ``deadline`` is a ``review_deadline.Deadline``; each git read takes at most 3 s
     of what is left, and running out is ``unknown``. Any URL naming the public repo
-    gives ``public``; else any naming an own repo gives ``own``; else ``other`` only
-    when every URL parsed and named neither (a repository with no remote included).
+    gives ``public``; else any URL that does not parse gives ``unknown`` (it could be
+    the public repo, and ``own`` drops the review budget); else any naming an own
+    repo gives ``own``; else ``other`` (a repository with no remote included).
     """
     if not repo_dir or any(os.environ.get(v, "").strip() for v in _REPO_SELECTING_ENV):
         return UNKNOWN
@@ -343,7 +345,7 @@ def classify_remotes(repo_dir: str | None, deadline) -> str:
     # key lists a URL-less origin in every repository); see the same skip in
     # review_enforcement_commit._has_possibly_github_remote.
     classes = {_url_class(url, scope) for url in urls if url}
-    for verdict in (PUBLIC, OWN, UNKNOWN):
+    for verdict in (PUBLIC, UNKNOWN, OWN):
         if verdict in classes:
             return verdict
     return OTHER
