@@ -14879,6 +14879,8 @@ def _main_settled_text(pr_num: str, repo: str | None, head: str | None) -> tuple
         for_tip = [r for r in rows if r.get("headSha") == tip]
         if for_tip and all(r.get("status") == "completed" for r in for_tip):
             stuck = (tip, str(for_tip[0].get("databaseId") or ""))
+            if not stuck[1].isdigit():
+                raise _MainUnreadable(f"the run for {default}'s tip is malformed")
     if stuck:
         stuck_head = (
             f"{default}'s tip {stuck[0][:12]} has no CI run coming (its run {stuck[1]} "
@@ -14980,7 +14982,10 @@ def _main_run_conclusion(run: dict, repo: str | None) -> tuple[str | None, int |
     if run.get("status") == "completed" and conclusion not in _MAIN_CI_NO_SIGNAL:
         return conclusion, None
     attempt, run_id = run.get("attempt"), str(run.get("databaseId") or "")
-    if not isinstance(attempt, int) or attempt < 2 or not run_id.isdigit():
+    if not isinstance(attempt, int) or (attempt >= 2 and not run_id.isdigit()):
+        # A row the re-run rule cannot judge is never skipped: an older run would decide.
+        raise _MainUnreadable("a run on main without a readable attempt or id")
+    if attempt < 2:
         return None, None
     for n in range(attempt - 1, max(0, attempt - 1 - _MAIN_ATTEMPT_WALK), -1):
         earlier = _run_attempt(run_id, n, repo)
@@ -15065,14 +15070,14 @@ def _main_unsettled(since: str, default: str, repo: str | None) -> tuple[int, li
 
 
 def _main_red_streak(judged) -> list[str]:
-    """The ids of main's red runs after the newest concluded one and newer than its
-    newest green one, newest first. *judged* yields ``(run, conclusion, attempt)``."""
+    """The ids of main's red runs OLDER than the newest concluded one (the caller
+    has consumed *judged* through it) and newer than its newest green one, newest first. *judged* yields ``(run, conclusion, attempt)``."""
     streak = []
     for run, conclusion, _attempt in judged:
         if conclusion == "success":
             break
-        if conclusion in _MAIN_CI_RED:
-            streak.append(str(run.get("databaseId") or ""))
+        if conclusion in _MAIN_CI_RED and str(run.get("databaseId") or "").isdigit():
+            streak.append(str(run["databaseId"]))
     return streak
 
 
@@ -15119,6 +15124,7 @@ def _main_fix_verdict(
         (
             r for r in runs
             if isinstance(r, dict)
+            and str(r.get("databaseId") or "").isdigit()
             and r.get("status") == "completed"
             and r.get("conclusion") == "success"
             and (at := _parse_iso(str(r.get("createdAt") or ""))) is not None

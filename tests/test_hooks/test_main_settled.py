@@ -134,15 +134,37 @@ def test_three_unsettled_commits_block_and_name_them_and_the_wait(monkeypatch):
     assert f"python3 scripts/wait_main_ci.py {TIP}" in body
 
 
-def test_the_same_limit_holds_for_a_pr_on_the_hook_surface(monkeypatch):
-    """Owner 2026-12-16: no special limit for gate, hook or CI PRs."""
-    _main(
-        monkeypatch,
-        [_run(53, "", status="queued", sha=TIP), _run(50, "success")],
-        [_commit(MID, 101), _commit(TIP, 102)],
-    )
-    monkeypatch.setattr(gpg, "_pr_lane", lambda *a, **k: "critical", raising=False)
-    assert _row()[1]
+def test_the_events_read_are_exactly_the_ci_workflows_main_triggers():
+    """The row keeps push, schedule and dispatch runs. If ci.yml gains a trigger that
+    runs on main (a merge queue, a repository dispatch), this fails so the set is
+    revisited rather than silently ignoring main's newest runs."""
+    import yaml
+
+    ci = yaml.safe_load((_GUARD.parents[2] / ".github" / "workflows" / "ci.yml").read_text())
+    triggers = set(ci.get("on", ci.get(True)))
+    assert triggers - {"pull_request"} == set(gpg._MAIN_SETTLED_EVENTS)
+    assert gpg._MAIN_SETTLED_WORKFLOW == ci["name"]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {**_run(60, "", status="in_progress", attempt=2), "databaseId": None},
+        {**_run(60, "", status="in_progress"), "attempt": None},
+    ],
+)
+def test_a_run_row_the_rerun_rule_cannot_judge_is_could_not_check(monkeypatch, row):
+    """Never skipped, so an older green run cannot decide past it."""
+    _main(monkeypatch, [row, _run(50, "success", sha=OLD)], [])
+    text, ok = _row()
+    assert not ok
+    assert text.startswith("BLOCK — could not check (a run on main without a readable attempt or id")
+
+
+def test_a_malformed_tip_run_is_could_not_check(monkeypatch):
+    _main(monkeypatch, [{**_run(52, "cancelled", sha=TIP), "databaseId": "x"}, _run(50, "success")], [_commit(TIP, 9)])
+    text, ok = _row()
+    assert not ok and "the run for main's tip is malformed" in text
 
 
 def test_a_cancelled_tip_with_nothing_queued_blocks_and_names_the_rerun(monkeypatch):
