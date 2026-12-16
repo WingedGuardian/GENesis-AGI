@@ -232,9 +232,8 @@ async def test_concurrent_version_reads_run_one_subprocess(tmp_path):
 
 
 async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
-    """Cancelling the owner at ``asyncio.to_thread`` must not strand the
-    in-flight event: the awakened waiter re-acquires ownership and retries
-    instead of waiting forever, and later callers are not hung either."""
+    """Cancelling the first caller must not strand waiters or start a second
+    probe: the shared in-flight task finishes once and supplies the waiter."""
     script, started, release = _fake_claude_slow_first(tmp_path)
     inv = CCInvoker(claude_path=str(script))
     owner = asyncio.create_task(inv._cc_version())
@@ -245,10 +244,15 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await owner
+        # A third caller arriving while the first probe is still running also
+        # awaits the same shared task instead of launching a second subprocess.
+        late = asyncio.create_task(inv._cc_version())
+        await asyncio.sleep(0)
     finally:
         release.touch()
     assert await asyncio.wait_for(waiter, timeout=10) == (2, 1, 280)
-    assert _calls(tmp_path) == 2  # the waiter became owner and retried
+    assert await asyncio.wait_for(late, timeout=10) == (2, 1, 280)
+    assert _calls(tmp_path) == 1
     assert not inv._cc_version_in_flight
     assert await asyncio.wait_for(inv._cc_version(), timeout=10) == (2, 1, 280)
 
