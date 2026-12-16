@@ -101,6 +101,8 @@ def runner_environment():
  # Fixture runner unit: a fixed file when the case pins one, else this process plays the timer.
  pinned = Path(__file__).resolve().parents[3]/'runner-environment.json'
  return json.loads(pinned.read_text()) if pinned.exists() else dict(os.environ)
+def runner_configuration():
+ return runner_environment(),'app.slice'
 ''')
     owner = root/'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text()+'''
