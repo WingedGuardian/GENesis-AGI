@@ -227,12 +227,15 @@ def _effective_cwd(cmd: str, payload_cwd: str | None) -> str | None:
         if k >= len(toks) or toks[k] != "git":
             continue
         # Scan the git args for `-C <dir>` and whether the subcommand is push.
-        c_dir: str | None = None
+        # git applies each -C in turn: a relative one joins the directory the
+        # previous -C chose, and an empty one changes nothing (#5850).
+        here = cwd
         m = k + 1
         while m < len(toks):
             tok = toks[m]
             if tok == "-C" and m + 1 < len(toks):
-                c_dir = toks[m + 1]
+                if toks[m + 1]:
+                    here = _resolve(here, toks[m + 1])
                 m += 2
                 continue
             if tok.startswith("-"):
@@ -242,7 +245,7 @@ def _effective_cwd(cmd: str, payload_cwd: str | None) -> str | None:
                 m += 1
                 continue
             if tok == "push":
-                return _resolve(cwd, c_dir) if c_dir else cwd
+                return here
             break
     return cwd
 

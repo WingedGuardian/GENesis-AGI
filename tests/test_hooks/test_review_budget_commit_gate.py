@@ -793,6 +793,123 @@ def test_open_pr_on_another_repository_consults_no_budget(monkeypatch, repo, hom
     assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "allow"
 
 
+def test_open_pr_on_a_companion_repository_consults_no_budget(monkeypatch, repo, home):
+    """A declared companion repository (an `own` repo) is not the public repo, so its
+    PR's budget is not this gate's business either, as before classification."""
+    _evidence(monkeypatch, 5, head=HEADS[5])
+    monkeypatch.setenv("_TEST_REVIEW_BUDGET_REPO", "owner/voice")
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "owner/voice")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "allow"
+
+
+def test_the_sigil_record_is_skipped_when_the_hook_budget_is_nearly_spent(
+    monkeypatch, tmp_path, capsys
+):
+    """The record imports the push guard before the exit code is printed; a hook
+    killed at its deadline fails open, so the verdict wins over the record."""
+    from review_deadline import Deadline
+
+    log_dir = tmp_path / "log"
+    monkeypatch.setenv("GENESIS_MERGE_OVERRIDE_DIR", str(log_dir))
+    monkeypatch.setattr(
+        _guard, "_HOOK_BUDGET", [Deadline.after(_guard._RECORD_MIN_REMAINING_S - 0.5)]
+    )
+    monkeypatch.setattr(_guard, "_OTHER_REPO_MAIN_SESSION", [None])
+    _guard._record_other_repo_main("blocked")
+    assert not log_dir.exists() or not list(log_dir.glob("*.jsonl"))
+    assert "was not recorded" in capsys.readouterr().err
+
+    monkeypatch.setattr(_guard, "_HOOK_BUDGET", [Deadline.after(9.0)])
+    monkeypatch.setattr(_guard, "_OTHER_REPO_MAIN_SESSION", [None])
+    _guard._record_other_repo_main("blocked")
+    assert len(list(log_dir.glob("*.jsonl"))) == 1
+
+
+def test_a_proven_other_repo_gh_cannot_resolve_has_no_budget(monkeypatch, repo, home, tmp_path):
+    """A GitLab-only checkout: gh cannot resolve it, and every remote is proven not
+    Genesis's, so there is no public-repo budget to consult. Allow in both session
+    kinds (Devin finding on #5834)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/someone/notes.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "lab"', repo, home)) == "allow"
+    assert _decision(_run('git commit -m "lab"', repo, home, dispatched=True)) == "allow"
+
+
+def test_a_companion_repo_gh_cannot_resolve_has_no_budget(monkeypatch, repo, home, tmp_path):
+    """An `own` repository is not the public one either (as `_outside_public_repo`
+    says when gh succeeds): a companion hosted where gh cannot resolve it gets no
+    budget, not the unknown ask/deny on every commit."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "voice")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/owner/voice.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "allow"
+
+
+def test_a_companion_beside_an_unparseable_remote_keeps_the_unknown_budget(
+    monkeypatch, repo, home, tmp_path
+):
+    """The unparseable remote could be the public repository, so a companion remote
+    beside it proves nothing and the failed lookup keeps the deny (Codex, #5834)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "voice")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/owner/voice.git")
+    _git(repo, "remote", "add", "mirror", "https://gitlab.example.org/group/sub/repo.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) == "deny"
+
+
+def test_an_unclassifiable_repo_gh_cannot_resolve_keeps_the_unknown_budget(
+    monkeypatch, repo, home, tmp_path
+):
+    """CONTROL: the same checkout with the public repo undeterminable is unknown, so
+    the failed lookup keeps the ask (foreground) and the deny (dispatched)."""
+    _unseamed(monkeypatch, tmp_path)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "")
+    _git(repo, "remote", "add", "origin", "https://gitlab.example.org/someone/notes.git")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "lab"', repo, home)) == "ask"
+    assert _decision(_run('git commit -m "lab"', repo, home, dispatched=True)) == "deny"
+
+
+def test_a_stalled_sigil_record_cannot_hold_the_hook(monkeypatch, tmp_path, capsys):
+    """The record runs on a bounded thread: a write that never returns is
+    abandoned and reported, and the verdict exits on time."""
+    import sys as _sys
+    import time as _time
+    import types
+
+    from review_deadline import Deadline
+
+    stalled = types.ModuleType("git_push_guard")
+    stalled._note_override = lambda *a, **k: _time.sleep(30)
+    stalled._flush_overrides = lambda *a, **k: None
+    monkeypatch.setitem(_sys.modules, "git_push_guard", stalled)
+    monkeypatch.setattr(_guard, "_HOOK_BUDGET", [Deadline.after(2.5)])
+    monkeypatch.setattr(_guard, "_OTHER_REPO_MAIN_SESSION", [None])
+    started = _time.monotonic()
+    _guard._record_other_repo_main("blocked")
+    assert _time.monotonic() - started < 2.5
+    assert "did not finish" in capsys.readouterr().err
+
+
+def test_malformed_companions_keep_the_budget_on_another_repository(monkeypatch, repo, home):
+    """An undeterminable own-list makes every repository `unknown`, and unknown
+    engages the budget (the fail-closed direction)."""
+    _evidence(monkeypatch, 5, head=HEADS[5])
+    monkeypatch.setenv("_TEST_REVIEW_BUDGET_REPO", "someone/else")
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "owner/repo")
+    monkeypatch.setenv("_TEST_COMPANION_REPOS", "a/b/c")
+    _mark(repo, home)
+    assert _decision(_run('git commit -m "fix"', repo, home, dispatched=True)) != "allow"
+
+
 @pytest.mark.parametrize(
     "canonical",
     [
@@ -821,38 +938,52 @@ def test_open_pr_budget_still_applies_on_the_public_repo(monkeypatch, repo, home
 
 def test_canonical_public_repo_matches_the_push_guards_reading(monkeypatch, tmp_path):
     """Two gates read the same config key. Lock them together so the commit
-    gate's scope cannot drift from the push guard's."""
+    gate's scope cannot drift from the push guard's.
+
+    The commit gate reads through ``repo_scope``, which matches the public repo by
+    NAME. The push guard still builds ``user/public_repo``, so they agree on every
+    config except one: ``user`` empty. There ``repo_scope`` still knows the public
+    name (the spec's L2 rule) while the push guard returns None. That case is
+    asserted on its own below rather than skipped."""
     guard_spec = importlib.util.spec_from_file_location(
         "push_guard_for_scope_parity", ROOT / "scripts" / "hooks" / "git_push_guard.py"
     )
     push_guard = importlib.util.module_from_spec(guard_spec)
     assert guard_spec.loader is not None
     guard_spec.loader.exec_module(push_guard)
+    repo_scope = _guard.repo_scope
+    assert repo_scope is not None
+
+    def name_of(canonical):
+        return None if canonical is None else canonical.rsplit("/", 1)[-1].lower()
 
     monkeypatch.delenv("_TEST_CANONICAL_PUBLIC_REPO", raising=False)
+    monkeypatch.delenv("_TEST_COMPANION_REPOS", raising=False)
     config_dir = tmp_path / ".genesis" / "config"
     config_dir.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(tmp_path))
     cases = [
         "github:\n  user: Owner\n  public_repo: Project\n",
         "github:\n  user: Owner\n  public_repo: ''\n",
-        "github:\n  user: ''\n  public_repo: Project\n",
         "github:\n  user: Owner\n  public_repo: a/b\n",
         "github:\n  user: Owner\n  public_repo: $X\n",
         "other: 1\n",
         "github: [unbalanced\n",
         None,
     ]
+    cfg = config_dir / "genesis.yaml"
     for text in cases:
-        cfg = config_dir / "genesis.yaml"
         if text is None:
             cfg.unlink(missing_ok=True)
         else:
             cfg.write_text(text)
-        assert _guard._canonical_public_repo() == push_guard._canonical_public_repo(), text
+        assert repo_scope.public_name() == name_of(push_guard._canonical_public_repo()), text
+    cfg.write_text("github:\n  user: ''\n  public_repo: Project\n")
+    assert push_guard._canonical_public_repo() is None
+    assert repo_scope.public_name() == "project"
     for seam in ("owner/repo", "github.com/owner/repo", "", "  "):
         monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", seam)
-        assert _guard._canonical_public_repo() == push_guard._canonical_public_repo(), seam
+        assert repo_scope.public_name() == name_of(push_guard._canonical_public_repo()), seam
 
 
 _AFTER_CUTOVER = "2099-01-01T00:00:00Z"

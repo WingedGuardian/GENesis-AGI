@@ -40,14 +40,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+from genesis.util.systemd import systemctl_env
+
 SERVER = "codebase-memory-mcp"
 UNIT = "genesis-cbm-query.service"
+RUNNER_UNIT = "genesis-code-intel.service"
 SLUG = "codebase_mcp_registered_unconfigured"
 DOC = "docs/reference/codebase-managed.md"
 DOC_SECTION = "If you see the 'registered but unconfigured' alert"
@@ -327,6 +331,42 @@ def notice(facts: dict) -> str:
     return ""
 
 
+def runner_sandbox_notice() -> str:
+    """Report an observed namespace failure or a missing invocation to check."""
+    env = systemctl_env()
+    try:
+        unit = subprocess.run(
+            ["/usr/bin/systemctl", "--user", "show", RUNNER_UNIT, "--no-ask-password",
+             "--property=LoadState,ProtectSystem,InvocationID"],
+            capture_output=True, text=True, env=env, timeout=3, check=True,
+        )
+        properties = dict(line.split("=", 1) for line in unit.stdout.splitlines() if "=" in line)
+        invocation = properties.get("InvocationID", "")
+        if properties.get("LoadState") != "loaded" or properties.get("ProtectSystem") != "strict":
+            return ""
+        if not re.fullmatch(r"[0-9a-f]{32}", invocation) or invocation == "0" * 32:
+            return "Indexing runner: filesystem sandbox unverified (no usable invocation ID)"
+        # systemd 255 journalctl uses exit 1 for a grep with no matches. Filter
+        # by the observed invocation and executor so ordinary runner output or
+        # a warning from an earlier tick cannot trigger this diagnostic. The
+        # user-unit filter also works with volatile journals the caller can read.
+        pattern = rf"^{re.escape(RUNNER_UNIT)}: Failed to set up user namespacing for unprivileged user, ignoring:"
+        journal = subprocess.run(
+            ["/usr/bin/journalctl", "--boot", "--no-pager", "--quiet",
+             "--output=cat", "--lines=1", f"--user-unit={RUNNER_UNIT}", f"--grep={pattern}",
+             "CODE_FUNC=exec_invoke", f"_SYSTEMD_INVOCATION_ID={invocation}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
+    if journal.returncode == 0:
+        return (
+            "Indexing runner: filesystem sandbox may be ineffective "
+            "(systemd user namespace setup failed for the observed run)"
+        )
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m genesis.infra_profile.codebase_mcp")
     parser.add_argument("--repo", required=True, help="the checkout whose .mcp.json to read")
@@ -336,14 +376,17 @@ def main(argv: list[str] | None = None) -> int:
         # simply "unknown" — a missing or invalid settings file still decides it.
         facts = read_facts(Path(args.repo), Path.home())
     except Unanswerable as exc:
-        print(
+        line = (
             f"Codebase: setup state could not be checked ({exc}); run "
             ".venv/bin/python -I scripts/codebase_managed.py status"
         )
-        return 0
-    line = notice(facts)
+    else:
+        line = notice(facts)
     if line:
         print(line)
+    sandbox = runner_sandbox_notice()
+    if sandbox:
+        print(sandbox)
     return 0
 
 
