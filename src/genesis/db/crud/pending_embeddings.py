@@ -6,7 +6,11 @@ from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
-from genesis.db.crud.knowledge import INLINE_CREDENTIAL, LEGACY_RETIREMENT_WORK_TYPE
+from genesis.db.crud.knowledge import (
+    INLINE_CREDENTIAL,
+    INLINE_CREDENTIAL_PARAMETERS,
+    LEGACY_RETIREMENT_WORK_TYPE,
+)
 
 _LEGACY_PROVIDER_GUARD = f"""
     NOT EXISTS (
@@ -83,7 +87,7 @@ async def query_pending(
            WHERE status = 'pending' AND {_LEGACY_PROVIDER_GUARD}
            ORDER BY created_at ASC
            LIMIT ?""",  # noqa: S608 - static legacy filter
-        (limit,),
+        (*INLINE_CREDENTIAL_PARAMETERS, limit),
     )
     return [dict(r) for r in await cursor.fetchall()]
 
@@ -313,7 +317,7 @@ async def ready_for_provider(db: aiosqlite.Connection, *, id: str, memory_id: st
         f"""SELECT 1 FROM pending_embeddings
            WHERE id = ? AND memory_id = ? AND status = 'pending'
              AND {_LEGACY_PROVIDER_GUARD}""",  # noqa: S608 - static legacy filter
-        (id, memory_id),
+        (id, memory_id, *INLINE_CREDENTIAL_PARAMETERS),
     )
     return bool(rows)
 

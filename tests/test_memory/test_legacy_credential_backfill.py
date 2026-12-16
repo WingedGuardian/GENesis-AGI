@@ -443,18 +443,31 @@ async def test_inline_delete_leaves_retirement_work_if_it_cannot_remove_the_poin
     assert not qdrant.retrieve("episodic_memory", [old_point])
 
 
-async def test_mixed_spelling_legacy_row_is_selected_converted_and_canonicalized(db, migration_store):
-    _, qdrant, _ = migration_store
+@pytest.mark.parametrize(
+    ("project_type", "domain"),
+    [
+        ("Reference", " Reference.Credentials\t"),
+        ("\u00a0Reference\u00a0", "Reference.Credentials"),
+        ("Reference", "\u2007Reference.Credentials\u2007"),
+    ],
+    ids=["ascii", "unicode-project", "unicode-domain"],
+)
+async def test_mixed_spelling_legacy_row_is_selected_converted_and_canonicalized(
+    db, migration_store, project_type, domain,
+):
+    migration, _, _ = migration_store
     old_point = str(uuid.uuid4())
     unit_id, body = await _seed(
         db, key="example mixed spelling", point_id=old_point,
-        project_type="Reference", domain=" Reference.Credentials\t",
+        project_type=project_type, domain=domain,
     )
     await memory.create(db, memory_id=old_point, content=body)
+    assert not await migration.verify()
     assert await legacy_credentials.legacy_unit_ids(db) == [unit_id]
     outcome, = await DataMigrationRunner(db).run_pending()
     assert outcome["success"] and outcome["summary"] == {"converted": 1, "retired": 1}
     assert await legacy_credentials.remaining(db) == (0, 0)
+    assert await migration.verify()
     row = await knowledge.get(db, unit_id)
     assert (row["project_type"], row["domain"]) == ("reference", _DOMAIN) and row["secret_ref"]
     assert reference_ops.OPAQUE_KEY.fullmatch(row["concept"])

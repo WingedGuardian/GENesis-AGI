@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,11 +34,8 @@ DETAIL_PLACEHOLDER = "[description held in the reference secret store]"
 _VALUE_MARKER = "\n\nValue: "
 _TRAILER_PREFIXES = ("Tags: ", "Captured: ")
 
-INLINE_CREDENTIAL = """
-    LOWER(TRIM(project_type, CHAR(9, 10, 13, 32))) = 'reference'
-    AND LOWER(TRIM(domain, CHAR(9, 10, 13, 32))) = 'reference.credentials'
-    AND secret_ref IS NULL
-"""
+INLINE_CREDENTIAL = f"{CREDENTIAL_WHERE} AND secret_ref IS NULL"
+INLINE_CREDENTIAL_PARAMETERS = (CREDENTIAL_DOMAIN,)
 LEGACY_RETIREMENT_WORK_TYPE = "legacy_credential_retirement"
 
 
@@ -85,6 +83,42 @@ async def main_database_path(db: aiosqlite.Connection) -> Path | None:
     """The file behind *db*'s main schema, or None for an in-memory database."""
     databases = await db.execute_fetchall("PRAGMA database_list")
     return next((Path(filename) for _, name, filename in databases if name == "main" and filename), None)
+
+
+@asynccontextmanager
+async def legacy_credential_transaction(db: aiosqlite.Connection):
+    """Use an owned file-backed writer for the full publication transaction."""
+    from genesis.db.connection import get_db
+
+    path = await main_database_path(db)
+    conn = await get_db(path, existing_only=True, reconnect=False) if path else db
+    try:
+        async with conn.execute("BEGIN IMMEDIATE"):
+            pass
+        yield conn
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    finally:
+        if path:
+            await conn.close()
+
+
+async def inline_credential_unit_ids(db: aiosqlite.Connection) -> list[str]:
+    rows = await db.execute_fetchall(
+        f"SELECT id FROM knowledge_units WHERE {INLINE_CREDENTIAL} ORDER BY rowid",  # noqa: S608
+        INLINE_CREDENTIAL_PARAMETERS,
+    )
+    return [row[0] for row in rows]
+
+
+async def count_inline_credentials(db: aiosqlite.Connection) -> int:
+    rows = await db.execute_fetchall(
+        f"SELECT COUNT(*) FROM knowledge_units WHERE {INLINE_CREDENTIAL}",  # noqa: S608
+        INLINE_CREDENTIAL_PARAMETERS,
+    )
+    return rows[0][0]
 
 
 async def _insert_secret(
@@ -185,6 +219,33 @@ def legacy_key_digest(key: str) -> str:
     return hashlib.sha256(b"genesis:legacy-credential-key\0" + key.encode()).hexdigest()
 
 
+async def hold_inline_credential_revision(
+    db: aiosqlite.Connection,
+    *,
+    legacy: dict,
+    new_key: str,
+    body: str,
+    value: str,
+    detail: str | None,
+    meta: str | None,
+) -> str:
+    """Canonicalize an observed inline revision inside the caller's transaction."""
+    held = await _insert_secret(db, value, detail, meta)
+    # Publish the held pair and the canonical spelling in the same statement.
+    async with db.execute(
+        "UPDATE knowledge_units SET project_type = 'reference', domain = ?, concept = ?, "  # noqa: S608
+        f"body = ?, secret_ref = ? WHERE {INLINE_CREDENTIAL} "
+        "AND id = ? AND concept = ? AND body = ? AND qdrant_id IS ?",
+        (
+            CREDENTIAL_DOMAIN, new_key, body, held, *INLINE_CREDENTIAL_PARAMETERS,
+            legacy["id"], legacy["concept"], legacy["body"], legacy["qdrant_id"],
+        ),
+    ) as cursor:
+        if cursor.rowcount != 1:
+            raise CredentialKeyChanged("the legacy credential changed during publication")
+    return held
+
+
 async def resolve_credential_update_key(
     db: aiosqlite.Connection, *, project_type: str, domain: str, concept: str,
 ) -> tuple[str, KeyObservation]:
@@ -208,7 +269,7 @@ async def resolve_credential_update_key(
         # remain in that state, and publishing one gives it the canonical spelling.
         rows = await db.execute_fetchall(
             f"SELECT id, qdrant_id FROM knowledge_units WHERE {INLINE_CREDENTIAL} AND concept = ? LIMIT 2",  # noqa: S608
-            (concept,),
+            (*INLINE_CREDENTIAL_PARAMETERS, concept),
         )
         if len(rows) > 1:
             raise CredentialKeyChanged("multiple legacy spellings hold a credential update key")

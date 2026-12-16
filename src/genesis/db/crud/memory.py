@@ -108,7 +108,11 @@ async def find_exact_duplicate(
 
     from datetime import UTC, datetime
 
-    from genesis.db.crud.knowledge import INLINE_CREDENTIAL, LEGACY_RETIREMENT_WORK_TYPE
+    from genesis.db.crud.knowledge import (
+        INLINE_CREDENTIAL,
+        INLINE_CREDENTIAL_PARAMETERS,
+        LEGACY_RETIREMENT_WORK_TYPE,
+    )
 
     sql = f"""SELECT f.memory_id FROM memory_fts f
         LEFT JOIN memory_metadata m ON m.memory_id = f.memory_id
@@ -132,7 +136,7 @@ async def find_exact_duplicate(
                           THEN json_extract(d.payload_json, '$.signal_type') END, '') = ''
           )"""  # noqa: S608 - static legacy filter
     # Same identity as delete_tombstones.has_open_tombstone/count_open_by_identity.
-    params: list = [content, datetime.now(UTC).isoformat()]
+    params: list = [content, datetime.now(UTC).isoformat(), *INLINE_CREDENTIAL_PARAMETERS]
     if source_subsystem is None:
         sql += " AND m.source_subsystem IS NULL"
     else:

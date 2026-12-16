@@ -7,12 +7,10 @@ import json
 import logging
 import re
 import uuid
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import aiosqlite
 
-from genesis.db.connection import get_db
 from genesis.db.crud import deferred_work, knowledge, pending_embeddings
 from genesis.db.request_database import settle_resource_task
 from genesis.knowledge.lifetime import writer
@@ -23,9 +21,6 @@ logger = logging.getLogger(__name__)
 WORK_TYPE = knowledge.LEGACY_RETIREMENT_WORK_TYPE
 _REASON = "legacy credential predecessor"
 _VALUE_MARKER = "\n\nValue: "
-# One predicate for discovery, publication and completion: the writer's own
-# case- and space-insensitive credential rule.
-_LEGACY = knowledge.INLINE_CREDENTIAL
 
 
 class LegacyCredentialUnresolved(ValueError):  # noqa: N818 - names the row state
@@ -128,26 +123,15 @@ def legacy_mask_inputs(name: str, row: dict, value: str, detail: str) -> tuple:
 
 
 async def legacy_unit_ids(db) -> list[str]:
-    rows = await db.execute_fetchall(
-        f"SELECT id FROM knowledge_units WHERE {_LEGACY} ORDER BY rowid"  # noqa: S608
-    )
-    return [row[0] for row in rows]
+    return await knowledge.inline_credential_unit_ids(db)
 
 
 async def remaining(db) -> tuple[int, int]:
-    rows = await db.execute_fetchall(
-        f"SELECT COUNT(*) FROM knowledge_units WHERE {_LEGACY}"  # noqa: S608
-    )
-    return rows[0][0], len(await retirement_ids(db))
+    return await knowledge.count_inline_credentials(db), len(await retirement_ids(db))
 
 
 async def retirement_ids(db) -> list[str]:
-    rows = await db.execute_fetchall(
-        "SELECT DISTINCT json_extract(payload_json, '$.memory_id') FROM deferred_work_queue "
-        "WHERE work_type = ? AND status IN ('pending', 'processing') ORDER BY 1",
-        (WORK_TYPE,),
-    )
-    return [row[0] for row in rows]
+    return await deferred_work.open_memory_ids(db, work_type=WORK_TYPE)
 
 
 async def _fence_predecessor(db, memory_id: str) -> None:
@@ -168,28 +152,9 @@ async def _record_retirement(db, memory_id: str) -> None:
         await _fence_predecessor(db, memory_id)
 
 
-@asynccontextmanager
-async def _transaction(db):
-    """Own the transaction on file-backed databases, including across processes."""
-    locations = await db.execute_fetchall("PRAGMA database_list")
-    path = next(row[2] for row in locations if row[1] == "main")
-    conn = await get_db(path, existing_only=True, reconnect=False) if path else db
-    try:
-        async with conn.execute("BEGIN IMMEDIATE"):
-            pass
-        yield conn
-        await conn.commit()
-    except BaseException:
-        await conn.rollback()
-        raise
-    finally:
-        if path:
-            await conn.close()
-
-
 async def delete_inline_reference(db, row: dict) -> bool:
     """Retain retirement work when SQLite deletion cannot delete the old memory."""
-    async with _transaction(db) as conn:
+    async with knowledge.legacy_credential_transaction(db) as conn:
         current = await knowledge.get(conn, row["id"])
         if current is None:
             return False
@@ -207,27 +172,13 @@ async def publish(db, *, legacy: dict, new_key: str, upsert_kwargs: dict) -> tup
     retains the file lock through commit or rollback even under cancellation.
     """
     async def transaction() -> tuple[str, bool]:
-        async with _transaction(db) as conn:
-            # One statement gives the row its held pair and the canonical
-            # spelling: the credential triggers refuse a spelling change that
-            # leaves the value inline, and the canonical-key upsert below finds
-            # a row stored under another spelling only after this change.
-            held = await knowledge._insert_secret(
-                conn, upsert_kwargs["secret_value"], upsert_kwargs["secret_detail"],
-                upsert_kwargs["secret_meta"],
-            )
+        async with knowledge.legacy_credential_transaction(db) as conn:
             try:
-                async with conn.execute(
-                    "UPDATE knowledge_units SET project_type = 'reference', domain = ?, concept = ?, "  # noqa: S608
-                    f"body = ?, secret_ref = ? WHERE {_LEGACY} "
-                    "AND id = ? AND concept = ? AND body = ? AND qdrant_id IS ?",
-                    (
-                        knowledge.CREDENTIAL_DOMAIN, new_key, upsert_kwargs["body"], held,
-                        legacy["id"], legacy["concept"], legacy["body"], legacy["qdrant_id"],
-                    ),
-                ) as cursor:
-                    if cursor.rowcount != 1:
-                        raise knowledge.CredentialKeyChanged("the legacy credential changed during publication")
+                held = await knowledge.hold_inline_credential_revision(
+                    conn, legacy=legacy, new_key=new_key, body=upsert_kwargs["body"],
+                    value=upsert_kwargs["secret_value"], detail=upsert_kwargs["secret_detail"],
+                    meta=upsert_kwargs["secret_meta"],
+                )
             except aiosqlite.IntegrityError as exc:
                 if "name_hash" not in str(exc):
                     raise

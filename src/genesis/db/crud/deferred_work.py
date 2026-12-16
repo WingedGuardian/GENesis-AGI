@@ -250,6 +250,16 @@ async def count_pending_in(
     return int(row[0])
 
 
+async def open_memory_ids(db: aiosqlite.Connection, *, work_type: str) -> list[str]:
+    """List the distinct memory IDs associated with unfinished work of this type."""
+    rows = await db.execute_fetchall(
+        "SELECT DISTINCT json_extract(payload_json, '$.memory_id') FROM deferred_work_queue "
+        "WHERE work_type = ? AND status IN ('pending', 'processing') ORDER BY 1",
+        (work_type,),
+    )
+    return [row[0] for row in rows]
+
+
 async def count_open_by_identity(
     db: aiosqlite.Connection,
     *,
