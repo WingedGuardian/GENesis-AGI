@@ -1438,6 +1438,9 @@ _KNOWN_SIGILS = (
     # exact head stands in for Codex on the owner's yes in conversation. Read
     # through trailing_sigil_value; refused when dispatched; logged.
     "cli-review",
+    # review_enforcement_commit: commit on main in a repository repo_scope proves is
+    # NOT Genesis's (class `other`). Clears Rule 1 only, only there; logged.
+    "other-repo-main",
 )
 
 

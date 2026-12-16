@@ -1701,7 +1701,7 @@ judgments, without changing outbound governance or granting authority.
 
 ```yaml subsystem-map
 entry: autonomy-egress
-modules: [autonomy, outreach, distribution, content, campaigns]
+modules: [autonomy, outreach, distribution, content, campaigns, issue_invitations.py]
 verified: 0164dd1f0 2026-10-14
 ```
 
@@ -1773,7 +1773,9 @@ verified: 0164dd1f0 2026-10-14
   (title+body+labels — every string that egresses) and enforces the label policy
   ON THE CONFIGURED PUBLIC TRACKER (fail-closed, AFTER the scan: a proposal missing
   an `area:*` domain label or a difficulty/environment label —
-  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS` — is `rejected` with no row; a
+  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS`, or one carrying an invitation without
+  `kind:defect`/`kind:docs` or carrying `design-decided` (`genesis.issue_invitations`,
+  shared with board promotion) — is `rejected` with no row; a
   human-approved cross-repo post is not subject to the policy), then HOLDS it: the
   `approval_requests` row FIRST, then `pending_issue_posts` (mirroring the email
   gate). By default each hold is per-item owner-approved on the dashboard (excluded
@@ -3078,7 +3080,14 @@ verified: 204c69c1f 2026-11-22
   check itself with the Guardian timer stopped, refuses while a Guardian check
   runs or its timer cannot be stopped, itself restarts only a timer it stopped
   (the watchdog still restarts the timer after a successful reset), and
-  otherwise clears those fields with the outage).
+  otherwise clears those fields with the outage). Every 10 minutes, whatever the
+  heartbeat, it also reads the Guardian status: a question or Deny held for over
+  6 h while Genesis's server runs is reported to the owner once per hold (a
+  question: a Guardian pause stands it down; a Deny: the failing signals are
+  named and the Sentinel is asked to investigate, once the owner approves, and
+  asked again each interval until it accepts; `guardian/held_report.py`). The
+  host only publishes those hold fields once the persisted Guardian gate ships
+  (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per

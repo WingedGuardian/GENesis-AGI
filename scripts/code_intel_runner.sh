@@ -290,7 +290,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     provider="${_MARKERS[i+4]}"
     age="${_MARKERS[i+5]}"
     if [ "$provider" = cbm ] && _cbm_disabled "$listed_repo"; then
-        _log "CBM disabled — leaving request pending: $listed_repo"
+        _log "CBM unavailable — leaving request pending (reason above): $listed_repo"
         continue
     fi
     _idle_ok "$age" || continue
@@ -352,7 +352,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
             75) TICK_OUTCOME=busy; _log "queue busy reconciling disabled claim — deferring"; exit 0 ;;
             *) _log "disabled claim reconciliation failed — stopping tick"; exit 76 ;;
         esac
-        _log "CBM disabled after claim — restored request: $repo"
+        _log "CBM unavailable after claim — restored request (reason above): $repo"
         continue
     fi
 

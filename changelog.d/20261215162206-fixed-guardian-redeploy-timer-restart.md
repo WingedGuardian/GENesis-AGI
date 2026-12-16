@@ -1,0 +1,1 @@
+- When a Guardian redeploy fails, the update log now shows the Guardian's own error lines (for example a checksum mismatch or a failed unpack) and says when the Guardian timer could not be restarted afterwards, instead of failing silently; the redeploy also keeps its own exit status. The payment-vault backup now says so when it cannot remove its plaintext staging directory.

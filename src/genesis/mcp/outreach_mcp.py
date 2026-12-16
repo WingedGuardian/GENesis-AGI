@@ -747,6 +747,9 @@ async def outreach_poll(
             try:
                 from genesis.db.crud import outreach as outreach_crud
 
+                # One insert carries the timestamp (issue #4144): the poll
+                # is already posted, so row + delivered_at commit together
+                # rather than in two commits a stop could split.
                 await outreach_crud.create(
                     _db,
                     id=outreach_id,
@@ -759,9 +762,7 @@ async def outreach_poll(
                     created_at=now_iso,
                     delivery_id=msg_id,
                     content_hash=_ch(question),
-                )
-                await outreach_crud.record_delivery(
-                    _db, outreach_id, delivered_at=now_iso,
+                    delivered_at=now_iso,
                 )
             except Exception:
                 logger.warning("Failed to record poll in outreach_history", exc_info=True)
