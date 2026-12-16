@@ -4315,7 +4315,7 @@ class CCInvoker:
             model_requested=str(invocation.model),
             via_proxy=bool(invocation.anthropic_base_url),
             bg_truncated=bg_truncated,
-            tools_used=tuple(tools_seen),
+            tools_used=None if oversized_dropped else tuple(tools_seen),
             stream_lines_dropped=oversized_dropped,
         )
         if bg_truncated:
