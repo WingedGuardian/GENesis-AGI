@@ -294,3 +294,43 @@ async def test_a_batch_with_a_youtube_video_and_a_post_keeps_each_result_on_its_
     assert _body(by_url[yt_url]["content"]) == "yt transcript"
     assert "video_transcript" not in by_url[yt_url]
     assert _body(by_url[_POST]["video_transcript"]) == "hello from the video"
+
+
+@pytest.mark.asyncio
+async def test_fetch_linkedin_captions_reports_full_transcript_length_and_survives_boundary(monkeypatch):
+    from types import SimpleNamespace
+
+    from genesis.mcp.health.linkedin_route import fetch_linkedin_captions
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    full = "0123456789abcdefghij"
+
+    async def fake_fetch(self, url):
+        return SimpleNamespace(
+            url=url,
+            transcript=full,
+            caption="en",
+            tls_verified=True,
+            metadata={"title": "Demo"},
+            errors=[],
+        )
+
+    monkeypatch.setattr(
+        "genesis.knowledge.processors.linkedin.LinkedInCaptionProcessor.fetch",
+        fake_fetch,
+    )
+    out = await fetch_linkedin_captions(
+        "https://www.linkedin.com/posts/demo_activity-1234567890",
+        max_chars=5,
+        offset=4,
+    )
+    assert out["video_transcript"] == "45678"
+    assert out["video_transcript_total_chars"] == len(full)
+    assert out["video_transcript_truncated"] is True
+
+    wrapped = _wrap_fetch_result(
+        {"results": [{"url": "https://www.linkedin.com/posts/demo_activity-1234567890", **out}]}
+    )
+    entry = wrapped["results"][0]
+    assert entry["video_transcript_total_chars"] == len(full)
+    assert "unrecognized_fields" not in entry

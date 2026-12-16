@@ -926,7 +926,7 @@ _KNOWN_FIELDS = frozenset({
     "key", "kind", "language", "latency_ms", "links", "provenance", "results",
     "soft_block", "status_code", "text", "total_chars", "title", "tls_verified",
     "truncated", "url", "video_caption",
-    "video_error", "video_tls_verified", "video_transcript", "video_transcript_truncated",
+    "video_error", "video_tls_verified", "video_transcript", "video_transcript_total_chars", "video_transcript_truncated",
     "youtube_error",
 })
 

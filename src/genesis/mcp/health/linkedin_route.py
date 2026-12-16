@@ -28,7 +28,7 @@ async def fetch_linkedin_captions(url: str, max_chars: int, offset: int = 0) -> 
 
     ``{}`` for a non-post URL or a text post (no video). A captioned video gives
     ``video_transcript`` (windowed by ``offset`` and clipped to ``max_chars``,
-    ``video_transcript_truncated`` when clipped), ``video_caption`` and
+    ``video_transcript_total_chars`` for full length, and ``video_transcript_truncated`` when clipped), ``video_caption`` and
     ``video_tls_verified``. A video whose captions could not be read, or a
     lookup that failed, gives ``video_error``. The caller passes a URL that
     already has its scheme.
@@ -45,6 +45,7 @@ async def fetch_linkedin_captions(url: str, max_chars: int, offset: int = 0) -> 
     if result.transcript:
         out = {
             "video_transcript": result.transcript[offset:offset + max_chars],
+            "video_transcript_total_chars": len(result.transcript),
             "video_caption": result.caption,
             "video_tls_verified": result.tls_verified,
         }
