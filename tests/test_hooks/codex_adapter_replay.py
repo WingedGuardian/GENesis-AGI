@@ -181,7 +181,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
 # `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
 # so the six push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "db934fd5f2bd5f520c054ed1fe1bced6e51be5103ae3b044b1b5afb76fd70e54"
+# Re-pinned again for #5029 (over its merge with main): the merge arm gains the blocking `delivery` gate and the
+# owner-only `# delivery-override` (on the owner-only list, with its delivery-read
+# waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
+# all run only on merge segments, so the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "e655648d5103e12f11a8f57386a12cb0a2823e76c6264f7c30be5cd7b729c626"
 
 
 def direct_publishing_allowance(request, guard):
