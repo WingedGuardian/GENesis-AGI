@@ -1,0 +1,1 @@
+- When Genesis cannot start its Telegram bot and also cannot queue the warning for later, it now tries the warning again at its next retry instead of dropping it for the rest of that run.

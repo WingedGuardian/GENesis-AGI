@@ -121,6 +121,10 @@ EXEMPT: dict[tuple[str, str], str] = {
         "a git pathspec for the census dirty check; the worker runs in its own "
         "process, never in the server"
     ),
+    ("memory/alias_repair.py", "scripts/alias_text_repair_dry_run.py"): (
+        "a git pathspec excluding the dry run's own text from the source tier; the "
+        "dry run is operator-run, never imported, run or read by the server"
+    ),
     ("memory/graph_census.py", "scripts/*"): (
         "a producer's own entry script (the ambient worker), compared against its "
         "/proc argv by the census; never imported, run or read"

@@ -35,6 +35,7 @@ async def test_admitted_corrective_recall_keeps_automatic_search_credentials(loa
     from genesis.mcp.external_profiles import ExternalProfileMiddleware, current_external_profile
     from genesis.mcp.health import web_tools
     from genesis.memory import corrective, graph_expansion
+    from genesis.memory.query_embedding import _decision as authorized_decision
     from genesis.providers import tinyfish_client
     from genesis.web.search import WebSearcher
     from genesis.web.types import SearchBackend, SearchResult
@@ -62,6 +63,7 @@ async def test_admitted_corrective_recall_keeps_automatic_search_credentials(loa
         return await corrective.maybe_correct_recall(
             query="synthetic query", results=[{"unit_id": "old", "content": "unhelpful", "score": 0.1}],
             retriever=SimpleNamespace(recall=AsyncMock(return_value=[])), db=None, path="knowledge", router=object(),
+            prepared=authorized_decision("synthetic query", "synthetic query"),
         )
 
     result = await ExternalProfileMiddleware("memory", profile).on_call_tool(

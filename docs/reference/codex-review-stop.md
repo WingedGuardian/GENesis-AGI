@@ -56,7 +56,7 @@ An individual guard crash or timeout produces a warning. Other guards can still
 stop the action, and valid advisories reach Codex. If the dispatcher cannot load
 or cannot run the full set of checks within its overall deadline, Codex stops
 the action. Native
-coverage uses 0.173.0, whose hook payload reports the tool's effective working
+coverage uses 0.177.4, whose hook payload reports the tool's effective working
 directory.
 
 The supervised validator launcher continues to supply its existing profile.

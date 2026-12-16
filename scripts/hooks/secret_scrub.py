@@ -66,8 +66,26 @@ _REDACTED = "[REDACTED]"
 # tails routinely hold diff output. Excluding `-` regressed those to raw
 # (measured against the shipping version). Over-matching after a hyphen costs a
 # redaction, which is this file's cheap direction.
+# The anchor also accepts a key right after an escape that ends in a letter or
+# digit: a terminal colour or erase sequence (its final letter after a parameter
+# or ``[``), a serialized ``\n``/``\uXXXX``/``\xXX`` escape, a ``%XX``
+# percent-escape, or a short ESC sequence (``ESC 7``, ``ESC ( B``). Without
+# that, a key printed in colour, or sitting in raw JSON text after an escaped
+# newline, came back whole. Fixed-width lookbehinds only
+# (Python ``re``), so the colour sequence is read by its last two characters;
+# the measured cost of that width is beside ``ESCAPE_BOUNDARY`` in the table.
 _KNOWN_KEY_PREFIX_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
+    r"(?=[Acdefghnprstx])"  # every prefix below starts with one of these
+    r"(?:(?<![A-Za-z0-9_])"
+    r"|(?<=[0-9;?\[][A-Za-z])"
+    r"|(?<=\\[A-Za-z])"
+    r"|(?<=\\u[0-9A-Fa-f]{4})"
+    r"|(?<=\\x[0-9A-Fa-f]{2})"
+    r"|(?<=%[0-9A-Fa-f]{2})"
+    r"|(?<=\x1b[0-9A-Za-z])"
+    r"|(?<=\x1b[\x20-\x2f][0-9A-Za-z])"
+    r"|(?<=\\[0-7])|(?<=\\[0-7]{2})|(?<=\\[0-7]{3}))"
+    r"(?:"
     r"gh[pousr]_[A-Za-z0-9]{30,}"  # GitHub PAT / OAuth / user / server / refresh
     r"|github_pat_[A-Za-z0-9_]{30,}"  # GitHub fine-grained PAT
     r"|glpat-[A-Za-z0-9_\-]{15,}"  # GitLab PAT
@@ -685,6 +703,36 @@ def _secret_env_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
+# The rules in the order ``scrub`` runs them, each returning its spans on a text.
+_RULES = (
+    lambda t: [m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(t)],
+    lambda t: [m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _HEADER_PATTERN.finditer(t)],
+    lambda t: [m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(t)],
+    _quoted_key_spans,
+    lambda t: [m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(t)],
+    _secret_env_spans,
+)
+
+
+def _on_touched_lines(rule, text, starts, spans):
+    """Run ``rule`` on each line a placeholder touches, alone, so no span leaves it."""
+    idx = set()
+    for a, b in spans:
+        idx.update(range(bisect_right(starts, a) - 1, bisect_right(starts, b - 1)))
+    out = []
+    for i in sorted(idx):
+        off = starts[i]
+        end = starts[i + 1] - 1 if i + 1 < len(starts) else len(text)
+        line = text[off:end]
+        if line.endswith("\r"):
+            line = line[:-1]
+        out.extend((off + x, off + y) for x, y in rule(line))
+    return out
+
+
 def scrub(text: str) -> str:
     """Redact high-confidence secret shapes from ``text``.
 
@@ -699,17 +747,29 @@ def scrub(text: str) -> str:
         # glued after a key, a quote a header ate). Their spans are recorded, and
         # the "label is: value" spans, found on the text before any rule ran, are
         # joined to them once. So nothing a rule redacts is ever lost.
+        #
+        # An earlier placeholder can also HIDE a later rule's key: a password label
+        # whose value is `abcd/DB_PASSWORD=x;<v>` is claimed up to the `;`, and the
+        # env rule then never sees `DB_PASSWORD=`, so `<v>` stayed (#5777; a
+        # connection URL inside a label's value lost its password the same way).
+        # So once any rule has redacted something, each later rule also runs on the
+        # text before any rule ran, on each line a redaction touches, one line at a
+        # time, and those spans are joined too. Only those lines: three rules
+        # (header, quoted key, env) can match across lines, and on the whole text a
+        # stray bracket or quote in a log message made one run over every later
+        # record main keeps (#5798 round 1: 5,519 of 20,000 generated multi-line
+        # inputs lost a clean line; this pass lost 0). Before the first redaction
+        # the two texts are the same, so the pass, and its line table, are skipped.
         done = _Redactions(text)
-        done.replace(m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(done.text))
-        done.replace(m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _HEADER_PATTERN.finditer(done.text))
-        done.replace(m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(done.text))
-        done.replace(_quoted_key_spans(done.text))
-        done.replace(m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(_secret_env_spans(done.text))
-        return _replaced(text, _merged(done.spans + _label_value_spans(text)))[0]
+        also: list[tuple[int, int]] = []
+        starts: list[int] | None = None
+        for rule in _RULES:
+            if done.spans:
+                if starts is None:
+                    starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+                also.extend(_on_touched_lines(rule, text, starts, done.spans))
+            done.replace(rule(done.text))
+        return _replaced(text, _merged(done.spans + also + _label_value_spans(text)))[0]
     except Exception:  # noqa: BLE001 - never leak raw text on a scrub failure
         return "[scrub-error: content withheld]"
 

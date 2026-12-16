@@ -195,6 +195,7 @@ def _normalize(document: str) -> str:
 #: ``test_every_stored_graphql_document_matches_the_live_query`` names the one to
 #: re-record. Sources: ``base_ref`` is the local ``query`` in
 #: ``git_push_guard._pr_base_sha``; ``codex_signal`` is ``_CODEX_SIGNAL_QUERY``;
+#: ``base_changes`` is ``_BASE_CHANGES_QUERY`` (a review against a retarget);
 #: ``outside_pr`` is ``_OUTSIDE_PR_QUERY``; the two ``review_budget`` documents are
 #: ``review_budget._graphql_query`` of the connections in ``_REVIEW_BUDGET_READS``;
 #: ``delivery_changes`` is ``delivery_marker._CHANGES_Q`` (the delivery row);
@@ -219,11 +220,19 @@ GRAPHQL_DOCUMENTS = {
     "codex_signal": (
         "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
         " $owner, name: $name) { pullRequest(number: $number) { comments(last: 100) {"
-        " totalCount nodes { body author { login __typename } editor { login }"
+        " totalCount nodes { createdAt body author { login __typename } editor { login }"
         " userContentEdits(first: 50) { totalCount nodes { editor { login } deletedAt"
         " } } } } timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT,"
-        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT, BASE_REF_CHANGED_EVENT],"
-        " first: 1) { filteredCount nodes { __typename } } } } }"
+        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount"
+        " nodes { __typename } } baseChanges: timelineItems(itemTypes:"
+        " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
+        " BaseRefChangedEvent { createdAt } } } } } }"
+    ),
+    "base_changes": (
+        "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
+        " $owner, name: $name) { pullRequest(number: $number) { timelineItems(itemTypes:"
+        " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
+        " BaseRefChangedEvent { createdAt } } } } } }"
     ),
     "outside_pr": (
         "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$"
@@ -266,9 +275,10 @@ GRAPHQL_DOCUMENTS = {
         " parents(first: 100) { totalCount nodes { oid } } } } } } } }"
     ),
     "delivery_changes": (
-        "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!,$head:GitObjectID!)"
-        "{repository(owner:$o,name:$r){object(oid:$head){... on Commit{committedDate}}"
-        " pullRequest(number:$pr){lastEditedAt timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
+        "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!)"
+        "{repository(owner:$o,name:$r){"
+        "pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
+        " nodes{editedAt editor{__typename}}} timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
         "RENAMED_TITLE_EVENT],last:100){filteredCount nodes{__typename"
         " ... on BaseRefChangedEvent{createdAt} ... on RenamedTitleEvent{createdAt}}}}"
         " issueOrPullRequest(number:$issue) @include(if:$has){__typename ... on Issue{"
@@ -298,17 +308,17 @@ _GRAPHQL_VARIABLES = {
     "edit_history": {"ids[]": "-f"},
     "base_ref": {"owner": "-f", "name": "-f", "ref": "-f"},
     "blob_oids": {"owner": "-f", "name": "-f", "a": "-f", "b": "-f"},
-    "codex_signal": {"owner": "-F", "name": "-F", "number": "-F"},
+    "codex_signal": {"owner": "-f", "name": "-f", "number": "-F"},
+    "base_changes": {"owner": "-f", "name": "-f", "number": "-F"},
     "outside_pr": {"owner": "-f", "name": "-f", "num": "-F"},
     "review_budget": {"owner": "-f", "name": "-f", "number": "-F"},
     "review_budget_reread": {"owner": "-f", "name": "-f", "number": "-F"},
     "delivery_changes": {
-        "o": "-F",
-        "r": "-F",
+        "o": "-f",
+        "r": "-f",
         "pr": "-F",
         "issue": "-F",
         "has": "-F",
-        "head": "-f",
     },
 }
 
@@ -417,13 +427,10 @@ def _graphql(opts: dict[str, list[str]], state: dict) -> tuple[int, str, str]:
         raise _Unrouted(f"graphql for PR {number}, not {state['pr']}")
     if route == "base_ref" and fields.get("ref") != f"refs/heads/{state['pr_view']['baseRefName']}":
         raise _Unrouted(f"graphql ref {fields.get('ref')!r}")
-    if route == "delivery_changes":
-        # Only the at-head, non-issue read is recorded: the answer is for this head,
-        # and an issue basis would select an issue no fixture holds.
-        if fields.get("head") != state["pr_view"]["headRefOid"]:
-            raise _Unrouted(f"delivery_changes for head {fields.get('head')!r}")
-        if (fields.get("issue"), fields.get("has")) != ("0", "false"):
-            raise _Unrouted(f"delivery_changes for issue {fields.get('issue')!r}")
+    # Only the non-issue delivery read is recorded: an issue basis would select an
+    # issue no fixture holds.
+    if route == "delivery_changes" and (fields.get("issue"), fields.get("has")) != ("0", "false"):
+        raise _Unrouted(f"delivery_changes for issue {fields.get('issue')!r}")
     if route in REVIEW_BUDGET_READS:
         answer = _review_budget_answer(state, REVIEW_BUDGET_READS[route])
         return _answer(answer, _one(opts, "--jq"))
@@ -510,6 +517,10 @@ def _review_budget_answer(state: dict, connections: tuple[str, ...]) -> dict:
     return {"data": {"repository": {"pullRequest": pull}}}
 
 
+#: The one check-run read the guard makes: CodeRabbit's run on a commit.
+_CHECK_RUNS_KEY = re.compile(r"commits/[0-9a-f]{40}/check-runs\?check_name=CodeRabbit&filter=all")
+
+
 def _api(args: list[str], state: dict) -> tuple[int, str, str]:
     pos, opts = _opts(args, {"-X", "-f", "-F", "--jq"})
     _allow_only(opts, {"-X", "-f", "-F", "--jq", "--paginate"})
@@ -550,7 +561,22 @@ def _api(args: list[str], state: dict) -> tuple[int, str, str]:
         # ``pr view`` record states, so a fixture states each one once. Only that exact
         # read: any other selection of this path is a read no record answers.
         view = state["pr_view"]
-        state["api"][key] = {"head": {"sha": view["headRefOid"]}, "body": view["body"]}
+        state["api"][key] = {
+            "head": {"sha": view["headRefOid"]},
+            "body": view["body"],
+        }
+    if (
+        key not in state["api"]
+        and _CHECK_RUNS_KEY.fullmatch(key)
+        and per_page == 100
+        and page == 1
+        and "--jq" not in opts
+        and "--paginate" not in opts
+    ):
+        # The substitute lookup's check-run read (#4927): a recording that states
+        # no check run at the head has none, the honest default. A fixture that
+        # records one answers this exact key instead.
+        state["api"][key] = {"total_count": 0, "check_runs": []}
     if key not in state["api"]:
         raise _Unrouted(f"api {key!r}")
     value = state["api"][key]

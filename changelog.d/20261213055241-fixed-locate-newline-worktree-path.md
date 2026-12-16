@@ -1,0 +1,1 @@
+- The `locate` search now reads `git worktree list --porcelain -z` (NUL-delimited, records split on the double NUL), so a worktree whose path contains a newline is no longer truncated at that newline: it is pruned from `scope="repo"` searches and listed correctly under `scope="worktrees"`. A git older than 2.36, which rejects `-z`, falls back to the plain line format.

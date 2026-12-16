@@ -14,8 +14,8 @@ could be running older code, and restarts it when the census goes missing for
 more than one slot. This module records facts only; the verdict decides what is
 clean. Row schema ``v`` = ``CENSUS_SCHEMA``.
 
-The commit history comes from ``scripts/lib/serving_commit.py``, the reader the
-deploy scripts already trust for "which commit did a process start from": it
+The commit history comes from ``scripts/lib/serving_commit.py`` (read through
+``genesis.observability.head_reflog``), the reader the deploy scripts already trust for "which commit did a process start from": it
 refuses (and the census records why) on a reflog gap, a move in the process's
 start second, a clock that stepped back, or a start older than git's expiry
 cutoff for unreachable entries.
@@ -39,17 +39,16 @@ file itself and says ``telemetry_disabled`` once the switch is set there.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import logging
 import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING
 
 from genesis.memory import graph_census_proof as proof
 from genesis.memory import graph_telemetry as telemetry
+from genesis.observability import head_reflog
 
 if TYPE_CHECKING:  # pragma: no cover
     import aiosqlite
@@ -62,8 +61,6 @@ CENSUS_EVENT_TYPE = "graph_traverse_census"
 CENSUS_SCHEMA = 3
 #: The module a memory server must have imported for its traversals to be recorded.
 TELEMETRY_MODULE = "src/genesis/memory/graph_telemetry.py"
-#: git's default for gc.reflogExpireUnreachable when the setting is unset.
-_DEFAULT_UNREACHABLE_EXPIRY_S = 30 * 86400
 #: How far ``btime`` may disagree with the boot time CLOCK_BOOTTIME implies.
 _BOOT_TOLERANCE_S = 2.0
 _PROC = Path("/proc")
@@ -307,51 +304,6 @@ def has_telemetry(repo: Path, sha: str, cache: dict[str, bool | None]) -> bool |
     return cache[sha]
 
 
-def _load_serving_commit() -> ModuleType | None:
-    """``scripts/lib/serving_commit.py`` from the tree this code runs from (the
-    deploy scripts run the same file; stdlib only). ``None`` if it cannot be
-    loaded, which leaves every memory server without a verdict."""
-    from genesis.env import repo_root
-
-    path = repo_root() / "scripts" / "lib" / "serving_commit.py"
-    try:
-        spec = importlib.util.spec_from_file_location("genesis._serving_commit", path)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    except Exception:
-        logger.warning("serving_commit reader not loadable at %s", path, exc_info=True)
-        return None
-
-
-def _expiry_cutoff(repo: Path) -> int | None:
-    """Unix seconds before which git may have expired unreachable reflog entries
-    (as ``scripts/lib/deploy_status.sh`` computes it); ``None`` if unreadable."""
-    rc, out = _git(repo, "config", "--type=expiry-date", "gc.reflogExpireUnreachable")
-    if rc == 0:
-        try:
-            return int(out.strip())
-        except ValueError:
-            return None
-    if rc == 1:  # unset: git's 30-day default
-        return int(time.time()) - _DEFAULT_UNREACHABLE_EXPIRY_S
-    return None
-
-
-def _read_reflog(repo: Path) -> str | None:
-    rc, git_dir = _git(repo, "rev-parse", "--absolute-git-dir")
-    if rc != 0:
-        return None
-    try:
-        return (Path(git_dir.strip()) / "logs" / "HEAD").read_text(
-            encoding="utf-8", errors="replace"
-        )
-    except OSError:
-        return None
-
-
 def host_source_reasons(main_root: Path) -> list[str]:
     """``[]`` when every genesis module THIS process has loaded came from
     ``main_root``'s src: observed directly, so no interpreter rule is needed
@@ -421,10 +373,8 @@ def build_census(
         complete = False
         reasons.append("head_unreadable")
 
-    reader = _load_serving_commit()
-    reflog = _read_reflog(repo)
-    cutoff = _expiry_cutoff(repo)
-    history_ok = reader is not None and reflog is not None and cutoff is not None and bool(head)
+    log = head_reflog.read(repo)
+    history_ok = log is not None and bool(head)
     if not history_ok:
         complete = False
         reasons.append("reflog_unreadable")
@@ -436,8 +386,8 @@ def build_census(
         try:
             # Floor the start: a start inside a move's second then lands on
             # that second, which the reader refuses rather than guesses.
-            held = reader._since_boot(reflog, int(start), head, cutoff)
-        except reader._Unknown as exc:
+            held = log.held_since(int(start), head)
+        except head_reflog.ReflogUnknown as exc:
             return None, None, str(exc)
         if not held:
             return held, None, None
@@ -534,10 +484,8 @@ def build_census(
     head_history: bool | None = None
     if history_ok:
         try:
-            window = _window_held(
-                reader, reflog, time.time() - HISTORY_LOOKBACK_S, head, cutoff
-            )
-        except reader._Unknown:
+            window = _window_held(log, time.time() - HISTORY_LOOKBACK_S, head)
+        except head_reflog.ReflogUnknown:
             reasons.append("history_unreadable")
         else:
             results = [has_telemetry(repo, sha, cache) for sha in window]
@@ -555,19 +503,19 @@ def build_census(
     }
 
 
-def _window_held(reader, reflog: str, since: float, head: str, cutoff: int) -> list[str]:
+def _window_held(log: head_reflog.HeadReflog, since: float, head: str) -> list[str]:
     """Every commit HEAD held after ``since``. Read from the moves themselves,
     not via a "boot" lookup, so a reflog that is empty or starts inside the
     window (no move to anchor on) still answers: no move since ``since`` means
-    HEAD held only HEAD. Raises ``reader._Unknown`` on a gap, a clock that went
+    HEAD held only HEAD. Raises ``ReflogUnknown`` on a gap, a clock that went
     backwards, or a reflog that does not end at HEAD, and when the window
-    starts before ``cutoff`` (git may have expired a detour there in a pair,
-    leaving no gap)."""
-    if since < cutoff:
-        raise reader._Unknown("the window starts before git's reflog expiry cutoff")
-    moves = reader._moves(reflog)
+    starts before the log's expiry cutoff (git may have expired a detour there
+    in a pair, leaving no gap)."""
+    if since < log.expiry:
+        raise head_reflog.ReflogUnknown("the window starts before git's reflog expiry cutoff")
+    moves = log.moves()
     if moves and moves[-1][1] != head:
-        raise reader._Unknown("the reflog does not end at HEAD")
+        raise head_reflog.ReflogUnknown("the reflog does not end at HEAD")
     # Reflog times are whole seconds, so a move in the second the window starts
     # in may be after `since`: count it rather than miss a detour there.
     edge = int(since)
@@ -575,10 +523,10 @@ def _window_held(reader, reflog: str, since: float, head: str, cutoff: int) -> l
     if first is None:
         return [head]
     if any(when < edge for _, _, when in moves[first:]):
-        raise reader._Unknown("reflog times go backwards inside the window")
+        raise head_reflog.ReflogUnknown("reflog times go backwards inside the window")
     for i in range(first + 1, len(moves)):
         if moves[i][0] != moves[i - 1][1]:
-            raise reader._Unknown("the reflog has a gap inside the window")
+            raise head_reflog.ReflogUnknown("the reflog has a gap inside the window")
     held = [moves[first][0]] + [new for _, new, _ in moves[first:]]
     return [sha for sha in held if sha.strip("0")]  # 000… is "no commit" (a clone)
 

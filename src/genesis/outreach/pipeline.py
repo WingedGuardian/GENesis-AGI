@@ -955,6 +955,18 @@ class OutreachPipeline:
             # blind (it requires a delivered_at row), so the retry cannot be
             # suppressed. A delivered message with no history row is an ERROR
             # to log loudly, never an exception to surface.
+            #
+            # The history row and its delivered_at are written in ONE insert
+            # (issue #4144): delivery is already confirmed here, so the row
+            # and timestamp commit together or not at all. The old
+            # create-then-record_delivery pair committed twice, and a stop
+            # between them left a committed success row with NULL
+            # delivered_at that delivered_topic_exists cannot recognize.
+            # What one write cannot close: a stop after the external send
+            # but BEFORE this commit leaves no row at all (the error path
+            # below logs that boundary loud). No transaction makes an
+            # external send exactly-once; this only removes the
+            # missing-timestamp state of an already-recorded success.
             try:
                 await outreach_crud.create(
                     self._db,
@@ -970,8 +982,8 @@ class OutreachPipeline:
                     labeled_surplus=1 if request.labeled_surplus else 0,
                     delivery_id=str(delivery_id),
                     content_hash=content_hash(request.context),
+                    delivered_at=now,
                 )
-                await outreach_crud.record_delivery(self._db, outreach_id, delivered_at=now)
             except Exception:  # noqa: BLE001 - post-send; a raise here resends a delivered message
                 logger.error(
                     "Outreach %s: history write failed AFTER delivery - dedup is blind to this send",

@@ -164,6 +164,39 @@ unattended slot, a hook that asks for approval waits forever: rephrase so it
 does not ask, and if it asks anyway, end the run and report the command rather
 than leaving it waiting.
 
+## Rules at every step
+
+These hold at every step of the work, under Claude Code or Codex, not only while their section is in view. After a compaction this list may be all that is left of this skill. Each line quotes its rule word for word from the section it names, which stays authoritative; a CI test keeps the quotes in sync.
+
+- "**Only the owner starts a validator.** A validating session starts only when the owner types its start command in a terminal." (see "Rules for every validator")
+- "**Hold every closing verdict.** A closed record is permanent. MEASURED 2026-11-08, 9 of 9 documents the earlier writer accepted were incomplete. The writer now requires an independent completeness receipt (#4180). Route the concerns and send any derived closing verdict (`pass-mechanical` or `pass-with-measured-gaps`) for independent review, including a verdict printed with a preview refusal. Record open verdicts as usual and save a closing document as `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json` instead." (see "Rules for every validator")
+- "**Lifting the hold, batch by batch.** The completeness receipt is the review a held document waits for; releasing it stays the owner's call, one batch at a time." (see "Rules for every validator")
+- "For EACH row: persist valid measurement evidence immediately, classify every concern, file/reuse its safely redacted public issue (private only for the concrete disclosure harm in CLAUDE.md), read the task back, and add structured `tracking`." (see "Tracking is a separate")
+- "**Honor a user pause immediately:** stop selecting new work, preserve the current measurement, run a selected-row `checkpoint --pause`, and report outstanding targets/receipts. Incomplete routing is not permission to refuse a pause." (see "Tracking is a separate")
+- "**Merged is not deployed.** Confirm the box you are testing has actually pulled and deployed the merge — from the running version, the installed artifact, or the logs — before forming any verdict." (see "Before you judge anything")
+- "Establish it by **content** (the change is present in the deployed artifact) or by **BEHAVIOUR** (the live thing was observed doing it), and check `baseRefName` before reading anything about DEPLOYMENT into `mergeCommit`." (see "Before you judge anything")
+- "Ancestry is a fast positive path and never a negative verdict. Report which copy of the code you actually exercised. A verdict that does not say is not a verdict." (see "Before you judge anything")
+- "**Never merge.** That is the closing session's job and the user's approval." (see "Hard limits")
+- "**Never write to the stores UNDER TEST**, and never run a migration against a live database." (see "Hard limits")
+- "**An E2E is a TEST, not an operation.** Apart from your own ledger (above), it does not write real data: no live database rows, no real config, no messages sent, nothing pushed or delivered to another install." (see "Hard limits")
+- "A write to real data is acceptable only when nothing else can establish the claim, and then:" (see "Hard limits")
+- "**Deliberate it first.** Name exactly what will be written, where, and why no test double reaches the claim, and get the user's yes for that write." (see "Hard limits")
+- "For every claim you verify, run the arm that must come out the OTHER way." (see "Negative controls are not optional")
+- "Every claim needs at least one probe or code-path read that the shipped tests do not already perform: the other branch of a two-sided rule, the other call sites of a changed message, the path the test fixture skips." (see "Negative controls are not optional")
+- "**List every claim the PR makes, one entry each:** every behaviour its body promises, its `E2E:` line, and each behaviour the merged diff changes (behaviours, not files)." (see "Evidence: what the record")
+- "An INFERRED claim is one you composed from two measured facts — label it, never promote it." (see "Evidence: what the record")
+- "If you ever find a document the tool will not accept at all, that is a defect in the tool — file it; do not edit the evidence to fit." (see "Evidence: what the record")
+- "*"I did not get to it" is never CANNOT-VERIFY.* Ask: **could I have done this with the access and the time I actually had?** If yes, it is NOT-YET-DONE — do it, or record each step as a `not_yet_done` gap with its `command`, which derives `not-yet-done`: the row stays open with the command at the head of its note, where the next validator starts." (see "FILE AN ISSUE")
+- "**A FAIL-intent never triggers an automatic rollback** (standing ruling). It goes to the user as a conversation." (see "The five verdicts")
+- "Never open, list or quote the holdout directory (`$GENESIS_HOME/holdout/`, `~/.genesis/holdout/` by default) yourself, and never ask what a scenario checks beyond its printed `Protects` line: reading it spoils it." (see "The holdout check")
+- "For every row, run `.venv/bin/python scripts/holdout_runner.py --pr <N>` from the main checkout." (see "The holdout check")
+- "**Keep evidence where it survives an open row.** Evidence documents, scratch databases and copies for a row that is still open go under `~/.genesis/output/` (a `prv-<N>/` folder beside the `prv-<N>.json` document), never under `~/tmp`." (see "Hard limits")
+- "**Do not collide with a deploy.** Never restart services or run an E2E while another session might be deploying." (see "Hard limits")
+- "**Never, in standing mode:** close a record, deploy, merge, push, or edit a tracked file." (see "Standing mode")
+- "**Never deploy, change a service, push, merge or fix code.**" (see "Running under Codex")
+- "`scripts/update.sh` must be **DETACHED FROM THE SESSION ENTIRELY** — not foregrounded, and not backgrounded." (see "Deploys: detach")
+- "**A delegated check gets your own check before it closes a row.** When a subagent or another session wrote the evidence document, re-derive at least one load-bearing claim yourself from ground truth before the real close." (see "Hard limits")
+
 ## Running under Codex
 
 This section applies to the separately qualified interactive Codex validator.
@@ -240,8 +273,9 @@ client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
 attribution and makes the source `source:validation`. Every new issue also passes
 `--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
-`area:tooling` for hooks, gates, CI and review machinery). Use `needs-genesis-instance` when acceptance
-requires a running install. Read back the exact public body, issue URL, kind,
+`area:tooling` for hooks, gates, CI and review machinery). A defect
+whose acceptance requires a running install takes `--difficulty needs-genesis-instance`;
+a gap, hardening or tracking finding gets `maintainers-only` by default. Read back the exact public body, issue URL, kind,
 area, source, priority and difficulty labels alongside the tracking receipt.
 Public-by-default applies to security-related and install-local
 findings too. Redact sensitive supporting evidence; keep the whole task private
@@ -442,7 +476,10 @@ loop's end.
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
    `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
-   --validation-client claude-code` with `--kind`, `--area` and `--priority`
+   --validation-client claude-code` with `--kind`, `--area` and `--priority`, and
+   `--difficulty` on a defect (`needs-genesis-instance` when it needs a running
+   install, otherwise an invitation such as `help wanted`; a gap, hardening or
+   tracking finding defaults to `maintainers-only`)
    (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and

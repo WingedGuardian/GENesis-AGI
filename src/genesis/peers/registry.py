@@ -33,6 +33,28 @@ def identifier(value: str) -> str:
     return value
 
 
+def a2a_url(value: str) -> str:
+    """An https A2A base URL ending in /v1/agent/a2a: this install's or a remote's."""
+    if not isinstance(value, str):
+        raise ValueError("invalid owner-configured peer service URL")
+    parsed = urlsplit(value)
+    if (
+        not value.isascii()
+        or len(value) > 2048
+        or parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+        or parsed.query
+        or parsed.fragment
+        or parsed.path != "/v1/agent/a2a"
+        or any(ord(c) < 33 or ord(c) > 126 for c in value)
+    ):
+        raise ValueError("invalid owner-configured peer service URL")
+    return value
+
+
 def capability(value: str) -> str:
     if not isinstance(value, str) or (
         value not in CAPABILITIES and not re.fullmatch(r"resource:[a-f0-9]{32}", value)
@@ -95,23 +117,7 @@ class PeerRegistry:
         ):
             raise ValueError("invalid peer realm")
         if service_url is not None:
-            if not isinstance(service_url, str):
-                raise ValueError("invalid owner-configured peer service URL")
-            parsed = urlsplit(service_url)
-            if (
-                not service_url.isascii()
-                or len(service_url) > 2048
-                or parsed.scheme != "https"
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.port not in (None, 443)
-                or parsed.query
-                or parsed.fragment
-                or parsed.path != "/v1/agent/a2a"
-                or any(ord(c) < 33 or ord(c) > 126 for c in service_url)
-            ):
-                raise ValueError("invalid owner-configured peer service URL")
+            service_url = a2a_url(service_url)
         if mode != "disabled" and not service_url:
             raise ValueError("enabled peers require an owner-configured service URL")
         async with self.transaction() as db:

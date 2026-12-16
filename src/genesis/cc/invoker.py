@@ -231,10 +231,14 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
     MEASURED 2026-09-08: the unit declared ``-500`` while the live process ran at
     ``100``, because a user manager cannot lower oom_score_adj below the inherited
     ``oom_score_adj_min`` of 0 without CAP_SYS_RESOURCE — the write fails silently.
-    The unit now declares an achievable ``100``. Only the direction this function
-    uses is actually available to us: RAISING needs no privilege, LOWERING is
-    always refused, so every rung of the kill order has to be built by pushing
-    sacrificial processes UP rather than protecting important ones DOWN.
+    The unit now declares an achievable ``100``. RAISING needs no privilege.
+    LOWERING is allowed down to the inherited ``oom_score_adj_min`` and is
+    refused only below that floor without CAP_SYS_RESOURCE (measured on an
+    owned CapEff-zero child on Linux 6.8: 0 -> 500 -> 100 -> 0 accepted, then
+    -1 refused with EACCES and the value left unchanged). What an unprivileged
+    manager cannot do is protect a process DOWN below its inherited floor, so
+    every rung of the kill order below that floor has to be built by pushing
+    sacrificial processes UP.
     """
     try:
         Path(f"/proc/{pid}/oom_score_adj").write_text(str(score))
@@ -4311,7 +4315,7 @@ class CCInvoker:
             model_requested=str(invocation.model),
             via_proxy=bool(invocation.anthropic_base_url),
             bg_truncated=bg_truncated,
-            tools_used=tuple(tools_seen),
+            tools_used=None if oversized_dropped else tuple(tools_seen),
             stream_lines_dropped=oversized_dropped,
         )
         if bg_truncated:

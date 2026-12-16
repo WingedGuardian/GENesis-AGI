@@ -3,9 +3,11 @@
 
 The commit gate's marker proves a session wrote an evidence file, not that anyone
 else read the change (``review_state.py``: "NOT tamper-proof"). This reads what Claude
-Code itself records instead: the session's subagent transcripts. A PR opens when a
-reviewer subagent of this session finished a run tied to this branch, or when the
-owner said yes in chat and the session added ``# pr-review-waived``.
+Code itself records instead: the session's subagent transcripts, and for a run whose
+final line carries no stop reason, the completion notice Claude Code writes into the
+session's own transcript (#4921, ``_run_ended``). A PR opens when a reviewer subagent of
+this session finished a run tied to this branch, or when the owner said yes in chat and
+the session added ``# pr-review-waived``.
 
 GUARD AXIOMS
   VERDICT: block, with a logged override. An owner ruling, not a measured harm: the
@@ -136,6 +138,7 @@ the other-branch half off, so only a worktree path unties. Another worktree's ba
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -209,8 +212,15 @@ except Exception:  # noqa: BLE001 — the note is cosmetic; a failed import must
 
 SIGIL = "pr-review-waived"
 #: The owner's yes to a departure a spec-named reviewer graded material (build-session,
-#: "Building from a spec"). Refused in a dispatched session; logged.
+#: "Building from a spec"). Refused when no owner is present (a dispatched
+#: session or a detached builder: ``guard._owner_absent``); logged.
 DEPARTURE_SIGIL = "departure-approved"
+#: The decision each sigil records, in words. A refusal's REMEDY names this, never the
+#: sigil's syntax (the merge gate's ``_OWNER_DECISIONS`` says why); build-session gives
+#: the syntax beside each label. A refusal of a sigil the command carried still names it.
+_OWNER_DECISIONS = {SIGIL: "PR-review waiver", DEPARTURE_SIGIL: "spec-departure approval"}
+#: Who is refused a sigil, in the refusals' words (``guard._owner_absent``).
+_NO_OWNER = "no owner is present in this session (a dispatched session or a detached builder)"
 _ARCHITECT = "genesis-architect"
 #: A run's verdict line, after an optional leading and trailing `**` is removed.
 _VERDICT = re.compile(r"spec check:\s*(clean|contradicts|not given)(?:\s+(\S+))?", re.IGNORECASE)
@@ -427,11 +437,198 @@ def _finished(message: dict | None) -> bool:
 
     Not "the last line is text": a running reviewer's lines are often text-only, and one
     stopped by a usage limit ends in text on a synthetic model line (both measured over
-    1,183 reviewer transcripts).
+    1,183 reviewer transcripts). A finished run's final line can also carry
+    ``stop_reason: null`` (82 of 1,330 runs, 12 sessions, CC 2.1.299, 2026-12-15, #4921);
+    `_run_ended` settles those from the parent's completion notice.
     """
     if message is None:
         return False
     return message.get("stop_reason") == "end_turn" and message.get("model") != "<synthetic>"
+
+
+#: How far back through the parent transcript a completion notice is looked for. A
+#: finished run's notice is written seconds after its last record (measured 0.05 to 11 s,
+#: one install, 2026-12-15), so a recent reviewer's sits in the tail; parents reach
+#: hundreds of MB, and 64 MB of the largest measured covered days of session. Past this
+#: the run reads as unfinished: one more review, never a wrong pass.
+_NOTICE_SCAN_MAX = 64 * 1024 * 1024
+_NOTICE_CHUNK = 4 * 1024 * 1024
+#: Records within a file are not written in time order: an ``attachment`` or ``user`` record
+#: can land up to about 20 minutes after newer ones (85 of 18,449 stamped lines more than
+#: 60 s out of order, the worst 19.5 min, one 46 MB transcript, 2026-12-16). So the scan
+#: stops only once it is this far before the oldest cutoff asked; an early stop would
+#: refuse a finished run again.
+_NOTICE_SLACK_S = 3600.0
+_NOTICE_HEAD = re.compile(r"<task-notification>\n<task-id>([A-Za-z0-9_-]+)</task-id>\n")
+_NOTICE_STATUS = re.compile(r"<status>([a-z_]+)</status>")
+#: A record's own ``timestamp`` key, read without parsing the line. Claude Code writes
+#: compact JSON; the optional spaces are for hand-written records. A string value holding
+#: the same text is escaped (``\"timestamp\"``), so it does not match; a nested key may,
+#: and at worst ends the scan early: unfinished, never a wrong pass.
+_STAMP = re.compile(rb'"timestamp"\s*:\s*"([0-9T:.\-]+Z)"')
+
+
+def _when(value: object) -> datetime.datetime | None:
+    """A record's ``timestamp`` as an aware datetime, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None  # naive and aware never compare
+
+
+class _NoticeScan:
+    """The parent transcript's completion notices, read backwards on demand (#4921).
+
+    Only a record the harness writes counts: ``type == "queue-operation"`` with
+    ``operation == "enqueue"``, its ``content`` starting with the notice header. The same
+    text quoted in an assistant record, a tool result or another run's ``<result>`` is
+    none of these. ``remove`` records repeat the text up to hours later and never count.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.found: dict[str, tuple[datetime.datetime, str]] = {}  # newest per id
+        self.oldest: datetime.datetime | None = None
+        self.done = False
+        self.end: int | None = None  # bytes not yet read lie before this offset
+        self.scanned = 0
+        self.carry = b""
+
+    def notice(
+        self, agent_id: str, cutoff: datetime.datetime
+    ) -> tuple[datetime.datetime, str] | None:
+        """The newest notice for ``agent_id`` if the scan reaches it before ``cutoff``."""
+        slack = datetime.timedelta(seconds=_NOTICE_SLACK_S)
+        while agent_id not in self.found and not self.done:
+            if self.oldest is not None and self.oldest < cutoff - slack:
+                break  # everything newer than the cutoff has been read
+            self._step()
+        return self.found.get(agent_id)
+
+    def _step(self) -> None:
+        _time_left()
+        _require_regular(self.path)
+        if self.end is None:
+            self.end = self.path.stat().st_size
+        if self.end <= 0 or self.scanned >= _NOTICE_SCAN_MAX:
+            self.done = True
+            return
+        start = max(0, self.end - _NOTICE_CHUNK)
+        self.scanned += self.end - start
+        with open(self.path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(self.end - start) + self.carry
+        lines = chunk.split(b"\n")
+        self.carry = lines.pop(0) if start > 0 else b""  # the cut landed mid-line
+        self.end = start
+        if start == 0:
+            self.done = True
+        for raw in reversed(lines):
+            stamp = _STAMP.search(raw)
+            when = _when(stamp.group(1).decode()) if stamp else None
+            if when is not None and (self.oldest is None or when < self.oldest):
+                self.oldest = when
+            if b"task-notification" not in raw or b'"queue-operation"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(line, dict):
+                continue
+            if line.get("type") != "queue-operation" or line.get("operation") != "enqueue":
+                continue
+            content = line.get("content")
+            head = _NOTICE_HEAD.match(content) if isinstance(content, str) else None
+            at = _when(line.get("timestamp"))
+            if head is None or at is None:
+                continue
+            before = re.split(r"<summary>|<result>", content, maxsplit=1)[0]
+            status = _NOTICE_STATUS.search(before)
+            known = self.found.get(head.group(1))
+            if status and (known is None or at > known[0]):
+                self.found[head.group(1)] = (at, status.group(1))
+
+
+_NOTICE_SCANS: dict[str, _NoticeScan] = {}
+
+
+#: The one record type Claude Code writes with no ``timestamp`` key: the first line of a
+#: forked run, pointing at its parent's context (MEASURED 2026-12-16: 30 of 1,028,207
+#: subagent record lines had none, all this type, each at line 0; none was unreadable,
+#: naive or unparseable).
+_UNTIMED_TYPE = "fork-context-ref"
+
+
+def _newest_record(path: Path) -> datetime.datetime | None:
+    """The latest ``timestamp`` among the run's tail records, of any type: a resume writes
+    a user record before any new assistant record, and it must count.
+
+    None when any tail record's time cannot be read: a line that does not parse (one
+    still being written belongs to a run that has not finished), or a missing, unreadable
+    or naive stamp on any record but an untimed ``fork-context-ref``. Skipping such a
+    record could leave the cutoff before it, and let an older notice count."""
+    _require_regular(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        f.seek(max(0, size - _TAIL_MAX))
+        chunk = f.read()
+    lines = chunk.split(b"\n")
+    if size > _TAIL_MAX:
+        lines = lines[1:]
+    newest = None
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(record, dict):
+            return None
+        when = _when(record.get("timestamp"))
+        if when is None:
+            if record.get("type") == _UNTIMED_TYPE and "timestamp" not in record:
+                continue
+            return None
+        if newest is None or when > newest:
+            newest = when
+    return newest
+
+
+def _run_ended(transcript: Path, message: dict | None, parent: str | None) -> bool:
+    """Whether the run at ``transcript`` finished (#4921).
+
+    `_finished` first. A final line whose ``stop_reason`` KEY is present with value null
+    and whose model is real then counts only when the parent transcript holds the
+    harness's completion notice for this run with status ``completed``, written at or
+    after the run's newest record. No notice, failed/killed/stopped, an older notice (a
+    resumed run, running again), a missing timestamp, or a scan that ran out reads as
+    unfinished, as before. A renamed key is left to the format tripwire.
+    """
+    if _finished(message):
+        return True
+    if not isinstance(message, dict) or "stop_reason" not in message:
+        return False
+    if message["stop_reason"] is not None or message.get("model") in (None, "<synthetic>"):
+        return False
+    if not parent or not transcript.name.startswith("agent-"):
+        return False
+    agent_id = transcript.name[len("agent-") : -len(".jsonl")]
+    cutoff = _newest_record(transcript)
+    if cutoff is None:
+        return False
+    scan = _NOTICE_SCANS.get(parent)
+    if scan is None:
+        scan = _NOTICE_SCANS[parent] = _NoticeScan(Path(parent))
+    try:
+        notice = scan.notice(agent_id, cutoff)
+    except (OSError, ArithmeticError):  # an out-of-range stamp: unread, not finished
+        return False
+    return notice is not None and notice[1] == "completed" and notice[0] >= cutoff
 
 
 def _is_reviewer(agent_type: str, prompt: str) -> bool:
@@ -507,7 +704,7 @@ def has_reviewer_evidence(
             if message is not None:
                 ended += 1
                 keyed += "stop_reason" in message
-            if _finished(message):
+            if _run_ended(transcript, message, transcript_path):
                 return True
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # one unreadable record is not evidence either way; the rest still count
@@ -664,7 +861,7 @@ def spec_check_state(
                 continue
             clears = clears or not tied_only  # the fallback reads every run, unchanged
             message = _final_message(transcript)
-            if not _finished(message):
+            if not _run_ended(transcript, message, transcript_path):
                 continue
             words = _prompt_words(prompt)
             try:
@@ -1319,49 +1516,80 @@ def _spec_verdict(
     return SpecVerdict(None, lines, held=held_names) if contradicted or held else None
 
 
+def _owner_route(sigil: str) -> str:
+    """The owner's decision *sigil* records, named in words with where its syntax lives."""
+    return f"the owner's {_OWNER_DECISIONS[sigil]} (build-session skill; logged)"
+
+
 def _departure_refusal(
-    head: str, lines: list[str], checkout: str | None = None, held: tuple[str, ...] = ()
+    head: str,
+    lines: list[str],
+    checkout: str | None = None,
+    held: tuple[str, ...] = (),
+    *,
+    owner_absent: bool,
 ) -> str:
+    """A CONTRADICTS refusal. With the owner present it names the owner's
+    spec-departure approval as the way through; with none present (``owner_absent``,
+    the session cannot get that yes) only the routes the session can take itself."""
     listed = "\n".join(lines) if lines else "(the run graded a contradiction material)"
     first = (
         f"BLOCKED: the spec-named review of '{head}' ends `Spec check: CONTRADICTS`, so its PR "
         f"does not open without the owner's yes. The material lines:\n{listed}\n"
     )
-    sigil = (
-        f"append `# {DEPARTURE_SIGIL}` to the create command (logged). A dispatched session "
-        "cannot use it."
-    )
     if checkout == _NO_CHECKOUT and not _branch_is_distinctive(head):
         # AM-1: no review replaces a CONTRADICTS here (AM-23 needs this branch or worktree
         # named, and neither can be), so the owner's yes is the only way through.
+        if owner_absent:
+            return (
+                f"{first}No review can clear it for this branch, and {_NO_OWNER} to "
+                "approve the departure: stop and report the material lines."
+            )
         return (
             f'{first}Ask the owner about each line as build-session\'s "Building from a spec" '
-            "says. No review can clear it for this branch, so on the owner's yes to the "
-            f"question prompt, {sigil}"
+            "says. No review can clear it for this branch, so the only way through is, on "
+            f"the owner's yes to the question prompt, {_owner_route(DEPARTURE_SIGIL)}."
         )
     specs = f" ({', '.join(held)})" if held else ""
     again = (
         f"run `genesis-architect` again with the spec{specs} named and this branch's name or "
         f"worktree path in its prompt (only such a run clears it).{_name_this(head, checkout)}"
     )
+    if owner_absent:
+        return (
+            f"{first}{_NO_OWNER.capitalize()} to approve the departure, so fix "
+            f"it and {again} Otherwise stop and report the material lines."
+        )
     return (
         f'{first}Ask the owner about each line as build-session\'s "Building from a spec" says, '
         f"record each answer, and {again} Or, when the owner has answered the question prompt "
-        f"with a yes, {sigil}"
+        f"with a yes, use {_owner_route(DEPARTURE_SIGIL)}."
     )
 
 
-def _unverified_refusal(head: str, lines: list[str]) -> str:
-    return (
+def _unverified_refusal(head: str, lines: list[str], *, owner_absent: bool) -> str:
+    """The spec check could not be read in time. With the owner present the way
+    through is both decisions (no review was verified either); with none present,
+    a retry."""
+    first = (
         f"BLOCKED: could not verify the spec check for '{head}': the session's review records "
-        "could not be read within the hook's time budget. `# pr-review-waived` alone does not "
-        "clear this. Retry; or, on the owner's yes to a question prompt, append "
-        f"`# {SIGIL} {DEPARTURE_SIGIL}` (both: no review could be verified either; logged). A "
-        "dispatched session cannot use it."
+        "could not be read within the hook's time budget."
+    )
+    if owner_absent:
+        return f"{first} Retry: {_NO_OWNER} to approve opening it unverified."
+    return (
+        f"{first} A review waiver alone does not clear this. Retry; or, on the owner's yes "
+        f"to a question prompt, use both the owner's {_OWNER_DECISIONS[SIGIL]} and their "
+        f"{_OWNER_DECISIONS[DEPARTURE_SIGIL]} (no review could be verified either; "
+        "build-session skill; logged)."
     )
 
 
-def _refusal(head: str, reason: str | None, checkout: str | None = None) -> str:
+def _refusal(
+    head: str, reason: str | None, checkout: str | None = None, *, owner_absent: bool
+) -> str:
+    """No review found, or none could be verified. With the owner present the
+    remedy names the owner's PR-review waiver; with none present, only a review."""
     if reason:
         first = f"BLOCKED: could not verify a review of '{head}' before opening its PR: {reason}"
     else:
@@ -1375,10 +1603,15 @@ def _refusal(head: str, reason: str | None, checkout: str | None = None) -> str:
             "does not count. If this command only writes text that mentions a create, use the "
             "Write tool: a heredoc body reads as commands here."
         )
+    if owner_absent:
+        # With a reason, the check itself could not judge (``_judge`` raised; the reason
+        # carries its own remedy, usually a command-shape fix): retrying is the route.
+        route = "retry" if reason else "run a reviewer agent, then retry"
+        return f"{first}\n{_NO_OWNER.capitalize()}: {route}."
     return (
         f"{first}\n"
-        f"If the owner approves opening it unreviewed, ask in chat; on their yes append "
-        f"`# {SIGIL}` to the create command (logged). A dispatched session cannot use it."
+        "If the owner approves opening it unreviewed, ask in chat; on their yes, use "
+        f"{_owner_route(SIGIL)}."
     )
 
 
@@ -1526,6 +1759,7 @@ def main() -> int:
     global _deadline
     _deadline = time.monotonic() + _BUDGET_S
     _lists.clear()
+    _NOTICE_SCANS.clear()
     payload = read_payload()
     cmd = field(payload, "command")
     if discarded_write is not None:
@@ -1578,31 +1812,44 @@ def main() -> int:
             and spec.unverified
             and not has_trailing_override(seg.raw, DEPARTURE_SIGIL)
         ):
-            return refuse(_unverified_refusal(head, spec.contradicts))  # AM-25, before the waiver
+            return refuse(  # AM-25, before the waiver
+                _unverified_refusal(head, spec.contradicts, owner_absent=guard._owner_absent())
+            )
         if needed:
             if not has_trailing_override(seg.raw, SIGIL):
-                return refuse(_refusal(head, reason, checkout))
-            if guard._is_dispatched():
+                return refuse(_refusal(head, reason, checkout, owner_absent=guard._owner_absent()))
+            if guard._owner_absent():
                 return refuse(
-                    f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and a dispatched "
-                    "session has nobody present to give it. Run a reviewer agent instead."
+                    f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and no owner is "
+                    "present in this session (a dispatched session or a detached builder) "
+                    "to give it. Run a reviewer agent instead."
                 )
             waived.append((head, _head_sha(guard, cmd, payload, seg)))
         if spec is not None:  # CONTRADICTS, or unverified: the owner's yes, or another review
             if not has_trailing_override(seg.raw, DEPARTURE_SIGIL):
-                return refuse(_departure_refusal(head, spec.contradicts, checkout, spec.held))
-            if guard._is_dispatched():
+                return refuse(
+                    _departure_refusal(
+                        head,
+                        spec.contradicts,
+                        checkout,
+                        spec.held,
+                        owner_absent=guard._owner_absent(),
+                    )
+                )
+            if guard._owner_absent():
                 return refuse(
                     f"BLOCKED: `# {DEPARTURE_SIGIL}` records the owner's answer to a question "
-                    "prompt, and a dispatched session has nobody present to give it."
+                    "prompt, and no owner is present in this session (a dispatched session "
+                    "or a detached builder) to give it."
                 )
             departed.append((head, _head_sha(guard, cmd, payload, seg), spec.unverified))
     # Logged only now: a later create in the same command can still refuse the whole of it.
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
     for _head, sha in waived:
-        guard._note_override(SIGIL, waived="pr-open-review", head=sha)
+        guard._note_override(SIGIL, waived="pr-open-review", head=sha, session_id=session_id)
     for _head, sha, unverified in departed:
         label = "spec-unverified" if unverified else "spec-departure"  # AM-27
-        guard._note_override(DEPARTURE_SIGIL, waived=label, head=sha)
+        guard._note_override(DEPARTURE_SIGIL, waived=label, head=sha, session_id=session_id)
     if waived or departed:
         guard._flush_overrides("allowed")
     notes = []

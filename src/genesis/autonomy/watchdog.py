@@ -138,6 +138,7 @@ class WatchdogChecker:
         self._remediation_registry = remediation_registry
         self._outreach_fn = outreach_fn
         self._target_service = self._detect_target_service()
+        self._last_active_state: str | None = None
 
     @property
     def target_service(self) -> str:
@@ -670,12 +671,15 @@ class WatchdogChecker:
 
     def _is_bridge_active(self) -> bool | None:
         """Check if the target Genesis service is active. Returns None if unknown."""
+        self._last_active_state = None
         try:
             result = subprocess.run(
                 ["systemctl", "--user", "is-active", self._target_service],
                 capture_output=True, text=True, timeout=5, env=systemctl_env(),
             )
-            return result.stdout.strip() == "active"
+            state = result.stdout.strip()
+            self._last_active_state = state or None
+            return state == "active"
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             return None  # Can't determine — don't block on this
 
@@ -689,7 +693,43 @@ class WatchdogChecker:
         0 (MEASURED); the ``start`` restart_bridge issues joins the job and
         does not."""
         unit = _unit_state(self._target_service)
-        if unit is None or unit.get("ActiveState") != "activating":
+        if unit is None:
+            state = self._load_state()
+            if self._last_active_state != "activating":
+                if "unverified_activating_since" in state:
+                    state.pop("unverified_activating_since", None)
+                    self._save_state(state)
+                return None
+            now = time.time()
+            since = state.get("unverified_activating_since")
+            if not isinstance(since, (int, float)):
+                state["unverified_activating_since"] = now
+                if not self._save_state(state):
+                    logger.warning(
+                        "Detailed state unavailable for %s and activating bound could not be persisted — "
+                        "falling through to normal recovery",
+                        self._target_service,
+                    )
+                    return None
+                since = now
+            try:
+                elapsed = now - since
+            except OverflowError:
+                return None
+            if math.isfinite(elapsed) and 0 <= elapsed < _STARTING_BOUND_S:
+                return "activating"
+            logger.warning(
+                "Detailed state unavailable for %s beyond %ss activating bound — "
+                "falling through to normal recovery",
+                self._target_service,
+                _STARTING_BOUND_S,
+            )
+            return None
+        state = self._load_state()
+        if "unverified_activating_since" in state:
+            state.pop("unverified_activating_since", None)
+            self._save_state(state)
+        if unit.get("ActiveState") != "activating":
             return None
         if unit.get("SubState") not in _START_STEPS or unit.get("NRestarts") != "0":
             return None
@@ -1465,6 +1505,18 @@ _STARTING_BOUND_S = 300
 _START_STEPS = ("start-pre", "start", "start-post")
 
 
+def _active_state(service: str) -> str | None:
+    """Return the trimmed ``systemctl --user is-active`` output, or None on error."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", service],
+            capture_output=True, text=True, timeout=5, env=systemctl_env(),
+        )
+        return result.stdout.strip() or None
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, AttributeError, TypeError):
+        return None
+
+
 def _unit_state(service: str) -> dict[str, str] | None:
     """ActiveState, SubState, NRestarts and StateChangeTimestampMonotonic of
     *service*, or None when systemctl cannot be read (AttributeError and
@@ -1508,7 +1560,7 @@ def restart_bridge(service: str = "genesis-server.service", *, timeout_s: int = 
     # an auto-restart's own timer, and on a failed or inactive unit does what a
     # restart would. A restart would SIGTERM that step (MEASURED, #3492 D2a-2).
     unit = _unit_state(service)
-    state = unit.get("ActiveState") if unit is not None else None
+    state = unit.get("ActiveState") if unit is not None else _active_state(service)
     verb = "start" if state in ("activating", "inactive", "failed") else "restart"
     logger.info("Restarting %s via systemctl %s...", service, verb)
     try:

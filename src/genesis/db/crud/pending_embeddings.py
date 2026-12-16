@@ -40,6 +40,7 @@ async def create(
     extraction_timestamp: str | None = None,
     source_pipeline: str | None = None,
     source_subsystem: str | None = None,
+    commit: bool = True,
 ) -> str:
     await db.execute(
         """INSERT INTO pending_embeddings
@@ -67,7 +68,8 @@ async def create(
             source_subsystem,
         ),
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     return id
 
 

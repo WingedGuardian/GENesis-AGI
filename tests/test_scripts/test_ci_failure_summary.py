@@ -473,7 +473,7 @@ def test_the_narrator_fires_only_when_the_TEST_step_failed():
     import yaml
 
     workflow = yaml.safe_load((_REPO / ".github/workflows/ci.yml").read_text())
-    steps = workflow["jobs"]["test"]["steps"]
+    steps = workflow["jobs"]["test-shard"]["steps"]
 
     by_name = {s.get("name"): s for s in steps if s.get("name")}
     narrator = by_name.get("Name the failures where truncation cannot reach")
@@ -712,3 +712,25 @@ def test_a_full_summary_with_a_worker_crash_stays_under_the_cap(tmp_path):
     assert len(out.stdout.encode()) <= 1024 * 1024
     assert "pytest-xdist worker crash(es)" in out.stdout
     assert out.stdout.rstrip().endswith("artifact on this run.")
+
+
+def test_the_trailer_names_the_shard_artifact_only_when_told(tmp_path, monkeypatch):
+    """#5030. A CI shard names its own artifact and the merged report; without
+    the hint the trailer is unchanged, which the weekly 3.14 workflow relies on:
+    it runs this script and uploads `junit-test-report` itself."""
+    report = tmp_path / "junit.xml"
+    report.write_text(_REPORT_WITH_FAILURES, encoding="utf-8")
+    monkeypatch.delenv("GENESIS_REPORT_ARTIFACT_HINT", raising=False)
+    plain = _run(str(report))
+    assert plain.stdout.rstrip().endswith("Full tracebacks: the `junit-test-report` artifact on this run.")
+    monkeypatch.setenv("GENESIS_REPORT_ARTIFACT_HINT", "test-shard-2-1")
+    hinted = _run(str(report))
+    assert "`junit.xml` in the `test-shard-2-1` artifact" in hinted.stdout
+    assert "merged `junit-test-report`" in hinted.stdout
+    import yaml
+
+    workflows = _REPO / ".github" / "workflows"
+    shard = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]["test-shard"]["steps"]
+    narrator = next(s for s in shard if s.get("name") == "Name the failures where truncation cannot reach")
+    assert narrator["env"]["GENESIS_REPORT_ARTIFACT_HINT"] == "test-shard-${{ matrix.shard }}-${{ github.run_attempt }}"
+    assert "GENESIS_REPORT_ARTIFACT_HINT" not in (workflows / "test-python-314.yml").read_text()
