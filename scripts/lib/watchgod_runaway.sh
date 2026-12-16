@@ -91,8 +91,24 @@
 # (review finding: during a delivery outage those copies would pile up), and a
 # slow refill still finds the baseline that ends its episode.
 #
-# Pages name processes, never their arguments: a command line can carry a
-# credential, and a page leaves the machine (review finding, P1).
+# A page names each writer (program, pid, parent) and its owning Claude Code
+# session, captured at the moment of the page: the writer may exit a moment
+# later (a package installer downloading a large wheel into the temp root
+# did, before anyone read its page), and an identity read later is a process
+# that is gone. A page never shows a command line: it leaves the machine,
+# and no scrubber catches every way a password can ride in arguments
+# (attached short options such as `curl -ualice:secret`, or a credential
+# inside a `bash -c` string), so there is deliberately no command-line text
+# and no fallback of any kind to show when the ancestry read fails. The
+# session is found by walking the writer's ancestry to its claude process
+# (wg_proc.py pageinfo, through each writer's own /proc handle; its registry
+# entry, else the --session-id that claude was started with), falling back
+# to the session in the file's path when the ancestry has none: a file
+# written directly under the temp root, like a package manager's scratch
+# directory, carries no session in its path.
+# When every writer a page named has exited and the file is gone or has
+# stopped growing, a short follow-up closes that page, so nobody is told to
+# stop a process that no longer exists.
 #
 # A holder's identity is read through ONE handle on its /proc entry
 # (scripts/lib/wg_proc.py): the descriptor still leading to the file, the
@@ -109,6 +125,8 @@
 
 # shellcheck source=scripts/lib/gnu_timeout.sh
 . "$(dirname "${BASH_SOURCE[0]}")/gnu_timeout.sh"
+# shellcheck source=scripts/lib/watchgod_runaway_followup.sh
+. "$(dirname "${BASH_SOURCE[0]}")/watchgod_runaway_followup.sh"
 
 DG_RUNAWAY_PCT=25
 DG_RUNAWAY_RATE_PCT=5
@@ -138,6 +156,16 @@ declare -gA _RW_EP=()
 # the reason of a page that could not be queued, sent on a later poll in that
 # mode only, and cleared only by that mode's page.
 declare -gA _RW_LINKS=() _RW_DUE=()
+# Per generation: the writers a runaway page named ("pid:start ...", start
+# "?" where it could not be read) and the file's raw path, remembered so a
+# later poll can close the page when those writers have exited. Per
+# generation and mode/episode ("<gen><mode tag>:<episode>"): its follow-up
+# has been sent. _RW_GONE_POLLS counts consecutive polls with every paged
+# writer gone, the file unseen and still on disk (see the follow-up below).
+declare -gA _RW_PAGE_WRITERS=() _RW_PAGE_PATH=() _RW_PAGE_CLOSED=() _RW_GONE_POLLS=()
+# Per pid, at page time only: its nearest claude ancestor's pid, and the
+# session that ancestor holds. (Never its command line: see the header.)
+declare -gA _RW_ANCESTOR_CLAUDE=() _RW_ANCESTOR_SESSION=()
 # When a baseline in _RW_PREV is older than the last poll: a file an
 # incomplete walk did not report keeps its last size and the time it was
 # measured, so growth is still judged against it (review finding).
@@ -276,6 +304,53 @@ _rw_holders() {
     done
 }
 
+_rw_page_info() {
+    # Fill _RW_ANCESTOR_CLAUDE and _RW_ANCESTOR_SESSION for the writer pids
+    # in $@, read at page time through each writer's own /proc handle
+    # (wg_proc.py pageinfo: pid, start, claude pid, claude start, session).
+    # No command line is read or shown, on success or on failure: a failed
+    # read (no python3, an error, a timeout) leaves the maps empty for that
+    # pid, and the page falls back to the plain holder lines and the path's
+    # session: never a guess, and never text processed by a weaker scrubber.
+    _RW_ANCESTOR_CLAUDE=(); _RW_ANCESTOR_SESSION=()
+    [[ -n "$*" ]] || return 0
+    local pid st in="" out line p_pid cpid sess rest
+    local -a f=()
+    for pid in "$@"; do
+        st="${_RW_IDENT[$pid]:-}"; st="${st%%$'\t'*}"
+        [[ "$st" =~ ^[0-9]+$ ]] || st="-"
+        in+="${pid} ${st}"$'\n'
+    done
+    if [[ -n "$in" ]] && command -v python3 >/dev/null 2>&1; then
+        if out="$(timeout -k 2 "$DG_RUNAWAY_SCAN_TIMEOUT_S" python3 -I -S "$_RW_PROC_PY" "${DG_PROC:-/proc}" pageinfo \
+                      <<< "$in" 2>/dev/null)"; then
+            # Split each row on tabs EXPLICITLY, preserving empty fields:
+            # `IFS=$'\t' read` treats tab as IFS whitespace, so adjacent
+            # tabs collapse and an empty field shifts every later column.
+            # Fields before the session are "-" placeholders in pageinfo's
+            # rows, and this split keeps them where they belong even if a
+            # field is empty.
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                f=(); rest="$line"
+                while [[ "$rest" == *$'\t'* ]]; do
+                    f+=("${rest%%$'\t'*}"); rest="${rest#*$'\t'}"
+                done
+                f+=("$rest")
+                p_pid="${f[0]:-}"
+                cpid="${f[2]:-}"; sess="${f[4]:-}"
+                [[ "$p_pid" =~ ^[0-9]+$ ]] || continue
+                [[ "$cpid" =~ ^[0-9]+$ ]] && _RW_ANCESTOR_CLAUDE[$p_pid]="$cpid"
+                [[ -n "$sess" ]] && _RW_ANCESTOR_SESSION[$p_pid]="$sess"
+            done <<< "$out"
+            return 0
+        fi
+        _wg_warn_once rw_pageinfo_fail "runaway-file ancestry read failed; its page names writers without their owning session"
+    fi
+    return 0
+}
+
+
+
 wg_deleted_holders() {
     # $1 device number, $2 watched path. Prints a block naming the processes
     # that hold DELETED files under that path on that device, largest first,
@@ -372,7 +447,10 @@ wg_deleted_holders() {
 
 _rw_episode_open() {
     # $1 generation, $2 now. The file's episode ended: page it again from here.
-    unset "_RW_PAGED[$1]" "_RW_DUE[$1]" "_RW_DUE[${1}_observe]"
+    unset "_RW_PAGED[$1]" "_RW_DUE[$1]" "_RW_DUE[${1}_observe]" \
+          "_RW_PAGE_WRITERS[$1]" "_RW_PAGE_PATH[$1]" "_RW_GONE_POLLS[$1]"
+    local k
+    for k in "${!_RW_PAGE_CLOSED[@]}"; do [[ "$k" == "$1"* ]] && unset "_RW_PAGE_CLOSED[$k]"; done
     _RW_EP[$1]="$2"
 }
 
@@ -624,14 +702,35 @@ wg_runaway_check() {
         (( opened )) && continue
         [[ " ${_RW_PAGED[$gen]:-} " == *" mode${pg} "* ]] && continue
         # The raw path stays the key for the domain and the session; only
-        # what is shown goes through the sanitiser.
+        # what is shown goes through the sanitiser. The writers' owning
+        # session is captured now, at page time (see the header): the
+        # ancestry session wins, the path's is the fallback. No writer's
+        # command line is shown: a page names a process, never its arguments.
         local spath
         spath="$(_rw_show "$path")"
+        local -a shown=("${holders[@]:0:DG_RUNAWAY_MAX_HOLDERS}")
+        _rw_page_info "${shown[@]}"
+        local writers_block="" wline have_wsid=0
+        for pid in "${shown[@]}"; do
+            wline="$(_rw_holders "$pid")"
+            # Each writer keeps its own attribution: two writers can belong
+            # to different Claude sessions, and one summary line would
+            # discard all but the first (review finding).
+            if [[ -n "${_RW_ANCESTOR_SESSION[$pid]:-}" ]]; then
+                wline+=" [Claude Code session: $(_rw_show "${_RW_ANCESTOR_SESSION[$pid]}")]"
+                have_wsid=1
+            elif [[ -n "${_RW_ANCESTOR_CLAUDE[$pid]:-}" ]]; then
+                wline+=" [claude pid ${_RW_ANCESTOR_CLAUDE[$pid]}]"
+            fi
+            writers_block+="${writers_block:+$'\n'}${wline}"
+        done
         sid="$(_rw_session_of "${path% (deleted)}")"
         [[ -n "$sid" ]] && sid="$(_rw_show "$sid")"
-        body="${spath}: ${size_mb} MB in use, held open for writing. Why flagged: ${why}."$'\n'"Writers:"$'\n'"$(_rw_holders "${holders[@]:0:DG_RUNAWAY_MAX_HOLDERS}")"
+        body="${spath}: ${size_mb} MB in use, held open for writing. Why flagged: ${why}."$'\n'"Writers:"$'\n'"${writers_block}"
         (( ${#holders[@]} > DG_RUNAWAY_MAX_HOLDERS )) && body+=$'\n'"  +$(( ${#holders[@]} - DG_RUNAWAY_MAX_HOLDERS )) more"
-        [[ -n "$sid" ]] && body+=$'\n'"Claude Code session: ${sid}"
+        if [[ -n "$sid" && $have_wsid -eq 0 ]]; then
+            body+=$'\n'"Claude Code session: ${sid}"
+        fi
         local pkey="watchgod:runaway:${gen}" again=""
         if [[ -n "${_RW_EP[$gen]:-}" ]]; then
             local since
@@ -654,11 +753,27 @@ wg_runaway_check() {
             # Only this mode's debt: the other mode still owes its own page
             # (review finding).
             unset "_RW_DUE[$gen$pg]"
+            # Remember who was named, so a later poll can close this page
+            # when they have exited (keys match _rw_writer_exit_followup).
+            local pw="" pst
+            for pid in "${holders[@]}"; do
+                pst="${_RW_IDENT[$pid]:-}"; pst="${pst%%$'\t'*}"
+                [[ -n "$pst" ]] || pst="?"
+                pw+="${pw:+ }${pid}:${pst}"
+            done
+            _RW_PAGE_WRITERS[$gen]="$pw"
+            _RW_PAGE_PATH[$gen]="${path% (deleted)}"
+            unset "_RW_PAGE_CLOSED[${gen}${pg}:${_RW_EP[$gen]:-0}]" "_RW_GONE_POLLS[$gen]"
             log WARN "runaway file ${spath} (${size_mb} MB; ${why}); writers: ${holders[*]}"
         else
             _RW_DUE[$gen$pg]="${why% (found at an earlier poll*}"
         fi
     done
+
+    # A page whose writers have since exited is closed once, while this
+    # poll's sizes still let the follow-up say whether the file is gone or
+    # has stopped growing (before the baselines below are rebuilt).
+    _rw_writer_exit_followup "$now" "$walk_ok" "$pg"
 
     # Out of sight long enough: forgotten (DG_RUNAWAY_FORGET_S, or
     # DG_RUNAWAY_PAGED_FORGET_S once paged in this episode). Seen again later,
@@ -674,7 +789,9 @@ wg_runaway_check() {
             [[ -n "${_RW_PAGED[$gen]:-}${_RW_EP[$gen]:-}" ]] && ttl=$DG_RUNAWAY_PAGED_FORGET_S
             (( now - ${_RW_LAST[$gen]} > ttl )) || continue
             unset "_RW_LAST[$gen]" "_RW_PAGED[$gen]" "_RW_EP[$gen]" "_RW_PREV[$gen]" "_RW_PREV_AT[$gen]" \
-                  "_RW_LINKS[$gen]" "_RW_DUE[$gen]" "_RW_DUE[${gen}_observe]"
+                  "_RW_LINKS[$gen]" "_RW_DUE[$gen]" "_RW_DUE[${gen}_observe]" \
+                  "_RW_PAGE_WRITERS[$gen]" "_RW_PAGE_PATH[$gen]" "_RW_GONE_POLLS[$gen]"
+            for k in "${!_RW_PAGE_CLOSED[@]}"; do [[ "$k" == "$gen"* ]] && unset "_RW_PAGE_CLOSED[$k]"; done
             # Its tail markers too (watchgod_act.sh; one per episode).
             for k in "${!_RW_TAILED[@]}"; do [[ "$k" == "$gen:"* ]] && unset "_RW_TAILED[$k]"; done
             unset "_RW_EMPTIED_EP[$gen]"

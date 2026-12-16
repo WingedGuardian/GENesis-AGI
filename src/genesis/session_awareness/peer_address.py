@@ -2,10 +2,13 @@
 
 Genesis names a session by its UUID (charters, ledgers, the ``[Concurrent]``
 lines). Cross-session messaging names it by a peer NAME, and ``ListAgents``
-never prints the UUID. This module is the join, and the ONLY reader in the
-repo of the file it joins through: Claude Code's session registry,
-``<config dir>/sessions/<pid>.json``. The format is Claude Code's and is
-undocumented, so every field it relies on is checked here and nowhere else.
+never prints the UUID. This module is the join through Claude Code's session
+registry, ``<config dir>/sessions/<pid>.json``. The stdlib watchgod helper
+``scripts/lib/wg_proc.py`` also reads that registry at page time to name a
+runaway writer's owning session without importing Genesis; this module is the
+only Genesis reader and the place where the format is checked for messaging.
+The format is Claude Code's and is undocumented, so every field it relies on
+is checked here and nowhere else.
 
 The selection follows Claude Code's own ``findLivePeerBySessionId`` (read from
 the 2.1.280 binary). The candidates are the entries whose ``sessionId`` is the

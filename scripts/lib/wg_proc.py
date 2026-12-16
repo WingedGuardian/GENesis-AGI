@@ -49,14 +49,38 @@ whose parent is that claude (the process itself at depth 1), and ancestry
 every "pid:starttime" from the process up to root, comma-separated. state and
 threads are the process's own (stat fields 3 and 20), and comm its name made
 safe for a page. Fields that do not apply are "-".
+
+pageinfo: stdin has one process per line, "<pid> <starttime>" ("-" for the
+start time: whatever process holds the pid now), like chain. For each, print
+
+    pid TAB starttime TAB claude_pid TAB claude_start TAB session
+
+the nearest `claude` ancestor found by walking the writer's parents (bound
+the same way as chain: a parent counts only if the child still has it after
+the parent's record was read), with the session that claude holds: its
+session-registry entry ``<config dir>/sessions/<pid>.json`` when its
+``procStart`` agrees with the claude process read, else the ``--session-id``
+its own command line names. The writer's command line is never printed: a
+page names a process (program, pid, owning session) but never its arguments,
+because a page leaves the machine and no scrubber catches every way a
+password can ride in a command line (``curl -ualice:secret``, a password
+inside ``bash -c``). Fields that do not apply are "-" (pid/start/claude ids)
+or empty (session, the last field). A process whose start time does not
+match, or that has exited, prints only its pid/start: its ancestry belongs
+to whatever holds the pid now, never to the writer that was paged. The walk
+also works through the comm/status fallback (a process whose stat record
+cannot be read): the identity the fallback gives is what is walked.
 """
 
 from __future__ import annotations
 
 import errno
+import json
 import os
+import re
 import sys
 import unicodedata
+from pathlib import Path
 
 
 def _gone(exc: OSError) -> bool:
@@ -79,6 +103,19 @@ def _safe(raw: bytes) -> str:
         else:
             out.append(ch)
     return "".join(out) or "?"
+
+
+def _own_pid_domain() -> str:
+    """This process's pid domain, as Claude Code spells it (best-effort)."""
+    try:
+        machine_id = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        machine_id = ""
+    try:
+        namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        namespace = ""
+    return f"linux:{machine_id}:{namespace}"
 
 
 def _read(name: str, dfd: int) -> bytes:
@@ -287,6 +324,168 @@ def holders(root: str, lines: list[str], *, writers_only: bool = True) -> list[s
     return out
 
 
+# ── pageinfo: the owning session, at page time ──
+#
+# A page that fires once must identify the writer while it still exists: the
+# Claude Code session found through process ancestry, because the file's path
+# often carries no session at all (a package manager's scratch directory under
+# the temp root). Reading it later, when a human asks, is reading a process
+# that may already be gone. The writer's command line is never shown: a page
+# names a process (program, pid, owning session) but never its arguments,
+# because a page leaves the machine and no scrubber catches every way a
+# password can ride in a command line (attached short options such as
+# ``curl -ualice:secret``, or a credential inside a ``bash -c`` string). The
+# claude ancestor's own argv is read only to extract the --session-id it was
+# started with, when no registry entry names its session; no other argument
+# of any process reaches the page.
+
+
+def _cmdline(dfd: int) -> list[str]:
+    try:
+        raw = _read("cmdline", dfd)
+    except OSError:
+        return []
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\0")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _registry_session(pid: str, start: str) -> str:
+    """The session the registry entry for claude pid says it holds, or "".
+
+    The entry is Claude Code's own claim for that pid (``sessions/<pid>.json``
+    under ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``); it is believed only when
+    its ``pidDomain`` equals this process's own domain (when both are known)
+    and its ``procStart`` agrees with the claude process actually read (or
+    either is unknown), so a recycled pid or another domain never inherits a
+    dead session's id."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    try:
+        data = (Path(base) / "sessions" / f"{pid}.json").read_bytes()
+        if len(data) > 65536:
+            return ""
+        obj = json.loads(data)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    entry_pid = obj.get("pid")
+    if isinstance(entry_pid, int) and entry_pid != int(pid):
+        return ""
+    pid_domain = obj.get("pidDomain")
+    if isinstance(pid_domain, str):
+        own = _own_pid_domain()
+        if own and pid_domain != own:
+            return ""
+    elif pid_domain is not None:
+        return ""
+    proc_start = obj.get("procStart")
+    if isinstance(proc_start, str) and start.isdigit() and proc_start != start:
+        return ""
+    sid = obj.get("sessionId")
+    if not isinstance(sid, str) or not sid:
+        return ""
+    if any(
+        unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp")
+        for ch in sid
+    ):
+        return ""
+    return sid
+
+
+# A Claude Code session id is a UUID (the registry's ``sessionId`` is one).
+# The argv fallback accepts nothing else: ``--resume`` and ``-r`` also take
+# free text in some invocations, and a page must never print a prompt or a
+# path as a session (review finding).
+_SESSION_ID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _claude_session(pid: str, start: str, dfd: int) -> str:
+    sid = _registry_session(pid, start)
+    if sid:
+        return sid
+    argv = _cmdline(dfd)
+    for j, tok in enumerate(argv):
+        # Everything after the end-of-options marker is positional text
+        # (a prompt, a path), never a session flag's value.
+        if tok == "--":
+            break
+        for flag in ("--session-id", "--resume", "-r"):
+            cand = ""
+            if tok == flag and j + 1 < len(argv):
+                cand = argv[j + 1]
+            elif tok.startswith(flag + "="):
+                cand = tok[len(flag) + 1:]
+            # The session is the last TSV field and is shown on a page: only
+            # the identifier form is accepted, so argument text can never be
+            # published as one.
+            if cand and _SESSION_ID.fullmatch(cand):
+                return cand
+    return ""
+
+
+def _pageinfo_one(root: str, pid: str, want: str) -> str:
+    try:
+        dfd = os.open(f"{root}/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return f"{pid}\t{want if want.isdigit() else '-'}\t-\t-\t"
+    # cur_dfd is the one handle open at any moment: the writer's, then each
+    # ancestor's in turn. It is closed exactly once, in the finally.
+    cur_dfd = dfd
+    try:
+        ident = _stat_fields(dfd)
+        if ident is None or (want != "-" and ident[0] != want):
+            # Gone, or another process now holds the pid: nothing read here
+            # describes the writer that was paged.
+            return f"{pid}\t{want if want.isdigit() else '-'}\t-\t-\t"
+        start, _state, comm, ppid = ident
+        claude_pid, claude_start, session = "-", "-", ""
+        cur_pid, cur_start, cur_comm, cur_ppid = pid, start, comm, ppid
+        for _depth in range(65):
+            if cur_comm == "claude":
+                claude_pid, claude_start = cur_pid, cur_start
+                session = _claude_session(cur_pid, cur_start, cur_dfd)
+                break
+            if not cur_ppid.isdigit() or int(cur_ppid) <= 1:
+                break
+            try:
+                pdfd = os.open(f"{root}/{cur_ppid}", os.O_RDONLY | os.O_DIRECTORY)
+            except OSError:
+                break
+            parent = _stat_fields(pdfd)
+            again = _stat_fields(cur_dfd)
+            if parent is None or again is None or again[3] != cur_ppid:
+                os.close(pdfd)
+                break
+            os.close(cur_dfd)
+            cur_dfd = pdfd
+            cur_pid, cur_start, cur_comm, cur_ppid = (
+                cur_ppid,
+                parent[0],
+                parent[2],
+                parent[3],
+            )
+        # No empty middle field: every field before the (possibly empty,
+        # trailing) session is a placeholder or a value, so a TSV reader
+        # can never shift columns.
+        return "\t".join((pid, start, claude_pid, claude_start, session))
+    finally:
+        os.close(cur_dfd)
+
+
+def pageinfo(root: str, lines: list[str]) -> list[str]:
+    out = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not (parts[1].isdigit() or parts[1] == "-"):
+            continue
+        out.append(_pageinfo_one(root, parts[0], parts[1]))
+    return out
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[2] == "safe":
         sys.stdout.write(_safe(sys.stdin.buffer.read()) + "\n")
@@ -295,9 +494,10 @@ def main(argv: list[str]) -> int:
         "holders": holders,
         "openers": lambda root, lines: holders(root, lines, writers_only=False),
         "chain": chain,
+        "pageinfo": pageinfo,
     }
     if len(argv) != 3 or argv[2] not in verbs:
-        print("usage: wg_proc.py <proc root> holders|openers|chain|safe", file=sys.stderr)
+        print("usage: wg_proc.py <proc root> holders|openers|chain|pageinfo|safe", file=sys.stderr)
         return 2
     lines = sys.stdin.read().splitlines()
     for row in verbs[argv[2]](argv[1], lines):

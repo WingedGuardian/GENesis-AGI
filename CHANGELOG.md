@@ -9,6 +9,8 @@ Versioning follows Genesis release stages (v3.0a → v3.0b → v3.1 → v4.0a…
 
 ## [Unreleased]
 
+### Added
+
 ## [v3.0b21] - 2026-12-06
 
 ### Added
