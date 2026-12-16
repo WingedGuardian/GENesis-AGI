@@ -1114,3 +1114,69 @@ def test_scrub_error_text_withholds_oversized_or_unscrubbable_text(monkeypatch):
 
     monkeypatch.setattr(corrections, "_redacted", boom)
     assert _scrub_error_text("Exit code 1: secret") == "[redacted:withheld]"
+
+
+def test_judge_spine_scrubs_nested_escaped_json_credentials_and_withholds_on_scrub_failure(
+    tmp_path, monkeypatch
+):
+    """Unflagged MCP errors echoing escaped inner JSON credentials must have
+    the nested password redacted before reaching error_text or the judge prompt,
+    and a scrub_text failure must fail closed to [redacted:withheld]."""
+    from genesis.learning.procedural.struggle_detector import (
+        _scrub_error_text,
+        build_spine_and_haystack,
+        format_spine_for_judge,
+    )
+    from genesis.transcript_analytics import scrub
+
+    nested_pw = "nested-secret-pw-9f8e7d"
+    error_body = json.dumps({"error": f'auth failed: {{"password":"{nested_pw}"}}'})
+    transcript = tmp_path / "nested_cred.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tu-nested-1",
+                                    "name": "mcp__ledger__query",
+                                    "input": {"query": "status"},
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tu-nested-1",
+                                    "content": error_body,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+
+    spine, _haystack = build_spine_and_haystack(transcript)
+    tool_entries = [e for e in spine if e["type"] == "tool"]
+    assert len(tool_entries) == 1
+    assert tool_entries[0]["outcome"] == "error"
+    assert nested_pw not in tool_entries[0]["error_text"]
+    judge_prompt = format_spine_for_judge(spine)
+    assert nested_pw not in judge_prompt
+    assert "ERR:" in judge_prompt
+
+    monkeypatch.setattr(scrub, "scrub_text", lambda _text: (None, True))
+    assert _scrub_error_text('{"error":"opaque"}') == "[redacted:withheld]"

@@ -124,10 +124,13 @@ def _content_text(content: object) -> str:
 def _scrub_error_text(text: str) -> str:
     """Scrub tool-error text before truncation so secrets never reach the judge prompt.
 
-    Uses the same provider-outbound redaction policy as ``learning/corrections.py``
-    (redacts credentials, cards, locations, and control-split/escaped secrets,
-    withholding anything the scanner still flags). Oversized text or redactor
-    failures fail closed to ``[redacted:withheld]`` rather than cutting mid-secret.
+    Runs the JSON-aware ``transcript_analytics.scrub.scrub_text`` first so
+    credentials nested inside escaped JSON error strings are decoded and
+    redacted, then applies ``learning/corrections._redacted`` for
+    provider-outbound redaction (credentials, cards, locations, and
+    control-split/escaped secrets, withholding anything the scanner still flags).
+    Oversized text or failures in either scrubber fail closed to
+    ``[redacted:withheld]`` rather than cutting mid-secret.
     """
     if not text:
         return ""
@@ -135,8 +138,12 @@ def _scrub_error_text(text: str) -> str:
         return "[redacted:withheld]"
     try:
         from genesis.learning.corrections import _redacted
+        from genesis.transcript_analytics.scrub import scrub_text
 
-        return _redacted(text)[:400]
+        scrubbed, scrub_failed = scrub_text(text)
+        if scrub_failed or scrubbed is None:
+            return "[redacted:withheld]"
+        return _redacted(scrubbed)[:400]
     except Exception:  # noqa: BLE001 - fail closed if scrubbing cannot run
         logger.warning("error_text redaction failed; withholding error text", exc_info=True)
         return "[redacted:withheld]"
