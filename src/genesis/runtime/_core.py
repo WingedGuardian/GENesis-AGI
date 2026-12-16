@@ -715,6 +715,15 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.exception("Failed to stop direct-session runner")
 
+        # Cancel-and-await pending bookmark persistence/extraction tasks while
+        # the DB is still open, so background handoffs never race DB close.
+        if self._session_manager is not None:
+            try:
+                await self._session_manager.aclose()
+                logger.info("Closed session manager")
+            except Exception:
+                logger.exception("Failed to close session manager")
+
         for name, component in [
             ("user_ego_cadence", self._ego_cadence_manager),
             ("genesis_ego_cadence", self._genesis_ego_cadence_manager),

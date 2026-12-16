@@ -73,7 +73,39 @@ class BookmarkManager:
     ) -> str:
         """Create a micro-bookmark from session context.
 
-        No LLM call — topic is derived from message content. Fast and cheap.
+        Persists (:meth:`persist_micro`) then runs the LLM extraction phase
+        (:meth:`run_micro_extraction`) inline — callers that must not wait
+        for the LLM call the two phases separately.
+        """
+        bookmark_id = await self.persist_micro(
+            cc_session_id,
+            context_messages,
+            tags=tags,
+            transcript_path=transcript_path,
+            genesis_session_id=genesis_session_id,
+            source=source,
+        )
+        await self.run_micro_extraction(
+            bookmark_id, cc_session_id, context_messages, transcript_path,
+        )
+        return bookmark_id
+
+    async def persist_micro(
+        self,
+        cc_session_id: str,
+        context_messages: list[dict],
+        *,
+        tags: list[str] | None = None,
+        transcript_path: str = "",
+        genesis_session_id: str = "",
+        source: str = "auto",
+    ) -> str:
+        """Initial persistence of a micro-bookmark: memory store + index row.
+
+        No LLM call. SessionManager awaits this phase on foreground session
+        creation so first-turn recall (which queries episodic_memory, where
+        ``create_micro`` stores the bookmark) can already find the bookmark,
+        then runs :meth:`run_micro_extraction` in the background (#3032).
         """
         bookmark_id = str(uuid.uuid4())
         now = datetime.now(UTC).isoformat()
@@ -135,7 +167,21 @@ class BookmarkManager:
             "Created micro-bookmark %s for session %s (source=%s): %s",
             bookmark_id[:8], cc_session_id[:8], source, topic,
         )
+        return bookmark_id
 
+    async def run_micro_extraction(
+        self,
+        bookmark_id: str,
+        cc_session_id: str,
+        context_messages: list[dict],
+        transcript_path: str = "",
+    ) -> None:
+        """Deferred LLM phase of :meth:`create_micro` (extraction + enrichment).
+
+        Safe to run in the background or cancel after :meth:`persist_micro`
+        has returned: the bookmark is already stored and indexed, so losing
+        this phase loses only the extracted entities, not the bookmark.
+        """
         # Trigger immediate memory extraction for shelved content.
         # The user explicitly flagged this as important — don't wait
         # for the 2h periodic job. Confidence boost +0.1 on extractions.
@@ -165,8 +211,6 @@ class BookmarkManager:
                     "Failed to enqueue bookmark enrichment (non-fatal)",
                     exc_info=True,
                 )
-
-        return bookmark_id
 
     async def create_explicit(
         self,
