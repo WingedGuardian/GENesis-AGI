@@ -400,6 +400,28 @@ Easy-to-forget mechanisms:
   the stored-text repair, dedup also checks the old rewritten form). Editing the
   alias file re-keys nothing: existing `norm_name`s keep the old key until a
   re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Stored-text repair** (data migration d20261215064530, planner
+  `memory/alias_repair.py`, rows and planning shared with the read-only
+  `scripts/alias_text_repair_dry_run.py` through `memory/alias_repair_rows.py`):
+  puts back each path or identifier token the old rule rewrote, only where one
+  original spelling is proven (linked knowledge unit, source transcript lines,
+  install reference set, repo source text, slot names) and only in rows written
+  before the fix reached disk (`fix_cutoff`, computed once and kept in
+  `~/.genesis/backups/alias-text-repair-state.json`). It waits (retrying at boot)
+  while a memory MCP server that started before that cutoff is alive, or a read it
+  needs fails now (Qdrant, the embedder, a git or database read behind the cutoff),
+  and reports any wait past 7 days as a health observation. Each attempt first appends the old
+  text, payload content and vector of every copy it will change to its own 0600
+  backup (`alias-text-repair-<ts>-<attempt>.jsonl`), then updates existing Qdrant
+  points only (`update_vectors` + `set_payload`, never an upsert), then SQLite
+  guarded on the old text, then records the repaired memories' anchors, then
+  appends an `applied` marker for the chunk (verify judges only applied copies).
+  Each attempt first puts any backed-up point that is out of step with its text
+  back in step.
+  `scripts/revert_alias_text_repair.py` restores each copy's earliest recorded
+  state, and refuses until the migration has completed unless `--force`. The HEAD reflog it dates the fix from is read through
+  `observability/head_reflog.py`, the one seam onto `scripts/lib/serving_commit.py`
+  (also used by the graph census).
   **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical

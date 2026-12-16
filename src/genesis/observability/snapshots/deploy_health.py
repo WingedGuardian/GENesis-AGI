@@ -183,7 +183,12 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _GIT_UNCHECKED = {-1: "timed out", -2: "failed"}
 
 
-def resolve_commit(repo: Path, name: str | None) -> tuple[str | None, str]:
+class CommitUnchecked(RuntimeError):
+    """git could not run to check a commit name (it timed out or failed to start):
+    unlike a None answer from ``resolve_commit``, a later check may succeed."""
+
+
+def resolve_commit(repo: Path, name: str | None, *, strict: bool = False) -> tuple[str | None, str]:
     """Expand a stored (abbreviated) commit name to its full 40-hex SHA.
 
     Returns ``(sha, reason)``; ``sha`` is None when the name does not name a
@@ -212,6 +217,13 @@ def resolve_commit(repo: Path, name: str | None) -> tuple[str | None, str]:
     from our own database or state files — a value like ``--upload-pack=…``
     arriving at a subprocess is a different class of problem than a wrong
     verdict.
+
+    With ``strict``, a check git could not run or complete raises
+    ``CommitUnchecked`` instead of returning None, so a caller can tell it from a
+    name this clone does not hold: a timeout, a failed start, and any non-zero
+    exit of either git step (exit 128 on a corrupt object, for one). Only a
+    lookup that succeeded and found nothing, or found something that is not one
+    commit, answers None.
     """
     if not isinstance(name, str) or not _ABBREV_SHA.match(name.strip()):
         return None, f"not a commit name: {name!r}"
@@ -220,7 +232,11 @@ def resolve_commit(repo: Path, name: str | None) -> tuple[str | None, str]:
         repo, "rev-parse", f"--disambiguate={candidate}", timeout=_CHEAP_TIMEOUT_S
     )
     if rc in _GIT_UNCHECKED:
+        if strict:
+            raise CommitUnchecked(f"could not check {candidate} (git {_GIT_UNCHECKED[rc]})")
         return None, f"could not check {candidate} (git {_GIT_UNCHECKED[rc]})"
+    if rc != 0 and strict:
+        raise CommitUnchecked(f"could not check {candidate} (git exited {rc})")
     names = [line.strip() for line in out.splitlines() if line.strip()]
     if rc != 0 or not names:
         return (
@@ -234,10 +250,19 @@ def resolve_commit(repo: Path, name: str | None) -> tuple[str | None, str]:
         return None, f"{candidate} resolved to something that is not a SHA: {resolved!r}"
     rc, kind, _ = _run_git(repo, "cat-file", "-t", resolved, timeout=_CHEAP_TIMEOUT_S)
     if rc in _GIT_UNCHECKED:
+        if strict:
+            raise CommitUnchecked(
+                f"{candidate} resolved to {resolved} but could not check its type"
+                f" (git {_GIT_UNCHECKED[rc]})"
+            )
         return (
             None,
             f"{candidate} resolved to {resolved} but could not check its type"
             f" (git {_GIT_UNCHECKED[rc]})",
+        )
+    if rc != 0 and strict:
+        raise CommitUnchecked(
+            f"{candidate} resolved to {resolved} but could not check its type (git exited {rc})"
         )
     if rc != 0 or kind.strip() != "commit":
         return None, f"{candidate} names a {kind.strip() or 'missing'} object, not a commit"
