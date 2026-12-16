@@ -3,9 +3,11 @@
 
 The commit gate's marker proves a session wrote an evidence file, not that anyone
 else read the change (``review_state.py``: "NOT tamper-proof"). This reads what Claude
-Code itself records instead: the session's subagent transcripts. A PR opens when a
-reviewer subagent of this session finished a run tied to this branch, or when the
-owner said yes in chat and the session added ``# pr-review-waived``.
+Code itself records instead: the session's subagent transcripts, and for a run whose
+final line carries no stop reason, the completion notice Claude Code writes into the
+session's own transcript (#4921, ``_run_ended``). A PR opens when a reviewer subagent of
+this session finished a run tied to this branch, or when the owner said yes in chat and
+the session added ``# pr-review-waived``.
 
 GUARD AXIOMS
   VERDICT: block, with a logged override. An owner ruling, not a measured harm: the
@@ -136,6 +138,7 @@ the other-branch half off, so only a worktree path unties. Another worktree's ba
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -434,11 +437,178 @@ def _finished(message: dict | None) -> bool:
 
     Not "the last line is text": a running reviewer's lines are often text-only, and one
     stopped by a usage limit ends in text on a synthetic model line (both measured over
-    1,183 reviewer transcripts).
+    1,183 reviewer transcripts). A finished run's final line can also carry
+    ``stop_reason: null`` (82 of 1,330 runs, 12 sessions, CC 2.1.299, 2026-12-15, #4921);
+    `_run_ended` settles those from the parent's completion notice.
     """
     if message is None:
         return False
     return message.get("stop_reason") == "end_turn" and message.get("model") != "<synthetic>"
+
+
+#: How far back through the parent transcript a completion notice is looked for. A
+#: finished run's notice is written seconds after its last record (measured 0.05 to 11 s,
+#: one install, 2026-12-15), so a recent reviewer's sits in the tail; parents reach
+#: hundreds of MB, and 64 MB of the largest measured covered days of session. Past this
+#: the run reads as unfinished: one more review, never a wrong pass.
+_NOTICE_SCAN_MAX = 64 * 1024 * 1024
+_NOTICE_CHUNK = 4 * 1024 * 1024
+#: Records within a file are not written in time order: an ``attachment`` or ``user`` record
+#: can land up to about 20 minutes after newer ones (85 of 18,449 stamped lines more than
+#: 60 s out of order, the worst 19.5 min, one 46 MB transcript, 2026-12-16). So the scan
+#: stops only once it is this far before the oldest cutoff asked; an early stop would
+#: refuse a finished run again.
+_NOTICE_SLACK_S = 3600.0
+_NOTICE_HEAD = re.compile(r"<task-notification>\n<task-id>([A-Za-z0-9_-]+)</task-id>\n")
+_NOTICE_STATUS = re.compile(r"<status>([a-z_]+)</status>")
+#: A record's own ``timestamp`` key, read without parsing the line. Claude Code writes
+#: compact JSON; the optional spaces are for hand-written records. A string value holding
+#: the same text is escaped (``\"timestamp\"``), so it does not match; a nested key may,
+#: and at worst ends the scan early: unfinished, never a wrong pass.
+_STAMP = re.compile(rb'"timestamp"\s*:\s*"([0-9T:.\-]+Z)"')
+
+
+def _when(value: object) -> datetime.datetime | None:
+    """A record's ``timestamp`` as an aware datetime, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None  # naive and aware never compare
+
+
+class _NoticeScan:
+    """The parent transcript's completion notices, read backwards on demand (#4921).
+
+    Only a record the harness writes counts: ``type == "queue-operation"`` with
+    ``operation == "enqueue"``, its ``content`` starting with the notice header. The same
+    text quoted in an assistant record, a tool result or another run's ``<result>`` is
+    none of these. ``remove`` records repeat the text up to hours later and never count.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.found: dict[str, tuple[datetime.datetime, str]] = {}  # newest per id
+        self.oldest: datetime.datetime | None = None
+        self.done = False
+        self.end: int | None = None  # bytes not yet read lie before this offset
+        self.scanned = 0
+        self.carry = b""
+
+    def notice(
+        self, agent_id: str, cutoff: datetime.datetime
+    ) -> tuple[datetime.datetime, str] | None:
+        """The newest notice for ``agent_id`` if the scan reaches it before ``cutoff``."""
+        slack = datetime.timedelta(seconds=_NOTICE_SLACK_S)
+        while agent_id not in self.found and not self.done:
+            if self.oldest is not None and self.oldest < cutoff - slack:
+                break  # everything newer than the cutoff has been read
+            self._step()
+        return self.found.get(agent_id)
+
+    def _step(self) -> None:
+        _time_left()
+        _require_regular(self.path)
+        if self.end is None:
+            self.end = self.path.stat().st_size
+        if self.end <= 0 or self.scanned >= _NOTICE_SCAN_MAX:
+            self.done = True
+            return
+        start = max(0, self.end - _NOTICE_CHUNK)
+        self.scanned += self.end - start
+        with open(self.path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(self.end - start) + self.carry
+        lines = chunk.split(b"\n")
+        self.carry = lines.pop(0) if start > 0 else b""  # the cut landed mid-line
+        self.end = start
+        if start == 0:
+            self.done = True
+        for raw in reversed(lines):
+            stamp = _STAMP.search(raw)
+            when = _when(stamp.group(1).decode()) if stamp else None
+            if when is not None and (self.oldest is None or when < self.oldest):
+                self.oldest = when
+            if b"task-notification" not in raw or b'"queue-operation"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if line.get("type") != "queue-operation" or line.get("operation") != "enqueue":
+                continue
+            content = line.get("content")
+            head = _NOTICE_HEAD.match(content) if isinstance(content, str) else None
+            at = _when(line.get("timestamp"))
+            if head is None or at is None:
+                continue
+            before = re.split(r"<summary>|<result>", content, maxsplit=1)[0]
+            status = _NOTICE_STATUS.search(before)
+            known = self.found.get(head.group(1))
+            if status and (known is None or at > known[0]):
+                self.found[head.group(1)] = (at, status.group(1))
+
+
+_NOTICE_SCANS: dict[str, _NoticeScan] = {}
+
+
+def _newest_record(path: Path) -> datetime.datetime | None:
+    """The latest ``timestamp`` among the run's tail records, of any type: a resume writes
+    a user record before any new assistant record, and it must count."""
+    _require_regular(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        f.seek(max(0, size - _TAIL_MAX))
+        chunk = f.read()
+    lines = chunk.split(b"\n")
+    if size > _TAIL_MAX:
+        lines = lines[1:]
+    newest = None
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue  # a line still being written
+        when = _when(record.get("timestamp")) if isinstance(record, dict) else None
+        if when is not None and (newest is None or when > newest):
+            newest = when
+    return newest
+
+
+def _run_ended(transcript: Path, message: dict | None, parent: str | None) -> bool:
+    """Whether the run at ``transcript`` finished (#4921).
+
+    `_finished` first. A final line whose ``stop_reason`` KEY is present with value null
+    and whose model is real then counts only when the parent transcript holds the
+    harness's completion notice for this run with status ``completed``, written at or
+    after the run's newest record. No notice, failed/killed/stopped, an older notice (a
+    resumed run, running again), a missing timestamp, or a scan that ran out reads as
+    unfinished, as before. A renamed key is left to the format tripwire.
+    """
+    if _finished(message):
+        return True
+    if not isinstance(message, dict) or "stop_reason" not in message:
+        return False
+    if message["stop_reason"] is not None or message.get("model") in (None, "<synthetic>"):
+        return False
+    if not parent or not transcript.name.startswith("agent-"):
+        return False
+    agent_id = transcript.name[len("agent-") : -len(".jsonl")]
+    cutoff = _newest_record(transcript)
+    if cutoff is None:
+        return False
+    scan = _NOTICE_SCANS.get(parent)
+    if scan is None:
+        scan = _NOTICE_SCANS[parent] = _NoticeScan(Path(parent))
+    try:
+        notice = scan.notice(agent_id, cutoff)
+    except (OSError, ArithmeticError):  # an out-of-range stamp: unread, not finished
+        return False
+    return notice is not None and notice[1] == "completed" and notice[0] >= cutoff
 
 
 def _is_reviewer(agent_type: str, prompt: str) -> bool:
@@ -514,7 +684,7 @@ def has_reviewer_evidence(
             if message is not None:
                 ended += 1
                 keyed += "stop_reason" in message
-            if _finished(message):
+            if _run_ended(transcript, message, transcript_path):
                 return True
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # one unreadable record is not evidence either way; the rest still count
@@ -671,7 +841,7 @@ def spec_check_state(
                 continue
             clears = clears or not tied_only  # the fallback reads every run, unchanged
             message = _final_message(transcript)
-            if not _finished(message):
+            if not _run_ended(transcript, message, transcript_path):
                 continue
             words = _prompt_words(prompt)
             try:
@@ -1569,6 +1739,7 @@ def main() -> int:
     global _deadline
     _deadline = time.monotonic() + _BUDGET_S
     _lists.clear()
+    _NOTICE_SCANS.clear()
     payload = read_payload()
     cmd = field(payload, "command")
     if discarded_write is not None:
