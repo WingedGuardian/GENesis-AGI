@@ -2529,6 +2529,15 @@ def test_every_global_dash_c_is_collected(argv: list[str], values: list[str]) ->
         "git --git-dir {other}/.git commit -m wip",
         "export GIT_DIR={other}/.git; git commit -m wip",
         "export GIT_DIR={other}/.git; cd {repo} && git commit -m wip",
+        # bash runs these bodies in the commit's own shell (#5836 round 1 audit).
+        "case a in a) export GIT_DIR={other}/.git;; esac; git commit -m wip",
+        "case a in a) export GIT_DIR=$(echo {other}/.git);; esac; git commit -m wip",
+        "function f {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "f(){{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "f () {{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "source <(echo 'export GIT_DIR={other}/.git'); git commit -m wip",
+        "f ( ) {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "source <(echo export GIT_D\"\"IR={other}/.git); git commit -m wip",
     ],
 )
 def test_a_repository_redirect_cannot_slip_a_commit_onto_main(
@@ -2548,3 +2557,27 @@ def test_a_repository_redirect_cannot_slip_a_commit_onto_main(
     assert "cannot verify which branch this commit lands on" in res.stderr
     # The refusal names the redirect, not only cwd causes, so the session drops it.
     assert "GIT_DIR" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "bash -c 'export GIT_DIR={other}/.git; git log -1'",
+        "echo $(export GIT_DIR={other}/.git)",
+        "echo `export GIT_DIR={other}/.git`",
+        "/bin/bash -c 'export GIT_DIR={other}/.git'",
+    ],
+)
+def test_a_child_shell_export_does_not_redirect_the_commit(
+    repo: Path, home: Path, tmp_path: Path, child: str
+) -> None:
+    """An assignment in a child shell (`bash -c`, `$(…)`) never reaches the shell
+    that runs the commit, so a reviewed commit after it is judged as usual, not
+    refused as redirected (Codex, #5836 round 1)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _mark(repo, home)
+    command = child.format(other=other) + " && git commit -m wip"
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr

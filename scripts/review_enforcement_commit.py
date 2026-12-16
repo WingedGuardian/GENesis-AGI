@@ -92,7 +92,7 @@ _DEGRADED_GATED = r"\bcommit\b"
 try:
     # Same failure domain as shell_parse (it imports only shell_parse), so it
     # degrades with it rather than through a fallback of its own.
-    from git_repo_selection import raw_sets_repo_env, seg_redirects_repo  # noqa: E402
+    from git_repo_selection import raw_sets_repo_env, seg_redirects_repo, seg_sets_repo_env  # noqa: E402
     from shell_parse import (  # noqa: E402
         analyze_checked,
         commit_skips_hooks,
@@ -279,6 +279,67 @@ def _seg_dash_C(argv) -> str | None:
     return values[0] if values else None
 
 
+#: Shells whose `-c` script runs in a child process: an assignment in it never
+#: reaches the shell that runs the commit.
+_CHILD_SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "mksh", "ash"})
+#: Command and process substitution: bash runs the inside in a subshell.
+_SUBSTITUTION = re.compile(r"\$\((?!\()|`|[<>]\(")  # not `$((`: arithmetic runs here
+_REPO_VARIABLE = re.compile(r"\bGIT_(?:DIR|WORK_TREE|COMMON_DIR)\b")
+#: A keyword opens a body bash runs in the current shell (a case arm, a loop, a
+#: brace group), so a substitution beside it proves nothing about the assignment.
+_SHELL_KEYWORDS = frozenset(
+    {"case", "esac", "if", "then", "else", "elif", "fi", "for", "while", "until"}
+    | {"do", "done", "select", "function", "{", "}", "!", "time", "[[", "]]"}
+)
+
+
+def _defines_function(seg) -> bool:
+    """`f(){`, `f() {`, `f () {` or `function f`: the parser reads the body as words
+    of one command, so what it assigns is not seen."""
+    words = list(getattr(seg, "argv", None) or [])[:3]
+    return (
+        getattr(seg, "exe", "") == "function"
+        or any(w == "()" or w.endswith(("()", "(){")) or w.startswith("()") for w in words)
+        or any(a == "(" and b in (")", "){") for a, b in zip(words, words[1:], strict=False))
+    )
+
+
+def _sets_repo_env_for_commit(raw: str) -> bool:
+    """Whether a top-level piece before the commit leaves a GIT_DIR-family variable set
+    in the commit's own shell.
+
+    An assignment nested in a child shell (`bash -c '…'`, `coproc`, `$(…)`, backticks,
+    `<(…)`) cannot reach the commit, so for those only the command's own words count.
+    Everything else keeps the strict reading, where any assignment at any depth
+    counts: bash runs a case arm, a loop or a brace group in the current shell. A
+    function definition hides its body from the parser, so one that mentions a
+    repository variable counts as setting it, and what the parser cannot read counts
+    whenever it mentions one (``raw_sets_repo_env``).
+    """
+    segs, blind = analyze_checked(raw)
+    if blind is not None or not segs:
+        return raw_sets_repo_env(raw)
+    top = [s for s in segs if getattr(s, "depth", 0) == 0]
+    # A function body, or text `source`/`.` runs in this shell: the parser cannot see
+    # what they assign, so naming a repository variable counts as setting it.
+    if any(_defines_function(s) for s in top):
+        return bool(_REPO_VARIABLE.search(raw)) or raw_sets_repo_env(raw)
+    if any(getattr(s, "exe", "") in ("source", ".") for s in top):
+        # Like eval: generated text could assign anything, so any expansion or
+        # substitution counts (the segmenter drops the `<` of `<(…)`, so `(` too).
+        return bool(_REPO_VARIABLE.search(raw) or re.search(r"[$`(]", raw)) or raw_sets_repo_env(
+            raw
+        )
+    if len(top) == 1:
+        seg = top[0]
+        argv = list(getattr(seg, "argv", None) or [])
+        exe = getattr(seg, "exe", "")
+        child = (exe in _CHILD_SHELLS and "-c" in argv) or exe == "coproc"
+        if exe not in _SHELL_KEYWORDS and (child or _SUBSTITUTION.search(raw)):
+            return seg_sets_repo_env(seg)
+    return raw_sets_repo_env(raw)
+
+
 def _cd_target(raw: str):
     """Classify a top-level command segment as a ``cd``.
 
@@ -419,7 +480,7 @@ def _effective_diff_cwd(command: str, payload: dict, segs: list, commit_seg=None
                     break
                 seen += 1
                 continue  # an earlier same-raw occurrence (a commit, never a cd)
-            if raw_sets_repo_env(raw):
+            if _sets_repo_env_for_commit(raw):
                 # An earlier `export GIT_DIR=…` points the commit at another
                 # repository without moving the shell, and a later absolute
                 # `cd` does not undo it, so it is remembered past the walk.
