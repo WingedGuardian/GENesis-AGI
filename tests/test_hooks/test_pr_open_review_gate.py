@@ -2985,6 +2985,39 @@ class TestNullStopReason:
         _parent(box, _notice("n1"))
         assert _run(box).returncode == 2
 
+    @pytest.mark.parametrize(
+        "later",
+        [
+            {"type": "user", "timestamp": "not-a-time"},
+            {"type": "user", "timestamp": "2026-12-15T10:05:00.000"},  # naive
+            {"type": "user"},  # missing
+            {"type": "user", "timestamp": 1765792800},  # not a string
+            {"type": "fork-context-ref", "timestamp": "not-a-time"},
+        ],
+    )
+    def test_a_later_record_with_no_readable_time_leaves_the_run_unfinished(self, box, later):
+        """CodeRabbit on #5856: skipping it would leave the cutoff before a resume."""
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 2
+
+    def test_a_later_line_that_does_not_parse_leaves_the_run_unfinished(self, box):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+        with path.open("a") as f:
+            f.write('{"type": "user", "timest\n')
+        _parent(box, _notice(agent_id))
+        assert _run(box).returncode == 2
+
+    def test_an_untimed_fork_context_ref_still_lets_the_run_count(self, box):
+        """The one record type Claude Code writes with no timestamp key."""
+        _parent(box, _notice(_null_run(box, later=[{"type": "fork-context-ref"}])))
+        assert _run(box).returncode == 0
+
+    def test_an_offset_stamp_reads_like_a_z_stamp(self, box):
+        later = {"type": "user", "timestamp": "2026-12-15T10:00:00.500+00:00"}
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 0
+
     def test_a_notice_at_exactly_the_runs_last_record_counts(self, box):
         _parent(box, _notice(_null_run(box), at=_RUN_END))
         assert _run(box).returncode == 0
@@ -3029,6 +3062,32 @@ def _gate():
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     return gate
+
+
+@pytest.mark.parametrize("line", ["null", "[1, 2]", "3", '"text"'])
+def test_a_tail_line_that_is_not_a_record_has_no_newest_time(tmp_path, line):
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    run.write_text(json.dumps({"type": "user", "timestamp": _RUN_END}) + "\n" + line + "\n")
+    assert gate._newest_record(run) is None
+
+
+def test_the_cut_first_line_of_a_long_run_is_not_read(tmp_path, monkeypatch):
+    """Past the tail window the read starts mid-line; that fragment is dropped, not judged."""
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    record = json.dumps({"type": "user", "timestamp": _RUN_END, "x": "y" * 200})
+    run.write_text((record + "\n") * 20)
+    monkeypatch.setattr(gate, "_TAIL_MAX", 1000)  # lands inside a record
+    assert gate._newest_record(run) == gate._when(_RUN_END)
+
+
+def test_a_notice_scan_skips_a_line_that_is_not_a_record(tmp_path):
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    stray = json.dumps(["queue-operation", "task-notification"])
+    parent.write_text(json.dumps(_notice("n1")) + "\n" + stray + "\n")
+    assert gate._NoticeScan(parent).notice("n1", gate._when(_RUN_END))[1] == "completed"
 
 
 def test_the_notice_scan_stops_at_its_byte_cap(tmp_path, monkeypatch):

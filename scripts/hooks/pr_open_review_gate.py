@@ -537,6 +537,8 @@ class _NoticeScan:
                 line = json.loads(raw)
             except ValueError:
                 continue
+            if not isinstance(line, dict):
+                continue
             if line.get("type") != "queue-operation" or line.get("operation") != "enqueue":
                 continue
             content = line.get("content")
@@ -554,9 +556,21 @@ class _NoticeScan:
 _NOTICE_SCANS: dict[str, _NoticeScan] = {}
 
 
+#: The one record type Claude Code writes with no ``timestamp`` key: the first line of a
+#: forked run, pointing at its parent's context (MEASURED 2026-12-16: 30 of 1,028,207
+#: subagent record lines had none, all this type, each at line 0; none was unreadable,
+#: naive or unparseable).
+_UNTIMED_TYPE = "fork-context-ref"
+
+
 def _newest_record(path: Path) -> datetime.datetime | None:
     """The latest ``timestamp`` among the run's tail records, of any type: a resume writes
-    a user record before any new assistant record, and it must count."""
+    a user record before any new assistant record, and it must count.
+
+    None when any tail record's time cannot be read: a line that does not parse (one
+    still being written belongs to a run that has not finished), or a missing, unreadable
+    or naive stamp on any record but an untimed ``fork-context-ref``. Skipping such a
+    record could leave the cutoff before it, and let an older notice count."""
     _require_regular(path)
     size = path.stat().st_size
     with open(path, "rb") as f:
@@ -572,9 +586,15 @@ def _newest_record(path: Path) -> datetime.datetime | None:
         try:
             record = json.loads(raw)
         except ValueError:
-            continue  # a line still being written
-        when = _when(record.get("timestamp")) if isinstance(record, dict) else None
-        if when is not None and (newest is None or when > newest):
+            return None
+        if not isinstance(record, dict):
+            return None
+        when = _when(record.get("timestamp"))
+        if when is None:
+            if record.get("type") == _UNTIMED_TYPE and "timestamp" not in record:
+                continue
+            return None
+        if newest is None or when > newest:
             newest = when
     return newest
 
