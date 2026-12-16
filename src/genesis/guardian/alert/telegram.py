@@ -101,7 +101,8 @@ _GATE_KEYBOARD: dict[str, Any] = {
 
 def _nonce_keyboard(nonce: str) -> dict[str, Any]:
     """Gates 1 and 2 (#5348): each button names its question's nonce, so a tap
-    on an older message never answers a newer one."""
+    on an older message never answers a newer one. Genesis's own bot relays a
+    tap it reads to the Guardian in this form (gate_record.read_relay)."""
     return {
         "inline_keyboard": [[
             {"text": "Approve", "callback_data": f"{_GATE_CALLBACK_PREFIX}APPROVE:{nonce}"},
@@ -246,6 +247,10 @@ class TelegramAlertChannel(AlertChannel):
         bot_id = self._bot_token.split(":", 1)[0]
         raw = f"{bot_id}|{self._chat_id}|{self._thread_id or ''}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def chat_matches_id(self, chat_id: object) -> bool:
+        """A relayed tap's numeric chat id is this channel's chat."""
+        return self._chat_numeric is not None and chat_id == self._chat_numeric
 
     async def close_gate(self, gate_message_id: int) -> None:
         """Remove a gate's buttons once its wait is over, whatever ended it, so
@@ -392,7 +397,8 @@ class TelegramAlertChannel(AlertChannel):
             return updates if isinstance(updates, list) else None
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                # Genesis's own bot is reading this token: no tap reaches this read.
+                # Genesis's own bot is reading this token; its relay carries the
+                # taps it reads (gate_record.read_relay), so this is normal.
                 logger.info("Telegram getUpdates 409 Conflict (Genesis's bot is polling)")
                 return CONFLICT_SENTINEL
             logger.error("Telegram getUpdates failed: HTTP %d", exc.code)

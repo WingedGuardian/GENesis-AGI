@@ -698,3 +698,4 @@ class TestTelegramNonceGates:
         assert channel.dest_fingerprint == other.dest_fingerprint  # same bot id, same chat
         assert channel.dest_fingerprint != moved.dest_fingerprint
         assert "abc" not in channel.dest_fingerprint
+        assert channel.chat_matches_id(12345) and not channel.chat_matches_id(9)

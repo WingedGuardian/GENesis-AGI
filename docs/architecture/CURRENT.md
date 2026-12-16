@@ -2364,8 +2364,9 @@ the shared banner is not an assertion about all concurrent sessions.
   Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
   the Guardian, which cannot read Telegram while this bot does: it is appended
   to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
-  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
-  line answers its current question). When that write fails, or the owner taps
+  lines older than 24 h or past 64 KiB pruned; the host Guardian reads the
+  file each check, read-only, and judges whether a line answers its current
+  question: `guardian/gate_record.read_relay` and `decide`). When that write fails, or the owner taps
   the Guardian's "Let me read directly", the adapter stops polling for 15 min
   (`pause_polling`, serialised with the stall restart; the watchdog is stopped
   and restarted with it) and records each pause in
@@ -3102,10 +3103,19 @@ verified: 204c69c1f 2026-11-22
   Each later tick, before the state dispatch (`check._service_gate`): Genesis
   paused, all signals alive, or another outage closes it (the message edited,
   no buttons, one recovery message); otherwise one short getUpdates read
-  (2 s, no offset, `allowed_updates: []`): a tap counts only for the current
-  nonce and message in the configured chat, and, when the creds bridge
-  carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (anyone else is
-  answered "Not authorised."); a DENY in the same tick wins; handled update ids are remembered so no tap acts twice; a tap on
+  (2 s, no offset, `allowed_updates: []`) and a read of the relay file
+  Genesis's own bot writes (`~/.genesis/shared/guardian/taps.jsonl`, reopened
+  every read with no symlink followed, non-blocking, nothing but a regular
+  file read, a malformed line skipped on its own, never written by the host;
+  `gate_record.read_relay`), merged by update id: a tap counts only for the
+  current nonce and message in the configured chat, and, when the creds bridge
+  carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
+  anyone else is answered "Not authorised."; a relayed one is ignored);
+  a DENY among one check's taps for the current nonce wins, relayed or
+  direct, even over a later APPROVE (owner ruling: a slip onto Approve after
+  a Deny never runs a recovery); a line for any other nonce never acts, so a
+  decision already acted on (its nonce rotated or the question closed)
+  stands; handled update ids are remembered so no tap acts twice; a tap on
   a re-sent question's older message is answered "stale". Unanswered, it is
   re-sent every 4 h with a fresh nonce, the older message edited to point
   below. Then the tick returns, so the heartbeat and post-cycle duties run.
@@ -3118,8 +3128,14 @@ verified: 204c69c1f 2026-11-22
   the engine's pre-action checkpoint clears the record. A tick that wakes on
   `executing` (killed before that checkpoint) runs nothing and asks Gate 1
   again. DENY holds for the outage (`denied_incident` + the failing signals):
-  no new question until every signal is alive again or a signal not in that
-  set fails. The confirmed_dead auto-reset is skipped while a question is
+  no new question until every signal is alive again, a signal not in that
+  set fails, or the host reboots. A pause and unpause (or a probe while
+  paused) is no recovery: with a Deny held, the outage resumes in
+  `confirmed_dead` (`state_machine.process`) instead of re-running the ladder
+  into a new diagnosis and question. A close that clears the alert latch
+  (stand-down, recovery, an earlier outage's question, a failed re-check)
+  clears it in the same state save as the close, before any Telegram call.
+  The confirmed_dead auto-reset is skipped while a question is
   open or the outage was denied. A host reboot, maintenance or a gateway
   pause closes an open question as stood down. Missing keys in an older
   state file read as no question (today's behaviour). The frozen-lock gate

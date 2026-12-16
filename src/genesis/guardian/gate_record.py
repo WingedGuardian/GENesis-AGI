@@ -4,8 +4,13 @@ A gate is a record in the Guardian's state (``StateData.open_gate``), written
 before its message is sent, so a tick killed at any point leaves the question
 open for the next one. This module holds the record's pure parts: its shape and
 validation, the nonce a tap must carry, the digest of what Gate 2 proposes,
-and the decision a tick's taps add up to. check.py owns the flow (sending,
-editing, acting).
+the reader of the relay file Genesis's own bot writes, and the decision a
+tick's taps add up to. check.py owns the flow (sending, editing, acting).
+
+Relay file (written and pruned by the container, read here only): one JSON
+object per line, ``{update_id, query_id, from_id, chat_id, message_id, data,
+ts}``, at ``<shared>/guardian/taps.jsonl``. The container replaces it by an
+atomic rename when it prunes, so it is opened again on every read.
 """
 
 from __future__ import annotations
@@ -14,8 +19,11 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
+import stat
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +37,8 @@ _CALLBACK_RE = re.compile(r"guardian:(APPROVE|DENY):([0-9a-f]{12})")
 MAX_STALE_NONCES = 8
 #: Update ids already acted on or answered (getUpdates returns at most 100).
 MAX_HANDLED_UPDATES = 128
+#: How much of the relay file one read takes (the container keeps it <= 64 KiB).
+_RELAY_READ_CAP = 1 << 20
 KEYWORDS = ("APPROVE", "DENY")
 
 
@@ -175,6 +185,54 @@ def clean_signals(raw: object) -> list[str] | None:
     return list(raw)
 
 
+# ── the relay file ──────────────────────────────────────────────────────────
+
+_RELAY_INTS = ("update_id", "from_id", "chat_id", "message_id")
+
+
+def read_relay(path: Path) -> list[dict]:
+    """The well-shaped lines of the relay file; a missing file is no taps. A
+    bad line is skipped on its own (one torn write never hides the rest). The
+    dir is container-writable: no symlink is followed, nothing but a regular
+    file is read (a FIFO never hangs the tick), and only the last
+    _RELAY_READ_CAP bytes."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)  # afresh each read: the container renames it to prune
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Guardian tap relay unreadable (%s): %s", path, exc)
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("Guardian tap relay %s is not a regular file; ignored", path)
+            return []
+        os.lseek(fd, max(0, st.st_size - _RELAY_READ_CAP), os.SEEK_SET)
+        blob = os.read(fd, _RELAY_READ_CAP)
+    except OSError as exc:
+        logger.warning("Guardian tap relay unreadable (%s): %s", path, exc)
+        return []
+    finally:
+        os.close(fd)
+    lines: list[dict] = []
+    for raw in blob.decode("utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if (
+            isinstance(row, dict)
+            and all(_int(row.get(k)) for k in _RELAY_INTS)
+            and isinstance(row.get("query_id"), str)
+            and isinstance(row.get("data"), str)
+            and len(row["data"]) <= 64
+        ):
+            lines.append(row)
+    return lines
+
+
 def parse_allowed(raw: object) -> frozenset[int] | None:
     """TELEGRAM_ALLOWED_USERS as the creds bridge carries it; None when absent
     or holding no usable id."""
@@ -213,15 +271,25 @@ UNAUTHORISED_ANSWER = "Not authorised."
 def decide(
     gate: dict,
     direct: list[dict],
+    relayed: list[dict] = (),
     *,
     handled: list[int],
     allowed: frozenset[int] | None = None,
+    chat_ok=None,
 ) -> Decision:
-    """This tick's taps, by update id; any DENY for the current nonce wins.
-    Direct taps are already filtered to the gate's chat by the channel. With
-    ``allowed`` (TELEGRAM_ALLOWED_USERS), a tap or reply from anyone else is
-    answered "Not authorised." and never counts; without it, the chat alone
-    decides (as before)."""
+    """This tick's taps for the current nonce, relayed or direct: any DENY
+    wins (owner ruling: a slip onto APPROVE after a DENY never runs a
+    recovery), else the APPROVE acts. Relayed and direct taps merge by update
+    id, so a relayed line that lands late (the shared mount stalled an fsync)
+    still counts once. Direct taps are already filtered to the gate's chat by the
+    channel. With ``allowed`` (TELEGRAM_ALLOWED_USERS), a tap or reply from
+    anyone else is answered "Not authorised." and never counts; without it,
+    the chat alone decides (as before). Relayed lines (Genesis's own bot read
+    the tap) merge in by update id, so one tap seen by both routes is one
+    vote; one counts only for the current nonce, the gate's message, a chat
+    ``chat_ok`` accepts and, with ``allowed``, a listed sender. A line for any
+    other nonce never acts (an acted-on decision rotated or closed it) and is
+    skipped silently: the file keeps lines for a day and is read each check."""
     done = set(handled)
     out = Decision()
     votes: dict[int, str] = {}
@@ -261,9 +329,34 @@ def decide(
                     else CLOSED_ANSWER
                 )
                 out.answers.append((qid, text))
+    for line in relayed:
+        uid = line["update_id"]
+        if uid in done or uid in votes:
+            continue
+        parsed = parse_callback(line["data"])
+        if parsed is None:
+            continue  # READ (a later button) or the old form: not this reader's
+        word, nonce = parsed
+        if nonce != gate["nonce"]:
+            continue  # another question's: never acts, never logged each check
+        if line["message_id"] != gate.get("message_id") or not (
+            chat_ok is not None and chat_ok(line["chat_id"])
+        ):
+            reason = "names another message or chat"
+        elif allowed is not None and line["from_id"] not in allowed:
+            reason = "is from a user not on the allowed list"
+        else:
+            votes[uid] = word
+            continue
+        # Refused once and remembered, so the next check does not log it again.
+        logger.warning("Relayed tap %s %s: ignored", uid, reason)
+        out.handled.append(uid)
+        done.add(uid)
     if votes:
         ordered = sorted(votes)
-        out.keyword = "DENY" if "DENY" in votes.values() else "APPROVE"
+        # A DENY among this check's taps wins (owner ruling): a slip onto
+        # APPROVE after a DENY never runs a recovery. Otherwise the APPROVE.
+        out.keyword = "DENY" if "DENY" in votes.values() else votes[ordered[-1]]
         out.accepted = ordered
         out.handled.extend(ordered)
     return out

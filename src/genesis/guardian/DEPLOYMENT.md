@@ -33,7 +33,9 @@ CLAUDE.md: Generated from `config/guardian-claude.md` (NOT the repo root CLAUDE.
 - `alert/` — alert channels (Telegram, journal)
 - `gate_record.py` — the saved owner-approval question of Gates 1 and 2 (it spans
   checks: written before its message is sent, serviced each tick by `check.py`),
-  its nonce and proposal digest, and how one tick's taps decide it
+  its nonce and proposal digest, how one tick's taps decide it, and the
+  read-only reader of the tap relay Genesis's own bot writes to
+  `shared/guardian/taps.jsonl`
 
 ## CONTAINER-SIDE (runs inside Genesis container via awareness loop)
 
@@ -63,5 +65,7 @@ Subdirectories:
 - `briefing/` — Genesis→Guardian (service baselines, metric norms, recent activity)
 - `findings/` — Guardian→Genesis (diagnosis results for post-recovery learning)
 - `guardian/` — Genesis→Guardian (Telegram credentials; `taps.jsonl`, the owner's taps on a
-  Guardian question that Genesis's bot caught and passed on)
+  Guardian question that Genesis's bot caught and passed on: the host reads it every check
+  and never writes it. A relayed tap counts only when the Guardian's alert chat is set as a
+  numeric chat id; with an `@name` chat every relayed line is ignored and logged)
 - `sentinel/` — Sentinel→Guardian (state, last run, logs)

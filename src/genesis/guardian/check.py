@@ -387,8 +387,9 @@ async def _stand_down_open_gate(config: GuardianConfig, why: str) -> None:
             return
         channel = _find_telegram_channel(_build_dispatcher(config))
         when = _owner_clock(datetime.now(UTC))
-        await _close_gate(sm, channel, f"Stood down at {when}: {why}; no action taken.")
-        sm.clear_down_alert_sent()
+        await _close_gate(
+            sm, channel, f"Stood down at {when}: {why}; no action taken.", clear_latch=True,
+        )
         sm.save_state(state_path)
     except Exception:
         logger.warning("Could not close the open approval question on stand-down", exc_info=True)
@@ -2623,6 +2624,12 @@ _GATE_REMINDER_S = 4 * 3600.0
 _GATE_READ_TIMEOUT_S = 2
 
 
+def _gate_relay_path(config: GuardianConfig) -> Path:
+    """Where Genesis's own bot relays a Guardian tap it read (the container's
+    ~/.genesis/shared/guardian/taps.jsonl). Read only, never written here."""
+    return config.shared_path / "guardian" / "taps.jsonl"
+
+
 def _allowed_users(config: GuardianConfig) -> frozenset[int] | None:
     """The owner ids the creds bridge carries, or None where it carries none."""
     from genesis.guardian.credential_bridge import load_telegram_credentials
@@ -2667,11 +2674,18 @@ async def _edit_closed(channel, gate: dict, line: str) -> None:
         await channel.send_text(html_escape(line))
 
 
-async def _close_gate(sm: ConfirmationStateMachine, channel, line: str) -> None:
+async def _close_gate(
+    sm: ConfirmationStateMachine, channel, line: str, *, clear_latch: bool = False,
+) -> None:
     """Close the open question: off the record and on disk FIRST (a tick
-    killed after this never acts on it), then its message edited."""
+    killed after this never acts on it), then its message edited.
+    ``clear_latch``: the alert latch is cleared in that same save, before any
+    Telegram call, so a tick killed at the edit never leaves the latch set
+    with no question (which would silence the Guardian for the outage)."""
     gate = sm.state.open_gate
     sm.state.open_gate = None
+    if clear_latch:
+        sm.clear_down_alert_sent()
     sm.persist()
     if gate is not None:
         await _edit_closed(channel, gate, line)
@@ -2785,12 +2799,24 @@ async def _consume(sm, channel, decision, answer: str) -> None:
 
 
 async def _read_taps(config, sm, channel, gate: dict):
-    """One short read for this tick's taps (DENY wins)."""
+    """One short direct read and one read of the relay, merged by update id (a
+    DENY among them for the current nonce wins, owner ruling 2026-12-16). The
+    relay is read, never written."""
     conflict, direct = await channel.read_gate_updates(_GATE_READ_TIMEOUT_S)
     if conflict:
-        logger.info("getUpdates 409: Genesis's bot is polling the same token")
+        logger.info("getUpdates 409: Genesis's bot is polling; its relay carries taps")
+    relayed = gate_record.read_relay(_gate_relay_path(config))
+    allowed = _allowed_users(config)
+    if relayed and allowed is None:
+        # Each check is its own process, so this says it once per check that
+        # reads relayed lines while a question is open.
+        logger.info(
+            "No TELEGRAM_ALLOWED_USERS in the creds bridge: relayed taps are accepted on "
+            "Genesis's own allow-list check alone",
+        )
     decision = gate_record.decide(
-        gate, direct, handled=sm.state.handled_updates, allowed=_allowed_users(config),
+        gate, direct, relayed, handled=sm.state.handled_updates, allowed=allowed,
+        chat_ok=channel.chat_matches_id,
     )
     answered = [u for u in decision.handled if u not in decision.accepted]
     if answered:
@@ -3033,11 +3059,11 @@ async def _gate2_approved(config, sm, dispatcher, recovery_engine, channel, deci
         # Like a failed diagnosis: never a tap re-read every tick with no word.
         # Closed with the latch clear in one write; the next check starts over.
         logger.error("The re-check after Gate 2's approval failed", exc_info=True)
-        sm.clear_down_alert_sent()
         await _close_gate(
             sm, channel,
             "Not run: the Guardian's check before your approved action failed; nothing "
             "ran. It diagnoses again at the next check and asks you again.",
+            clear_latch=True,
         )
         await _consume(sm, channel, decision, "Received: the check before acting failed.")
         await dispatcher.send(
@@ -3153,12 +3179,13 @@ async def _deny_gate(sm, channel, decision, snapshot) -> None:
 
 
 def _deny_holds(sm: ConfirmationStateMachine, snapshot) -> bool:
-    """True while the owner's Deny holds this tick's gate-opening path."""
+    """True while the owner's Deny holds this tick's gate-opening path. It
+    ends on genuine recovery (state_machine.process clears it when every
+    signal is alive), a reboot, or a signal failing that it did not cover.
+    The state machine re-stamps it with first_failure_at (a container-down
+    probe while paused), so the container's mirrors of this check agree."""
     st = sm.state
     if st.denied_incident is None:
-        return False
-    if st.denied_incident != st.first_failure_at:  # another outage: the Deny is over
-        st.denied_incident = st.denied_signals = None
         return False
     new = {s.name for s in snapshot.failed_signals} - set(st.denied_signals or [])
     if new:
@@ -3181,22 +3208,26 @@ async def _service_gate(config, sm, dispatcher, recovery_engine, snapshot) -> bo
     when = _owner_clock(datetime.now(UTC))
     if _stood_down(config, snapshot):  # Genesis paused, maintenance, a gateway pause
         why = "Genesis was paused" if snapshot.pause_state.paused else "the Guardian stood down"
-        await _close_gate(sm, channel, f"Stood down at {when}: {why}; no action taken.")
-        sm.clear_down_alert_sent()  # the next check after the stand-down decides
+        # The latch clears with the close: the next check after the stand-down decides.
+        await _close_gate(
+            sm, channel, f"Stood down at {when}: {why}; no action taken.", clear_latch=True,
+        )
         return False
     if snapshot.all_alive:
         # The one recovery message is this edit (S10): the latch is cleared,
         # so the HEALTHY branch does not also send "Genesis recovered".
-        await _close_gate(sm, channel, f"Stood down: Genesis recovered at {when}; no action taken.")
-        sm.clear_down_alert_sent()
+        await _close_gate(
+            sm, channel, f"Stood down: Genesis recovered at {when}; no action taken.",
+            clear_latch=True,
+        )
         return False
     if gate.get("incident") != sm.state.first_failure_at:
         await _close_gate(
             sm,
             channel,
             "Closed: this question was about an earlier outage; no action taken.",
+            clear_latch=True,
         )
-        sm.clear_down_alert_sent()
         return False
     if channel is None:
         logger.warning("An approval question is open but no Telegram channel is configured")

@@ -1,7 +1,7 @@
 """The host Guardian's approval questions (Gates 1 and 2) span checks.
 
 A gate is a record saved BEFORE its message is sent. Each later tick re-tests
-the outage, reads Telegram once,
+the outage, reads Telegram once (and the relay file Genesis's own bot writes),
 reminds every 4 h with a fresh nonce, and returns, so the heartbeat and the
 post-cycle duties run on every tick. A tap acts at most once; a Deny holds for
 the outage; the gate closes (its message edited) when the outage ends, Genesis
@@ -27,7 +27,7 @@ from genesis.guardian.config import GuardianConfig
 from genesis.guardian.diagnosis import DiagnosisEngine, DiagnosisResult, RecoveryAction
 from genesis.guardian.health_signals import HealthSnapshot, PauseState, SignalResult
 from genesis.guardian.state_machine import ConfirmationStateMachine, GuardianState, StateData
-from tests.test_guardian._gate_driver import FakeGateChannel, ran_ok
+from tests.test_guardian._gate_driver import CHAT, FakeGateChannel, ran_ok
 
 _SIGNALS = ("container_exists", "icmp_reachable", "health_api", "heartbeat_canary", "log_freshness")
 
@@ -72,6 +72,26 @@ class World:
         self.dispatcher.send_or_queue = self.dispatcher.send
         self.git_ok = AsyncMock(return_value=True)
         self.sm: ConfirmationStateMachine | None = None
+
+    @property
+    def relay(self) -> Path:
+        return self.config.shared_path / "guardian" / "taps.jsonl"
+
+    def write_relay(self, *lines) -> None:
+        self.relay.parent.mkdir(parents=True, exist_ok=True)
+        self.relay.write_text(
+            "".join((ln if isinstance(ln, str) else json.dumps(ln)) + "\n" for ln in lines)
+        )
+
+    def relayed(self, keyword: str, **over) -> dict:
+        gate = self.on_disk()["open_gate"]
+        line = {
+            "update_id": 9001, "query_id": "rq1", "from_id": 42, "chat_id": CHAT,
+            "message_id": gate["message_id"], "data": f"guardian:{keyword}:{gate['nonce']}",
+            "ts": datetime.now(UTC).timestamp(),  # the container writes time.time()
+        }
+        line.update(over)
+        return line
 
     def snapshot(self, *_a) -> HealthSnapshot:
         return HealthSnapshot(
@@ -295,6 +315,113 @@ async def test_all_alive_ends_the_deny(world: World):
     w.failed = set()
     await w.tick()
     assert w.on_disk()["denied_incident"] is None
+
+
+async def _denied(w: World) -> None:
+    await w.tick()
+    w.load()
+    w.channel.tap("DENY")
+    await w.tick()
+    assert w.on_disk()["denied_incident"] is not None
+
+
+def _no_survey(w: World):
+    """The ladder's survey would contact Genesis; it answers nothing here."""
+    w.config.confirmation.recheck_delay_s = 0
+    return patch(
+        "genesis.guardian.check.send_dialogue",
+        AsyncMock(return_value=MagicMock(acknowledged=False, context="unreachable")),
+    )
+
+
+async def test_c4947897697_a_deny_survives_pause_and_unpause(world: World):
+    """Pausing and unpausing Genesis is not a recovery: with the same signals
+    still failing, the Deny holds (no new question, no new diagnosis)."""
+    w = world
+    await _denied(w)
+    with _no_survey(w):
+        w.paused = True
+        await w.tick()
+        await w.tick()
+        w.paused = False
+        for _ in range(6):
+            await w.tick()
+    disk = w.on_disk()
+    assert disk["denied_incident"] is not None and disk["open_gate"] is None
+    assert len(w.channel.sends) == 1 and w.diagnose.await_count == 1
+    assert not [t for t in w.titles() if "running diagnostics" in t]
+    # The container was down while paused, which re-stamped the outage start.
+    # The container's held report and the gateway's reset-state compare the
+    # Deny with it, so the Deny must follow, or the watchdog wipes it.
+    from genesis.guardian.held_report import holds_incident
+
+    assert disk["denied_incident"] == disk["first_failure_at"]
+    assert holds_incident(disk)
+
+
+async def test_c4947897697_after_unpause_a_new_signal_still_ends_the_deny(world: World):
+    w = world
+    await _denied(w)
+    with _no_survey(w):
+        w.paused = True
+        await w.tick()
+        w.paused = False
+        await w.tick()
+        w.failed = w.failed | {"heartbeat_canary"}
+        for _ in range(2):
+            await w.tick()
+    disk = w.on_disk()
+    assert disk["denied_incident"] is None
+    assert disk["open_gate"] is not None and disk["open_gate"]["stage"] == "gate1"
+
+
+async def test_c4947897697_after_unpause_genuine_recovery_ends_the_deny(world: World):
+    w = world
+    await _denied(w)
+    with _no_survey(w):
+        w.paused = True
+        await w.tick()
+        w.paused = False
+        await w.tick()
+        w.failed = set()
+        await w.tick()
+    assert w.on_disk()["denied_incident"] is None
+
+
+@pytest.mark.parametrize("why", ["recovered", "paused", "earlier_outage", "stand_down"])
+async def test_c4947897663_a_close_killed_at_its_edit_never_leaves_the_latch_set(
+    world: World, why: str,
+):
+    """The latch is cleared in the same save as the close, before any Telegram
+    call: a check killed at the edit never leaves the latch set with no question."""
+    w = world
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["open_gate"] is not None and disk["down_alert_sent"] is True
+
+    async def killed(*_a, **_kw):
+        raise _Killed
+
+    w.channel.edit_gate = killed
+    w.channel.send_text = killed
+    if why == "recovered":
+        w.failed = set()
+    elif why == "paused":
+        w.paused = True
+    elif why == "earlier_outage":
+        disk["open_gate"]["incident"] = _ago(9999)
+        w.path.write_text(json.dumps(disk))
+    if why == "stand_down":
+        with ExitStack() as stack:
+            for p in w.patches():
+                stack.enter_context(p)
+            with pytest.raises(_Killed):
+                await check._stand_down_open_gate(w.config, "maintenance")
+    else:
+        await w.tick(save=False)
+    disk = w.on_disk()
+    assert disk["open_gate"] is None
+    assert disk["down_alert_sent"] is False
 
 
 # 5 ─────────────────────────────────────────────────────────────────────────
@@ -777,6 +904,179 @@ def test_fix8_the_state_file_is_written_owner_only(tmp_path: Path):
     finally:
         os.umask(old)
     assert (tmp_path / "state.json").stat().st_mode & 0o777 == 0o600
+
+
+# ── the relay Genesis's own bot writes (shared/guardian/taps.jsonl) ─────────
+
+
+async def test_relay_a_valid_relayed_approve_acts(world: World):
+    w = world
+    await w.tick()
+    w.write_relay(w.relayed("APPROVE"))
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"data": "guardian:APPROVE:0123456789ab"},  # another nonce
+        {"message_id": 1},
+        {"chat_id": -100999},
+        {"from_id": 7},  # not on the allowed list
+        {"update_id": "9001"},  # wrong shape
+        {"data": "guardian:APPROVE"},  # the old form
+        {"data": "guardian:READ:{nonce}"},  # a later PR's button
+    ],
+)
+async def test_relay_a_wrong_line_is_ignored(world: World, bad: dict):
+    w = world
+    _allow(w, "42,43")
+    await w.tick()
+    nonce = w.on_disk()["open_gate"]["nonce"]
+    line = w.relayed("APPROVE", **{
+        k: (v.format(nonce=nonce) if isinstance(v, str) else v) for k, v in bad.items()
+    })
+    w.write_relay("{not json", line)
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1
+
+
+async def test_relay_an_already_handled_update_id_is_ignored(world: World):
+    w = world
+    await w.tick()
+    w.load()
+    w.channel.tap("APPROVE", update_id=777)
+    await w.tick()  # acted on via the direct read
+    gate2 = w.on_disk()["open_gate"]
+    w.write_relay(w.relayed("APPROVE", update_id=777, data=f"guardian:APPROVE:{gate2['nonce']}"))
+    await w.tick()
+    w.engine.execute.assert_not_awaited()
+
+
+async def test_relay_the_same_tap_by_both_routes_acts_once(world: World):
+    w = world
+    await _at_gate2(w)
+    w.load()
+    first = w.channel.tap("APPROVE")
+    w.write_relay(w.relayed("APPROVE", update_id=first["update_id"]))
+    for _ in range(3):
+        await w.tick()
+    w.engine.execute.assert_awaited_once()
+
+
+async def test_relay_a_later_relayed_deny_beats_an_earlier_direct_approve(world: World):
+    w = world
+    await w.tick()
+    w.load()
+    w.channel.tap("APPROVE", update_id=1)
+    w.write_relay(w.relayed("DENY", update_id=2))
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["open_gate"] is None and disk["denied_incident"] is not None
+
+
+@pytest.mark.parametrize("route", ["direct", "relayed"])
+async def test_relay_a_deny_wins_over_a_later_approve(world: World, route: str):
+    """Owner ruling: a DENY in the same check wins even over a later APPROVE,
+    relayed or direct, so a slip onto Approve after a Deny never runs a
+    recovery."""
+    w = world
+    await w.tick()
+    w.load()
+    w.write_relay(w.relayed("DENY", update_id=5))
+    if route == "direct":
+        w.channel.tap("APPROVE", update_id=6)
+    else:
+        w.write_relay(w.relayed("DENY", update_id=5), w.relayed("APPROVE", update_id=6))
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["open_gate"] is None and disk["denied_incident"] is not None
+    w.engine.execute.assert_not_awaited()
+
+
+async def test_relay_a_line_for_an_answered_nonce_never_acts(world: World):
+    """Once a decision acted (the nonce rotated), a later line for that nonce,
+    even with a higher update id, never acts: the decision stands."""
+    w = world
+    await w.tick()
+    gate1 = w.on_disk()["open_gate"]
+    w.write_relay(w.relayed("APPROVE", update_id=10))
+    await w.tick()
+    gate2 = w.on_disk()["open_gate"]
+    assert gate2["stage"] == "gate2" and gate2["nonce"] != gate1["nonce"]
+    late = w.relayed(
+        "DENY", update_id=11, message_id=gate1["message_id"],
+        data=f"guardian:DENY:{gate1['nonce']}",
+    )
+    w.write_relay(w.relayed("APPROVE", update_id=10, message_id=gate1["message_id"],
+                            data=f"guardian:APPROVE:{gate1['nonce']}"), late)
+    for _ in range(2):
+        await w.tick()
+    disk = w.on_disk()
+    assert disk["open_gate"]["stage"] == "gate2" and disk["denied_incident"] is None
+
+
+async def test_relay_the_host_never_writes_the_relay_file(world: World):
+    w = world
+    await w.tick()
+    gate = w.on_disk()["open_gate"]
+    w.write_relay(
+        "{torn", w.relayed("APPROVE", update_id=3, data="guardian:APPROVE:0123456789ab"),
+        w.relayed("APPROVE", update_id=4),
+    )
+    before = (w.relay.read_bytes(), w.relay.stat().st_mtime_ns, w.relay.stat().st_ino)
+    for _ in range(2):
+        await w.tick()
+    after = (w.relay.read_bytes(), w.relay.stat().st_mtime_ns, w.relay.stat().st_ino)
+    assert before == after
+    assert w.on_disk()["open_gate"]["nonce"] != gate["nonce"]  # it was read and acted on
+    assert sorted(p.name for p in w.relay.parent.iterdir()) == ["taps.jsonl"]
+
+
+async def test_relay_the_file_is_reopened_each_check_after_a_rename(world: World):
+    """The container prunes by an atomic rename: the next check reads the new file."""
+    w = world
+    await w.tick()
+    w.write_relay(w.relayed("APPROVE", update_id=20, message_id=1))  # wrong message
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1"
+    fresh = w.relay.with_name("taps.jsonl.new")
+    fresh.write_text(json.dumps(w.relayed("APPROVE", update_id=21)) + "\n")
+    fresh.replace(w.relay)
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+
+
+async def test_relay_the_restart_race_tap_arrives_only_by_relay_and_acts_once(world: World):
+    """The owner tapped while Genesis's bot was down; the restarted bot took the
+    queued update before the Guardian's read (2026-12-09), so the direct read
+    never sees it (409 or nothing). It reaches the Guardian through the relay."""
+    w = world
+    await _at_gate2(w)
+    w.channel.updates.clear()
+    w.channel.conflict = True
+    w.write_relay(w.relayed("APPROVE", update_id=8123))
+    await w.tick()
+    await w.tick()  # the line is still in the file
+    w.engine.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink"])
+async def test_relay_a_fifo_or_symlink_is_never_read(world: World, kind: str):
+    import os
+
+    w = world
+    await w.tick()
+    w.relay.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "fifo":
+        os.mkfifo(w.relay)
+    else:
+        target = w.relay.parent / "elsewhere.jsonl"
+        target.write_text(json.dumps(w.relayed("APPROVE")) + "\n")
+        w.relay.symlink_to(target)
+    await w.tick()  # never hangs, never follows
+    assert w.on_disk()["open_gate"]["stage"] == "gate1"
 
 
 async def test_fix4_an_escalation_at_gate_2_is_sent_before_the_question_is_dropped(

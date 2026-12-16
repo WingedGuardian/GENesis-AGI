@@ -120,9 +120,11 @@ class StateData:
     # message is sent (gate_record.clean_gate has its shape). Absent from an
     # older file = no question, today's behaviour.
     open_gate: dict | None = None
-    # The outage the owner denied (its first_failure_at) and the signals that
-    # were failing then: no question for it until every signal is alive again,
-    # or a signal fails that is not in the set (a new question).
+    # The outage the owner denied (its first_failure_at when denied) and the
+    # signals that were failing then: no question for it until every signal is
+    # alive again, a signal fails that is not in the set (a new question), or
+    # the host reboots. Set means held: a pause, an unpause or a probe while
+    # paused re-stamps first_failure_at and is no recovery, so it never ends it.
     denied_incident: str | None = None
     denied_signals: list[str] | None = None
     # Telegram update ids already acted on or answered for a gate (no offset is
@@ -398,6 +400,22 @@ class ConfirmationStateMachine:
         if snapshot.pause_state.paused:
             return self._handle_paused(snapshot, old_state, now)
 
+        # A held Deny is the outage still on (not all alive, or it would be
+        # cleared above): an unpause, or a probe while paused, is no recovery,
+        # so the outage resumes where the owner left it, never re-runs the
+        # ladder into a new diagnosis and question (c4947897697).
+        if (
+            self._state.denied_incident is not None
+            and old_state != GuardianState.CONFIRMED_DEAD
+        ):
+            self._state.current_state = GuardianState.CONFIRMED_DEAD
+            self._state.paused_since = None
+            return Transition(
+                old_state=old_state,
+                new_state=GuardianState.CONFIRMED_DEAD,
+                reason="the outage the owner denied is still on",
+            )
+
         # If we were paused and now unpaused, resume normal monitoring
         if old_state == GuardianState.PAUSED:
             self._state.current_state = GuardianState.HEALTHY
@@ -536,11 +554,9 @@ class ConfirmationStateMachine:
             )
 
     def gate_holds_incident(self) -> bool:
-        """An open approval question, or a Deny of THIS outage, holds it."""
+        """An open approval question, or a held Deny, holds the outage."""
         st = self._state
-        return st.open_gate is not None or (
-            st.denied_incident is not None and st.denied_incident == st.first_failure_at
-        )
+        return st.open_gate is not None or st.denied_incident is not None
 
     def _handle_paused(
         self, snapshot: HealthSnapshot, old_state: GuardianState, now: str,
@@ -562,6 +578,10 @@ class ConfirmationStateMachine:
             # Infrastructure failure while paused — still alarm
             self._state.current_state = GuardianState.SIGNAL_DROPPED
             self._state.first_failure_at = now
+            if self._state.denied_incident is not None:
+                # A held Deny follows its outage's new start: the container's
+                # held report and the gateway's reset-state compare the two.
+                self._state.denied_incident = now
             self._state.consecutive_failures = 1
             return Transition(
                 old_state=old_state,
@@ -621,6 +641,8 @@ class ConfirmationStateMachine:
         # Signal(s) dropped
         self._state.current_state = GuardianState.SIGNAL_DROPPED
         self._state.first_failure_at = now
+        if self._state.denied_incident is not None:
+            self._state.denied_incident = now  # as in _handle_paused: mirrors compare them
         self._state.consecutive_failures = 1
         self._state.recheck_count = 0
 

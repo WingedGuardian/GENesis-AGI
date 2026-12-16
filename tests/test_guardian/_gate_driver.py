@@ -2,7 +2,7 @@
 answers them across ticks.
 
 Gates 1 and 2 no longer wait inside one tick: a gate is a saved record, and
-each later tick reads Telegram once for a tap on it. The
+each later tick reads Telegram once (and the relay file) for a tap on it. The
 fake keeps every tap it was given, the way getUpdates without an offset keeps
 returning an update, and its ``poll_for_keyword`` (the old in-tick wait) fails
 the test, so a gate that waits inside the tick is caught.
@@ -14,6 +14,8 @@ import itertools
 from types import SimpleNamespace
 
 from genesis.guardian import check
+
+CHAT = -1001234567890
 
 
 class FakeGateChannel:
@@ -66,6 +68,9 @@ class FakeGateChannel:
 
     async def answer_tap(self, query_id: str, text: str) -> None:
         self.answers.append((query_id, text))
+
+    def chat_matches_id(self, chat_id: object) -> bool:
+        return chat_id == CHAT
 
     # ── reads ────────────────────────────────────────────────────────────
     async def read_gate_updates(self, timeout_s: int = 2):
