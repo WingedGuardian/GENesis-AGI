@@ -407,6 +407,22 @@ Failed staging is not an exemption from whole-install uninstall. Existing
 documented deletion roots can still contain it. State outside those roots is
 not automatically deleted merely because a settings file names it.
 
+### Indexing runner filesystem sandbox notice
+
+Install, bootstrap, and update warn that the indexing runner's filesystem
+sandbox may be ineffective if systemd logged a user namespace setup failure.
+The check uses the observed `genesis-code-intel.service` invocation in this
+boot. Run the same diagnostic from the deployed checkout.
+
+```bash
+.venv/bin/python -m genesis.infra_profile.codebase_mcp --repo "$PWD"
+```
+
+With `ProtectSystem=strict` and no usable invocation ID, the installer reports
+that the sandbox is unverified. Rerun the diagnostic after the next timer tick.
+Verify filesystem protection with a disposable write probe under the same unit
+settings.
+
 ## Whole-install removal
 
 Run the ordinary `scripts/uninstall.sh` entry point. Real container cleanup
