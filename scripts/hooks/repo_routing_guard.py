@@ -199,6 +199,23 @@ def _resolve_dir(base: str | None, token: str) -> str | None:
     return os.path.normpath(os.path.join(base, d))
 
 
+def _resolve_dash_c(base: str | None, token: str) -> str | None:
+    """The directory a ``git -C <token>`` enters from ``base``.
+
+    git chdir()s into each ``-C``, so a ``..`` after a symlink climbs from the
+    directory the link points to, where ``_resolve_dir``'s ``normpath`` (right
+    for bash's logical ``cd``) climbs from the link's own spelling. An existing
+    directory therefore resolves physically; anything else keeps
+    ``_resolve_dir``'s handling, including None for a relative token with no
+    base (#5850).
+    """
+    d = os.path.expanduser(token)
+    cand = d if os.path.isabs(d) else (os.path.join(base, d) if base is not None else None)
+    if cand is not None and os.path.isdir(cand):
+        return os.path.realpath(cand)
+    return _resolve_dir(base, token)
+
+
 def _parse_git_invocations(cmd: str) -> list[tuple[str, list[str], str | None]]:
     """Return every git add|commit in the command as (subcommand, args, dir).
 
@@ -233,8 +250,8 @@ def _parse_git_invocations(cmd: str) -> list[tuple[str, list[str], str | None]]:
             while i < n:
                 if toks[i] == "-C" and i + 1 < n:
                     # git applies each -C in turn: a relative one joins the
-                    # directory the previous -C chose, not the shell's (#5850).
-                    git_dir = _resolve_dir(git_dir, toks[i + 1])
+                    # directory the previous -C entered, not the shell's (#5850).
+                    git_dir = _resolve_dash_c(git_dir, toks[i + 1])
                     i += 2
                     continue
                 if toks[i] == "-c" and i + 1 < n:
