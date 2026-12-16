@@ -28,7 +28,24 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(Bash|Grep|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(rg:*)",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          },
+          {
+            "type": "command",
+            "if": "Bash(grep:*)",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      },
+      {
+        "matcher": "^(Grep|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
         "hooks": [
           {
             "type": "command",

@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -148,6 +149,17 @@ def test_pilot_commands_and_subagent_roles(tmp_path):
             tmp_path, "SubagentStart", agent_id=role, agent_type=role
         )
     assert not invoke(tmp_path, "SubagentStart", agent_id="a", agent_type="unrelated")
+
+
+def test_bash_advisory_requires_a_native_search_filter():
+    settings = json.loads((ROOT / ".claude/code-intelligence-pilot.json").read_text())
+    hooks = [
+        hook
+        for group in settings["hooks"]["PreToolUse"]
+        if re.fullmatch(group["matcher"], "Bash")
+        for hook in group["hooks"]
+    ]
+    assert [hook.get("if") for hook in hooks] == ["Bash(rg:*)", "Bash(grep:*)"]
 
 
 def test_provider_events_use_correlated_anonymous_counts(tmp_path):
