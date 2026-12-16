@@ -55,7 +55,7 @@ async def _notify_gate_disabled_latent(in_force_on: bool, where: str) -> None:
     if in_force_on:
         body = (
             "The gate stays ON for now because an overlay takes precedence, "
-            "but it turns OFF if that overlay is removed: autonomous Claude "
+            "but it turns OFF once no overlay sets it: autonomous Claude "
             "Code sessions would then dispatch WITHOUT per-run approval."
         )
     else:

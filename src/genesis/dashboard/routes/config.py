@@ -30,6 +30,7 @@ from genesis.identity import paths as identity_paths
 from genesis.mcp.health.settings import (
     resolve_gate_disable_alert as _resolve_gate_disable_alert,
 )
+from genesis.util.atomic import atomic_write_text
 from genesis.util.resolve import resolve_refusing_loops
 
 logger = logging.getLogger(__name__)
@@ -326,7 +327,10 @@ def _save_yaml(name: str, target: Path, content: str, data: dict):
     if judged == (True, False) and data.get("confirm_disable_approval_gate") is not True:
         return jsonify(
             {
-                "error": "confirmation required",
+                "error": (
+                    "confirmation required: turning the approval gate off is "
+                    "done on the Settings page"
+                ),
                 "details": (
                     "This save turns OFF the mandatory approval gate for ALL "
                     "autonomous Claude Code sessions. Change it on the settings "
@@ -561,28 +565,31 @@ def _gate_change(
     base = _CONFIG_DIR / _GATE_POLICY
     overlay = _resolve_overlay_path(base)
     sibling = base.with_suffix(".local.yaml")
+    # A looping link resolves to None and matches nothing: the loader cannot
+    # read it either, and it must not stop a save to an unrelated file.
+    base_r, overlay_r, sibling_r = (_resolve_or_none(p) for p in (base, overlay, sibling))
     written = target.resolve()
-    if written not in (base.resolve(), overlay.resolve(), sibling.resolve()):
+    if written not in (base_r, overlay_r, sibling_r):
         return None
     new = _as_loaded(content)
     base_now = _text(base)
 
     def transition(in_force: Path | None) -> tuple[bool, bool]:
         overlay_now = _MISSING if in_force is None else _text(in_force)
-        changed = in_force is not None and written == in_force.resolve()
+        changed = in_force is not None and written == _resolve_or_none(in_force)
         return _gate_on(base_now, overlay_now), _gate_on(
-            new if written == base.resolve() else base_now,
+            new if written == base_r else base_now,
             new if changed else overlay_now,
         )
 
     effective = transition(overlay)
     chain = [effective]
-    if written == sibling.resolve() and written != overlay.resolve():
+    if written == sibling_r and written != overlay_r:
         # Not read while a user overlay exists, but it is the overlay the gate
         # falls back to: a latent disable there is asked for too.
         chain.append(transition(sibling))
-    elif written == base.resolve():
-        if sibling.resolve() != overlay.resolve():
+    elif written == base_r:
+        if sibling_r != overlay_r:
             chain.append(transition(sibling))
         chain.append(transition(None))
     judged = next((link for link in chain if link == (True, False)), effective)
@@ -591,20 +598,11 @@ def _gate_change(
 
 def _write_whole(target: Path, content: str) -> None:
     """Replace *target* in one step, so the gate never reads a half-written policy."""
-    import os
-    import tempfile
-
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
-    try:
-        # mkstemp makes it 0600; keep the old mode (a new file stays 0600).
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, target.stat().st_mode & 0o7777)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.replace(tmp, target)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    # A new file stays 0600 (the temp's mode); an existing one keeps its mode.
+    mode = None
+    with contextlib.suppress(OSError):
+        mode = target.stat().st_mode & 0o7777
+    atomic_write_text(target, content, encoding="utf-8", mode=mode)
 
 
 def _log_notice_failure(future) -> None:

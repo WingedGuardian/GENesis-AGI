@@ -63,6 +63,8 @@ def test_turning_the_gate_off_needs_confirmation(editor, off):
     resp = _put(client, BASE, f"manual_approval_required: {off}\nreask_interval_hours: 24\n")
     assert resp.status_code == 409
     assert "approval" in resp.get_json()["details"]
+    # The raw editor shows only ``error``: it alone must say where to go.
+    assert "Settings page" in resp.get_json()["error"]
     assert (config_dir / BASE).read_text() == before  # nothing written
     assert events == []
 
@@ -183,6 +185,22 @@ def test_other_yaml_files_are_unaffected(editor):
     (config_dir / "outreach.yaml").write_text("a: 1\n")
     resp = _put(client, "outreach.yaml", "manual_approval_required: false\n")
     assert resp.status_code == 200
+    assert events == []
+
+
+@pytest.mark.parametrize("with_user_overlay", [False, True])
+def test_a_looping_fallback_does_not_block_other_saves(editor, with_user_overlay):
+    # The loader cannot read a looping link either; it must not turn every
+    # unrelated YAML save into a 500.
+    client, config_dir, user_dir, events = editor
+    if with_user_overlay:
+        (user_dir / LOCAL).write_text("manual_approval_required: true\n")
+    loop = config_dir / LOCAL
+    loop.symlink_to(loop.name)
+    (config_dir / "outreach.yaml").write_text("a: 1\n")
+    resp = _put(client, "outreach.yaml", "a: 2\n")
+    assert resp.status_code == 200
+    assert (config_dir / "outreach.yaml").read_text() == "a: 2\n"
     assert events == []
 
 
@@ -401,6 +419,8 @@ def test_the_latent_notice_is_worded_per_state(monkeypatch, in_force_on):
     assert "the fallback overlay" in topic
     if in_force_on:
         assert "stays ON for now" in context
+        # Another overlay may still keep it on once this one goes.
+        assert "turns OFF once no overlay sets it" in context
         assert "already OFF" not in context
     else:
         assert "already OFF in force; the fallback overlay now also disables it" in context
