@@ -206,12 +206,14 @@ class WindowSession:
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(reason, failed))
         cancelled = False
-        while not self._close_task.done():
-            try:
-                await asyncio.shield(self._close_task)
-            except asyncio.CancelledError:
-                cancelled = True
         try:
+            while not self._close_task.done():
+                try:
+                    await asyncio.shield(self._close_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break  # the close failed: re-raised by result() below
             self._close_task.result()
         finally:
             # The window's session ends here, however the close went: declare

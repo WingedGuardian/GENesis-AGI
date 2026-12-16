@@ -160,3 +160,27 @@ async def test_shutdown_flushes_every_owed_count_before_the_bus_stops(monkeypatc
     ]
     assert retired_when_stopped == [2]  # declared before the bus stopped
     assert inv_mod._failure_event_state == {}
+
+
+@pytest.mark.parametrize("already_done", [False, True])
+async def test_a_window_close_that_fails_still_flushes(bus, already_done):
+    """Review on #5857 (CodeRabbit): a cleanup error during close() must not
+    skip the flush, whether close() waits for the failing cleanup or finds it
+    already finished. The cleanup's own error still reaches the caller."""
+    from genesis.cc.window_session import WindowSession
+
+    with session_scope("window-1"):
+        await _fail_twice()
+
+    async def failing_close(reason, failed):
+        await asyncio.sleep(0)
+        raise RuntimeError("disconnect failed")
+
+    window = SimpleNamespace(session_row_id="window-1", _close_task=None, _close=failing_close)
+    if already_done:
+        window._close_task = asyncio.create_task(failing_close("x", False))
+        with pytest.raises(RuntimeError):
+            await window._close_task
+    with pytest.raises(RuntimeError, match="disconnect failed"):
+        await WindowSession.close(window)
+    assert bus.retired() == [("window-1", 1)]
