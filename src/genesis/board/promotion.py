@@ -347,18 +347,28 @@ def _scan_refusal(scan) -> dict:
             "repair or regenerate the release fingerprint file, then retry"
         )
         refusal["environment"] = environment
-    elif any(
-        f.scanner == "detect-secrets"
-        and f.detail in {"missing_binary", "scan_error", "nonzero_exit"}
-        # A positive match stores the line in detail, even a literal sentinel.
-        and not f.message.startswith("Potential secret (")
-        for f in blocking
-    ):
+    elif any(_secret_scan_failed(f) for f in blocking):
+        # A failed line does not invalidate confirmed matches on other lines.
+        matched = sorted(
+            {f.line for f in blocking if f.line is not None and not _secret_scan_failed(f)}
+        )
+        recovery = "check that detect-secrets is installed and working"
+        if matched:
+            label = "line" if len(matched) == 1 else "lines"
+            recovery += f", rewrite {label} {', '.join(map(str, matched))}"
         refusal["reason"] = (
-            "privacy scan incomplete: detect-secrets could not scan the draft; "
-            "check that detect-secrets is installed and working, then retry"
+            f"privacy scan incomplete: detect-secrets failed; {recovery}, then retry"
         )
     return refusal
+
+
+def _secret_scan_failed(finding) -> bool:
+    # A positive match stores the line in detail, even a literal sentinel.
+    return (
+        finding.scanner == "detect-secrets"
+        and finding.detail in {"missing_binary", "scan_error", "nonzero_exit"}
+        and not finding.message.startswith("Potential secret (")
+    )
 
 
 #: Findings whose ``detail`` describes the scanner's own state, not the draft.

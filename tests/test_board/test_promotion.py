@@ -222,7 +222,10 @@ async def test_a_scanner_state_refusal_names_the_state_not_a_rewrite(db, monkeyp
     assert "rewrite" not in out["reason"]
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "nonzero", "missing", "match", "sentinel", "clean"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["timeout", "nonzero", "missing", "match", "sentinel", "clean", "mixed", "two_errors"],
+)
 async def test_required_scanner_outcomes(db, monkeypatch, tmp_path, outcome):
     """Exercise the real prose scan, replacing only the external scanner."""
     from genesis.contribution import sanitize
@@ -234,13 +237,18 @@ async def test_required_scanner_outcomes(db, monkeypatch, tmp_path, outcome):
     monkeypatch.setattr(sanitize, "_resolve_detect_secrets", lambda: binary)
     body = "scan_error" if outcome == "sentinel" else "Owned fixture line"
 
+    if outcome in {"mixed", "two_errors"}:
+        body += "\nSecond fixture line"
+
     def run(args, **kwargs):
-        if args[-1] == f"--string={body}":
+        if args[-1] == "--string=Second fixture line":
+            raise subprocess.TimeoutExpired(args, 5, stderr="private diagnostic")
+        if args[-1] == f"--string={body.splitlines()[0]}":
             if outcome == "timeout":
                 raise subprocess.TimeoutExpired(args, 5, stderr="private diagnostic")
-            if outcome == "nonzero":
+            if outcome in {"nonzero", "two_errors"}:
                 return subprocess.CompletedProcess(args, 2, "", "private diagnostic")
-            if outcome in {"match", "sentinel"}:
+            if outcome in {"match", "sentinel", "mixed"}:
                 return subprocess.CompletedProcess(args, 0, "PrivatePlugin : True", "")
         return subprocess.CompletedProcess(args, 0, "PrivatePlugin : False", "")
 
@@ -254,14 +262,24 @@ async def test_required_scanner_outcomes(db, monkeypatch, tmp_path, outcome):
     assert out["status"] == "blocked"
     assert await _holds(db) == []
     line = None if outcome == "missing" else 3
-    assert out["findings"] == [{"line": line, "scanner": "detect-secrets"}]
-    for private in (body, "PrivatePlugin", "private diagnostic", "TimeoutExpired", "exited 2"):
+    lines = [3, 4] if outcome in {"mixed", "two_errors"} else [line]
+    assert out["findings"] == [{"line": n, "scanner": "detect-secrets"} for n in lines]
+    for private in (
+        *body.splitlines(),
+        "PrivatePlugin",
+        "private diagnostic",
+        "TimeoutExpired",
+        "exited 2",
+    ):
         assert private not in json.dumps(out)
-    if outcome in {"match", "sentinel"}:
+    if outcome == "mixed":
+        assert "rewrite line 3, then retry" in out["reason"]
+    elif outcome in {"match", "sentinel"}:
         assert "rewrite the flagged lines" in out["reason"]
+        return
     else:
-        assert "detect-secrets" in out["reason"] and "retry" in out["reason"]
         assert "rewrite" not in out["reason"]
+    assert "detect-secrets" in out["reason"] and "retry" in out["reason"]
 
 
 async def test_scan_refusal_reports_line_and_scanner_only(db, monkeypatch):
