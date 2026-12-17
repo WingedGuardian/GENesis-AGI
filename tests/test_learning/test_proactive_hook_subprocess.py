@@ -299,7 +299,17 @@ def test_disabled_status_suppresses_all_injection(fts_db: Path, tmp_path: Path):
             home,
         )
     assert result.returncode == 0, result.stderr[:2000]
-    assert "[Memory" not in result.stdout
+    # Suppression means no recall content or recall banner — not the absence of
+    # the `[Memory` prefix itself: the hook's operational out-of-time notices
+    # (`[Memory: the hook ran out...`, `[Memory: out of time...`) legitimately
+    # carry that prefix under load without any recall occurring (#4101). Every
+    # recall envelope the server renderer can emit must still fail:
+    # `[Memory | ...]` recall lines, `Memory·external`/`Memory·degraded` tier
+    # labels, the `[Memory recall` banner, and `[KB·...]` knowledge-base hits.
+    assert "[Memory |" not in result.stdout
+    assert "Memory·" not in result.stdout
+    assert "[Memory recall" not in result.stdout
+    assert "[KB" not in result.stdout
     assert "degraded" not in result.stdout.lower()  # disabled is not degraded
 
 
