@@ -322,9 +322,8 @@ async def log_refusal(db, now: str | None, reason: str, detail: dict) -> None:
 def _scan_refusal(scan) -> dict:
     """Line + scanner only — never the matched text or the scanner's message.
 
-    A refusal caused by the scanner's own state (a fingerprint file that is
-    missing or unreadable) names that state, since no rewrite of the draft can
-    clear it; those details are fixed sentinels, never scanned content.
+    A broken fingerprint file or a failed secret scan needs operator action,
+    not a rewrite of the draft. Never echo the finding detail as a diagnosis.
     """
     from genesis.contribution.findings import Severity
 
@@ -348,6 +347,17 @@ def _scan_refusal(scan) -> dict:
             "repair or regenerate the release fingerprint file, then retry"
         )
         refusal["environment"] = environment
+    elif any(
+        f.scanner == "detect-secrets"
+        and f.detail in {"missing_binary", "scan_error", "nonzero_exit"}
+        # A positive match stores the line in detail, even a literal sentinel.
+        and not f.message.startswith("Potential secret (")
+        for f in blocking
+    ):
+        refusal["reason"] = (
+            "privacy scan incomplete: detect-secrets could not scan the draft; "
+            "check that detect-secrets is installed and working, then retry"
+        )
     return refusal
 
 
