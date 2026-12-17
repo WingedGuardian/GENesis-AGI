@@ -1,1 +1,0 @@
-- A session started by a message from an enrolled peer agent can no longer call a set of tools that change campaigns, tasks, goals and other stored state, and it records a ruling only when you granted that peer `owner_relay`. Your own and the ego's sessions keep every tool (#5502).
