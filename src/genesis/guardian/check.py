@@ -23,7 +23,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
@@ -33,6 +33,7 @@ from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
 from genesis.guardian.alert.telegram import (
     CONFLICT_SENTINEL,
+    STALE_SENTINEL,
     TelegramAlertChannel,
     _cut,
     _utf16_units,
@@ -668,6 +669,10 @@ async def _check_cycle(
                 title="Genesis recovered",
                 body="Genesis is back online — all health signals passing.",
             ))
+            # A prompt a killed run left open (#5348): buttons off, owner told
+            # it is no longer active, before the episode's records are cleared.
+            if sm.state.open_gates:
+                await _retire_open_gates(sm, _find_telegram_channel(dispatcher))
             sm.clear_down_alert_sent()
         await _handle_healthy(config, snapshots)
 
@@ -1858,8 +1863,46 @@ async def _handle_confirmed_dead(
     # ran with a `live` drop attempt (#2978), so a drop's outcome never goes silent.
     # B2: an episode waiting for update.lock on `live` reads the lock instead.
     waiting = sm.state.waiting_on_update_lock is True
-    if sm.state.down_alert_sent and not after_action and not (
-        waiting and await _wait_tick(config, sm, dispatcher, recovery_engine)
+    # A Gate 1 prompt a killed run left open (#5348) re-attaches here: falling
+    # through to a fresh diagnosis and _execute_recovery_with_approval waits
+    # on that same prompt instead of staying quiet until an auto-reset sends
+    # a new one whose earlier replies would be missed. A prompt recorded for
+    # a different Telegram destination falls through the same way, and
+    # _gate_to_wait then issues a fresh prompt instead of reusing its id
+    # in this chat (#5348).
+    reattach = sm.open_gate(_GATE1_LABEL) is not None
+    # A Gate 2 prompt a killed run left open, its Gate 1 already answered and
+    # gone (#5348): never re-used (its approval named an earlier diagnosis's
+    # action), and not a reason to stay quiet either — retire it (buttons
+    # off, owner told) and fall through to a fresh diagnosis from Gate 1
+    # below. Off the update.lock wait: that flow owns its ticks via
+    # _wait_tick (which retires open prompts itself when the wait reopens).
+    gate2_orphan = (
+        not waiting and not reattach and sm.open_gate(_GATE2_LABEL) is not None
+    )
+    # Gate 1 approved, then the run was killed during the between-gates
+    # diagnosis (#5348): the continuation checkpoint _wait_for_gate_keyword
+    # persisted before removing Gate 1's record is all that remains —
+    # down_alert_sent set, no open prompt. Resumable, not quiet: fall through
+    # to a fresh diagnosis and a fresh Gate 1 (never the closed prompt's
+    # approval carried silently into Gate 2). Off the update.lock wait,
+    # whose ticks own this episode (_wait_tick reopens it explicitly).
+    between_gates = (
+        not waiting and not reattach and sm.gate1_approval_pending()
+    )
+    if gate2_orphan:
+        await _retire_open_gates(
+            sm, _find_telegram_channel(dispatcher), only_label=_GATE2_LABEL,
+        )
+    # Snapshot before the wait tick: it can clear the flag itself (a frozen
+    # gate that recovered, a reopen), and this tick then ends either way.
+    down_at_entry = sm.state.down_alert_sent
+    waiting_tick = False
+    if waiting and not reattach:
+        waiting_tick = await _wait_tick(config, sm, dispatcher, recovery_engine)
+    if (
+        down_at_entry and not after_action and not reattach and not waiting_tick
+        and not gate2_orphan and not between_gates
     ):
         logger.info(
             "Down alert already sent this episode — staying quiet until recovery "
@@ -1955,6 +1998,8 @@ async def _wait_tick(
     )
     if not state or not await container_on_live(cname):  # G: before any reopen
         await _drop_kept(sm, dispatcher, "the Guardian no longer waits on `live`")
+        if sm.state.open_gates:
+            await _retire_open_gates(sm, _find_telegram_channel(dispatcher))
         sm.end_wait()
         return False
     status = await live_drop.container_status(cname) if state == live_drop.UNREADABLE else ""
@@ -1964,6 +2009,10 @@ async def _wait_tick(
             sm, dispatcher, "update.lock now reads free (or the container stopped), so the "
             "Guardian diagnoses again and asks you again",
         )
+        # A frozen prompt a killed run left open is superseded by the reopen
+        # (#5348): buttons off and owner told before its record is cleared.
+        if sm.state.open_gates:
+            await _retire_open_gates(sm, _find_telegram_channel(dispatcher))
         sm.clear_down_alert_sent()
         return True
     kept = ""
@@ -1974,7 +2023,10 @@ async def _wait_tick(
     # An unreadable lock's first gate in this wait is due at once, even when the
     # wait began held (owner ruling 91998f4f); after it, every 2 h, flips or not.
     if state == live_drop.UNREADABLE:
-        due = sm.gate_due(_GATE_RETRY_S) or (
+        # A frozen prompt a killed run left open is due at once (#5348): this
+        # tick re-attaches and waits on it, rather than leaving its replies
+        # unread until the next 2 h re-alert.
+        due = sm.open_gate(_FROZEN_LABEL) is not None or sm.gate_due(_GATE_RETRY_S) or (
             sm.state.frozen_gate_sent and sm.realert_due(live_drop.WAIT_REALERT_S)
         )
     else:
@@ -2003,17 +2055,30 @@ async def _wait_tick(
     return False
 
 
-#: The frozen gate waits this long for a reply, inside the unit's
-#: TimeoutStartSec (3900 s) with room for an approved restart; then the tick
-#: ends and the wait goes on (2 h).
+#: The frozen gate waits this long for a reply; then the tick ends and the
+#: wait goes on (2 h).
 _FROZEN_GATE_WAIT_S = 3000.0
+#: Gate 1 / Gate 2 waits have no deadline: they end only on the owner's reply
+#: or on Genesis recovering (#5348). The unit must therefore not cap the run:
+#: config/genesis-guardian.service sets TimeoutStartSec=infinity (pinned
+#: against this constant by test_the_unit_allows_the_unbounded_gate_wait).
+#: Shortening this wait to fit a unit timeout would instead end an unanswered
+#: outage unrecovered.
+_GATE_WAIT_DEADLINE_S: float | None = None
+#: Labels of the approval gates, as recorded in the state machine's open
+#: gates: a later run re-attaches to its own label's still-open prompt.
+_GATE1_LABEL = "Gate 1 (investigate)"
+_GATE2_LABEL = "Gate 2 (action)"
+_FROZEN_LABEL = "frozen-lock gate"
 #: A frozen gate (or its stand-in) that could not be delivered retries this
 #: often, not every tick.
 _GATE_RETRY_S = 600.0
 #: An APPROVE that met a backoff is kept for the next ticks, never waited out
 #: inside this one: the reply can come at _FROZEN_GATE_WAIT_S, and the
-#: post-approval path's own exec timeouts take most of what TimeoutStartSec
-#: leaves. Kept longer than this, it expires and the gate asks again.
+#: post-approval path's own exec timeouts bound each step it runs. (This is
+#: the kept approval's own bound, not a unit budget: the unit's
+#: TimeoutStartSec is infinity since #5348, so nothing here is sized to fit
+#: it.) Kept longer than this, it expires and the gate asks again.
 _KEPT_APPROVAL_MAX_S = live_drop.WAIT_REALERT_S
 
 
@@ -2214,14 +2279,17 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
 
     restart = _frozen_restart_diagnosis(hours)
     title = f"Genesis still down — update.lock unreadable for {hours}"
+    channel = _find_telegram_channel(dispatcher)
     if _escalated_if_spent(sm, restart).recommended_action == RecoveryAction.ESCALATE:  # SF5
+        # No prompt for an action that cannot run, including one a killed run
+        # left open (#5348): buttons off, owner told, before the plain alert.
+        await _retire_open_gates(sm, channel)
         await live_drop.send_wait_alert(
             sm, dispatcher, title, "The recovery budget is spent, so the Guardian cannot "
             "restart the container: manual intervention needed. It keeps waiting.",
             frozen=True,  # this wait's gate: the next in 2 h, never every tick
         )
         return False
-    channel = _find_telegram_channel(dispatcher)
     base = (
         f"incus reports the container {status or 'in an unknown state'} (not stopped), and "
         "update.lock cannot be read: the Guardian cannot tell whether a deploy is running. "
@@ -2238,11 +2306,97 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
         if channel is not None
         else " No Telegram channel can read an approval reply; the Guardian keeps waiting."
     )
-    gate = await live_drop.send_wait_alert(sm, dispatcher, title, body, gate=channel, plain=plain)
-    if channel is None or gate is None:
-        return False
+    # A frozen prompt a killed run left open is waited on again (#5348): no
+    # new prompt is sent, so a reply to the earlier message is honoured —
+    # but only for the REST of the window that prompt stated (~1 h from when
+    # it was sent, recorded with it), never a fresh window from this run:
+    # an APPROVE to an expired prompt takes the late/no-action path, not a
+    # restart. No recorded expiry means the window cannot be proven, so the
+    # prompt is retired the same way.
+    gate = sm.open_gate(_FROZEN_LABEL)
+    deadline_s = _FROZEN_GATE_WAIT_S
+    deadline_at: float | None = None  # absolute (loop monotonic), re-attach only
+    if (
+        gate is not None and channel is not None
+        and _gate_destination_differs(sm, _FROZEN_LABEL, channel)
+    ):
+        # Recorded for another Telegram destination (#5348): its id in this
+        # chat may be an unrelated message, so it is dropped from the record
+        # (not closed here, not remembered stale) and a fresh frozen prompt
+        # goes out below instead of waiting on the old id.
+        logger.warning(
+            "Dropping frozen-lock prompt recorded for another Telegram "
+            "destination — issuing a fresh prompt"
+        )
+        sm.retire_open_gate(_FROZEN_LABEL, remember_stale=False)
+        sm.persist()
+        gate = None
+    if gate is not None and channel is not None:
+        remaining = sm.open_gate_remaining_s(_FROZEN_LABEL)
+        if remaining is None or remaining <= 0:
+            await _retire_open_gates(
+                sm, channel, only_label=_FROZEN_LABEL,
+                text=(
+                    "Your earlier frozen-lock approval prompt's window has "
+                    "closed, so it is no longer active and a reply to it is "
+                    "not acted on; the Guardian keeps waiting and asks again "
+                    "in 2 h."
+                ),
+            )
+            return False
+        # Fix the absolute end BEFORE the awaited Telegram calls below: it is
+        # the prompt's own expiry, not "remaining from whenever those calls
+        # finish" — a slow send must eat the window, never extend it.
+        deadline_at = asyncio.get_running_loop().time() + remaining
+        await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
+        await channel.send_text(_REATTACHED_GATE_TEXT)
+        if asyncio.get_running_loop().time() >= deadline_at:
+            await _retire_open_gates(
+                sm, channel, only_label=_FROZEN_LABEL,
+                text=(
+                    "Your earlier frozen-lock approval prompt's window has "
+                    "closed, so it is no longer active and a reply to it is "
+                    "not acted on; the Guardian keeps waiting and asks again "
+                    "in 2 h."
+                ),
+            )
+            return False
+        deadline_s = deadline_at - asyncio.get_running_loop().time()
+    else:
+        if gate is not None:  # open, but no channel left to wait on it
+            await _retire_open_gates(sm, channel)
+        gate = await live_drop.send_wait_alert(
+            sm, dispatcher, title, body, gate=channel, plain=plain
+        )
+        if channel is None or gate is None:
+            return False
+        expires_at = (
+            datetime.now(UTC) + timedelta(seconds=_FROZEN_GATE_WAIT_S)
+        ).isoformat()
+        sm.record_open_gate(
+            _FROZEN_LABEL, gate, expires_at=expires_at,
+            destination=_channel_gate_destination(channel),
+        )
+        if not sm.persist():
+            # Undurable prompt: close it and report it inactive rather than
+            # waiting on buttons a kill would orphan, and take the
+            # delivery-retry path (a gate attempt, retried after
+            # _GATE_RETRY_S) instead of stamping this wait's gate as sent.
+            await channel.close_gate(gate)
+            sm.finish_open_gate(_FROZEN_LABEL, gate)
+            sm.state.frozen_gate_sent = False
+            sm.stamp_gate_attempt()
+            sm.persist()
+            await channel.send_text(
+                "That frozen-lock approval prompt is no longer active: it "
+                "could not be recorded, so nothing is waiting on it. The "
+                "Guardian keeps waiting and tries again."
+            )
+            return False
+        await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
     kw = await _wait_for_gate_keyword(
-        config, sm, dispatcher, channel, gate, "frozen-lock gate", deadline_s=_FROZEN_GATE_WAIT_S,
+        config, sm, dispatcher, channel, gate, _FROZEN_LABEL, deadline_s=deadline_s,
+        deadline_at=deadline_at,
     )
     if kw is None:  # no reply in time: the wait goes on, its next gate in 2 h
         return False
@@ -2330,8 +2484,10 @@ def _escalated_if_spent(sm: ConfirmationStateMachine, diagnosis: object) -> obje
 
 #: The longest backoff a deferred approved action is waited out for inside the
 #: tick (#5007). With the default budgets the waits that occur are 100 s and
-#: 300 s (main ladder) and 30-240 s (IO_TRIAGE); the cap keeps a raised
-#: max_escalations inside the unit's TimeoutStartSec. Longer is reported as not run.
+#: 300 s (main ladder) and 30-240 s (IO_TRIAGE); the cap is this wait's own
+#: bound (not sized to the unit, whose TimeoutStartSec is infinity since
+#: #5348), so a raised max_escalations cannot make one tick wait it out.
+#: Longer is reported as not run.
 _DEFERRED_WAIT_MAX_S = 900.0
 
 
@@ -2363,37 +2519,211 @@ _APPROVAL_CONFLICT_BACKOFF_S = 5
 # Consecutive 409s before we surface a "can't confirm Genesis is down" alert.
 _APPROVAL_CONFLICT_ALERT_THRESHOLD = 3
 
+#: Said when a later run re-attaches to a prompt a killed run sent (#5348):
+#: that earlier message is the one being waited on, buttons and all.
+_REATTACHED_GATE_TEXT = (
+    "The Guardian restarted while waiting for your answer. Your earlier "
+    "approval prompt is still open: tap Approve or Deny, or reply APPROVE "
+    "or DENY, to that message."
+)
+
+
+def _channel_gate_destination(channel) -> str | None:
+    """The bot/chat fingerprint of ``channel`` (telegram.py gate_destination),
+    or None for a channel that carries none (no channel, a test double): a
+    prompt recorded with a destination cannot be matched to it."""
+    if channel is None:
+        return None
+    destination = getattr(channel, "gate_destination", None)
+    return destination if isinstance(destination, str) and destination else None
+
+
+def _gate_destination_differs(sm, label: str, channel) -> bool:
+    """True when ``label``'s open prompt was NOT sent to ``channel``'s
+    destination (#5348): message ids are per chat, so the id must never be
+    waited on, closed, or answered in a different chat — where an unrelated
+    message may carry it and a reply to it could supply an approval. Both
+    destinations absent (a test double) is no evidence of a change."""
+    recorded = sm.open_gate_destination(label)
+    current = _channel_gate_destination(channel)
+    if recorded is None and current is None:
+        return False
+    return recorded != current
+
+
+async def _retire_open_gates(
+    sm, channel, keep_label: str | None = None, only_label: str | None = None,
+    text: str | None = None,
+) -> None:
+    """Still-open prompts are no longer active (#5348): buttons off, the
+    owner told in one message, ids remembered as stale so a typed reply to
+    one is answered too. Retires every open gate except ``keep_label``, or
+    only ``only_label`` when given (one gate's prompt alone is being taken
+    out of circulation, e.g. an expired frozen gate or a leftover Gate 2).
+    ``text`` replaces the generic telling when the reason matters (an
+    elapsed window reads differently from a superseded prompt). With no
+    channel the records are still cleared (nothing can be closed or said).
+
+    A prompt recorded for a DIFFERENT destination than ``channel``'s is only
+    dropped from the record: closing it here would edit an unrelated message
+    in this chat, and remembering its id as stale would let a reply to that
+    unrelated message read as an answer to the old prompt (#5348)."""
+    retired: list[tuple[str, int]] = []
+    dropped = False
+    for label in list(sm.state.open_gates):
+        if only_label is not None and label != only_label:
+            continue
+        if label == keep_label:
+            continue
+        if _gate_destination_differs(sm, label, channel):
+            logger.warning(
+                "Dropping Gate prompt %s recorded for another Telegram "
+                "destination — not closing it in this chat", label,
+            )
+            sm.retire_open_gate(label, remember_stale=False)
+            dropped = True
+            continue
+        msg_id = sm.retire_open_gate(label)
+        if msg_id is not None:
+            retired.append((label, msg_id))
+    if not retired:
+        if dropped:
+            sm.persist()
+        return
+    sm.persist()
+    if channel is None:
+        return
+    for _label, msg_id in retired:
+        await channel.close_gate(msg_id)
+    if text is None:
+        names = ", ".join(label for label, _msg_id in retired)
+        text = (
+            f"An earlier Guardian approval prompt ({names}) is no longer active. "
+            "Please answer the latest prompt instead."
+        )
+    await channel.send_text(text)
+
+
+async def _gate_to_wait(
+    sm, channel, label: str, text: str, reuse: bool = True,
+) -> int | None:
+    """The gate prompt to wait on for ``label`` (#5348): a still-open prompt
+    a killed run left is re-used (no new prompt, its buttons still live, and
+    the owner told it is the one being waited on); otherwise ``text`` is sent
+    and recorded+persisted before the wait, and any other label's open prompt
+    is retired as no longer active.
+
+    ``reuse=False`` (Gate 2): a leftover prompt is NEVER waited on — retired
+    (buttons off, owner told) before the fresh ``text`` goes out, because an
+    approval must match the exact action this run will execute and a fresh
+    diagnosis can propose a different one than the earlier prompt described.
+
+    None when the send failed, or when the sent prompt could not be
+    persisted: waiting on a prompt a kill would lose from disk leaves live
+    buttons nothing reads, so it is closed and reported inactive instead and
+    the caller takes its delivery-retry path.
+
+    A leftover prompt recorded for a different Telegram destination (the
+    chat/bot changed while it was open, #5348) is never waited on either:
+    message ids are per chat, so that id in this chat may be an unrelated
+    message whose reply must not supply an approval. It is dropped from the
+    record (not closed here, not remembered stale) and ``text`` goes out
+    fresh in this channel instead."""
+    existing = sm.open_gate(label)
+    if existing is not None and reuse and not _gate_destination_differs(sm, label, channel):
+        # This wait supersedes any between-gates continuation (#5348).
+        sm.clear_gate1_approved_pending()
+        await _retire_open_gates(sm, channel, keep_label=label)
+        sm.persist()
+        await channel.send_text(_REATTACHED_GATE_TEXT)
+        return existing
+    if existing is not None:
+        await _retire_open_gates(sm, channel, only_label=label)
+    msg_id = await channel.send_gate(text)
+    if msg_id is None:
+        return None
+    sm.record_open_gate(
+        label, msg_id, destination=_channel_gate_destination(channel),
+    )
+    if label in (_GATE1_LABEL, _GATE2_LABEL):
+        # A fresh Gate 1/Gate 2 prompt supersedes the between-gates
+        # continuation, in the same checkpoint that records the prompt.
+        sm.clear_gate1_approved_pending()
+    if not sm.persist():
+        await channel.close_gate(msg_id)
+        sm.finish_open_gate(label, msg_id)
+        await channel.send_text(
+            "That Guardian approval prompt is no longer active: it could not "
+            "be recorded, so nothing is waiting on it. The Guardian will ask "
+            "again."
+        )
+        return None
+    await _retire_open_gates(sm, channel, keep_label=label)
+    return msg_id
+
+
+def _gate_ids(gate_msg_id: int | Iterable[int]) -> tuple[int, ...]:
+    """The prompt ids a wait accepts: one, or several when a later run waits
+    on an earlier run's still-open prompt as well as its own (#5348)."""
+    if isinstance(gate_msg_id, int):
+        return (gate_msg_id,)
+    return tuple(dict.fromkeys(gate_msg_id))
+
 
 async def _wait_for_gate_keyword(
     config: GuardianConfig,
     sm: ConfirmationStateMachine,
     dispatcher: AlertDispatcher,
     telegram_channel: TelegramAlertChannel,
-    gate_msg_id: int,
+    gate_msg_id: int | Iterable[int],
     gate_label: str,
     deadline_s: float | None = None,
+    deadline_at: float | None = None,
 ) -> str | None:
     """Block until the user taps Approve/Deny on the gate message (or replies
     APPROVE/DENY to it), then remove its buttons.
 
-    Self-cancels (returns "__RECOVERED__") if health returns on its own while
-    waiting — no fixed timeout. Returns "APPROVE", "DENY", or "__RECOVERED__".
+    Accepts a tap/reply to any of ``gate_msg_id``'s ids: a later run waiting
+    on an earlier run's still-open prompt for this gate (#5348). A first
+    answer to a stale prompt of this episode is said to be no longer active
+    and the wait goes on. Self-cancels (returns "__RECOVERED__") if health
+    returns on its own while waiting — no fixed timeout unless ``deadline_s``
+    bounds one (the frozen gate). Returns "APPROVE", "DENY", or "__RECOVERED__".
 
     On each loop iteration:
       1. Re-check health — if recovered, the caller stands down (no action).
-      2. Long-poll getUpdates for a tap on, or a reply to, gate_msg_id.
+      2. Long-poll getUpdates for a tap on, or a reply to, a gate id.
       3. On 409 Conflict, count it; after N consecutive, alert that the main
          bot appears alive (can't confirm Genesis is down), then back off.
     """
+    gate_ids = _gate_ids(gate_msg_id)
+    result: str | None = None
     try:
-        return await _gate_wait_loop(
-            config, sm, dispatcher, telegram_channel, gate_msg_id, gate_label, deadline_s,
+        result = await _gate_wait_loop(
+            config, sm, dispatcher, telegram_channel, gate_ids, gate_label, deadline_s,
+            deadline_at,
         )
+        return result
     finally:
+        if result == "APPROVE" and gate_label == _GATE1_LABEL:
+            # Between-gates continuation (#5348): persisted BEFORE Gate 1's
+            # open record is removed below, so a kill during the ensuing
+            # diagnosis (when the last open prompt is already gone and
+            # down_alert_sent is set) still leaves a resumable episode —
+            # the next run restarts the approval flow instead of staying
+            # quiet until an auto-reset. A kill between this checkpoint and
+            # the removal leaves both records, and the still-open Gate 1
+            # prompt takes precedence (re-attach, owner answers again).
+            sm.mark_gate1_approved_pending()
+            sm.persist()
         # The buttons go once the wait ends, however it ends (an answer, the
         # deadline, Genesis recovering on its own), so no tap is left that
-        # nothing will read.
-        await telegram_channel.close_gate(gate_msg_id)
+        # nothing will read. The ids are remembered as this episode's stale
+        # prompts (#5348), so a late typed reply to one is answered.
+        for msg_id in gate_ids:
+            await telegram_channel.close_gate(msg_id)
+            sm.finish_open_gate(gate_label, msg_id)
+        sm.persist()
 
 
 async def _gate_wait_loop(
@@ -2401,19 +2731,27 @@ async def _gate_wait_loop(
     sm: ConfirmationStateMachine,
     dispatcher: AlertDispatcher,
     telegram_channel: TelegramAlertChannel,
-    gate_msg_id: int,
+    gate_ids: tuple[int, ...],
     gate_label: str,
     deadline_s: float | None,
+    deadline_at: float | None = None,
 ) -> str | None:
     keywords = frozenset({"APPROVE", "DENY"})
-    end = asyncio.get_running_loop().time() + (deadline_s or 0.0)
+    stale_ids = sm.stale_gate_ids(excluding=gate_ids)
+    # An absolute deadline (the frozen gate re-attached to a killed run's
+    # prompt, #5348) wins over a duration: it was fixed at the prompt's own
+    # expiry, so time spent in awaits before this loop eats the window
+    # instead of re-arming it from whenever the loop starts.
+    has_deadline = deadline_s is not None or deadline_at is not None
+    loop = asyncio.get_running_loop()
+    end = deadline_at if deadline_at is not None else loop.time() + (deadline_s or 0.0)
     consecutive_conflicts = 0
     waited_s = 0.0
     last_liveness_log = 0.0
 
     while True:
         # A deadline (the frozen gate) holds on every path, 409s included.
-        if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+        if has_deadline and loop.time() >= end:
             return None
         # 1. Self-cancel on genuine recovery (no fixed timeout — only health
         #    recovery ends the wait, per spec).
@@ -2421,8 +2759,9 @@ async def _gate_wait_loop(
         if not recheck.failed_signals:
             return "__RECOVERED__"
 
-        # 2. Long-poll for a reply keyword (blocks server-side ~25s).
-        kw = await telegram_channel.poll_for_keyword(gate_msg_id, keywords)
+        # 2. Long-poll for a reply keyword (blocks server-side ~25s), to any
+        #    of this wait's gate ids; stale ids are reported, not acted on.
+        kw = await telegram_channel.poll_for_keyword(gate_ids, keywords, 25, stale_ids)
 
         if kw == CONFLICT_SENTINEL:
             consecutive_conflicts += 1
@@ -2450,9 +2789,18 @@ async def _gate_wait_loop(
 
         consecutive_conflicts = 0
 
+        if kw == STALE_SENTINEL:
+            # Answered a prompt that is no longer this gate (#5348): said,
+            # once per stale update (the channel dedups replays), and waited on.
+            await telegram_channel.send_text(
+                "That earlier Guardian approval prompt is no longer active. "
+                "Please answer the current prompt instead."
+            )
+            continue
+
         if kw in ("APPROVE", "DENY"):
             # A reply read after the deadline, from a poll begun before it.
-            if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+            if has_deadline and loop.time() >= end:
                 return "__LATE__"
             return kw
 
@@ -2522,12 +2870,28 @@ async def _execute_recovery_with_approval(
         # ESCALATE is not an automated action — it means "all automated
         # recovery options exhausted, alert the user." No approval gate
         # needed because there's nothing to approve. The recovery engine
-        # sends a clear alert asking for manual intervention.
+        # sends a clear alert asking for manual intervention. A prompt a
+        # killed run left open (#5348) is no longer active either: buttons
+        # off, owner told, before the escalation goes out.
+        if sm.state.open_gates:
+            await _retire_open_gates(sm, _find_telegram_channel(dispatcher))
+        # No gate will follow this escalation: a between-gates continuation
+        # (#5348) is spent here, not left to re-diagnose every tick.
+        sm.clear_gate1_approved_pending()
+        sm.persist()
         await recovery_engine.execute(diagnosis)
         return
 
     telegram_channel = _find_telegram_channel(dispatcher)
     if telegram_channel is None:
+        # No channel can wait on a prompt a killed run left open (#5348):
+        # its record goes, so this does not re-diagnose every tick.
+        await _retire_open_gates(sm, None)
+        # Likewise a between-gates continuation (#5348): no channel can
+        # resume it, and the manual-intervention alert below is this
+        # episode's one telling.
+        sm.clear_gate1_approved_pending()
+        sm.persist()
         # No Telegram channel — we cannot run the keyword-reply gate. Fall
         # back to alerts-only: report that recovery needs manual action.
         # NEVER auto-recover without the approval gate (gate everything).
@@ -2564,7 +2928,8 @@ async def _execute_recovery_with_approval(
         "<b>Tap Approve</b> to authorize recovery, or Deny "
         "(or reply APPROVE or DENY to this message)."
     )
-    gate1_msg_id = await telegram_channel.send_gate(gate1_text)
+    # A Gate 1 prompt a killed run sent is waited on again (#5348), not resent.
+    gate1_msg_id = await _gate_to_wait(sm, telegram_channel, _GATE1_LABEL, gate1_text)
     if gate1_msg_id is None:
         logger.error("Failed to send Gate 1 prompt — cannot run approval gate")
         await dispatcher.send(Alert(
@@ -2583,7 +2948,8 @@ async def _execute_recovery_with_approval(
         return
 
     kw = await _wait_for_gate_keyword(
-        config, sm, dispatcher, telegram_channel, gate1_msg_id, "Gate 1 (investigate)",
+        config, sm, dispatcher, telegram_channel, gate1_msg_id, _GATE1_LABEL,
+        deadline_s=_GATE_WAIT_DEADLINE_S,
     )
 
     if kw == "__RECOVERED__":
@@ -2709,6 +3075,10 @@ async def _execute_recovery_with_approval(
                 "Investigation complete — no safe automated recovery available. "
                 "Escalating for manual intervention."
             )
+        # No Gate 2 follows this escalation: the between-gates continuation
+        # (#5348) is spent here, before the escalation goes out.
+        sm.clear_gate1_approved_pending()
+        sm.persist()
         await recovery_engine.execute(diagnosis)
         return
 
@@ -2716,7 +3086,12 @@ async def _execute_recovery_with_approval(
     gate2_text = _gate2_text(
         diagnosis, diagnosis.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK,
     )
-    gate2_msg_id = await telegram_channel.send_gate(gate2_text)
+    # Never Gate 1-like (#5348): Gate 2 is never re-used — a leftover prompt
+    # is retired and this diagnosis's own Gate 2 goes out fresh, so the
+    # approval always names the exact action that will run.
+    gate2_msg_id = await _gate_to_wait(
+        sm, telegram_channel, _GATE2_LABEL, gate2_text, reuse=False,
+    )
     if gate2_msg_id is None:
         logger.error("Failed to send Gate 2 prompt — no recovery executed")
         await dispatcher.send(Alert(
@@ -2732,7 +3107,8 @@ async def _execute_recovery_with_approval(
         return
 
     kw2 = await _wait_for_gate_keyword(
-        config, sm, dispatcher, telegram_channel, gate2_msg_id, "Gate 2 (action)",
+        config, sm, dispatcher, telegram_channel, gate2_msg_id, _GATE2_LABEL,
+        deadline_s=_GATE_WAIT_DEADLINE_S,
     )
 
     if kw2 == "__RECOVERED__":

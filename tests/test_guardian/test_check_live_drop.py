@@ -1356,6 +1356,129 @@ async def test_the_frozen_gate_waits_quietly_until_due():
     dispatcher.send.assert_not_awaited()
 
 
+async def test_a_frozen_prompt_a_killed_run_left_open_is_waited_on_again():
+    """#5348: the frozen gate a killed run was waiting on (its id persisted,
+    its last alert only minutes old, so no 2 h re-alert is due) is due at
+    once: this tick waits on that same message and sends no new prompt, so a
+    reply to the earlier message is honoured."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)  # the gate went out minutes ago, not 2 h
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42,
+        expires_at=(datetime.now(UTC) + timedelta(minutes=50)).isoformat(),
+    )
+    channel = _frozen_channel("DENY")
+    channel.send_gate = AsyncMock(return_value=7)  # its own mock, must stay unused
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.send_gate.assert_not_awaited()  # no new prompt
+    assert channel.poll_for_keyword.await_args_list[0].args[0] == (42,)
+    channel.close_gate.assert_awaited_once_with(42)  # buttons off once denied
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert any("still open" in t for t in texts)  # told it is waited on
+    assert sm.state.waiting_on_update_lock is True and sm.state.open_gates == {}
+
+
+async def test_a_frozen_prompt_from_another_chat_is_not_waited_on():
+    """#5348: the frozen prompt a killed run left open was sent to a different
+    Telegram destination than this channel's (chat/bot changed): its id here
+    may be an unrelated message, so it is dropped (not closed in this chat,
+    not remembered stale) and a fresh frozen prompt is waited on instead."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)  # the gate went out minutes ago, not 2 h
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42, destination="chat-a",
+        expires_at=(datetime.now(UTC) + timedelta(minutes=50)).isoformat(),
+    )
+    channel = _frozen_channel("DENY")
+    channel.gate_destination = "chat-b"
+    channel.send_gate = AsyncMock(return_value=7)
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.send_gate.assert_awaited_once()  # a fresh prompt in this chat
+    assert channel.poll_for_keyword.await_args_list[0].args[0] == (7,)  # never 42
+    channel.close_gate.assert_awaited_once_with(7)  # 42 not closed here
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert not any("still open" in t for t in texts)
+    assert 42 not in sm.state.stale_gate_ids
+    assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
+
+
+async def test_a_frozen_prompt_whose_window_elapsed_is_retired_not_waited_on():
+    """#5348: a prompt sent at t=0 with a ~1 h window, re-attached to after
+    that window, is not waited on with a fresh window: buttons off, owner
+    told the window closed, and no reply is read (an APPROVE to it cannot
+    restart the container)."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42,
+        expires_at=(datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+    )
+    channel = _frozen_channel("APPROVE")
+    channel.send_gate = AsyncMock(return_value=7)
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.poll_for_keyword.assert_not_awaited()
+    channel.send_gate.assert_not_awaited()
+    channel.close_gate.assert_awaited_once_with(42)
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert any("window has closed" in t for t in texts)
+    assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
+
+
+async def test_a_frozen_prompt_expiring_during_reattach_is_not_waited_on():
+    """#5348: the remaining window is read BEFORE the re-attach sends, and a
+    slow Telegram call there must eat the window, not extend it: with the
+    expiry passing while the re-attached notice is being sent, the prompt is
+    retired (window closed) instead of waited on with a fresh deadline
+    computed after the sends — a late APPROVE to it must not restart."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42,
+        expires_at=(datetime.now(UTC) + timedelta(seconds=0.5)).isoformat(),
+    )
+    channel = _frozen_channel("APPROVE")
+    channel.send_gate = AsyncMock(return_value=7)
+    sent: list[str] = []
+    real_sleep = asyncio.sleep  # _tick patches asyncio.sleep; keep the real one
+
+    async def slow_send_text(text, *args, **kwargs):
+        sent.append(text)
+        await real_sleep(1.0)  # the window expires during this send
+        return 1
+
+    channel.send_text = AsyncMock(side_effect=slow_send_text)
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.poll_for_keyword.assert_not_awaited()  # never waited on past expiry
+    channel.send_gate.assert_not_awaited()
+    channel.close_gate.assert_awaited_once_with(42)  # buttons off
+    assert any("window has closed" in t for t in sent)
+    assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
+
+
+async def test_a_frozen_prompt_that_cannot_be_persisted_is_closed_not_waited_on():
+    """#5348: the checkpoint after sending the frozen prompt fails, so the
+    prompt is closed and reported inactive instead of waited on (a kill
+    would orphan its buttons), on the delivery-retry path."""
+    config = _armed()
+    sm = _waiting_sm(config, 2.5)
+    channel = _frozen_channel("APPROVE")
+    channel.send_gate = AsyncMock(return_value=7)
+    with patch.object(sm, "persist", return_value=False):
+        await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.poll_for_keyword.assert_not_awaited()
+    channel.close_gate.assert_awaited_once_with(7)
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert any("no longer active" in t for t in texts)
+    assert sm.state.open_gates == {}
+    assert sm.state.frozen_gate_sent is False
+    assert sm.state.gate_attempt_at is not None  # retries after _GATE_RETRY_S
+    assert sm.state.waiting_on_update_lock is True
+
+
 async def test_frozen_approve_restarts_while_the_lock_is_still_unreadable():
     config = _armed()
     sm = _waiting_sm(config, 2.5)
