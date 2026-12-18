@@ -89,6 +89,31 @@ async def _one_pr_observation(db, number: int, repo: str = "acme/widget") -> dic
         ("", "unlabeled"),
         # P4 is not in the vocabulary — never guessed into a bucket
         ("P4 hypothetical severity", "unlabeled"),
+        # A later **Example** span is not a CodeRabbit header: the P-level
+        # parser must still run (a whole-body span search downgraded this
+        # to unlabeled).
+        ("[P1] broken\n\n**Example**\n\nsome example", "blocker"),
+        # A normal CodeRabbit header names its level in a LATER field; the
+        # category field alone (Potential issue) carries no level.
+        ("_⚠️ Potential issue_ | _🟡 Minor_\n\nbody", "note"),
+        ("_🎯 Functional Correctness_ | _🟠 Major_ | _⚡ Quick win_\nbody", "should_fix"),
+        ("**🩺 Stability** | **🔴 Critical** | **⚡ Quick win**\nbody", "blocker"),
+        # A lone bold line is the finding TITLE, never a header.
+        ("**🟠 Major**\n\nbody", "unlabeled"),
+        # Devin: the emoji is the first token after the metadata tag; the
+        # JSON carries id/kind, never a marker key.
+        (
+            '<!-- devin-review-comment {"id": "B1", "kind": "bug"} -->\n\n🔴 **Bug**',
+            "blocker",
+        ),
+        (
+            '<!-- devin-review-comment {"id": "B1", "kind": "bug"} -->\n\n🟡 **Bug**',
+            "note",
+        ),
+        (
+            '<!-- devin-review-comment {"id": "B1", "kind": "bug"} -->\n\n🔍 **Info**',
+            "unlabeled",
+        ),
     ],
 )
 def test_parse_severity_matrix(body, expected):
