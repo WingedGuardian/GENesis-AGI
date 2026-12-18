@@ -2148,6 +2148,9 @@ other intake evidence retains its dated basis.
   operator-only per-item release requires explicit replay acknowledgement and
   an unchanged source, then returns through normal approval/claim handling.
   Recovery procedure and limits: `docs/reference/inbox-replay-safety.md`.
+  Parked-alert delivery acceptance tiers (queue record and drain handoff
+  measured; installed recipient rendering still deferred to an
+  operator-authorized test): `docs/reference/inbox-parked-alert-acceptance.md`.
 - **Inbox vault sync** (`scripts/inbox_sync.sh`, run by
   `genesis-inbox-sync.timer` every 5 minutes; enabled everywhere, a no-op
   unless `inbox_monitor.sync_remote` names an rclone remote). It mirrors notes

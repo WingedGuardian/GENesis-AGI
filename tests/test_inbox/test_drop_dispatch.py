@@ -1935,6 +1935,93 @@ async def test_path_text_never_reaches_the_alert(
 
 
 @pytest.mark.asyncio
+async def test_parked_alert_text_survives_the_drain_handoff_unchanged(
+    db, inbox_dir, mock_invoker, mock_session_manager,
+):
+    """#4530: tiers 1-2 of the #2533 delivery acceptance, measured locally.
+
+    Tier 1 is the durable queue record the monitor flush writes; tier 2 is
+    that record handed, byte-for-byte, through the real container drainer
+    (``runtime/init/alert_drain``) to the outreach boundary. A scripted
+    FAILED status keeps the entry for retry and a scripted DELIVERED status
+    unlinks it. Neither scripted status is recipient evidence: no Telegram
+    channel, provider or owner queue is touched, and tier 3 (a confirmed
+    recipient rendering on an installed, operator-authorized test) is not
+    established by this test. See
+    ``docs/reference/inbox-parked-alert-acceptance.md``.
+    """
+    from genesis.inbox.url_coverage import _coverage_url_label
+    from genesis.outreach.types import OutreachResult, OutreachStatus
+    from genesis.runtime.init import alert_drain
+
+    url = (
+        "https://synthuser:SYNTHUSERINFOSECRET@synthetic-host.example"
+        "/SYNTHPATHSECRET/readable-slug?SYNTHQUERYSECRET=1#SYNTHFRAGSECRET"
+    )
+    secrets = (
+        "synthuser", "SYNTHUSERINFOSECRET", "SYNTHPATHSECRET",
+        "readable-slug", "SYNTHQUERYSECRET", "SYNTHFRAGSECRET",
+    )
+    expected_label = f"synthetic-host.example — line 3 ({_coverage_url_label(url)})"
+
+    class _RecordingPipeline:
+        """Outreach stand-in returning one scripted status per drain."""
+
+        def __init__(self, status):
+            self._status = status
+            self.calls = []
+
+        async def submit_raw(self, text, request, **_kw):
+            self.calls.append((text, request))
+            return OutreachResult(
+                outreach_id="x", status=self._status, channel="telegram",
+                message_content=text, governance_result=None,
+            )
+
+    mock_invoker.run.return_value = _ok(_UNCOVERED)
+    mon = _monitor_cfg(db, inbox_dir, mock_invoker, mock_session_manager)
+    (inbox_dir / "Genesis.md").write_text(f"synthetic first note\n\n{url}\n")
+    await mon.check_once()
+
+    # Tier 1: the local durable queue record, resolved at flush (send-time).
+    queued = [a for a in _queued_alerts() if a.get("source") == "inbox"]
+    assert len(queued) == 1, queued
+    entry = queued[0]
+    assert entry["severity"] == "warning"
+    queued_text = f"{entry['title']}\n\n{entry['body']}"
+    assert expected_label in queued_text, queued_text
+    for secret in secrets:
+        assert secret not in queued_text, (secret, queued_text)
+
+    # Tier 2, attempt: a transient failure keeps the SAME entry queued.
+    failing = _RecordingPipeline(OutreachStatus.FAILED)
+    await alert_drain._make_drainer(
+        SimpleNamespace(_outreach_pipeline=failing, _db=None)
+    )()
+    assert len(failing.calls) == 1
+    handed_text, request = failing.calls[0]
+    assert handed_text == queued_text
+    assert expected_label in handed_text
+    assert request.signal_type == "queued_alert"
+    assert request.topic.startswith("alert:inbox:parked:")
+    for secret in secrets:
+        assert secret not in handed_text, (secret, handed_text)
+        assert secret not in (request.context or ""), (secret, request.context)
+        assert secret not in request.topic, (secret, request.topic)
+    assert [a for a in _queued_alerts() if a.get("source") == "inbox"] == [entry]
+
+    # Tier 2, terminal handoff: scripted DELIVERED unlinks, text unchanged.
+    # This proves the handoff only; it is not a Telegram delivery receipt.
+    delivering = _RecordingPipeline(OutreachStatus.DELIVERED)
+    await alert_drain._make_drainer(
+        SimpleNamespace(_outreach_pipeline=delivering, _db=None)
+    )()
+    assert len(delivering.calls) == 1
+    assert delivering.calls[0][0] == queued_text
+    assert [a for a in _queued_alerts() if a.get("source") == "inbox"] == []
+
+
+@pytest.mark.asyncio
 async def test_same_named_files_in_different_folders_are_told_apart(
     db, inbox_dir, mock_invoker, mock_session_manager,
 ):
