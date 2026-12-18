@@ -18,10 +18,32 @@ helpers for managed consumers. Its existing `_bootstrap_health` and
 their original transport options. Preparation is once per process: existing
 profile middleware and degraded health setup remain eager; DB-backed resources,
 read pools, bookmark policy and cleanup stay in the ordinary lifespan. Missing
-memory DB still refuses, while health keeps its degraded mode. This preparation
-seam does not itself implement the local/shared union. In particular, ordinary
-health cleanup still owns process-global browser cleanup; any later composition
-must settle all local browser work before that lifespan exits.
+memory DB still refuses, while health keeps its degraded mode.
+
+## Ordinary health reads
+
+At the effective `health-reads` stage, the exact ordinary health stdio command
+can forward the five health-floor reads. The selected adapter must use that
+same command. Selection and endpoint settings come from the same configuration
+read. The unit must be ready and the interpreter and source must qualify. Once
+the launcher prepares the ordinary health server, a two-second authenticated
+`HEAD` check confirms that the shared backend serves the same catalog. The
+launcher reuses the prepared server in ordinary mode on refusal or timeout.
+This check happens before claiming stdio. The shipped ceiling is `off` and
+the default adapter is empty. Labelled and external clients select ordinary stdio.
+
+One prepared health server owns discovery, protocol state, local tools and
+browser cleanup. It retains the ordinary catalog, context, progress and
+lifespan. Eligible reads keep their original request IDs through the shared
+service. Local work settles before browser cleanup returns.
+
+Mixed health reads use `/mcp/health/v2` on the existing health service and
+session manager. The backend compares the catalog revision on the authenticated
+HTTP request before SDK dispatch. The route refuses an incompatible catalog,
+including when a modern client reuses its connection after an idle restart.
+Older services do not serve that route. The mixed frontend keeps using the
+versioned route after a restart and never replays a read with an uncertain
+outcome. The explicit forwarder continues to use `/mcp/v1`.
 
 ## Explicit invocation
 

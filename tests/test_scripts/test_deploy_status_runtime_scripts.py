@@ -102,6 +102,10 @@ EXEMPT: dict[tuple[str, str], str] = {
         "loaded afresh by the shared MCP service (genesis_mcp_server.py "
         "--shared-service), a separate process; genesis-server never imports it"
     ),
+    ("mcp/shared_settings.py", "scripts/genesis_mcp_server.py"): (
+        "the ordinary health launcher path, compared against the candidate "
+        "argv; never imported, run or read"
+    ),
     ("cc/invoker.py", "scripts/hooks/cc_span_hook.py"): (
         "registered as a PostToolUse hook for the Claude Code sessions the server "
         "launches; it runs inside those sessions, never in the server"

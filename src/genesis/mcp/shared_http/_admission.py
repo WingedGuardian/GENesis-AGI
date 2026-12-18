@@ -8,7 +8,15 @@ from mcp_types import jsonrpc_message_adapter
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
-from genesis.mcp.shared_paths import BASE_ENDPOINT, FORWARDER_ENDPOINT
+from genesis.mcp.external_profiles import HEALTH_FLOOR_TOOLS
+from genesis.mcp.shared_paths import (
+    BASE_ENDPOINT,
+    FORWARDER_ENDPOINT,
+    HEALTH_CATALOG_HEADER,
+    HEALTH_READ_ENDPOINT,
+)
+
+from ._auth import authenticated_caller
 
 
 class _Object(dict):
@@ -80,13 +88,18 @@ class EnvelopeGuard:
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or scope["method"] != "POST"
-                or scope["path"] not in {BASE_ENDPOINT, FORWARDER_ENDPOINT}):
+                or scope["path"] not in {BASE_ENDPOINT, FORWARDER_ENDPOINT, HEALTH_READ_ENDPOINT}):
             return await self.app(scope, receive, send)
         try:
             body = await Request(scope, receive).body()
-            validate_envelope(body)
+            frame = validate_envelope(body)
         except (ValueError, ClientDisconnect):
             return await Response("Invalid MCP envelope", status_code=400)(scope, receive, send)
+        if scope["path"] == HEALTH_READ_ENDPOINT and frame.get("method") == "tools/call":
+            params = frame.get("params")
+            name = params.get("name") if isinstance(params, dict) else None
+            if not isinstance(name, str) or name not in HEALTH_FLOOR_TOOLS:
+                return await Response("Tool unavailable on health read route", status_code=400)(scope, receive, send)
         consumed = False
 
         async def replay():
@@ -97,3 +110,20 @@ class EnvelopeGuard:
             return await receive()
 
         await self.app(scope, replay, send)
+
+
+class HealthReadRoute:
+    """Verify the exact request against this backend before SDK dispatch."""
+
+    def __init__(self, app, revision, enabled):
+        self.app, self.revision, self.enabled = app, revision, enabled
+
+    async def __call__(self, scope, receive, send):
+        request = Request(scope)
+        caller = authenticated_caller(scope)
+        if (caller.profile is not None or self.enabled() is not True
+                or request.headers.getlist(HEALTH_CATALOG_HEADER) != [self.revision]):
+            return await Response("Incompatible shared health catalog", status_code=409)(scope, receive, send)
+        if request.method == "HEAD":
+            return await Response(status_code=204)(scope, receive, send)
+        await self.app(scope, receive, send)
