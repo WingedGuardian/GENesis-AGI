@@ -1853,8 +1853,12 @@ def test_user_config_skips_per_box_transient_and_section8_files(backup_env, tmp_
     genesis.yaml (section 8 owns it) are never backed up."""
     cfg = _seed_user_config(backup_env["home"])
     for name in ("codebase-managed.json", "codebase-managed.json.0a1b2c", "tmpab12.yaml.tmp",
-                 "genesis.malformed-20260101T000000.yaml"):
+                 "genesis.malformed-20260101T000000.yaml", ".gpg-restore-abcd1234",
+                 ".genesis.yaml.restore-tmp-12125"):
         (cfg / name).write_text("x\n")
+    staging = cfg / ".gpg-restore-credentials"
+    staging.mkdir(mode=0o700)
+    (staging / "restore-abcd1234.tmp").write_text("synthetic interrupted restore\n")
     offsite = tmp_path / "offsite"
     offsite.mkdir()
     proc = _run_local(backup_env, offsite)

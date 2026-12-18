@@ -184,6 +184,34 @@ _cleanup_plaintext() {
             rm -rf -- "$_pv_tmp" 2>/dev/null || true
         done
     fi
+    # Every decrypt_file stages its plaintext in <dst dir>/.gpg-restore-credentials.
+    # A decrypt child killed outright (OOM, SIGKILL) leaves that stage behind,
+    # and nothing else sweeps it until a later restore into the same dir. Only
+    # the dirs this run decrypted into, through cred_integrity's own sweep: it
+    # takes the lock every live stage is held under, and skips a held one.
+    # A non-zero exit means a stage may remain (one a live restore holds, a dir
+    # that is not ours): say so, and let nothing here change the exit status.
+    if [ "${#_DECRYPT_DIRS[@]}" -gt 0 ]; then
+        if ! python3 "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" \
+            sweep-stages "${_DECRYPT_DIRS[@]}" >/dev/null 2>&1; then
+            log "Stage sweep: a decrypt stage may remain in .gpg-restore-credentials under: ${_DECRYPT_DIRS[*]}" 2>/dev/null || true
+        fi
+    fi
+}
+# _record_decrypt_dir <dir>: record a dir decrypt_file is about to decrypt into,
+# BEFORE the decrypt starts, for the EXIT trap's stage sweep. The resolved path
+# is recorded: the decrypt follows a symlinked dir, and the sweep opens what it
+# is given without following one. Recorded in this shell only: a decrypt_file
+# run inside a subshell ($(...), a pipeline) would record nothing the trap sees.
+_DECRYPT_DIRS=()
+_record_decrypt_dir() {
+    local d real
+    real="$(realpath -e -- "$1" 2>/dev/null)" || real="$1"
+    [ -n "$real" ] || real="$1"
+    for d in "${_DECRYPT_DIRS[@]:-}"; do
+        [ "$d" = "$real" ] && return 0
+    done
+    _DECRYPT_DIRS+=("$real")
 }
 trap '_cleanup_plaintext; _write_status; _release_deploy_marker; backend_cleanup' EXIT
 
@@ -339,6 +367,7 @@ _cred_fallback_sources() {
 decrypt_file() {
     local src="$1" dst="$2"
     backup_passphrase_valid "$_BACKUP_PASSPHRASE" || return 1
+    _record_decrypt_dir "$(dirname -- "$dst")"
     printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
         "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" decrypt-backup "$src" "$dst" 2>/dev/null
 }

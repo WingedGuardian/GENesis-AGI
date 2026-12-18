@@ -578,7 +578,7 @@ def test_archive_crypto_preserves_native_errors_and_rejects_exit_zero(capture_se
         else:
             assert results[0].returncode == 0
         assert target.read_bytes() == b"previous destination"
-        assert not list(target.parent.glob(".gpg-restore-*"))
+        assert not list(target.parent.glob(".gpg-restore-credentials/*.tmp"))
     finally:
         actual(["gpgconf", "--homedir", str(root.parent / "gpg"), "--kill", "gpg-agent"],
                capture_output=True, check=False)

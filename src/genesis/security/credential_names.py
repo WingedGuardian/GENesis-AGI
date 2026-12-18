@@ -88,6 +88,8 @@ def is_credential_component(part: str) -> bool:
     narrows a measured exposure; it does not close the category.
     """
     name = part.lower()
+    if re.fullmatch(r"\.gpg-restore-[a-z0-9_]{8}", name):
+        return True
     if name in _CREDENTIAL_NAMES:
         return True
     if name.endswith(_CREDENTIAL_SUFFIXES):

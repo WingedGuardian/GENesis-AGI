@@ -25,6 +25,9 @@ Credential entry points and a shared authenticated backup-decryption facility:
   bytes are tentative until then: the consumer (backup.sh's restore check
   feeding an in-memory database) may examine them locally but must trust its
   result only on exit 0. No plaintext file is written.
+- **sweep-stages**: remove the decrypt stages a killed restore abandoned in the
+  given directories, under the same lock live restores hold (restore.sh's exit
+  cleanup).
 
 Trigger policy (locked): restore fires STRICTLY on observed corruption
 (missing-with-backup / empty / NUL-zeroed / unparseable / missing structural
@@ -42,6 +45,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import stat
@@ -441,6 +445,140 @@ def _gpg_decrypt(src: Path, passphrase: str) -> bytes:
     return _gpg_run(src, passphrase, subprocess.PIPE, None, timeout=60)
 
 
+_STAGE_DIR_NAME = ".gpg-restore-credentials"
+
+
+def _sweep_stage_entries(dir_fd: int) -> None:
+    """Unlink abandoned stages; the caller holds the staging directory's lock.
+
+    Every live stage is created and removed under that exclusive lock, so any
+    ``restore-*.tmp`` seen while holding it belongs to a restore that died.
+    """
+    for name in os.listdir(dir_fd):
+        if not name.startswith("restore-") or not name.endswith(".tmp"):
+            continue
+        with contextlib.suppress(FileNotFoundError):
+            entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid():
+                os.unlink(name, dir_fd=dir_fd)
+
+
+@contextlib.contextmanager
+def _restore_stage(directory: Path):
+    """Keep authenticated restore staging private and sweep abandoned stages.
+
+    The staging directory exists only while a stage is live or abandoned: a
+    restore that finishes, either way, removes it when it is empty, so a
+    restore adds nothing beside its target. A killed restore leaves it holding
+    the stage. The next restore into the same directory sweeps that stage and
+    then the directory, and so does ``sweep_restore_stages`` (the
+    ``sweep-stages`` command restore.sh's exit cleanup runs on the directories
+    it decrypted into), under the same lock.
+    """
+    # The final component identifies credentials to file-serving tools even
+    # when they run under the same UID and could traverse a private directory.
+    stage_dir = directory / _STAGE_DIR_NAME
+    while True:
+        stage_dir.mkdir(mode=0o700, exist_ok=True)
+        try:
+            dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue  # removed by a finishing restore between mkdir and open
+        try:
+            st = os.fstat(dir_fd)
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                raise PermissionError("Restore staging directory is not private")
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            # A restore that held the lock before us may have removed the
+            # directory; a lock on an unlinked one excludes nobody, so retry.
+            try:
+                linked = os.stat(stage_dir, follow_symlinks=False)
+            except FileNotFoundError:
+                linked = None
+            if linked is not None and (linked.st_dev, linked.st_ino) == (st.st_dev, st.st_ino):
+                break
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        os.close(dir_fd)
+    try:
+        _sweep_stage_entries(dir_fd)
+        fd, name = tempfile.mkstemp(prefix="restore-", suffix=".tmp", dir=stage_dir)
+        try:
+            yield fd, Path(name)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name)
+    finally:
+        try:
+            # Still under the lock. A directory holding anything else (a stage
+            # the sweep could not remove, an unrelated file) is left in place.
+            with contextlib.suppress(OSError):
+                os.rmdir(stage_dir)
+        finally:
+            os.close(dir_fd)
+
+
+def sweep_restore_stages(directory: Path) -> bool:
+    """Remove abandoned stages beside ``directory``'s targets; never wait.
+
+    For a caller that decrypted into ``directory`` and is exiting, so that a
+    decrypt killed before its own cleanup leaves no plaintext behind until some
+    later restore into the same place. It takes ``_restore_stage``'s lock
+    without blocking: a holder is a live restore, which removes its own stage,
+    and it swept every abandoned one when it took the lock. Neither
+    ``directory`` nor the staging directory is followed if it is a symlink, a
+    staging directory that is not private and ours is left alone, and only
+    ``restore-*.tmp`` entries and the emptied staging directory are removed.
+    Returns True when no staging directory is left holding a stage.
+    """
+    nofollow = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent_fd = os.open(directory, nofollow)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # a symlink or not a directory: not ours to follow
+    try:
+        for _attempt in range(5):
+            try:
+                dir_fd = os.open(_STAGE_DIR_NAME, nofollow, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            try:
+                st = os.fstat(dir_fd)
+                if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                    return False
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False  # a live restore holds it and cleans up itself
+                try:
+                    linked = os.stat(_STAGE_DIR_NAME, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return True
+                if (linked.st_dev, linked.st_ino) != (st.st_dev, st.st_ino):
+                    continue  # replaced since we opened it: look at the linked one
+                _sweep_stage_entries(dir_fd)
+                try:
+                    os.rmdir(_STAGE_DIR_NAME, dir_fd=parent_fd)  # still under the lock
+                except OSError:
+                    # Something else is in it (an unrelated file, a stage the
+                    # sweep may not remove): keep the directory.
+                    return not any(
+                        n.startswith("restore-") and n.endswith(".tmp")
+                        for n in os.listdir(dir_fd)
+                    )
+                return True
+            finally:
+                os.close(dir_fd)
+        return False
+    finally:
+        os.close(parent_fd)
+
+
 def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> None:
     """Publish authenticated plaintext atomically; failure preserves target.
 
@@ -448,8 +586,7 @@ def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> Non
     writes only to a private sibling staging file, never the live destination.
     """
     target = Path(target)
-    fd, name = tempfile.mkstemp(prefix=".gpg-restore-", dir=target.parent)
-    try:
+    with _restore_stage(target.parent) as (fd, name):
         with os.fdopen(fd, "wb") as stage:
             _gpg_run(src, passphrase, stage, target.parent)
             stage.flush()
@@ -460,9 +597,6 @@ def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> Non
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(name)
 
 
 @contextlib.contextmanager
@@ -524,33 +658,29 @@ def restore_file(
         )
 
     target_path = credential_path(target, home, repo_root)
-    tmp = target_path.with_name(f".{target_path.name}.restore-tmp-{os.getpid()}")
     aside: Path | None = None
     try:
         target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if target.kind == "ssh_key":
             os.chmod(target_path.parent, 0o700)
 
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            _write_all(fd, data)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, target.file_mode)
+        with _restore_stage(target_path.parent) as (fd, tmp):
+            try:
+                _write_all(fd, data)
+                os.fchmod(fd, target.file_mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
-        if target_path.exists():
-            stamp = datetime.now(_UTC).strftime("%Y%m%dT%H%M%SZ")
-            aside = target_path.with_name(f"{target_path.name}.corrupt-{stamp}")
-            os.replace(target_path, aside)
-            with contextlib.suppress(OSError):
-                os.chmod(aside, 0o600)  # the corrupt original is still sensitive
+            if target_path.exists():
+                stamp = datetime.now(_UTC).strftime("%Y%m%dT%H%M%SZ")
+                aside = target_path.with_name(f"{target_path.name}.corrupt-{stamp}")
+                os.replace(target_path, aside)
+                with contextlib.suppress(OSError):
+                    os.chmod(aside, 0o600)  # the corrupt original is still sensitive
 
-        os.replace(tmp, target_path)
+            os.replace(tmp, target_path)
     except OSError as exc:
-        # Never leave a plaintext temp of the decrypted secret behind.
-        with contextlib.suppress(OSError):
-            if tmp.exists():
-                tmp.unlink()
         return RestoreResult(
             False, "error", aside_path=str(aside) if aside else None,
             detail=f"placement failed: {exc}",
@@ -720,7 +850,18 @@ def main(argv: list[str] | None = None) -> int:
     p_stream = sub.add_parser("decrypt-backup-stream")
     p_stream.add_argument("source", type=Path)
 
+    p_sweep = sub.add_parser("sweep-stages")
+    p_sweep.add_argument("directories", type=Path, nargs="+")
+
     args = parser.parse_args(argv)
+    if args.cmd == "sweep-stages":
+        clean = True
+        for directory in args.directories:
+            try:
+                clean = sweep_restore_stages(directory) and clean
+            except OSError:
+                clean = False
+        return 0 if clean else 1
     if args.cmd == "decrypt-backup":
         try:
             decrypt_backup_file(args.source, args.target, sys.stdin.buffer.read())
