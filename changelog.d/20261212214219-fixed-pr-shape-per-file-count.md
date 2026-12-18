@@ -1,0 +1,1 @@
+- **The PR size counter's per-file map now adds up.** When distinct rename sides of a diff contributed under the same result path, the later contribution replaced the earlier one, so the per-file diagnostic summed to less than the (already correct) total. Repeated paths now accumulate, while the overall count, move pairing and size band are unchanged (#4240).
