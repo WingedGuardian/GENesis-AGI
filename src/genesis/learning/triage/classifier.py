@@ -22,6 +22,12 @@ _DEFAULT_CALIBRATION = (
 
 _FALLBACK_DEPTH = TriageDepth.QUICK_NOTE
 
+# Rationale stamped on the fallback result when the router answered but its
+# content did not parse into a valid depth. The calibration cycle checks this
+# exact string to exclude parse failures from its measurements, just as it
+# excludes the router-failure rationale — one definition, so the two cannot drift.
+PARSE_FAILURE_RATIONALE = "parse failure — defaulting to QUICK_NOTE"
+
 
 class _Router(Protocol):
     async def route_call(
@@ -46,8 +52,19 @@ class TriageClassifier:
 
     # ── public ────────────────────────────────────────────────────────────
 
-    async def classify(self, summary: InteractionSummary) -> TriageResult:
-        calibration = self._load_calibration()
+    async def classify(
+        self,
+        summary: InteractionSummary,
+        *,
+        calibration_text: str | None = None,
+    ) -> TriageResult:
+        # calibration_text lets the calibration cycle replay one input through
+        # an old and a candidate calibration without writing either to disk.
+        calibration = (
+            calibration_text
+            if calibration_text is not None
+            else self._load_calibration()
+        )
         prompt = self._build_prompt(summary, calibration)
         messages = [{"role": "user", "content": prompt}]
 
@@ -160,6 +177,6 @@ class TriageClassifier:
 
         return TriageResult(
             depth=_FALLBACK_DEPTH,
-            rationale="parse failure — defaulting to QUICK_NOTE",
+            rationale=PARSE_FAILURE_RATIONALE,
             skipped_by_prefilter=False,
         )
