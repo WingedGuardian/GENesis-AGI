@@ -2155,6 +2155,7 @@ class CCInvoker:
         self._cc_versions: dict[tuple[str, int, int], tuple[int, int, int]] = {}
         self._cc_version_failed_at: dict[tuple[str, int, int], float] = {}
         self._cc_version_warned: set[tuple[str, int, int] | str] = set()
+        self._cc_version_in_flight: dict[tuple[str, int, int], asyncio.Task[tuple[int, int, int] | None]] = {}
         self._clock: Callable[[], float] = time.monotonic  # injectable for tests
 
         # Advisory check — warn early if the CLI binary is not findable.
@@ -2201,12 +2202,31 @@ class CCInvoker:
             self._warn_version_once(real, f"stat failed: {exc}")
             return None
         key = (real, st.st_ino, st.st_mtime_ns)
+        # Single-flight per file identity: one shared task runs the probe and
+        # stays registered until it completes. Callers await asyncio.shield(task)
+        # so cancelling one caller does not cancel the shared probe or let a
+        # second caller spawn a duplicate subprocess while the first is running.
         cached = self._cc_versions.get(key)
         if cached is not None:
             return cached
-        failed_at = self._cc_version_failed_at.get(key)
-        if failed_at is not None and self._clock() - failed_at < _CC_VERSION_RETRY_S:
-            return None
+        task = self._cc_version_in_flight.get(key)
+        if task is None:
+            failed_at = self._cc_version_failed_at.get(key)
+            if failed_at is not None and self._clock() - failed_at < _CC_VERSION_RETRY_S:
+                return None
+            task = asyncio.create_task(self._probe_cc_version(resolved, key))
+            self._cc_version_in_flight[key] = task
+
+            def _clear(done: asyncio.Task[tuple[int, int, int] | None], _key=key) -> None:
+                if self._cc_version_in_flight.get(_key) is done:
+                    self._cc_version_in_flight.pop(_key, None)
+
+            task.add_done_callback(_clear)
+        return await asyncio.shield(task)
+
+    async def _probe_cc_version(
+        self, resolved: str, key: tuple[str, int, int]
+    ) -> tuple[int, int, int] | None:
         try:
             proc = await asyncio.to_thread(
                 subprocess.run,
