@@ -67,6 +67,7 @@ def stub_invoker(tmp_path, monkeypatch):
     return invoker
 
 
+@pytest.mark.real_killpg
 @pytest.mark.parametrize("approve_launch", [True, False])
 async def test_sdk_launch_acknowledgement_scope_and_cleanup(tmp_path, stub_invoker, approve_launch):
     async with aiosqlite.connect(":memory:") as db:
@@ -155,6 +156,7 @@ async def test_close_during_registration_records_and_closes_the_row(tmp_path, st
         assert not list(tmp_path.glob("ego-window-*"))
 
 
+@pytest.mark.real_killpg
 async def test_close_during_launch_acknowledgement_reaps_the_group(tmp_path, stub_invoker):
     async with aiosqlite.connect(":memory:") as db:
         db.row_factory = aiosqlite.Row
