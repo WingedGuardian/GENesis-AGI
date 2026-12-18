@@ -1303,6 +1303,11 @@ fi
 # shellcheck source=/dev/null
 source "$_cc_env"
 
+# Shared CPU probe for prebuilt binaries (#4730): check_avx2 lives in
+# lib/cpu_probe.sh so host-setup and bootstrap probe identically.
+# shellcheck source=lib/cpu_probe.sh
+source "$_SCRIPT_DIR/lib/cpu_probe.sh"
+
 _host_node_ok=0
 if command -v node &>/dev/null; then
     _node_ver=$(node --version 2>/dev/null | grep -oP '(?<=v)\d+' | head -1)
@@ -1310,6 +1315,10 @@ if command -v node &>/dev/null; then
 fi
 
 if [ "$_host_node_ok" = "0" ]; then
+    # Probe CPU capability before fetching Node.js prebuilt binary
+    if ! check_avx2; then
+        echo "  WARNING: host CPU lacks AVX2 (x86-64-v3) — Node.js may fail with SIGILL" >&2
+    fi
     echo "  Installing Node.js ${NODE_MAJOR}.x on host (required by Claude Code)..."
     if command -v apt-get &>/dev/null; then
         if curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -; then
