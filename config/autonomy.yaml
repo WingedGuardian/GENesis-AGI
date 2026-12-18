@@ -76,6 +76,14 @@ watchdog:
   liveness_lag_suppress_ms: 1000         # suppress restart only above this loop lag (well over the 250ms warn floor)
   liveness_sample_stale_s: 120           # sample older than this = loop fully wedged → restart, don't suppress
   liveness_max_starved_skips: 6          # max consecutive suppressed restarts (~30 min at 300s cadence) before restarting anyway
+  # Database busy, not down: a statement has held the shared connection this long,
+  # and the statement before it finished within liveness_db_progress_s (so one that
+  # never ends stops holding the restart after that window). Shares the starved
+  # counter and bound above. 30 s: after the health-snapshot fixes no routine
+  # statement takes that long on a healthy disk; 600 s: under the 900 s zombie
+  # line and over the longest single statement measured (462 s, saturated disk).
+  liveness_db_busy_s: 30
+  liveness_db_progress_s: 600
 
 # CC rate limit detection patterns
 # These are parsed from CC CLI stderr/stdout when rate limits are hit.

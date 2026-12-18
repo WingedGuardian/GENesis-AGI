@@ -553,8 +553,9 @@ def liveness_probe():
     loop and therefore still responds when background work has starved that loop —
     the exact case where ``/api/genesis/heartbeat`` (async) hangs indefinitely,
     indistinguishable from a dead process. Reads only plain in-memory values (the
-    off-loop loop-health sample + the awareness loop's integer counters); never
-    touches a coroutine, the event bus, or any loop-bound async object.
+    off-loop loop-health sample, the awareness loop's integer counters, and the
+    shared database connection's progress floats); never touches a coroutine, the
+    event bus, or any loop-bound async object.
 
     Always HTTP 200 when the process + Flask thread are alive — classification
     (down / starved / wedged / responsive) is the CALLER's job. Fail-closed: any
@@ -592,11 +593,25 @@ def liveness_probe():
     except Exception:
         awareness_block = None
 
+    # The shared connection's progress (plain floats, readable off-loop): lets
+    # the watchdog tell a server busy on a long query from a dead one.
+    db_block = None
+    try:
+        from genesis.runtime import GenesisRuntime
+
+        rt = GenesisRuntime.peek()
+        progress = getattr(rt.db, "progress", None) if rt is not None else None
+        if callable(progress):
+            db_block = progress()
+    except Exception:
+        db_block = None
+
     return jsonify(
         {
             "alive": True,
             "loop": loop_block,
             "awareness": awareness_block,
+            "db": db_block,
         }
     ), 200
 
