@@ -53,6 +53,7 @@ SHELL_GUARDS = {
     "capped_read_advisory": 10,
     "rm_trash_advisory": 10,
     "pr_close_advisory": 10,
+    "worktree_archive_advisory": 10,
 }
 MAIN_CHECKOUT_TIMEOUT = 30
 FILE_GUARDS = {"main_checkout_guard": MAIN_CHECKOUT_TIMEOUT, "secrets_env_access_guard": 15}
