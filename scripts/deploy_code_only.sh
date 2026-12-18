@@ -1101,7 +1101,7 @@ if [ "$_healthy" = true ]; then
     # an otherwise-good deploy is not failed over one non-critical subsystem, but
     # the regression is surfaced rather than swallowed.
     _degraded="$(SERVER_PID="$_SERVER_PID" SERVER_PID_BEFORE="$_SERVER_PID_BEFORE" \
-        MANIFEST_BEFORE="$_MANIFEST_BEFORE" python3 -I -S -c "$_MANIFEST_DELTA_PY" 2>/dev/null)" \
+        RESTART_SHAPE=systemd MANIFEST_BEFORE="$_MANIFEST_BEFORE" python3 -I -S -c "$_MANIFEST_DELTA_PY" 2>/dev/null)" \
         || _degraded="check:manifest-interpreter-failed"
     if [ -n "$_degraded" ]; then
         echo "  NOTE: subsystems not ok after the restart: $_degraded"
