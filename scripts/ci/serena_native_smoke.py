@@ -10,10 +10,12 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import serena
 import yaml
@@ -52,7 +54,7 @@ async def initialize(session, *, editable=True):
         raise AssertionError(
             'native check failed: not names.intersection({"activate_project", "switch_modes", "serena_repl"})'
         )
-    return len(names)
+    return names
 
 
 async def queries(session):
@@ -76,8 +78,23 @@ async def check_clients(url, proxy, env, project, restart):
         streamable_http_client(url) as (read, write),
         ClientSession(read, write) as direct,
     ):
-        count = await initialize(direct)
+        names = await initialize(direct)
         await queries(direct)
+        # Exercise the opt-in SDK transport alongside the stock proxy and
+        # direct client, including a real language-server request and EOF.
+        sdk = StdioServerParameters(
+            command=sys.executable,
+            args=["-I", str(Path(__file__).resolve().parents[1] / "serena_stdio.py"),
+                  str(urlsplit(url).port)],
+            env=env,
+        )
+        async with (
+            stdio_client(sdk) as (sdk_read, sdk_write),
+            ClientSession(sdk_read, sdk_write) as session,
+        ):
+            if await initialize(session) != names:
+                raise AssertionError("SDK transport changed the tool set")
+            await asyncio.gather(queries(session), queries(direct))
         parameters = StdioServerParameters(
             command=str(proxy),
             env=env,
@@ -95,8 +112,8 @@ async def check_clients(url, proxy, env, project, restart):
             stdio_client(parameters) as (proxy_read, proxy_write),
             ClientSession(proxy_read, proxy_write) as proxied,
         ):
-            if not (await initialize(proxied) == count):
-                raise AssertionError("native check failed: await initialize(proxied) == count")
+            if await initialize(proxied) != names:
+                raise AssertionError("Terse transport changed the tool set")
             await queries(proxied)
             previous = (project / "sample.py").read_bytes()
             increment = 3 if restart else 2
@@ -115,7 +132,7 @@ async def check_clients(url, proxy, env, project, restart):
             if current == previous or f"return value + {increment}".encode() not in current:
                 raise AssertionError("native edit did not change the disposable source")
         await queries(direct)  # The other client's disconnect must not break this one.
-    return count
+    return len(names)
 
 
 @asynccontextmanager
