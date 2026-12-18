@@ -1,6 +1,10 @@
 """Tests for scripts/hooks/full_suite_guard.py — block full-suite / whole-directory
 local pytest runs (targeted = a specific file or a -k/-m selector).
 
+The scaling regression check uses thread_time (CPU) rather than perf_counter (wall-clock)
+so it is not inflated by cgroup CPU throttling.  The same quadratic detection logic is
+preserved: an unbounded implementation would still show rapidly growing thread-time costs.
+
 The prior guard only warned on path-LESS pytest and treated any arg containing '/'
 as targeted, so a whole-directory run like `pytest tests/test_scripts/` (1285 tests)
 sailed through silently. This guard blocks bare/dir runs (exit 2) with an explicit
@@ -490,10 +494,10 @@ class TestWrappedRuns:
         def cost(n):
             text = "eval " + " ".join(["pytest", "-k", "x"] * n)
             tokens = text.split()[1:]
-            t0 = time.perf_counter()
+            t0 = time.thread_time()
             for _ in range(5):
                 _mod._opaque_wrapper_ok(text, tokens)
-            return time.perf_counter() - t0
+            return time.thread_time() - t0
 
         cost(50)  # warm up
         assert cost(1200) / max(cost(300), 1e-6) < 8
