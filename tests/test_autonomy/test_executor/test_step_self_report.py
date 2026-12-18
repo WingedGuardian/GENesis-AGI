@@ -59,7 +59,30 @@ DENIED = FinalStatus("blocked", "secrets.env denied")
             FinalStatus("failed", "x"),
             ("blocked", "own words", None),
         ),
-        ({"status": "failed"}, FinalStatus("completed"), ("failed", None, None)),
+        # A JSON failure is a self-report too: it blocks, never auto-recovers.
+        ({"status": "failed"}, None, ("blocked", "Step reported failed", "Step reported failed")),
+        (
+            {"status": "failed", "blocker_description": "tests fail"},
+            None,
+            ("blocked", "tests fail", "tests fail"),
+        ),
+        (
+            {"status": "failed"},
+            FinalStatus("failed", "session failed"),
+            ("blocked", "session failed", "session failed"),
+        ),
+        (
+            {"status": "failed", "blocker_description": "step reason"},
+            FinalStatus("failed", "session failed"),
+            ("blocked", "step reason", "step reason"),
+        ),
+        ({"status": "failed"}, FinalStatus("blocked"), ("blocked", "Step reported failed", "Step reported failed")),
+        ({"status": "failed"}, FinalStatus("malformed"), ("blocked", "Step reported failed", "Step reported failed")),
+        (
+            {"status": "failed", "result": "partial"},
+            FinalStatus("completed"),
+            ("blocked", "Step reported failed", None),
+        ),
     ],
 )
 def test_the_step_status_table(parsed, report, expected):

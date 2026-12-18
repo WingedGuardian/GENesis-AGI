@@ -29,23 +29,31 @@ logger = logging.getLogger(__name__)
 def _step_status(parsed: dict, output) -> tuple[str, str | None, str | None]:
     """The step's status, blocker description, and result text override.
 
-    The step's own JSON status stands, except that the session's final report
-    (cc/final_status.py) saying ``blocked`` or ``failed`` wins over a JSON
-    ``completed`` or no JSON at all: a step denied a tool usually exits cleanly
-    and claims nothing, and ``parse_step_output`` then defaults to completed.
-    A blocked step reaches the owner through the engine's existing blocker
-    notification. Nothing reported anywhere stays ``completed``, as before.
+    The step's own JSON status stands, except that a JSON ``failed`` is a
+    self-report too, and the session's final report (cc/final_status.py) saying
+    ``blocked`` or ``failed`` wins over a JSON ``completed`` or no JSON at all:
+    a step denied a tool usually exits cleanly and claims nothing, and
+    ``parse_step_output`` then defaults to completed. A blocked step reaches
+    the owner through the engine's existing blocker notification. Nothing
+    reported anywhere stays ``completed``, as before.
 
     A reported ``failed`` is ``blocked`` too, never ``failed`` (owner ruling
     2026-11-05): ``failed`` starts automatic re-runs (workaround, research, up
     to 10 exit-gate retries) of a step that may already have done its work,
     which is not safe to repeat on the model's word alone; the owner decides.
     Revisit once the self-report's accuracy is measured. The third value is
-    the reason, for a stop the report decided with no JSON ``result``.
+    the blocker reason, for a stop with no JSON ``result``.
     """
     status = parsed.get("status", "completed")
     blocker = parsed.get("blocker_description")
     report = getattr(output, "final_status", None)
+    if status == "failed":
+        reason = (
+            blocker
+            or (report.reason if isinstance(report, FinalStatus) else "")
+            or "Step reported failed"
+        )
+        return "blocked", reason, None if "result" in parsed else reason
     reported = report.status if isinstance(report, FinalStatus) else None
     if status != "completed" or reported not in ("blocked", "failed"):
         return status, blocker, None
@@ -435,7 +443,7 @@ class StepDispatcher:
         task_description: str | None = None,
         planned_step_count: int | None = None,
     ) -> StepResult | None:
-        """Attempt workaround for a failed step. Returns new result or None."""
+        """Attempt workaround for a failed step. Returns a completed or blocked retry, else None."""
         if not self._workaround:
             return None
 
@@ -462,7 +470,8 @@ class StepDispatcher:
             task_description=task_description,
             planned_step_count=planned_step_count,
         )
-        return retry if retry.status == "completed" else None
+        # A blocked retry goes back too: the caller stops for the owner.
+        return retry if retry.status in ("completed", "blocked") else None
 
     async def try_due_diligence(
         self,
@@ -500,7 +509,8 @@ class StepDispatcher:
         """Dispatch research session. Returns (retry_result, research_result).
 
         If research finds an approach, retries the step with that context.
-        Returns (successful_retry, research_result) or (None, research_result).
+        Returns (retry, research_result) when the retry completed or blocked,
+        else (None, research_result).
         """
         if not self._research:
             return None, None
@@ -529,6 +539,6 @@ class StepDispatcher:
             task_description=task_description,
             planned_step_count=planned_step_count,
         )
-        if retry.status == "completed":
+        if retry.status in ("completed", "blocked"):
             return retry, research_result
         return None, research_result
