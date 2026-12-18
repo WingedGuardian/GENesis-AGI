@@ -54,6 +54,10 @@ case "$1" in
         [ "${INCUS_DEVICE_ATTACHED:-0}" = "1" ] && { echo "${INCUS_VOL:-vol}"; exit 0; }
         exit 1
       fi
+      if [ "$key" = "pool" ]; then
+        [ "${INCUS_DEVICE_ATTACHED:-0}" = "1" ] && { echo "${INCUS_DEVICE_POOL:-${INCUS_POOL:-default}}"; exit 0; }
+        exit 1
+      fi
       exit 0
     fi
     [ "$2 $3" = "device add" ] && exit "${INCUS_ATTACH_RC:-0}"
@@ -62,7 +66,25 @@ case "$1" in
     if [ "$2" = "list" ]; then echo "default,lvm,vg0,,1,CREATED"; exit 0; fi
     if [ "$2" = "show" ]; then echo "driver: ${INCUS_DRIVER:-lvm}"; exit 0; fi
     if [ "$2 $3" = "volume show" ]; then exit "${INCUS_VOLUME_EXISTS:-1}"; fi
-    if [ "$2 $3" = "volume create" ]; then exit "${INCUS_CREATE_RC:-0}"; fi
+    if [ "$2 $3" = "volume get" ]; then
+      if [ "${INCUS_VOLUME_GET_RC:-0}" != "0" ]; then exit "${INCUS_VOLUME_GET_RC}"; fi
+      if [ -n "${INCUS_VOLUME_EXPECT_POOL:-}" ] && [ "$4" != "$INCUS_VOLUME_EXPECT_POOL" ]; then exit 1; fi
+      if [ -n "${INCUS_VOLUME_EXPECT_NAME:-}" ] && [ "$5" != "$INCUS_VOLUME_EXPECT_NAME" ]; then exit 1; fi
+      if [ "$6" = "block.filesystem" ]; then echo "${INCUS_VOLUME_FS:-}"; fi
+      exit 0; fi
+    if [ "$2 $3" = "volume create" ]; then
+      # Faithful to real `incus storage volume create --help`: the only flags
+      # are --target/--type/--description; configuration is positional
+      # key=value. Reject any other --flag (e.g. --property, which belongs to
+      # get/set/unset) the way cobra would, so a regression here fails tests
+      # instead of silently passing an accepting-anything stub.
+      for _a in "$@"; do
+        case "$_a" in
+          --target|--target=*|--type|--type=*|-t|--description|--description=*) ;;
+          --*) echo "unknown flag: $_a" >&2; exit 1 ;;
+        esac
+      done
+      exit "${INCUS_CREATE_RC:-0}"; fi
     exit 0 ;;
   exec)
     inner=""; seen=0
@@ -244,6 +266,91 @@ def test_volume_already_exists_skips_create_but_attaches(tmp_path):
     assert "config device add" in log  # still attaches the existing volume
 
 
+# ── #2681: dynamic-inode filesystem on LVM pools ────────────────────────────
+
+
+def test_lvm_pool_create_asks_for_xfs(tmp_path):
+    env = _sandbox(tmp_path)  # driver defaults to lvm
+    rc, res, _ = _result(env)
+    # "applied" (not volume-create-failed) proves the stub — which now rejects
+    # unknown create flags like real cobra — accepted the create call.
+    assert rc == 0 and res == "applied"
+    log = _log(tmp_path)
+    # Real `incus storage volume create` takes config as positional key=value
+    # (only --target/--type/--description are flags; there is no --property
+    # flag on create), so block.filesystem=xfs must arrive positionally.
+    assert "--property" not in log
+    assert "storage volume create default genesis-cc-tmp block.filesystem=xfs size=2GiB" in log
+
+
+def test_stub_incus_rejects_property_flag_on_volume_create(tmp_path):
+    # The stub must mirror `incus storage volume create --help` closely
+    # enough to catch a regression: --property is not a create flag.
+    env = _sandbox(tmp_path)
+    bad = subprocess.run(
+        ["incus", "storage", "volume", "create", "default", "v", "--property", "block.filesystem=xfs"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    good = subprocess.run(
+        ["incus", "storage", "volume", "create", "default", "v", "block.filesystem=xfs", "size=2GiB"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert good.returncode == 0
+
+
+def test_non_lvm_pool_create_is_unchanged(tmp_path):
+    env = _sandbox(tmp_path, INCUS_DRIVER="zfs")
+    assert _run(env).returncode == 0
+    log = _log(tmp_path)
+    assert "storage volume create" in log
+    assert "block.filesystem" not in log  # LVM-only property; other drivers untouched
+
+
+def test_existing_lvm_ext4_volume_reports_named_outcome_without_recreate(tmp_path):
+    # An existing LVM volume with no block.filesystem property is ext4 (Incus's
+    # LVM default) and must NEVER be recreated (live session state) — the named
+    # outcome is what the guardian/health surface reports instead.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "lvm-ext4-fixed-inodes"
+    assert "storage volume create" not in _log(tmp_path)
+
+
+def test_existing_lvm_xfs_volume_is_applied(tmp_path):
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_VOLUME_FS="xfs")
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
+
+
+def test_existing_non_lvm_volume_has_no_ext4_outcome(tmp_path):
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_DRIVER="zfs")
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
+    assert "block.filesystem" not in _log(tmp_path)
+
+
+def test_existing_ext4_volume_verify_failure_still_rolls_back(tmp_path):
+    # The ext4 outcome must never suppress the rollback: an attached-but-
+    # unwritable cc-tmp bricks every CC session.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_VERIFY_RC=1)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "verify-failed-rolledback"
+    assert "config device remove" in _log(tmp_path)
+
+
+def test_existing_ext4_volume_live_session_still_reports_live_cc(tmp_path):
+    # A session going live before the attach defers the apply (converging) and
+    # must keep reporting that reason, not the ext4 outcome.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_CLAUDE_LIVE_FROM_CALL=2)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "live-cc"
+
+
 # ── failure handling: unwritable volume must roll back ──────────────────────
 
 
@@ -369,8 +476,56 @@ def test_result_token_not_running(tmp_path):
 
 
 def test_result_token_already_isolated(tmp_path):
+    # When device is already attached and it's an LVM ext4 volume, the
+    # fixed-inode warning must be reported even in the idempotency path
+    # (issue #2681).
     rc, res, _ = _result(_sandbox(tmp_path, INCUS_DEVICE_ATTACHED=1))
+    assert rc == 0 and res == "lvm-ext4-fixed-inodes"
+
+
+def test_already_attached_custom_source_xfs_stays_already_isolated(tmp_path):
+    # Probe must read the attached device's actual pool and source (not the
+    # creation defaults), so a custom-named XFS volume stays already-isolated.
+    env = _sandbox(
+        tmp_path,
+        INCUS_DEVICE_ATTACHED=1,
+        INCUS_DEVICE_POOL="custom-pool",
+        INCUS_VOL="custom-cc-tmp-vol",
+        INCUS_VOLUME_EXPECT_POOL="custom-pool",
+        INCUS_VOLUME_EXPECT_NAME="custom-cc-tmp-vol",
+        INCUS_VOLUME_FS="xfs",
+    )
+    rc, res, _ = _result(env)
     assert rc == 0 and res == "already-isolated"
+    log = _log(tmp_path)
+    assert "config device get genesis cc-tmp pool" in log
+    assert "storage volume get custom-pool custom-cc-tmp-vol block.filesystem" in log
+
+
+def test_already_attached_volume_lookup_failure_stays_already_isolated(tmp_path):
+    # A non-zero exit from `incus storage volume get` is treated as unknown,
+    # never defaulted to ext4.
+    env = _sandbox(
+        tmp_path,
+        INCUS_DEVICE_ATTACHED=1,
+        INCUS_VOL="custom-cc-tmp-vol",
+        INCUS_VOLUME_GET_RC=1,
+    )
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "already-isolated"
+
+
+def test_existing_unattached_volume_lookup_failure_reports_applied(tmp_path):
+    # A non-zero exit from `incus storage volume get` on an existing unattached
+    # LVM volume must not default to ext4 or report lvm-ext4-fixed-inodes.
+    env = _sandbox(
+        tmp_path,
+        INCUS_VOLUME_EXISTS=0,
+        INCUS_VOLUME_FS="xfs",
+        INCUS_VOLUME_GET_RC=1,
+    )
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
 
 
 def test_result_token_live_cc_reports_reason_and_count(tmp_path):
