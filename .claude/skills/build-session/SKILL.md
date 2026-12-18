@@ -2135,7 +2135,10 @@ axis 1 above; keep the two in step:
 ### Publishing: a PR opens only after an independent review
 
 **`gh pr create` on the configured public repo is refused until a reviewer has read
-the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** This
+the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** The same
+holds on a repository `repo_scope` proves is not Genesis's (`other`: a profile README, a
+scratch repo; owner, 2026-12-14); the private fork, the companion repositories and anything it cannot
+classify stay out of scope. This
 sits on top of the review table above, whose "None" rows govern a COMMIT: a docs or
 one-line PR still needs a reviewer, or the owner's yes, to open. It reads Claude Code's
 own records of this session's subagents, so writing an evidence file does not satisfy

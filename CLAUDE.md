@@ -633,7 +633,8 @@ gate works, its exemption categories, and the unit rules for size bounds:
   outside the PR diff do not score; under the shipped `doc_findings: skip`,
   documentation findings do not score either. `codex-at-head: ok` is not "review is clear": read the
   `inline-findings` row, not just the Codex row.
-  **A review also comes before the PR.** `gh pr create` on the public repo is refused
+  **A review also comes before the PR.** `gh pr create` on the public repo, or on a repo proven not
+  Genesis's (a profile or scratch repo; its private fork and companion repos are exempt), is refused
   until a reviewer agent or `/code-review` of the branch has finished in this session;
   `# pr-review-waived` records the user's yes given in chat (build-session). Codex CLI
   sessions and normal dispatched sessions do not run this hook.

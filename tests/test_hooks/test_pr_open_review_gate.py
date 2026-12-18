@@ -23,6 +23,10 @@ from tests.conftest import private_module
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "scripts" / "hooks" / "pr_open_review_gate.py"
 PUBLIC = "acme/widgets"
+# This install's own repositories besides the public one (genesis.yaml
+# companion_repos). A create on one stays out of scope; a create on a repository
+# proven not Genesis's is gated as the public repo's is (spec AM-3).
+OWN = "acme/widgets,acme/elsewhere,acme/other,me/fork,other/repo"
 CREATE = 'gh pr create --title "t" --body "b"'
 SIGIL = "# pr-review-waived"
 #: What a refusal names instead of the sigil (the gate's ``_OWNER_DECISIONS``).
@@ -37,13 +41,13 @@ def _git(cwd, *args):
     )
 
 
-
 @pytest.fixture(autouse=True)
 def _no_session_markers(monkeypatch):
     """The hook reads its own environment, which pytest inherits from the session
     running it: a Genesis session would otherwise change these verdicts."""
     for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
         monkeypatch.delenv(var, raising=False)
+
 
 @pytest.fixture
 def box(tmp_path):
@@ -118,6 +122,7 @@ def _run(
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": public,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
@@ -342,6 +347,53 @@ class TestScope:
         assert _run(box, cmd).returncode == 0
 
 
+class TestOtherRepositories:
+    """AM-3: a create on a repository proven not Genesis's (a profile README, a
+    scratch repo) needs a review as the public repo's does; Genesis's own
+    repositories, a same-named fork and anything unprovable stay out of scope."""
+
+    STRANGER = "someone/profile"
+
+    def test_an_other_repo_named_by_repo_is_gated(self, box):
+        r = _run(box, f"{CREATE} --repo {self.STRANGER}")
+        assert r.returncode == 2 and "could not verify" not in r.stderr, r.stderr
+
+    def test_an_other_repo_is_allowed_after_a_review(self, box):
+        _agent(box)
+        assert _run(box, f"{CREATE} --repo {self.STRANGER}").returncode == 0
+
+    def test_an_other_checkout_is_gated(self, box):
+        _git(box.main, "remote", "set-url", "origin", f"https://github.com/{self.STRANGER}.git")
+        assert _run(box).returncode == 2
+
+    def test_an_other_repo_in_gh_repo_is_gated(self, box):
+        env = {"GH_REPO": self.STRANGER}
+        assert _run(box, cwd=box.tmp, extra_env=env).returncode == 2
+
+    def test_a_stored_default_on_an_other_repo_is_gated(self, box):
+        _git(box.main, "config", "remote.origin.gh-resolved", self.STRANGER)
+        assert _run(box).returncode == 2
+
+    def test_a_companion_repo_stays_out_of_scope(self, box):
+        assert _run(box, f"{CREATE} --repo acme/elsewhere", cwd=box.tmp).returncode == 0
+
+    def test_a_same_named_repo_under_another_owner_stays_out_of_scope(self, box):
+        # AM-4: the name match that makes a fork `public` for the classifier does
+        # not widen this gate, which names the public repo exactly.
+        assert _run(box, f"{CREATE} --repo someone/widgets", cwd=box.tmp).returncode == 0
+
+    def test_an_unprovable_repo_stays_out_of_scope(self, box):
+        # A malformed companion list makes every class `unknown`: today's scope.
+        env = {"_TEST_COMPANION_REPOS": "$X"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 0
+
+    def test_a_dispatched_create_on_an_other_repo_cannot_be_waived(self, box):
+        cmd = f"{CREATE} --repo {self.STRANGER}  {SIGIL}"
+        r = _run(box, cmd, cwd=box.tmp, dispatched=True)
+        assert r.returncode == 2
+
+
 class TestUnreadableCommand:
     CMD = "gh pr \\\ncreate --title t --body b"
 
@@ -351,7 +403,7 @@ class TestUnreadableCommand:
     def test_the_push_guard_refuses_that_command(self, box):
         # The deferral above is only sound if this holds: otherwise the shape opens a PR
         # past both hooks.
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GENESIS_CC_SESSION", None)
         payload = {"tool_name": "Bash", "tool_input": {"command": self.CMD}, "cwd": str(box.wt)}
         done = subprocess.run(
@@ -547,7 +599,12 @@ class TestGitFailure:
         return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
 
     def _run_env(self, box, extra):
-        env = {**os.environ, **extra, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {
+            **os.environ,
+            **extra,
+            "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+            "_TEST_COMPANION_REPOS": OWN,
+        }
         env.pop("GENESIS_CC_SESSION", None)
         env.pop("GH_REPO", None)
         payload = {
@@ -990,7 +1047,7 @@ class TestSecurityReview:
         ],
     )
     def test_each_form_left_to_the_push_guard_is_refused_by_it(self, box, cmd):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GENESIS_CC_SESSION", None)
         payload = {
             "tool_name": "Bash",
@@ -1117,7 +1174,7 @@ class TestThirdReview:
         assert _could_not_verify(_run(box, f"{CREATE} -R {repo}"))
 
     def test_a_payload_with_no_directory_cannot_be_judged(self, box):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GH_REPO", None)
         payload = {
             "tool_name": "Bash",
@@ -1176,7 +1233,7 @@ class TestRefusalsSayWhatWorks:
         assert _run(box, cmd).returncode == 0
 
     def test_no_directory_with_a_named_repo_still_cannot_be_judged(self, box):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GH_REPO", None)
         payload = {
             "tool_name": "Bash",
@@ -2224,6 +2281,7 @@ def test_a_read_past_the_budget_needs_the_departure_yes(box):
         env = {
             **os.environ,
             "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+            "_TEST_COMPANION_REPOS": OWN,
             "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
         }
         env.pop("GENESIS_CC_SESSION", None)
@@ -2267,6 +2325,7 @@ def test_a_read_that_blocks_past_the_budget_is_stopped(box):
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
@@ -2748,6 +2807,7 @@ def _driver(box, runner, cmd):
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
