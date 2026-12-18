@@ -381,6 +381,28 @@ Easy-to-forget mechanisms:
   appended after the snapshot are re-read under the hook's flock. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  Each note carries an `outcome:` tag (`completed`, `attempted` or `observed`;
+  missing means `observed`) under an evidence rule in the prompt. The model also
+  lists each pull request the note says was merged or closed as a claim
+  `{pr, repo or null, action: merged|closed}`. A `completed` note keeps that
+  outcome only if every claim is confirmed: the batch ran `gh pr merge` (or
+  `gh pr close`) for that pull request in the claim's repo (null: the configured
+  one), which must be the command's own (its URL/`--repo`/`-R`, else the
+  configured one), read as the shell
+  would run it (comments, heredoc bodies and quoted text are not commands); the
+  command's recorded output does not say it was already merged/closed or failed;
+  and `gh pr view` shows `mergedAt` (a close: `closedAt` and no `mergedAt`)
+  between 720 s before and 120 s after the hook recorded the command (a Bash call
+  runs at most 600 s, plus 120 s clock slack), asked within the run's time
+  budget. A malformed claim list, an unconfirmed claim, an unreachable forge, no
+  budget left, or a sentence saying a pull request was merged, closed, landed or
+  shipped that the claims do not cover (no claims, or a number not among them;
+  "issue #N", "fixes #N", "closes #N" and "resolves #N" are not pull requests):
+  stored as `observed` with its text marked `[unconfirmed]`. A state
+  someone else reached in that window is still credited when the command's
+  output carries no "already" or failure text. Server-path recall labels these notes
+  `Memory·observed` (from the `session_note` tag, which `RetrievalResult.tags`
+  now carries for keyword-only hits too).
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
