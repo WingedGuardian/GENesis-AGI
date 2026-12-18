@@ -280,6 +280,11 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
+  The post-boot backfill (#5482) migrates legacy credential references to held
+  storage. It preserves unit identity and authorized updates, publishes the
+  held row and retirement record in one transaction, and uses the standard
+  delete cascade after a retired point loses its final reference. Verification
+  stays pending while any conversion or retirement remains.
   `reference_ops` reads the secret row for disclosure. `compose_body` puts the
   value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and

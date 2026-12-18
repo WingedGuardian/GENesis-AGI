@@ -467,9 +467,9 @@ not its entry point. Resolve unknown caller context before starting the review.
 ## Reference Capture
 
 Credentials, URLs, IPs, and identifiers shared in conversation are
-auto-stored via `reference_store`. Retrieve with `reference_lookup`: a
-credential reference's value is held out of that reference's own search
-entries, which show a placeholder for it. Human view: the dashboard
+auto-stored via `reference_store`. The credential's own search entries carry
+placeholders for the held value and description. Authorized `reference_lookup`
+restores both and writes a credential access audit row. Human view: the dashboard
 **References** tab (browse/search/reveal/delete, live against the store).
 
 **Real-time capture is your responsibility.** When you create an account,
