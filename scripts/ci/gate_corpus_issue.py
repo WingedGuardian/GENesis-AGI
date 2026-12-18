@@ -31,7 +31,7 @@ TITLE = "Gate defect corpus: the weekly run found a test owed"
 LABEL = "premises-missing"
 #: One label per required axis (config/issue_labels.yaml), for the same reason;
 #: tests/test_scripts/test_gate_corpus_issue.py pins these to the file.
-AXIS_LABELS = ("kind:gap", "area:tooling", "source:ci", "priority:normal")
+AXIS_LABELS = ("kind:gap", "area:gates", "source:ci", "priority:normal")
 _MARKER = "<!-- gate-corpus-findings:"
 #: The public can open an issue with this title or post this marker, so only what the
 #: workflow's own token wrote counts. `gh` names that account differently by endpoint.

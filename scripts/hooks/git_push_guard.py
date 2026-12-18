@@ -8900,6 +8900,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/premise_gate.py",  # issue premise rule issue_premise_gate imports
             "scripts/issue_labels.py",  # required-label rule issue_premise_gate imports
             "scripts/issue_evidence.py",  # Evidence rule issue_premise_gate imports
+            "scripts/issue_gates_note.py",  # area:gates note issue_premise_gate imports
             "config/issue_labels.yaml",  # the label file that rule reads
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
