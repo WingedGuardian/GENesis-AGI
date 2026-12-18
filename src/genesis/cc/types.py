@@ -601,6 +601,15 @@ class CCOutput:
     # invoker when the invocation set ``report_status``. None: not asked for, or
     # no block ended the text.
     final_status: FinalStatus | None = None
+    # The provider's stop reason for the final assistant message, as observed
+    # on the wire ("end_turn", "tool_use", "refusal", ...). The invoker stamps
+    # the LAST non-empty value it saw, because a streamed message arrives as
+    # fragments whose stop_reason is null until the last one. None: nothing
+    # observed (a hand-built output, a plain-text result, or the line that
+    # carried it was dropped) — never read as a normal end. A "refusal" here
+    # is a model refusal, which the dispatch paths record as its own outcome
+    # (cc/final_status.py) instead of delivering the refusal text as a result.
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
