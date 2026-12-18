@@ -1888,6 +1888,7 @@ _OWNER_ONLY = (
     "# substitute-review",
     "# rework-override",
     "# delivery-override",
+    "# main-batch-override",
     "# floor-accept=4242",
 )
 

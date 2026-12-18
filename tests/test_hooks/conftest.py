@@ -346,6 +346,15 @@ def _hermetic_delivery_row(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _hermetic_main_settled(monkeypatch):
+    """Pin the ``main-settled`` row for EVERY hook test, for the reason above: the row
+    reads main's CI runs and history, and report tests run as subprocesses too.
+    tests/test_hooks/test_main_settled.py clears it per case."""
+    monkeypatch.setenv("_TEST_MAIN_SETTLED", "ok (hermetic test pin)")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_squash_body_file(monkeypatch):
     """Keep ``--check-pr`` from writing its squash body file for EVERY hook test.
 

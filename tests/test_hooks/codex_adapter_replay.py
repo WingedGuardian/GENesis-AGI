@@ -93,6 +93,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunVerdict",
     "_FixEvidence",
     "_InlineReportDetails",
+    "_MainUnreadable",
     "_ReworkUnreadable",
     "_WalkRaised",
     "_WithdrawalAdvisory",
@@ -185,7 +186,12 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # owner-only `# delivery-override` (on the owner-only list, with its delivery-read
 # waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
 # all run only on merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "e655648d5103e12f11a8f57386a12cb0a2823e76c6264f7c30be5cd7b729c626"
+# Re-pinned for #5026: the merge arm gains the blocking `main-settled` gate (main's
+# CI paces merges) and the owner-only `# main-batch-override` (on the owner-only
+# list, with its main-CI pacing waiver in _OWNER_DECISIONS), and the module-level
+# `_MainUnreadable` class body runs at import; all run only on merge segments, so the
+# push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "e4fd05badc3936e8527bdab06cfef0bf2a7079be8cc79217729e7ebf5c367474"
 
 
 def direct_publishing_allowance(request, guard):
