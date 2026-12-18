@@ -197,6 +197,7 @@ async def test_no_unexpected_tables(db):
         "peer_settings",  # peer registry: install-wide peer mode (one row)
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
+        "knowledge_credential_retries",  # private receipts for failed credential ingest writes
         "peer_outbox",  # retained collection and reply anchors
         "peer_remotes",  # remote Genesis installs this one collects from
         "peer_collected",  # messages collected from a remote, with their state

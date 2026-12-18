@@ -28,6 +28,7 @@ from genesis.security.sanitizer import ContentSanitizer, ContentSource
 if TYPE_CHECKING:
     import aiosqlite
 
+    from genesis.knowledge.credential_retry import RetryAcknowledgement
     from genesis.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ async def ingest_knowledge_unit(
     held_detail: str | None = None,
     relationships: list | dict | None = None,
     caveats: list | dict | None = None,
+    _retry_ack: RetryAcknowledgement | None = None,
 ) -> str:
     """Ingest or upsert a knowledge unit, returning the stable unit_id.
 
@@ -171,7 +173,7 @@ async def ingest_knowledge_unit(
         purpose=purpose, ingestion_source=ingestion_source, collection=collection,
         memory_type=memory_type, confidence=confidence, origin_class=origin_class,
         insert_only=insert_only, entry_key=entry_key, held_value=held_value, held_detail=held_detail,
-        relationships=relationships, caveats=caveats,
+        relationships=relationships, caveats=caveats, _retry_ack=_retry_ack,
     )
     for attempt in range(_REREADS + 1):
         try:
@@ -208,6 +210,7 @@ async def _ingest_once(
     held_detail: str | None = None,
     relationships: list | dict | None = None,
     caveats: list | dict | None = None,
+    _retry_ack: RetryAcknowledgement | None = None,
 ) -> str:
     """One ingest attempt (see ``ingest_knowledge_unit``)."""
     # A credential's value is held out of every indexed store (#2426) HERE, at the
@@ -234,6 +237,8 @@ async def _ingest_once(
     secret_meta: str | None = None
     observed: knowledge_crud.KeyObservation | None = None
     credential = reference_ops.holds_secret(project, domain)
+    if _retry_ack is not None and not (insert_only and credential):
+        raise ValueError("Retry acknowledgement requires an untrusted credential write")
     # The collection the caller named decides the derived origin class, as it
     # always has; a credential is STORED where reference_lookup searches, from
     # every writer (an upload, a distilled unit, the knowledge_ingest tool).
@@ -261,11 +266,15 @@ async def _ingest_once(
         from genesis.security.card_redaction import redact_text
 
         pipeline = provenance.get("source_pipeline") if isinstance(provenance, dict) else None
+        if _retry_ack is not None:
+            from genesis.knowledge.credential_retry import CURATED_PIPELINE
+
+            pipeline = CURATED_PIPELINE
         old_header = f"[{knowledge_crud.CREDENTIAL_DOMAIN}] {' '.join(concept.splitlines())}" if concept else None
         given = concept
         concept = redact_text(concept) if concept else concept
         # A name that had a card redacted names an entry only with its value.
-        carded = concept != given
+        carded = concept != given or (_retry_ack is not None and _retry_ack.pending.carded_name)
         if old_header and content.startswith(old_header + "\n"):
             # A body formatted with the identifier as its header line keeps it.
             content = f"[{knowledge_crud.CREDENTIAL_DOMAIN}] {' '.join(concept.splitlines())}" + content[len(old_header):]
@@ -406,6 +415,8 @@ async def _ingest_once(
     # no other publisher can dedup onto, or retire, a point between this write's
     # store, its reference commit and its cleanup.
     async with writer(db):
+        if _retry_ack is not None:
+            await _retry_ack.verify_active()
         if credential:
             # The plan above was built from the entries the name resolved to,
             # and the key, as read before the lock. Another write of this name
@@ -424,6 +435,8 @@ async def _ingest_once(
             if plan.same is not None:
                 # An untrusted write of the credential an untrusted entry
                 # already holds, decided under the lock.
+                if _retry_ack is not None:
+                    await _retry_ack.acknowledge(plan.same)
                 return plan.same
             # The entries a value-less carded write could have meant, from the
             # read the plan stands on (it was stored as a new entry).
@@ -438,6 +451,8 @@ async def _ingest_once(
         if insert_only and held_by is not None:
             # The key already holds this very value: nothing to write, and no
             # vector to store beside the one the unit already names.
+            if _retry_ack is not None:
+                await _retry_ack.acknowledge(held_by)
             return _stored(held_by, resolved_concept, name, candidates)
         if observed is not None:
             # The observation is the predecessor the compare-and-swap commits
@@ -537,9 +552,12 @@ async def _ingest_once(
             name_origin=write_identity[1] if write_identity else None,
         )
         try:
-            actual_id, inserted = await knowledge_crud.upsert(
-                db, insert_only=insert_only, **upsert_kwargs,
-            )
+            if _retry_ack is None:
+                actual_id, inserted = await knowledge_crud.upsert(
+                    db, insert_only=insert_only, **upsert_kwargs,
+                )
+            else:
+                actual_id, inserted = await _retry_ack.publish(upsert_kwargs)
             if insert_only and not inserted:
                 # The key was taken, with this value, between the check and the
                 # write: the unit is unchanged, and so is the point it names.

@@ -1000,6 +1000,18 @@ async def knowledge_ingest_source(
     Detects source type, extracts content, distills into knowledge units,
     and stores with curated authority tier.
 
+    For a reference source with a failed credential write, repeat the same
+    source and options to retry the failed units. The result returns cumulative
+    unit IDs and counts only newly created units. A URL may be fetched again
+    to verify its revision. Check each result's quality flags for unresolved
+    credential writes and refusals. A result with an error may omit units
+    that were already committed from its count and unit IDs. If the retry
+    state could not be saved, no credential was written, and a matching
+    request extracts the source again. A local file whose revision cannot
+    be verified has no retry state: its failed credential writes are
+    reported in the quality flags and are not retried. A retry never
+    deletes a stored credential.
+
     Args:
         source: File path or URL to ingest.
         project_type: Project classification (e.g., "professional", "cloud-eng").
@@ -1038,6 +1050,14 @@ async def knowledge_ingest_batch(
 ) -> dict:
     """Batch-ingest all supported files from a directory.
 
+    Repeating a reference batch with the same options can retry failed
+    credential writes for its unchanged files. Check each source's quality
+    flags for unresolved credential writes and refusals. A source result with
+    an error may omit units that were already committed from its count and
+    unit IDs. If a file's retry state could not be saved, no credential was
+    written, and a repeat extracts the file again. A file whose revision
+    cannot be verified reports failed credential writes without retrying.
+
     Args:
         directory: Path to directory containing files to ingest.
         project_type: Project classification for all ingested content.
@@ -1063,6 +1083,7 @@ async def knowledge_ingest_batch(
                 "source": r.source,
                 "source_type": r.source_type,
                 "units_created": r.units_created,
+                "unit_ids": r.unit_ids,
                 "quality_flags": r.quality_flags,
                 "error": r.error,
             }

@@ -14,6 +14,8 @@ text. Three independent layers, each closing something the others leave open:
    ``ATTACH 'file:x?mode=rwc'`` creates one. Both are denied here because
    their first authorizer action is ``SQLITE_ATTACH``.
 
+The authorizer also keeps active credential retry payloads out of query results.
+
 Logical database read-only does not mean zero filesystem writes: SQLite can
 create its own WAL sidecars (``-wal``/``-shm``) and temporary spill files. A
 missing database is an error, never created.
@@ -203,13 +205,14 @@ def _make_authorizer(denied: list[str], seen: list[int] | None = None):
     consulted the authorizer had no statement in it (empty or comments only).
     """
     ok, deny = sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
-    always = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE}
+    always = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE}
 
     def authorizer(action, arg1, arg2, _db_name, _trigger):
         if seen is not None:
             seen.append(action)
         if (
             action in always
+            or (action == sqlite3.SQLITE_READ and (arg1 or "").lower() != "knowledge_credential_retries")
             or (action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() not in _DENIED_FUNCTIONS)
             or (action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() in _ALLOWED_PRAGMAS)
             or (
