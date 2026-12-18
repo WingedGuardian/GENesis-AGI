@@ -37,11 +37,19 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+
+# Retention horizons copied from ``genesis.db.crud.tool_call_outcomes``
+# (``ROW_RETENTION_DAYS`` / ``SNIPPET_RETENTION_DAYS`` there) so that module
+# load needs no genesis import; keep the values in step with that module.
+ROW_RETENTION_DAYS = 180
+SNIPPET_RETENTION_DAYS = 90
+
 # GENESIS_DB_PATH override exists for tests/verification only; production
-# hooks rely on the default. Keep this script stdlib-only (no genesis imports).
+# hooks rely on the default. Module load stays stdlib-only; the one genesis
+# reach (``_scrub_text`` below) is imported lazily at call time, guarded.
 _DB_PATH = Path(
     os.environ.get("GENESIS_DB_PATH", "")
     or Path.home() / "genesis" / "data" / "genesis.db"
@@ -51,6 +59,25 @@ _DB_PATH = Path(
 # budget. Stop fires per-turn, so a turn's outcomes are scanned that same turn —
 # long before the tail window could roll past them in steady state.
 _MAX_SCAN_BYTES = 25_000_000
+
+
+def _scrub_text(text: str | None) -> tuple[str | None, bool]:
+    """Scrub text via genesis, imported lazily inside this guard at call time.
+
+    Module load stays stdlib-only: no package-internal directory is added
+    to ``sys.path`` (that would expose ``mcp``/``memory`` as top-level modules)
+    and genesis is not imported until a snippet is actually scrubbed. Any
+    import or scrub failure withholds the text -- ``(None, True)``, matching
+    the shared scrubber's fail-closed policy -- while the outcome row is
+    still recorded; unscrubbed text is never stored.
+    """
+    try:
+        from genesis.transcript_analytics.scrub import scrub_text
+
+        return scrub_text(text)
+    except Exception:
+        return None, True
+
 
 # Events that deliver a transcript to scan. Stop is the per-turn workhorse;
 # SessionEnd narrows the gap for a session that ends after a tool result but
@@ -84,6 +111,25 @@ _SCAN_EVENTS = ("Stop", "SessionEnd")
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_ts(value: object) -> datetime | None:
+    """Parse an ISO timestamp to an aware UTC datetime, or None if unparseable.
+
+    A timezone-less stamp (``2026-12-12T12:00:00``) parses naive; comparing it
+    with the UTC-aware retention cutoffs raises TypeError, not ValueError, so
+    normalize it to UTC first — as ``learning/tool_outcomes.py`` does. Without
+    this the whole scan batch is silently abandoned on every Stop/SessionEnd.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def main() -> None:
@@ -392,15 +438,54 @@ def _scan_transcript_outcomes(data: dict) -> None:
         if tid not in edits:
             continue  # not an Edit/Write call (or its tool_use was excluded/sidechain)
         tool_name, file_path = edits[tid]
+
+        # Skip calls whose timestamp is past the row horizon (180 days),
+        # matching the prune behaviour in db/crud/tool_call_outcomes.py.
+        # _parse_ts normalizes naive stamps to aware UTC, so these comparisons
+        # cannot raise TypeError; an unparseable stamp (None) still inserts
+        # (fail-open) and keeps its snippet.
         ts = rec.get("timestamp")
+        parsed_ts = _parse_ts(ts)
+        now = datetime.now(UTC)
+        if isinstance(ts, str) and ts.strip():
+            if parsed_ts is not None and parsed_ts < now - timedelta(days=ROW_RETENTION_DAYS):
+                continue  # past the horizon: do not resurrect
+        else:
+            parsed_ts = now
+
+        # Snippet horizon (90 days) matching the transcript writer.
+        snippet_eligible = parsed_ts is None or parsed_ts >= now - timedelta(
+            days=SNIPPET_RETENTION_DAYS
+        )
+
+        # Pass stored text through scrub_text, as the transcript writer does,
+        # then cap at 200 chars. Text past the snippet horizon (90 days) will
+        # be withheld (snippet set to None).
+        # scrub_text returns (scrubbed_text, failed_flag); unpack explicitly.
+        error_text = _error_text(item, rec)
+        if is_err and not snippet_eligible:
+            # Past the snippet horizon: store no text, matching the transcript
+            # writer's behaviour of withholding failure text past 90 days.
+            error_snippet = None
+        elif is_err:
+            scrubbed, failed = _scrub_text(error_text)
+            error_snippet = scrubbed[:200] if scrubbed and not failed else None
+        else:
+            error_snippet = None
+
         rows.append(
             (
                 _session_id(rec, data),
                 tool_name,
                 file_path,
                 0 if is_err else 1,
-                _error_text(item, rec)[:200] if is_err else None,
-                ts if isinstance(ts, str) else _now_iso(),
+                error_snippet,
+                # Stored as the parsed instant in extended ISO form, never
+                # the raw transcript string: the prune compares with SQLite
+                # datetime(), which rejects compact spellings such as
+                # 20261212T120000Z that Python accepts, and an unreadable
+                # stamp would outlive every retention horizon (#4725).
+                parsed_ts.isoformat() if parsed_ts is not None else _now_iso(),
                 tid,
             )
         )
