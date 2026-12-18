@@ -26,6 +26,23 @@ class ChannelNotConfiguredError(ValueError):
     """
 
 
+class ChannelMessageSkippedError(ValueError):
+    """A channel adapter deliberately did not deliver this message.
+
+    PERMANENT for this text, like ``ChannelNotConfiguredError``: the voice
+    adapter raises it when speech shaping leaves nothing speakable (e.g.
+    fenced-code-only text), where retrying the same text can only produce
+    the same empty result. Returning ``""`` instead let
+    ``OutreachPipeline._deliver`` record a delivery that never happened
+    (``delivered_at`` set, dedup blind to the resend). The distinct type
+    lets ``_deliver`` return a terminal IGNORED (skipped) result BEFORE
+    any delivery history is written, rather than deferring a retry.
+
+    Subclasses ValueError for the same caller-compatibility reason as
+    ``ChannelNotConfiguredError``.
+    """
+
+
 class ChannelAdapter(ABC):
     """Base interface for all messaging channel adapters.
 
