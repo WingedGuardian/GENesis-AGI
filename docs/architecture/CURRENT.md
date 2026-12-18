@@ -2389,8 +2389,9 @@ the shared banner is not an assertion about all concurrent sessions.
   Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
   the Guardian, which cannot read Telegram while this bot does: it is appended
   to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
-  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
-  line answers its current question). When that write fails, or the owner taps
+  lines older than 24 h or past 64 KiB pruned; the host Guardian reads the
+  file each check, read-only, and judges whether a line answers its current
+  question: `guardian/gate_record.read_relay` and `decide`). When that write fails, or the owner taps
   the Guardian's "Let me read directly", the adapter stops polling for 15 min
   (`pause_polling`, serialised with the stall restart; the watchdog is stopped
   and restarted with it) and records each pause in
@@ -3116,6 +3117,60 @@ verified: 204c69c1f 2026-11-22
   (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
+- **Owner approval spans checks** (Gates 1 and 2, #5348): the Guardian no
+  longer waits for the owner inside one tick. A question is a record in the
+  host state (`StateData.open_gate`, shape in `guardian/gate_record.py`): stage
+  (`gate1`, `diagnosing`, `gate2`, `executing`), the outage it is about (its
+  `first_failure_at`), a 12-hex nonce carried by both buttons
+  (`guardian:APPROVE:<nonce>`), the message id, the numeric chat id Telegram
+  returned for that send, and the bot/chat it was sent through; for Gate 2
+  the proposal, its stored raw diagnosis and a digest of (action, drop
+  candidate, escalation). It is saved BEFORE its message is
+  sent, so a killed tick never loses it; a failed send is retried every tick.
+  Each later tick, before the state dispatch (`check._service_gate`): Genesis
+  paused, all signals alive, or another outage closes it (the message edited,
+  no buttons, one recovery message); otherwise one short getUpdates read
+  (2 s, no offset, `allowed_updates: []`) and a read of the relay file
+  Genesis's own bot writes (`~/.genesis/shared/guardian/taps.jsonl`, reopened
+  every read with no symlink followed, non-blocking, nothing but a regular
+  file read, a malformed line skipped on its own, never written by the host;
+  `gate_record.read_relay`), merged by update id: a tap counts only for the
+  current nonce and message in the chat it was sent to (a relayed line by that
+  saved numeric chat id, so an `@name` chat works; a record saved without one
+  falls back to the configured chat), and, when the creds bridge
+  carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
+  anyone else is answered "Not authorised."; a relayed one is ignored);
+  a DENY among one check's taps for the current nonce wins, relayed or
+  direct, even over a later APPROVE (owner ruling: a slip onto Approve after
+  a Deny never runs a recovery); a line for any other nonce never acts, so a
+  decision already acted on (its nonce rotated or the question closed)
+  stands; handled update ids are remembered so no tap acts twice; a tap on
+  a re-sent question's older message is answered "stale". Unanswered, it is
+  re-sent every 4 h with a fresh nonce, the older message edited to point
+  below. Then the tick returns, so the heartbeat and post-cycle duties run.
+  Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
+  (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
+  Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
+  proposal, `hold_for_lock`, the spent budget) on the stored diagnosis: a
+  changed digest re-asks with the new proposal, an ESCALATE closes and
+  escalates, the same one is saved as `executing` before anything runs, and
+  the engine's pre-action checkpoint clears the record. A tick that wakes on
+  `executing` (killed before that checkpoint) runs nothing and asks Gate 1
+  again. DENY holds for the outage (`denied_incident` + `denied_signals`, the
+  signals recorded when Gate 1 opened, which Gate 2 carries, together with
+  those failing at the Deny tick, S8): no new question until every signal is alive again, a signal that
+  neither showed failing fails (a flapping signal the owner was told about
+  does not re-ask), or the host reboots. A pause and unpause (or a probe while
+  paused) is no recovery: with a Deny held, the outage resumes in
+  `confirmed_dead` (`state_machine.process`) instead of re-running the ladder
+  into a new diagnosis and question. A close that clears the alert latch
+  (stand-down, recovery, an earlier outage's question, a failed re-check)
+  clears it in the same state save as the close, before any Telegram call.
+  The confirmed_dead auto-reset is skipped while a question is
+  open or the outage was denied. A host reboot, maintenance or a gateway
+  pause closes an open question as stood down. Missing keys in an older
+  state file read as no question (today's behaviour). The frozen-lock gate
+  keeps its in-tick wait for now.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
   `cc.canary_interval_h` (24), on a tick whose probe found Genesis healthy, one
   minimal real `claude -p` call through the diagnosis's own credential path
@@ -3472,7 +3527,7 @@ verified: 204c69c1f 2026-11-22
   alert latch is cleared so the next check asks again, and one CRITICAL alert
   names the state file. The checkpoint is written with that latch clear (on
   disk only). A killed tick (systemd's stop or TimeoutStartSec) saves nothing
-  more, so the disk holds either that checkpoint (outcome unknown: the next
+  more (an open approval question is saved as it changes, above), so the disk holds either that checkpoint (outcome unknown: the next
   tick diagnoses afresh) or the previous tick's state; a RECOVERING read from disk goes on as RECOVERED. A cancelled
   `incus exec` client is killed and reaped. An approved action held back by a
   backoff of at most 900 s (one that ran out between two reads included) is
