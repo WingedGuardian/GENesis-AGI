@@ -81,6 +81,64 @@ def _details_json(details: dict | None) -> str | None:
         return json.dumps({"details_unserializable": f"{type(exc).__name__}: {exc}"[:200]})
 
 
+def _parsed_details(raw: object) -> dict:
+    """A stored ``details`` blob as a dict, or ``{}`` when unreadable/absent."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _ack_expired(prior: dict, *, current_tip: object, current_details: object) -> bool:
+    """Whether an acked row's acknowledgement expires against this sighting.
+
+    The plain test is ``acked_tip_sha != tip_sha``. For a dirty worktree the
+    tip is a digest of the observed entries, and a tracked-only fallback scan
+    (``untracked_checked: False`` — its slow untracked walk was skipped or
+    timed out) digests a SHORTER entry list for the SAME unchanged tree, so
+    that test alone expired a standing acknowledgement on a completeness
+    flip that changed no files (Codex P1, PR #5625).
+
+    So when either side is an incomplete scan, compare equivalent evidence
+    instead: the tracked-only digest both scans actually observed
+    (``tracked_state_key``, persisted in details by the classifier). Equal
+    tracked digests mean the tracked work did not change, and the untracked
+    half is unobserved on the incomplete side, so there is no evidence on
+    which to discard the user's ack_reason; a differing tracked digest is a
+    real change and expires it as before. When at least one side carries no
+    tracked digest (a row written before that field existed), the flip alone
+    is likewise not evidence of change — preserve, and let the next complete
+    sweep judge against the re-keyed tip.
+
+    Branch classes never carry the marker, so for them this is exactly the
+    plain tip comparison.
+    """
+    if prior.get("acked_tip_sha") == current_tip:
+        return False
+    current = _parsed_details(current_details)
+    previous = _parsed_details(prior.get("details"))
+    if (
+        current.get("untracked_checked") is not False
+        and previous.get("untracked_checked") is not False
+    ):
+        return True
+    current_tracked = current.get("tracked_state_key")
+    previous_tracked = previous.get("tracked_state_key")
+    if (
+        isinstance(current_tracked, str)
+        and current_tracked
+        and isinstance(previous_tracked, str)
+        and previous_tracked
+    ):
+        return current_tracked != previous_tracked
+    return False
+
+
 async def get(db: aiosqlite.Connection, *, class_: str, branch: str) -> dict | None:
     cursor = await db.execute(
         "SELECT * FROM zero_drop_findings WHERE class = ? AND branch = ?",
@@ -126,7 +184,12 @@ async def apply_sweep(
       "somebody already decided about this".
     - ``acked`` with a MOVED tip → the ack expires: back to ``open`` with the
       ack fields cleared. A lingering ``ack_reason`` on an open row reads as
-      "still suppressed", so nothing is kept.
+      "still suppressed", so nothing is kept. One exception, in
+      :func:`_ack_expired`: a dirty-worktree tip that moved only because the
+      scan became incomplete (or complete again) is compared on the tracked
+      evidence both scans observed, so a completeness flip alone cannot
+      discard the ack — and a surviving ack is re-keyed onto the sighting
+      that preserved it, so the next flip back is judged the same way.
     - ``acked`` with the SAME tip → stays acked (suppression holds), but
       ``consecutive_runs`` still counts: the counter is a fact about the
       CONDITION, not about whether we chose to look at it.
@@ -309,7 +372,9 @@ async def _apply_sweep_locked(
             continue
 
         runs += 1
-        ack_expired = status == "acked" and prior["acked_tip_sha"] != evidence[0]
+        ack_expired = status == "acked" and _ack_expired(
+            prior, current_tip=evidence[0], current_details=finding.get("details")
+        )
 
         if ack_expired:
             await db.execute(
@@ -324,13 +389,22 @@ async def _apply_sweep_locked(
             counts["expired_acks"] += 1
             status = "open"
         else:
+            # Re-key a surviving ack onto the sighting that preserved it. When
+            # scan completeness flipped (complete <-> tracked-only), the tip
+            # digest legitimately differs while `_ack_expired` proved the
+            # equivalent evidence unchanged; leaving `acked_tip_sha` on the
+            # old representation would make the NEXT flip back expire the ack
+            # on the same non-change. For an unmoved tip this writes the same
+            # value it read.
+            acked_tip = evidence[0] if status == "acked" else prior["acked_tip_sha"]
             await db.execute(
                 """UPDATE zero_drop_findings
                       SET tip_sha = ?, ahead_count = ?, worktree_path = ?, details = ?,
+                          acked_tip_sha = ?,
                           consecutive_runs = ?, last_seen_at = ?, last_run_id = ?,
                           updated_at = ?
                     WHERE id = ?""",
-                (*evidence, runs, ts, run_id, ts, prior["id"]),
+                (*evidence, acked_tip, runs, ts, run_id, ts, prior["id"]),
             )
             if status == "acked":
                 counts["still_acked"] += 1

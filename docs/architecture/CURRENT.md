@@ -4417,7 +4417,13 @@ verified: 41c7343b3 2026-11-15
   identity), the full `--state all` PR history (`repo_pulse_gh.list_all_prs`),
   and `git status --porcelain -z` per worktree (`-z` because the default
   porcelain C-quotes exactly the paths most likely to be somebody's untracked
-  work). MEASURED 2026-09-05: 209 refs + 1651 PRs + 161 worktrees in ~14s.
+  work). Status is two-phase (#4017): a tracked-only fast pass
+  (`--untracked-files=no`, timed) first, then the `--untracked-files=all`
+  pass; a fast-proven dirty tree whose slow pass is skipped (fast scan over
+  `FAST_ONLY_AFTER_S`) or times out is reported from the fast entries marked
+  `untracked_checked: False` instead of held, while a fast-clean tree whose
+  slow pass fails stays held, because clean may not be claimed unseen.
+  MEASURED 2026-09-05: 209 refs + 1651 PRs + 161 worktrees in ~14s.
   `_refuse_empty` distinguishes the two rc=0 empties, which mean opposite
   things: NO BYTES is a true empty set (an unborn repo, a cleared remote —
   MEASURED 2026-09-13 on git 2.43 as exactly 0 bytes, since `--exit-code` is
@@ -4506,7 +4512,12 @@ verified: 41c7343b3 2026-11-15
   clear (a confirm-by-repetition refinement is filed, not built). Both branch
   probe loops share the worktree leg's derived WALL-CLOCK deadline — a probe
   COUNT cap bounds calls, not time, and the flock is held throughout while every
-  loser exits `lock_busy` silently.
+  loser exits `lock_busy` silently. Both loops also ROTATE across sweeps
+  (#4017): the first unreached candidate is persisted as `probe_cursors` in
+  the run record and the next sweep resumes there, so a candidate tail past
+  the cap resolves within `ceil(candidates / budget)` sweeps instead of the
+  same refs staying `push_unknown` forever; probe elapsed time and the cursor
+  are published in the branches stage meta.
   Store: `zero_drop_findings` (migration 20260905215957, mirrored in
   `_tables.py`; CRUD `db/crud/zero_drop.py`). Identity is `UNIQUE(class,
   branch)` — never the SHA, which would fork the row on every commit and
@@ -4528,6 +4539,9 @@ verified: 41c7343b3 2026-11-15
   counts (namespaced — the legs share key names) go to `last_run.json` so
   every suppression adds up to its denominator, and every published count
   carries the coverage line naming which classes that run actually swept.
+  Each degraded key also carries `degraded_since` (`since` + consecutive-run
+  count, #4017) in the run record, the blindness alert and `zero_drop_status`,
+  so a chronic leg is distinguishable from a one-off.
   A FAILED sweep replaces the run record too (`_write_failure_record`, under
   the same flock): the record is written at ONE place, the last statement, so
   a raise used to leave the previous record intact — and when the cause was
