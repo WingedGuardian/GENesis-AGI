@@ -1215,6 +1215,22 @@ async def test_unparseable_timing_rejected(
     pipe.submit_urgent.assert_not_awaited()
 
 
+async def test_friday_at_5_timing_refused(
+    pending_db, frozen_clock, swap_runtime
+):
+    """preferred_timing='friday at 5' is refused by the resolver and enqueues
+    nothing — the resolver cannot disambiguate 05:00 from 17:00, so it refuses
+    rather than guess (see timing.py:296)."""
+    swap_runtime(None, pending_db)
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    out = json.loads(await tools["outreach_send"].fn(
+        message="ping", category="notification", channel="telegram",
+        preferred_timing="friday at 5",
+    ))
+    assert "error" in out
+    assert await _pending_rows(pending_db) == []
+
+
 async def test_no_timing_in_process_still_delivers_now(
     pending_db, frozen_clock, swap_runtime
 ):
