@@ -250,6 +250,11 @@ def test_no_unisolated_local_yaml_resolver():
     shared_seam_users = {
         "security/immunity.py",  # _user_config_dir()/ws3_immunity.local.yaml + _resolve_overlay_path
         "ledger/learned_knobs.py",  # _user_config_dir()/<stem>.local.yaml (user-dir-always)
+        # Approval-gate guard: names the gate's overlay files (repo sibling and
+        # _user_config_dir()/<name>) to refuse writes on them; reads go through
+        # _resolve_overlay_path / load_autonomous_cli_policy.
+        "dashboard/_gate_paths.py",
+        "dashboard/routes/config.py",
     }
     # Files that merely MENTION ".local.yaml" in a message/help string.
     # cc/conversation.py: a WARNING emitted when CC failover finds no usable
