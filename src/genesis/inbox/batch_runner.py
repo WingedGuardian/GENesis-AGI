@@ -32,6 +32,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger("genesis.inbox.monitor")
 
 
+async def _flush_session_failure_counts(session_id: str | None) -> None:
+    """Declare the CC failure counts a finished batch session still owes.
+
+    Observability only: never raises an ordinary error into the batch.
+    """
+    try:
+        from genesis.cc.invoker import flush_session_failure_counts
+
+        await flush_session_failure_counts(session_id)
+    except Exception:
+        logger.debug("Inbox batch failure-count flush failed", exc_info=True)
+
+
 _ACKNOWLEDGED_RE = re.compile(
     r"\*\*Classification:\*\*\s*Acknowledged",
     re.IGNORECASE,
@@ -261,6 +274,10 @@ async def run_one_batch(
             processed_at=now_iso,
         )
         return False
+    finally:
+        # The batch's session ends with its one CC invocation above: declare
+        # any failure count it still owes now (#5141), whatever the outcome.
+        await _flush_session_failure_counts(session_id)
 
     if output.is_error:
         err = f"CC error: {output.error_message}"
