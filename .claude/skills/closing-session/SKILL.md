@@ -954,7 +954,9 @@ it** (owner ruling, 2026-10-19):
     a critical-lane path; then the merge question says "self-attested". A DRIFT
     that adds a mechanism, or `intended=not-stated|unsupported`, is named in the
     merge question and needs the owner's per-PR yes (see the owner's-call
-    list). The gate does not enforce this yet: it is a rule you keep;
+    list). The delivery gate blocks unusable delivery reads and
+    `intended=not-stated|unsupported`. The separate owner decision for DRIFT
+    that adds a mechanism is a rule the session applies;
   - its shape is in order: from 500 to 1,000 counted lines the body carries a
     `Shape:` line, and the PR does not itself carry `needs-rework` or
     `needs-architecture-session` (the merge gate checks neither);
