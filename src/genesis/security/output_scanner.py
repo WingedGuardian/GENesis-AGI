@@ -116,6 +116,14 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"\b[A-Z_]{3,}_(KEY|SECRET|TOKEN|PASSWORD)\s*=\s*\S+"),
     ),
     (
+                # Password in a URL's user-info (``scheme://user:password@host``),
+        # matching the hook scrubber's URL-credential rule. The username may
+        # be empty (``redis://:password@host``); a username alone, a
+        # host:port, and a colon in the path do not match.
+        "url_credential",
+        re.compile(r"(?P<pre>://[^:/@\s]*:)(?P<pw>[^@/\s]+)(?P<at>@)"),
+    ),
+    (
         "rfc1918_ip",
         re.compile(
             r"\b("
@@ -174,6 +182,7 @@ _CRITICAL_PATTERNS = frozenset(
         "api_key_groq",
         "api_key_github",
         "env_variable_secret",
+        "url_credential",
         "payment_card",
     }
 )
@@ -270,6 +279,7 @@ _REDACTABLE = frozenset(
         "api_key_github",
         "credential_assignment",
         "env_variable_secret",
+        "url_credential",
     }
 )
 # An assignment the detectors flag is redacted from where the DETECTOR's match
@@ -334,7 +344,7 @@ _JSON_MEMBER = re.compile(r'"([^"\n]{1,200})"(\s*:\s*)"(?:[^"\\\n]|\\.)*"')
 _REDACTORS: dict[str, re.Pattern[str]] = {
     name: re.compile(pattern.pattern.removesuffix(r"\b") + r"""[^\s"'\\]*""")
     for name, pattern in _OUTPUT_PATTERNS
-    if name in _REDACTABLE and name not in _ASSIGNMENTS
+    if name in _REDACTABLE and name not in _ASSIGNMENTS and name != "url_credential"
 }
 _DETECTORS: dict[str, re.Pattern[str]] = dict(_OUTPUT_PATTERNS)
 # The shared shapes carry no trailing ``\b``; they take the same whole-token tail.
@@ -371,6 +381,11 @@ def redact_credentials(content: str) -> tuple[str, list[str]]:
         found.append("json_credential")
     content, cut = _cut_assignments(redacted)
     found += cut
+    content, count = _DETECTORS["url_credential"].subn(
+        r"\g<pre>[redacted:url_credential]\g<at>", content
+    )
+    if count:
+        found.append("url_credential")
     for name, pattern in _REDACTORS.items():
         content, count = pattern.subn(f"[redacted:{name}]", content)
         if count:
