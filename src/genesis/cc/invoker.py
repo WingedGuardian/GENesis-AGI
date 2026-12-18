@@ -1548,7 +1548,14 @@ def _stderr_bg_truncated(stderr_text: str | None) -> bool:
 
 
 def _unreplayable_after_drop(
-    dropped: int, outcome: str, *, cc_session_id: str | None = None,
+    dropped: int,
+    outcome: str,
+    *,
+    cc_session_id: str | None = None,
+    partial_text: str = "",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    model_used: str = "",
 ) -> CCStreamTruncatedError:
     """The no-retry error for a run whose stream we could not fully read.
 
@@ -1568,6 +1575,12 @@ def _unreplayable_after_drop(
         "replayed: the tool calls behind the dropped line may already have run."
     )
     error.cc_session_id = cc_session_id
+    # A drop that also timed out carries the same partial evidence as a bare
+    # timeout (#3045), so the failure path can persist what was read.
+    error.partial_text = partial_text
+    error.input_tokens = input_tokens
+    error.output_tokens = output_tokens
+    error.model_used = model_used
     return error
 
 
@@ -3766,6 +3779,21 @@ class CCInvoker:
         collected_text: list[str] = []
         event_types: list[str] = []
         tools_seen: list[str] = []
+        # Mid-stream evidence a timeout must not drop (#3045): the CC session
+        # id (its transcript holds everything past the collected text), the
+        # model actually named, and the per-message usage summed as it
+        # arrives. Usage is tracked per message id by its LATEST snapshot:
+        # one assistant message can be split across several stream lines
+        # (parallel tool calls), each repeating the same snapshot — or, for
+        # streaming fragments, a snapshot whose output_tokens has grown. The
+        # totals below carry only the delta from each message's previous
+        # snapshot, so an identical repeat adds nothing and a grown snapshot
+        # replaces, rather than supplements, the earlier count.
+        stream_cc_session_id: str | None = None
+        stream_model = ""
+        stream_input_tokens = 0
+        stream_output_tokens = 0
+        usage_by_message_id: dict[str, tuple[int, int]] = {}
         rate_limit_raw: dict | None = None
         timed_out = False
         terminated_after_result = False
@@ -3891,6 +3919,50 @@ class CCInvoker:
 
                     etype = event_raw.get("type", "?")
                     event_types.append(etype)
+                    if stream_cc_session_id is None:
+                        stream_cc_session_id = _reported_cli_id(event_raw.get("session_id"))
+                    if etype == "assistant":
+                        _msg = event_raw.get("message")
+                        if isinstance(_msg, dict):
+                            _model = _msg.get("model")
+                            if (
+                                not stream_model
+                                and isinstance(_model, str)
+                                and _model and _model != "<synthetic>"
+                            ):
+                                stream_model = _model
+                            _usage = _msg.get("usage")
+                            _msg_id = _msg.get("id")
+                            if isinstance(_usage, dict):
+                                _in = _usage.get("input_tokens")
+                                _out = _usage.get("output_tokens")
+                                if isinstance(_msg_id, str):
+                                    # Keep only the latest snapshot per
+                                    # message id: add just the change from
+                                    # that id's previous snapshot (zero for
+                                    # an identical repeat, the growth for a
+                                    # later fragment) so the totals end up
+                                    # holding the latest snapshot, summed
+                                    # over distinct messages. A field that
+                                    # is absent/invalid in a later fragment
+                                    # keeps its previous snapshot rather
+                                    # than being read as zero.
+                                    _prev_in, _prev_out = usage_by_message_id.get(
+                                        _msg_id, (0, 0)
+                                    )
+                                    _latest_in, _latest_out = _prev_in, _prev_out
+                                    if type(_in) is int and _in > 0:
+                                        _latest_in = _in
+                                        stream_input_tokens += _in - _prev_in
+                                    if type(_out) is int and _out > 0:
+                                        _latest_out = _out
+                                        stream_output_tokens += _out - _prev_out
+                                    usage_by_message_id[_msg_id] = (_latest_in, _latest_out)
+                                else:
+                                    if type(_in) is int and _in > 0:
+                                        stream_input_tokens += _in
+                                    if type(_out) is int and _out > 0:
+                                        stream_output_tokens += _out
                     if etype == "rate_limit_event":
                         # Retain the raw payload (otherwise discarded) so the
                         # durability layer can parse a reset time off it.
@@ -4145,10 +4217,20 @@ class CCInvoker:
                     oversized_dropped,
                     f"the stream then timed out after {invocation.timeout_s}s"
                     + (f" (partial: {len(partial)} chars)" if partial else ""),
+                    cc_session_id=stream_cc_session_id,
+                    partial_text=partial,
+                    input_tokens=stream_input_tokens,
+                    output_tokens=stream_output_tokens,
+                    model_used=stream_model,
                 )
             raise CCTimeoutError(
                 f"Timeout after {invocation.timeout_s}s"
                 + (f" (partial: {len(partial)} chars)" if partial else ""),
+                partial_text=partial,
+                cc_session_id=stream_cc_session_id,
+                input_tokens=stream_input_tokens,
+                output_tokens=stream_output_tokens,
+                model_used=stream_model or str(invocation.model),
             )
 
         if result_data is not None:

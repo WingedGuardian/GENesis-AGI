@@ -234,7 +234,14 @@ class SessionManager:
         await self._fire_end_hooks(session_id)
 
     async def fail(
-        self, session_id: str, *, reason: str | None = None, outcome: str = "failed"
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+        outcome: str = "failed",
+        cost_usd: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> None:
         """Record the failure AND its reason, which this used to discard.
 
@@ -242,6 +249,11 @@ class SessionManager:
         work that resumes on its own (a rate-limit park, or an inbox item
         deferred to its retry lane), so it is not a stop to report; ``partial``
         for a run that exited cleanly without finishing.
+
+        Usage observed before the failure is recorded too (#3045): a timed-out
+        session is the most expensive kind, and ``fail`` writing only the
+        status made it report as free. Same guard as ``complete`` -- nothing
+        is written when nothing was spent.
         """
         await cc_sessions.update_status(
             self._db,
@@ -250,6 +262,17 @@ class SessionManager:
             outcome=outcome,
             outcome_reason=reason,
         )
+        if cost_usd > 0 or input_tokens > 0 or output_tokens > 0:
+            try:
+                await self._db.execute(
+                    """UPDATE cc_sessions
+                       SET cost_usd = ?, input_tokens = ?, output_tokens = ?
+                       WHERE id = ?""",
+                    (cost_usd, input_tokens, output_tokens, session_id),
+                )
+                await self._db.commit()
+            except Exception:
+                logger.error("Failed to record CC session cost data", exc_info=True)
         await self._fire_end_hooks(session_id)
 
     async def _fire_end_hooks(self, session_id: str) -> None:
