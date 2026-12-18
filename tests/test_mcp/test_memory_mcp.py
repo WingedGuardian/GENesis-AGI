@@ -2368,3 +2368,201 @@ async def test_memory_recall_wing_validation_shares_one_definition_with_the_writ
             mod.side_effect = RuntimeError("reached the search path")
             with pytest.raises(RuntimeError):
                 await tools["memory_recall"].fn(query="q", wing=wing)
+
+
+class _FakeMemoryMetadataDB:
+    """Realistic stand-in for the Genesis DB's ``execute_fetchall``.
+
+    Holds ``(wing, room)`` rows as stored in ``memory_metadata`` and answers
+    the DISTINCT-room query ``_known_rooms`` issues: filters by the bound
+    wing parameter when one is given, and returns single-column rows
+    indexed ``row[0]`` (as aiosqlite rows are), sorted. Any other SQL or a
+    malformed parameter shape fails loudly instead of returning whatever a
+    test happened to stub.
+    """
+
+    def __init__(self, stored_rows):
+        self._stored_rows = list(stored_rows)
+        self.queries: list[tuple[str, tuple]] = []
+
+    async def execute_fetchall(self, sql, parameters=()):
+        params = tuple(parameters or ())
+        self.queries.append((sql, params))
+        assert "SELECT DISTINCT room FROM memory_metadata" in sql, sql
+        if params:
+            (wing,) = params
+            rooms = {
+                room for stored_wing, room in self._stored_rows if stored_wing == wing and room
+            }
+        else:
+            rooms = {room for _wing, room in self._stored_rows if room}
+        return [(room,) for room in sorted(rooms)]
+
+
+# --- memory_recall: `room` is the open-vocabulary sibling of `wing` ---
+# Wing is a closed vocabulary, so a bad value is refused up front. Room is
+# NOT: 18% of live rows carry a room outside the static taxonomy (the ego
+# prompts instruct room="ego"), so refusing unknown rooms would reject
+# legitimate filters. Instead the search runs, and only when it matched
+# nothing AND the room is not a known room for the wing does the caller get
+# an explanatory error naming the known rooms -- the same shape the wing
+# and life_domain guards already return. A misspelled room previously
+# passed straight through as a hard filter and returned [], which reads
+# exactly like "nothing stored".
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_reports_an_unknown_room_instead_of_returning_empty():
+    """An unknown room must be DISTINGUISHABLE from an honest empty result."""
+    from genesis.mcp.memory import core
+
+    tools = await _get_tools()
+    # Stored rooms are open-vocabulary (absent from the static taxonomy) so
+    # their presence in the message can only have come from the DB query,
+    # and the career row proves the query filtered by the bound wing.
+    fake_db = _FakeMemoryMetadataDB(
+        [
+            ("memory", "retrieval_custom"),
+            ("memory", "store_custom"),
+            ("career", "applications_custom"),
+        ]
+    )
+    with patch.object(core, "_memory_mod") as mod:
+        mod.return_value._retriever.recall = AsyncMock(return_value=[])
+        mod.return_value._db = fake_db
+        result = await tools["memory_recall"].fn(
+            query="anything", wing="memory", room="retrievalll"
+        )
+
+    assert fake_db.queries and fake_db.queries[-1][1] == ("memory",), fake_db.queries
+    assert len(result) == 1 and "error" in result[0], result
+    msg = result[0]["error"]
+    assert "retrievalll" in msg
+    assert "unknown room" in msg
+    # Must TEACH the known rooms for that wing, from stored data.
+    assert "known rooms for wing 'memory'" in msg, msg
+    assert "retrieval_custom" in msg and "store_custom" in msg, msg
+    assert "applications_custom" not in msg, msg
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_unknown_room_without_wing_lists_stored_rooms():
+    """No wing: the known set is every stored room, open-vocabulary included."""
+    from genesis.mcp.memory import core
+
+    tools = await _get_tools()
+    fake_db = _FakeMemoryMetadataDB([("memory", "ego"), ("career", "applications_custom")])
+    with patch.object(core, "_memory_mod") as mod:
+        mod.return_value._retriever.recall = AsyncMock(return_value=[])
+        mod.return_value._db = fake_db
+        result = await tools["memory_recall"].fn(query="q", room="no_such_room_xyz")
+
+    assert fake_db.queries and fake_db.queries[-1][1] == (), fake_db.queries
+    assert len(result) == 1 and "error" in result[0], result
+    msg = result[0]["error"]
+    assert "no_such_room_xyz" in msg
+    assert "ego" in msg, msg
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_known_room_with_no_query_match_returns_empty_list():
+    """A known room that simply has no hit for this query stays an honest [].
+
+    The room filter DID match stored memories; only the query missed. An
+    "unknown room" error here would be false, so the empty list is correct.
+    """
+    from genesis.mcp.memory import core
+
+    tools = await _get_tools()
+    # "retrieval_custom" is stored but not in the static taxonomy, so the
+    # honest-empty outcome depends on the DB query having run.
+    fake_db = _FakeMemoryMetadataDB([("memory", "retrieval_custom")])
+    with (
+        patch.object(core, "_memory_mod") as mod,
+        patch.object(core.graph_expansion, "maybe_expand", AsyncMock(return_value=[])),
+        patch.object(core.immunity_shadow, "record_would_block", AsyncMock()),
+    ):
+        mod.return_value._retriever.recall = AsyncMock(return_value=[])
+        mod.return_value._db = fake_db
+        result = await tools["memory_recall"].fn(
+            query="unrelated", wing="memory", room="retrieval_custom", compact=True
+        )
+
+    assert any(params == ("memory",) for _sql, params in fake_db.queries), fake_db.queries
+    assert result == [], result
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_open_vocabulary_room_with_matches_is_not_refused():
+    """room="ego" is outside the static taxonomy but legitimately stored.
+
+    With matches, the room guard must not interfere at all -- this is why
+    room is not validated up front like wing.
+    """
+    from types import SimpleNamespace
+
+    from genesis.mcp.memory import core
+
+    fake = SimpleNamespace(
+        memory_id="m1",
+        content="ego journal entry",
+        score=0.9,
+        activation_score=0.5,
+        memory_class="fact",
+        payload={"wing": "memory", "room": "ego"},
+        source="test",
+        source_pipeline="conversation",
+        collection="episodic_memory",
+        origin_class="first_party",
+        relay_voice_peer=None,
+        retrieval_score=0.9,
+    )
+    tools = await _get_tools()
+    with (
+        patch.object(core, "_memory_mod") as mod,
+        patch.object(core.graph_expansion, "maybe_expand", AsyncMock(return_value=[fake])),
+        patch.object(core.immunity_shadow, "record_would_block", AsyncMock()),
+    ):
+        mod.return_value._retriever.recall = AsyncMock(return_value=[fake])
+        result = await tools["memory_recall"].fn(
+            query="ego", wing="memory", room="ego", compact=True
+        )
+
+    assert len(result) == 1 and result[0]["memory_id"] == "m1", result
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_forwards_the_stripped_room_not_the_raw_one():
+    """A padded room must not pass through and then match zero rows.
+
+    Downstream compares `room` verbatim (Qdrant MatchValue, FTS5
+    post-filter), so forwarding `" retrieval "` would reproduce the
+    silent-empty result on a whitespace edge. Blank means "no filter".
+    """
+    from genesis.mcp.memory import core
+
+    tools = await _get_tools()
+    seen = {}
+
+    with patch.object(core, "_memory_mod") as mod:
+
+        async def _capture(*args, **kwargs):
+            seen["room"] = kwargs.get("room")
+            raise RuntimeError("stop after the filter is decided")
+
+        mod.return_value._retriever.recall = _capture
+        with contextlib.suppress(RuntimeError):
+            await tools["memory_recall"].fn(query="q", wing="memory", room="  retrieval  ")
+    assert seen.get("room") == "retrieval", seen
+
+    seen.clear()
+    with patch.object(core, "_memory_mod") as mod:
+
+        async def _capture2(*args, **kwargs):
+            seen["room"] = kwargs.get("room")
+            raise RuntimeError("stop after the filter is decided")
+
+        mod.return_value._retriever.recall = _capture2
+        with contextlib.suppress(RuntimeError):
+            await tools["memory_recall"].fn(query="q", wing="memory", room="   ")
+    assert seen.get("room") is None, seen

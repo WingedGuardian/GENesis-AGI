@@ -1,0 +1,1 @@
+- A misspelled `room` filter in `memory_recall` now returns an explanatory error naming the known rooms for the wing instead of an empty list that reads as nothing stored.
