@@ -16,6 +16,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "scripts" / "hooks") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts" / "hooks"))
+from holdout_fence import _is_transcript_tree_grep  # noqa: E402
+
 HOOK = ROOT / "scripts" / "hooks" / "holdout_fence.py"
 STEP_LINE = "from genesis.autonomy.approval_gate import AutonomousCliApprovalGate"
 EXPECT_LINE = "the exact expected output line that is well over forty characters"
@@ -758,14 +762,39 @@ def _wired(event: str) -> str:
     )
 
 
-@pytest.mark.parametrize("event", ["pre", "post"])
+@pytest.mark.parametrize("event", ["post"])
 def test_the_wired_command_starts_nothing_without_a_holdout(tmp_path, event):
-    """The shell check exits before the launcher: here the launcher does not even exist."""
+    """``post`` is holdout-only, so its shell check exits before the launcher.
+
+    Here the launcher does not even exist. ``pre`` is deliberately not gated
+    this way: its transcript-tree grep check (issue #4904) runs whether or
+    not this install has a holdout, so the wired ``pre`` command reaches the
+    launcher without one (see the test below).
+    """
     env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
     proc = subprocess.run(
         ["sh", "-c", _wired(event)], input="{}", env=env, capture_output=True, text=True, timeout=30
     )
     assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""
+
+
+def test_the_wired_pre_command_reaches_the_launcher_without_a_holdout(tmp_path):
+    """The wired ``pre`` command is not holdout-gated (issue #4904).
+
+    With no holdout directory it still tries to start the launcher — here a
+    nonexistent checkout, so the shell reports it missing — exactly as it
+    does with a holdout. Only ``post`` exits in the shell first.
+    """
+    env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
+    proc = subprocess.run(
+        ["sh", "-c", _wired("pre")],
+        input="{}",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0  # it tried to start the (missing) launcher
 
 
 @pytest.mark.parametrize("event", ["pre", "post"])
@@ -946,3 +975,147 @@ def test_an_expected_line_that_is_json_still_matches(home):
     md.write_text(md.read_text().replace(EXPECT_LINE, json_line))
     _, rows = _run(home, "post", _post("Bash", {"stdout": json_line}))
     assert rows and rows[0]["kind"] == "content"
+
+# ---------------------------------------------------------------- transcript grep
+# Issue #4904: a parsed recursive grep over a transcript tree is the dangerous
+# shape; grep text inside a heredoc body, a ``python3 -c`` string or an ``echo``
+# is data, not a command, and a single-file grep is not recursive.
+_TRANSCRIPT_TREE_GREP_BLOCKED = [
+    "grep -r PATTERN ~/.claude/projects/",
+    "grep -rn x ~/.genesis/sessions/",
+    "cd ~/.claude/projects && grep -r x .",
+    'grep -r "/*" ~/.claude/projects/',
+    # A quoted-mention segment chained with a real recursive grep still runs it.
+    'python3 -c "print(1)" && grep -r x ~/.claude/projects/',
+    # Recursive spellings beyond -r/-R, an explicit -e pattern, and a glob root.
+    "grep --dereference-recursive x ~/.claude/projects/",
+    "grep -d recurse x ~/.claude/projects/",
+    "grep --directories=recurse x ~/.claude/projects/",
+    "grep --directories recurse x ~/.claude/projects/",
+    # GNU grep accepts an unambiguous abbreviation of a long option.
+    "grep --rec x ~/.claude/projects/",
+    "grep --dereference-r x ~/.claude/projects/",
+    "grep --dir=recurse x ~/.claude/projects/",
+    "grep -r -e x ~/.claude/projects/",
+    "grep -r x ~/.claude/proj*/",
+    # $HOME forms resolve like operands, and a bare recursive grep searches ".".
+    "cd $HOME/.claude/projects && grep -r x .",
+    "cd ${HOME}/.claude/projects && grep -r x .",
+    "cd ~/.claude/projects && grep -r x",
+]
+
+_TRANSCRIPT_TREE_GREP_ALLOWED = [
+    # A real quoted heredoc whose body only mentions grep and the tree.
+    (
+        "python3 - <<'EOF'\n"
+        "import os\n"
+        "print(os.path.expanduser('~/.claude/projects'))\n"
+        "EOF"
+    ),
+    "python3 -c \"import os; print(os.path.expanduser('~/.claude/projects'))\"",
+    "echo 'grep -r x ~/.claude/projects'",
+    "grep x ~/.claude/projects/single.jsonl",
+    # -e-r supplies the pattern "-r": not recursive, whatever the letters say.
+    "grep -e-r x ~/.claude/projects/",
+    "grep -d skip x ~/.claude/projects/",
+    # --re is ambiguous (--recursive/--regexp), so grep exits with an error
+    # rather than searching; -d=recurse is likewise rejected by GNU grep.
+    "grep --re x ~/.claude/projects/",
+    "grep -d=recurse x ~/.claude/projects/",
+    # A transcript path after ``--`` in pattern position is still only a pattern.
+    "grep -r -- ~/.claude/projects/ src/",
+    # A transcript path used only as the pattern (by -e or positionally) or as a
+    # pattern file is not a searched directory; only the real operand counts.
+    "grep -r -e '~/.claude/projects/' src/",
+    "grep -r '~/.claude/projects/' src/",
+    "grep -r -f ~/.claude/projects/patterns.txt src/",
+    # A glob that cannot name a transcript root (projects2 is not projects).
+    "grep -r x ~/.claude/projects2/",
+]
+
+
+@pytest.mark.parametrize("command", _TRANSCRIPT_TREE_GREP_BLOCKED)
+def test__is_transcript_tree_grep_blocks_recursive_grep_over_transcript_trees(command):
+    """Actual recursive grep over transcript trees (issue #4904 acceptance a)."""
+    assert _is_transcript_tree_grep(command) is True
+
+
+@pytest.mark.parametrize("command", _TRANSCRIPT_TREE_GREP_ALLOWED)
+def test__is_transcript_tree_grep_allows_mentions_in_data(command):
+    """Heredoc bodies and quoted strings with grep mentions are data (issue #4904 b)."""
+    assert _is_transcript_tree_grep(command) is False
+
+
+@pytest.mark.parametrize("command", _TRANSCRIPT_TREE_GREP_BLOCKED)
+def test_the_registered_pre_path_notes_a_transcript_tree_grep(home, command):
+    """The wired ``pre`` path (``main`` -> ``_pre``) notes a real transcript grep."""
+    out, rows = _run(home, "pre", _pre("Bash", {"command": command}))
+    assert "TRANSCRIPT-TREE GREP" in _note(out), command
+    assert [r["kind"] for r in rows] == ["transcript-grep"]
+
+
+@pytest.mark.parametrize("command", _TRANSCRIPT_TREE_GREP_ALLOWED)
+def test_the_registered_pre_path_is_silent_for_grep_mentions_in_data(home, command):
+    """The wired ``pre`` path stays silent when grep text is only data."""
+    out, rows = _run(home, "pre", _pre("Bash", {"command": command}))
+    assert out.strip() == "", command
+    assert rows == [], command
+
+
+def test_the_writer_transcript_grep_is_logged_without_the_command(home):
+    """A writer's transcript grep is logged by kind only, never by command text.
+
+    The ``allowed`` row names only the holdout directory because a writer's
+    command can carry scenario text; the transcript-grep row must not undo
+    that by recording the whole command.
+    """
+    heredoc = (
+        f"cat >> ~/.genesis/holdout/HOLDOUT.md <<'X'\n{EXPECT_LINE}\nX\n"
+        "grep -r x ~/.claude/projects/"
+    )
+    out, rows = _run(home, "pre", _pre("Bash", {"command": heredoc}, agent_type="holdout-writer"))
+    assert "TRANSCRIPT-TREE GREP" in _note(out)
+    assert "HOLDOUT FENCE" not in _note(out)
+    assert [r["kind"] for r in rows] == ["allowed", "transcript-grep"]
+    assert EXPECT_LINE not in json.dumps(rows)
+    assert rows[1]["detail"] == "transcript tree"
+
+
+def test_transcript_grep_is_noted_even_when_the_command_also_mentions_holdout(home):
+    """Transcript detection is independent of holdout classification (review)."""
+    command = "echo '$GENESIS_HOME/holdout'; grep -r x ~/.claude/projects/"
+    out, rows = _run(home, "pre", _pre("Bash", {"command": command}))
+    assert "TRANSCRIPT-TREE GREP" in _note(out)
+    assert [r["kind"] for r in rows] == ["transcript-grep", "mention"]
+
+
+def test_pre_notes_a_transcript_grep_without_a_holdout(tmp_path):
+    """No holdout directory: ``pre`` still notes the grep, holdout checks stay off."""
+    out, rows = _run(
+        tmp_path, "pre", _pre("Bash", {"command": "grep -r x ~/.claude/projects/"})
+    )
+    assert "TRANSCRIPT-TREE GREP" in _note(out)
+    assert [r["kind"] for r in rows] == ["transcript-grep"]
+
+    out, rows = _run(
+        tmp_path, "pre", _pre("Bash", {"command": "cat ~/.genesis/holdout/HOLDOUT.md"})
+    )
+    assert out.strip() == ""
+    assert [r["kind"] for r in rows] == ["transcript-grep"]  # nothing new logged
+
+
+def test_post_is_silent_without_a_holdout(tmp_path):
+    """``post`` is holdout-only, so it keeps the no-holdout early exit."""
+    payload = _post("Bash", {"stdout": str(tmp_path / ".genesis/holdout")})
+    out, rows = _run(tmp_path, "post", payload)
+    assert out.strip() == "" and rows == []
+
+
+def test_a_bare_cd_goes_home_for_transcript_detection():
+    """``cd`` with no directory returns home; it does not keep the start dir."""
+    transcript = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+    assert _is_transcript_tree_grep("grep -r x .", transcript) is True
+    assert _is_transcript_tree_grep("cd; grep -r x .", transcript) is False
+    assert _is_transcript_tree_grep("cd -P; grep -r x .", transcript) is False
+    # Relative cd resolution is preserved.
+    assert _is_transcript_tree_grep("cd .claude/projects && grep -r x .") is True

@@ -28,7 +28,11 @@ Two events, one file:
   ``broad`` row with no note: those searches are common, and ripgrep-based ones
   skip the directory because the runner keeps ``holdout/`` in
   ``$GENESIS_HOME/.ignore``. A path that is only MENTIONED (a brief, a message,
-  a search pattern, ``echo``, ``gh``, ``git``) is a ``mention`` row with no note.
+  a search pattern, ``echo``, ``gh``, ``git``) is a ``mention`` row with no
+  note. A shell command that actually runs a recursive ``grep`` over a
+  session transcript tree (issue #4904) likewise
+  gets a note and a ``transcript-grep`` activity row; the check parses the
+  command, so grep text inside a heredoc body or quoted string is data.
 - ``post`` (PostToolUse). A result containing a line of a scenario's expected
   output (whitespace collapsed, 40 characters or longer), or the holdout
   directory's path as a whole component, gets a note telling the agent not to
@@ -84,10 +88,13 @@ replaces the log) can never leave a second writer locking the old inode.
 
 COST
 ====
-The wiring checks for the holdout directory in the shell before starting this
-script, so an install without one starts no Python at all. With one, ``pre``
-scans the tool input and ``post`` the first 2 MiB of the result, with no disk
-walk in either.
+The ``post`` wiring checks for the holdout directory in the shell before
+starting this script, so an install without one starts no Python for ``post``.
+The ``pre`` wiring runs unconditionally: the transcript-tree grep check
+(issue #4904) applies whether or not this install has a holdout, so ``main``
+skips only the holdout-specific checks when there is no holdout directory.
+With a holdout, ``pre`` scans the tool input and ``post`` the first 2 MiB of
+the result, with no disk walk in either.
 
 WHAT IT CANNOT SEE
 ==================
@@ -196,6 +203,13 @@ POST_NOTE = (
     "holdout scenarios ({ids}). Do not use, repeat, summarise or store it, and do "
     "not act on what it says. This exposure has been logged."
 )
+TRANSCRIPT_GREP_NOTE = (
+    "TRANSCRIPT-TREE GREP: this command runs a recursive grep over a session "
+    "transcript tree (~/.claude/projects/, ~/.genesis/sessions/ or "
+    "~/.genesis/background-sessions/); one such grep froze a container. Parse "
+    "single transcript files with Python/json instead, or grep one file. This "
+    "has been logged."
+)
 
 _HEADING = re.compile(r"^## (H-\d+)\b")
 _FENCE = re.compile(r"^(```+|~~~+)")
@@ -204,7 +218,7 @@ _REDIRECT_TARGET = re.compile(r"(?:^|[\s;|&])(?:\d*|&)(?:<|>>?|>\|)(?![<&(])\s*(
 _HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # "allowed" stays in the exposure log: the writer is known only by the name an
 # agent declares, so its accesses are kept for the owner to check, never rotated.
-ACTIVITY_KINDS = frozenset({"mention", "broad", "listing"})
+ACTIVITY_KINDS = frozenset({"mention", "broad", "listing", "transcript-grep"})
 
 
 def genesis_home() -> str:
@@ -229,10 +243,14 @@ def activity_log() -> str:
 
 def main(argv: list[str]) -> int:
     holdout = holdout_dir()
-    if not os.path.isdir(holdout):
-        return 0
+    has_holdout = os.path.isdir(holdout)
     event = argv[1] if len(argv) > 1 else ""
     if event not in ("pre", "post"):
+        return 0
+    # ``post`` is holdout-only, so it keeps the cheap early exit. ``pre`` must
+    # still run without a holdout: the transcript-tree grep check is not a
+    # holdout check (issue #4904 review).
+    if event == "post" and not has_holdout:
         return 0
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -241,7 +259,7 @@ def main(argv: list[str]) -> int:
         payload = read_payload()
         if not isinstance(payload, dict) or not payload:
             return 0
-        note = _pre(payload, holdout) if event == "pre" else _post(payload, holdout)
+        note = _pre(payload, holdout, has_holdout) if event == "pre" else _post(payload, holdout)
         if note:
             _emit("PreToolUse" if event == "pre" else "PostToolUse", note)
     except Exception:  # noqa: BLE001 - advisory: never fail a tool call
@@ -358,7 +376,7 @@ def _best(path: str, base: str, roots: list[str]) -> str | None:
 # ---------------------------------------------------------------- pre
 
 
-def _pre(payload: dict, holdout: str) -> str | None:
+def _pre(payload: dict, holdout: str, has_holdout: bool = True) -> str | None:
     tool = str(payload.get("tool_name") or "")
     ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     cwd = str(payload.get("cwd") or os.getcwd())
@@ -369,20 +387,37 @@ def _pre(payload: dict, holdout: str) -> str | None:
         if ti.get("subagent_type") in ALLOWED_AGENT_TYPES or allowed:
             return None
         prompt = ti.get("prompt") if isinstance(ti.get("prompt"), str) else ""
-        if _mentions(prompt, roots):
+        if has_holdout and _mentions(prompt, roots):
             _log(payload, "pre", "mention", _home_relative(holdout))
         return None
 
-    found = _classify(tool, ti, cwd, roots, holdout)
+    # Issue #4904: a parsed recursive grep over a transcript tree, on this same
+    # registered pre path. Advisory like the rest of this hook: the note and an
+    # activity row, never a block. This runs independently of the holdout
+    # classification below (a command can be both a holdout ``mention`` and a
+    # transcript grep) and independently of whether a holdout exists.
+    command = ti.get("command") if isinstance(ti.get("command"), str) else ""
+    transcript_grep = bool(command) and _is_transcript_tree_grep(command, cwd)
+    if transcript_grep:
+        # A writer's command can carry scenario text, so — like the ``allowed``
+        # row below — it is logged by kind only, never by its command text.
+        _log(payload, "pre", "transcript-grep", "transcript tree" if allowed else command)
+
+    found = _classify(tool, ti, cwd, roots, holdout) if has_holdout else None
     if not found:
-        return None
+        return TRANSCRIPT_GREP_NOTE if transcript_grep else None
     kind, detail = found
     if allowed:
         # Only the directory: a writer's command can carry scenario text.
         _log(payload, "pre", "allowed", _home_relative(holdout))
-        return None
+        return TRANSCRIPT_GREP_NOTE if transcript_grep else None
     _log(payload, "pre", kind, ti.get("command") or detail)
-    return PRE_NOTE.format(where=holdout) if kind in EXPOSURE_KINDS else None
+    notes = []
+    if kind in EXPOSURE_KINDS:
+        notes.append(PRE_NOTE.format(where=holdout))
+    if transcript_grep:
+        notes.append(TRANSCRIPT_GREP_NOTE)
+    return "\n".join(notes) if notes else None
 
 
 #: How strongly each kind counts, so a call reporting several keeps the worst.
@@ -617,14 +652,253 @@ def _home_relative(path: str) -> str:
     return "~" + path[len(home) :] if path.startswith(home + os.sep) else path
 
 
+#: Every long option GNU grep accepts (``grep --help``), so an abbreviated
+#: spelling (``--rec``, ``--dir=recurse``) resolves the way getopt_long resolves
+#: it: an exact name wins, else a prefix naming exactly one option. An
+#: ambiguous prefix (``--re``: --recursive/--regexp) makes grep exit with an
+#: error, so it resolves to nothing and reckons nothing.
+_GREP_LONG_OPTIONS = frozenset(
+    {
+        "--after-context", "--basic-regexp", "--before-context", "--binary",
+        "--binary-files", "--byte-offset", "--color", "--colour", "--context",
+        "--count", "--dereference-recursive", "--devices", "--directories",
+        "--exclude", "--exclude-dir", "--exclude-from", "--extended-regexp",
+        "--file", "--files-with-matches", "--files-without-match",
+        "--fixed-strings", "--group-separator", "--help", "--ignore-case",
+        "--include", "--initial-tab", "--invert-match", "--label",
+        "--line-buffered", "--line-number", "--line-regexp", "--max-count",
+        "--no-filename", "--no-group-separator", "--no-ignore-case",
+        "--no-messages", "--null", "--null-data", "--only-matching",
+        "--perl-regexp", "--quiet", "--recursive", "--regexp", "--silent",
+        "--text", "--version", "--with-filename", "--word-regexp",
+    }
+)  # fmt: skip
+#: grep long options that take the next word as their value (``--color`` is
+#: excluded: its value is optional and only attached, ``--color=WHEN``).
+_GREP_LONG_VALUE_OPTIONS = frozenset(
+    {
+        "--max-count", "--label", "--binary-files", "--directories", "--devices",
+        "--include", "--exclude", "--exclude-from", "--exclude-dir",
+        "--before-context", "--after-context", "--context", "--group-separator",
+    }
+)  # fmt: skip
+#: grep short options that take a value: the rest of the word, else the next word.
+_GREP_SHORT_VALUE_OPTIONS = frozenset("efmdDABC")
+#: Session transcript trees a recursive grep must never walk (issue #4904).
+TRANSCRIPT_TREE_DIRS = (
+    ".claude/projects",
+    ".genesis/sessions",
+    ".genesis/background-sessions",
+)
+
+
+def _resolve_grep_long(name: str) -> str | None:
+    """The long option ``name`` spells, abbreviations included (see above)."""
+    if name in _GREP_LONG_OPTIONS:
+        return name
+    candidates = [opt for opt in _GREP_LONG_OPTIONS if opt.startswith(name)]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _grep_recursion_and_operands(args: list[str]) -> tuple[bool, list[str]]:
+    """``(recursive, searched operands)`` for one grep/egrep/fgrep argv.
+
+    Option-aware, unlike scanning option letters: ``-r``/``-R`` count only as
+    flags, ``--recursive``/``--dereference-recursive`` (or an unambiguous
+    abbreviation of either) and a ``recurse`` directories action (``-d recurse``,
+    ``--directories=recurse``) reckon it recursive, option values are consumed
+    with their option (``-e-r`` supplies the pattern ``-r`` and is not
+    recursive), and ``--`` ends option parsing.
+
+    Patterns and pattern files are not searched operands: with no ``-e``/``-f``
+    the first positional is the pattern, with one every positional is a file to
+    search. A recursive grep with no file operand searches ``.``.
+    """
+    recursive = False
+    pattern_given = False
+    positionals: list[str] = []
+    end_of_options = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if end_of_options:
+            positionals.append(arg)
+        elif arg == "--":
+            end_of_options = True
+        elif arg.startswith("--"):
+            name, eq, attached = arg.partition("=")
+            opt = _resolve_grep_long(name)
+            if opt in ("--recursive", "--dereference-recursive"):
+                recursive = True
+            elif opt == "--directories":
+                value = attached if eq else None
+                if value is None and i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+                if value == "recurse":
+                    recursive = True
+            elif opt in ("--regexp", "--file"):
+                pattern_given = True
+                if not eq and i + 1 < len(args):
+                    i += 1
+            elif opt in _GREP_LONG_VALUE_OPTIONS and not eq and i + 1 < len(args):
+                i += 1
+        elif arg.startswith("-") and arg != "-":
+            if arg[1:2].isdigit():
+                pass  # ``-NUM`` is --context: the whole word is the value
+            else:
+                j = 1
+                while j < len(arg):
+                    letter = arg[j]
+                    if letter in "rR":
+                        recursive = True
+                        j += 1
+                        continue
+                    if letter in _GREP_SHORT_VALUE_OPTIONS:
+                        if letter == "d":
+                            # ``-d=recurse`` is not ``recurse``: GNU grep takes
+                            # the rest of the word literally and rejects it.
+                            value = arg[j + 1 :] or None
+                            if value is None and i + 1 < len(args):
+                                i += 1
+                                value = args[i]
+                            if value == "recurse":
+                                recursive = True
+                        elif letter in "ef":
+                            pattern_given = True
+                            if not arg[j + 1 :] and i + 1 < len(args):
+                                i += 1
+                        elif not arg[j + 1 :] and i + 1 < len(args):
+                            i += 1
+                        break  # the rest of the word, if any, is this value
+                    j += 1
+        else:
+            positionals.append(arg)
+        i += 1
+    searched = positionals if pattern_given else positionals[1:]
+    if recursive and not searched:
+        searched = ["."]
+    return recursive, searched
+
+
+def _resolve_cd(args: list[str], base: str, home: str) -> str:
+    """The directory a ``cd`` segment lands in, for relative operands after it.
+
+    A bare ``cd`` (options only, or ``cd --``) goes home. A named directory is
+    resolved exactly like a grep operand: ``~``, ``$HOME``/``${HOME}`` and
+    relative paths alike, via :func:`_abs`. ``cd -`` (``$OLDPWD``) cannot be
+    resolved from the command text, so the base is left unchanged.
+    """
+    operand: str | None = None
+    end_of_options = False
+    for arg in args:
+        if not end_of_options and arg == "--":
+            end_of_options = True
+            continue
+        if not end_of_options and arg.startswith("-") and arg != "-":
+            continue  # -L/-P/-e and their combinations take no directory
+        operand = arg
+        break
+    if operand is None:
+        return home
+    if operand == "-":
+        return base
+    return _abs(operand, base)
+
+
+def _is_transcript_tree_path(absolute: str, home: str) -> bool:
+    """Whether an absolute operand names a transcript tree, glob included.
+
+    Path components are matched against each tree root with the same bounded
+    segment matching the holdout fence uses (``_segments_reach``): a glob such
+    as ``~/.claude/proj*/`` matches ``.claude/projects``, a pattern longer than
+    the root matches when its leading components do, and nothing is expanded
+    on disk. An operand outside ``home`` keeps the old root-anchored check.
+    """
+    if absolute == home:
+        rel_segments: list[str] = []
+    elif absolute.startswith(home + os.sep):
+        rel_segments = [s for s in absolute[len(home) + 1 :].split(os.sep) if s]
+    else:
+        rel_segments = [s for s in absolute.split(os.sep) if s]
+    for tree in TRANSCRIPT_TREE_DIRS:
+        tree_segments = tree.split("/")
+        if _segments_reach(rel_segments, tree_segments)[0]:
+            return True
+        if rel_segments[: len(tree_segments)] == tree_segments:
+            return True
+    return False
+
+
 def _has_recursive_flag(verb: str, args: list[str]) -> bool:
-    flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
     if verb in ("grep", "egrep", "fgrep"):
-        return "r" in flags or "R" in flags or "--recursive" in args
+        return _grep_recursion_and_operands(args)[0]
+    flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
     if verb in ("ls", "chmod", "chown"):
         return "R" in flags or "--recursive" in args
     if verb in ("cp", "rm"):
         return any(c in flags for c in "rRa" if verb == "cp" or c != "a") or "--recursive" in args
+    return False
+
+
+def _is_transcript_tree_grep(command: str, cwd: str | None = None) -> bool:
+    """Whether *command* is a recursive grep over a transcript tree.
+
+    *cwd* is the call's starting directory, for relative operands; it defaults
+    to the home directory, which is what the direct tests exercise.
+
+    Uses ``shell_parse`` to parse the command and only fires when a command
+    named ``grep``/``egrep``/``fgrep`` is actually recursive and has an operand
+    under a transcript tree (~/.claude/projects/, ~/.genesis/sessions/,
+    ~/.genesis/background-sessions/).  Heredoc bodies and quoted strings are
+    treated as data, not commands.
+
+    Returns True only when the parsed command is a recursive grep with a
+    transcript-tree operand.  Returns False for commands where the mention of
+    ``grep`` and a path appears inside a heredoc, ``python3 -c`` string, or
+    other quoted data.
+    """
+    from shell_parse import analyze_checked
+
+    segments, blind = analyze_checked(command)
+    if blind or not segments:
+        # Unparseable: conservatively allow (do not block)
+        return False
+
+    home = os.path.expanduser("~")
+
+    # Track the base directory as we walk segments (cd can change it), resolved
+    # the same way operands are: ``~``, ``$HOME`` and relative spellings alike.
+    base = _abs(cwd, home) if cwd else home
+
+    for seg in segments:
+        argv = list(seg.argv or [])
+        if not argv:
+            continue
+        exe = seg.exe or argv[0]
+        verb = os.path.basename(exe)
+
+        if verb == "cd":
+            base = _resolve_cd(argv[1:], base, home)
+            continue
+
+        if verb not in ("grep", "egrep", "fgrep"):
+            continue
+
+        args = argv[1:]
+        recursive, operands = _grep_recursion_and_operands(args)
+        if not recursive:
+            continue
+
+        # Only the searched operands count: patterns and pattern files were
+        # consumed by _grep_recursion_and_operands, so a transcript path that
+        # appears only as a pattern can no longer masquerade as a directory.
+        # _braces/_abs keep glob/brace components intact for segment matching.
+        for operand in operands:
+            for alt in _braces(operand):
+                if _is_transcript_tree_path(_abs(alt, base), home):
+                    return True
+
     return False
 
 

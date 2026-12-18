@@ -57,11 +57,14 @@ exec "$root/.venv/bin/python" "$root/scripts/codex_shared_guards.py"
 # Advisory holdout fence (scripts/hooks/holdout_fence.py): logs and notes any
 # shell access to the install's hidden holdout scenarios. It never blocks, so
 # any failure to find or run it simply exits 0; its stdout is advisory JSON.
+# The ``pre`` entry has no holdout-directory gate: its transcript-tree grep
+# check (issue #4904) applies on installs without a holdout too. ``post`` is
+# holdout-only and keeps the gate.
 [[hooks.PreToolUse]]
 matcher = "^Bash$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = '[ -d "${GENESIS_HOME:-$HOME/.genesis}/holdout" ] || exit 0; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; f="$top/scripts/hooks/holdout_fence.py"; [ -f "$f" ] || exit 0; python3 "$f" pre || true'
+command = 'top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; f="$top/scripts/hooks/holdout_fence.py"; [ -f "$f" ] || exit 0; python3 "$f" pre || true'
 timeout = 10
 
 [[hooks.PostToolUse]]
