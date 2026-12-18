@@ -28,7 +28,6 @@ def test_safe_public_url():
     assert result.safe is True
 
 
-
 @pytest.mark.parametrize(
     "text,redacted",
     [
