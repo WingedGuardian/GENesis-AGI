@@ -318,11 +318,19 @@ def count_diff(diff_text: str) -> dict:
             current.rename_to = _unquote(line[len("rename to ") :].strip())
             continue
         if line.startswith("--- "):
+            if current.seen_hunk:
+                # Headers belong before the first `@@`; a later one must not
+                # replace the path/exclusion metadata gathered so far.
+                current.unparseable = True
+                continue
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.old_path = path[2:] if path.startswith("a/") else path
             continue
         if line.startswith("+++ "):
+            if current.seen_hunk:
+                current.unparseable = True
+                continue
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.new_path = path[2:] if path.startswith("b/") else path
@@ -330,12 +338,24 @@ def count_diff(diff_text: str) -> dict:
         if line.startswith("@@"):
             m = _HUNK_RE.match(line)
             if m:
-                current.old_rem = int(m.group(2) or 1)
-                current.new_rem = int(m.group(4) or 1)
-                current.in_hunk = current.old_rem > 0 or current.new_rem > 0
-                current.seen_hunk = True
+                try:
+                    old_rem = int(m.group(2) or 1)
+                    new_rem = int(m.group(4) or 1)
+                except ValueError:
+                    # An excessive digit count exceeds Python's integer
+                    # conversion limit; diagnose it as unparseable rather
+                    # than raising (the limit itself stays enabled).
+                    current.unparseable = True
+                    current.seen_hunk = True
+                    current.in_hunk = False
+                else:
+                    current.old_rem = old_rem
+                    current.new_rem = new_rem
+                    current.in_hunk = current.old_rem > 0 or current.new_rem > 0
+                    current.seen_hunk = True
             else:
                 current.unparseable = True
+                current.seen_hunk = True
             continue
         if current.seen_hunk and line.startswith(("+", "-")):
             # A change line after the file's hunks have all completed: the
