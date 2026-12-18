@@ -921,6 +921,25 @@ async def claim_proposal_for_dispatch(
     return cursor.rowcount > 0
 
 
+async def finish_claimed_proposal(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    status: str,
+    user_response: str,
+) -> bool:
+    """Record the outcome of an immediate effect after its dispatch claim."""
+    if status not in ("executed", "failed"):
+        raise ValueError(f"Invalid claimed proposal status: {status!r}")
+    cursor = await db.execute(
+        "UPDATE ego_proposals SET status = ?, user_response = ?, resolved_at = ? "
+        "WHERE id = ? AND status = 'executed' AND user_response = 'dispatching'",
+        (status, user_response, datetime.now(UTC).isoformat(), id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
 async def record_dispatch_session(
     db: aiosqlite.Connection,
     id: str,

@@ -126,6 +126,9 @@ async def handle_earnback_resolution(
         )
         return False
 
+    if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
+        return False
+
     # Staleness guard: if a regression landed after the proposal was created, the
     # evidence the user approved on no longer holds — mark executed, don't promote.
     try:
@@ -143,18 +146,25 @@ async def handle_earnback_resolution(
             category, row.get("last_regression_at"), proposal.get("created_at"),
         )
         with contextlib.suppress(Exception):
-            await ego_crud.execute_proposal(
+            await ego_crud.finish_claimed_proposal(
                 db, proposal["id"], status="executed",
                 user_response="earnback skipped: conditions changed",
             )
         return False
 
-    ok = await autonomy_manager.promote(
-        category, target, reason="user_approved_earnback",
-    )
+    try:
+        ok = await autonomy_manager.promote(
+            category, target, reason="user_approved_earnback",
+        )
+    except Exception:
+        with contextlib.suppress(Exception):
+            await ego_crud.finish_claimed_proposal(
+                db, proposal["id"], status="failed", user_response="earnback apply failed",
+            )
+        raise
     if ok:
         with contextlib.suppress(Exception):
-            await ego_crud.execute_proposal(
+            await ego_crud.finish_claimed_proposal(
                 db, proposal["id"], status="executed",
                 user_response=f"earnback applied: restored to L{target}",
             )
@@ -169,7 +179,7 @@ async def handle_earnback_resolution(
         # re-proposing (its pending-check only sees 'pending' rows).
         logger.warning("earnback promote returned False for %s -> L%s", category, target)
         with contextlib.suppress(Exception):
-            await ego_crud.execute_proposal(
+            await ego_crud.finish_claimed_proposal(
                 db, proposal["id"], status="executed",
                 user_response=f"earnback no-op: promote to L{target} declined",
             )

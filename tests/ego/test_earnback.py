@@ -89,6 +89,46 @@ async def test_approved_promotes_and_marks_executed(db):
     assert row["status"] == "executed"
 
 
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_cancel_competes_with_earnback(db, cancel_first):
+    from genesis.autonomy.state_machine import AutonomyManager
+
+    category = "direct_session"
+    await autonomy_crud.create(
+        db, id="ds", category=category, current_level=2, earned_level=4,
+        updated_at="2026-06-20T00:00:00+00:00",
+    )
+    manager = AutonomyManager(db=db)
+    proposal = await _make_earnback_proposal(db, category=category, target=4)
+    pid = proposal["id"]
+    actual_promote = manager.promote
+    revokes = []
+
+    async def promote(*args, **kwargs):
+        revokes.append(await ego_crud.revoke_proposal(db, pid))
+        return await actual_promote(*args, **kwargs)
+
+    manager.promote = promote
+    if cancel_first:
+        assert await ego_crud.revoke_proposal(db, pid)
+    assert await handle_earnback_resolution(db, proposal, "approved", manager) is not cancel_first
+    assert await handle_earnback_resolution(db, proposal, "approved", manager) is False
+    assert revokes == ([] if cancel_first else [False])
+    assert int((await manager.get_state(category)).current_level) == (2 if cancel_first else 4)
+    assert (await ego_crud.get_proposal(db, pid))["status"] == ("rejected" if cancel_first else "executed")
+
+
+async def test_earnback_exception_finishes_the_claim(db):
+    proposal = await _make_earnback_proposal(db)
+    manager = AsyncMock()
+    manager.promote.side_effect = OSError("fixture failure")
+    with pytest.raises(OSError, match="fixture failure"):
+        await handle_earnback_resolution(db, proposal, "approved", manager)
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "earnback apply failed"
+
+
 async def test_rejected_sets_cooldown_no_promote(db):
     prop = await _make_earnback_proposal(db, category="direct_session", status="rejected")
     mgr = AsyncMock()

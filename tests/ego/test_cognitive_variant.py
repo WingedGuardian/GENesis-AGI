@@ -73,6 +73,29 @@ async def test_approved_writes_overlay_and_executes(db, overlay_dir):
     assert (await ego_crud.get_proposal(db, prop["id"]))["status"] == "executed"
 
 
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_cancel_competes_with_reflection_write(db, overlay_dir, monkeypatch, cancel_first):
+    from genesis.learning import cognitive_ledger
+
+    proposal = await _make_proposal(db)
+    pid = proposal["id"]
+    original = cognitive_ledger.record_file_modification
+    revokes = []
+
+    async def write(*args, **kwargs):
+        revokes.append(await ego_crud.revoke_proposal(db, pid))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cognitive_ledger, "record_file_modification", write)
+    if cancel_first:
+        assert await ego_crud.revoke_proposal(db, pid)
+    assert await handle_cognitive_variant_resolution(db, proposal, "approved") is not cancel_first
+    assert await handle_cognitive_variant_resolution(db, proposal, "approved") is False
+    assert revokes == ([] if cancel_first else [False])
+    assert (overlay_dir / _OVERLAY_FILENAME).exists() is not cancel_first
+    assert (await ego_crud.get_proposal(db, pid))["status"] == ("rejected" if cancel_first else "executed")
+
+
 async def test_overlay_target_matches_bridge_read(db, overlay_dir, tmp_path):
     """The file we WRITE must be the file the reflection bridge READS — guards
     against filename drift. After promotion, resolving DEEP returns the winner
