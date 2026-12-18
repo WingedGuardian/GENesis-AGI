@@ -555,7 +555,7 @@ def _is_allowed(path: Path) -> bool:
 
 
 def _worktree_trash_dir() -> Path:
-    # Resolved as its writer resolves it (zero_drop_worker._default_trash_dir):
+    # Resolved as its writer resolves it (zero_drop_reaper._default_trash_dir):
     # Path.home(), not GENESIS_HOME.
     return Path.home() / ".genesis" / "worktree-trash"
 

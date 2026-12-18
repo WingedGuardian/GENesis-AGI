@@ -1269,7 +1269,7 @@ ARCHIVE_SUFFIX = ".tar.gz"
 
 # The lock reason that marks a registration as an ARCHIVE ANCHOR. Built in one
 # place because two readers parse it: expiry here, and the stranded-work sweep
-# (`session_awareness/zero_drop_worker.py`, which cannot import this script and
+# (`session_awareness/zero_drop_reaper.py`, which cannot import this script and
 # restates the prefix; a contract test drives this writer into that reader). The
 # entry is named WITHOUT its `.tar.gz` extension.
 ARCHIVE_LOCK_PREFIX = "archived by the reaper -> "
