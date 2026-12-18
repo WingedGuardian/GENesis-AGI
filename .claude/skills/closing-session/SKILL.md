@@ -107,6 +107,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**On any leaks-review finding,** fix it and re-run. Never post a passing marker over one." (see "2. Branch on the verdict")
 - "**Who posts:** only a session authenticated as the repo owner posts the marker; otherwise give the owner the result, and do not post it." (see "2. Branch on the verdict")
 - "A PR or an issue closes only when 100% of it is done or obsolete, judged part by part. How long ago it was created, how long it has been quiet, or the fact that nobody has built it yet are never reasons to close it." (see "Closing an issue")
+- "Every free-text comment addressed to the contributor on a PR's timeline (verdicts, rework specs, status notes) goes through `scripts/contributor_comment.py`; a bare `@codex review` request and in-thread replies to review findings do not." (see "Outside contributors' PRs")
 
 ## Why this session type exists
 
@@ -1345,6 +1346,93 @@ or issue; for one the PR itself introduces, describe its effect at class level
 without exploit strings, and let the detail follow once it is fixed. A guard or
 hook gap is usually not that kind of flaw, and then the audit reports it like
 any other finding.
+
+## Outside contributors' PRs: design pass before spending review rounds (standing owner rule, 2026-12-13)
+
+**How to tell one.** An outside contributor's PR is a cross-repository PR opened by
+a human account whose association is not OWNER, MEMBER or COLLABORATOR: the Pre-Merge
+Gate's `_outside_contribution` test (`scripts/hooks/git_push_guard.py`). A Devin PR is
+never one; it is pushed with the owner's token. The invitation labels are
+`INVITE_LABELS` in `scripts/premise_gate.py`.
+
+Passing the merge gate does not settle whether a PR should exist. Review rounds spent
+on a change the project does not want in that form find defects and never say so.
+
+1. **Trigger.** Before round 1, or before the next round, run a design pass when
+   either holds:
+   - (a) the linked issue is not a decided defect: it is `kind:gap`,
+     `kind:hardening` or `kind:tracking`, a proposal, labelled `maintainers-only`,
+     carries no invitation label, or there is no linked issue;
+   - (b) the diff does anything the issue did not ask for.
+
+   A gate can judge (a) from labels; only the session can judge (b).
+2. **Reviewer.** A fresh-context `genesis-architect`, read-only. Outside code never
+   runs on this host: it never runs the PR's code, tests or scripts. It may fetch the
+   head (`git fetch origin pull/<N>/head:<ref>`, then confirm the expected head SHA)
+   and size it with `scripts/pr_shape.py`. It reads the issue and its maintainer
+   comments, the full diff at that head, and the main-branch code the diff touches,
+   and answers one question: should this change exist in this form? It lists
+   everything beyond the issue, names any sensitive surface (hooks, gates,
+   credentials, approval paths, CI), and checks for duplicates of existing helpers.
+3. **Verdicts.**
+
+   | Verdict | Architect's design premise | Do |
+   |---|---|---|
+   | WANT | SOUND | Proceed on the merge gate. |
+   | WANT-DIFFERENTLY | SOUND-BUT-INFERIOR | Post a decision-complete shape on the PR headed `## Rework spec`: what to keep, drop or split, and the target size in counted lines. |
+   | DON'T-WANT | BROKEN, and nothing in it is worth keeping | Close the PR with thanks and the reason. |
+   | NEEDS-OWNER | BROKEN with parts worth keeping, or any design call that is the owner's | Ask the owner with 2 or 3 options, each with its cost, and a lean. |
+
+   Record the owner's answer with `ego_decision` and on the issue.
+4. **Why.** The first run covered 26 design-type PRs from one contributor: 8 WANT,
+   16 WANT-DIFFERENTLY, 2 NEEDS-OWNER. The recurring findings were mechanisms the
+   issue did not ask for, weaker re-implementations of existing helpers, drive-by
+   edits to unrelated files (one changed an approval-trigger SQL literal), and sizes
+   3 to 5 times the issue's estimate.
+
+**Commenting on contributor PRs.** Every free-text comment addressed to the contributor on a PR's timeline (verdicts, rework specs, status notes) goes through `scripts/contributor_comment.py`; a bare `@codex review` request and in-thread replies to review findings do not.
+Run it as `contributor_comment.py post --pr <N> --head <sha> --body-file <file>`,
+`--dry-run` first. It refuses, posting nothing, when the PR is not open or its head
+is not the one you reviewed, or the body mentions a review bot, advises a rebase,
+force-push, squash or amend in the usual phrasings, names an owner-only sigil, or
+attributes a decision to "the owner". Its text checks are phrase matches, so they
+catch the common slips, not every wording. It then appends the head it checked unless the body already names it,
+and posts through `file_tracker_issue.py --comment-on` (privacy scan, duplicate
+check). Exit codes: 0 posted, 2 refused, 3 duplicate, 4 INDETERMINATE (read the PR
+before retrying), 1 unexpected error. When a contributor's own text holds a refused word or a sigil,
+paraphrase it instead of quoting it.
+
+The checks the script cannot make are yours:
+1. Size claims come from `scripts/pr_shape.py` counted lines, never raw additions.
+2. Name the head you reviewed (the script enforces it).
+3. Check every factual claim in a comment drafted from an agent's review against the
+   diff, main, CI and the PR's threads; anything you cannot verify becomes a question.
+4. Do not post a boilerplate ask you have not checked against that PR's own body.
+5. Branch advice follows our own rule: merge `main` into a pushed branch, never
+   rewrite it (the script catches the usual phrasings; the wording is still yours).
+6. Do not write that the maintainers lean toward X or will decide X unless the owner
+   said so. Ask it as an open question and track it with a follow-up.
+
+Evidence (an audit of 94 contributor PRs, 2026-12-13): 17 of the first 20
+agent-drafted comments needed factual fixes; 16 posted comments needed public
+corrections; on more than 10 PRs the head moved between review and posting; about
+14 "maintainers will decide" promises were tracked nowhere.
+
+**Provenance and rulings.**
+- Comments from the maintainer's GitHub account are mostly closing sessions' own, not
+  owner rulings. Before calling anything approved or decided, check it against the
+  ego decision log.
+- Before commenting, search ego decisions and memory for the PR number: another
+  session may already hold the owner's ruling on it.
+- Record a ruling the moment it is given (`ego_decision`). Never say "recorded" until
+  the call returned ok; retry on "database is locked".
+- A quote is not verification: an agent quoting the source proves it read the source.
+  Removing a contributor invitation needs two agreeing readers on a workhorse model,
+  one strict and one arguing the other side (on 2026-12-13 one fast reader was wrong on
+  52 of 105 removals).
+- Request a Codex review of a rework PR after the contributor's changes land, not
+  before, and count how many of a contributor's open PRs have had one rather than
+  assume.
 
 ## Ordering between PRs
 
