@@ -111,7 +111,7 @@ def _read_result(output: BinaryIO, run_id: str, byte_limit: int) -> CentralityRe
     return CentralityResult(snapshot_at, scored, top, persisted, _score_rows(output))
 
 
-async def _finish[T](task: asyncio.Task[T]) -> T:
+async def _finish(task: asyncio.Task[T]) -> Any:
     """Drain an owned operation before propagating a new cancellation."""
     try:
         return await asyncio.shield(task)

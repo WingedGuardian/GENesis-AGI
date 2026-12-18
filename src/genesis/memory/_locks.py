@@ -87,9 +87,9 @@ async def lock_memory_ids(*memory_ids: str):
         yield
 
 
-async def write_memory_ids[T](db, write: Callable[[], Awaitable[T]], *memory_ids: str, commit: bool = True) -> T:
+async def write_memory_ids(db, write: Callable[[], Awaitable[T]], *memory_ids: str, commit: bool = True) -> Any:
     """Keep the ID locks through an admitted mutation and its SQLite commit."""
-    async def publish() -> T:
+    async def publish() -> Any:
         try:
             return await write()
         finally:
