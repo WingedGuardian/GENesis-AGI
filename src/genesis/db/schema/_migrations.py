@@ -1545,14 +1545,20 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     # 2026-04-14: Move critical_failure and software_error_spike to Micro only.
     # These are delta signals — they matter when they flip state, not as
     # persistent conditions driving hourly Light reflections.
+    # Guarded on feeds_depths still differing from the target, so the rewrite
+    # runs exactly once on a legacy row and never resets a weight/feed an
+    # operator has since tuned (create_all_tables runs this on every boot,
+    # and operator scripts run it before session discovery).
     await db.execute(
         "UPDATE signal_weights SET feeds_depths = '[\"Micro\"]', "
         "current_weight = 0.70, initial_weight = 0.70 "
-        "WHERE signal_name = 'critical_failure'"
+        "WHERE signal_name = 'critical_failure' "
+        "AND feeds_depths IS NOT '[\"Micro\"]'"
     )
     await db.execute(
         "UPDATE signal_weights SET feeds_depths = '[\"Micro\"]' "
-        "WHERE signal_name = 'software_error_spike'"
+        "WHERE signal_name = 'software_error_spike' "
+        "AND feeds_depths IS NOT '[\"Micro\"]'"
     )
 
     # 2026-04-14: Reduce Light floor from 6h to 3h.
@@ -1568,7 +1574,8 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     await db.execute(
         "UPDATE signal_weights SET feeds_depths = '[\"Micro\"]', "
         "current_weight = 0.50, initial_weight = 0.50 "
-        "WHERE signal_name = 'cc_version_changed'"
+        "WHERE signal_name = 'cc_version_changed' "
+        "AND feeds_depths IS NOT '[\"Micro\"]'"
     )
 
     # 2026-04-17: New signals — cascade bridge + subsystem activity + ghost activation.
@@ -1596,7 +1603,8 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
         "UPDATE signal_weights "
         "SET feeds_depths = '[\"Micro\"]', current_weight = 0.35, initial_weight = 0.35, "
         "    source_mcp = 'cognitive_state' "
-        "WHERE signal_name = 'stale_pending_items'"
+        "WHERE signal_name = 'stale_pending_items' "
+        "AND feeds_depths IS NOT '[\"Micro\"]'"
     )
 
     # Cross-session awareness: heartbeat table for real-time session tracking.
@@ -1816,7 +1824,8 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     # anomaly observations in 7 days).  Scope to Light only.
     await db.execute(
         "UPDATE signal_weights SET feeds_depths = '[\"Light\"]' "
-        "WHERE signal_name = 'user_goal_staleness'"
+        "WHERE signal_name = 'user_goal_staleness' "
+        "AND feeds_depths IS NOT '[\"Light\"]'"
     )
 
     # Fix: user_session_pattern is a behavioral signal that produces noise at
@@ -1825,7 +1834,8 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     # behavioral patterns; Micro should focus on operational health.
     await db.execute(
         "UPDATE signal_weights SET feeds_depths = '[\"Light\"]' "
-        "WHERE signal_name = 'user_session_pattern'"
+        "WHERE signal_name = 'user_session_pattern' "
+        "AND feeds_depths IS NOT '[\"Light\"]'"
     )
 
     # Ego proposals: memory_basis column for non-obvious memory attribution.
