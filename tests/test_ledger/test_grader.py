@@ -538,3 +538,97 @@ async def test_cell_recompute_failure_never_touches_grades(db, monkeypatch):
     assert report.mechanical == 1
     assert report.cells_written == 0
     assert cells_mod.cell_recompute_failure_counts() == {"recompute": 1}
+
+
+# ── WS-2 P3 secondary falsifier: stated-confidence share observation ──────────
+
+
+async def _seed_outreach_pred(db, ref_id: str, *, provenance: str, created_at: datetime) -> None:
+    await lp.create(
+        db,
+        action_class="outreach_send",
+        subject_ref_type="outreach",
+        subject_ref_id=ref_id,
+        domain="outreach.reminder",
+        metric="reply_received",
+        confidence=0.7,
+        deadline_at=(created_at + timedelta(days=7)).isoformat(),
+        provenance=provenance,
+        predictor="test",
+        now=created_at,
+    )
+
+
+async def test_grader_trips_stated_share_observation_on_whole_life_fallback(db):
+    from genesis.db.crud import observations as obs_crud
+
+    old = BASE - timedelta(days=60)
+    for i in range(10):
+        await _seed_outreach_pred(
+            db, f"wl-{i}", provenance="stated" if i == 0 else "policy_prior", created_at=old
+        )
+    await grade_due_predictions(db, now=BASE)
+    obs = await obs_crud.get_by_id(db, "stated_share_low")
+    assert obs is not None
+    assert obs["source"] == "cognitive_ledger"
+    assert obs["resolved"] == 0
+    assert "whole-life fallback" in obs["content"]
+    assert "1/10" in obs["content"]
+
+
+async def test_grader_does_not_trip_stated_share_before_window_matures(db):
+    from genesis.db.crud import observations as obs_crud
+
+    recent = BASE - timedelta(days=5)
+    for i in range(10):
+        await _seed_outreach_pred(db, f"imm-{i}", provenance="policy_prior", created_at=recent)
+    await grade_due_predictions(db, now=BASE)
+    assert await obs_crud.get_by_id(db, "stated_share_low") is None
+
+
+async def test_grader_auto_resolves_stated_share_and_reopens_on_regression(db):
+    from genesis.db.crud import observations as obs_crud
+
+    old = BASE - timedelta(days=40)
+    recent = BASE - timedelta(days=2)
+    await _seed_outreach_pred(db, "rec-old", provenance="policy_prior", created_at=old)
+    for i in range(6):
+        await _seed_outreach_pred(
+            db, f"rec-low-{i}", provenance="stated" if i == 0 else "policy_prior", created_at=recent
+        )
+    await grade_due_predictions(db, now=BASE)
+    obs = await obs_crud.get_by_id(db, "stated_share_low")
+    assert obs is not None and obs["resolved"] == 0
+
+    for i in range(2):
+        await _seed_outreach_pred(db, f"rec-up-{i}", provenance="stated", created_at=recent)
+    await grade_due_predictions(db, now=BASE)
+    obs = await obs_crud.get_by_id(db, "stated_share_low")
+    assert obs["resolved"] == 1
+    assert "stated share recovered" in (obs["resolution_notes"] or "")
+
+    for i in range(10):
+        await _seed_outreach_pred(db, f"rec-down-{i}", provenance="policy_prior", created_at=recent)
+    await grade_due_predictions(db, now=BASE)
+    obs = await obs_crud.get_by_id(db, "stated_share_low")
+    assert obs["resolved"] == 0
+
+    # Manual human resolution stays resolved across subsequent low-share passes.
+    await obs_crud.resolve(
+        db,
+        "stated_share_low",
+        resolved_at=BASE.isoformat(),
+        resolution_notes="acknowledged by operator",
+    )
+    await grade_due_predictions(db, now=BASE)
+    obs = await obs_crud.get_by_id(db, "stated_share_low")
+    assert obs["resolved"] == 1
+
+
+async def test_stated_share_check_failure_never_breaks_grading(db, monkeypatch):
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lp, "stated_share_window", boom)
+    report = await grade_due_predictions(db, now=BASE)
+    assert report.scanned == 0

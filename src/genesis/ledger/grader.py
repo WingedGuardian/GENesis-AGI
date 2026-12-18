@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from genesis.db.crud import ledger_predictions as lp_crud
+from genesis.db.crud import observations as obs_crud
+from genesis.db.timeutil import canonical_iso
 from genesis.ledger import cells as _cells
 from genesis.ledger.metrics import REGISTRY
 from genesis.ledger.ws2_ledger_config import autonomy_feed_mode
@@ -328,4 +330,74 @@ async def grade_due_predictions(
             "calibration-cell recompute failed — grades landed, cells stale",
             exc_info=True,
         )
+
+    # WS-2 P3 secondary falsifier: surface low stated-confidence share as a
+    # standing observation and auto-resolve when it recovers. Never breaks grading.
+    try:
+        await _check_stated_share_falsifier(db, now=now)
+    except Exception:
+        logger.error(
+            "stated-share falsifier check failed — grades unaffected",
+            exc_info=True,
+        )
     return report
+
+
+_STATED_SHARE_FLOOR = 0.20
+_STATED_WINDOW_DAYS = 28
+_STATED_SHARE_OBS_ID = "stated_share_low"
+_STATED_SHARE_RECOVERY_PREFIX = "stated share recovered"
+
+
+async def _check_stated_share_falsifier(db: Any, *, now: datetime) -> None:
+    window = await lp_crud.stated_share_window(
+        db, window_days=_STATED_WINDOW_DAYS, now=now
+    )
+    total = window["total"]
+    if not window["mature"] or total == 0:
+        return
+    stated = window["stated"]
+    share = stated / total
+    scope = window["scope"]
+    now_iso = canonical_iso(now.isoformat())
+    existing = await obs_crud.get_by_id(db, _STATED_SHARE_OBS_ID)
+
+    if share < _STATED_SHARE_FLOOR:
+        scope_desc = (
+            f"last {window['window_days']}d"
+            if scope == "window"
+            else f"whole-life fallback (trailing {window['window_days']}d empty)"
+        )
+        content = (
+            f"Cognitive ledger stated-confidence falsifier tripped: "
+            f"{stated}/{total} ({share:.1%}) predictions have provenance='stated' "
+            f"over {scope_desc} (threshold: {_STATED_SHARE_FLOOR:.0%}, "
+            f"oldest row: {window['oldest']}). Advisory only."
+        )
+        await obs_crud.upsert(
+            db,
+            id=_STATED_SHARE_OBS_ID,
+            source="cognitive_ledger",
+            type="ledger_falsifier",
+            priority="medium",
+            content=content,
+            created_at=now_iso,
+        )
+        if (
+            existing
+            and existing["resolved"] == 1
+            and (existing.get("resolution_notes") or "").startswith(
+                _STATED_SHARE_RECOVERY_PREFIX
+            )
+        ):
+            await obs_crud.reopen(db, _STATED_SHARE_OBS_ID)
+    elif existing and existing["resolved"] == 0:
+        await obs_crud.resolve(
+            db,
+            _STATED_SHARE_OBS_ID,
+            resolved_at=now_iso,
+            resolution_notes=(
+                f"{_STATED_SHARE_RECOVERY_PREFIX} to {share:.1%} "
+                f"({stated}/{total}, {scope})"
+            ),
+        )

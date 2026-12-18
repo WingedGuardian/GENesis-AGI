@@ -211,3 +211,60 @@ async def test_resolve_validation(db):
         await lp.resolve(db, row["id"], status="resolved", outcome_value=2, resolver="mechanical")
     # row untouched by all rejected calls
     assert (await lp.get_by_id(db, row["id"]))["status"] == "open"
+
+
+async def test_stated_share_window_empty_table(db):
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    res = await lp.stated_share_window(db, window_days=28, now=now)
+    assert res == {
+        "total": 0,
+        "stated": 0,
+        "oldest": None,
+        "mature": False,
+        "window_days": 28,
+        "scope": "window",
+    }
+
+
+async def test_stated_share_window_trailing_window_and_maturity(db):
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    old = now - timedelta(days=35)
+    recent = now - timedelta(days=5)
+    await _mk(
+        db,
+        subject_ref_id="old-1",
+        deadline_at=(old + timedelta(days=7)).isoformat(),
+        provenance="policy_prior",
+        now=old,
+    )
+    for i in range(4):
+        await _mk(
+            db,
+            subject_ref_id=f"recent-{i}",
+            deadline_at=(recent + timedelta(days=7)).isoformat(),
+            provenance="stated" if i == 0 else "policy_prior",
+            now=recent,
+        )
+    res = await lp.stated_share_window(db, window_days=28, now=now)
+    assert res["scope"] == "window"
+    assert res["mature"] is True
+    assert res["total"] == 4
+    assert res["stated"] == 1
+
+
+async def test_stated_share_window_falls_back_to_whole_life_when_trailing_empty(db):
+    now = datetime(2026, 11, 14, tzinfo=UTC)
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    for i in range(10):
+        await _mk(
+            db,
+            subject_ref_id=f"hist-{i}",
+            deadline_at=(old + timedelta(days=7)).isoformat(),
+            provenance="stated" if i == 0 else "policy_prior",
+            now=old,
+        )
+    res = await lp.stated_share_window(db, window_days=28, now=now)
+    assert res["scope"] == "whole_life"
+    assert res["mature"] is True
+    assert res["total"] == 10
+    assert res["stated"] == 1

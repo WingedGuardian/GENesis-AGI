@@ -319,3 +319,41 @@ async def test_earnback_failure_degrades_to_unavailable(db):
     result = await _run(db)
     assert result["earnback"]["demoted_categories"] == []
     assert result["earnback"]["unavailable"] is True
+
+
+@pytest.mark.asyncio
+async def test_calibration_status_reports_stated_share_read_only_with_whole_life_fallback(db):
+    from genesis.db.crud import ledger_predictions as lp_crud
+    from genesis.db.crud import observations as obs_crud
+
+    old = datetime.now(UTC) - timedelta(days=60)
+    for i in range(10):
+        await lp_crud.create(
+            db,
+            action_class="outreach_send",
+            subject_ref_type="outreach",
+            subject_ref_id=f"cs-hist-{i}",
+            domain="outreach.reminder",
+            metric="reply_received",
+            confidence=0.7,
+            deadline_at=(old + timedelta(days=7)).isoformat(),
+            provenance="stated" if i == 0 else "policy_prior",
+            predictor="test",
+            now=old,
+        )
+    res = await _run(db)
+    assert res["status"] == "no_data"
+    assert res["stated_numerator"] == 1
+    assert res["stated_denominator"] == 10
+    assert res["stated_share"] == pytest.approx(0.1)
+    assert res["stated_window_days"] == 28
+    assert res["stated_window_mature"] is True
+    assert res["stated_scope"] == "whole_life"
+    assert await obs_crud.get_by_id(db, "stated_share_low") is None
+
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    ok_res = await _run(db)
+    assert ok_res["status"] == "ok"
+    assert ok_res["stated_share"] == pytest.approx(0.1)
+    assert ok_res["stated_scope"] == "whole_life"
+    assert await obs_crud.get_by_id(db, "stated_share_low") is None

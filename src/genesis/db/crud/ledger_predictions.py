@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
@@ -204,6 +204,45 @@ async def resolver_share_counts(db: aiosqlite.Connection) -> dict[str, int]:
     )
     mechanical, llm_fallback, graded = await cursor.fetchone()
     return {"mechanical": mechanical, "llm_fallback": llm_fallback, "graded": graded}
+
+
+async def stated_share_window(
+    db: aiosqlite.Connection, *, window_days: int = 28, now: datetime | None = None
+) -> dict:
+    """Stated-confidence share over the trailing window, with whole-life fallback.
+
+    One aggregate query captures both the trailing ``window_days`` slice and
+    whole-life totals alongside ``MIN(created_at)``. When the trailing window is
+    empty but the ledger holds older rows, falls back to whole-life counts
+    (``scope="whole_life"``) so an idle ledger still reports its stated share.
+    """
+    now = now or datetime.now(UTC)
+    cutoff = canonical_iso((now - timedelta(days=window_days)).isoformat())
+    cursor = await db.execute(
+        "SELECT "
+        "  COUNT(*), "
+        "  COALESCE(SUM(provenance = 'stated'), 0), "
+        "  MIN(created_at), "
+        "  COALESCE(SUM(created_at >= ?), 0), "
+        "  COALESCE(SUM(created_at >= ? AND provenance = 'stated'), 0) "
+        "FROM ledger_predictions",
+        (cutoff, cutoff),
+    )
+    all_total, all_stated, oldest, win_total, win_stated = await cursor.fetchone()
+    if win_total > 0:
+        total, stated, scope = win_total, win_stated, "window"
+    elif all_total > 0:
+        total, stated, scope = all_total, all_stated, "whole_life"
+    else:
+        total, stated, scope = 0, 0, "window"
+    return {
+        "total": total,
+        "stated": stated,
+        "oldest": oldest,
+        "mature": oldest is not None and oldest <= cutoff,
+        "window_days": window_days,
+        "scope": scope,
+    }
 
 
 async def resolve(
