@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Budget-only Codex adapter: allow recognized actions or stop for user handoff.
+"""Codex review adapter: allow recognized actions or stop for user handoff.
 
 Internal dependencies on the Claude guards are intentional: they own command
-resolution, PR scope, counting and exemptions. No review markers, Genesis session
-lifecycle, approval receipts or new counting policy are introduced here.
+resolution, PR scope, counting and exemptions. The ordinary launcher uses only
+the budget checks. The shared commit-review entry is for qualification fixtures.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -157,7 +158,9 @@ def _request_identity_reason(argv: list[str]) -> Fixable | None:
     )
 
 
-def decide(payload: object) -> str | None:
+def decide(
+    payload: object, *, check_commit: Callable[[dict], str | None] | None = None,
+) -> str | None:
     """None permits execution; a reason requires denial, never a native ask."""
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
         return "Unreadable Codex shell-hook payload."
@@ -199,6 +202,8 @@ def decide(payload: object) -> str | None:
                 "its own real path (no symlink, no .., no /proc/self link; check it with "
                 "realpath); other global options are unsupported."
             )
+        if check_commit is not None:
+            return check_commit(payload)
         deadline = Deadline.after(commits._COMMIT_HOOK_REGISTERED_TIMEOUT - 0.5)
         branch = state.get_current_branch(cwd=effective_cwd, deadline=deadline.expires_at)
         result = commits._branch_review_budget(
@@ -248,5 +253,70 @@ def main() -> int:
     return 2
 
 
+def shared_commit_main() -> int:
+    """Native hook contract used only by the isolated qualification fixture."""
+    import asyncio
+
+    try:
+        from codex_shared_guards import MAX_PAYLOAD_BYTES, Refused, load_json, run_guard
+        from hook_output import print_json_bounded
+    except Exception:
+        print("BLOCKED: Shared commit-review adapter could not load.", file=sys.stderr)
+        return 2
+
+    notes = ""
+
+    def check_commit(payload: dict) -> str | None:
+        nonlocal notes
+        # The runner scrubs these variables. Refuse instead of inspecting a
+        # different index or repository from the one the command would use.
+        if any(os.environ.get(key) for key in state.GIT_ENV_UNSET):
+            return Fixable("Run Git without inherited Git selection overrides.")
+        notes = asyncio.run(run_guard(
+            [sys.executable, str(SCRIPTS / "review_enforcement_commit.py")],
+            payload,
+            commits._COMMIT_HOOK_REGISTERED_TIMEOUT + 1,
+        ))
+        return None
+
+    try:
+        raw = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
+        if len(raw) > MAX_PAYLOAD_BYTES:
+            raise Refused("Codex hook input exceeds its size limit.")
+        payload = load_json(raw)
+        if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
+            raise Refused("Unreadable Codex PreToolUse event.")
+        cwd = payload.get("cwd")
+        tool_input = payload.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            raise Refused("Could not establish the Codex tool's working directory.")
+        if not isinstance(command, str) or not command.strip():
+            raise Refused("Could not read the Codex tool action.")
+        reason = decide(payload, check_commit=check_commit)
+        if reason is not None:
+            print(f"BLOCKED: {reason}", file=sys.stderr)
+            if not isinstance(reason, Fixable):
+                print("Stop and raise this with the owner.", file=sys.stderr)
+            return 2
+        if notes:
+            print_json_bounded(
+                {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notes}},
+                text_keys=("hookSpecificOutput.additionalContext",),
+            )
+    except Refused as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception:
+        print("BLOCKED: Shared commit-review adapter did not complete.", file=sys.stderr)
+        return 2
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--shared-commit-review"]:
+        sys.exit(shared_commit_main())
+    if len(sys.argv) != 1:
+        print("BLOCKED: Unknown Codex review adapter mode.", file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())
