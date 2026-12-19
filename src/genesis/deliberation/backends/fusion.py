@@ -16,8 +16,8 @@ Two modes × two presets, all probe-confirmed live (2026-06-24; orchestrator slu
   {answer, consensus, dissent[], blind_spots[], confidence}. Default preset: **strong**.
 
 Presets control the panel (who deliberates) — explicit, custom-defined model lists (see _PRESET_PANELS):
-**strong** = a frontier panel (opus/gpt/gemini-pro/grok/mimo/kimi) judged by gpt; **budget** = a
-mid-tier panel (mimo/gpt-mini/grok/qwen/kimi/gemini-flash) judged by sonnet (cheaper/faster). Passed
+**strong** = a frontier panel (sonnet/sol/neon/grok/mimo/kimi-pro) judged by carbon; **budget** = a
+mid-tier panel (mimo/terra/qwen4-max/kimi-pro/sonnet) judged by helium (cheaper/faster). Passed
 as `analysis_models` (panel) + `model` (judge) via the fusion `plugins` entry (synthesis) or the
 server-tool `parameters` (analysis). Edit _PRESET_PANELS to recompose the chorus.
 
@@ -62,25 +62,24 @@ _ANALYSIS_ORCHESTRATOR = "openai/gpt-oss-120b"
 _PRESET_PANELS: dict[str, dict] = {
     "strong": {
         "analysis_models": [
-            "~anthropic/claude-opus-latest",
-            "~openai/gpt-latest",
-            "~google/gemini-pro-latest",
+            "~anthropic/claude-sonnet-latest",
+            "~openai/gpt-sol-latest",
+            "~google/gemini-neon-latest",
             "~x-ai/grok-latest",
             "xiaomi/mimo-v2.6-pro",
-            "~moonshotai/kimi-latest",
+            "~moonshotai/kimi-pro-latest",
         ],
-        "model": "~openai/gpt-latest",  # judge
+        "model": "~google/gemini-carbon-latest",  # judge
     },
     "budget": {
         "analysis_models": [
             "xiaomi/mimo-v2.6-pro",
-            "~openai/gpt-mini-latest",
-            "~x-ai/grok-latest",
-            "qwen/qwen3-235b-a22b-thinking-2507",
-            "~moonshotai/kimi-latest",
-            "~google/gemini-flash-latest",
+            "~openai/gpt-terra-latest",
+            "qwen/qwen4-max",
+            "~moonshotai/kimi-pro-latest",
+            "~anthropic/claude-sonnet-latest",
         ],
-        "model": "~anthropic/claude-sonnet-latest",  # judge
+        "model": "~google/gemini-helium-latest",  # judge
     },
 }
 # synthesis defaults to budget; analysis is ALWAYS strong (pinned in _resolve_preset).

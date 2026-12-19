@@ -152,15 +152,13 @@ async def _get_session_context(db: aiosqlite.Connection, obs_created_at: str) ->
 
 # Judge providers, tried in order: OpenRouter (DeepSeek V4), Gemini, Groq.
 # Per-model provider params mirror the canonical routing config: gpt-oss
-# needs reasoning_effort=low (groq free-tier TPM cap); gemini-3.5-flash is
-# the config's GA choice (replacing the deprecated 3-flash-preview) with
-# thinking suppressed — it reasons by default, bloating TPM. The budget goes
-# as a raw thinkingConfig, as in config/model_routing.yaml: litellm 1.93.2
-# turns reasoning_effort=disable into thinkingLevel=minimal for Gemini 3 flash
-# models, which Google rejects (#3674).
+# needs reasoning_effort=low (groq free-tier TPM cap); gemini-4-helium is
+# the config's current choice with thinking suppressed (thinkingBudget=0
+# verified live 2026-12-18). Raw thinkingConfig avoids litellm mapping
+# reasoning_effort=disable to thinkingLevel=minimal (#3674).
 _JUDGE_MODELS: list[tuple[str, dict | None]] = [
     ("openrouter/deepseek/deepseek-chat-v3-0324", None),
-    ("gemini/gemini-3.5-flash", {"thinkingConfig": {"thinkingBudget": 0}}),
+    ("gemini/gemini-4-helium", {"thinkingConfig": {"thinkingBudget": 0}}),
     ("groq/openai/gpt-oss-120b", {"extra_body": {"reasoning_effort": "low"}}),
 ]
 
