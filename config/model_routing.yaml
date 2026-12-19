@@ -132,6 +132,24 @@ providers:
     free: true
     rpm_limit: 30
     open_duration_s: 120
+  # Opt-in paid Mistral 5 preview providers (2026-12-18). Free-mode Mistral
+  # accounts share a monthly token pool at 1 RPS, so public free chains stay
+  # on mistral-{small,medium,large}-latest; these stay free: false and unchained
+  # unless an operator with a funded Mistral plan wires them in.
+  mistral-5-nano:
+    type: mistral
+    model: mistral-5-nano
+    profile: mistral-5-nano
+    free: false
+    rpm_limit: 30
+    open_duration_s: 120
+  mistral-5-flash:
+    type: mistral
+    model: mistral-5-flash
+    profile: mistral-5-flash
+    free: false
+    rpm_limit: 30
+    open_duration_s: 120
   groq-free:
     # Migrated 2026-08-06: Groq deprecated llama-3.3-70b-versatile (shutdown
     # 2026-08-16) → openai/gpt-oss-120b, Groq's recommended replacement on the
@@ -348,7 +366,7 @@ providers:
     free: true
     rpm_limit: 20  # Retained conservative local cap; current account quota not measured
     open_duration_s: 120
-  # Live-probed 2026-12-18 on NVIDIA NIM: both returned clean JSON in ~1s.
+  # Live-probed 2026-12-18 on NVIDIA NIM: returned clean JSON in ~0.3-2s.
   # Wired only as late free fallbacks behind existing non-NIM providers
   # (NIM's free catalog churns silently).
   nvidia-nim-qwen4:
@@ -362,6 +380,41 @@ providers:
     type: nvidia_nim
     model: nvidia/nemotron-3-ultra-550b-a55b
     profile: nvidia-nim-nemotron-ultra
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-poolside-laguna-xs:
+    type: nvidia_nim
+    model: poolside/laguna-xs-2.1
+    profile: nvidia-nim-poolside-laguna-xs
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-nemotron-super-vl:
+    type: nvidia_nim
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    profile: nvidia-nim-nemotron-super-vl
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-nemotron-lightning:
+    type: nvidia_nim
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    profile: nvidia-nim-nemotron-lightning
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-inkling-mini:
+    type: nvidia_nim
+    model: thinkingmachines/inkling-2-mini
+    profile: nvidia-nim-inkling-mini
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-inkling-small:
+    type: nvidia_nim
+    model: thinkingmachines/inkling-2-small
+    profile: nvidia-nim-inkling-small
     free: true
     rpm_limit: 20
     open_duration_s: 120
@@ -490,15 +543,17 @@ providers:
     open_duration_s: 120
   minimax:
     type: minimax
-    model: MiniMax-M3
-    profile: minimax-m3
+    model: MiniMax-M3.1-Flash
+    profile: minimax-m3.1-flash
     base_url: https://api.minimaxi.com/v1
     free: false
     open_duration_s: 120
+  # Alias name kept stable for chain references; repointed 2026-12-18 from
+  # legacy mistral-nemo ($0.029/$0.030) to mistral-5-nano ($0.042/$0.12, 1M ctx).
   openrouter-nemo:
     type: openrouter
-    model: mistralai/mistral-nemo
-    profile: mistral-nemo
+    model: mistralai/mistral-5-nano
+    profile: mistral-5-nano-openrouter
     free: false
     rpm_limit: 20
     open_duration_s: 120
@@ -516,10 +571,12 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
+  # Alias name kept stable for chain references; repointed 2026-12-18 from
+  # qwen3.6-plus ($0.325/$1.95) to qwen3.7-plus ($0.32/$1.28, 1M ctx).
   openrouter-qwen36plus:
     type: openrouter
-    model: qwen/qwen3.6-plus
-    profile: qwen-3.6-plus
+    model: qwen/qwen3.7-plus
+    profile: qwen-3.7-plus
     free: false
     rpm_limit: 20
     open_duration_s: 120
@@ -546,8 +603,12 @@ call_sites:
     # paid fallback. Healthy OpenRouter-free models first. (A free NIM rung
     # ended this chain until 2026-10-07; NVIDIA stopped answering it.)
     - openrouter-gemma4
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   4_light_reflection:
     chain:
@@ -556,8 +617,11 @@ call_sites:
     - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     default_paid: false
     never_pays: true
   5_deep_reflection:
@@ -611,8 +675,11 @@ call_sites:
     - groq-free
     - groq-qwen-free
     - openrouter-free
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
   13_morning_report:
     chain:
@@ -736,8 +803,11 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # MW-2 relationship classifier — coarse relationship judgment
   # (duplicate/contradicts/succeeded_by/distinct) between candidate memory pairs.
@@ -754,8 +824,12 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of entity "duplicate" verdicts. Flipped pairing:
   # DeepSeek challenges the entity_check's judgments (which lead with groq-free).
@@ -777,8 +851,11 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of an entity-node "merge" verdict. Flipped pairing
   # (DeepSeek challenges the groq-free-led adjudication) so a single model's
@@ -956,8 +1033,12 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-free
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "Intelligence intake — score uncurated recon findings for relevance and quality"
@@ -1065,8 +1146,12 @@ call_sites:
     - groq-free
     - groq-qwen-free
     - openrouter-free
-    - nvidia-nim-qwen4
     - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "CC contingency \u2014 Micro reflection via free API when CC unavailable\

@@ -138,9 +138,11 @@ def test_load_full_yaml(monkeypatch):
     # 2026-10-07: 26 -> 28 with deepseek-flash (DeepSeek's own API, replacing the
     # never-answering nvidia-nim-deepseek in every chain; the NIM block stays,
     # unchained) and gemini-free-latest (the gemini-flash-latest alias).
-    # 2026-12-18: 28 -> 31 with groq-qwen-free (second Groq 100-RPD bucket),
-    # nvidia-nim-qwen4, and nvidia-nim-nemotron-ultra (late free NIM fallbacks).
-    assert len(cfg.providers) == 31
+    # 2026-12-18: 28 -> 38 with groq-qwen-free (second Groq 100-RPD bucket),
+    # mistral-5-nano / mistral-5-flash (opt-in paid), and 7 live-probed free
+    # NVIDIA NIM fallback providers (qwen4, nemotron-ultra, nemotron-super-vl,
+    # nemotron-lightning, inkling-mini, inkling-small, poolside-laguna-xs).
+    assert len(cfg.providers) == 38
     assert "deepseek-flash" in cfg.providers and "gemini-free-latest" in cfg.providers
     # The direct route is priced at DeepSeek's own rate, never the OpenRouter
     # profile's (a cost fallback would under-record it ~4-9x).
