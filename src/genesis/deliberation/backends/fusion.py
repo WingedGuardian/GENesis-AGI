@@ -17,7 +17,7 @@ Two modes × two presets, all probe-confirmed live (2026-06-24; orchestrator slu
 
 Presets control the panel (who deliberates) — explicit, custom-defined model lists (see _PRESET_PANELS):
 **strong** = a frontier panel (sonnet/sol/neon/grok/mimo/kimi-pro) judged by carbon; **budget** = a
-mid-tier panel (mimo/terra/qwen4-max/kimi-pro/sonnet) judged by helium (cheaper/faster). Passed
+mid-tier panel (mimo/terra/qwen4-max/kimi-pro/sonnet/helium) judged by helium (cheaper/faster). Passed
 as `analysis_models` (panel) + `model` (judge) via the fusion `plugins` entry (synthesis) or the
 server-tool `parameters` (analysis). Edit _PRESET_PANELS to recompose the chorus.
 
@@ -78,6 +78,7 @@ _PRESET_PANELS: dict[str, dict] = {
             "qwen/qwen4-max",
             "~moonshotai/kimi-pro-latest",
             "~anthropic/claude-sonnet-latest",
+            "~google/gemini-helium-latest",
         ],
         "model": "~google/gemini-helium-latest",  # judge
     },
