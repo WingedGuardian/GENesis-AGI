@@ -128,11 +128,31 @@ def test_a_base_disable_behind_the_fallback_overlay_is_asked_for(editor, user_ov
     assert events == []
 
 
-def test_a_base_change_keeping_every_link_on_is_not_asked_for(editor):
+@pytest.mark.parametrize("fallback_state", ["absent", "directory", "inspection_error"])
+def test_a_base_change_keeping_every_link_on_requires_regular_policy_inputs(
+    editor, monkeypatch, fallback_state,
+):
     client, config_dir, user_dir, events = editor
     (user_dir / LOCAL).write_text("manual_approval_required: true\n")
-    resp = _put(client, BASE, "manual_approval_required: true\nreask_interval_hours: 6\n")
-    assert resp.status_code == 200
+    fallback = config_dir / LOCAL
+    if fallback_state == "directory":
+        fallback.mkdir()
+    elif fallback_state == "inspection_error":
+        stat_path = type(fallback).stat
+
+        def unavailable(path, *args, **kwargs):
+            if path == fallback:
+                raise PermissionError("synthetic metadata inspection error")
+            return stat_path(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(fallback), "stat", unavailable)
+    before = (config_dir / BASE).read_text()
+    content = "manual_approval_required: true\nreask_interval_hours: 6\n"
+
+    resp = _put(client, BASE, content)
+
+    assert resp.status_code == (200 if fallback_state == "absent" else 403)
+    assert (config_dir / BASE).read_text() == (content if fallback_state == "absent" else before)
     assert events == []
 
 

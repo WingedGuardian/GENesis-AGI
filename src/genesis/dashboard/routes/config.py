@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import locale
 import logging
+import os
+import stat
 import threading
 from pathlib import Path
 
@@ -295,9 +298,11 @@ def config_file_update(name: str):
                 detail = str(exc)
             return jsonify({"error": f"Invalid YAML: {detail}"}), 422
 
-    if gated:
         with _GATE_LOCK:
-            return _save_yaml(name, target, content, data)
+            try:
+                return _save_yaml(name, target, content, data)
+            except _GatePolicyUnavailable:
+                return jsonify({"error": "could not safely read the approval policy files"}), 403
     return _save_text(name, target, content)
 
 
@@ -508,15 +513,40 @@ def _gate_on(base_text: object, overlay_text: object) -> bool:
     return bool(raw.get("manual_approval_required", default))
 
 
+class _GatePolicyUnavailable(Exception):
+    """A policy path cannot be safely inspected or read as a regular file."""
+
+
 def _text(path: Path) -> object:
     """A file's text as the loader would read it (``read_text`` with the
     locale's encoding), or ``_MISSING`` where the loader would get nothing:
     absent, unreadable or undecodable (it then uses defaults or ignores the
-    overlay, which ``_gate_on`` does for ``_MISSING``)."""
-    if not path.exists():
-        return _MISSING
+    overlay, which ``_gate_on`` does for ``_MISSING``). Refuse non-regular
+    files and unexpected inspection errors before judging the save.
+    """
     try:
-        return path.read_text()
+        mode = path.stat().st_mode
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return _MISSING
+        raise _GatePolicyUnavailable from exc
+    if not stat.S_ISREG(mode):
+        raise _GatePolicyUnavailable
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            # Check the opened descriptor too: the entry may have changed since stat.
+            try:
+                mode = os.fstat(fd).st_mode
+            except OSError as exc:
+                raise _GatePolicyUnavailable from exc
+            if not stat.S_ISREG(mode):
+                raise _GatePolicyUnavailable
+            with open(fd, closefd=False) as handle:
+                return handle.read()
+        finally:
+            os.close(fd)
     except (OSError, ValueError):
         return _MISSING
 
