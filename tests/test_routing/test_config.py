@@ -138,7 +138,9 @@ def test_load_full_yaml(monkeypatch):
     # 2026-10-07: 26 -> 28 with deepseek-flash (DeepSeek's own API, replacing the
     # never-answering nvidia-nim-deepseek in every chain; the NIM block stays,
     # unchained) and gemini-free-latest (the gemini-flash-latest alias).
-    assert len(cfg.providers) == 28
+    # 2026-12-18: 28 -> 31 with groq-qwen-free (second Groq 100-RPD bucket),
+    # nvidia-nim-qwen4, and nvidia-nim-nemotron-ultra (late free NIM fallbacks).
+    assert len(cfg.providers) == 31
     assert "deepseek-flash" in cfg.providers and "gemini-free-latest" in cfg.providers
     # The direct route is priced at DeepSeek's own rate, never the OpenRouter
     # profile's (a cost fallback would under-record it ~4-9x).
@@ -251,6 +253,7 @@ def test_load_full_yaml(monkeypatch):
     # Phase 6 learning call sites
     assert cfg.call_sites["29_retrospective_triage"].chain == [
         "groq-free",
+        "groq-qwen-free",
         "mistral-large-free",
         "mistral-medium-free",
         "openrouter-nemo",
@@ -292,7 +295,7 @@ def test_load_full_yaml(monkeypatch):
     # gemini deliberately ships NEITHER (its per-day cap is inferred, not
     # proven). Pinning both directions keeps a wrong shipped cap loud.
     gq = cfg.providers["groq-free"]
-    assert gq.rpd_limit == 1000
+    assert gq.rpd_limit == 100
     assert gq.tpd_limit == 200000
     gm = cfg.providers["gemini-free"]
     assert gm.rpd_limit is None
@@ -326,7 +329,7 @@ def test_load_full_yaml(monkeypatch):
         "extra_body": {
             "models": [
                 "google/gemma-4-26b-a4b-it:free",
-                "nvidia/nemotron-3-super-120b-a12b:free",
+                "~recursive/flint-latest:free",
             ]
         }
     }
