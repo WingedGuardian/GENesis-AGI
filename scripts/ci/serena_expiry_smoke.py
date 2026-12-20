@@ -46,13 +46,15 @@ def refused_connection():
                     child.terminate()
 
 
-def exercise():
+def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_post=False):
     stream = threading.Event()
     deleted = threading.Event()
     release_delete = threading.Event()
     waiting = threading.Event()
     cancelled = threading.Event()
+    post_started = threading.Event()
     calls = []
+    versions = []
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -69,6 +71,7 @@ def exercise():
             self.wfile.write(body)
 
         def do_GET(self):
+            versions.append(("GET", self.headers.get("MCP-Protocol-Version")))
             if self.headers.get("Mcp-Session-Id") != "fixture":
                 return self.reply(400)
             self.send_response(200)
@@ -78,17 +81,22 @@ def exercise():
             deleted.wait(15)
 
         def do_DELETE(self):
+            versions.append(("DELETE", self.headers.get("MCP-Protocol-Version")))
             if self.headers.get("Mcp-Session-Id") == "fixture":
                 deleted.set()
             # The proxy must release the checkout lock even if DELETE stalls.
-            release_delete.wait(15)
+            if stall_delete:
+                release_delete.wait(15)
+            else:
+                self.reply(204)
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = request["method"]
+            versions.append((method, self.headers.get("MCP-Protocol-Version")))
             if method == "initialize":
                 result = {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": negotiated,
                     "capabilities": {},
                     "serverInfo": {"name": "fixture", "version": "1"},
                 }
@@ -97,6 +105,9 @@ def exercise():
                 if request["params"]["requestId"] == "pending":
                     cancelled.set()
                 self.reply(202)
+            elif stall_post and method == "notifications/initialized":
+                post_started.set()
+                release_delete.wait(15)
             elif "id" not in request:
                 self.reply(202)
             elif request["id"] == "large":
@@ -131,7 +142,8 @@ def exercise():
         responses = queue.Queue()
 
         def read():
-            for _ in range(3):
+            frames = 1 if stall_post else 3 + int(drain)
+            for _ in range(frames):
                 responses.put(json.loads(child.stdout.readline()))
 
         def send(method, **kwargs):
@@ -145,18 +157,26 @@ def exercise():
         try:
             send(
                 "initialize",
-                id=1,
+                id="handshake",
                 params={
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": "2025-11-25",
                     "capabilities": {},
                     "clientInfo": {"name": "test", "version": "1"},
                 },
             )
-            if responses.get(timeout=15)["id"] != 1:
+            if responses.get(timeout=15)["id"] != "handshake":
                 raise AssertionError("initialization failed")
             send("notifications/initialized")
             if not stream.wait(5):
                 raise AssertionError("no standing GET to keep the session alive")
+            if stall_post:
+                if not post_started.wait(5):
+                    raise AssertionError("initialization notification never arrived")
+                send("tools/list", id="queued")
+                child.stdin.close()
+                if child.wait(timeout=8) or calls:
+                    raise AssertionError("stalled POST blocked EOF or replayed queued request")
+                return
             send("tools/list", id="pending")
             if not waiting.wait(5):
                 raise AssertionError("request never arrived")
@@ -170,12 +190,18 @@ def exercise():
                 if reply["id"] != expected or reply["error"]["code"] != -32600:
                     raise AssertionError("uncorrelated expiry error")
             send("tools/list", id="large")
-            if not select.select([child.stdout], [], [], 5)[0]:
+            if drain:
+                if responses.get(timeout=5)["id"] != "large":
+                    raise AssertionError("large response lost")
+            elif not select.select([child.stdout], [], [], 5)[0]:
                 raise AssertionError("large reply never reached the pipe")
-            # Leave the pipe open and undrained while waiting for shutdown.
             child.stdin.close()
             if child.wait(timeout=8) or not deleted.is_set() or calls != ["pending", 0]:
                 raise AssertionError("request replay or leaked session")
+            if versions[0] != ("initialize", None) or any(
+                version != negotiated for _, version in versions[1:]
+            ):
+                raise AssertionError(f"incorrect protocol version headers: {versions}")
         finally:
             release_delete.set()
             if child.poll() is None:
@@ -185,5 +211,8 @@ def exercise():
 
 
 if __name__ == "__main__":
+    exercise(stall_post=True)
     exercise()
+    exercise("2025-11-25", stall_delete=False)
+    exercise("2025-11-25", drain=True)
     refused_connection()

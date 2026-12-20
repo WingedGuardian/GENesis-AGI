@@ -72,10 +72,16 @@ registration filters inherited variables.
 
 The pilot uses the isolated Serena interpreter and requires MCP 2.2.0.
 It forwards the SDK's stdio and HTTP streams without Terse transformations.
+The relay tracks the response to the client's initialization request. It
+sends the server-selected handshake version on subsequent HTTP requests,
+including the standing GET and session DELETE. Start a fresh relay for a new
+handshake. Unsupported handshake versions close the connection.
 An open GET suspends this server's 30-minute idle timer. The SDK also
 correlates a session-lost HTTP error with the pending request, forwards
 cancellation alongside pending requests and requests cleanup on EOF.
-The HTTP cleanup budget is two seconds. An input frame over 128 MiB
+The two-second cleanup budget starts when the pipe reports EOF or forwarding
+ends, whichever occurs first. A blocked notification can exhaust that budget
+before the relay can send DELETE. An input frame over 128 MiB
 closes the pilot connection without forwarding a partial message.
 Cancellation delivery does not establish that a running language-server
 operation stopped. On a service restart, reconnect the client and verify
@@ -83,7 +89,8 @@ any pending edit against source before retrying. The relay never replays it.
 An incompatible SDK fails startup. Do not install a second provider as fallback.
 
 Use Serena's Python to run `scripts/ci/serena_expiry_smoke.py` for a disposable
-loopback test of cancellation, expiry, request IDs and cleanup. Run
+loopback test of version negotiation, cancellation, expiry, request IDs,
+backpressure and cleanup. Run
 `scripts/ci/serena_native_smoke.py --root "$PWD" --provider "$(readlink -f "$(command -v serena)")" --proxy "$(command -v terse)"`
 with the same interpreter for the disposable two-profile provider test.
 

@@ -2465,7 +2465,8 @@ the shared banner is not an assertion about all concurrent sessions.
   Their existing locking, per-profile limits and native stdio worktree routing
   remain in place. Scoped verification at this stamp covers the optional
   Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
-  expiry errors and simultaneous clients on disposable providers. It uses
+  expiry errors, negotiated protocol headers and simultaneous clients on
+  disposable providers. It uses
   the qualified provider SDK. Default clients continue through Terse.
   Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See

@@ -10,17 +10,25 @@ import logging
 import os
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from importlib.metadata import version
 
 
 @asynccontextmanager
-async def pipe_reader():
+async def pipe_reader(begin_cleanup):
     # The SDK's default stdin uses a worker thread blocked in readline.
     # After a refused POST the client is waiting for our error or EOF and
     # cannot be relied on to close stdin to release that thread.
     # Match the stock proxy's 128 MiB response ceiling for input frames.
     # Oversize messages fail the connection, never forward a partial edit.
-    reader = asyncio.StreamReader(limit=128 * 1024 * 1024)
+    class StdinReader(asyncio.StreamReader):
+        def feed_eof(self):
+            # An HTTP notification can hold the SDK writer while the next
+            # request waits to be forwarded. Observe EOF below that queue.
+            begin_cleanup()
+            super().feed_eof()
+
+    reader = StdinReader(limit=128 * 1024 * 1024)
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
     )
@@ -54,11 +62,48 @@ async def relay(port: int) -> None:
     import httpx2
     from mcp.client.streamable_http import streamable_http_client
     from mcp.server.stdio import stdio_server
+    from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
+    from mcp.shared.message import ClientMessageMetadata
+    from mcp_types import JSONRPCError, JSONRPCRequest, JSONRPCResponse
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+
+    initialize_id = None
+    negotiated = None
+
+    def from_stdio(envelope):
+        nonlocal initialize_id
+        request = envelope.message
+        if isinstance(request, JSONRPCRequest) and request.method == "initialize":
+            if initialize_id is not None or negotiated is not None:
+                raise ValueError("Duplicate initialization")
+            initialize_id = request.id
+        elif negotiated is not None:
+            metadata = envelope.metadata or ClientMessageMetadata()
+            headers = {**(metadata.headers or {}), MCP_PROTOCOL_VERSION_HEADER: negotiated}
+            envelope.metadata = replace(metadata, headers=headers)
+
+    def from_provider(response):
+        nonlocal initialize_id, negotiated
+        if initialize_id is None or not isinstance(response, (JSONRPCResponse, JSONRPCError)):
+            return
+        if response.id != initialize_id:
+            return
+        initialize_id = None
+        if isinstance(response, JSONRPCResponse):
+            negotiated = response.result.get("protocolVersion")
+            if negotiated not in HANDSHAKE_PROTOCOL_VERSIONS:
+                raise ValueError("Invalid handshake version")
+            # EOF may trigger DELETE before the first stamped stdio message.
+            client.headers[MCP_PROTOCOL_VERSION_HEADER] = negotiated
 
     async def forward(source, destination):
         async for message in source:
             if isinstance(message, Exception):
                 raise ValueError("Invalid MCP message")
+            if source is requests:
+                from_stdio(message)
+            else:
+                from_provider(message.message)
             await destination.send(message)
         tasks.cancel_scope.cancel()
 
@@ -66,8 +111,12 @@ async def relay(port: int) -> None:
     # connect/write deadlines and the SDK's five-minute SSE read budget.
     os.set_blocking(1, False)
     with anyio.CancelScope() as cleanup:
+
+        def begin_cleanup():
+            cleanup.deadline = min(cleanup.deadline, anyio.current_time() + 2)
+
         async with (
-            pipe_reader() as stdin,
+            pipe_reader(begin_cleanup) as stdin,
             stdio_server(stdin=stdin, stdout=PipeOutput()) as (requests, replies),
             replies,
             httpx2.AsyncClient(trust_env=False, timeout=httpx2.Timeout(5, read=300)) as client,
@@ -82,7 +131,7 @@ async def relay(port: int) -> None:
                 await forward(requests, calls)
             finally:
                 # Bound both best-effort DELETE and draining the output pipe.
-                cleanup.deadline = anyio.current_time() + 2
+                begin_cleanup()
 
 
 def main() -> int:
