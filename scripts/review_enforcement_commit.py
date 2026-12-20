@@ -103,6 +103,7 @@ try:
         mentions,
         split_segments,
         unresolved_verb_programs,
+        words_with_quoting,
     )
 except Exception as _exc:  # noqa: BLE001 — exit 1 is NON-blocking; see degraded_exit.
     if __name__ != "__main__":
@@ -312,7 +313,91 @@ def _defines_function(seg) -> bool:
     )
 
 
-def _sets_repo_env_for_commit(raw: str) -> bool:
+#: An operand `source` reads through a file descriptor: a here-string or heredoc
+#: (`/dev/stdin`), an `exec 3<` (`/dev/fd/3`), a resolved process substitution.
+#: A leading run of `../` reaches /dev from anywhere below the root.
+_FD_PATH = re.compile(r"^(?:/+|(?:\.\./)+)(?:dev|proc)/")
+#: A `${name:-/dev/…}`-style default, assignment or alternate inside an operand.
+_FD_DEFAULT = re.compile(r"\$\{[^}]*?[-=+?](?:/+|(?:\.\./)+)(?:dev|proc)/")
+#: A bare `/dev` or `/proc` (no further component): `f=/dev; source $f/stdin`.
+_FD_DIR = re.compile(r"^(?:/+|(?:\.\./)+)(?:dev|proc)$")
+_SOURCE_WORDS = ("source", ".")
+
+
+def _is_fd_path(word: str) -> bool:
+    if not word:
+        return False
+    norm = os.path.normpath(os.path.expanduser(word))
+    return bool(_FD_PATH.match(norm) or _FD_DIR.match(norm))
+
+
+def _command_feeds_fd(command: str) -> bool:
+    """Whether any word of the command names a /dev or /proc path, assigns one
+    (`f=/dev/stdin`), or is a process substitution (an unquoted word opening with
+    `(`, where the segmenter dropped the `<`). A literal redirect target is not a
+    word (the parser drops it), so `2>/dev/null` does not count."""
+    for piece in split_segments(command):
+        words = words_with_quoting(piece)
+        if words is None:
+            if re.search(r"(?:^|\s)\(", piece):
+                return True
+            words = []
+        elif any(w.startswith("(") and not quoted for w, quoted in words):
+            return True
+        segs, _ = analyze_checked(piece)
+        texts = [w for w, _ in words] + [a for s in segs for a in (getattr(s, "argv", None) or [])]
+        for text in texts:
+            value = text.split("=", 1)[1] if re.match(r"^\w+\+?=", text) else text
+            if _is_fd_path(value):
+                return True
+    return False
+
+
+def _sources_generated_text(raw: str, segs: list, fd_fed: bool = False) -> bool:
+    """Whether a `source`/`.` in this piece runs text another command generates.
+
+    Decided from the parsed piece, never from a character scan: a plain expansion
+    (`"$HOME/…/activate"`, `"$1"`, `2>$LOG`) only names a file, which a literal path
+    names as well. These forms feed generated text: a substitution the parser reads
+    as a nested command (`$(…)`, backticks); a process substitution, whose `<` the
+    segmenter drops, leaving a word that opens with an unquoted `(`; an operand under
+    /dev or /proc (or `../…/dev`), since the parser drops the literal redirection
+    that feeds it; and a `${f:-/dev/…}` default. Any operand holding a `$` also
+    counts when ``fd_fed``, i.e. the same command names a /dev or /proc word or a
+    process substitution anywhere (``_command_feeds_fd``): the variable may hold
+    that path or part of it (`f=/dev/stdin; source $f`, `f=/dev; source $f/stdin`,
+    a `for` loop over `<(…)`), and a later piece cannot tell.
+    """
+    if any(getattr(s, "depth", 0) > 0 for s in segs):
+        return True
+    words = words_with_quoting(raw)
+    if words is None:  # quoting unknown: any substitution or paren counts
+        if re.search(r"\$\(|`|\(", raw):
+            return True
+    else:
+        start = next((i for i, (w, _) in enumerate(words) if w in _SOURCE_WORDS), None)
+        if start is not None and any(
+            w.startswith("(") and not quoted for w, quoted in words[start + 1 :]
+        ):
+            return True
+    # The operand tests read the parsed argv: its quoting is already resolved
+    # (`"/de""v/stdin"` is `/dev/stdin` there, where the quote scan gives up).
+    for seg in segs:
+        argv = list(getattr(seg, "argv", None) or [])
+        start = next((i for i, a in enumerate(argv) if a in _SOURCE_WORDS), None)
+        if start is None:
+            continue
+        operands = argv[start + 1 :]
+        if operands[:1] == ["--"]:
+            operands = operands[1:]
+        if any(_is_fd_path(a) or _FD_DEFAULT.search(a) for a in operands):
+            return True
+        if fd_fed and any("$" in a for a in operands):
+            return True
+    return False
+
+
+def _sets_repo_env_for_commit(raw: str, fd_fed: bool = False) -> bool:
     """Whether a top-level piece before the commit leaves a GIT_DIR-family variable set
     in the commit's own shell.
 
@@ -322,21 +407,34 @@ def _sets_repo_env_for_commit(raw: str) -> bool:
     counts: bash runs a case arm, a loop or a brace group in the current shell. A
     function definition hides its body from the parser, so one that mentions a
     repository variable counts as setting it, and what the parser cannot read counts
-    whenever it mentions one (``raw_sets_repo_env``).
+    whenever it mentions one (``raw_sets_repo_env``). A `source`/`.` counts when it
+    runs generated text (``_sources_generated_text``); ``fd_fed`` is
+    ``_command_feeds_fd`` of the whole command.
     """
     segs, blind = analyze_checked(raw)
     if blind is not None or not segs:
-        return raw_sets_repo_env(raw)
+        sources = re.search(r"(?:^|[\s;&|{(])(?:source|\.)\s", raw)
+        return raw_sets_repo_env(raw) or bool(sources and re.search(r"\$\(|`|\(", raw))
     top = [s for s in segs if getattr(s, "depth", 0) == 0]
     # A function body, or text `source`/`.` runs in this shell: the parser cannot see
-    # what they assign, so naming a repository variable counts as setting it.
+    # what they assign, so naming a repository variable counts as setting it, and so
+    # does a `source`/`.` of generated text (the body's first command shares the
+    # definition's piece).
     if any(_defines_function(s) for s in top):
-        return bool(_REPO_VARIABLE.search(raw)) or raw_sets_repo_env(raw)
-    if any(getattr(s, "exe", "") in ("source", ".") for s in top):
-        # Like eval: generated text could assign anything, so any expansion or
-        # substitution counts (the segmenter drops the `<` of `<(…)`, so `(` too).
-        return bool(_REPO_VARIABLE.search(raw) or re.search(r"[$`(]", raw)) or raw_sets_repo_env(
-            raw
+        return (
+            bool(_REPO_VARIABLE.search(raw))
+            or raw_sets_repo_env(raw)
+            or _sources_generated_text(raw, segs, fd_fed)
+        )
+    # Any depth: a case arm runs in this shell, and the parser nests its body. A
+    # `source` inside a substitution also lands here and counts, erring to refuse.
+    if any(getattr(s, "exe", "") in _SOURCE_WORDS for s in segs):
+        # Like eval, but only for generated text: a variable that names the file
+        # selects nothing a literal path could not.
+        return (
+            bool(_REPO_VARIABLE.search(raw))
+            or raw_sets_repo_env(raw)
+            or _sources_generated_text(raw, segs, fd_fed)
         )
     if len(top) == 1:
         seg = top[0]
@@ -482,13 +580,14 @@ def _effective_diff_cwd(command: str, payload: dict, segs: list, commit_seg=None
         occ = next((i for i, s in enumerate(same_raw) if s is commit_seg), 0)
         seen = 0
         repo_env_set = False
+        fd_fed = _command_feeds_fd(command)
         for raw in split_segments(command):
             if raw == target_raw:
                 if seen == occ:
                     break
                 seen += 1
                 continue  # an earlier same-raw occurrence (a commit, never a cd)
-            if _sets_repo_env_for_commit(raw):
+            if _sets_repo_env_for_commit(raw, fd_fed):
                 # An earlier `export GIT_DIR=…` points the commit at another
                 # repository without moving the shell, and a later absolute
                 # `cd` does not undo it, so it is remembered past the walk.

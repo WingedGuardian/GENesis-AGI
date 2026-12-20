@@ -2583,6 +2583,98 @@ def test_a_child_shell_export_does_not_redirect_the_commit(
     assert res.returncode == 0, res.stdout + res.stderr
 
 
+# `source`/`.` runs a file's text in the commit's own shell. It counts as a redirect
+# when that text is generated (a substitution in the piece, or an operand under
+# /dev or /proc that an fd, here-string or heredoc feeds), and not when a plain
+# expansion only names the file (Codex, #5836 round 2).
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "source <(echo export GIT_DIR=/x) && git commit -m x",
+        ". <(cat f) && git commit -m x",
+        "source `cmd` && git commit -m x",
+        ". $(cmd) && git commit -m x",
+        "{ source <(cmd); } && git commit -m x",
+        "if true; then source <(cmd); fi && git commit -m x",
+        'source /dev/stdin <<< "export GIT_DIR=/x" && git commit -m x',
+        'exec 3<<<"export GIT_DIR=/x"; source /dev/fd/3 && git commit -m x',
+        "exec 3< <(printf x); source /dev/fd/3 && git commit -m x",
+        "f(){ source <(cmd); }; f && git commit -m x",
+        'eval "$(printf x)" && git commit -m x',
+        # A variable or loop word carries the /dev path or `<(…)` (#5836 round 2 audit).
+        "for f in <(cmd); do source $f; done && git commit -m x",
+        "for f in /dev/stdin; do source $f; done <<< x && git commit -m x",
+        "f=/dev/stdin; source $f <<< x && git commit -m x",
+        "source ${f:-/dev/stdin} <<< x && git commit -m x",
+        'source "/de""v/stdin" <<< x && git commit -m x',
+        "source ../../../dev/stdin <<< x && git commit -m x",
+        "case a in a) source <(cmd);; esac && git commit -m x",
+        "f=/dev; source $f/stdin <<< x && git commit -m x",
+        "printf -v f '%s/stdin' /dev; source $f <<< x && git commit -m x",
+    ],
+)
+def test_sourcing_generated_text_counts_as_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'source "$HOME/genesis/.venv/bin/activate" && git commit -m x',
+        "source ~/genesis/.venv/bin/activate && git commit -m x",
+        'source "${HOME}/x/activate" && git commit -m x',
+        'source "$VIRTUAL_ENV/bin/activate" && git commit -m x',
+        "source $'/abs/activate' && git commit -m x",
+        'source f "$1" && git commit -m x',
+        'source "dir (copy)/activate" && git commit -m x',
+        "source .venv/bin/activate 2>$LOG && git commit -m x",
+        'source .venv/bin/activate && git commit -m "$(printf wip)"',
+        "source .venv/bin/activate; echo $PATH; git commit -m x",
+        # A literal redirect target is not a word, so it does not mark the command.
+        'source "$HOME/genesis/.venv/bin/activate" 2>/dev/null && git commit -m x',
+        'for f in a b; do source "$f"; done && git commit -m x',
+    ],
+)
+def test_sourcing_a_named_file_is_not_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    ("piece", "expected"),
+    [
+        ("source  (cmd) \\", True),
+        ("source $(cmd) \\", True),
+        ("source .venv/bin/activate \\", False),
+    ],
+)
+def test_an_unreadable_source_piece_counts_any_substitution(piece: str, expected: bool) -> None:
+    """A piece ending in a line continuation is unreadable to the parser; there a
+    `source` beside a substitution or a process substitution's `(` counts."""
+    import review_enforcement_commit as gate
+
+    assert shell_parse.analyze_checked(piece)[1] is not None  # the blind branch
+    assert gate._sets_repo_env_for_commit(piece) is expected
+
+
+def test_sourcing_a_named_file_still_cannot_commit_onto_main(repo: Path, home: Path) -> None:
+    """CONTROL: the allowed spelling keeps Rule 1's direct-to-main block."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook('source "$HOME/genesis/.venv/bin/activate" && git commit -m x', repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "Direct commits to main" in res.stderr
+
+
 # ─── Rule 1 on a repository that is not Genesis's (#2500, spec A-2) ──────────
 #
 # `repo_scope` classifies the commit's repository from its remotes and the
