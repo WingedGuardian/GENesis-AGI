@@ -1,1 +1,1 @@
-- Fixed the Ripwire test-selection examples to pass file paths as a string and refreshed the tool and CLI inventory for Ripwire 0.7.2.
+- Fixed Ripwire file arguments, refreshed its 0.7.2 inventory and switched the Python interface recipe to class references when looking for explicit subclasses.

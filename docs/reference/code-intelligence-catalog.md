@@ -70,15 +70,15 @@ Trace inbound CBM edges for a verified snapshot and check the source.
 
 ### Where is this Python interface implemented?
 
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__serena__find_implementations` if deferred.
+When permitted and exposed in Claude, discover with `ToolSearch select:mcp__serena__find_referencing_symbols` if deferred.
 
 ```json
-{"relative_path": "src/example/interfaces.py", "name_path": "Reader/read"}
+{"relative_path": "src/example/interfaces.py", "name_path": "Reader"}
 ```
 
-Substitute the actual definition location and verify registration and inheritance.
+Use the interface class and its definition file. Inspect references for explicit subclasses and confirm overrides in source. The tested Python server rejected textDocument/implementation even though Serena advertised find_implementations.
 
-Inspect local implementations or use Ripwire lego.
+Search for the method and registrations locally. Structural implementations can omit the interface name.
 
 ### What diagnostics exist for this Python file?
 
@@ -377,7 +377,7 @@ Genesis uses Serena for Python. Require the correct physical checkout. Source po
 | `delete_memory` | Delete a project memory | Writes project state | `memory_name` |
 | `edit_memory` | Edit a project memory | Writes project state | `allow_multiple_occurrences`, `memory_name`, `mode`, `needle`, `repl` |
 | `find_declaration` | Resolve a declaration from its source usage | Read or analysis | `containing_symbol_name_path`, `include_body`, `include_info`, `regex`, `relative_path` |
-| `find_implementations` | Find implementations or overrides | Read or analysis | `exclude_kinds`, `include_info`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
+| `find_implementations` | Find implementations or overrides when the language server supports textDocument/implementation | Read or analysis | `exclude_kinds`, `include_info`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
 | `find_referencing_symbols` | Find Python references to a definition | Read or analysis | `exclude_kinds`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
 | `find_symbol` | Find a qualified definition and optionally read its body | Read or analysis | `depth`, `exclude_kinds`, `include_body`, `include_info`, `include_kinds`, `max_answer_chars`, `max_matches`, `name_path_pattern`, `relative_path`, `substring_matching` |
 | `get_diagnostics_for_file` | Read language-server diagnostics | Read or analysis | `end_line`, `max_answer_chars`, `min_severity`, `relative_path`, `start_line` |

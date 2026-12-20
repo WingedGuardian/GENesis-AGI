@@ -126,7 +126,7 @@
         "find_symbol": ["Find a qualified definition and optionally read its body", "Read or analysis"],
         "find_declaration": ["Resolve a declaration from its source usage", "Read or analysis"],
         "find_referencing_symbols": ["Find Python references to a definition", "Read or analysis"],
-        "find_implementations": ["Find implementations or overrides", "Read or analysis"],
+        "find_implementations": ["Find implementations or overrides when the language server supports textDocument/implementation", "Read or analysis"],
         "get_diagnostics_for_file": ["Read language-server diagnostics", "Read or analysis"],
         "search_for_pattern": ["Search project text with a pattern", "Read or analysis"],
         "replace_content": ["Replace text within a file", "Edits source"],
@@ -323,13 +323,13 @@
       "id": "implementation",
       "question": "Where is this Python interface implemented?",
       "provider": "serena",
-      "operation": "find_implementations",
+      "operation": "find_referencing_symbols",
       "args": {
         "relative_path": "src/example/interfaces.py",
-        "name_path": "Reader/read"
+        "name_path": "Reader"
       },
-      "verify": "Substitute the actual definition location and verify registration and inheritance.",
-      "fallback": "Inspect local implementations or use Ripwire lego."
+      "verify": "Use the interface class and its definition file. Inspect references for explicit subclasses and confirm overrides in source. The tested Python server rejected textDocument/implementation even though Serena advertised find_implementations.",
+      "fallback": "Search for the method and registrations locally. Structural implementations can omit the interface name."
     },
     {
       "id": "diagnostics",
