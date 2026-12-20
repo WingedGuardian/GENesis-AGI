@@ -136,6 +136,29 @@ def test_abstains(tmp_path, command):
     assert not invoke(tmp_path, prompt="Write a short memo")
 
 
+@pytest.mark.parametrize("tool", ["rg", "grep", "Grep"])
+@pytest.mark.parametrize(
+    ("path", "eligible"),
+    [
+        ("", True),
+        ("src/", True),
+        ("src/package.v2/", True),
+        ("src/sample.py", True),
+        ("src/sample.pyi", True),
+        ("src/sample.js", False),
+        ("src/sample.rs", False),
+        ("src/sample.py.txt", False),
+    ],
+)
+def test_reference_advice_agrees_on_target_path(tmp_path, tool, path, eligible):
+    if tool == "Grep":
+        name, tool_input = "Grep", {"pattern": "some_symbol", "path": path}
+    else:
+        name, tool_input = "Bash", {"command": f"{tool} -n 'some_symbol' {path}".strip()}
+    hint = invoke(tmp_path, "PreToolUse", tool_name=name, tool_input=tool_input)
+    assert ("select:mcp__serena__find_referencing_symbols" in hint) == eligible
+
+
 def test_pilot_commands_and_subagent_roles(tmp_path):
     settings = json.loads((ROOT / ".claude/code-intelligence-pilot.json").read_text())
     assert settings["env"] == {"GENESIS_CODE_INTEL_PILOT": "1"}
