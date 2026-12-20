@@ -627,66 +627,26 @@ The `/integrate-module` skill handles onboarding: discovery, connection mapping,
 The diagram shows selected packages from [`src/genesis/`](src/genesis/) and where the FalkorDB graph store fits.
 
 ```mermaid
-graph LR
-    subgraph "Cognitive"
-        ego["ego"]
-        awareness
-        reflection
-        perception
-        learning
-        calibration
-        deliberation
-    end
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    rankSpacing: 24
+    padding: 8
+---
+flowchart TB
+    cognitive["<b>Cognitive</b><br/>ego · perception · learning<br/>awareness · reflection<br/>calibration · deliberation"]
+    memory["<b>Memory</b><br/>memory · knowledge · db<br/>qdrant<br/>FalkorDB graph"]
+    intelligence["<b>Intelligence</b><br/>routing · resilience<br/>providers<br/>cc (Claude Code)"]
+    autonomy["<b>Autonomy</b><br/>autonomy (task executor)<br/>sentinel · guardian<br/>skills · security"]
+    communication["<b>Communication</b><br/>outreach · channels<br/>content · inbox<br/>mail"]
+    operations["<b>Operations</b><br/>surplus · modules · pipeline<br/>browser · research<br/>session_awareness"]
+    infrastructure["<b>Infrastructure</b><br/>dashboard · observability<br/>recon · identity · mcp<br/>eval · ledger"]
 
-    subgraph "Memory"
-        memory
-        knowledge
-        db
-        qdrant
-        falkordb_store["FalkorDB graph"]
-    end
-
-    subgraph "Intelligence"
-        routing
-        resilience
-        providers
-        cc["cc (Claude Code)"]
-    end
-
-    subgraph "Autonomy"
-        autonomy["autonomy (task executor)"]
-        sentinel
-        guardian
-        skills
-        security
-    end
-
-    subgraph "Communication"
-        outreach
-        channels
-        content
-        inbox
-        mail
-    end
-
-    subgraph "Operations"
-        surplus
-        modules
-        pipeline
-        browser
-        research
-        session_awareness
-    end
-
-    subgraph "Infrastructure"
-        dashboard
-        observability
-        recon
-        identity
-        mcp
-        eval
-        ledger
-    end
+    %% Invisible links keep the cards aligned in rows.
+    cognitive & memory ~~~ intelligence & autonomy
+    intelligence & autonomy ~~~ communication & operations
+    communication & operations ~~~ infrastructure
 ```
 
 ---
