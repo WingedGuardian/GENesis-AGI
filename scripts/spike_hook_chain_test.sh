@@ -13,6 +13,13 @@
 set -u
 set -o pipefail
 
+# Resolve the operator's home for the temporary test directory.
+if [ -z "${HOME:-}" ]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)" || HOME=""
+    [ -n "$HOME" ] || { echo "ERROR: HOME is unset and could not be resolved from passwd." >&2; exit 1; }
+    export HOME
+fi
+
 PASS=0
 FAIL=0
 FAIL_DETAILS=()
