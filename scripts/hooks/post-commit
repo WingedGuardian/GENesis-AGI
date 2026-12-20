@@ -7,7 +7,7 @@
 # Opt-out: use `fix(local):` scope to skip the offer.
 #
 # Failure semantics: fail-open. Any error inside this hook must NEVER block
-# the user's commit flow. All output goes to a log file, not stderr.
+# the user's commit flow. Contribution output goes to a log file.
 
 set -u  # catch unset vars; deliberately NOT -e so errors don't block commits
 
@@ -20,6 +20,13 @@ _log() {
     mkdir -p "$GENESIS_HOME" 2>/dev/null || return 0
     printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
+
+# Git calls this after success from the worktree root. Use the installed
+# helper even when the committed branch has an older checkout of the code.
+SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+if ! timeout --kill-after=1s 5s python3 -I "$SCRIPT_DIR/review_marker_storage.py" 2>/dev/null; then
+    printf '%s\n' '[genesis post-commit] Warning: could not retire the worktree review marker. Check hook sync and marker permissions before the next reviewed commit.' >&2
+fi
 
 # Read the commit that just landed. --no-color avoids ANSI pollution.
 COMMIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo "")
@@ -185,7 +192,6 @@ fi
 
 # Fire-and-forget audit: write a bugfix_committed observation to the DB.
 # Uses a Python helper because sqlite from bash is annoying and we want UUIDs.
-SCRIPT_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
 AUDIT_HELPER="$SCRIPT_DIR/emit_bugfix_audit.py"
 
 if [[ -f "$AUDIT_HELPER" ]]; then

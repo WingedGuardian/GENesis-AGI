@@ -1,0 +1,240 @@
+"""Exercise review retirement through Git and the managed hook installer."""
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def installed_repo(tmp_path, request):
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "GENESIS_HOME": str(tmp_path / "genesis-state"),
+        "PATH": os.defpath,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        "GIT_AUTHOR_DATE": "2025-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2025-01-01T00:00:00Z",
+    }
+    for name in (
+        "scripts/hooks/post-commit",
+        "scripts/hooks/sync-hooks.sh",
+        "scripts/hooks/review_marker_storage.py",
+        "scripts/review_state.py",
+        "scripts/review_deadline.py",
+        ".genesis-hook-versions",
+    ):
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, target)
+    evidence = tmp_path / "evidence.txt"
+    evidence.write_text("Scope Check: CLEAN\n" + "fixture.py:1 reviewed fixture.\n" * 20)
+    git_dir = ("--separate-git-dir", str(tmp_path / "metadata")) if getattr(request, "param", False) else ()
+    git(repo, env, "init", "-qb", "fixture", *git_dir)
+    git(repo, env, "commit", "--allow-empty", "-qm", "fixture base")
+    return repo, env, evidence
+
+
+def run(repo, env, *argv, check=True):
+    return subprocess.run(
+        argv, cwd=repo, env=env, timeout=15, text=True, capture_output=True, check=check,
+    )
+
+
+def git(repo, env, *args, check=True):
+    return run(repo, env, "git", *args, check=check)
+
+
+def sync(repo, env, *, check=True):
+    return run(repo, env, "bash", str(repo / "scripts/hooks/sync-hooks.sh"), check=check)
+
+
+def mark(repo, home_repo, env, evidence):
+    state = str(home_repo / "scripts/review_state.py")
+    run(repo, env, sys.executable, state, "mark", "--agent-output", str(evidence))
+    key = Path(run(repo, env, sys.executable, state, "evidence-path").stdout.strip()).stem
+    return Path(env["HOME"]) / ".genesis/review_markers" / (key + ".json")
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["worktree-only", "legacy-fallback"])
+def test_installed_hook_retires_review_after_same_object_amend(installed_repo, tmp_path, legacy):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    linked = tmp_path / "linked when committing"
+    git(repo, env, "worktree", "add", "-qb", "linked", str(linked))
+    (linked / "fixture.py").write_text("VALUE = 1\n")
+    git(linked, env, "add", "fixture.py")
+    primary = mark(repo, repo, env, evidence)
+    selected = mark(linked, repo, env, evidence)
+    assert selected != primary
+    primary_bytes = primary.read_bytes()
+    global_marker = Path(env["HOME"]) / ".genesis/review_state.json"
+    if legacy:
+        global_marker.write_bytes(selected.read_bytes())
+    global_bytes = global_marker.read_bytes() if legacy else None
+    head = git(linked, env, "rev-parse", "HEAD").stdout
+    result = git(linked, env, "commit", "--amend", "--only", "--allow-empty", "--no-edit", "-q")
+    assert "review marker" not in result.stderr
+    assert git(linked, env, "rev-parse", "HEAD").stdout == head
+    assert primary.read_bytes() == primary_bytes
+    assert not (Path(env["GENESIS_HOME"]) / "review_markers").exists()
+
+    if legacy:
+        assert json.loads(selected.read_text()) == {}
+        assert global_marker.read_bytes() == global_bytes
+        status = run(linked, env, sys.executable, str(repo / "scripts/review_state.py"), "status")
+        assert "has_changes: True" in status.stdout
+        assert "review_current: False" in status.stdout
+        assert json.loads(mark(linked, repo, env, evidence).read_text())["diff_hash"]
+    else:
+        assert not selected.exists()
+        assert not global_marker.exists()
+
+
+def test_rejected_commit_preserves_marker_and_cleanup_failure_is_visible(installed_repo):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    marker = mark(repo, repo, env, evidence)
+    prior = marker.read_bytes()
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    result = git(repo, env, "commit", "--allow-empty", "-qm", "fixture rejection", check=False)
+    assert result.returncode != 0
+    assert marker.read_bytes() == prior
+    hook.unlink()
+
+    # A directory at the marker path makes unlink fail even if pytest runs as root.
+    marker.unlink()
+    marker.mkdir()
+    result = git(repo, env, "commit", "--allow-empty", "-qm", "fix: fixture cleanup failure")
+    assert "could not retire the worktree review marker" in result.stderr
+    assert marker.is_dir()
+    assert list((Path(env["GENESIS_HOME"]) / "pending-offers").glob("*.json"))
+
+
+def test_custom_hook_survives_sync_and_can_forward_to_managed_hook(installed_repo, tmp_path):
+    repo, env, evidence = installed_repo
+    custom = tmp_path / "custom hooks"
+    custom.mkdir()
+    post = custom / "post-commit"
+    post.write_text("#!/bin/sh\nexit 0\n")
+    post.chmod(0o700)
+    git(repo, env, "config", "core.hooksPath", str(custom))
+    sync(repo, env)
+    assert post.read_text() == "#!/bin/sh\nexit 0\n"
+    marker = mark(repo, repo, env, evidence)
+    git(repo, env, "commit", "--allow-empty", "-qm", "fixture custom without forwarding")
+    assert marker.is_file()
+    managed = shlex.quote(str(repo / ".git/hooks/post-commit"))
+    forward = f"#!/bin/sh\nexec {managed}\n"
+    post.write_text(forward)
+    sync(repo, env)
+    assert post.read_text() == forward
+    git(repo, env, "commit", "--allow-empty", "-qm", "fixture custom forwards")
+    assert not marker.exists()
+
+
+def test_sync_upgrades_a_known_post_commit_and_leaves_an_edited_hook(installed_repo):
+    repo, env, evidence = installed_repo
+    hook = repo / ".git/hooks/post-commit"
+    version_file = repo / ".genesis-hook-versions"
+    known_prior = b"#!/bin/sh\n# fixture known prior\nexit 0\n"
+    hook.write_bytes(known_prior)
+    hook.chmod(0o700)
+    with version_file.open("a") as versions:
+        versions.write(f"post-commit:{hashlib.sha256(known_prior).hexdigest()}\n")
+
+    assert "updated: post-commit" in sync(repo, env).stdout
+    assert hook.read_bytes() == (repo / "scripts/hooks/post-commit").read_bytes()
+    assert sync(repo, env).stdout == ""
+    marker = mark(repo, repo, env, evidence)
+    git(repo, env, "commit", "--allow-empty", "-qm", "fixture upgraded hook")
+    assert not marker.exists()
+
+    edited = b"#!/bin/sh\n# fixture local hook\nexit 0\n"
+    hook.write_bytes(edited)
+    assert sync(repo, env, check=False).returncode == 2
+    assert hook.read_bytes() == edited
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can unlink in a read-only directory")
+def test_no_write_permission_reports_a_surviving_review(installed_repo):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    marker = mark(repo, repo, env, evidence)
+    prior = marker.read_bytes()
+    marker.parent.chmod(0o500)
+    try:
+        result = git(repo, env, "commit", "--allow-empty", "-qm", "fixture read-only marker store")
+    finally:
+        marker.parent.chmod(0o700)
+    assert "could not retire the worktree review marker" in result.stderr
+    assert marker.read_bytes() == prior
+
+
+@pytest.mark.parametrize("installed_repo", [True], indirect=True)
+def test_installed_helper_runs_in_linked_worktree_with_separate_metadata(installed_repo, tmp_path):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    linked = tmp_path / "linked"
+    git(repo, env, "worktree", "add", "-qb", "linked", str(linked))
+    assert not (linked / "scripts/hooks/review_marker_storage.py").exists()
+    marker = mark(linked, repo, env, evidence)
+    git(linked, env, "commit", "--allow-empty", "-qm", "fixture separate metadata")
+    assert not marker.exists()
+
+
+def test_sync_restores_a_missing_helper_after_a_commit_warning(installed_repo):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    installed_helper = repo / ".git/hooks/review_marker_storage.py"
+    installed_helper.unlink()
+    marker = mark(repo, repo, env, evidence)
+    result = git(repo, env, "commit", "--allow-empty", "-qm", "fixture helper missing")
+    assert "could not retire the worktree review marker" in result.stderr
+    assert marker.is_file()
+    sync(repo, env)
+    assert installed_helper.read_bytes() == (repo / "scripts/hooks/review_marker_storage.py").read_bytes()
+    git(repo, env, "commit", "--allow-empty", "-qm", "fixture helper restored")
+    assert not marker.exists()
+
+
+def test_ambiguous_legacy_key_never_retires_another_worktrees_marker(installed_repo, tmp_path):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    normal = tmp_path / "linked"
+    trailing_space = tmp_path / "linked "
+    git(repo, env, "worktree", "add", "-qb", "normal", str(normal))
+    git(repo, env, "worktree", "add", "-qb", "trailing-space", str(trailing_space))
+    marker = mark(normal, repo, env, evidence)
+    original = marker.read_bytes()
+    result = git(trailing_space, env, "commit", "--allow-empty", "-qm", "fixture path with trailing space")
+    assert "could not retire the worktree review marker" in result.stderr
+    assert marker.read_bytes() == original
+
+
+def test_sync_inventory_accepts_the_regular_installed_helper(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from deploy_candidates_gate import sync_hook_names
+
+    inventory = (ROOT / "scripts/hooks/sync-hooks.sh").read_text()
+    assert "review_marker_storage.py" in sync_hook_names(inventory)
+    assert (ROOT / "scripts/hooks/review_marker_storage.py").is_file()
+    assert not (ROOT / "scripts/hooks/review_marker_storage.py").is_symlink()

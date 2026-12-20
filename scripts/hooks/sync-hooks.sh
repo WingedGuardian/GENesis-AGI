@@ -103,6 +103,7 @@ HOOKS_TO_SYNC=(
 HELPERS_TO_SYNC=(
     "emit_bugfix_audit.py"
     "db_admission_check.py"
+    "review_marker_storage.py"
 )
 
 MODIFIED_FOUND=0

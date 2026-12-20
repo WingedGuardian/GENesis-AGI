@@ -102,6 +102,23 @@ arbitrary Python programs, binaries or scripts that perform actions internally,
 arbitrary MCP calls, or later `write_stdin` input. Deliberate hook disabling is
 also outside its protection claim. It is not a universal enforcement boundary.
 
+## Git-side review marker cleanup
+
+The managed Git post-commit hook retires the committed worktree's local
+review marker after Git reports success, including a same-object amend.
+Rejected commits leave the marker in place. When a legacy global marker
+may exist, the hook leaves an empty worktree marker so the legacy reader
+cannot fall back to the global one. The next review replaces the empty
+marker.
+
+Hook sync installs the cleanup helper next to the managed hook and
+preserves user-modified hooks. With a custom Git hook path, cleanup runs
+only if Git executes the managed hook or the selected custom hook forwards
+to it. The helper requires Git to confirm the worktree root. A cleanup
+warning means Git finished the commit but marker
+retirement could not be confirmed. Check hook sync and the review marker
+directory under the user's home before relying on the next review check.
+
 ## Handoff
 
 A block is one of two kinds, and its message says which.
