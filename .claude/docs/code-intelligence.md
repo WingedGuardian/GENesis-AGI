@@ -165,3 +165,23 @@ read-saturated the container. Queue a marker instead and let the idle runner do 
 
 For deep GitNexus reference (Cypher syntax, edge types, MCP resources,
 graph schema): `.claude/docs/code-intelligence-guide.md`
+
+See the [versioned capability catalog](../../docs/reference/code-intelligence-catalog.md)
+for exact operation names, task recipes, client exposure and source-scope
+checks. The catalog records the observed profile for each provider. A configured
+server and an operation exposed to the current agent are separate checks.
+
+After changing `config/code_intelligence_catalog.json`, run
+`python3 scripts/render_code_intelligence_catalog.py` and use `--check` to
+verify the checked-in reference. For a provider inventory comparison, collect
+all pages of `tools/list` and map each operation name to its
+`inputSchema.properties` keys. Save those maps keyed by the observed surface
+name, then run `python3 scripts/render_code_intelligence_catalog.py --compare capture.json`.
+For example, a capture of one surface has this shape:
+
+```json
+{"ripwire/full": {"analyze": ["legend", "path", "paths"]}}
+```
+
+That example contains one operation. A complete capture for a selected surface
+is needed to distinguish removed operations from omissions in collection.
