@@ -13,17 +13,18 @@ trees to pick the right one.
 | `reference_store` | Credentials, URLs, IPs, identifiers (never payment card numbers: refused) | Reference ledger | "API key for service X" |
 | `procedure_store` | Reusable multi-step workflows with confidence | Procedural memory | "Deploy pattern: steps 1-5" |
 | `follow_up_create` | Work whose useful public description necessarily causes disclosure harm | Private follow-up ledger | "Acceptance requires a protected identity" |
-| `file_tracker_issue.py` | Actionable work with a safely writable public description, including install-local work | Public GitHub tracker | "Adapter for provider X is hardcoded" |
+| `file_tracker_issue.py` | Actionable work that meets the filing bar and can be safely described publicly, including install-local work | Public GitHub tracker | "Adapter for provider X is hardcoded" |
 | `open_question_raise` | A genuine OWNER FORK that blocks or shapes work — not work itself | Local open-questions store (never GitHub) | "Bind the API to loopback or the tailnet?" |
 | `board_promote` | A private ledger row / follow-up should become PUBLIC board work | Held for owner approval, then a public issue on the work board | "Promote follow-up 1a2b3c4d as a card" |
 
 **Quick rule:** If it's about the user → `memory_store`. If it's a finding
 during work → `observation_write`. If it's an external source to learn
 from → `knowledge_ingest`. If it's a credential or URL → `reference_store`.
-If it's a repeatable process → `procedure_store`. Actionable deferred work → a
-**public GitHub issue** whenever a useful description can be safely written.
-Use a private follow-up only for unavoidable disclosure harm; a public task may
-keep supporting evidence private. Nonactionable ideas may be tabled.
+If it's a repeatable process → `procedure_store`. Actionable deferred work that
+meets the filing bar → a **public GitHub issue** when it can be safely described.
+Use a private follow-up when public disclosure would cause unavoidable harm.
+Table below-bar findings and nonactionable ideas. A public task may keep its
+supporting evidence private.
 
 
 
