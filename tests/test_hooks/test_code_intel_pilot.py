@@ -295,3 +295,61 @@ def test_truncated_pilot_state_recovers(tmp_path):
     state.write_text('{"counts":')
     assert invoke(tmp_path, prompt="Who calls do_work?")
     assert json.loads(state.read_text())["counts"]["suggested.references"] == 1
+
+
+@pytest.mark.parametrize(
+    ("deployed", "python_kind", "expected_reminder"),
+    [
+        (False, "file", True),
+        (True, "missing", True),
+        (True, "directory", True),
+        (True, "file", False),
+    ],
+)
+def test_linked_pilot_keeps_reminder_until_canonical_launcher_can_run(
+    tmp_path, deployed, python_kind, expected_reminder
+):
+    main = tmp_path / "main"
+    main.mkdir()
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    (main / "fixture").touch()
+    subprocess.run(["git", "-C", str(main), "add", "fixture"], check=True)
+    subprocess.run(
+        ["git", "-C", str(main), "-c", "user.name=fixture",
+         "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
+        check=True,
+    )
+    linked = tmp_path / "linked"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(linked)],
+                   check=True)
+    for root in (main, linked):
+        hooks = root / ".claude/hooks"
+        hooks.mkdir(parents=True)
+        shutil.copy(ROOT / ".claude/hooks/genesis-hook", hooks)
+        python_hooks = root / "scripts/hooks"
+        python_hooks.mkdir(parents=True)
+        if root == linked or deployed:
+            (python_hooks / "code_intel_pilot.py").write_text("raise SystemExit(52)\n")
+    if python_kind != "missing":
+        python = main / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        if python_kind == "directory":
+            python.mkdir()
+        else:
+            python.symlink_to(sys.executable)
+    gate = linked / ".claude/hooks/cbm-discovery-gate.sh"
+    shutil.copy(ROOT / ".claude/hooks/cbm-discovery-gate.sh", gate)
+    env = dict(os.environ, HOME=str(tmp_path), GENESIS_CODE_INTEL_PILOT="1",
+               GENESIS_CC_SESSION="", GENESIS_BUILDER_KEY="", GENESIS_HOOK_DEV_LOCAL="")
+    payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": "app.py"}})
+    result = subprocess.run(["bash", str(gate)], cwd=linked, env=env, input=payload,
+                            capture_output=True, text=True, check=True, timeout=5)
+    assert bool(result.stdout) == expected_reminder
+    assert not result.stderr
+    if deployed and python_kind == "file":
+        # The readiness branch must leave normal execution untouched. If it ran
+        # the hook itself, the fixture's nonzero exit would keep the reminder.
+        ordinary = subprocess.run([str(gate.with_name("genesis-hook")),
+                                   "hooks/code_intel_pilot.py"], cwd=linked, env=env,
+                                  capture_output=True, timeout=5)
+        assert ordinary.returncode == 52
