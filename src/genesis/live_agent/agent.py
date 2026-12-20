@@ -281,6 +281,9 @@ class LiveAgent:
             setting_sources=None,  # every source, exactly as a terminal loads
             cwd=str(self._cwd),
             permission_mode="default",
+            # No fork subagents: background notifications can drive a turn with
+            # nobody present (owner ruling 2026-12-16; genesis.cc.invoker.FORK_DENY).
+            disallowed_tools=["Agent(fork)"],
             can_use_tool=self._permission,
             include_partial_messages=True,
             resume=resume,
