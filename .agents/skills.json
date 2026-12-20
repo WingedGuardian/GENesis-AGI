@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {
+      "path": ".claude/skills",
+      "exclude": ["revive-pr", "validating-merges"]
+    },
+    {
+      "path": ".claude/skills/gitnexus"
+    }
+  ]
+}
