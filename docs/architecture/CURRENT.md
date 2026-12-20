@@ -2257,7 +2257,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: 4a48c6138 2026-12-16
+verified: db68d6165 2026-12-19
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
