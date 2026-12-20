@@ -56,6 +56,7 @@ gate-surface:
           - 'scripts/review_invalidate_on_commit.py'
           - 'scripts/review_scope.py'
           - 'scripts/review_state.py'
+          - 'scripts/review_commit_epoch.py'
           - 'scripts/review_deadline.py'
           - 'scripts/structured_answer_capture.py'
           - 'scripts/surface_handoffs.py'
