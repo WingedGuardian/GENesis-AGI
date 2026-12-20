@@ -70,15 +70,15 @@ Trace inbound CBM edges for a verified snapshot and check the source.
 
 ### Where is this Python interface implemented?
 
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__serena__find_implementations` if deferred.
+When permitted and exposed in Claude, discover with `ToolSearch select:mcp__serena__find_referencing_symbols` if deferred.
 
 ```json
-{"relative_path": "src/example/interfaces.py", "name_path": "Reader/read"}
+{"relative_path": "src/example/interfaces.py", "name_path": "Reader"}
 ```
 
-Substitute the actual definition location and verify registration and inheritance.
+Use the interface class and its definition file. Inspect references for explicit subclasses and confirm overrides in source. The tested Python server rejected textDocument/implementation even though Serena advertised find_implementations.
 
-Inspect local implementations or use Ripwire lego.
+Search for the method and registrations locally. Structural implementations can omit the interface name.
 
 ### What diagnostics exist for this Python file?
 
@@ -217,10 +217,10 @@ Use Git diff and scoped Ripwire impact.
 When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__situational_awareness` if deferred.
 
 ```json
-{"path": ".", "files": ["scripts/codebase_managed.py"]}
+{"path": ".", "files": "scripts/codebase_managed.py"}
 ```
 
-Supply the actual diff or changed-file list. Verify dynamic fixture loading and test coverage.
+Pass multiple paths as a comma-separated string. Supply the actual diff or changed-file list. Verify dynamic fixture loading and test coverage.
 
 Use local test discovery and required verification commands.
 
@@ -229,10 +229,10 @@ Use local test discovery and required verification commands.
 When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__affected` if deferred.
 
 ```json
-{"path": ".", "files": ["scripts/codebase_managed.py"]}
+{"path": ".", "files": "scripts/codebase_managed.py"}
 ```
 
-Check the test paths and runner. Review omissions from dynamic loading.
+Pass multiple paths as a comma-separated string. Check the test paths and runner. Review omissions from dynamic loading.
 
 Search local tests and run a focused selection.
 
@@ -303,7 +303,7 @@ Inspect candidate refs using Git and local source.
 - Use Genesis `codebase_navigate` for progressive package discovery. Run the actual tests, linters or profilers to verify tool leads.
 - Use Token Optimizer to assess context cost and redundant delivery.
 
-## Ripwire 0.6.10
+## Ripwire 0.7.2
 
 Native stdio capture against a scratch directory. The installed Claude registration requests the full profile. Confirm foreground and subagent exposure in each client.
 Choose the smallest relevant scope. Check memory-stop and unresolved-edge warnings. The no-edit profile includes quality_baseline. Review every child operation before using batch.
@@ -323,7 +323,7 @@ Choose the smallest relevant scope. Check memory-stop and unresolved-edge warnin
 | `find_referencing_symbols` | Find modeled callers of a definition | Read or analysis | `limit`, `offset`, `path`, `paths`, `symbol` |
 | `find_symbol` | Find a definition and nearby call edges | Read or analysis | `limit`, `offset`, `path`, `paths`, `symbol` |
 | `flags` | Inspect conditionally activated code | Read or analysis | `kind`, `legend`, `limit`, `offset`, `path`, `paths`, `symbol` |
-| `for` | Retrieve code relevant to a task or exact symbol | Read or analysis | `budget_tokens`, `limit`, `no_route`, `offset`, `path`, `paths`, `sections`, `task` |
+| `for` | Retrieve code relevant to a task or exact symbol | Read or analysis | `budget_tokens`, `limit`, `no_route`, `no_verb_route`, `offset`, `path`, `paths`, `rows`, `sections`, `task` |
 | `from_trace` | Map an observed stack trace to code | Read or analysis | `budget_tokens`, `legend`, `path`, `paths`, `trace` |
 | `grep` | Find text with the enclosing symbol | Read or analysis | `in`, `limit`, `offset`, `path`, `paths`, `pattern` |
 | `impact` | Find transitive impact in the scoped graph | Read or analysis | `legend`, `limit`, `offset`, `path`, `paths`, `symbol` |
@@ -365,7 +365,7 @@ No verified observation for this surface.
 
 - Use `ripwire <directory> --help` for forms or `--help=all` for the complete installed help.
 - CLI-only families include architecture rules, lint, hotspots, clones, dead-code leads, test seams, branch reconciliation, profiles, cache administration and exports.
-- `--abi`, `--ack-only`, `--adaptive`, `--affected`, `--agent`, `--allow-dirty`, `--allow-remote-edits`, `--and`, `--arch`, `--around`, `--at`, `--auto-bodies`, `--batch`, `--biggest-first`, `--cache`, `--callees`, `--callers`, `--clones`, `--cochange`, `--cochange-groups`, `--cochange-recur`, `--color-by`, `--comment-coherence`, `--communities`, `--community`, `--compress`, `--connect`, `--context-ratio`, `--dead-code`, `--defs`, `--deps`, `--detail`, `--dmm`, `--doc-drift`, `--doctor`, `--dry-run`, `--edit-check`, `--edit-payload`, `--edit-plan`, `--edit-target-file`, `--ensemble`, `--eval`, `--eval-mined`, `--eval-retrieval`, `--eval-skills`, `--eval-stray`, `--exclude`, `--exemplar`, `--exercises`, `--expand`, `--export`, `--external-surface`, `--field-affinity`, `--flags`, `--flip`, `--for`, `--force`, `--format`, `--from-trace`, `--graph-query`, `--grep`, `--grep-context`, `--grep-in`, `--grep-scope`, `--handles`, `--handoff`, `--help-task`, `--hotspots`, `--html`, `--impact`, `--in`, `--index-out`, `--insert-after-symbol`, `--insert-before-symbol`, `--json`, `--layout`, `--legend`, `--legend-dict`, `--lego`, `--limit`, `--lint`, `--lint-catalog`, `--lint-ignore`, `--lint-max-per-rule`, `--lint-rules`, `--lint-select`, `--listen`, `--lsp`, `--map-diff`, `--match`, `--max-file-size`, `--max-memory`, `--max-tokens`, `--mcp`, `--mcp-legend`, `--mcp-token`, `--mcp-tools`, `--mentions`, `--merge-scout`, `--mermaid`, `--metrics`, `--naming-calibration`, `--naming-consistency`, `--naming-locals`, `--no-cache`, `--no-doc-mention`, `--no-ignore`, `--no-inventory`, `--no-mention-boost`, `--no-post-check`, `--no-redact`, `--no-route`, `--no-stable`, `--nonlocal-state`, `--not`, `--note-add`, `--notes`, `--order`, `--outline`, `--owners`, `--pack-signatures`, `--pack-task`, `--pack-top-n`, `--partition`, `--path`, `--pattern`, `--pin-census`, `--plan`, `--plan-lanes`, `--plan-lint`, `--pr-context`, `--quality-ack`, `--quality-baseline`, `--quality-delta`, `--quality-kinds`, `--quality-panel`, `--query`, `--rank-by`, `--recall`, `--refetch`, `--replace-symbol-body`, `--report`, `--run-timeout`, `--run-trace`, `--safe-delete`, `--sarif`, `--scan-skill`, `--scan-skills`, `--scip`, `--scope`, `--seams`, `--sections`, `--show-stale`, `--signatures-only`, `--since`, `--situ`, `--skipped`, `--slice`, `--slice-depth`, `--slice-flow`, `--stray-content`, `--test-gate`, `--token-budget`, `--top-k`, `--tree`, `--uses`, `--verify`, `--whereis`, `--whereis-full-text`, `--whereis-listing`, `--with-graph`, `--with-history`, `--with-profile`, `--zoom`
+- `--abi`, `--ack-only`, `--adaptive`, `--affected`, `--agent`, `--allow-dirty`, `--allow-remote-edits`, `--and`, `--answer-grade`, `--arch`, `--around`, `--at`, `--auto-bodies`, `--batch`, `--biggest-first`, `--bodies`, `--cache`, `--callees`, `--callers`, `--clones`, `--cochange`, `--cochange-groups`, `--cochange-recur`, `--color-by`, `--comment-coherence`, `--communities`, `--community`, `--compress`, `--connect`, `--context-ratio`, `--dead-code`, `--deadline-ms`, `--def-sigs`, `--defs`, `--deps`, `--detail`, `--dmm`, `--doc-drift`, `--doctor`, `--dry-run`, `--dump-graph`, `--edit-check`, `--edit-payload`, `--edit-plan`, `--edit-target-file`, `--ensemble`, `--eval`, `--eval-mined`, `--eval-retrieval`, `--eval-skills`, `--eval-stray`, `--exclude`, `--exemplar`, `--exercises`, `--expand`, `--exploratory-stop`, `--export`, `--external-surface`, `--field-affinity`, `--flags`, `--flip`, `--for`, `--force`, `--format`, `--from-trace`, `--graph-query`, `--grep`, `--grep-context`, `--grep-in`, `--grep-scope`, `--handles`, `--handoff`, `--help-task`, `--hotspots`, `--html`, `--impact`, `--in`, `--include-bots`, `--index-out`, `--insert-after-symbol`, `--insert-before-symbol`, `--json`, `--layout`, `--legend`, `--legend-dict`, `--legend-have`, `--legend-seen`, `--lego`, `--limit`, `--lint`, `--lint-catalog`, `--lint-ignore`, `--lint-max-per-rule`, `--lint-rules`, `--lint-select`, `--listen`, `--lookup-stop`, `--lsp`, `--lsp-langmap`, `--map-diff`, `--match`, `--max-file-size`, `--max-memory`, `--max-tokens`, `--mcp`, `--mcp-legend`, `--mcp-token`, `--mcp-tools`, `--mentions`, `--merge-scout`, `--mermaid`, `--metrics`, `--naming-calibration`, `--naming-consistency`, `--naming-locals`, `--no-cache`, `--no-doc-mention`, `--no-ignore`, `--no-inventory`, `--no-mention-boost`, `--no-post-check`, `--no-redact`, `--no-route`, `--no-stable`, `--no-verb-route`, `--nonlocal-state`, `--not`, `--note-add`, `--notes`, `--order`, `--outline`, `--owners`, `--pack-signatures`, `--pack-task`, `--pack-top-n`, `--page-bytes`, `--partition`, `--path`, `--pattern`, `--pin-census`, `--plan`, `--plan-lanes`, `--plan-lint`, `--pr-context`, `--qsubject`, `--quality-ack`, `--quality-baseline`, `--quality-delta`, `--quality-kinds`, `--quality-off`, `--quality-panel`, `--query`, `--rank-by`, `--recall`, `--refetch`, `--replace-symbol-body`, `--report`, `--rows`, `--run-timeout`, `--run-trace`, `--safe-delete`, `--sarif`, `--scan-skill`, `--scan-skills`, `--scip`, `--scope`, `--seams`, `--sections`, `--show-stale`, `--signatures-only`, `--since`, `--situ`, `--skeleton`, `--skipped`, `--slice`, `--slice-depth`, `--slice-flow`, `--stray-content`, `--test-gate`, `--token-budget`, `--top-k`, `--tree`, `--uses`, `--verify`, `--whereis`, `--whereis-full-text`, `--whereis-listing`, `--with-graph`, `--with-history`, `--with-profile`, `--zoom`
 
 ## Serena 2.1.0
 
@@ -377,7 +377,7 @@ Genesis uses Serena for Python. Require the correct physical checkout. Source po
 | `delete_memory` | Delete a project memory | Writes project state | `memory_name` |
 | `edit_memory` | Edit a project memory | Writes project state | `allow_multiple_occurrences`, `memory_name`, `mode`, `needle`, `repl` |
 | `find_declaration` | Resolve a declaration from its source usage | Read or analysis | `containing_symbol_name_path`, `include_body`, `include_info`, `regex`, `relative_path` |
-| `find_implementations` | Find implementations or overrides | Read or analysis | `exclude_kinds`, `include_info`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
+| `find_implementations` | Find implementations or overrides when the language server supports textDocument/implementation | Read or analysis | `exclude_kinds`, `include_info`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
 | `find_referencing_symbols` | Find Python references to a definition | Read or analysis | `exclude_kinds`, `include_kinds`, `max_answer_chars`, `name_path`, `relative_path` |
 | `find_symbol` | Find a qualified definition and optionally read its body | Read or analysis | `depth`, `exclude_kinds`, `include_body`, `include_info`, `include_kinds`, `max_answer_chars`, `max_matches`, `name_path_pattern`, `relative_path`, `substring_matching` |
 | `get_diagnostics_for_file` | Read language-server diagnostics | Read or analysis | `end_line`, `max_answer_chars`, `min_severity`, `relative_path`, `start_line` |
