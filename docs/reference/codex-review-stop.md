@@ -111,11 +111,13 @@ may exist, the hook leaves an empty worktree marker so the legacy reader
 cannot fall back to the global one. The next review replaces the empty
 marker.
 
-Hook sync installs the cleanup helper before publishing the managed hook
-and reports a failed helper install. It preserves user-modified hooks.
-With a custom Git hook path, cleanup runs
-only if Git executes the managed hook or the selected custom hook forwards
-to it. The helper requires Git to confirm the worktree root. Worktrees
+Hook sync installs the cleanup helper before publishing the managed
+post-commit hook. If that helper fails to install, sync preserves any
+installed post-commit, attempts the independent hooks, and reports an
+incomplete install. It preserves user-modified hooks. With a custom Git
+hook path, cleanup runs only if Git executes the managed hook or the
+selected custom hook forwards to it. The helper requires Git to confirm
+the worktree root. Worktrees
 whose names end in whitespace need a fresh review after upgrading because
 their markers now use the exact path. A cleanup warning means Git finished
 the commit, but marker retirement could not be confirmed. Check hook sync,

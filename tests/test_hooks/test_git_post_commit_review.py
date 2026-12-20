@@ -216,17 +216,67 @@ def test_sync_restores_a_missing_helper_after_a_commit_warning(installed_repo):
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("blocked_name", ["review_marker_storage.py", "post-commit"])
-def test_sync_reports_a_blocked_hook_or_helper(installed_repo, blocked_name):
+@pytest.mark.parametrize(
+    "blocked_name", ["review_marker_storage.py", "emit_bugfix_audit.py", "post-commit", "pre-commit"],
+)
+def test_sync_reports_failure_and_installs_independent_hooks(installed_repo, blocked_name):
     repo, env, _evidence = installed_repo
     installed = repo / ".git/hooks"
+    sources = repo / "scripts/hooks"
+    for name in ("emit_bugfix_audit.py", "pre-commit", "pre-push"):
+        shutil.copy2(ROOT / "scripts/hooks" / name, sources / name)
     blocked = installed / blocked_name
     blocked.mkdir()
     result = sync(repo, env, check=False)
     assert result.returncode == 1
     assert blocked_name in result.stderr
-    assert not (installed / "post-commit").is_file()
     assert not list(blocked.iterdir())
+    assert (installed / "post-commit").is_file() == (blocked_name in {"emit_bugfix_audit.py", "pre-commit"})
+    assert (installed / "pre-commit").is_file() == (blocked_name != "pre-commit")
+    assert (installed / "pre-push").read_bytes() == (sources / "pre-push").read_bytes()
+    assert os.access(installed / "pre-push", os.X_OK)
+
+
+@pytest.mark.parametrize("existing_hook", ["fresh-install", "known-prior", "custom-hook"])
+def test_sync_with_missing_post_commit_helper_keeps_independent_hooks(installed_repo, existing_hook):
+    repo, env, _evidence = installed_repo
+    sources = repo / "scripts/hooks"
+    installed = repo / ".git/hooks"
+    post_commit = installed / "post-commit"
+    prior = f"#!/bin/sh\n# fixture {existing_hook}\nexit 0\n".encode()
+    shutil.copy2(ROOT / "scripts/hooks/pre-push", sources / "pre-push")
+    (sources / "review_marker_storage.py").unlink()
+    if existing_hook != "fresh-install":
+        post_commit.write_bytes(prior)
+        post_commit.chmod(0o700)
+    if existing_hook == "known-prior":
+        with (repo / ".genesis-hook-versions").open("a") as versions:
+            versions.write(f"post-commit:{hashlib.sha256(prior).hexdigest()}\n")
+    if existing_hook == "custom-hook":
+        shutil.copy2(ROOT / "scripts/hooks/pre-commit", sources / "pre-commit")
+        (installed / "pre-commit").write_bytes(prior)
+
+    result = sync(repo, env, check=False)
+    assert result.returncode == 1
+    assert "missing helper: review_marker_storage.py" in result.stderr
+    assert (installed / "pre-push").read_bytes() == (sources / "pre-push").read_bytes()
+    assert os.access(installed / "pre-push", os.X_OK)
+    if existing_hook != "fresh-install":
+        assert post_commit.read_bytes() == prior
+    else:
+        assert not post_commit.exists()
+
+    helper = "review_marker_storage.py"
+    shutil.copy2(ROOT / "scripts/hooks" / helper, sources / helper)
+    repaired = sync(repo, env, check=False)
+    assert (installed / helper).read_bytes() == (sources / helper).read_bytes()
+    if existing_hook == "custom-hook":
+        assert repaired.returncode == 2
+        assert post_commit.read_bytes() == prior
+        assert (installed / "pre-commit").read_bytes() == prior
+    else:
+        assert repaired.returncode == 0
+        assert post_commit.read_bytes() == (sources / "post-commit").read_bytes()
 
 
 @pytest.mark.parametrize("suffix", [" ", "\t", "\n", "\r"], ids=["space", "tab", "lf", "cr"])

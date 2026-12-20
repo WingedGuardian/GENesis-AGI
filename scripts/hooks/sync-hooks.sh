@@ -218,26 +218,39 @@ _sync_helper() {
     SYNCED=$((SYNCED + 1))
 }
 
-# Install helpers first so a failed helper install cannot publish a hook
-# that calls an unavailable file.
+# The review marker helper is required only by post-commit. Report errors
+# after attempting the independent hooks, which may include missing guards.
+INSTALL_FAILED=0
+POST_COMMIT_READY=1
 if [[ -f "$HOOKS_SRC/post-commit" && ! -f "$HOOKS_SRC/review_marker_storage.py" ]]; then
     _warn "missing helper: review_marker_storage.py"
-    exit 1
+    INSTALL_FAILED=1
+    POST_COMMIT_READY=0
 fi
 
 for h in "${HELPERS_TO_SYNC[@]}"; do
     if ! _sync_helper "$h"; then
         _warn "could not install helper: $h"
-        exit 1
+        INSTALL_FAILED=1
+        if [[ "$h" == "review_marker_storage.py" ]]; then
+            POST_COMMIT_READY=0
+        fi
     fi
 done
 
 for h in "${HOOKS_TO_SYNC[@]}"; do
-    _sync_one "$h" || exit 1
+    if [[ "$h" == "post-commit" && $POST_COMMIT_READY -eq 0 ]]; then
+        continue
+    fi
+    _sync_one "$h" || INSTALL_FAILED=1
 done
 
 if [[ $SYNCED -gt 0 ]]; then
     _log "synced $SYNCED file(s) to $HOOKS_DST"
+fi
+
+if [[ $INSTALL_FAILED -eq 1 ]]; then
+    exit 1
 fi
 
 if [[ $MODIFIED_FOUND -eq 1 ]]; then
