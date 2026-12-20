@@ -18,6 +18,13 @@ set -u
 
 # ── Parse stdin to determine the target file ───────────────────────────
 INPUT=$(cat)
+# Keep the existing reminder when a subagent's eligibility is unknown.
+if [[ ${GENESIS_CODE_INTEL_PILOT:-} == 1 && ${GENESIS_CC_SESSION:-} != 1 && -z ${GENESIS_BUILDER_KEY:-} ]] &&
+    jq -e '((.agent_id == null) and (.agent_type == null)) or
+           (.agent_type == "Explore" or .agent_type == "genesis-codebase-mapper")' \
+        >/dev/null 2>&1 <<<"$INPUT"; then
+    exit 0
+fi
 TOOL_NAME=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)
 FILE_PATH=""
 

@@ -212,6 +212,14 @@ semaphore) with no other recovery mechanism.
 
 ### Verify Outcomes, Not Just Tests
 
+When planning a change, check upstream impact with `mcp__gitnexus__impact`
+if its snapshot covers the target. Before choosing tests, ask
+`mcp__ripwire__situational_awareness` about the actual worktree diff.
+Discover deferred tools with `ToolSearch select:<exact name>`. Cross-check
+aliases, dynamic tests and uncommitted changes against source. Continue
+with local search on a miss, wrong checkout or delay. These are leads
+for test selection and never replace the functional and E2E runs below.
+
 `ruff check . && pytest -v` is the minimum bar, not the finish line.
 After tests pass, verify the actual end-to-end outcome the change
 delivers. Diff behavior between main and your changes when relevant.
