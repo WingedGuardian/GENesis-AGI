@@ -3850,7 +3850,7 @@ class CCInvoker:
                     line_count += 1
                     try:
                         event_raw = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         if oversized_dropped:
                             # This is almost certainly the TAIL of the line we
                             # just dropped, not a new record. MEASURED against

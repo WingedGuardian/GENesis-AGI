@@ -1495,6 +1495,19 @@ async def test_run_streaming_success(invoker):
 
 
 @pytest.mark.asyncio
+async def test_run_streaming_skips_deeply_nested_json_line(invoker):
+    """A deeply nested JSON line raises RecursionError, not JSONDecodeError."""
+    nested = b"[" * 20000 + b"]" * 20000 + b"\n"
+    proc = _streaming_proc(nested + _make_stream_lines(_result_event("survived")))
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert output.text == "survived"
+    assert not output.is_error
+
+
+@pytest.mark.asyncio
 async def test_run_streaming_init_carries_no_effort_when_none_was_dispatched(invoker):
     """#5151: the init event names the effort actually dispatched — "" for a
     Haiku run, which the invoker never passes --effort — so the relay's
