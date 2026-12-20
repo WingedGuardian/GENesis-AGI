@@ -8909,6 +8909,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/bash_safety_hook.sh",  # the global Bash chokepoint
             "scripts/review_scope.py",  # substantiality classifier (feeds THIS gate)
             "scripts/review_state.py",  # review markers + evidence
+            "scripts/review_commit_epoch.py",  # strict marker and hook verification
             "scripts/review_budget.py",  # distinct-head policy evaluator
             "scripts/review_findings.py",  # reviewer list + severity parsers
             "scripts/review_reflection.py",  # round reflection tool + validator

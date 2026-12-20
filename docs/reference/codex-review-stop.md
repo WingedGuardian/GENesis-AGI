@@ -106,6 +106,33 @@ arbitrary Python programs, binaries or scripts that perform actions internally,
 arbitrary MCP calls, or later `write_stdin` input. Deliberate hook disabling is
 also outside its protection claim. It is not a universal enforcement boundary.
 
+## Worktree marker freshness for future activation
+
+New review markers can record the worktree HEAD and file-backed reflog identity.
+The mark command records this only when it can read the same identity before
+and after computing the staged hashes. With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
+marker reads require that identity to still match. A stale or unbound marker
+cannot clear a review requirement in this mode, even if it is still on disk
+after a successful commit. The strict reader uses the selected worktree's
+marker and treats unreadable, malformed or larger-than-1-MiB records as
+invalid. Strict marking exits with an error and leaves the marker untouched
+when a stable reflog identity cannot be established. Ordinary sessions keep
+their existing review policy.
+
+The reflog fingerprint uses a 4 KiB tail. Strict mode validates the complete
+final reflog record up to 1 MiB, including its terminating newline.
+
+The read-only hook verifier resolves the effective `post-commit` with Git
+and compares the executable file to a trusted SHA-256 fingerprint. That
+checks the selected entrypoint at the time of the read. A custom hook also
+needs an observed callback run before activation. Hook sync can succeed
+while Git selects a different directory through `core.hooksPath`.
+
+Activation remains a separate change. It needs a usable worktree reflog and
+a managed hook or an explicitly verified custom hook. Git-based marker
+clearing should report an unsuccessful cleanup, and the strict reader
+protects subsequent review decisions even if the marker survives.
+
 ## Handoff
 
 A block is one of two kinds, and its message says which.
