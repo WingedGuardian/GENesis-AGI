@@ -97,25 +97,36 @@ def test_rejected_commit_preserves_reviews_in_both_worktrees(review_repo, tmp_pa
 def test_unusable_reflog_keeps_legacy_marker_but_never_qualifies_it(review_repo, monkeypatch, layout):
     state, repo, evidence = review_repo
     reflog = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+    marker = state._state_file(str(repo))
     if layout in {"missing", "fifo"}:
         reflog.unlink()
         if layout == "fifo":
             os.mkfifo(reflog)
     else:
         reflog.write_bytes(b"" if layout == "empty" else b"malformed fixture record\n")
-    assert state.mark_reviewed(str(evidence), cwd=str(repo))
-    marker = state._state_file(str(repo))
-    assert "commit_epoch" not in json.loads(marker.read_text())
-    assert not state.has_valid_review_marker(str(repo))
+    assert not state.mark_reviewed(str(evidence), cwd=str(repo))
+    assert not marker.exists()
     monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    assert state.mark_reviewed(str(evidence), cwd=str(repo))
+    assert "commit_epoch" not in json.loads(marker.read_text())
     assert state.has_valid_review_marker(str(repo))
+    monkeypatch.setenv("GENESIS_REQUIRE_REVIEW_EPOCH", "1")
+    assert not state.has_valid_review_marker(str(repo))
 
 
-def test_strict_marker_never_uses_legacy_global_fallback(review_repo, monkeypatch):
+def test_strict_reader_bounds_local_marker_without_legacy_fallback(review_repo, monkeypatch):
     state, repo, evidence = review_repo
     assert state.mark_reviewed(str(evidence), cwd=str(repo))
     marker = state._state_file(str(repo))
-    marker.rename(state._LEGACY_STATE_FILE)
+    original = marker.read_bytes()
+    state._LEGACY_STATE_FILE.write_bytes(original)
+    limit = 1024 * 1024
+    at_limit = original.ljust(limit, b" ")
+    marker.write_bytes(at_limit)
+    assert state.has_valid_review_marker(str(repo))
+    marker.write_bytes(at_limit + b" ")
+    assert not state.has_valid_review_marker(str(repo))
+    marker.unlink()
     assert not state.has_valid_review_marker(str(repo))
     monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
     assert state.has_valid_review_marker(str(repo))
@@ -129,8 +140,11 @@ def test_default_writer_supplies_binding_for_strict_reader(review_repo, monkeypa
     assert state.has_valid_review_marker(str(repo))
 
 
-def test_moving_head_during_mark_yields_no_epoch(review_repo, monkeypatch):
+def test_moving_head_during_mark_leaves_previous_evidence_untouched(review_repo, monkeypatch):
     state, repo, evidence = review_repo
+    assert state.mark_reviewed(str(evidence), cwd=str(repo))
+    marker = state._state_file(str(repo))
+    original = marker.read_bytes()
     diff_hash = state.get_current_diff_hash
 
     def read_diff(*args, **kwargs):
@@ -138,8 +152,41 @@ def test_moving_head_during_mark_yields_no_epoch(review_repo, monkeypatch):
         return diff_hash(*args, **kwargs)
 
     monkeypatch.setattr(state, "get_current_diff_hash", read_diff)
-    assert state.mark_reviewed(str(evidence), cwd=str(repo))
+    assert not state.mark_reviewed(str(evidence), cwd=str(repo))
+    assert marker.read_bytes() == original
     assert not state.has_valid_review_marker(str(repo))
+
+
+def test_strict_reader_treats_parser_recursion_failure_as_invalid(review_repo, monkeypatch):
+    state, repo, evidence = review_repo
+    assert state.mark_reviewed(str(evidence), cwd=str(repo))
+
+    def reject_record(*args, **kwargs):
+        raise RecursionError("fixture parser recursion limit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.json, "loads", reject_record)
+        assert not state.has_valid_review_marker(str(repo))
+
+
+def test_strict_mark_cli_reports_unusable_reflog(review_repo, tmp_path):
+    _, repo, evidence = review_repo
+    home = tmp_path / "strict-cli-home"
+    home.mkdir()
+    reflog = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+    reflog.unlink()
+    env = {
+        "HOME": str(home), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
+        "GENESIS_REQUIRE_REVIEW_EPOCH": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/review_state.py"), "mark", "--agent-output", str(evidence)],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1, result
+    assert "stable, usable worktree HEAD reflog" in result.stderr
+    assert "Review marker written" not in result.stdout
+    assert not list((home / ".genesis" / "review_markers").glob("*.json"))
 
 
 def test_shared_checker_rejects_the_same_staged_diff_after_a_successful_commit(review_repo, tmp_path):

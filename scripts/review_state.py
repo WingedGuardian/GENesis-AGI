@@ -231,6 +231,7 @@ except Exception:  # Reverse-version skew: keep state reads available and bounde
             ) from error
 
 _MARKER_DIR = Path.home() / ".genesis" / "review_markers"
+_MAX_STRICT_MARKER_BYTES = 1024 * 1024
 # Standing authorization is measured from GitHub-backed review rounds, not from
 # any local counter.  Keep these constants here as the
 # compatibility import surface used by hook trees at different revisions.
@@ -448,8 +449,13 @@ def _load_marker(cwd: str | None = None, *, deadline: float | None = None) -> di
     """Read a review marker under the selected client's evidence contract."""
     if _require_commit_epoch():
         try:
-            state = json.loads(_state_file(cwd, deadline=deadline).read_text())
-        except (ValueError, OSError):
+            from review_commit_epoch import read_regular
+
+            sample = read_regular(_state_file(cwd, deadline=deadline), _MAX_STRICT_MARKER_BYTES)
+            if sample is None:
+                return None
+            state = json.loads(sample[0].decode("utf-8"))
+        except (ImportError, ValueError, OSError, RecursionError):
             return None
         epoch = state.get("commit_epoch") if isinstance(state, dict) else None
         return state if isinstance(epoch, str) and epoch == _commit_epoch(cwd, deadline) else None
@@ -643,8 +649,8 @@ def mark_reviewed(
     review's OUTCOME. Both are recorded in the marker; nothing counts rounds. Any
     value other than ``"external"`` is normalized to ``"internal"``.
 
-    Returns True if the marker was written, False if the authoritative evidence
-    check failed.
+    Returns True if the marker was written. Returns False if the authoritative
+    evidence check failed or strict mode could not bind a stable commit epoch.
     """
     # Normalize to the safe direction: only an explicit "external" counts.
     source = "external" if source == "external" else "internal"
@@ -680,7 +686,6 @@ def mark_reviewed(
 
     # Authoritative evidence present — write the per-worktree marker.
     state_file = _state_file(cwd)
-    state_file.parent.mkdir(parents=True, exist_ok=True)
     epoch = _commit_epoch(cwd)
     state = {
         "diff_hash": get_current_diff_hash(cwd=cwd),
@@ -701,8 +706,10 @@ def mark_reviewed(
     if epoch is not None and epoch == _commit_epoch(cwd):
         state["commit_epoch"] = epoch
     elif _require_commit_epoch():
-        print("WARNING: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
+        print("REFUSED: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
               file=sys.stderr)
+        return False
+    state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps(state, indent=2))
     # Loud feedback when a substantial change was marked WITHOUT adversarial-audit
     # structure: the commit-time depth gate will block it (this is the fast-feedback).

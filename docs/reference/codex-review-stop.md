@@ -114,7 +114,10 @@ and after computing the staged hashes. With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
 marker reads require that identity to still match. A stale or unbound marker
 cannot clear a review requirement in this mode, even if it is still on disk
 after a successful commit. The strict reader uses the selected worktree's
-marker. Ordinary sessions keep their existing review policy.
+marker and treats unreadable, malformed or larger-than-1-MiB records as
+invalid. Strict marking exits with an error and leaves the marker untouched
+when a stable reflog identity cannot be established. Ordinary sessions keep
+their existing review policy.
 
 The read-only hook verifier resolves the effective `post-commit` with Git
 and compares the executable file to a trusted SHA-256 fingerprint. That

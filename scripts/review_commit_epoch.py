@@ -18,22 +18,25 @@ def _metadata(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _read_regular(path: Path, limit: int, *, tail: bool = False) -> tuple[bytes, tuple[int, ...]] | None:
+def read_regular(path: Path, limit: int, *, tail: bool = False) -> tuple[bytes, tuple[int, ...]] | None:
     """Read bounded bytes from one stable regular file."""
     if not path.is_absolute():
         return None
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
+    try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or (not tail and before.st_size > limit):
             return None
-        if tail:
-            stream.seek(max(0, before.st_size - limit))
-        data = stream.read(limit + 1)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            if tail:
+                stream.seek(max(0, before.st_size - limit))
+            data = stream.read(limit + 1)
         metadata = _metadata(before)
         if len(data) > limit or _metadata(os.fstat(fd)) != metadata or _metadata(path.stat()) != metadata:
             return None
         return data, metadata
+    finally:
+        os.close(fd)
 
 
 def current_epoch(cwd: str | None, *, env: dict[str, str], timeout: float) -> str | None:
@@ -48,7 +51,7 @@ def current_epoch(cwd: str | None, *, env: dict[str, str], timeout: float) -> st
         log, head = result.stdout.removesuffix(b"\n").rsplit(b"\n", 1)
         if not _HEAD.fullmatch(head):
             return None
-        sample = _read_regular(Path(os.fsdecode(log)), _REFLOG_TAIL_BYTES, tail=True)
+        sample = read_regular(Path(os.fsdecode(log)), _REFLOG_TAIL_BYTES, tail=True)
     except (OSError, ValueError):
         return None
     if sample is None:
@@ -77,7 +80,7 @@ def verified_post_commit(cwd: str, trusted_sha256: str, *, env: dict[str, str], 
         path = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
         if not path.is_absolute():
             return None
-        sample = _read_regular(path, _MAX_HOOK_BYTES)
+        sample = read_regular(path, _MAX_HOOK_BYTES)
         if (
             sample is not None
             and hashlib.sha256(sample[0]).hexdigest() == trusted_sha256
