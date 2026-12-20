@@ -21,6 +21,7 @@ def pilot_launcher(tmp_path):
     hook = tmp_path / ".claude/hooks/genesis-hook"
     hook.parent.mkdir(parents=True)
     shutil.copy(ROOT / ".claude/hooks/genesis-hook", hook)
+    shutil.copy(ROOT / ".claude/hooks/cbm-discovery-gate.sh", hook.parent)
     python = tmp_path / ".venv/bin/python"
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
@@ -249,7 +250,7 @@ def test_ignore_unusable_evidence_and_tool_absence(tmp_path):
 def test_legacy_reminder_suppressed_only_for_pilot(tmp_path):
     for enabled, dispatched in [("1", ""), ("0", ""), ("1", "1")]:
         out = subprocess.run(
-            ["bash", ROOT / ".claude/hooks/cbm-discovery-gate.sh"],
+            ["bash", tmp_path / ".claude/hooks/cbm-discovery-gate.sh"],
             input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": "app.py"}}),
             env=dict(
                 os.environ,
@@ -267,9 +268,9 @@ def test_legacy_reminder_suppressed_only_for_pilot(tmp_path):
 
 
 @pytest.mark.parametrize("role", ["unrelated", None, "Explore", "genesis-codebase-mapper"])
-def test_original_subagent_reminder_scope(role):
+def test_original_subagent_reminder_scope(tmp_path, role):
     result = subprocess.run(
-        ["bash", ROOT / ".claude/hooks/cbm-discovery-gate.sh"],
+        ["bash", tmp_path / ".claude/hooks/cbm-discovery-gate.sh"],
         input=json.dumps(
             {
                 "agent_id": "one",
@@ -279,7 +280,11 @@ def test_original_subagent_reminder_scope(role):
             }
         ),
         env=dict(
-            os.environ, GENESIS_CODE_INTEL_PILOT="1", GENESIS_CC_SESSION="", GENESIS_BUILDER_KEY=""
+            os.environ,
+            HOME=str(tmp_path),
+            GENESIS_CODE_INTEL_PILOT="1",
+            GENESIS_CC_SESSION="",
+            GENESIS_BUILDER_KEY="",
         ),
         capture_output=True,
         text=True,
