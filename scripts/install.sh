@@ -1460,10 +1460,11 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
         if systemctl --user start qdrant 2>/dev/null; then
             echo "    + qdrant started"
         else
-            # Previously printed and moved on without touching strict mode, so an
-            # install could finish green with Qdrant — a hard dependency — down.
+            # Informational only — readiness below is the strict-mode gate. A
+            # nonzero `start` (e.g. a unit already activating, or one another
+            # process is bringing up) is not a failure if /collections answers
+            # within the window, so the warning that counts is the not-ready one.
             echo "    WARNING: could not start qdrant"
-            setup_warn "qdrant did not start (journalctl --user -u qdrant)"
         fi
         # Wait for Qdrant to initialize (retry up to 30s)
         _qdrant_ready=0
@@ -1635,14 +1636,22 @@ if [ -f "$SYSTEMD_USER_DIR/genesis-server.service" ]; then
     # rewritten to drop. (1) `enable` was swallowed by `|| true` with nothing
     # asking is-enabled, so a unit that failed to enable but was already running
     # reported success and would be gone after a reboot. (2) `start` exiting 0
-    # says nothing about liveness: MEASURED on systemd 255, a Type=simple +
-    # Restart=always unit whose ExecStart cannot run parks in
-    # `activating (auto-restart)` and `start` still returns 0 — so "started"
-    # printed over a dead server. A healthy Type=simple unit reads `active`
-    # immediately, so re-reading is-active needs no settle window.
+    # says nothing about liveness: MEASURED on systemd 255, a Type=simple unit
+    # whose ExecStart cannot run parks in `activating (auto-restart)` and `start`
+    # still returns 0 — so "started" printed over a dead server. A healthy
+    # Type=simple unit reads `active` immediately, so re-reading is-active after
+    # the start needs no settle window.
     # Clear a tripped restart limit from an earlier install so a re-run self-heals.
     systemctl --user reset-failed genesis-server.service 2>/dev/null || true
-    systemctl --user enable --now genesis-server.service 2>/dev/null || true
+    # Enable and start are kept SEPARATE: `enable --now` starts the unit only
+    # when enablement succeeds (systemd v255), so a non-writable user config dir
+    # would leave the server stopped. Enable best-effort, then start if inactive,
+    # so the server still comes up when the durable-enable fails — the is-enabled
+    # check below then reports that as the reboot-durability warning.
+    systemctl --user enable genesis-server.service 2>/dev/null || true
+    if ! systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+        systemctl --user start genesis-server.service 2>/dev/null || true
+    fi
     # The STATE of is-enabled, not its exit code: it exits 0 for `static`,
     # `alias`, `indirect`, `generated`, `transient`, and `enabled-runtime` (under
     # /run, gone at reboot). Only the literal `enabled` means durably enabled.
@@ -1665,7 +1674,7 @@ if [ -f "$SYSTEMD_USER_DIR/genesis-server.service" ]; then
             echo "    WARNING: genesis-server.service is NOT running"
             setup_warn "genesis-server.service is not running (journalctl --user -u genesis-server)"
         fi
-        # The reason, or the warning is undiagnosable — enable --now discards
+        # The reason, or the warning is undiagnosable — enable/start discard
         # stderr, so this is the only place the cause surfaces.
         systemctl --user status genesis-server.service --no-pager -n 5 2>&1 \
             | sed 's/^/      /' || true

@@ -49,8 +49,10 @@ def _extract_service_block(unit: str) -> str:
 
 
 _SYSTEMCTL_STUB = r"""#!/bin/bash
-# A systemctl that answers exactly what the scenario configures. enable,
-# enable --now and reset-failed always succeed — that is the point of the test.
+# A systemctl that answers exactly what the scenario configures. reset-failed
+# always succeeds; enable returns FAKE_ENABLE_RC (default 0). With START_MARKER
+# set, `start` marks the unit up and is-active reads active only afterwards —
+# modelling a unit that comes up when started separately from enablement.
 verb=""
 for a in "$@"; do
   case "$a" in
@@ -63,13 +65,30 @@ case "$verb" in
   is-enabled)
     printf '%s\n' "${FAKE_ENABLED_STATE:-disabled}"
     [ "${FAKE_ENABLED_STATE:-disabled}" = disabled ] && exit 1 || exit 0;;
-  is-active) exit "${FAKE_ACTIVE_RC:-0}";;
-  start) exit "${FAKE_START_RC:-0}";;
+  is-active)
+    if [ -n "${START_MARKER:-}" ]; then
+      [ -f "$START_MARKER" ] && exit 0 || exit "${FAKE_ACTIVE_RC:-0}"
+    fi
+    exit "${FAKE_ACTIVE_RC:-0}";;
+  start)
+    [ -n "${START_MARKER:-}" ] && : > "$START_MARKER"
+    exit "${FAKE_START_RC:-0}";;
+  enable) exit "${FAKE_ENABLE_RC:-0}";;
   status) echo "stub: inactive (dead)"; exit 0;;
   *) exit 0;;
 esac
 """
-_CURL_STUB = "#!/bin/bash\nexit ${FAKE_CURL_RC:-0}\n"
+_CURL_STUB = r"""#!/bin/bash
+# /collections probe. With FAKE_CURL_READY_AFTER set, fail that many leading
+# calls (the guard) then succeed — modelling a service that becomes reachable
+# during the readiness loop. Otherwise return FAKE_CURL_RC on every call.
+if [ -n "${FAKE_CURL_READY_AFTER:-}" ]; then
+  n=0; [ -f "${CURL_COUNT_FILE:-/dev/null}" ] && n=$(cat "${CURL_COUNT_FILE}")
+  n=$((n+1)); echo "$n" > "${CURL_COUNT_FILE:-/dev/null}"
+  [ "$n" -gt "${FAKE_CURL_READY_AFTER}" ] && exit 0 || exit 22
+fi
+exit ${FAKE_CURL_RC:-0}
+"""
 _SLEEP_STUB = "#!/bin/bash\nexit 0\n"  # keep the 15x readiness loop instant
 
 
@@ -146,6 +165,21 @@ def test_genesis_server_warns_on_enabled_runtime(tmp_path):
     assert "enabled-runtime" in _reasons(r), "the reason must surface the actual state"
 
 
+def test_genesis_server_is_started_even_when_enablement_fails(tmp_path):
+    """Enable and start must stay independent. `enable --now` starts a unit only
+    when enablement succeeds (systemd v255), so on a rerun where the enable
+    symlink can't be written the server would be left stopped. The installer must
+    still start it (and warn that it isn't durably enabled), not just warn."""
+    marker = tmp_path / "started"
+    r = _run(_extract_service_block("genesis-server"), tmp_path,
+             FAKE_ENABLED_STATE="disabled", FAKE_ENABLE_RC=1, FAKE_ACTIVE_RC=3,
+             START_MARKER=str(marker))
+    assert r.returncode == 0, r.stderr
+    assert marker.exists(), "the server was not started after enablement failed"
+    assert "RESULT_WARNINGS=1" in r.stdout, r.stdout
+    assert "not durably" in r.stdout, "a started-but-not-durable server must warn on durability"
+
+
 # ── qdrant (the enable gap + the unwarned failure paths) ──────────────────────
 
 
@@ -177,6 +211,18 @@ def test_qdrant_warns_when_it_never_becomes_ready(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "RESULT_WARNINGS=1" in r.stdout, r.stdout
     assert "qdrant" in _reasons(r).lower()
+
+
+def test_qdrant_does_not_warn_when_ready_after_a_failed_start(tmp_path):
+    """A nonzero `start` is not a failure if /collections answers in the window.
+    The readiness probe is the strict-mode gate; the start-failure line is
+    informational only, so strict mode must stay clean here."""
+    r = _run(_extract_service_block("qdrant"), tmp_path,
+             FAKE_ENABLED_STATE="enabled", FAKE_START_RC=1,
+             FAKE_CURL_READY_AFTER=1, CURL_COUNT_FILE=str(tmp_path / "curlcount"))
+    assert r.returncode == 0, r.stderr
+    assert "RESULT_WARNINGS=0" in r.stdout, r.stdout
+    assert "could not start qdrant" in r.stdout, "the informational start-failure line should remain"
 
 
 # ── text-level pins (mirror test_install_systemd_units.py's watchgod pin) ──────
