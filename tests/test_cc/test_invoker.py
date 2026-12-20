@@ -1495,16 +1495,69 @@ async def test_run_streaming_success(invoker):
 
 
 @pytest.mark.asyncio
-async def test_run_streaming_skips_deeply_nested_json_line(invoker):
-    """A deeply nested JSON line raises RecursionError, not JSONDecodeError."""
-    nested = b"[" * 20000 + b"]" * 20000 + b"\n"
-    proc = _streaming_proc(nested + _make_stream_lines(_result_event("survived")))
+async def test_run_streaming_skips_deeply_nested_json_line(invoker, monkeypatch, caplog):
+    """A line beyond the decoder recursion limit is a dropped stream event.
 
-    with patch("asyncio.create_subprocess_exec", return_value=proc):
+    The loss must be counted (incomplete stream), must never log the raw bytes,
+    and must survive to a successful result. The decoder failure is injected by
+    line marker because CPython 3.14 decodes 20,000 levels without raising.
+    """
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+    canary = "tok-depth-canary-value"
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    deep = (
+        '{"type":"assistant","payload":"%s","note":"__decoder_depth_failure__"}\n' % canary
+    ).encode()
+    proc = _streaming_proc(deep + _make_stream_lines(_result_event("survived")))
+    proc.pid = 424401
+
+    with (
+        caplog.at_level("WARNING", logger="genesis.cc.invoker"),
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+    ):
         output = await invoker.run_streaming(CCInvocation(prompt="x"))
 
     assert output.text == "survived"
     assert not output.is_error
+    assert output.stream_lines_dropped == 1, "a decoder-depth drop left the stream marked complete"
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any(canary in m for m in messages), (
+        f"raw nested-line content reached the log: {[m for m in messages if canary in m]}"
+    )
+    assert any("recursion limit" in m and "content withheld" in m for m in messages), (
+        "the decoder-depth drop was not logged as a content-free diagnostic"
+    )
+
+
+@pytest.mark.asyncio
+async def test_depth_drop_before_generic_error_result_is_not_retryable(invoker, monkeypatch):
+    """A decoder-depth drop must withhold replay before a classified error too."""
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    deep = b'{"type":"assistant","note":"__decoder_depth_failure__"}\n'
+    data = deep + _make_stream_lines(_error_result_event("an ordinary execution error"))
+    proc = _streaming_proc(data)
+    proc.pid = 424402
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+        pytest.raises(CCStreamTruncatedError, match="decoder recursion limit"),
+    ):
+        await invoker.run_streaming(CCInvocation(prompt="x"))
 
 
 @pytest.mark.asyncio
