@@ -127,6 +127,27 @@ approval boundary. That client's decision cannot become a reusable Codex receipt
 Codex remains external: this action hook does not register a transcript/session,
 create a charter, or add Genesis lifecycle management.
 
+## Git-side review marker cleanup
+
+The managed Git post-commit hook retires the committed worktree's local
+review marker after Git reports success, including a same-object amend.
+Rejected commits leave the marker in place. When a legacy global marker
+may exist, the hook leaves an empty worktree marker so the legacy reader
+cannot fall back to the global one. The next review replaces the empty
+marker.
+
+Hook sync installs the cleanup helper before publishing the managed
+post-commit hook. If that helper fails to install, sync preserves any
+installed post-commit, attempts the independent hooks, and reports an
+incomplete install. It preserves user-modified hooks. With a custom Git
+hook path, cleanup runs only if Git executes the managed hook or the
+selected custom hook forwards to it. The helper requires Git to confirm
+the worktree root. Worktrees
+whose names end in whitespace need a fresh review after upgrading because
+their markers now use the exact path. A cleanup warning means Git finished
+the commit, but marker retirement could not be confirmed. Check hook sync,
+Git worktree access, and the review marker directory under the user's home.
+
 ## Interaction with the review-gate series
 
 The adapter intentionally consumes private budget helpers in `git_push_guard`

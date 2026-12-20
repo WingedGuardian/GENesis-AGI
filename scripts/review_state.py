@@ -286,13 +286,12 @@ def _worktree_root(cwd: str | None = None, *, deadline: float | None = None) -> 
         result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
             timeout=_deadline_timeout(deadline, 5),
             cwd=cwd,
             env=git_env(),
         )
-        root = result.stdout.strip()
-        if root:
+        root = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        if result.returncode == 0 and os.path.isabs(root):
             # realpath so the git-success key matches the fallback (which resolves
             # symlinks) for the SAME worktree — otherwise a git-success mark and a
             # git-failed hook check could compute different keys and disagree.
@@ -316,7 +315,14 @@ def _worktree_key(cwd: str | None = None, *, deadline: float | None = None) -> s
     session A's marker mid-workflow). Keying by worktree root isolates them — and the
     key stays isolated even when git is briefly unavailable (no shared fallback).
     """
-    return hashlib.sha256(_worktree_root(cwd, deadline=deadline).encode()).hexdigest()[:12]
+    root = _worktree_root(cwd, deadline=deadline)
+    try:
+        from hooks.review_marker_storage import worktree_key
+    except ImportError:
+        # Standalone and older hook trees can load this file directly.
+        # Keep the original key format when the colocated helper is absent.
+        return hashlib.sha256(root.encode()).hexdigest()[:12]
+    return worktree_key(root)
 
 
 def _evidence_file(cwd: str | None = None) -> Path:
