@@ -212,6 +212,14 @@ semaphore) with no other recovery mechanism.
 
 ### Verify Outcomes, Not Just Tests
 
+When planning a change, check upstream impact with `mcp__gitnexus__impact`
+if its snapshot covers the target. Before choosing tests, ask
+`mcp__ripwire__situational_awareness` about the actual worktree diff.
+Discover deferred tools with `ToolSearch select:<exact name>`. Cross-check
+aliases, dynamic tests and uncommitted changes against source. Continue
+with local search on a miss, wrong checkout or delay. These are leads
+for test selection and never replace the functional and E2E runs below.
+
 `ruff check . && pytest -v` is the minimum bar, not the finish line.
 After tests pass, verify the actual end-to-end outcome the change
 delivers. Diff behavior between main and your changes when relevant.
@@ -287,6 +295,20 @@ next session reads a confident sentence as a measured one. Those surfaces are
 ENUMERABLE, which makes the check mechanical rather than a mood.
 `.claude/skills/genesis-development/references/high-stakes-verification.md` §11 carries the canonical surface list
 and the walk; do not keep a second copy of that list here.
+
+### Building from an issue: re-observe it first
+
+Before building an issue, see its problem happen on a fresh current main: the
+command, its output and the commit go in the plan's `Observed:` answer. An issue
+describes the tree on the day it was filed. One was already fixed while it sat
+open, and the line references in others drifted by 31 to about 230 lines within
+days. When the problem no longer reproduces, the build stops there: report that,
+with the command and the commit, and close or update the issue instead.
+
+A fix the issue names is a suggestion, not the scope. The plan's premise check
+derives the fix again from what you observed: of 24 sampled issues that were not
+worth building, 15 named a fix, so naming one says nothing about whether it is
+right. Issues and plans cite symbols (`module.function`), not line numbers.
 
 ### Building from a spec: the departure rules
 
@@ -2134,8 +2156,12 @@ axis 1 above; keep the two in step:
 
 ### Publishing: a PR opens only after an independent review
 
-**`gh pr create` on the configured public repo is refused until a reviewer has read
-the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** This
+**When Claude Code loads the PR-opening hook, `gh pr create` on the configured
+public repo is refused until a reviewer has read the branch
+(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).**
+In Codex, complete the independent review before opening the PR
+and retain its evidence. The Claude Code transcript check and waiver mechanics
+below are specific to that hook. Codex enforcement is tracked in #3864. This
 sits on top of the review table above, whose "None" rows govern a COMMIT: a docs or
 one-line PR still needs a reviewer, or the owner's yes, to open. It reads Claude Code's
 own records of this session's subagents, so writing an evidence file does not satisfy

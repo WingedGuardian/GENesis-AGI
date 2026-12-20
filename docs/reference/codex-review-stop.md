@@ -36,6 +36,10 @@ an exhausted request, while declarations present only in a linked worktree did n
 
 ## Shared guards in ordinary Codex sessions
 
+The repository exposes the canonical development and review skills through
+`.agents/skills/`. See the development guidance in `genesis-external-client`
+for role handoffs and the supported action paths.
+
 The ordinary project hook on Codex 0.173.0 calls the shared shell guards for
 destructive commands, protected paths, secrets, repository routing, worktree
 operations, push and merge, builder permissions, issue creation, and local
@@ -144,6 +148,27 @@ approval boundary. That client's decision cannot become a reusable Codex receipt
 Codex remains external: this action hook does not register a transcript/session,
 create a charter, or add Genesis lifecycle management.
 
+## Git-side review marker cleanup
+
+The managed Git post-commit hook retires the committed worktree's local
+review marker after Git reports success, including a same-object amend.
+Rejected commits leave the marker in place. When a legacy global marker
+may exist, the hook leaves an empty worktree marker so the legacy reader
+cannot fall back to the global one. The next review replaces the empty
+marker.
+
+Hook sync installs the cleanup helper before publishing the managed
+post-commit hook. If that helper fails to install, sync preserves any
+installed post-commit, attempts the independent hooks, and reports an
+incomplete install. It preserves user-modified hooks. With a custom Git
+hook path, cleanup runs only if Git executes the managed hook or the
+selected custom hook forwards to it. The helper requires Git to confirm
+the worktree root. Worktrees
+whose names end in whitespace need a fresh review after upgrading because
+their markers now use the exact path. A cleanup warning means Git finished
+the commit, but marker retirement could not be confirmed. Check hook sync,
+Git worktree access, and the review marker directory under the user's home.
+
 ## Interaction with the review-gate series
 
 The adapter intentionally consumes private budget helpers in `git_push_guard`
@@ -157,6 +182,25 @@ reflection gates are not automatically enforced by this adapter: test that
 integration when the common decision seam lands. CI can prevent merging across
 harnesses, but cannot prevent local edits or review dispatch before execution.
 Issue #2166 remains open for cross-agent approval and broader enforcement.
+
+### Inactive commit-review adapter
+
+The isolated native fixture invokes `codex_review_stop.py --shared-commit-review`
+with a trusted PreToolUse hook and `onFailure = "block"`. The shipped
+configuration and no-argument launcher still use the budget-only commit path.
+
+For one validated commit with a canonical absolute `git -C` target, the
+fixture entry runs the shared commit checker once. The checker decides whether
+staged review and depth are sufficient, whether the round owes a reflection,
+and whether owner approval is needed. The existing command and target limits
+still apply. A valid terminal-round reflection can proceed under the shared
+decision. Review-request budgets keep their existing route.
+
+A shared approval request becomes a Codex refusal with the owner's decision
+still owed. Transport failures also refuse. The shared checker's deliberate
+allowances with advisories remain visible as native hook context. Activation
+in ordinary Codex sessions is separate and depends on qualifying review-marker
+invalidation after successful commits.
 
 ## Verification
 

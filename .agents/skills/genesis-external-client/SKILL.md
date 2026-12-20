@@ -40,6 +40,24 @@ thread or session identifier to `session_charter`, `session_ledger_*`, or other
 session-bound tools, and never create a synthetic session or charter to make one
 work; registering Codex conversations is a later phase.
 
+## Development and PR review
+
+Ordinary Codex sessions can load the canonical `genesis-development`,
+`spec-session`, `build-session` and `closing-session` skills from the
+repository. Use the shared router to identify the current assignment. Record
+the role, PR or branch, outstanding obligations and approval scope in the
+handoff when moving between assignments or sessions. The owner's closing
+request determines the scope of closing work.
+
+Use the guarded shell path for review requests, publication and merges. A
+Genesis guard that asks for a fresh decision stops the action in Codex.
+Follow the stop and handoff procedure in `docs/reference/codex-review-stop.md`.
+Keep the applicable review, reflection and independent-delivery procedures.
+The Codex hooks do not enforce Claude Code's staged-review, reflection or
+transcript-backed PR-opening checks. Standing closing mode remains in Claude Code.
+
+## Validator profile
+
 The separately qualified validator profile (its own launcher, not this config)
 admits memory_store, private follow_up_create/list/update and
 pr_verification_close on top of the floor.

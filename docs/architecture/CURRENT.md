@@ -2287,7 +2287,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: d70924fb5 2026-11-15
+verified: db68d6165 2026-12-19
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
@@ -2381,8 +2381,17 @@ the shared banner is not an assertion about all concurrent sessions.
   `agent_send` is denied to observe/restricted mail profiles and available to
   permitted interact turns. Pending/deferred delivery preserves typed message
   identity. ACKs confer no owner engagement or approval. This is a pull channel,
-  not an HTTP sender or new listener; the separately operated peer client must
-  durably deduplicate before ACK/execution. See `docs/reference/agent-outbox.md`.
+  not a new listener; an external peer client must durably deduplicate before
+  ACK/execution. See `docs/reference/agent-outbox.md`.
+  `peers/collector.py` is Genesis's own client of that contract, for another
+  Genesis owned by the same person: the `peer_collect` job (learning scheduler,
+  every 2 min) polls each enabled `peer_remotes` entry over HTTPS (30 s, no
+  redirects), admits a turn in-process through `ConversationService.send` before
+  ACKing, and posts the disclosed full result back as the reply. `peer_collected`
+  holds each message's state and texts; `peer_collect` in outreach.yaml sets the
+  per-context and per-day loop brakes. A turn cut off by a restart after it started
+  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:
   it yields at startup, exit 200, when the genesis-server process lock is
@@ -2493,7 +2502,12 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Provider upgrades require a drained, disabled sharing window;
+  remain in place. Scoped verification at this stamp covers the optional
+  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  expiry errors, negotiated protocol headers and simultaneous clients on
+  disposable providers. It uses
+  the qualified provider SDK. Default clients continue through Terse.
+  Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.
   External Codebase has pinned configuration staging/diagnostics and bounded
@@ -7084,7 +7098,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 9665e4a35 2026-12-08
+verified: f4b0f62fa 2026-12-16
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7194,7 +7208,7 @@ verified: 9665e4a35 2026-12-08
   `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
   existing commit/request budget decisions, denies approval-required or unknown
   evidence, and returns control to the user without native approval or Genesis
-  lifecycle registration. It does not enforce the future reflection gates or
+  lifecycle registration. It does not enforce the Claude Code commit reflection gate or
   cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,
@@ -7209,6 +7223,9 @@ verified: 9665e4a35 2026-12-08
   primary checkout and passes the native tool's working directory into the
   shared guards. Paired Bash events report tracked changes to the primary
   checkout using the same advisory as Claude Code.
+  Ordinary Codex sessions discover the canonical development, spec, build and
+  closing skills via repository symlinks. The external-client skill documents
+  the current review workflow and the limits of Codex enforcement.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator
@@ -7315,7 +7332,14 @@ verified: 9665e4a35 2026-12-08
   `.agents/skills/validating-merges` links to the canonical skill with explicit
   Codex MCP mapping, no lifecycle enrollment and no deploy/fix/push/merge rules.
   Discovery alone does not qualify or activate the dedicated validator.
-  The same project configuration exposes 15 explicitly named GitNexus tools
+  Scoped verification at this stamp covers foreground discovery. The
+  code-intelligence skill gives explicit lookup routes. Claude's optional
+  `.claude/code-intelligence-pilot.json` adds question-specific guidance
+  for foreground work and supported exploration subagents. It can point to
+  calls in Python text already returned by Read and records private session
+  counters. It grants no tools and starts no provider. See
+  `.claude/docs/code-intelligence.md` for scope and fallback.
+  The Codex project configuration exposes 15 explicitly named GitNexus tools
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and
