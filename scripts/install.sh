@@ -1440,15 +1440,30 @@ fi
 systemctl --user daemon-reload 2>/dev/null || true
 
 if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
-    systemctl --user enable qdrant 2>/dev/null && \
-        echo "    + qdrant.service enabled" || true
+    # Readiness below is a real application-level probe (curl /collections), so
+    # is-active is deliberately NOT used as a liveness proxy. The gap here is
+    # narrower: `enable` was swallowed by `|| true` with nothing asking is-enabled,
+    # so a Qdrant that failed to enable but was already running reported success
+    # and would be gone after a reboot — on a dependency this file treats as hard.
+    systemctl --user enable qdrant 2>/dev/null || true
+    _qdrant_state=$(systemctl --user is-enabled qdrant.service 2>/dev/null) || true
+    if [ "$_qdrant_state" = "enabled" ]; then
+        echo "    + qdrant.service enabled"
+    else
+        echo "    WARNING: qdrant.service is not durably enabled (state:"
+        echo "             ${_qdrant_state:-unknown}) — it will not come back after a reboot"
+        setup_warn "qdrant.service is not durably enabled (state: ${_qdrant_state:-unknown}) — it will not survive a reboot"
+    fi
 
     # Start Qdrant if it isn't running
     if ! curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
         if systemctl --user start qdrant 2>/dev/null; then
             echo "    + qdrant started"
         else
+            # Previously printed and moved on without touching strict mode, so an
+            # install could finish green with Qdrant — a hard dependency — down.
             echo "    WARNING: could not start qdrant"
+            setup_warn "qdrant did not start (journalctl --user -u qdrant)"
         fi
         # Wait for Qdrant to initialize (retry up to 30s)
         _qdrant_ready=0
@@ -1462,6 +1477,7 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
         done
         if [ "$_qdrant_ready" = "0" ]; then
             echo "    WARNING: Qdrant not responding after 30s — check: journalctl --user -u qdrant"
+            setup_warn "Qdrant not responding after 30s (journalctl --user -u qdrant)"
         fi
     fi
 fi
@@ -1615,20 +1631,44 @@ fi
 
 # Enable AND start genesis-server (standalone)
 if [ -f "$SYSTEMD_USER_DIR/genesis-server.service" ]; then
-    systemctl --user enable genesis-server 2>/dev/null && \
-        echo "    + genesis-server.service enabled" || true
-    if ! systemctl --user is-active --quiet genesis-server 2>/dev/null; then
-        if systemctl --user start genesis-server 2>/dev/null; then
-            echo "    + genesis-server started"
+    # Same pattern, same two holes the genesis-tmp-watchgod block above was
+    # rewritten to drop. (1) `enable` was swallowed by `|| true` with nothing
+    # asking is-enabled, so a unit that failed to enable but was already running
+    # reported success and would be gone after a reboot. (2) `start` exiting 0
+    # says nothing about liveness: MEASURED on systemd 255, a Type=simple +
+    # Restart=always unit whose ExecStart cannot run parks in
+    # `activating (auto-restart)` and `start` still returns 0 — so "started"
+    # printed over a dead server. A healthy Type=simple unit reads `active`
+    # immediately, so re-reading is-active needs no settle window.
+    # Clear a tripped restart limit from an earlier install so a re-run self-heals.
+    systemctl --user reset-failed genesis-server.service 2>/dev/null || true
+    systemctl --user enable --now genesis-server.service 2>/dev/null || true
+    # The STATE of is-enabled, not its exit code: it exits 0 for `static`,
+    # `alias`, `indirect`, `generated`, `transient`, and `enabled-runtime` (under
+    # /run, gone at reboot). Only the literal `enabled` means durably enabled.
+    _gs_enabled=0; _gs_active=0
+    _gs_state=$(systemctl --user is-enabled genesis-server.service 2>/dev/null) || true
+    [ "$_gs_state" = "enabled" ] && _gs_enabled=1
+    systemctl --user is-active --quiet genesis-server.service 2>/dev/null && _gs_active=1
+    if [ "$_gs_enabled" = "1" ] && [ "$_gs_active" = "1" ]; then
+        echo "    + genesis-server.service enabled + started"
+    else
+        # A dead or non-durable primary service is a broken install, so both
+        # branches set strict mode with a distinct reason — "it is not running"
+        # and "it will not survive a reboot" need different operator actions.
+        if [ "$_gs_active" = "1" ]; then
+            echo "    WARNING: genesis-server.service is running but not durably"
+            echo "             enabled (state: ${_gs_state:-unknown}) — it will not"
+            echo "             come back after a reboot"
+            setup_warn "genesis-server.service is running but not durably enabled (state: ${_gs_state:-unknown}) — it will not survive a reboot"
         else
-            # A dead primary service is the definition of a broken install, and
-            # this used to print and move on without touching either strict-mode
-            # counter — so a fresh-install check could pass with the server
-            # stopped, which is a false green of exactly the kind the check
-            # exists to prevent.
-            echo "    WARNING: could not start genesis-server"
-            setup_warn "genesis-server did not start (journalctl --user -u genesis-server)"
+            echo "    WARNING: genesis-server.service is NOT running"
+            setup_warn "genesis-server.service is not running (journalctl --user -u genesis-server)"
         fi
+        # The reason, or the warning is undiagnosable — enable --now discards
+        # stderr, so this is the only place the cause surfaces.
+        systemctl --user status genesis-server.service --no-pager -n 5 2>&1 \
+            | sed 's/^/      /' || true
     fi
 fi
 
