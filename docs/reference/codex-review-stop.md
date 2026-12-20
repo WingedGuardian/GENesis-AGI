@@ -137,6 +137,25 @@ integration when the common decision seam lands. CI can prevent merging across
 harnesses, but cannot prevent local edits or review dispatch before execution.
 Issue #2166 remains open for cross-agent approval and broader enforcement.
 
+### Inactive commit-review adapter
+
+The isolated native fixture invokes `codex_review_stop.py --shared-commit-review`
+with a trusted PreToolUse hook and `onFailure = "block"`. The shipped
+configuration and no-argument launcher still use the budget-only commit path.
+
+For one validated commit with a canonical absolute `git -C` target, the
+fixture entry runs the shared commit checker once. The checker decides whether
+staged review and depth are sufficient, whether the round owes a reflection,
+and whether owner approval is needed. The existing command and target limits
+still apply. A valid terminal-round reflection can proceed under the shared
+decision. Review-request budgets keep their existing route.
+
+A shared approval request becomes a Codex refusal with the owner's decision
+still owed. Transport failures also refuse. The shared checker's deliberate
+allowances with advisories remain visible as native hook context. Activation
+in ordinary Codex sessions is separate and depends on qualifying review-marker
+invalidation after successful commits.
+
 ## Verification
 
 Run `pytest tests/test_hooks/test_codex_review_stop.py` plus the shared request
