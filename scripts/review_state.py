@@ -422,8 +422,32 @@ def has_code_changes(cwd: str | None = None, *, deadline: float | None = None) -
     return get_current_diff_hash(cwd=cwd, deadline=deadline) not in ("clean", "unknown")
 
 
+def _commit_epoch(cwd: str | None, deadline: float | None = None) -> str | None:
+    try:
+        from review_commit_epoch import current_epoch
+    except Exception:  # Older or incomplete installs can still write legacy-compatible markers.
+        return None
+    try:
+        return current_epoch(cwd, env=git_env(), timeout=_deadline_timeout(deadline, 3))
+    except subprocess.TimeoutExpired as exc:
+        propagate_deadline_timeout(deadline, exc)
+        return None
+
+
+def _require_commit_epoch() -> bool:
+    return os.environ.get("GENESIS_REQUIRE_REVIEW_EPOCH") == "1"
+
+
 def _load_marker(cwd: str | None = None, *, deadline: float | None = None) -> dict | None:
-    """Read the per-worktree marker, falling back to the legacy global file."""
+    """Read a review marker under the selected client's evidence contract."""
+    if _require_commit_epoch():
+        try:
+            state = json.loads(_state_file(cwd, deadline=deadline).read_text())
+        except (ValueError, OSError):
+            return None
+        epoch = state.get("commit_epoch") if isinstance(state, dict) else None
+        return state if isinstance(epoch, str) and epoch == _commit_epoch(cwd, deadline) else None
+
     for path in (_state_file(cwd, deadline=deadline), _LEGACY_STATE_FILE):
         try:
             if path.exists():
@@ -651,6 +675,7 @@ def mark_reviewed(
     # Authoritative evidence present — write the per-worktree marker.
     state_file = _state_file(cwd)
     state_file.parent.mkdir(parents=True, exist_ok=True)
+    epoch = _commit_epoch(cwd)
     state = {
         "diff_hash": get_current_diff_hash(cwd=cwd),
         # FULL-patch content hash — a belt-and-suspenders bind for the depth gate (an
@@ -667,6 +692,11 @@ def mark_reviewed(
         "source": source,  # internal (same-model) | external (cross-model)
         "outcome": ("clean" if clean else "defects") if source == "external" else None,
     }
+    if epoch is not None and epoch == _commit_epoch(cwd):
+        state["commit_epoch"] = epoch
+    elif _require_commit_epoch():
+        print("WARNING: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
+              file=sys.stderr)
     state_file.write_text(json.dumps(state, indent=2))
     # Loud feedback when a substantial change was marked WITHOUT adversarial-audit
     # structure: the commit-time depth gate will block it (this is the fast-feedback).
