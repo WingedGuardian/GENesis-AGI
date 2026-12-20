@@ -2232,6 +2232,9 @@ A blocked call, `secrets.env` and ask keys:
   its PR in the same command — otherwise it is DENIED, whatever `push_publish`
   says.** The re-push no-open-PR block only catches a branch on its NEXT push,
   so a session that stopped after one push left the branch public with no PR.
+  On branch pushes, `ci.yml` triggers only for `main`. Open a PR to `main`
+  for automatic PR CI on a feature branch. The workflow also supports manual
+  dispatch. The separate branch leak scan is described below.
   The one accepted shape is
   `git push -u origin HEAD && gh pr create --title "..." --body-file <file>`:
   one plain `git push` of the current branch (no `cd`, `git -C`, prefix,
@@ -2265,9 +2268,12 @@ A blocked call, `secrets.env` and ask keys:
   leave a branch public with no PR until its next push, which the re-push block
   then refuses. Modelling git/gh semantics from shell text is the open-set
   trap described under "Never hand-roll `gh`/bash/CLI argv parsing" (and in
-  `scripts/hooks/pr_close_advisory.py`'s docstring). **The guarantee that no
-  branch reaches the public repo unchecked is the SERVER-SIDE leak scan that
-  runs on every branch push, not this hook.**
+  `scripts/hooks/pr_close_advisory.py`'s docstring). **What checks a branch
+  that reaches the public repo is the SERVER-SIDE leak scan
+  (`.github/workflows/branch-leak-scan.yml`), not this hook.** For pushes that
+  update a non-`main` branch, it uses the workflow at the pushed commit. A
+  branch can go unscanned if that commit lacks the workflow or changes it to
+  disable the scan. Where the scan runs, it catches accidental leaks.
 - **Only the main session publishes.** An Agent-tool worker (the hook input
   carries `agent_id`) may run git and gh only from an ALLOWLIST, whatever
   `push_publish` says (owner policy 2026-10-05; an allowlist since 2026-10-10,

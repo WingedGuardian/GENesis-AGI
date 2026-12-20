@@ -121,6 +121,11 @@ INTERNAL_OBS_TYPES: frozenset[str] = frozenset(
         "user_reply",
         "no_reply",
         "not_delivered",
+        # A runtime-minted connectivity observation (and similar
+        # infrastructure alerts) must NOT surface to the user via the
+        # generic observation surfacers (morning report, dashboard, scheduler),
+        # as they are internal status signals, not user-facing outages.
+        "connectivity_outage",
     }
 )
 
@@ -148,6 +153,10 @@ _TTL_BY_TYPE: dict[str, timedelta] = {
     "no_reply": timedelta(days=3),
     "not_delivered": timedelta(days=3),
     "infrastructure_alert": timedelta(days=3),
+    # A runtime-minted connectivity observation (#2325) — transient, self-resolving
+    # and re-fireable runtime condition; same 3d tier as infrastructure_alert.
+    # Registered explicitly so writes do not log "Unknown observation type".
+    "connectivity_outage": timedelta(days=3),
     # ego cycle liveness: self-resolving + re-fireable, so a long TTL only delays
     # the next re-fire; matches infrastructure_alert. Surfaces in the dashboard
     # observations panel (deliberately NOT in INTERNAL_OBS_TYPES).
@@ -1165,6 +1174,37 @@ async def resolve_by_content_hash(
     )
     await db.commit()
     return cursor.rowcount
+
+
+def resolve_by_content_hash_sync(
+    db_path: str,
+    *,
+    source: str,
+    content_hash: str,
+    resolution_notes: str,
+    timeout: float = 1.0,
+) -> int | None:
+    """``resolve_by_content_hash`` for a caller with no event loop (a data
+    migration's worker thread). Returns the rows resolved, or None when the
+    write failed. Never raises."""
+    try:
+        from genesis.db.connection import connect_sqlite_rw
+
+        conn = connect_sqlite_rw(db_path, timeout=timeout)
+        try:
+            cur = conn.execute(
+                "UPDATE observations SET resolved = 1, resolved_at = ?, "
+                "resolution_notes = ? "
+                "WHERE source = ? AND content_hash = ? AND resolved = 0",
+                (datetime.now(UTC).isoformat(), resolution_notes, source, content_hash),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - observability must never break its caller
+        logger.warning("resolving observations %s/%s failed", source, content_hash, exc_info=True)
+        return None
 
 
 async def latest_by_hash(

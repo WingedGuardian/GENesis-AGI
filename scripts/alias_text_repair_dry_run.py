@@ -7,6 +7,11 @@ pending embeddings, the stores ``MemoryStore.store`` wrote through it), and
 prints what the repair would do:
 
 - rows per store and per source, and rows the S3 guard skips;
+- what boot would decide now, from the migration's own read-only ``readiness``
+  check: the cutoff and arrival (the stored ones when an earlier attempt saved
+  them; computed now otherwise, and never saved), the memory servers that may
+  still run the old rule (B3), the memories waiting on a pending embedding not
+  yet embedded (PC-13), and whether an earlier attempt left backups;
 - tokens restored per original spelling and per proving tier;
 - tokens left, by reason;
 - the full table of distinct garbled tokens with their restoration and the
@@ -47,6 +52,10 @@ if str(SRC_DIR) not in sys.path:
 
 import genesis  # noqa: E402
 from genesis import env  # noqa: E402
+from genesis.db.data_migrations import (  # noqa: E402
+    d20261215064530_repair_alias_rewritten_text as repair,
+)
+from genesis.db.data_migrations._util import MigrationDependencyUnavailable  # noqa: E402
 from genesis.memory import (  # noqa: E402
     alias_repair_rows,
     entity_resolution,  # noqa: F401 - tests set the alias file's path on it
@@ -55,7 +64,6 @@ from genesis.memory.alias_repair import (  # noqa: E402
     Row,
     RowPlan,
     created_before,
-    fix_cutoff,
     old_rule_could_produce,
     spellings,
 )
@@ -191,11 +199,17 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         "Rows with candidate tokens, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in plans),
     )
-    changed = [p for p in plans if p.new != p.row.content]
+    changed = alias_repair_rows.targets(plans)
     table(
         "Rows the repair would change, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in changed),
     )
+    print(
+        "\n(An upper bound: at write time the repair skips a copy changed since "
+        "planning, a memory with a pending delete, and a point whose payload disagrees.)",
+        file=out,
+    )
+    _readiness(args.ready, out)
 
     by_text: dict[tuple[str, str], set[str]] = defaultdict(set)
     for p in plans:
@@ -247,6 +261,30 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
             print(f"    before: …{_context(plan.row.content, d.start, len(d.token))}…", file=out)
             print(f"    after:  …{_context(plan.new, d.start + shift, len(d.restored))}…", file=out)
             shift += len(d.restored) - len(d.token)
+
+
+_READINESS = (
+    ("servers", "pre-fix memory servers alive (started before the arrival + 1 s)"),
+    ("hidden", "why the process table is incomplete (None: it is complete)"),
+    (
+        "waiting",
+        "Memories the repair waits on (a pending embedding not yet embedded, by memory id, "
+        "planned or backed up; never rewritten, repaired once embedded)",
+    ),
+    ("backed_up", "memories backed up by an earlier attempt"),
+)
+
+
+def _readiness(ready: dict, out) -> None:
+    """What boot would decide now, from the migration's own ``readiness`` check."""
+    print("\n## What boot would decide now (the migration's readiness check)", file=out)
+    for key, label in _READINESS:
+        if key in ready:
+            print(f"{label}: {ready[key]}", file=out)
+    verdict = ready["blocker"] and f"defer ({ready['blocker']})"
+    if not verdict:
+        verdict = "repair the rows above" if ready["cutoff"] else "complete, nothing repaired"
+    print(f"boot would: {verdict}", file=out)
 
 
 def main(
@@ -322,27 +360,47 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
 
     db = _open_read_only(db_path)
     client = http or httpx.Client(base_url=args.qdrant_url or env.qdrant_url(), timeout=60)
+    planned: dict = {}
+
+    def plan(cutoff, reader=lambda collection, ids: _payloads(client, collection, ids)):
+        planned["rows"] = rows = alias_repair_rows.read_rows(db, reader, list(spelled))
+        planned["plans"] = plans = alias_repair_rows.plan_rows(
+            rows,
+            aliases=args.aliases,
+            cutoff=cutoff,
+            references=references,
+            source=source,
+            veto=veto,
+        )
+        return {p.row.memory_id or p.row.id for p in plans if p.new != p.row.content}
+
     try:
-        args.cutoff, why = fix_cutoff(db, repo)
+        try:
+            state = repair._read_state()
+            stored = all(repair._stored_time(state, key) for key in ("cutoff", "arrival"))
+            args.ready = repair.readiness(db, state, plan, save=False, repo=repo)
+            why = args.ready["why"]
+        except MigrationDependencyUnavailable as exc:  # the boot defers on it too
+            args.ready = {"cutoff": None, "blocker": str(exc)}
+            why = f"unreadable now, try again: {exc}"
+        args.cutoff = args.ready["cutoff"]
         if args.cutoff is None:
             print(f"fix cutoff: UNKNOWN ({why}); nothing is planned", file=out)
         else:
             print(f"fix cutoff: {args.cutoff.isoformat()} ({why})", file=out)
-        rows = read_rows(db, client, list(spelled))
+            print(
+                f"fix arrival: {args.ready['arrival'].isoformat()} "
+                f"({'stored by an earlier attempt' if stored else 'computed now, not saved'})",
+                file=out,
+            )
+        if "plans" not in planned:  # nothing can be planned: no Qdrant read, which may be down too
+            plan(args.cutoff, lambda _c, _ids: {})
     finally:
         db.close()
         if http is None:
             client.close()
 
-    plans = alias_repair_rows.plan_rows(
-        rows,
-        aliases=args.aliases,
-        cutoff=args.cutoff,
-        references=references,
-        source=source,
-        veto=veto,
-    )
-    report(rows, plans, args, out, table)
+    report(planned["rows"], planned["plans"], args, out, table)
 
 
 def _open_read_only(db_path: Path):

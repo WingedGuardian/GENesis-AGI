@@ -141,7 +141,7 @@ via text injection (videos, authenticated pages, etc.).
 | Component | Gemini Usage | Reference |
 |-----------|-------------|-----------|
 | Evaluate skill (Phase 6) | YouTube video analysis during source acquisition | This doc |
-| Inbox monitor (Phase 6) | YouTube links dropped in inbox → dispatch for evaluation | `docs/plans/2026-03-09-inbox-monitor-plan.md` |
+| Inbox monitor (Phase 6) | YouTube links dropped in inbox → dispatch for evaluation | `docs/architecture/CURRENT.md` (`src/genesis/inbox/`; original plan removed in #499) |
 | Model routing | `gemini-free` provider in routing chain | `config/model_routing.yaml` |
 | Surplus research | YouTube content evaluation during surplus compute | Future |
 

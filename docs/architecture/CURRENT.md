@@ -280,6 +280,11 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
+  The post-boot backfill (#5482) migrates legacy credential references to held
+  storage. It preserves unit identity and authorized updates, publishes the
+  held row and retirement record in one transaction, and uses the standard
+  delete cascade after a retired point loses its final reference. Verification
+  stays pending while any conversion or retirement remains.
   `reference_ops` reads the secret row for disclosure. `compose_body` puts the
   value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and
@@ -400,6 +405,31 @@ Easy-to-forget mechanisms:
   the stored-text repair, dedup also checks the old rewritten form). Editing the
   alias file re-keys nothing: existing `norm_name`s keep the old key until a
   re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Stored-text repair** (data migration d20261215064530, planner
+  `memory/alias_repair.py`, rows and planning shared with the read-only
+  `scripts/alias_text_repair_dry_run.py` through `memory/alias_repair_rows.py`):
+  puts back each path or identifier token the old rule rewrote, only where one
+  original spelling is proven (linked knowledge unit, source transcript lines,
+  install reference set, repo source text, slot names) and only in rows written
+  before the fix reached disk (`fix_cutoff`, computed once and kept in
+  `~/.genesis/backups/alias-text-repair-state.json`). It waits (retrying at boot)
+  while a memory MCP server that started before the fix's arrival (the later of the
+  delivering update's completion and the HEAD reflog move, plus 1 s) is alive, while the
+  process table cannot be fully read, while a candidate memory still has a pending
+  embedding the recovery worker has not embedded, or while a read it needs fails
+  now (Qdrant, the embedder, a git or database read behind the cutoff), and
+  reports any wait past 7 days as a health observation. Each attempt first appends the old
+  text, payload content and vector of every copy it will change to its own 0600
+  backup (`alias-text-repair-<ts>-<attempt>.jsonl`), then updates existing Qdrant
+  points only (`update_vectors` + `set_payload`, never an upsert), then SQLite
+  guarded on the old text, then records the repaired memories' anchors, then
+  appends an `applied` marker for the chunk (verify judges only applied copies).
+  Each attempt first puts any backed-up point that is out of step with its text
+  back in step.
+  `scripts/revert_alias_text_repair.py` restores each copy's earliest recorded
+  state, and refuses until the migration has completed unless `--force`. The HEAD reflog it dates the fix from is read through
+  `observability/head_reflog.py`, the one seam onto `scripts/lib/serving_commit.py`
+  (also used by the graph census).
   **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
@@ -2540,7 +2570,8 @@ the shared banner is not an assertion about all concurrent sessions.
   from the installed runner unit's environment, never the calling process, so a
   grant, its claim and its acceptance compute the same identity from different
   sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
-  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
+  policy source"). The Codebase `inherit` slice is the runner unit's `Slice=`,
+  read in the same service read as its environment.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -7230,7 +7261,7 @@ verified: f4b0f62fa 2026-12-16
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.173.0 reference binary.
+  Interactive native qualification records a Codex CLI 0.177.4 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
