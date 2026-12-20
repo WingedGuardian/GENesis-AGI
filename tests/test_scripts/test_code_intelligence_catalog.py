@@ -27,6 +27,19 @@ def test_checked_in_reference_matches_catalog():
     assert "ToolSearch select:mcp__ripwire__explore" in text
 
 
+def test_ripwire_file_recipes_use_comma_separated_strings():
+    routes = json.loads(CATALOG.read_text())["routes"]
+    checked = set()
+    for route in routes:
+        if route["provider"] != "ripwire" or "files" not in route["args"]:
+            continue
+        files = route["args"]["files"]
+        assert isinstance(files, str), route["id"]
+        assert all(path.strip() for path in files.split(",")), route["id"]
+        checked.add(route["operation"])
+    assert {"situational_awareness", "affected"} <= checked
+
+
 def test_catalog_refuses_recipe_with_misspelled_argument(tmp_path):
     catalog = json.loads(CATALOG.read_text())
     recipe = catalog["routes"][0]

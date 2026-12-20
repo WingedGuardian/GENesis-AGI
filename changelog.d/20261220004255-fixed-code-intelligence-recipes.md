@@ -1,0 +1,1 @@
+- Fixed the Ripwire test-selection examples to pass file paths as a string and refreshed the tool and CLI inventory for Ripwire 0.7.2.

@@ -217,10 +217,10 @@ Use Git diff and scoped Ripwire impact.
 When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__situational_awareness` if deferred.
 
 ```json
-{"path": ".", "files": ["scripts/codebase_managed.py"]}
+{"path": ".", "files": "scripts/codebase_managed.py"}
 ```
 
-Supply the actual diff or changed-file list. Verify dynamic fixture loading and test coverage.
+Pass multiple paths as a comma-separated string. Supply the actual diff or changed-file list. Verify dynamic fixture loading and test coverage.
 
 Use local test discovery and required verification commands.
 
@@ -229,10 +229,10 @@ Use local test discovery and required verification commands.
 When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__affected` if deferred.
 
 ```json
-{"path": ".", "files": ["scripts/codebase_managed.py"]}
+{"path": ".", "files": "scripts/codebase_managed.py"}
 ```
 
-Check the test paths and runner. Review omissions from dynamic loading.
+Pass multiple paths as a comma-separated string. Check the test paths and runner. Review omissions from dynamic loading.
 
 Search local tests and run a focused selection.
 
@@ -303,7 +303,7 @@ Inspect candidate refs using Git and local source.
 - Use Genesis `codebase_navigate` for progressive package discovery. Run the actual tests, linters or profilers to verify tool leads.
 - Use Token Optimizer to assess context cost and redundant delivery.
 
-## Ripwire 0.6.10
+## Ripwire 0.7.2
 
 Native stdio capture against a scratch directory. The installed Claude registration requests the full profile. Confirm foreground and subagent exposure in each client.
 Choose the smallest relevant scope. Check memory-stop and unresolved-edge warnings. The no-edit profile includes quality_baseline. Review every child operation before using batch.
@@ -323,7 +323,7 @@ Choose the smallest relevant scope. Check memory-stop and unresolved-edge warnin
 | `find_referencing_symbols` | Find modeled callers of a definition | Read or analysis | `limit`, `offset`, `path`, `paths`, `symbol` |
 | `find_symbol` | Find a definition and nearby call edges | Read or analysis | `limit`, `offset`, `path`, `paths`, `symbol` |
 | `flags` | Inspect conditionally activated code | Read or analysis | `kind`, `legend`, `limit`, `offset`, `path`, `paths`, `symbol` |
-| `for` | Retrieve code relevant to a task or exact symbol | Read or analysis | `budget_tokens`, `limit`, `no_route`, `offset`, `path`, `paths`, `sections`, `task` |
+| `for` | Retrieve code relevant to a task or exact symbol | Read or analysis | `budget_tokens`, `limit`, `no_route`, `no_verb_route`, `offset`, `path`, `paths`, `rows`, `sections`, `task` |
 | `from_trace` | Map an observed stack trace to code | Read or analysis | `budget_tokens`, `legend`, `path`, `paths`, `trace` |
 | `grep` | Find text with the enclosing symbol | Read or analysis | `in`, `limit`, `offset`, `path`, `paths`, `pattern` |
 | `impact` | Find transitive impact in the scoped graph | Read or analysis | `legend`, `limit`, `offset`, `path`, `paths`, `symbol` |
@@ -365,7 +365,7 @@ No verified observation for this surface.
 
 - Use `ripwire <directory> --help` for forms or `--help=all` for the complete installed help.
 - CLI-only families include architecture rules, lint, hotspots, clones, dead-code leads, test seams, branch reconciliation, profiles, cache administration and exports.
-- `--abi`, `--ack-only`, `--adaptive`, `--affected`, `--agent`, `--allow-dirty`, `--allow-remote-edits`, `--and`, `--arch`, `--around`, `--at`, `--auto-bodies`, `--batch`, `--biggest-first`, `--cache`, `--callees`, `--callers`, `--clones`, `--cochange`, `--cochange-groups`, `--cochange-recur`, `--color-by`, `--comment-coherence`, `--communities`, `--community`, `--compress`, `--connect`, `--context-ratio`, `--dead-code`, `--defs`, `--deps`, `--detail`, `--dmm`, `--doc-drift`, `--doctor`, `--dry-run`, `--edit-check`, `--edit-payload`, `--edit-plan`, `--edit-target-file`, `--ensemble`, `--eval`, `--eval-mined`, `--eval-retrieval`, `--eval-skills`, `--eval-stray`, `--exclude`, `--exemplar`, `--exercises`, `--expand`, `--export`, `--external-surface`, `--field-affinity`, `--flags`, `--flip`, `--for`, `--force`, `--format`, `--from-trace`, `--graph-query`, `--grep`, `--grep-context`, `--grep-in`, `--grep-scope`, `--handles`, `--handoff`, `--help-task`, `--hotspots`, `--html`, `--impact`, `--in`, `--index-out`, `--insert-after-symbol`, `--insert-before-symbol`, `--json`, `--layout`, `--legend`, `--legend-dict`, `--lego`, `--limit`, `--lint`, `--lint-catalog`, `--lint-ignore`, `--lint-max-per-rule`, `--lint-rules`, `--lint-select`, `--listen`, `--lsp`, `--map-diff`, `--match`, `--max-file-size`, `--max-memory`, `--max-tokens`, `--mcp`, `--mcp-legend`, `--mcp-token`, `--mcp-tools`, `--mentions`, `--merge-scout`, `--mermaid`, `--metrics`, `--naming-calibration`, `--naming-consistency`, `--naming-locals`, `--no-cache`, `--no-doc-mention`, `--no-ignore`, `--no-inventory`, `--no-mention-boost`, `--no-post-check`, `--no-redact`, `--no-route`, `--no-stable`, `--nonlocal-state`, `--not`, `--note-add`, `--notes`, `--order`, `--outline`, `--owners`, `--pack-signatures`, `--pack-task`, `--pack-top-n`, `--partition`, `--path`, `--pattern`, `--pin-census`, `--plan`, `--plan-lanes`, `--plan-lint`, `--pr-context`, `--quality-ack`, `--quality-baseline`, `--quality-delta`, `--quality-kinds`, `--quality-panel`, `--query`, `--rank-by`, `--recall`, `--refetch`, `--replace-symbol-body`, `--report`, `--run-timeout`, `--run-trace`, `--safe-delete`, `--sarif`, `--scan-skill`, `--scan-skills`, `--scip`, `--scope`, `--seams`, `--sections`, `--show-stale`, `--signatures-only`, `--since`, `--situ`, `--skipped`, `--slice`, `--slice-depth`, `--slice-flow`, `--stray-content`, `--test-gate`, `--token-budget`, `--top-k`, `--tree`, `--uses`, `--verify`, `--whereis`, `--whereis-full-text`, `--whereis-listing`, `--with-graph`, `--with-history`, `--with-profile`, `--zoom`
+- `--abi`, `--ack-only`, `--adaptive`, `--affected`, `--agent`, `--allow-dirty`, `--allow-remote-edits`, `--and`, `--answer-grade`, `--arch`, `--around`, `--at`, `--auto-bodies`, `--batch`, `--biggest-first`, `--bodies`, `--cache`, `--callees`, `--callers`, `--clones`, `--cochange`, `--cochange-groups`, `--cochange-recur`, `--color-by`, `--comment-coherence`, `--communities`, `--community`, `--compress`, `--connect`, `--context-ratio`, `--dead-code`, `--deadline-ms`, `--def-sigs`, `--defs`, `--deps`, `--detail`, `--dmm`, `--doc-drift`, `--doctor`, `--dry-run`, `--dump-graph`, `--edit-check`, `--edit-payload`, `--edit-plan`, `--edit-target-file`, `--ensemble`, `--eval`, `--eval-mined`, `--eval-retrieval`, `--eval-skills`, `--eval-stray`, `--exclude`, `--exemplar`, `--exercises`, `--expand`, `--exploratory-stop`, `--export`, `--external-surface`, `--field-affinity`, `--flags`, `--flip`, `--for`, `--force`, `--format`, `--from-trace`, `--graph-query`, `--grep`, `--grep-context`, `--grep-in`, `--grep-scope`, `--handles`, `--handoff`, `--help-task`, `--hotspots`, `--html`, `--impact`, `--in`, `--include-bots`, `--index-out`, `--insert-after-symbol`, `--insert-before-symbol`, `--json`, `--layout`, `--legend`, `--legend-dict`, `--legend-have`, `--legend-seen`, `--lego`, `--limit`, `--lint`, `--lint-catalog`, `--lint-ignore`, `--lint-max-per-rule`, `--lint-rules`, `--lint-select`, `--listen`, `--lookup-stop`, `--lsp`, `--lsp-langmap`, `--map-diff`, `--match`, `--max-file-size`, `--max-memory`, `--max-tokens`, `--mcp`, `--mcp-legend`, `--mcp-token`, `--mcp-tools`, `--mentions`, `--merge-scout`, `--mermaid`, `--metrics`, `--naming-calibration`, `--naming-consistency`, `--naming-locals`, `--no-cache`, `--no-doc-mention`, `--no-ignore`, `--no-inventory`, `--no-mention-boost`, `--no-post-check`, `--no-redact`, `--no-route`, `--no-stable`, `--no-verb-route`, `--nonlocal-state`, `--not`, `--note-add`, `--notes`, `--order`, `--outline`, `--owners`, `--pack-signatures`, `--pack-task`, `--pack-top-n`, `--page-bytes`, `--partition`, `--path`, `--pattern`, `--pin-census`, `--plan`, `--plan-lanes`, `--plan-lint`, `--pr-context`, `--qsubject`, `--quality-ack`, `--quality-baseline`, `--quality-delta`, `--quality-kinds`, `--quality-off`, `--quality-panel`, `--query`, `--rank-by`, `--recall`, `--refetch`, `--replace-symbol-body`, `--report`, `--rows`, `--run-timeout`, `--run-trace`, `--safe-delete`, `--sarif`, `--scan-skill`, `--scan-skills`, `--scip`, `--scope`, `--seams`, `--sections`, `--show-stale`, `--signatures-only`, `--since`, `--situ`, `--skeleton`, `--skipped`, `--slice`, `--slice-depth`, `--slice-flow`, `--stray-content`, `--test-gate`, `--token-budget`, `--top-k`, `--tree`, `--uses`, `--verify`, `--whereis`, `--whereis-full-text`, `--whereis-listing`, `--with-graph`, `--with-history`, `--with-profile`, `--zoom`
 
 ## Serena 2.1.0
 
