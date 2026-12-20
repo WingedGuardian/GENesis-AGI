@@ -39,6 +39,7 @@ async def test_preferences_set_keeps_fields_it_was_not_given(monkeypatch):
     saved = []
     monkeypatch.setattr(m, "_config", current)
     monkeypatch.setattr(m, "_pipeline", None)
+    monkeypatch.setattr(c, "load_outreach_config", lambda path=None: current)
     monkeypatch.setattr(c, "save_outreach_config", lambda cfg, path=None: saved.append(cfg))
 
     tools = {tool.name: tool for tool in await mcp.list_tools()}
@@ -64,6 +65,7 @@ async def test_preferences_set_can_change_the_peer_cap(monkeypatch):
     saved = []
     monkeypatch.setattr(m, "_config", c._DEFAULTS)
     monkeypatch.setattr(m, "_pipeline", None)
+    monkeypatch.setattr(c, "load_outreach_config", lambda path=None: c._DEFAULTS)
     monkeypatch.setattr(c, "save_outreach_config", lambda cfg, path=None: saved.append(cfg))
 
     tools = {tool.name: tool for tool in await mcp.list_tools()}
@@ -112,6 +114,7 @@ async def test_preferences_set_round_trips_every_unmentioned_field(monkeypatch):
     saved = []
     monkeypatch.setattr(m, "_config", current)
     monkeypatch.setattr(m, "_pipeline", None)
+    monkeypatch.setattr(c, "load_outreach_config", lambda path=None: current)
     monkeypatch.setattr(c, "save_outreach_config", lambda cfg, path=None: saved.append(cfg))
 
     tools = {tool.name: tool for tool in await mcp.list_tools()}
@@ -136,3 +139,52 @@ async def test_preferences_set_round_trips_every_unmentioned_field(monkeypatch):
     assert cfg.voice_hours == (11, 23)
     assert cfg.delivery_routing == {"default": "dm", "alerts": "both"}
     assert cfg.agent_daily_per_peer == 117
+
+
+@pytest.mark.asyncio
+async def test_preferences_set_keeps_hand_edits_made_after_init(monkeypatch, tmp_path):
+    """#5719: a set must merge into the file's current values, not the startup snapshot."""
+    import dataclasses
+
+    import genesis.mcp.outreach_mcp as m
+    import genesis.outreach.config as c
+
+    path = tmp_path / "outreach.yaml"
+    monkeypatch.setattr(c, "_USER_CONFIG", path)
+    monkeypatch.setattr(m, "_pipeline", None)
+    c.save_outreach_config(c._DEFAULTS, path)
+    monkeypatch.setattr(m, "_config", c.load_outreach_config())
+
+    edited = dataclasses.replace(
+        c._DEFAULTS, peer_collect_max_per_remote_daily=c._DEFAULTS.peer_collect_max_per_remote_daily + 9,
+    )
+    c.save_outreach_config(edited, path)
+
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    result = await tools["outreach_preferences"].fn(
+        action="set", preferences={"quiet_hours": {"start": "23:00", "end": "06:00"}},
+    )
+
+    assert result["status"] == "ok"
+    reloaded = c.load_outreach_config(path)
+    assert reloaded.quiet_hours.start == "23:00"
+    assert reloaded.peer_collect_max_per_remote_daily == edited.peer_collect_max_per_remote_daily
+
+
+@pytest.mark.asyncio
+async def test_preferences_set_unreadable_file_returns_error_and_keeps_it(monkeypatch, tmp_path):
+    import genesis.mcp.outreach_mcp as m
+    import genesis.outreach.config as c
+
+    path = tmp_path / "outreach.yaml"
+    path.write_text("quiet_hours: [unclosed\n")
+    monkeypatch.setattr(c, "_USER_CONFIG", path)
+    monkeypatch.setattr(m, "_pipeline", None)
+
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    result = await tools["outreach_preferences"].fn(
+        action="set", preferences={"quiet_hours": {"start": "23:00", "end": "06:00"}},
+    )
+
+    assert "failed to read config" in result["error"]
+    assert path.read_text() == "quiet_hours: [unclosed\n"
