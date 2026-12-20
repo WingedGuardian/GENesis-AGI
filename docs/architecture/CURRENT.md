@@ -7208,7 +7208,7 @@ verified: f4b0f62fa 2026-12-16
   `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
   existing commit/request budget decisions, denies approval-required or unknown
   evidence, and returns control to the user without native approval or Genesis
-  lifecycle registration. It does not enforce the future reflection gates or
+  lifecycle registration. It does not enforce the Claude Code commit reflection gate or
   cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,
@@ -7223,6 +7223,9 @@ verified: f4b0f62fa 2026-12-16
   primary checkout and passes the native tool's working directory into the
   shared guards. Paired Bash events report tracked changes to the primary
   checkout using the same advisory as Claude Code.
+  Ordinary Codex sessions discover the canonical development, spec, build and
+  closing skills via repository symlinks. The external-client skill documents
+  the current review workflow and the limits of Codex enforcement.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator

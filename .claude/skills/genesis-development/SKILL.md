@@ -25,6 +25,9 @@ Genesis itself, or using Genesis for something else?"
 This is the shared core. Each session type has its own skill: load it with the
 Skill tool, or Read its file if this text reached you by injection.
 
+For ordinary Codex sessions, load `genesis-external-client` for the supported
+workflow and approval handoff. The same assignment rules apply.
+
 - **spec**, shaping a change before anyone plans it: `spec-session`
   (`.claude/skills/spec-session/SKILL.md`).
 - **build**, one item from Ready to its open PR, including rework from a
@@ -59,14 +62,14 @@ default.
   repo to fix a finding on an existing PR is covered by that PR's own contract:
   its fix is checked against that PR's spec and plan, and it is not a new build.
 - A session writes its type as the first word of its mission line (`Spec:`,
-  `Build:`, `Closing:`, `Validating:`). After a compaction its type is that
-  word, and it loads that type's skill; it runs this router again only when its
-  mission line names no type. A session that has already edited the repo under
-  an earlier type keeps it, and writes it as the first word of its mission line. A session has
-  one type at a time, and changes type only on the owner's word or by stating a
+  `Build:`, `Closing:`, `Validating:`). A Codex session without a registered
+  mission line records the type in its work handoff. After compaction, recover
+  the recorded type and load its skill. Run this router again only when
+  there is no recorded type. A session that has already edited the repo under
+  an earlier type keeps and records that type. A session has one type at a time
+  and changes type only on the owner's word or by stating a
   skip-list entry. An owner who keeps one
-  session for both spec and build changes its type, and its mission line, when
-  the build starts.
+  session for both spec and build updates its recorded type when the build starts.
 
 **A subagent** follows its prompt and loads a type skill only when the prompt
 says so. **A dispatched session** (no owner attending: Genesis launched it with
@@ -113,7 +116,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "A separate PR never means a separate session. In-scope work waits only on one of the three grounds in CLAUDE.md "Where deferred work goes" (blocked on an unmet precondition, gated on time or data, big enough to derail the session) or the user's direction (#1721)." (see "Anti-Rationalization")
 - "The budget decides, not you: a head that drew findings is a round whatever its class. Read the count from `review_budget.py`, and commit the round's reflection before its fixes. (Internal same-model reviews are never rounds.)" (see "Anti-Rationalization")
 - "The round and fix-attempt caps CONSUME standing approval. Going past the lane's terminal round (or fix #4) on an old instruction is a violation, not obedience." (see "Anti-Rationalization")
-- "**A different model is the real correctness gate; Codex is the default.** A Claude reviewer shares this model's blind spots, so it clears the LOCAL depth gate but is not the cross-model gate." (see "The review chain")
+- "**A different model is the real correctness gate; Codex is the default.** A Claude reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth gate while the cross-model review remains due." (see "The review chain")
 - "**Unavailable is established by ASKING**: comment `@codex review`, wait, and read the reply." (see "The review chain")
 - "Do not merge on a same-model-only review." (see "The review chain")
 - "**The Bash TOOL's own timeout is separate from the Timeout Policy (build-session) — default 120000ms, HARD CEILING 600000ms (10 min).** An inner `timeout N …` INSIDE the command does NOT extend it: the tool wrapper SIGTERMs the whole call at its own `timeout` param (default 120000ms → exit 143)." (see "The Bash tool's own timeout")
@@ -475,8 +478,10 @@ thinking any of these, STOP — you are rationalizing a shortcut.
 ### The review chain: a different model is the gate
 
 - **A different model is the real correctness gate; Codex is the default.** A Claude
-  reviewer shares this model's blind spots, so it clears the LOCAL depth gate but is not
-  the cross-model gate. When the GitHub Codex reviewer is unavailable AND the install
+  reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth
+  gate while the cross-model review remains due. On a Codex-authored change,
+  verify reviewer-model independence separately from the required GitHub review.
+  When the GitHub Codex reviewer is unavailable AND the install
   has an approved alternative external reviewer — a DIFFERENT model, with explicit
   per-use user approval every time — run it non-interactively over the diff with an
   adversarial mandate. Which reviewer that is (if any) is install-local and belongs in

@@ -36,6 +36,10 @@ an exhausted request, while declarations present only in a linked worktree did n
 
 ## Shared guards in ordinary Codex sessions
 
+The repository exposes the canonical development and review skills through
+`.agents/skills/`. See the development guidance in `genesis-external-client`
+for role handoffs and the supported action paths.
+
 The ordinary project hook on Codex 0.173.0 calls the shared shell guards for
 destructive commands, protected paths, secrets, repository routing, worktree
 operations, push and merge, builder permissions, issue creation, and local

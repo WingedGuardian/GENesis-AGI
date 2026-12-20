@@ -2156,8 +2156,12 @@ axis 1 above; keep the two in step:
 
 ### Publishing: a PR opens only after an independent review
 
-**`gh pr create` on the configured public repo is refused until a reviewer has read
-the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** This
+**When Claude Code loads the PR-opening hook, `gh pr create` on the configured
+public repo is refused until a reviewer has read the branch
+(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).**
+In Codex, complete the independent review before opening the PR
+and retain its evidence. The Claude Code transcript check and waiver mechanics
+below are specific to that hook. Codex enforcement is tracked in #3864. This
 sits on top of the review table above, whose "None" rows govern a COMMIT: a docs or
 one-line PR still needs a reviewer, or the owner's yes, to open. It reads Claude Code's
 own records of this session's subagents, so writing an evidence file does not satisfy
