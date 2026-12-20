@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 _REFLOG_TAIL_BYTES = 4096
+_MAX_REFLOG_RECORD_BYTES = 1024 * 1024
 _MAX_HOOK_BYTES = 1024 * 1024
 _HEAD = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
@@ -39,6 +40,30 @@ def read_regular(path: Path, limit: int, *, tail: bool = False) -> tuple[bytes, 
         os.close(fd)
 
 
+def _read_reflog_tail(path: Path) -> tuple[bytes, bytes, tuple[int, ...]] | None:
+    """Read the complete final record and keep the original fingerprint sample."""
+    sample = read_regular(path, _REFLOG_TAIL_BYTES, tail=True)
+    if sample is None:
+        return None
+    tail, metadata = sample
+    if not tail.endswith(b"\n"):
+        return None
+
+    _, _, _, size, _, _ = metadata
+    data = tail
+    if size > len(tail) and b"\n" not in tail[:-1]:
+        # Read one extra byte for the delimiter before a maximum-size record.
+        expanded = read_regular(path, _MAX_REFLOG_RECORD_BYTES + 1, tail=True)
+        if expanded is None or expanded[1] != metadata or not expanded[0].endswith(b"\n"):
+            return None
+        data = expanded[0]
+
+    _, delimiter, record = data[:-1].rpartition(b"\n")
+    if (not delimiter and size > len(data)) or len(record) >= _MAX_REFLOG_RECORD_BYTES:
+        return None
+    return record, tail, metadata
+
+
 def current_epoch(cwd: str | None, *, env: dict[str, str], timeout: float) -> str | None:
     """Fingerprint the readable, file-backed HEAD reflog of the selected worktree."""
     try:
@@ -51,18 +76,18 @@ def current_epoch(cwd: str | None, *, env: dict[str, str], timeout: float) -> st
         log, head = result.stdout.removesuffix(b"\n").rsplit(b"\n", 1)
         if not _HEAD.fullmatch(head):
             return None
-        sample = read_regular(Path(os.fsdecode(log)), _REFLOG_TAIL_BYTES, tail=True)
+        sample = _read_reflog_tail(Path(os.fsdecode(log)))
     except (OSError, ValueError):
         return None
     if sample is None:
         return None
-    data, metadata = sample
-    last = data.removesuffix(b"\n").rsplit(b"\n", 1)[-1].split(b" ", 2)
-    if not data.endswith(b"\n") or len(last) != 3 or not _HEAD.fullmatch(last[0]) or last[1] != head:
+    record, tail, metadata = sample
+    last = record.split(b" ", 2)
+    if len(last) != 3 or not _HEAD.fullmatch(last[0]) or last[1] != head:
         return None
     # Size and file identity distinguish appends even when two reflog records
     # name the same objects and contain identical text.
-    payload = b"\0".join((log, head, repr(metadata).encode(), data))
+    payload = b"\0".join((log, head, repr(metadata).encode(), tail))
     return "v1:" + hashlib.sha256(payload).hexdigest()
 
 

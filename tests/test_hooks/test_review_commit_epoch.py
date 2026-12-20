@@ -140,6 +140,27 @@ def test_default_writer_supplies_binding_for_strict_reader(review_repo, monkeypa
     assert state.has_valid_review_marker(str(repo))
 
 
+@pytest.mark.parametrize(
+    ("record_size", "accepted"),
+    [(4096, True), (4097, True), (5000, True), (1024 * 1024, True), (1024 * 1024 + 1, False)],
+)
+def test_strict_review_handles_reflog_records_at_and_beyond_sample(review_repo, record_size, accepted):
+    state, repo, evidence = review_repo
+    reflog = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+    git(repo, "commit", "--allow-empty", "-qm", "x")
+    header_size = len(reflog.read_bytes().splitlines(keepends=True)[-1]) - 1
+    message = evidence.with_name("commit-message")
+    message.write_text("x" * (record_size - header_size))
+    git(repo, "commit", "--allow-empty", "-qF", str(message))
+    assert len(reflog.read_bytes().splitlines(keepends=True)[-1]) == record_size
+
+    assert state.mark_reviewed(str(evidence), cwd=str(repo)) is accepted
+    assert state.has_valid_review_marker(str(repo)) is accepted
+    assert state._state_file(str(repo)).exists() is accepted
+    git(repo, "commit", "--allow-empty", "-qm", "fixture next epoch")
+    assert not state.has_valid_review_marker(str(repo))
+
+
 def test_moving_head_during_mark_leaves_previous_evidence_untouched(review_repo, monkeypatch):
     state, repo, evidence = review_repo
     assert state.mark_reviewed(str(evidence), cwd=str(repo))

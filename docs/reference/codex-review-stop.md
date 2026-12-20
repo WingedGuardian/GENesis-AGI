@@ -119,6 +119,9 @@ invalid. Strict marking exits with an error and leaves the marker untouched
 when a stable reflog identity cannot be established. Ordinary sessions keep
 their existing review policy.
 
+The reflog fingerprint uses a 4 KiB tail. Strict mode validates the complete
+final reflog record up to 1 MiB, including its terminating newline.
+
 The read-only hook verifier resolves the effective `post-commit` with Git
 and compares the executable file to a trusted SHA-256 fingerprint. That
 checks the selected entrypoint at the time of the read. A custom hook also

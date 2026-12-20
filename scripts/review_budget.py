@@ -110,6 +110,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/bash_safety_hook.sh",
         "scripts/review_scope.py",
         "scripts/review_state.py",
+        "scripts/review_commit_epoch.py",
         "scripts/review_budget.py",
         "scripts/review_findings.py",
         "scripts/review_reflection.py",
