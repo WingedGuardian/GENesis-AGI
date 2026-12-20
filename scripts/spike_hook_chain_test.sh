@@ -18,7 +18,8 @@ FAIL=0
 FAIL_DETAILS=()
 
 # --- Throwaway paths ---
-TEST_ROOT=$(mktemp -d ~/tmp/phase6-spike-XXXXXX)
+TEST_ROOT=$(mktemp -d ~/tmp/phase6-spike-XXXXXX) || exit 1
+export HOME="$TEST_ROOT/home"
 export GENESIS_HOME="$TEST_ROOT/genesis-home"
 export GENESIS_DB_PATH="$TEST_ROOT/test.db"
 TEST_REPO="$TEST_ROOT/fake-repo"
@@ -32,7 +33,7 @@ AUDIT_HELPER="$WORKTREE_ROOT/scripts/hooks/emit_bugfix_audit.py"
 ADMISSION_SHIM="$WORKTREE_ROOT/scripts/hooks/db_admission_check.py"
 
 # --- Setup ---
-mkdir -p "$GENESIS_HOME" "$TEST_REPO"
+mkdir -p "$HOME" "$GENESIS_HOME" "$TEST_REPO" || exit 1
 cd "$TEST_REPO"
 git init -q -b main
 git config user.email "spike@test"
@@ -46,6 +47,7 @@ cp "$AUDIT_HELPER" .git/hooks/emit_bugfix_audit.py  # audit helper must be coloc
 # fence via a SIBLING import, and sys.path[0] for the installed copy is
 # .git/hooks. Mirrors HELPERS_TO_SYNC in sync-hooks.sh.
 cp "$ADMISSION_SHIM" .git/hooks/db_admission_check.py
+cp "$WORKTREE_ROOT/scripts/hooks/review_marker_storage.py" .git/hooks/review_marker_storage.py
 chmod +x .git/hooks/post-commit .git/hooks/emit_bugfix_audit.py
 # ...and the shim resolves `src` RELATIVE TO ITSELF, which in this throwaway
 # repo does not exist. Without this it fails closed, the helper skips, and

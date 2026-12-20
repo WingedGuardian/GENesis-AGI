@@ -216,18 +216,72 @@ def test_sync_restores_a_missing_helper_after_a_commit_warning(installed_repo):
     assert not marker.exists()
 
 
-def test_ambiguous_legacy_key_never_retires_another_worktrees_marker(installed_repo, tmp_path):
+@pytest.mark.parametrize("blocked_name", ["review_marker_storage.py", "post-commit"])
+def test_sync_reports_a_blocked_hook_or_helper(installed_repo, blocked_name):
+    repo, env, _evidence = installed_repo
+    installed = repo / ".git/hooks"
+    blocked = installed / blocked_name
+    blocked.mkdir()
+    result = sync(repo, env, check=False)
+    assert result.returncode == 1
+    assert blocked_name in result.stderr
+    assert not (installed / "post-commit").is_file()
+    assert not list(blocked.iterdir())
+
+
+@pytest.mark.parametrize("suffix", [" ", "\t", "\n", "\r"], ids=["space", "tab", "lf", "cr"])
+def test_trailing_whitespace_worktree_has_its_own_marker(installed_repo, tmp_path, suffix):
     repo, env, evidence = installed_repo
     sync(repo, env)
     normal = tmp_path / "linked"
-    trailing_space = tmp_path / "linked "
+    trailing_space = tmp_path / ("linked" + suffix)
     git(repo, env, "worktree", "add", "-qb", "normal", str(normal))
     git(repo, env, "worktree", "add", "-qb", "trailing-space", str(trailing_space))
     marker = mark(normal, repo, env, evidence)
+    selected = mark(trailing_space, repo, env, evidence)
+    assert selected != marker
     original = marker.read_bytes()
     result = git(trailing_space, env, "commit", "--allow-empty", "-qm", "fixture path with trailing space")
-    assert "could not retire the worktree review marker" in result.stderr
+    assert "could not retire the worktree review marker" not in result.stderr
+    assert not selected.exists()
     assert marker.read_bytes() == original
+
+
+def test_installed_hook_does_not_require_a_system_timeout(installed_repo, tmp_path):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    broken_timeout = shims / "timeout"
+    broken_timeout.write_text("#!/bin/sh\nexit 125\n")
+    broken_timeout.chmod(0o700)
+    env["PATH"] = str(shims) + os.pathsep + env["PATH"]
+    marker = mark(repo, repo, env, evidence)
+    result = git(repo, env, "commit", "--allow-empty", "-qm", "fixture no system timeout")
+    assert "could not retire the worktree review marker" not in result.stderr
+    assert not marker.exists()
+
+
+def test_installed_helper_reaps_git_on_discovery_timeout(installed_repo, tmp_path):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    marker = mark(repo, repo, env, evidence)
+    original = marker.read_bytes()
+    shims = tmp_path / "slow-git"
+    shims.mkdir()
+    witness = tmp_path / "child.pid"
+    fake_git = shims / "git"
+    fake_git.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$$\" > {shlex.quote(str(witness))}\nexec sleep 30\n")
+    fake_git.chmod(0o700)
+    env["PATH"] = str(shims) + os.pathsep + env["PATH"]
+
+    helper = repo / ".git/hooks/review_marker_storage.py"
+    result = run(repo, env, sys.executable, "-I", str(helper), check=False)
+    assert result.returncode == 1
+    assert marker.read_bytes() == original
+    child = int(witness.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
 
 
 def test_sync_inventory_accepts_the_regular_installed_helper(monkeypatch):

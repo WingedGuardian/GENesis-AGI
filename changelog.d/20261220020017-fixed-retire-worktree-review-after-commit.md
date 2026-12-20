@@ -1,1 +1,1 @@
-- The managed Git hook clears the committed worktree's review evidence after a successful commit and warns when cleanup fails.
+- The managed Git hook retires the committed worktree's review marker after a successful commit and warns when cleanup fails.

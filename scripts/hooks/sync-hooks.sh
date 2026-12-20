@@ -16,7 +16,7 @@
 #
 # Exit codes:
 #     0 — all hooks in sync (or newly synced)
-#     1 — could not locate git hooks dir (non-fatal for callers; hooks degrade)
+#     1 — could not locate git hooks dir or install a hook or helper
 #     2 — one or more user-modified hooks skipped (caller may want to warn)
 
 set -u
@@ -122,7 +122,7 @@ _sha256_of() {
 _atomic_install() {
     local src="$1" dst="$2"
     local tmp="$dst.tmp.$$"
-    if cp "$src" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$dst"; then
+    if cp "$src" "$tmp" && chmod +x "$tmp" && mv -fT -- "$tmp" "$dst"; then
         return 0
     fi
     rm -f "$tmp" 2>/dev/null
@@ -218,12 +218,22 @@ _sync_helper() {
     SYNCED=$((SYNCED + 1))
 }
 
-for h in "${HOOKS_TO_SYNC[@]}"; do
-    _sync_one "$h"
-done
+# Install helpers first so a failed helper install cannot publish a hook
+# that calls an unavailable file.
+if [[ -f "$HOOKS_SRC/post-commit" && ! -f "$HOOKS_SRC/review_marker_storage.py" ]]; then
+    _warn "missing helper: review_marker_storage.py"
+    exit 1
+fi
 
 for h in "${HELPERS_TO_SYNC[@]}"; do
-    _sync_helper "$h"
+    if ! _sync_helper "$h"; then
+        _warn "could not install helper: $h"
+        exit 1
+    fi
+done
+
+for h in "${HOOKS_TO_SYNC[@]}"; do
+    _sync_one "$h" || exit 1
 done
 
 if [[ $SYNCED -gt 0 ]]; then

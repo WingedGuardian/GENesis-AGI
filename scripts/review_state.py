@@ -286,13 +286,12 @@ def _worktree_root(cwd: str | None = None, *, deadline: float | None = None) -> 
         result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
             timeout=_deadline_timeout(deadline, 5),
             cwd=cwd,
             env=git_env(),
         )
-        root = result.stdout.strip()
-        if root:
+        root = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        if result.returncode == 0 and os.path.isabs(root):
             # realpath so the git-success key matches the fallback (which resolves
             # symlinks) for the SAME worktree — otherwise a git-success mark and a
             # git-failed hook check could compute different keys and disagree.

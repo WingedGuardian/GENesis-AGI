@@ -24,7 +24,9 @@ SRC_POST_COMMIT="$WORKTREE_ROOT/scripts/hooks/post-commit"
 SRC_AUDIT_HELPER="$WORKTREE_ROOT/scripts/hooks/emit_bugfix_audit.py"
 SRC_ADMISSION_SHIM="$WORKTREE_ROOT/scripts/hooks/db_admission_check.py"
 
-TEST_ROOT=$(mktemp -d ~/tmp/phase6-upgrade-XXXXXX)
+TEST_ROOT=$(mktemp -d ~/tmp/phase6-upgrade-XXXXXX) || exit 1
+export HOME="$TEST_ROOT/home"
+mkdir -p "$HOME" || exit 1
 
 _assert() {
     local label="$1"
@@ -50,6 +52,7 @@ _make_fake_genesis_repo() {
     # reads from must therefore contain them all, or the sync silently
     # installs a helper whose sibling import cannot resolve.
     cp "$SRC_ADMISSION_SHIM" "$dir/scripts/hooks/db_admission_check.py"
+    cp "$WORKTREE_ROOT/scripts/hooks/review_marker_storage.py" "$dir/scripts/hooks/review_marker_storage.py"
     cp "$WORKTREE_ROOT/scripts/hooks/sync-hooks.sh" "$dir/scripts/hooks/sync-hooks.sh"
     chmod +x "$dir/scripts/hooks/"*.sh "$dir/scripts/hooks/"*.py 2>/dev/null
     cd "$dir"

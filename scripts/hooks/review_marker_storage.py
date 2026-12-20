@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import signal
 import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,20 +15,23 @@ def worktree_key(root: str) -> str:
     return hashlib.sha256(root.encode()).hexdigest()[:12]
 
 
+class _RetirementDeadline(RuntimeError):
+    """The installed callback exceeded its overall time limit."""
+
+
+def _retirement_timed_out(_signal_number, _frame) -> None:
+    raise _RetirementDeadline
+
+
 def _retire_committed_worktree_marker() -> None:
-    # Git runs post-commit from the worktree root. Require both Git and the
-    # marker writer's path normalization to agree with that directory.
+    # Git runs post-commit from the worktree root. Remove only the newline
+    # that terminates Git's output, keeping whitespace in the path itself.
     result = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, timeout=3,
     )
     root = str(Path.cwd().resolve())
-    reported = os.fsdecode(result.stdout)
-    git_root = Path(reported.removesuffix("\n"))
-    if (
-        not git_root.is_absolute()
-        or str(git_root.resolve()) != root
-        or os.path.realpath(reported.strip()) != root
-    ):
+    git_root = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+    if not git_root.is_absolute() or str(git_root.resolve()) != root:
         raise ValueError("Git did not confirm the hook's worktree")
 
     store = Path.home() / ".genesis"
@@ -56,7 +60,11 @@ def _retire_committed_worktree_marker() -> None:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, _retirement_timed_out)
+    signal.alarm(5)
     try:
         _retire_committed_worktree_marker()
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError, _RetirementDeadline):
         raise SystemExit(1) from None
+    finally:
+        signal.alarm(0)
