@@ -1183,8 +1183,13 @@ async def outreach_preferences(
     if errors:
         return {"error": "validation failed", "validation_errors": errors}
 
-    # Load current config, merge incoming preferences
-    current = _config or load_outreach_config()
+    # Merge into the file as it is now, not the startup snapshot in _config:
+    # a hand edit made since init must survive a save of unrelated fields.
+    try:
+        current = load_outreach_config()
+    except Exception as exc:
+        logger.error("Failed to read outreach config: %s", exc, exc_info=True)
+        return {"error": f"failed to read config: {exc}"}
 
     # Build merged values
     qh = preferences.get("quiet_hours", {})
