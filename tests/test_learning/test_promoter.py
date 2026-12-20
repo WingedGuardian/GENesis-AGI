@@ -468,3 +468,47 @@ async def test_draft_clearing_blocked_by_failure(db):
         "SELECT draft FROM procedural_memory WHERE id = ?", ("grad-fail",),
     )
     assert (await cursor.fetchone())[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_promotion_scan_never_reads_the_embedding_column(db, monkeypatch):
+    """The hourly pass reads every active row, so it must not pull the blob.
+
+    Each row's principle_embedding spills to its own overflow page. Read as
+    SELECT * over a few thousand rows, that held the server's one database
+    connection for up to two minutes on a slow disk, while nothing here uses
+    the embedding.
+    """
+    await _insert(
+        db, id="earned", task_type="t", success_count=3, confidence=0.65, draft=0,
+        principle_embedding=b"\x00" * 4096,
+    )
+    await _insert(
+        db, id="authored", task_type="t", lesson=json.dumps({"rule": "x"}),
+        principle_embedding=b"\x00" * 4096,
+    )
+    import genesis.learning.procedural.promoter as promoter
+
+    # The trigger-cache rebuild after a tier change has its own queries; this
+    # test is about the promoter's own scan.
+    async def _no_regenerate(_db):
+        return None
+
+    monkeypatch.setattr(promoter, "regenerate", _no_regenerate)
+    statements: list[str] = []
+    await db.set_trace_callback(statements.append)
+    try:
+        result = await promote_and_demote(db)
+    finally:
+        await db.set_trace_callback(None)
+
+    scans = [
+        s for s in statements
+        if s.lstrip().upper().startswith("SELECT") and "FROM procedural_memory" in s
+        and "lesson IS" in s
+    ]
+    assert len(scans) == 2, statements  # the earned scan and the lesson scan both ran
+    for sql in scans:
+        assert "SELECT *" not in sql
+        assert "principle_embedding" not in sql
+    assert result["promotions"] == 1  # the narrowed rows still drive promotion

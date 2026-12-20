@@ -3,6 +3,7 @@ import os
 import time
 from contextlib import closing
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,10 +15,43 @@ from tests.test_scripts.test_code_intel_runtime_capsule import runtime
 from tests.test_scripts.test_code_intel_source import isolated_modules as isolated_modules
 
 
+@pytest.mark.parametrize(("peak", "cap_override", "message"), [
+    ("below", None, ""),
+    ("at", None, "GitNexus memory headroom warning"),
+    ("above", None, "GitNexus memory headroom warning"),
+    (None, None, "GitNexus memory headroom unavailable"),
+    ("at", "max", "GitNexus memory headroom unavailable"),
+    ("at", "1", "GitNexus memory headroom unavailable"),
+])
+def test_peak_warning_threshold_and_missing_telemetry(scope, evidence, capsys, peak, cap_override, message):
+    probe, leaf, _ = scope
+    facts = probe.capture()
+    limit = (facts["memory_max"] * 85 + 99) // 100
+    if peak is not None:
+        (leaf / "memory.peak").write_text(str(limit + {"below": -1, "at": 0, "above": 1}[peak]))
+    if cap_override is not None:
+        (leaf / "memory.max").write_text(cap_override)
+    adapter()["log_memory_headroom"](SimpleNamespace(**evidence), facts, "fixture")
+    log = capsys.readouterr().err
+    if message:
+        assert message in log and "invocation_id=fixture" in log
+    else:
+        assert log == ""
+
+
+def test_peak_from_another_scope_identity_is_unavailable(scope, evidence, capsys):
+    probe, leaf, _ = scope
+    facts = probe.capture()
+    (leaf / "memory.peak").write_text(str(facts["memory_max"]))
+    facts["leaf"]["inode"] += 1
+    adapter()["log_memory_headroom"](SimpleNamespace(**evidence), facts, "fixture")
+    assert "GitNexus memory headroom unavailable" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('preparation_refused', [False, True])
 @pytest.mark.parametrize('payload_rc', [0, 1, 3, 4, 5, 75])
 def test_real_native_seam_requires_registered_preparation_and_durable_intent(
-        selection, scope, monkeypatch, preparation_refused, payload_rc):
+        selection, scope, monkeypatch, capsys, preparation_refused, payload_rc):
     snapshot, modules, environment, cwd, _, _, node = selection
     namespace = adapter()
     run = namespace.get('run')
@@ -65,6 +99,7 @@ with sqlite3.connect('file:'+os.environ['GN_FIXTURE_DB']+'?mode=ro',uri=True) as
     target = leaf.parents[1] / 'app-capped.slice' / (reserved['unit']+'.scope')
     target.parent.mkdir()
     leaf.rename(target)
+    (target/'memory.peak').write_text(str(7296 * 1024**2))
     membership = '/app-capped.slice/'+reserved['unit']+'.scope'
     for path in (proc/'self/cgroup', proc/'self/task'/str(os.getpid())/'cgroup'):
         path.write_text('0::'+membership+'\n')
@@ -99,6 +134,13 @@ with sqlite3.connect('file:'+os.environ['GN_FIXTURE_DB']+'?mode=ro',uri=True) as
     result = run(bound, modules, value, accepted_environment, startup=startup,
                  observe=observations.append, verify=lambda: None)
     state = queue.execution_status(claimed['context'])
+    logs = capsys.readouterr().err
+    if not preparation_refused and payload_rc == 0:
+        assert logs.count("GitNexus memory headroom warning") == 1
+        assert "peak_bytes=7650410496 cap_bytes=8589934592 remaining_bytes=939524096" in logs
+        assert "invocation_id=" + startup["invocation_id"] in logs
+    else:
+        assert "GitNexus memory headroom warning" not in logs
     assert observations and admissions
     assert state['control_closure'] is None, 'reporter cannot publish owner closure'
     if preparation_refused:

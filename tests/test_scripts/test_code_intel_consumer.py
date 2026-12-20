@@ -688,6 +688,8 @@ def test_disabled_cbm_preserves_generation_while_gitnexus_completes_once(consume
     assert len(rows) == 1 and {k: v for k, v in rows[0].items() if k != "age_s"} == before
     assert [event["provider"] for event in consumer.events()] == ["gitnexus"]
     assert len(_history(consumer)) == 1 and _history(consumer)[0]["provider"] == "gitnexus"
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "CBM unavailable — leaving request pending (reason above)" in log and "CBM disabled" not in log
 
 
 def test_disablement_after_idle_before_claim_restores_exact_generation(consumer):
@@ -704,6 +706,8 @@ def test_disablement_after_idle_before_claim_restores_exact_generation(consumer)
         and history[0]["typed_applied_state"] == "pending"
         and history[0]["typed_charged_attempts"] == 0
     )
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "CBM unavailable after claim — restored request (reason above)" in log
 
 
 def test_claim_uses_new_mode_without_widening_to_new_sibling(consumer):

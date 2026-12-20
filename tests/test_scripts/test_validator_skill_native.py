@@ -19,9 +19,9 @@ pytestmark = pytest.mark.skipif(
 
 def test_actual_pinned_client_discovers_single_source_symlink(tmp_path):
     binary = os.environ["GENESIS_CODEX_CLI_BIN"]
-    assert subprocess.check_output([binary, "--version"], text=True).strip() == "codex-cli 0.173.0"
+    assert subprocess.check_output([binary, "--version"], text=True).strip() == "codex-cli 0.177.4"
     assert hashlib.sha256(Path(binary).read_bytes()).digest() == bytes.fromhex(
-        "fd23df98 1d9e8453 e0ce40dd 40017ea0 d171bc46 d78e47dd e3ce793e e31d9d63"
+        "3a06dba7 1debee8e 224a2456 767df200 81b94478 eae5341a f05a8ba5 f132885f"
     )
     home = tmp_path / "codex"
     home.mkdir(mode=0o700)

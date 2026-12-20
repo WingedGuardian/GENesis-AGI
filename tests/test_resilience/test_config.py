@@ -1,5 +1,6 @@
 """Tests for resilience config loader."""
 
+import logging
 from textwrap import dedent
 
 from genesis.resilience.config import (
@@ -73,3 +74,25 @@ def test_load_config_empty_yaml(tmp_path):
     p.write_text("")
     cfg = load_config(p)
     assert cfg == ResilienceConfig()
+
+
+def test_load_config_malformed_yaml_falls_back_to_defaults(
+    tmp_path, monkeypatch, caplog
+):
+    """#2414: an unparseable base file warns and yields defaults, with no overlay.
+
+    Unlike the empty-file case above, this enters the ``YAMLError`` handler in
+    ``load_config`` — removing that handler makes this test raise instead.
+    """
+    # Isolate the user overlay dir so a local overlay cannot change the result.
+    monkeypatch.setattr(
+        "genesis._config_overlay._user_config_dir", lambda: tmp_path / "user-config"
+    )
+    p = tmp_path / "resilience.yaml"
+    p.write_text("flapping: [")
+    with caplog.at_level(logging.WARNING, logger="genesis.resilience.config"):
+        cfg = load_config(p)
+    assert cfg == ResilienceConfig()
+    assert any(
+        "Failed to parse resilience config" in r.getMessage() for r in caplog.records
+    ), "a malformed base file must warn, not degrade in silence"

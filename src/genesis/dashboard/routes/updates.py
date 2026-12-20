@@ -326,7 +326,7 @@ def update_check():
         remote = update_remote(_GENESIS_ROOT)
     except (UpdateRemoteError, OSError, subprocess.SubprocessError) as exc:
         logger.error("cannot choose the update remote: %s", exc)
-        return jsonify({"error": f"cannot choose the update remote: {exc}"}), 502
+        return jsonify({"error": "cannot choose the update remote (see server log)"}), 502
     ref = tracking_ref(remote)
 
     # Fetch branch first (must succeed), then force-update tags separately

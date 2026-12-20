@@ -1159,8 +1159,9 @@ This is NOT a new system on top of Agent Zero. It's how Agent Zero's multi-agent
 > execution (CC background sessions), and quality assessment. References to "Claude SDK"
 > and "OpenCode" as separate engines now map to CC directly. AZ retains signal collection
 > and infrastructure. Sub-agent coordination principles still apply — CC spawns sub-tasks
-> following the same centralized orchestration topology. See
-> `docs/plans/2026-03-07-agentic-runtime-design.md`.
+> following the same centralized orchestration topology. (The standalone runtime
+> design plan `2026-03-07-agentic-runtime-design.md` was removed in #499; see
+> `docs/architecture/CURRENT.md` for the current runtime map.)
 
 ### Pre-Execution Assessment
 

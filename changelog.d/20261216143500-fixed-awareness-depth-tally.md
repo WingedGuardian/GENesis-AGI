@@ -1,0 +1,1 @@
+- The health snapshot's awareness depth breakdown now covers the last 24 hours instead of everything since midnight the day before, and it reads that window through the creation-time index. The old query scanned the whole tick table on every health snapshot (under a second on a warm cache, minutes on a busy disk).

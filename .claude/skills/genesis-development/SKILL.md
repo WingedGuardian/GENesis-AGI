@@ -441,9 +441,15 @@ never receive the value.
 
 ### Code Intelligence
 
-CLAUDE.md "Code Intelligence" picks the tool by the question. The decision
-matrix and freshness model: `.claude/docs/code-intelligence.md`; syntax, the
-`CodeRelation` edge model and Cypher examples: `.claude/docs/code-intelligence-guide.md`.
+At first exploration use the route in CLAUDE.md “Code Intelligence”.
+For a Python caller check, discover a deferred tool with
+`ToolSearch select:mcp__serena__find_referencing_symbols` and call it with
+the definition file and name. Give a development subagent the target
+checkout and question. A client started on main can still serve main
+while editing a linked tree. Verify branch-sensitive results locally and
+use local search immediately if the tool is unavailable or slow.
+See `.claude/docs/code-intelligence.md` for the decision matrix and
+`.claude/docs/code-intelligence-guide.md` for graph syntax.
 
 ### Anti-Rationalization
 
@@ -500,6 +506,18 @@ thinking any of these, STOP — you are rationalizing a shortcut.
   **Verify it saw a diff at all**: a clean verdict that does not demonstrate WHAT it
   reviewed is void, and a false clean from the cross-model gate is worse than no review.
   Do not merge on a same-model-only review.
+- **A named model is not a route.** "Use model X" names a model, not a vendor,
+  transport or API. Resolve the name to the route this install has sanctioned for the
+  PURPOSE at hand: `config/model_routing.yaml` (with its install overlay
+  `config/model_routing.local.yaml`, `docs/architecture/CONFIG_SOURCES.md`) maps call
+  sites to providers, while `config/model_profiles.yaml` only describes models and where
+  they are available, not what this install has sanctioned. An install may keep further
+  routes (a reviewer, for example) in local config the public repo does not ship, so
+  "not in the repo" never means "does not exist". A provider registered for one purpose
+  (triage, say) is not thereby a route for another (review). If no sanctioned route is
+  found, stop and ask; never supply the transport yourself. Your training data answers
+  with the best-known vendor for that model, not the one this install uses, and a key
+  that happens to exist in `secrets.env` is not permission to call that service.
 
 ### Private data never reaches the public repo
 

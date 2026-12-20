@@ -66,7 +66,15 @@ def load_config(path: Path | None = None) -> ResilienceConfig:
     from genesis._config_overlay import merge_local_overlay
 
     with open(config_path) as f:
-        raw = yaml.safe_load(f) or {}
+        try:
+            raw = yaml.safe_load(f) or {}
+        except yaml.YAMLError as exc:
+            logger.warning(
+                "Failed to parse resilience config at %s — using defaults: %s",
+                config_path,
+                exc,
+            )
+            raw = {}
     raw = merge_local_overlay(raw, config_path)
 
     return ResilienceConfig(

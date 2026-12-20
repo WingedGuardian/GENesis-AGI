@@ -7,6 +7,11 @@ pending embeddings, the stores ``MemoryStore.store`` wrote through it), and
 prints what the repair would do:
 
 - rows per store and per source, and rows the S3 guard skips;
+- what boot would decide now, from the migration's own read-only ``readiness``
+  check: the cutoff and arrival (the stored ones when an earlier attempt saved
+  them; computed now otherwise, and never saved), the memory servers that may
+  still run the old rule (B3), the memories waiting on a pending embedding not
+  yet embedded (PC-13), and whether an earlier attempt left backups;
 - tokens restored per original spelling and per proving tier;
 - tokens left, by reason;
 - the full table of distinct garbled tokens with their restoration and the
@@ -39,7 +44,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-import yaml
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_DIR / "src"
@@ -48,41 +52,27 @@ if str(SRC_DIR) not in sys.path:
 
 import genesis  # noqa: E402
 from genesis import env  # noqa: E402
-from genesis.memory import entity_resolution  # noqa: E402
+from genesis.db.data_migrations import (  # noqa: E402
+    d20261215064530_repair_alias_rewritten_text as repair,
+)
+from genesis.db.data_migrations._util import MigrationDependencyUnavailable  # noqa: E402
+from genesis.memory import (  # noqa: E402
+    alias_repair_rows,
+    entity_resolution,  # noqa: F401 - tests set the alias file's path on it
+)
 from genesis.memory.alias_repair import (  # noqa: E402
-    ReferenceSet,
     Row,
     RowPlan,
     created_before,
-    fix_cutoff,
-    install_references,
     old_rule_could_produce,
-    plan_row,
-    read_source_messages,
-    repo_source_tokens,
-    source_index,
     spellings,
 )
+from genesis.memory.alias_repair_rows import PAYLOAD_KEYS, chunks  # noqa: E402
 
 _BATCH = 256
-_PAYLOAD_KEYS = ["source", "transcript_path", "source_line_range"]
-_KU_COLUMNS = ("concept", "body", "relationships", "caveats")
 
-
-def _aliases() -> dict[str, str]:
-    """The alias map as ``load_aliases`` reads it (``aliases`` then ``discovered``),
-    read directly: that loader writes the seed file when it is missing, and a dry
-    run writes nothing. A missing file means the seed, parsed in memory."""
-    try:
-        text = entity_resolution._ALIAS_PATH.read_text()
-    except FileNotFoundError:
-        text = entity_resolution._SEED_ALIASES
-    data = yaml.safe_load(text) or {}
-    found: dict[str, str] = {}
-    for section in ("aliases", "discovered"):
-        if isinstance(part := data.get(section), dict):
-            found.update({str(k): str(v) for k, v in part.items()})
-    return found
+#: The alias map, read without the loader that writes the seed file.
+_aliases = alias_repair_rows.read_alias_map
 
 
 def _db_is_fenced(db_path: Path) -> bool:
@@ -144,11 +134,6 @@ def _publish(staging: Path, dest: Path) -> None:
         raise ValueError(f"--table-out {dest} could not be published: {exc}") from None
 
 
-def _chunks(items: list[str], size: int = _BATCH):
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
-
-
 def _payloads(http: httpx.Client, collection: str, ids: list[str]) -> dict[str, dict]:
     """Payload fields of existing points, read by id. Ids Qdrant cannot hold
     (not a UUID) are skipped rather than failing the batch."""
@@ -160,10 +145,10 @@ def _payloads(http: httpx.Client, collection: str, ids: list[str]) -> dict[str, 
             valid.append(mid)
         except ValueError:
             continue
-    for batch in _chunks(valid):
+    for batch in chunks(valid, _BATCH):
         resp = http.post(
             f"/collections/{collection}/points",
-            json={"ids": batch, "with_payload": _PAYLOAD_KEYS, "with_vector": False},
+            json={"ids": batch, "with_payload": PAYLOAD_KEYS, "with_vector": False},
         )
         resp.raise_for_status()
         for point in resp.json()["result"]:
@@ -171,97 +156,11 @@ def _payloads(http: httpx.Client, collection: str, ids: list[str]) -> dict[str, 
     return out
 
 
-def _range(value) -> tuple[int, int] | None:
-    if isinstance(value, str) and "," in value:
-        value = value.split(",", 1)
-    try:
-        return int(value[0]), int(value[1])
-    except (TypeError, ValueError, IndexError):
-        return None
-
-
-def _by_id(db: sqlite3.Connection, sql: str, ids: list[str]) -> list[tuple]:
-    rows: list[tuple] = []
-    for batch in _chunks(ids, 500):
-        rows += db.execute(sql.format(marks=",".join("?" * len(batch))), batch).fetchall()
-    return rows
-
-
 def read_rows(db: sqlite3.Connection, http: httpx.Client, canonicals: list[str]) -> list[Row]:
-    """Every stored text the old rule rewrote that holds a canonical form, with its
-    proof sources; none without a canonical form (no alias rewrites anything).
-
-    Only ``MemoryStore.store`` ran the old rule, so the targets are what it wrote:
-    memory text (``memory_fts``, one row per memory, by collection) and pending
-    embeddings not yet embedded. Observations and knowledge units were stored as
-    written and are not targets; a knowledge unit linked to a memory is its proof."""
-    if not canonicals:
-        return []
-    where = "(" + " OR ".join("instr({col}, ?) > 0" for _ in canonicals) + ")"
-
-    def hits(sql: str, col: str, also: str = "") -> list[tuple]:
-        query = f"{sql} WHERE {also}{where.format(col=col)}"  # noqa: S608 - fixed fragments
-        return db.execute(query, canonicals).fetchall()
-
-    memories = hits("SELECT memory_id, content, collection FROM memory_fts", "content")
-    queued = hits(
-        "SELECT id, memory_id, content FROM pending_embeddings",
-        "content",
-        "status != 'embedded' AND ",
+    """``alias_repair_rows.read_rows``, with payloads read by id over HTTP."""
+    return alias_repair_rows.read_rows(
+        db, lambda collection, ids: _payloads(http, collection, ids), canonicals
     )
-    ids = sorted({m[0] for m in memories} | {q[1] for q in queued})
-    by_collection: dict[str, list[str]] = defaultdict(list)
-    for mid, _, collection in memories:
-        by_collection[collection].append(mid)
-    payloads: dict[str, dict] = {}
-    for collection, cids in by_collection.items():
-        payloads.update(_payloads(http, collection, cids))
-    pending: dict[str, tuple] = {}
-    for r in _by_id(
-        db,
-        "SELECT memory_id, source, transcript_path, source_line_range, created_at "
-        "FROM pending_embeddings WHERE memory_id IN ({marks}) ORDER BY created_at, id",
-        ids,
-    ):
-        pending.setdefault(r[0], r[1:])
-    meta = {
-        r[0]: r[1:]
-        for r in _by_id(
-            db,
-            "SELECT memory_id, source_subsystem, created_at FROM memory_metadata "
-            "WHERE memory_id IN ({marks})",
-            ids,
-        )
-    }
-    cols = ", ".join(_KU_COLUMNS)
-    # every unit linked to a memory: units that disagree leave its tokens ambiguous
-    knowledge: dict[str, list[str]] = defaultdict(list)
-    for r in _by_id(
-        db,
-        f"SELECT qdrant_id, {cols} FROM knowledge_units WHERE qdrant_id IN ({{marks}})",  # noqa: S608 - fixed fragments
-        ids,
-    ):
-        knowledge[r[0]].append("\n".join(t for t in r[1:] if t))
-
-    def proof(mid: str) -> dict:
-        """The one proof bundle every copy of memory ``mid`` is planned from."""
-        payload = payloads.get(mid, {})
-        p_source, p_path, p_range, p_created = pending.get(mid, (None, None, None, None))
-        subsystem, created_at = meta.get(mid, (None, None))
-        return {
-            "memory_id": mid,
-            "source": payload.get("source") or p_source or subsystem or "unknown",
-            "transcript_path": payload.get("transcript_path") or p_path,
-            "line_range": _range(payload.get("source_line_range") or p_range),
-            "knowledge_text": "\n".join(knowledge[mid]) if mid in knowledge else None,
-            "created_at": created_at or p_created,
-        }
-
-    rows = [Row(id=mid, store=s, content=c, **proof(mid)) for mid, c, s in memories]
-    rows += [
-        Row(id=pid, store="pending_embeddings", content=c, **proof(mid)) for pid, mid, c in queued
-    ]
-    return rows
 
 
 def _label(source: str) -> str:
@@ -300,11 +199,17 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
         "Rows with candidate tokens, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in plans),
     )
-    changed = [p for p in plans if p.new != p.row.content]
+    changed = alias_repair_rows.targets(plans)
     table(
         "Rows the repair would change, per store and source",
         Counter(f"{p.row.store} / {_label(p.row.source)}" for p in changed),
     )
+    print(
+        "\n(An upper bound: at write time the repair skips a copy changed since "
+        "planning, a memory with a pending delete, and a point whose payload disagrees.)",
+        file=out,
+    )
+    _readiness(args.ready, out)
 
     by_text: dict[tuple[str, str], set[str]] = defaultdict(set)
     for p in plans:
@@ -356,6 +261,30 @@ def report(rows: list[Row], plans: list[RowPlan], args, out, table_file=None) ->
             print(f"    before: …{_context(plan.row.content, d.start, len(d.token))}…", file=out)
             print(f"    after:  …{_context(plan.new, d.start + shift, len(d.restored))}…", file=out)
             shift += len(d.restored) - len(d.token)
+
+
+_READINESS = (
+    ("servers", "pre-fix memory servers alive (started before the arrival + 1 s)"),
+    ("hidden", "why the process table is incomplete (None: it is complete)"),
+    (
+        "waiting",
+        "Memories the repair waits on (a pending embedding not yet embedded, by memory id, "
+        "planned or backed up; never rewritten, repaired once embedded)",
+    ),
+    ("backed_up", "memories backed up by an earlier attempt"),
+)
+
+
+def _readiness(ready: dict, out) -> None:
+    """What boot would decide now, from the migration's own ``readiness`` check."""
+    print("\n## What boot would decide now (the migration's readiness check)", file=out)
+    for key, label in _READINESS:
+        if key in ready:
+            print(f"{label}: {ready[key]}", file=out)
+    verdict = ready["blocker"] and f"defer ({ready['blocker']})"
+    if not verdict:
+        verdict = "repair the rows above" if ready["cutoff"] else "complete, nothing repaired"
+    print(f"boot would: {verdict}", file=out)
 
 
 def main(
@@ -412,12 +341,13 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
     args.aliases = _aliases()
     spelled = spellings(args.aliases)
     repo = repo or env.repo_root()
-    if references is None:
-        references = install_references(repo, [env.genesis_home(), env.claude_home()])
-    if source is None:
-        source = repo_source_tokens(repo, args.aliases)
-    if veto is None:
-        veto = repo_source_tokens(repo, args.aliases, about_rule=True)
+    if references is None or source is None or veto is None:
+        found = alias_repair_rows.planning_inputs(
+            repo, args.aliases, [env.genesis_home(), env.claude_home()]
+        )
+        references = found[0] if references is None else references
+        source = found[1] if source is None else source
+        veto = found[2] if veto is None else veto
     print(
         f"# Alias-text repair dry run, {datetime.now(UTC).isoformat(timespec='seconds')}", file=out
     )
@@ -430,37 +360,47 @@ def _plan_and_report(args, db_path, table, http, references, source, veto, repo,
 
     db = _open_read_only(db_path)
     client = http or httpx.Client(base_url=args.qdrant_url or env.qdrant_url(), timeout=60)
+    planned: dict = {}
+
+    def plan(cutoff, reader=lambda collection, ids: _payloads(client, collection, ids)):
+        planned["rows"] = rows = alias_repair_rows.read_rows(db, reader, list(spelled))
+        planned["plans"] = plans = alias_repair_rows.plan_rows(
+            rows,
+            aliases=args.aliases,
+            cutoff=cutoff,
+            references=references,
+            source=source,
+            veto=veto,
+        )
+        return {p.row.memory_id or p.row.id for p in plans if p.new != p.row.content}
+
     try:
-        args.cutoff, why = fix_cutoff(db, repo)
+        try:
+            state = repair._read_state()
+            stored = all(repair._stored_time(state, key) for key in ("cutoff", "arrival"))
+            args.ready = repair.readiness(db, state, plan, save=False, repo=repo)
+            why = args.ready["why"]
+        except MigrationDependencyUnavailable as exc:  # the boot defers on it too
+            args.ready = {"cutoff": None, "blocker": str(exc)}
+            why = f"unreadable now, try again: {exc}"
+        args.cutoff = args.ready["cutoff"]
         if args.cutoff is None:
             print(f"fix cutoff: UNKNOWN ({why}); nothing is planned", file=out)
         else:
             print(f"fix cutoff: {args.cutoff.isoformat()} ({why})", file=out)
-        rows = read_rows(db, client, list(spelled))
+            print(
+                f"fix arrival: {args.ready['arrival'].isoformat()} "
+                f"({'stored by an earlier attempt' if stored else 'computed now, not saved'})",
+                file=out,
+            )
+        if "plans" not in planned:  # nothing can be planned: no Qdrant read, which may be down too
+            plan(args.cutoff, lambda _c, _ids: {})
     finally:
         db.close()
         if http is None:
             client.close()
 
-    refs = ReferenceSet(references)
-    source_set = source_index(source)
-    plans = [
-        plan
-        for row in rows
-        if (
-            plan := plan_row(
-                row,
-                aliases=args.aliases,
-                references=refs,
-                read_transcript=read_source_messages,
-                source=source_set,
-                veto=source_index(veto),
-                cutoff=args.cutoff,
-            )
-        )
-        is not None
-    ]
-    report(rows, plans, args, out, table)
+    report(planned["rows"], planned["plans"], args, out, table)
 
 
 def _open_read_only(db_path: Path):

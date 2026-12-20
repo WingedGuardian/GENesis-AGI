@@ -910,6 +910,22 @@ _sync_git_hooks() {
     esac
 }
 
+# A pull that moved HEAD queues a code-intel reindex. The post-commit hook queues
+# one only for commits made in this checkout, so without this the indexes stay at
+# the last such commit across every code-only deploy. The idle-gated runner
+# consumes the request; nothing indexes here. Called beside each hook sync, so a
+# deploy never lengthens the outage for it. Foreground, without the lock, never fatal.
+_queue_code_intel_index() {
+    [ -n "${_PULL_FROM:-}" ] && [ "$_PULL_FROM" != "$SHA" ] || return 0
+    [ -f "$GENESIS_ROOT/scripts/lib/index_marker.py" ] || return 0
+    if python3 -I -S "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
+            --tools both --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
+        echo "  Code-intel reindex queued for the idle-gated runner."
+    else
+        echo "  NOTE: the code-intel reindex request was not queued; the indexes keep their last state."
+    fi
+}
+
 case "$MODE" in
     deploy|pull)
         _pull "$_branch"
@@ -936,6 +952,7 @@ python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME
     || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
 
 if [ "$MODE" = pull ]; then
+    _queue_code_intel_index
     _report_pending "$_PULL_FROM"
     echo "  Pulled — tree at $SHA (no restart)."
     exit 0
@@ -954,6 +971,7 @@ _read_baseline
 if [ "$MODE" = deploy ] && [ -z "$_STOPPED" ] && [ -n "$SERVING" ] && _runtime_held "$SHA"; then
     echo "  Nothing to deploy: the files the server loads are the ones it booted from ($SERVING), and have been since."
     _sync_git_hooks
+    _queue_code_intel_index
     echo "  Tree at $SHA; no restart."
     exit 0
 fi
@@ -978,6 +996,7 @@ systemctl --user restart genesis-server {_UPDATE_LOCK_FD}>&-
 _STOPPED=""
 _PHASE="restarted"
 [ "$MODE" = deploy ] && _sync_git_hooks
+[ "$MODE" = deploy ] && _queue_code_intel_index
 
 # Is the RESTARTED unit the one serving? A 200 from the port alone cannot say: a
 # server started outside systemd (update.sh's nohup fallback) can keep answering

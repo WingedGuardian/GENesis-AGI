@@ -1,0 +1,1 @@
+- The first chat reply of a new session no longer waits while the previous session is bookmarked. Bookmarking runs a model extraction that once delayed a Telegram reply by over a minute and a half; it now runs in the background.

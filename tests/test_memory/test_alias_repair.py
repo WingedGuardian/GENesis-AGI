@@ -20,10 +20,12 @@ from genesis.memory.alias_repair import (
     EXTERNAL_SLUGS,
     FIX_MIGRATION,
     FIX_MIGRATION_PATH,
+    CutoffUnreadable,
     GitReadError,
     ReferenceSet,
     Row,
     fix_cutoff,
+    fix_dates,
     install_references,
     plan_row,
     read_source_messages,
@@ -492,7 +494,8 @@ def _history(
     attempts: int = 1,
 ) -> tuple[sqlite3.Connection, Path, dict[str, str]]:
     """A repo whose commit "fix" adds the fix's migration, and a DB recording
-    ``updates`` as (started_at, old, new) by commit label, plus the migration's first run.
+    ``updates`` as (started_at, old, new[, completed_at]) by commit label, plus the
+    migration's first run.
     ``reflog`` replaces HEAD's reflog with (old, new, ISO time) moves by label; by
     default it is empty, so only update_history can date the fix."""
     repo = _git_repo(tmp_path / "r", {"README": b"x\n"})
@@ -519,7 +522,8 @@ def _history(
         ).stdout.strip()
     db = sqlite3.connect(tmp_path / "g.db")
     db.execute(
-        "CREATE TABLE update_history (id TEXT, started_at TEXT, old_commit TEXT, new_commit TEXT)"
+        "CREATE TABLE update_history (id TEXT, started_at TEXT, old_commit TEXT, new_commit TEXT,"
+        " completed_at TEXT)"
     )
     db.execute("CREATE TABLE data_migrations (id TEXT, started_at TEXT, attempts INTEGER)")
 
@@ -527,8 +531,11 @@ def _history(
         return shas.get(label, label)[:9] if label else None
 
     db.executemany(
-        "INSERT INTO update_history VALUES (?, ?, ?, ?)",
-        [(str(i), at, short(old), short(new)) for i, (at, old, new) in enumerate(updates)],
+        "INSERT INTO update_history VALUES (?, ?, ?, ?, ?)",
+        [
+            (str(i), at, short(old), short(new), done[0] if done else None)
+            for i, (at, old, new, *done) in enumerate(updates)
+        ],
     )
     if first_run is not None:
         db.execute(
@@ -668,7 +675,7 @@ def test_fix_cutoff_never_lands_after_the_fix_reached_disk(tmp_path, updates):
         ([("2027-11-08T03:42:37+00:00", "fix", "later")], "2027-11-08T04:12:37+00:00"),
         # the fix's migration ran before any update brought the fix
         ([(T1, "base", "fix")], "2027-11-07T19:42:37+00:00"),
-        # an update after the fix commit was made names a commit unknown to this clone
+        # an update after the fix commit was made names a commit this clone does not hold
         ([("2027-11-07T06:42:37+00:00", "deadbeef1", "deadbeef2"), (T1, "base", "fix")], None),
         # one before the squash was made, but after any tree could hold the fix: a
         # candidate merge this clone no longer has may have deployed it (4910061643)
@@ -1214,3 +1221,180 @@ def test_the_cut_comes_before_the_filters():
 
     text = "<system-reminder>" + "a" * 1900 + "</system-reminder> x/claude-code-kit " + "b" * 200
     assert "claude-code-kit" not in extractor_view(text)
+
+
+# F-2: the reflog is read through one public seam. PC-11 (3): a seam that cannot be
+# imported, loaded or read is a read that failed NOW, so fix_cutoff raises
+# CutoffUnreadable (the migration retries) rather than answering "no cutoff".
+@pytest.mark.parametrize("how", ["none", "import", "load", "raise"])
+def test_an_unusable_reflog_seam_is_reflog_unknown(tmp_path, monkeypatch, how):
+    """The reflog here DOES date the fix ("none" proves it), so only the injected
+    failure can take the answer away."""
+    import sys
+
+    import genesis.observability as obs_pkg
+    from genesis.observability import head_reflog
+
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
+        None,
+        reflog=_PULLED + _THEN_UPDATE,
+    )
+    if how == "import":
+        monkeypatch.setitem(sys.modules, "genesis.observability.head_reflog", None)
+        monkeypatch.delattr(obs_pkg, "head_reflog")
+    elif how == "load":
+        monkeypatch.setattr(head_reflog, "load_reader", lambda: None)
+    elif how == "raise":
+
+        def boom(_repo):
+            raise RuntimeError("broken reader")
+
+        monkeypatch.setattr(head_reflog, "read", boom)
+    if how == "none":
+        assert fix_cutoff(db, repo)[0] == AT_PULL
+        return
+    expected = {
+        "import": "reader is unusable (ModuleNotFoundError)",
+        "load": "cannot be read",
+        "raise": "reader is unusable (RuntimeError)",
+    }[how]
+    with pytest.raises(CutoffUnreadable, match=expected.replace("(", r"\(").replace(")", r"\)")):
+        fix_cutoff(db, repo)
+
+
+# b2 review SF-4 / PC-11 (3): a check that could not RUN is not an answer. It raises
+# CutoffUnreadable (the migration retries next boot); a commit this clone does not
+# hold stays the definitive "no cutoff" (test_fix_cutoff_fails_closed).
+def test_a_commit_git_could_not_check_is_unreadable(tmp_path, monkeypatch):
+    import importlib
+
+    # the package re-exports a function under the module's name: fetch the module
+    deploy_health = importlib.import_module("genesis.observability.snapshots.deploy_health")
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], None)
+    monkeypatch.setattr(deploy_health, "_run_git", lambda *a, **k: (-1, "", "timeout"))
+    with pytest.raises(CutoffUnreadable, match="could not check"):
+        fix_cutoff(db, repo)
+
+
+def test_a_failed_git_read_on_the_reflog_path_is_unreadable(tmp_path, monkeypatch):
+    """A reflog-only install (the fix came by a pull): a git read that fails there
+    is transient, never "no cutoff"."""
+    import genesis.memory.alias_repair as ar
+
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later")],
+        None,
+        reflog=_PULLED + _THEN_UPDATE,
+    )
+    real = ar._git
+
+    def flaky(repo_, *args, **kw):
+        if args[:2] == ("rev-parse", "HEAD"):
+            raise ar.GitReadError("git rev-parse: [Errno 24] Too many open files")
+        return real(repo_, *args, **kw)
+
+    monkeypatch.setattr(ar, "_git", flaky)
+    with pytest.raises(CutoffUnreadable, match="Too many open files"):
+        fix_cutoff(db, repo)
+
+
+def test_a_reflog_commit_the_clone_does_not_hold_is_a_definitive_answer(tmp_path):
+    """The reflog names a commit garbage-collected from this clone: no cutoff, with
+    the reason, rather than a deferral that never ends."""
+    db, repo, shas = _history(tmp_path, [("2027-11-08T03:42:37+00:00", "fix", "later")], None)
+    gone = "e" * 40
+    moves = [
+        ("0" * 40, shas["base"], "2026-11-06T19:42:37+00:00"),
+        (shas["base"], gone, PULL),
+        (gone, shas["later"], "2027-11-08T03:42:37+00:00"),
+    ]
+    (repo / ".git" / "logs" / "HEAD").write_text(
+        "".join(
+            f"{o} {n} t <t@example.com> {int(datetime.fromisoformat(at).timestamp())} +0000\tmove\n"
+            for o, n, at in moves
+        )
+    )
+    cutoff, why = fix_cutoff(db, repo)
+    assert cutoff is None and "does not hold" in why, why
+
+
+def test_an_unreadable_deploy_history_or_git_is_unreadable(tmp_path):
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], None)
+    with pytest.raises(CutoffUnreadable, match="git"):
+        fix_cutoff(db, tmp_path / "not-a-repo")
+    db.execute("DROP TABLE update_history")
+    with pytest.raises(CutoffUnreadable, match="deploy history"):
+        fix_cutoff(db, repo)
+
+
+# ── PR #5842 round 1: the fix's arrival (PC-13 (b)) and bounded git reads ────
+
+
+def test_the_arrival_is_when_the_delivering_update_completed(tmp_path):
+    done = "2027-11-08T01:12:37+02:00"  # 2027-11-07T23:12:37Z
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None)
+    cutoff, why, arrival = fix_dates(db, repo)
+    assert (cutoff, "update" in why) == (AT_T1, True)  # the row cutoff is unchanged
+    assert arrival == datetime(2027, 11, 7, 23, 12, 37, tzinfo=UTC)
+    assert fix_cutoff(db, repo) == (cutoff, why)
+
+
+@pytest.mark.parametrize("done", [None, "2027-11-07T23:12:37"])
+def test_an_unreadable_completion_puts_the_arrival_at_now(tmp_path, done):
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None)
+    asked = datetime.now(UTC)
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == AT_T1 and asked <= arrival <= datetime.now(UTC)
+
+
+def test_the_reflog_arrival_is_the_move_itself_with_no_lead(tmp_path):
+    db, repo, _ = _history(
+        tmp_path,
+        [("2027-11-08T03:42:37+00:00", "fix", "later", "2027-11-08T04:12:37+00:00")],
+        None,
+        reflog=_PULLED + _THEN_UPDATE,
+    )
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == AT_PULL
+    assert arrival == AT_PULL + timedelta(seconds=60)
+
+
+def test_with_both_records_the_later_arrival_stands(tmp_path):
+    reflog = [
+        ("zero", "base", "2026-11-06T19:42:37+00:00"),
+        ("base", "fix", "2027-11-07T21:42:37+00:00"),
+        *_THEN_UPDATE,
+    ]
+    done = "2027-11-07T23:12:37+00:00"
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix", done)], None, reflog=reflog)
+    cutoff, _, arrival = fix_dates(db, repo)
+    assert cutoff == datetime(2027, 11, 7, 21, 41, 37, tzinfo=UTC)
+    assert arrival == datetime(2027, 11, 7, 23, 12, 37, tzinfo=UTC)
+
+
+def test_no_cutoff_has_no_arrival(tmp_path):
+    db, repo, _ = _history(tmp_path, [], "2027-11-07T23:28:55+00:00")
+    cutoff, why, arrival = fix_dates(db, repo)
+    assert (cutoff, arrival) == (None, None) and why
+
+
+def test_a_git_read_past_its_timeout_is_a_failed_read(tmp_path, monkeypatch):
+    """4940620168: a stalled git read is bounded, and a failed read (a deferral),
+    never a wait without end."""
+    import genesis.memory.alias_repair as ar
+
+    db, repo, _ = _history(tmp_path, [(T1, "base", "fix")], None)
+
+    def stall(cmd, **kwargs):
+        assert kwargs.get("timeout") == ar.GIT_TIMEOUT_S
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(ar.subprocess, "run", stall)
+    with pytest.raises(GitReadError, match="timed out") as caught:
+        ar._git(repo, "rev-parse", "HEAD")
+    assert caught.value.returncode is None
+    with pytest.raises(CutoffUnreadable, match="timed out"):
+        fix_cutoff(db, repo)

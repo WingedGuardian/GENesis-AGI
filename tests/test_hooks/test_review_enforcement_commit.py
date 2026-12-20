@@ -2581,3 +2581,163 @@ def test_a_child_shell_export_does_not_redirect_the_commit(
     res = _run_hook(command, repo, home, payload_cwd=str(repo))
     assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+# ─── Rule 1 on a repository that is not Genesis's (#2500, spec A-2) ──────────
+#
+# `repo_scope` classifies the commit's repository from its remotes and the
+# declared list in genesis.yaml (here: the two test seams). On a positively
+# proven `other` repository a commit on main is refused once, naming the sigil,
+# and the same commit with `# other-repo-main` lands. The review and depth rules
+# still apply. Anything not proven `other` keeps Rule 1 a hard block.
+
+_SCOPE_ENV = {
+    "_TEST_CANONICAL_PUBLIC_REPO": "Owner/Project",
+    "_TEST_COMPANION_REPOS": "Owner/Voice",
+}
+_SIGIL = "  # other-repo-main"
+
+
+def _on_main(repo: Path) -> None:
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 4\n")
+    _git(repo, "add", "-A")
+
+
+def _scoped(repo: Path, home: Path, command: str, **extra: str) -> subprocess.CompletedProcess:
+    log_dir = home / "override-log"
+    env = {**_SCOPE_ENV, "GENESIS_MERGE_OVERRIDE_DIR": str(log_dir), **extra}
+    return _run_hook(command, repo, home, extra_env=env)
+
+
+def _override_rows(home: Path) -> list[dict]:
+    log_dir = home / "override-log"
+    rows = []
+    for f in sorted(log_dir.glob("*.jsonl")) if log_dir.exists() else []:
+        rows += [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    return rows
+
+
+def test_other_repo_main_commit_is_refused_naming_the_sigil(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip")
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "Direct commits to main are not allowed" in res.stderr
+    assert "not a Genesis repository" in res.stderr
+    assert "# other-repo-main" in res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_main_commit_with_the_sigil_lands_and_is_recorded(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "other-repo-main` honored" in res.stdout  # the advisory reaches the session
+    rows = _override_rows(home)
+    assert [(r["sigil"], r["outcome"], r["waived"]) for r in rows] == [
+        ("other-repo-main", "allowed", "commit:main")
+    ]
+
+
+def test_other_repo_main_sigil_does_not_waive_review(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "Code changes exist without review" in res.stderr
+    assert [(r["sigil"], r["outcome"]) for r in _override_rows(home)] == [
+        ("other-repo-main", "blocked")
+    ]
+
+
+def test_other_repo_main_sigil_does_not_waive_depth(repo: Path, home: Path) -> None:
+    _git(repo, "checkout", "-q", "main")
+    _restage(repo, {".claude/agents/reviewer.md": "You are a reviewer.\n"})
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "review depth" in res.stderr.lower()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Two segments: the hook-time remote read proves nothing about the commit.
+        "cd {repo} && git commit -m wip  # other-repo-main",
+        # Inside the message: not a trailing comment.
+        'git -C {repo} commit -m "wip # other-repo-main"',
+        # A wrapper: a nested segment, not one plain commit.
+        "bash -c 'git -C {repo} commit -m wip  # other-repo-main'",
+    ],
+)
+def test_other_repo_main_sigil_needs_one_plain_commit(repo: Path, home: Path, command: str) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, command.format(repo=repo))
+    # Refused (by Rule 1, or earlier where a nested cwd is unknown) and never let
+    # through by the sigil: it is not a trailing comment on one plain commit.
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "honored" not in res.stdout + res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_switch_then_commit_is_still_refused(repo: Path, home: Path) -> None:
+    """AM-2: a branch switch before a commit is never provably `other`."""
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(
+        repo, home, f"git -C {repo} switch -q main && git -C {repo} commit -m wip{_SIGIL}"
+    )
+    assert res.returncode == 2
+    assert "switches branches before a commit" in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_on_the_public_repo(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _git(repo, "config", "remote.origin.url", "git@github.com:Someone/Project.git")
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "Direct commits to main are not allowed" in res.stderr
+    assert "not a Genesis repository" not in res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_main_sigil_is_inert_on_a_companion_repo(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _git(repo, "config", "remote.origin.url", "https://github.com/Owner/Voice.git")
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_when_the_config_is_undeterminable(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _run_hook(f"git -C {repo} commit -m wip{_SIGIL}", repo, home)  # no seam, no genesis.yaml
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_with_a_retargeting_environment(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}", GH_REPO="Owner/Project")
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_works_in_a_dispatched_session(repo: Path, home: Path) -> None:
+    """An agent acknowledgment like `# depth-ack`, not an owner approval."""
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}", GENESIS_CC_SESSION="1")
+    assert res.returncode == 0, res.stdout + res.stderr

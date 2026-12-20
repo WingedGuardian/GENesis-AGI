@@ -1364,6 +1364,11 @@ def _merge_target_repo(argv: list[str], cmd: str):
 # main() computes ONE deadline before the gates and threads it through every
 # merge-path gh helper via `_gh_timeout`, so the total finishes with headroom under
 # 60s and each fail-closed gate reaches its own block/allow decision first.
+# The `delivery` gate (#5029) runs last and spends what is left: the marker comments
+# and review bodies (paginated), the PR, the basis's linked issues, one GraphQL change
+# read, and, only when the read names an older head, the changed files, the base tip
+# (two reads) and two compares. Each read takes `_gh_timeout` at its own call, and a
+# spent deadline blocks it ("could not check"), never a kill that lets the merge run.
 _MERGE_GATE_BUDGET_S = 45.0
 # Shared merge-path deadline (a monotonic() instant). main() sets it once before the
 # gh-pr-merge gates; every merge-path gh call reads it via _gh_timeout so the AGGREGATE
@@ -6852,58 +6857,196 @@ def _delivery_self_attestable(files: list[str] | None) -> bool:
     )
 
 
-def _delivery_row(pr_num: str, repo: str | None, head: str | None) -> str:
-    """The ``delivery`` line of ``--check-pr``: ADVISORY, never a failure.
+def _delivery_own_patch(base_sha: str, sha: str, repo: str) -> dict | str:
+    """What the PR delivers at ``sha``: its own patch over its merge base with the base
+    branch, as ``{filename: (status, previous_filename, patch)}``, or the reason it
+    cannot be read (a str).
 
-    It says whether the owner recorded a read of whether the PR delivers what its
-    basis asked (closing-session step 1a), at which head, and what since may have
-    voided it. A block would only prove a sentence exists, so this never touches
-    ``failures``, and the merge arm prints nothing (owner ruling, 2026-11-15).
-    ``_TEST_DELIVERY_ROW`` short-circuits it so report tests make no live call.
+    ``compare/<base>...<sha>`` is three-dot, so GitHub diffs from the MERGE BASE, and
+    the base is the LIVE tip of the PR's own base branch (``_pr_base_sha``), never the
+    default branch: a stacked PR is compared against the branch it targets (owner ruling
+    2026-12-14). Each ``@@ -a,b +c,d @@`` header line is dropped whole, the comparison
+    closing-session step 1a sub-step 5 has a session run by hand, so a merge that only
+    shifts the PR's lines compares equal. A file with no ``patch`` (an empty file added,
+    a rename with no content change, a binary or a too-large diff) is compared by its
+    blob ``sha`` instead: exact on what the PR leaves in that file, blind to a change
+    main made to the same file's base version (stated, as `_classify_base_advance_delta`
+    states its own blob limit). MEASURED 2026-12-14: 3 of 30 merged PRs whose read sat
+    at an older head added an empty ``__init__.py``, which has no patch, so before this
+    no such PR could ever carry (those 3 still re-read: their own change also differed).
+    A file with neither is a reason, and 300 files is GitHub's cap
+    on the list, so that is a reason too, never a guess.
+    Tests inject via ``_TEST_GH_OWN_PATCH``: a JSON object keyed ``"<base12>..<sha12>"``
+    whose value is the compare's ``files`` list (or a string, read as a failure)."""
+    raw = os.environ.get("_TEST_GH_OWN_PATCH")
+    if raw is not None:
+        try:
+            files = json.loads(raw).get(f"{base_sha[:12]}..{sha[:12]}")
+        except Exception:
+            files = None
+    else:
+        try:
+            result = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo}/compare/{base_sha}...{sha}",
+                    "--jq",
+                    "[.files[]? | {filename, status, previous_filename, patch, sha}]",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_gh_timeout(_DELIVERY_GH_TIMEOUT_S),
+            )
+            files = json.loads(result.stdout) if result.returncode == 0 else None
+        except Exception:
+            files = None
+    if not isinstance(files, list):
+        return f"the PR's own change at {sha[:12]} could not be read"
+    if len(files) >= 300:
+        return f"the PR's own change at {sha[:12]} lists 300 files, GitHub's cap"
+    out: dict = {}
+    for f in files:
+        name, patch, blob = ((f or {}).get(k) for k in ("filename", "patch", "sha"))
+        if not isinstance(name, str):
+            return f"a file at {sha[:12]} has no name"
+        if isinstance(patch, str):
+            body = ("patch", _HUNK_HEADER_RE.sub("@@", patch))
+        elif isinstance(blob, str) and blob:
+            body = ("blob", blob)
+        else:
+            return f"a file at {sha[:12]} has no comparable patch"
+        out[name] = (f.get("status"), f.get("previous_filename"), body)
+    return out
+
+
+#: A unified-diff hunk header line, dropped whole (its heading text included) when two
+#: patches are compared: a merge of main moves it without changing the PR's own lines.
+_HUNK_HEADER_RE = re.compile(r"^@@ [^\n]*$", re.MULTILINE)
+
+
+def _delivery_carry(
+    marker_head: str, head: str, base_sha: str | None, repo: str, files: list[str] | None
+) -> str | None:
+    """None when a delivery read made at ``marker_head`` carries to ``head``, else why
+    not. It carries exactly when what the PR delivers is unchanged: its own patch
+    (``_delivery_own_patch``) is identical at both heads. No commit walk (#5029, r4 F6).
+
+    Never on a PR that touches the enforcement-hook surface: any moved head there needs
+    a fresh read (closing-session step 1a; owner ruling 2026-12-14). Every unreadable
+    input is a reason, so an unconfirmed carry blocks rather than passes. Blind spots,
+    stated: a change main makes to the context lines beside a hunk reads as changed (a
+    needless re-read); an edit moved between two identical blocks reads as unchanged."""
+    if files is None:
+        return "the PR's changed files could not be read"
+    if any(_is_hook_surface_path(p) for p in files):
+        return "the PR touches the enforcement-hook surface: a moved head needs a fresh read"
+    if not base_sha:
+        return "the PR's base branch could not be read"
+    before = _delivery_own_patch(base_sha, marker_head, repo)
+    if isinstance(before, str):
+        return before
+    after = _delivery_own_patch(base_sha, head, repo)
+    if isinstance(after, str):
+        return after
+    if not before and not after:
+        return "both own changes read empty"
+    return None if before == after else "the PR's own change differs"
+
+
+def _check_delivery_read(pr_num: str, repo: str | None, head: str | None) -> tuple[str, bool]:
+    """The ``delivery`` gate: ``(line, ok)``, one function for the ``--check-pr`` row
+    and the merge arm, so the two cannot disagree.
+
+    BLOCKING since #5029 (owner rulings 52ccb707, 2026-11-24, and 0e146a33,
+    2026-12-14): a merge needs a usable owner delivery read (closing-session step 1a)
+    whose verdict is DELIVERS, made at the head or carried to it (``_delivery_carry``),
+    with nothing since that voids it, and on a PR that is not prose-only, a closing
+    session's read rather than the builder's own. Anything it cannot read blocks
+    ("could not check"). The owner's decision to merge as the read stands is the
+    ``delivery-override`` sigil, which the merge arm reads; this function never sees it.
+    ``_TEST_DELIVERY_ROW`` short-circuits it so report tests make no live call: its
+    value is the line, and it blocks exactly when it starts ``BLOCK``.
     """
     seam = os.environ.get("_TEST_DELIVERY_ROW")
     if seam is not None:
-        return seam
+        return seam, not seam.startswith("BLOCK")
     if not _scheduled_gate_applies(repo):
-        return "n/a (scoped to the public repo only)"
+        return "n/a (scoped to the public repo only)", True
     try:
-        text = _delivery_row_text(pr_num, repo, head)
-    except Exception:  # noqa: BLE001 - an advisory row never takes the report down.
-        return "could not check (lookup failed)"
+        text, ok = _delivery_row_text(pr_num, repo, head)
+    except RuntimeError as exc:
+        # `_gh_timeout` raises this when the shared merge deadline is spent; this gate
+        # runs last on the merge path, so it is the one most likely to meet it.
+        expired = "deadline expired" in str(exc)
+        why = "the merge-path time budget ran out" if expired else "lookup failed"
+        text, ok = f"could not check ({why})", False
+    except Exception:  # noqa: BLE001 - a failed read blocks, it never takes the gate down.
+        text, ok = "could not check (lookup failed)", False
+    if not ok and "rate limit" in text.lower():
+        text += _graphql_reset_note()
     # ONE report line, whatever a gh error or a comment carried: a line break here
     # could print a line of its own, such as a forged `merge-with`. Each part above is
     # already bounded, so this strips without cutting.
-    return "".join(" " if _gate_text_unsafe(ch) else ch for ch in text)
+    text = "".join(" " if _gate_text_unsafe(ch) else ch for ch in text)
+    return (f"ok ({text})" if ok else f"BLOCK — {text}"), ok
 
 
-def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> str:
+def _graphql_reset_note() -> str:
+    """When a read failed on GitHub's rate limit, when the GraphQL budget resets, so a
+    merge stalled by it is explained (#5029, r4 addendum). Empty if that is unreadable;
+    ``gh api rate_limit`` itself costs no budget."""
+    try:
+        result = subprocess.run(
+            ["gh", "api", "rate_limit", "--jq", ".resources | [.core.reset, .graphql.reset] | @tsv"],
+            capture_output=True,
+            text=True,
+            timeout=_gh_timeout(_DELIVERY_GH_TIMEOUT_S),
+        )
+        core, graphql = (int(x) for x in result.stdout.split()) if result.returncode == 0 else (0, 0)
+    except Exception:
+        return ""
+    if core <= 0 or graphql <= 0:
+        return ""
+    def hhmm(t: int) -> str:
+        return f"{_dt.datetime.fromtimestamp(t, tz=_dt.UTC):%H:%M}"
+    return f"; GitHub's API budgets reset at {hhmm(core)} UTC (REST) and {hhmm(graphql)} UTC (GraphQL)"
+
+
+def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> tuple[str, bool]:
     import delivery_marker as dm  # noqa: PLC0415 - scripts/ is on sys.path (top of file)
 
     target = repo or _derive_repo_from_cwd(os.getcwd())
     if not target:
-        return "could not check (no repository)"
-    pr, t = int(pr_num), _gh_timeout(_DELIVERY_GH_TIMEOUT_S)
+        return "could not check (no repository)", False
+    pr = int(pr_num)
+
+    def t() -> float:
+        # Each read clamps to what remains NOW: on the merge arm the 45 s merge
+        # deadline is shared, and a hook killed past it lets the merge through.
+        return _gh_timeout(_DELIVERY_GH_TIMEOUT_S)
+
     try:
-        comments = dm._comments(target, pr, timeout=t)
+        comments = dm._comments(target, pr, timeout=t())
     except dm.Refused as exc:
-        return f"could not check ({_sanitize_gate_text(str(exc))[:200]})"
+        return f"could not check ({_sanitize_gate_text(str(exc))[:200]})", False
     # The other reads each lose only what they carry (S5): an unreadable review list
     # hides only review-body blocks, which never govern, and an unreadable PR leaves
-    # the basis unchecked. Neither is ever silent.
+    # the basis unchecked. Neither is ever silent, and both block.
     unread = []
     try:
-        meta = dm._pr(target, pr, timeout=t)
+        meta = dm._pr(target, pr, timeout=t())
     except dm.Refused:
         meta = None
         unread.append("the PR body: could not check")
     try:
-        reviews = dm._comments(target, pr, reviews=True, timeout=t)
+        reviews = dm._comments(target, pr, reviews=True, timeout=t())
     except dm.Refused:
         reviews = []
         unread.append("review bodies: could not check")
     head = head or (meta or {}).get("head")
     if not head:
-        return "could not check (the PR head is unreadable)"
+        return "could not check (the PR head is unreadable)", False
     sel = dm.select(comments, reviews, target.split("/")[0].lower(), head)
     ignored = len(sel["notes"])
     tail = f" ({ignored} ignored: {_sanitize_gate_text(sel['notes'][0])[:160]})" if ignored else ""
@@ -6913,25 +7056,30 @@ def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> str:
         bad = [b for b in sel["blocks"] if b["treatment"].startswith("unusable")]
         if bad:
             return (
-                "advisory — no usable owner delivery check recorded: "
+                "no usable owner delivery check recorded: "
                 + _sanitize_gate_text(f"comment {bad[-1]['id']}: {bad[-1]['problem']}")[:200]
                 + tail
-            )
+            ), False
         return (
-            "advisory — no delivery check recorded: read it (closing-session step 1a), then"
+            "no delivery check recorded: read it (closing-session step 1a), then"
             f" `python3 scripts/delivery_marker.py compose --pr {pr_num} ...`" + tail
-        )
+        ), False
     f = gov["fields"]
     verdict, ok = f["verdict"], f["verdict"] == "DELIVERS"
+    files = None
     if f["head"] == head:
         lead = f"{verdict} at head"
-    elif _classify_base_advance_delta(
-        f["head"], head, _pr_base_sha(pr_num, repo=target) or "", target
-    ) == "inline":
-        lead = f"{verdict} carried from {f['head'][:12]}: own change unchanged"
     else:
-        lead = f"check recorded at {f['head'][:12]}; carry unconfirmed: re-read ({verdict} there)"
-        ok = False
+        files = _pr_changed_files(pr_num, repo=target)
+        why = _delivery_carry(f["head"], head, _pr_base_sha(pr_num, repo=target), target, files)
+        if why is None:
+            lead = f"{verdict} carried from {f['head'][:12]}: own change unchanged"
+        else:
+            lead = (
+                f"check recorded at {f['head'][:12]}; carry unconfirmed ({why}):"
+                f" re-read ({verdict} there)"
+            )
+            ok = False
     # The grammar fixes the basis's shape, not its length, and compose derives it from
     # the PR body: bound it so one pointer line cannot flood the report (GLM, round 1).
     lead += f", basis {f['basis'][:80]}"
@@ -6946,9 +7094,14 @@ def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> str:
     if f["scope"] != "CLEAN":
         extra.append((f"scope {f['scope']}", False))
     if f.get("intended") in ("not-stated", "unsupported"):
-        extra.append((f"intended={f['intended']}", True))
+        # A proposal: step 1a sub-step 3 already needs the owner's yes to merge it.
+        extra.append(
+            (f"intended={f['intended']}: a proposal, merging it is the owner's call", True)
+        )
     if ok and not any(v for _t, v in extra) and f["checker"] == "author-review":
-        if _delivery_self_attestable(_pr_changed_files(pr_num, repo=target)):
+        if files is None:
+            files = _pr_changed_files(pr_num, repo=target)
+        if _delivery_self_attestable(files):
             extra.append(("self-attested", False))
         else:
             lead = "the builder's own read: a closing read (checker=other) is owed; " + lead
@@ -6958,10 +7111,11 @@ def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> str:
         if m := dm._ASKED_RE.search(body):
             extra.append(("Asked: " + _sanitize_gate_text(m.group(1))[:160], False))
     if meta is not None:
+        why = ""
         try:
             now = dm.basis_from_body(
                 meta.get("body"),
-                linked=lambda: dm.linked_issues(target, pr, timeout=t),
+                linked=lambda: dm.linked_issues(target, pr, timeout=t()),
                 repo=target,
             )
         except dm.Refused as exc:
@@ -6971,15 +7125,20 @@ def _delivery_row_text(pr_num: str, repo: str | None, head: str | None) -> str:
         elif now != f["basis"]:
             extra.append((f"basis changed since the check (now {now[:120]})", True))
     extra += dm.changes_since(
-        target, pr, f["basis"], f["head"], str(gov["stamp"] or ""), timeout=t
+        target,
+        pr,
+        f["basis"],
+        # The posting time, which an edit cannot move (owner ruling d522abfe). A row
+        # without one (none comes from GitHub that way) voids, never another clock.
+        str(gov.get("created") or ""),
+        timeout=t(),
     )
     if sel["later_unusable"]:
         problem = _sanitize_gate_text(sel["later_unusable"][-1]["problem"])[:120]
         extra.append((f"a later owner block is unusable: '{problem}'", True))
     if unread or any(voids for _text, voids in extra):
         ok = False
-    text = lead + "".join(f"; {e}" for e, _voids in extra) + tail
-    return f"ok ({text})" if ok else f"advisory — {text}"
+    return lead + "".join(f"; {e}" for e, _voids in extra) + tail, ok
 
 
 #: How far back the no-change note walks over merge commits from the head.
@@ -15863,6 +16022,7 @@ _RECEIPT_ROWS = (
     "inline-findings",
     "scheduled-claude",
     "rework",
+    "delivery",
 )
 
 
@@ -16115,6 +16275,7 @@ _OWNER_ONLY_MERGE_SIGILS = (
     "substitute-review",
     "cli-review",
     "rework-override",
+    "delivery-override",
     "floor-accept",
 )
 
@@ -16137,6 +16298,7 @@ _OWNER_DECISIONS = {
     "substitute-review": "substitute-review approval",
     "cli-review": "CLI-review approval",
     "rework-override": "rework override",
+    "delivery-override": "delivery-read waiver",
     "floor-accept": "floor-finding acceptance",
 }
 
@@ -20188,6 +20350,9 @@ def _run_merge_and_push_gates() -> int:
                 # The rework-contract waiver (owner's yes required): passes a rebuild
                 # of a sent-back PR that lacks its acknowledgement or `## Rework`.
                 rework_override = has_trailing_override(merge_seg.raw, "rework-override")
+                # The delivery-read waiver (the owner's yes, #5029): merges with no
+                # usable delivery read, a stale one, or a proposal the owner accepts.
+                delivery_override = has_trailing_override(merge_seg.raw, "delivery-override")
                 # The FINDINGS waiver, read off the parsed segment rather than via
                 # has_trailing_override — which is why enumerating that helper's
                 # call sites missed the one sigil SKILL.md documents as logged.
@@ -20215,6 +20380,7 @@ def _run_merge_and_push_gates() -> int:
                         "codex-freshness",
                     ),
                     ("rework-override", rework_override, "rework-contract"),
+                    ("delivery-override", delivery_override, "delivery-read"),
                     ("floor-accept", floor_accept_present, "floor-findings"),
                     ("cli-review", cli_review_present, "codex-freshness"),
                 ):
@@ -20254,6 +20420,7 @@ def _run_merge_and_push_gates() -> int:
                     "substitute-review": substitute_review,
                     "cli-review": cli_review_present,
                     "rework-override": rework_override,
+                    "delivery-override": delivery_override,
                     "floor-accept": floor_accept_present,
                 }
                 # A sigil added to the constant with no presence read here fails
@@ -20997,6 +21164,25 @@ def _run_merge_and_push_gates() -> int:
                     )
                 elif rw_state == REWORK_OK and "NOTE:" in rw_msg:
                     print(_defang_gate_text(rw_msg), file=sys.stderr)
+                # Delivery read (#5029): the same function and head as the `delivery`
+                # report row. Unlike rework, "could not check" BLOCKS. Waived ONLY by
+                # # delivery-override (noted above), which skips its reads.
+                if delivery_override:
+                    _receipt_skip("delivery")
+                else:
+                    del_line, del_ok = _check_delivery_read(pr_num, merge_repo, verified_head)
+                    if not del_ok:
+                        print(
+                            f"BLOCKED: PR #{pr_num} — no settled delivery read: "
+                            f"{_defang_gate_text(del_line)}\n"
+                            "Record the read (closing-session step 1a) at this head.\n"
+                            + _owner_decision_line(
+                                "delivery-override", "To merge as its delivery read stands"
+                            ),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    _RECEIPT_OUTCOMES["delivery"] = "n/a" if del_line.startswith("n/a") else "ok"
                 # Last, just before this arm allows: the body file once more.
                 if body_file is not None and body_expected:
                     late_msg = _recheck_squash_body_file(body_file, body_expected[0])
@@ -21653,10 +21839,20 @@ def check_pr_report(
             _note = None
         if _note:
             print(_note)
-    # Advisory: never touches `failures` (see `_delivery_row`). It judges the head the
-    # rounds row read, so the two rows describe one head.
-    _row_head = _budget_seen[0].get("current_head") if _budget_seen else None
-    print(f"delivery       : {_delivery_row(pr_num, repo, _row_head)}")
+    # BLOCKING (#5029): the same function and head the merge arm judges
+    # (`_check_delivery_read`, at the Codex-verified head), so the row and the arm agree.
+    _del_line, _del_ok = _check_delivery_read(
+        pr_num,
+        repo,
+        verified_head or (_budget_seen[0].get("current_head") if _budget_seen else None),
+    )
+    print(f"delivery       : {_del_line}")
+    if not _del_ok:
+        print(
+            "                 "
+            + _owner_decision_line("delivery-override", "To merge as its delivery read stands")
+        )
+    failures += 0 if _del_ok else 1
     # Scheduled Claude review at HEAD — the SAME always-fail-closed gate the merge arm
     # enforces (shared function). A missing/stale/unreadable scheduled review is a
     # FAILURE line, never a false all-clear — the report must not diverge from enforcement.

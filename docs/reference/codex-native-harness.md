@@ -3,7 +3,7 @@
 ## Contained compatibility qualification
 
 The `Native Codex compatibility qualification` workflow builds the exact PR head
-with its recorded base and the reference0.173.0 Linux x64 package. The package is
+with its recorded base and the reference Codex CLI 0.177.4 Linux x64 package. The package is
 SHA-512 checked before extraction; the executable and bundled code-mode host
 retain their package layout and have separate SHA-256 records. No installed
 native binary on the developer's host is required or launched by this workflow.
@@ -114,11 +114,11 @@ native Codex understands Genesis roles. Modern protocol and missing-capability
 refusal are local SDK/fake-session controls, outside the native17-case census.
 
 The isolated frontend advertises `openai/standard-form-input` at initialization
-and starts an ephemeral thread with `threadSource: "user"`. Codex0.173 enables
+and starts an ephemeral thread with `threadSource: "user"`. Codex 0.177.4 enables
 the nonempty data-form exception only for a root user thread advertising that
 extension; approval metadata still excludes a request from that exception.
-See the pinned [session setup](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/session/mod.rs#L1036)
-and [policy routing](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-mcp/src/elicitation.rs#L582).
+See the pinned [session setup](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/mod.rs#L1112)
+and [policy routing](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-mcp/src/elicitation.rs#L589).
 These fixture declarations do not change a running user's frontend or policy.
 The first native experiment (run42566237032) passed15cases and failed2:
 its data control lacked those declarations, and the missing-content reader
@@ -218,7 +218,7 @@ The app-server path drives initialization, an ephemeral thread, and a turn over 
 
 The separate opt-in `tests/test_hooks/test_codex_validator_adapter_native.py`
 provides the qualification harness for the inactive interactive adapter on
-Codex 0.173.0. It copies the guard
+Codex 0.177.4. It copies the guard
 source and records its hashes, reuses the installed Python interpreter without
 changing it, and exercises actual scratch receipts on both clients. It adds
 child ask, crash, missing-script, malformed-output and timeout cases, advisory
@@ -235,9 +235,9 @@ hook is safe. Keep the unique base directory and retention options above when
 running this file too. No production validator profile is activated.
 
 This file refuses a binary reporting a different version. If the default Codex
-has moved on, use both binary overrides above to select the reference 0.173.0
+has moved on, use both binary overrides above to select the reference 0.177.4
 runtime; do not relax the assertion to turn version drift into a passing run.
-Earlier 0.163.0, 0.165.0 and 0.166.0 receipts remain historical evidence; a version change requires
+Earlier 0.163.0, 0.165.0, 0.166.0 and 0.173.0 receipts remain historical evidence; a version change requires
 fresh qualification. The launcher-discovery, role, constructor and shared-quote
 tests use this same reference. Both selected client versions are checked; the
 shared-quote test also binds both binary SHA-256 values explicitly. This is a
@@ -245,14 +245,17 @@ reproducibility requirement for qualification, not the launcher's admission
 policy: recognizable non-reference versions warn and face the same startup
 inspection. Those inspections do not prove actual tool denial on future clients.
 
-On 0.173.0, as on 0.166.0, an owned copy of the reference executable also needs the bundled
+An owned copy of the reference executable also needs the bundled
 `codex-code-mode-host` beside it for `functions.exec` dispatch. Preserve that
 layout from the same verified package and record both hashes. A lone executable
 can pass version and discovery checks while failing to start its tool host.
 
 The validator writer suite binds the Linux x86-64 executable and its code-mode
-host to their exact digests for 0.166.0, 0.171.0 or 0.173.0. Its eighteen cells exercise real tool dispatch
-on exec and app-server against owned SQLite/vector fixtures. The close cases
+host to their exact digests for 0.166.0, 0.171.0, 0.173.0 and 0.177.4. Set
+`GENESIS_VALIDATOR_ADAPTER_SOURCE` to the absolute path of the checkout under
+qualification so the suite can copy its adapter and guard sources. The eighteen
+cases exercise real tool dispatch on exec and app-server against disposable
+SQLite and vector-store fixtures. The close cases
 run the private-pattern scanner against a disposable release candidate and
 submit its measured exit status and output to the writer. The database
 readback compares the recorded measurement and verdict and distinguishes a
