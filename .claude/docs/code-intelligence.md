@@ -27,7 +27,10 @@ has its own configuration. This pilot leaves its transport unchanged.
 The prompt hook recommends one lookup before the first search. Explore
 and genesis-codebase-mapper subagents get an orientation route at startup. Plain
 symbol searches through Bash or Grep can also trigger a route for eligible
-subagents. For a caller search, an already permitted Python Read can yield
+agents. Claude's native Bash conditions select rg or grep before starting the
+advisory hook. The hook still checks the complete command and ignores compound
+commands. Prompt guidance and built-in Grep provide other ways to reach the
+same lookup. For a caller search, an already permitted Python Read can yield
 a local call-site lead, including an aliased import. This examines only
 parseable snippets up to 65,536 characters to bound hook work. Larger or
 partial snippets still reach the agent unchanged. The pilot never runs search
