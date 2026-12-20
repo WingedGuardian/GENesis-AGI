@@ -4348,6 +4348,12 @@ class CCInvoker:
         # forge. Join and strip: the question is whether real text survived.
         partial_text = "".join(collected_text).strip()
         if dropped_lines and result_data is None and not (bg_truncated and partial_text):
+            # A rejected quota event still changes runtime status: notify before
+            # leaving through the no-replay path, as the success path does.
+            if rate_limit_rejected(rate_limit_raw):
+                await self._notify_status_change(
+                    CCRateLimitError("CC rate limited (stream event)", raw_event=rate_limit_raw)
+                )
             raise _unreplayable_after_drop(
                 dropped_lines,
                 "NO result event arrived — the result line was almost certainly one of them",

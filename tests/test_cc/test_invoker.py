@@ -1513,7 +1513,7 @@ async def test_run_streaming_skips_deeply_nested_json_line(invoker, monkeypatch,
 
     monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
     deep = (
-        '{"type":"assistant","payload":"%s","note":"__decoder_depth_failure__"}\n' % canary
+        f'{{"type":"assistant","payload":"{canary}","note":"__decoder_depth_failure__"}}\n'
     ).encode()
     proc = _streaming_proc(deep + _make_stream_lines(_result_event("survived")))
     proc.pid = 424401
