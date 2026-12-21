@@ -1,0 +1,1 @@
+- Owner-attended Codex review and multipurpose sessions can opt into the shared commit-review gate with `GENESIS_CODEX_COMMIT_REVIEW=1`. It checks the selected worktree's reflog and Git cleanup hook, enforces review depth and reflection, and stops for owner decisions. See `docs/reference/codex-review-stop.md` for setup and rollback.

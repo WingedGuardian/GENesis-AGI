@@ -117,6 +117,12 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
 
 **Ordering and lifetime rules that are not obvious:**
 
+- Foreground Codex sessions launched with `GENESIS_CODEX_COMMIT_REVIEW=1`
+  use the primary checkout's shared checker. Run the current primary
+  `scripts/review_state.py` in the target worktree with
+  `GENESIS_REQUIRE_REVIEW_EPOCH=1` when marking. Commit separately with
+  `git -C /absolute/canonical/worktree commit …`. See
+  `docs/reference/codex-review-stop.md` for hook verification and owner handoff.
 - **Stage → mark → commit.** `mark` hashes `git diff --cached`. Re-staging or
   amending after marking invalidates it, and the check fails CLOSED.
 - **Evidence expires in 30 minutes.** The audit file must be recent when you

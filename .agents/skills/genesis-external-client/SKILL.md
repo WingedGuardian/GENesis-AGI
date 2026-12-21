@@ -53,8 +53,12 @@ Use the guarded shell path for review requests, publication and merges. A
 Genesis guard that asks for a fresh decision stops the action in Codex.
 Follow the stop and handoff procedure in `docs/reference/codex-review-stop.md`.
 Keep the applicable review, reflection and independent-delivery procedures.
-The Codex hooks do not enforce Claude Code's staged-review, reflection or
-transcript-backed PR-opening checks. Standing closing mode remains in Claude Code.
+Owner-attended review and multipurpose sessions can start with
+`GENESIS_CODEX_COMMIT_REVIEW=1 codex` to enforce shared staged review, depth
+and reflection. Follow the reference above for managed hook sync, custom
+verification, strict marking and rollback. With the flag unset the review hook
+checks budgets only. Transcript-backed PR-opening checks and standing closing
+mode remain in Claude Code.
 
 ## Validator profile
 

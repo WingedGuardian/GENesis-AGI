@@ -192,7 +192,8 @@ def test_actual_shared_decision_runs_once(adapter, repo, monkeypatch, capsys):  
 
     calls = []
 
-    async def checker(argv, payload, timeout):
+    async def checker(argv, payload, timeout, *, require_allow):
+        assert not require_allow
         calls.append((argv, payload))
         return "Fixture advisory"
 

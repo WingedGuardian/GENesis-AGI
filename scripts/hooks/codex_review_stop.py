@@ -2,12 +2,13 @@
 """Codex review adapter: allow recognized actions or stop for user handoff.
 
 Internal dependencies on the Claude guards are intentional: they own command
-resolution, PR scope, counting and exemptions. The ordinary launcher uses only
-the budget checks. The shared commit-review entry is for qualification fixtures.
+resolution, PR scope, counting and exemptions. The default launcher uses only
+the budget checks. The opt-in launcher also qualifies the target worktree.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -159,7 +160,7 @@ def _request_identity_reason(argv: list[str]) -> Fixable | None:
 
 
 def decide(
-    payload: object, *, check_commit: Callable[[dict], str | None] | None = None,
+    payload: object, *, check_commit: Callable[[dict, str], str | None] | None = None,
 ) -> str | None:
     """None permits execution; a reason requires denial, never a native ask."""
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
@@ -203,7 +204,7 @@ def decide(
                 "realpath); other global options are unsupported."
             )
         if check_commit is not None:
-            return check_commit(payload)
+            return check_commit(payload, effective_cwd)
         deadline = Deadline.after(commits._COMMIT_HOOK_REGISTERED_TIMEOUT - 0.5)
         branch = state.get_current_branch(cwd=effective_cwd, deadline=deadline.expires_at)
         result = commits._branch_review_budget(
@@ -253,8 +254,41 @@ def main() -> int:
     return 2
 
 
-def shared_commit_main() -> int:
-    """Native hook contract used only by the isolated qualification fixture."""
+def _activation_error(cwd: str) -> str | None:
+    """Verify Git's selection for the literal -C target, not the hook's cwd."""
+    from review_commit_epoch import current_epoch, read_regular, verified_post_commit
+
+    if os.environ.get("GENESIS_CODEX_COMMIT_REVIEW") != "1":
+        return "Invalid GENESIS_CODEX_COMMIT_REVIEW setting. Use 1 or unset it at launch."
+    if os.environ.get("GENESIS_CC_SESSION") == "1" or os.environ.get("GENESIS_BUILDER_KEY"):
+        return "Commit-review activation requires an ordinary owner-attended Codex session."
+    env = state.git_env()
+    if current_epoch(cwd, env=env, timeout=3) is None:
+        return "Commit review requires a usable worktree HEAD reflog."
+
+    trusted = SCRIPTS / "hooks"
+    managed = hashlib.sha256((trusted / "post-commit").read_bytes()).hexdigest()
+    path = os.environ.get("GENESIS_CODEX_POST_COMMIT_PATH")
+    pin = os.environ.get("GENESIS_CODEX_POST_COMMIT_SHA256")
+    if (pin is None) != (path is None):
+        return "Custom post-commit review requires both the verified absolute path and SHA-256."
+    hook = verified_post_commit(cwd, managed if pin is None else pin, env=env, timeout=3)
+    if hook is None or (path is not None and path != str(hook)):
+        return "Cannot verify the selected post-commit hook. Check hook sync or the owner-verified pin."
+    # A pin for the managed script must still qualify its installed helper.
+    if pin is None or pin == managed:
+        helper = "review_marker_storage.py"
+        try:
+            installed = read_regular(hook.resolve(strict=True).with_name(helper), 1024 * 1024)
+        except OSError:
+            installed = None
+        if installed is None or installed[0] != (trusted / helper).read_bytes():
+            return "Cannot verify the post-commit cleanup helper. Check hook sync."
+    return None
+
+
+def shared_commit_main(*, active: bool = False) -> int:
+    """Run the shared checker with native refusals and advisory output."""
     import asyncio
 
     try:
@@ -266,16 +300,21 @@ def shared_commit_main() -> int:
 
     notes = ""
 
-    def check_commit(payload: dict) -> str | None:
+    def check_commit(payload: dict, cwd: str) -> str | None:
         nonlocal notes
         # The runner scrubs these variables. Refuse instead of inspecting a
         # different index or repository from the one the command would use.
         if any(os.environ.get(key) for key in state.GIT_ENV_UNSET):
             return Fixable("Run Git without inherited Git selection overrides.")
+        if active:
+            reason = _activation_error(cwd)
+            if reason:
+                return reason
+        argv = [sys.executable, str(SCRIPTS / "review_enforcement_commit.py")]
+        if active:
+            argv.append("--codex-commit-review")
         notes = asyncio.run(run_guard(
-            [sys.executable, str(SCRIPTS / "review_enforcement_commit.py")],
-            payload,
-            commits._COMMIT_HOOK_REGISTERED_TIMEOUT + 1,
+            argv, payload, commits._COMMIT_HOOK_REGISTERED_TIMEOUT + 1, require_allow=active,
         ))
         return None
 
@@ -314,6 +353,13 @@ def shared_commit_main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--active-commit-review"]:
+        os.environ["GENESIS_REQUIRE_REVIEW_EPOCH"] = "1"
+        status = shared_commit_main(active=True)
+        if status == 0:
+            # Consumed by the project launcher before forwarding any advisory.
+            print("GENESIS_COMMIT_REVIEW_OK")
+        sys.exit(status)
     if sys.argv[1:] == ["--shared-commit-review"]:
         sys.exit(shared_commit_main())
     if len(sys.argv) != 1:
