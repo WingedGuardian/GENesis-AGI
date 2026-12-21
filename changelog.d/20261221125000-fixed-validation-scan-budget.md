@@ -1,0 +1,1 @@
+Fixed: the `--next-for-validation` picker no longer scans an unbounded number of sequential 7-day GitHub windows when validation rows run deep — it stops at a global 12-window budget and fails closed with an explicit reason rather than ranking a partial scan (#3839).

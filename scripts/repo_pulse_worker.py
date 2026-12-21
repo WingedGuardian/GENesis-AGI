@@ -395,6 +395,12 @@ def _print_verification_log(db_path: str | None, pr_number: int | None) -> None:
 #: is incomplete by construction. MEASURED 2026-10-29 over the last 8 weeks:
 #: 7-day windows held 47-114 merged PRs, so the cap is far from binding here.
 _NEXT_WINDOW_LIMIT = 1000
+# Global cap on 7-day windows per pick, counted across ALL repos: the window
+# loop is sequential and nested per-repo, so a per-repo cap would still scale
+# unboundedly with repo count. 12 windows cover ~3 months of scan depth at a
+# worst case of 12 sequential gh calls; a deeper need fails closed rather
+# than ranking a partial scan (#3839).
+_SCAN_WINDOW_BUDGET = 12
 
 #: `gh pr list --json` fields the pick needs: base and merge commit decide
 #: deployment, the body carries the `E2E:` plan.
@@ -634,6 +640,12 @@ def _print_next_for_validation(
             listed: dict[int, dict] = {}
             k = 0
             while True:
+                if tally["windows"] >= _SCAN_WINDOW_BUDGET:
+                    return (
+                        f"the scan hit its {_SCAN_WINDOW_BUDGET}-window budget "
+                        f"(~{_SCAN_WINDOW_BUDGET} weeks) with rows still unreached — "
+                        f"ranking a partial scan picks the wrong row"
+                    )
                 until = day - timedelta(days=7 * k)
                 since = until - timedelta(days=7)
                 res = await repo_pulse_gh.list_merged_prs(

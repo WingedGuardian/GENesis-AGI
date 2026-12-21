@@ -682,3 +682,36 @@ def test_the_flag_dispatches_and_keeps_the_exit_0_contract(tmp_path, monkeypatch
     )
     assert _w.main() is None
     assert seen["db"] == str(tmp_path / "x.db")
+
+
+# ── scan budget (#3839) ──────────────────────────────────────────────────
+
+
+def test_a_too_deep_scan_fails_closed_at_the_window_budget(tmp_path, repo, capsys):
+    """Rows merged long before the scan day force one sequential API call per
+    7-day window. The scan must stop at a global window budget and fail closed
+    — never rank a partial scan, never hang the worker."""
+    _, s = repo
+    # 20 weeks back, never deployable (absent merge commit) — without a budget
+    # the scan walks ~20 windows.
+    db = _db(tmp_path, [(1, "2026-06-01T00:00:00Z", None, None)])
+    prs = [_pr(1, "2026-06-01T00:00:00Z", ABSENT)]
+    run = _runner(prs)
+    out = _pick(db, repo, run, capsys)
+    assert _picked(out) is None, out
+    assert "nothing picked" in out and "budget" in out, out
+    calls = sum(1 for c in run.calls if c[1] == "pr")
+    assert calls == 12, f"scan must stop at the 12-window budget, made {calls} calls"
+
+
+def test_a_scan_inside_the_budget_still_completes(tmp_path, repo, capsys):
+    """Control: a deployed planned row 8 weeks deep is reached inside the
+    budget and picked — the budget does not distort ordinary scans."""
+    _, s = repo
+    db = _db(tmp_path, [(1, "2026-08-25T00:00:00Z", None, None)])
+    prs = [_pr(1, "2026-08-25T00:00:00Z", s["c1"])]
+    run = _runner(prs)
+    out = _pick(db, repo, run, capsys)
+    assert _picked(out) == 1, out
+    calls = sum(1 for c in run.calls if c[1] == "pr")
+    assert 8 <= calls <= 12, f"an 8-week-deep scan completes inside the budget, made {calls} calls"
