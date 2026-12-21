@@ -414,14 +414,20 @@ def get_current_diff_hash(cwd: str | None = None, *, deadline: float | None = No
             # is what binds a review marker to the staged content.
             env=git_env(COLUMNS="80"),
         )
+        if _require_commit_epoch() and result.returncode:
+            raise OSError("Git could not read the staged diff")
         content = result.stdout  # raw bytes; do NOT strip (would drop trailing-ws paths)
         if not content:
             return "clean"
         return hashlib.sha256(content).hexdigest()[:16]
     except subprocess.TimeoutExpired as exc:
         propagate_deadline_timeout(deadline, exc)
+        if _require_commit_epoch():
+            raise OSError("Git timed out reading the staged diff") from exc
         return "unknown"
     except (FileNotFoundError, OSError):
+        if _require_commit_epoch():
+            raise
         return "unknown"
 
 
@@ -953,14 +959,20 @@ def _staged_content_hash(cwd: str | None = None, *, deadline: float | None = Non
             cwd=cwd,
             env=git_env(),
         )
+        if _require_commit_epoch() and result.returncode:
+            raise OSError("Git could not read the staged diff")
         content = result.stdout
         if not content.strip():
             return "clean"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
     except subprocess.TimeoutExpired as exc:
         propagate_deadline_timeout(deadline, exc)
+        if _require_commit_epoch():
+            raise OSError("Git timed out reading the staged diff") from exc
         return "unknown"
     except (FileNotFoundError, OSError):
+        if _require_commit_epoch():
+            raise
         return "unknown"
 
 

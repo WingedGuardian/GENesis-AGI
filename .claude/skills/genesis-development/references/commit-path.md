@@ -117,8 +117,18 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
 
 **Ordering and lifetime rules that are not obvious:**
 
-- **Stage → mark → commit.** `mark` hashes `git diff --cached`. Re-staging or
-  amending after marking invalidates it, and the check fails CLOSED.
+- Foreground Codex sessions launched with `GENESIS_CODEX_COMMIT_REVIEW=1`
+  use the primary checkout's shared checker. Run the current primary
+  `scripts/review_state.py` in the target worktree with
+  `GENESIS_REQUIRE_REVIEW_EPOCH=1` when marking. Commit separately with
+  `git -C /absolute/canonical/worktree commit -m 'message'`. Use only the
+  staged index, with no paths, automatic staging or interactive selection.
+  Keep the worktree exclusive until Git finishes. PreToolUse cannot prevent
+  another writer from staging changes after the check. See
+  `docs/reference/codex-review-stop.md` for hook verification and owner handoff.
+- **Stage → mark → commit.** `mark` hashes `git diff --cached`. Repeat review
+  and marking after changing the index or amending. The ordinary shared
+  checker can only check marker validity for commit-time content selection.
 - **Evidence expires in 30 minutes.** The audit file must be recent when you
   `mark`, and the marker itself expires on the same clock. A long detour between
   audit and commit means re-marking.

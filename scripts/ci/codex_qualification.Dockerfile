@@ -27,7 +27,7 @@ RUN mkdir -p /work/home && python -m pytest -q tests/test_hooks/test_codex_fixtu
 # Freeze native collection and source/binary hashes before any native test runs.
 RUN python -m pytest --collect-only -q -p tests.test_hooks.codex_qualification \
     tests/test_hooks/test_codex_native.py tests/test_hooks/test_codex_validator_adapter_native.py \
-    tests/test_hooks/test_codex_compatibility_native.py
+    tests/test_hooks/test_codex_compatibility_native.py tests/test_hooks/test_codex_commit_activation_native.py
 RUN pip freeze > /fixture/python-packages.txt && dpkg-query -W > /fixture/os-packages.txt
 RUN mkdir /evidence && chown 65532:65532 /evidence
 USER 65532:65532
