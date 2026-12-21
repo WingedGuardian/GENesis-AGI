@@ -382,6 +382,25 @@ def test_process_reaper_would_kill_ttl_registered(caplog):
     )
 
 
+def test_connectivity_outage_internal_and_ttl_registered(caplog):
+    """#2325: a runtime-minted connectivity observation must neither surface
+    via the generic observation surfacers (morning report, dashboard,
+    scheduler) nor log the recurring 'Unknown observation type' warning on
+    every write — so it needs BOTH registrations, like
+    `test_process_reaper_would_kill_ttl_registered` above."""
+    import logging
+    from datetime import timedelta
+
+    assert "connectivity_outage" in observations.INTERNAL_OBS_TYPES
+    assert "connectivity_outage" in observations._TTL_BY_TYPE
+    with caplog.at_level(logging.WARNING, logger="genesis.db.crud.observations"):
+        ttl = observations._compute_ttl("connectivity_outage")
+    assert ttl == timedelta(days=3)
+    assert not any("Unknown observation type" in r.getMessage() for r in caplog.records), (
+        "a registered type must not trigger the unknown-type warning"
+    )
+
+
 def test_skill_proposal_ttl_is_60d_not_the_14d_default():
     """The propose-only human-review queue (`skill_proposal`) must NOT sit at the
     14-day default: `resolve_expired` runs live and would auto-resolve unreviewed

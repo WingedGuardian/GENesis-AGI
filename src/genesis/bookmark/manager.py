@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -70,10 +71,14 @@ class BookmarkManager:
         transcript_path: str = "",
         genesis_session_id: str = "",
         source: str = "auto",
+        on_indexed: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Create a micro-bookmark from session context.
 
         No LLM call — topic is derived from message content. Fast and cheap.
+        ``on_indexed`` is awaited once the index row is written, before the
+        slower extraction, and not at all if that write fails, so a caller
+        holding a replayable request can release it at the right moment.
         """
         bookmark_id = str(uuid.uuid4())
         now = datetime.now(UTC).isoformat()
@@ -130,6 +135,9 @@ class BookmarkManager:
                 "Failed to create bookmark index for session %s",
                 cc_session_id[:8], exc_info=True,
             )
+        else:
+            if on_indexed is not None:
+                await on_indexed()
 
         logger.info(
             "Created micro-bookmark %s for session %s (source=%s): %s",

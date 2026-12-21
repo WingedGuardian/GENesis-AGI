@@ -1463,6 +1463,17 @@ async def _check_storage_pool_and_alert(
         "data": status.data_pct, "metadata": status.metadata_pct, "pool": status.pool_used_pct,
     }, now=now)
     decision = decide_alert(tier, last_tier, last_alert_at, now, cfg.realert_hours)
+    # The margin holds a tier only so a reading at the line pages once. When the
+    # reading is back under every line, the held tier's periodic reminder is not
+    # news: it waits, with its clock unchanged, until the reading is over a line
+    # again. A rise or a recovery still pages.
+    if (
+        decision.should_alert
+        and not decision.is_resolution
+        and tier == last_tier
+        and measured == TIER_OK
+    ):
+        decision = AlertDecision(False, tier, f"held at {tier}; measured ok")
     if not decision.should_alert:
         # One axis held at a tier must not hide another axis rising to it: a
         # rise on any axis is news even when the worst held tier is unchanged.

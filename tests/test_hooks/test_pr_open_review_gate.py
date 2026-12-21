@@ -2949,3 +2949,256 @@ def test_a_tie_module_that_cannot_load_blocks(tmp_path):
         cwd=tmp_path,
     )
     assert done.returncode == 2 and "DEGRADED" in done.stderr, done.stderr
+
+
+# --- #4921: a finished run whose final line has no stop_reason ------------------------
+
+_RUN_END = "2026-12-15T10:00:00.000Z"
+
+
+def _null_run(box, name="agent-n1", model="claude-opus-5-5", later=None, **kw):
+    """A run whose final assistant line has ``stop_reason: null``, every record timed.
+    ``later`` appends records after it (a resume's user record, say)."""
+    _agent(box, name=name, stop=None, model=model, **kw)
+    path = box.transcript.with_suffix("") / "subagents" / f"{name}.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    for line in lines:
+        line["timestamp"] = _RUN_END
+    lines.extend(later or [])
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return name[len("agent-") :]
+
+
+def _notice(agent_id, status="completed", at="2026-12-15T10:00:01.000Z", op="enqueue"):
+    return {
+        "type": "queue-operation",
+        "operation": op,
+        "timestamp": at,
+        "content": (
+            f"<task-notification>\n<task-id>{agent_id}</task-id>\n"
+            f"<tool-use-id>toolu_x</tool-use-id>\n<status>{status}</status>\n"
+            f"<summary>Agent finished</summary>\n<result>done</result>\n</task-notification>"
+        ),
+    }
+
+
+def _parent(box, *records):
+    with box.transcript.open("a") as f:
+        for record in records:
+            f.write(json.dumps(record) + "\n")
+
+
+class TestNullStopReason:
+    def test_a_newer_completed_notice_counts_the_run(self, box):
+        _parent(box, _notice(_null_run(box)))
+        assert _run(box).returncode == 0
+
+    def test_no_notice_is_still_no_review(self, box):
+        _null_run(box)
+        done = _run(box)
+        assert done.returncode == 2 and "no independent review" in done.stderr
+
+    @pytest.mark.parametrize("status", ["killed", "failed", "stopped"])
+    def test_a_run_that_did_not_complete_is_no_review(self, box, status):
+        _parent(box, _notice(_null_run(box), status=status))
+        assert _run(box).returncode == 2
+
+    def test_a_resumed_run_does_not_count_on_its_old_notice(self, box):
+        resumed = {"type": "user", "timestamp": "2026-12-15T10:05:00.000Z",
+                   "message": {"role": "user", "content": "one more thing"}}
+        _parent(box, _notice(_null_run(box, later=[resumed])))
+        assert _run(box).returncode == 2
+
+    def test_a_usage_limited_run_never_counts(self, box):
+        _parent(box, _notice(_null_run(box, model="<synthetic>")))
+        assert _run(box).returncode == 2
+
+    def test_a_late_remove_record_is_not_a_notice(self, box):
+        agent_id = _null_run(box)
+        _parent(box, _notice(agent_id, op="remove", at="2026-12-15T11:00:00.000Z"))
+        assert _run(box).returncode == 2
+
+    def test_quoted_notices_are_not_notices(self, box):
+        agent_id = _null_run(box)
+        text = _notice(agent_id)["content"]
+        quoted_by_model = {"type": "assistant", "timestamp": "2026-12-15T10:00:02.000Z",
+                           "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+        in_a_tool_result = {"type": "user", "timestamp": "2026-12-15T10:00:03.000Z",
+                            "message": {"role": "user", "content": [
+                                {"type": "tool_result", "content": text}]}}
+        other = _notice("zz", at="2026-12-15T10:00:04.000Z")
+        other["content"] = other["content"].replace("<result>done", f"<result>{text}")
+        _parent(box, quoted_by_model, in_a_tool_result, other)
+        assert _run(box).returncode == 2
+
+    def test_a_renamed_key_is_still_the_format_tripwire_not_a_notice_lookup(self, box):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / "agent-n1.jsonl"
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        lines[-1]["message"]["stopReason"] = lines[-1]["message"].pop("stop_reason")
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        _parent(box, _notice(agent_id))
+        assert _could_not_verify(_run(box))
+
+    def test_an_untimed_run_does_not_count(self, box):
+        _agent(box, name="agent-n1", stop=None)  # no timestamps at all
+        _parent(box, _notice("n1"))
+        assert _run(box).returncode == 2
+
+    @pytest.mark.parametrize(
+        "later",
+        [
+            {"type": "user", "timestamp": "not-a-time"},
+            {"type": "user", "timestamp": "2026-12-15T10:05:00.000"},  # naive
+            {"type": "user"},  # missing
+            {"type": "user", "timestamp": 1765792800},  # not a string
+            {"type": "fork-context-ref", "timestamp": "not-a-time"},
+        ],
+    )
+    def test_a_later_record_with_no_readable_time_leaves_the_run_unfinished(self, box, later):
+        """CodeRabbit on #5856: skipping it would leave the cutoff before a resume."""
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 2
+
+    def test_a_later_line_that_does_not_parse_leaves_the_run_unfinished(self, box):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+        with path.open("a") as f:
+            f.write('{"type": "user", "timest\n')
+        _parent(box, _notice(agent_id))
+        assert _run(box).returncode == 2
+
+    def test_an_untimed_fork_context_ref_still_lets_the_run_count(self, box):
+        """The one record type Claude Code writes with no timestamp key."""
+        _parent(box, _notice(_null_run(box, later=[{"type": "fork-context-ref"}])))
+        assert _run(box).returncode == 0
+
+    def test_an_offset_stamp_reads_like_a_z_stamp(self, box):
+        later = {"type": "user", "timestamp": "2026-12-15T10:00:00.500+00:00"}
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 0
+
+    def test_a_notice_at_exactly_the_runs_last_record_counts(self, box):
+        _parent(box, _notice(_null_run(box), at=_RUN_END))
+        assert _run(box).returncode == 0
+
+    def test_a_newer_killed_notice_outranks_an_older_completed_one(self, box):
+        agent_id = _null_run(box)
+        _parent(box, _notice(agent_id), _notice(agent_id, "killed", at="2026-12-15T10:00:05.000Z"))
+        assert _run(box).returncode == 2
+
+    def test_a_late_written_old_record_does_not_end_the_scan_early(self, box):
+        """S1: an attachment stamped 19 min before the run lands after its notice."""
+        agent_id = _null_run(box)
+        late = {"type": "attachment", "timestamp": "2026-12-15T09:41:00.000Z"}
+        _parent(box, _notice(agent_id), late)
+        assert _run(box).returncode == 0
+
+    def test_a_notice_with_no_timezone_does_not_count(self, box):
+        _parent(box, _notice(_null_run(box), at="2026-12-15T10:00:01.000"))
+        assert _run(box).returncode == 2
+
+    @pytest.mark.parametrize("stop", ["tool_use", "stop_sequence"])
+    def test_other_stop_reasons_stay_unfinished_whatever_the_notice(self, box, stop):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / "agent-n1.jsonl"
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        lines[-1]["message"]["stop_reason"] = stop
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        _parent(box, _notice(agent_id))
+        assert _run(box).returncode == 2
+
+    def test_a_counted_spec_review_is_read_for_its_verdict(self, box):
+        _agent(box, text="All good.", name="agent-plain")
+        agent_id = _null_run(box, prompt=NAMED, text=CONTRA, name="agent-spec")
+        assert _srun(box).returncode == 0  # unfinished: its verdict is not read
+        _parent(box, _notice(agent_id))
+        done = _srun(box)
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+
+def _gate():
+    spec = importlib.util.spec_from_file_location("gate_under_test_4921", HOOK)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
+
+
+@pytest.mark.parametrize("line", ["null", "[1, 2]", "3", '"text"'])
+def test_a_tail_line_that_is_not_a_record_has_no_newest_time(tmp_path, line):
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    run.write_text(json.dumps({"type": "user", "timestamp": _RUN_END}) + "\n" + line + "\n")
+    assert gate._newest_record(run) is None
+
+
+def test_the_cut_first_line_of_a_long_run_is_not_read(tmp_path, monkeypatch):
+    """Past the tail window the read starts mid-line; that fragment is dropped, not judged."""
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    record = json.dumps({"type": "user", "timestamp": _RUN_END, "x": "y" * 200})
+    run.write_text((record + "\n") * 20)
+    monkeypatch.setattr(gate, "_TAIL_MAX", 1000)  # lands inside a record
+    assert gate._newest_record(run) == gate._when(_RUN_END)
+
+
+def test_a_notice_scan_skips_a_line_that_is_not_a_record(tmp_path):
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    stray = json.dumps(["queue-operation", "task-notification"])
+    parent.write_text(json.dumps(_notice("n1")) + "\n" + stray + "\n")
+    assert gate._NoticeScan(parent).notice("n1", gate._when(_RUN_END))[1] == "completed"
+
+
+def test_the_notice_scan_stops_at_its_byte_cap(tmp_path, monkeypatch):
+    """Past the cap the run reads as unfinished: one more review, never a wrong pass."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z", "x": "y" * 500})
+    parent.write_text(json.dumps(_notice("n1")) + "\n" + (filler + "\n") * 400)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 4096)
+    cutoff = gate._when(_RUN_END)
+    monkeypatch.setattr(gate, "_NOTICE_SCAN_MAX", 8192)
+    assert gate._NoticeScan(parent).notice("n1", cutoff) is None
+    monkeypatch.setattr(gate, "_NOTICE_SCAN_MAX", 10**9)
+    assert gate._NoticeScan(parent).notice("n1", cutoff)[1] == "completed"
+
+
+def test_the_notice_scan_stops_once_it_is_past_the_cutoff(tmp_path, monkeypatch):
+    """Records older than the run cannot hold its notice, so the scan stops there and
+    leaves the rest of a large parent unread."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    old = json.dumps({"type": "user", "timestamp": "2026-12-14T10:00:00.000Z", "x": "y" * 500})
+    parent.write_text(json.dumps(_notice("n1", at="2026-12-14T09:00:00.000Z")) + "\n"
+                      + (old + "\n") * 400)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 4096)
+    scan = gate._NoticeScan(parent)
+    assert scan.notice("n1", gate._when(_RUN_END)) is None
+    assert scan.scanned <= 4096 and not scan.done
+
+
+def test_a_notice_line_longer_than_a_chunk_is_read_whole(tmp_path, monkeypatch):
+    """A line straddling chunk edges is carried, not cut, so its notice still reads."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    notice = _notice("n1")
+    notice["content"] = notice["content"].replace("<result>done", "<result>" + "z" * 5000)
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z"})
+    parent.write_text((filler + "\n") * 50 + json.dumps(notice) + "\n" + (filler + "\n") * 50)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 1000)
+    assert gate._NoticeScan(parent).notice("n1", gate._when(_RUN_END))[1] == "completed"
+
+
+def test_an_out_of_range_stamp_reads_as_unfinished_not_an_error(tmp_path, monkeypatch):
+    """A run stamped year 1 makes the scan's stop margin overflow while it looks for a
+    notice that is not there: that reads as unfinished, never as an escaped error."""
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    run.write_text(json.dumps({"type": "assistant", "timestamp": "0001-01-01T00:00:00.000Z",
+                               "message": {"stop_reason": None, "model": "m"}}) + "\n")
+    parent = tmp_path / "p.jsonl"
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z"})
+    parent.write_text((filler + "\n") * 50)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 200)
+    assert gate._run_ended(run, {"stop_reason": None, "model": "m"}, str(parent)) is False

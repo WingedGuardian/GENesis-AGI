@@ -280,7 +280,8 @@ Brief it with THIS (adapt the range/source):
 >   model `opus`, effort `high`, max-turns 50. So a change to `--effort` semantics, or to
 >   `--mcp-config`/`--strict-mcp-config` handling, lands squarely on this call.
 > - **Subagents / workflows** — spawn depth defaults, fork/background defaults, `maxTurns`
->   behavior, concurrency caps.
+>   behavior, concurrency caps. Every Genesis-launched session denies forks with the rule
+>   `Agent(fork)`: re-measure it on the candidate (cc-compatibility §Updating, step 4).
 > - **Skills / slash commands / plugins** — auto-invocation changes, skill discovery + frontmatter,
 >   plugin loading (2.1.215 removed CC's proactive `/code-review` + `/verify`, making Genesis's own
 >   review-enforcement hooks the primary trigger rather than a backstop).

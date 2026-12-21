@@ -407,6 +407,22 @@ Failed staging is not an exemption from whole-install uninstall. Existing
 documented deletion roots can still contain it. State outside those roots is
 not automatically deleted merely because a settings file names it.
 
+### Indexing runner filesystem sandbox notice
+
+Install, bootstrap, and update warn that the indexing runner's filesystem
+sandbox may be ineffective if systemd logged a user namespace setup failure.
+The check uses the observed `genesis-code-intel.service` invocation in this
+boot. Run the same diagnostic from the deployed checkout.
+
+```bash
+.venv/bin/python -m genesis.infra_profile.codebase_mcp --repo "$PWD"
+```
+
+With `ProtectSystem=strict` and no usable invocation ID, the installer reports
+that the sandbox is unverified. Rerun the diagnostic after the next timer tick.
+Verify filesystem protection with a disposable write probe under the same unit
+settings.
+
 ## Whole-install removal
 
 Run the ordinary `scripts/uninstall.sh` entry point. Real container cleanup
@@ -967,7 +983,7 @@ removal; replaced or unreadable visible ancestors cannot.
 The queued observer reports an intent callback's `RuntimeError` as refusal
 before child creation, preserving its type/message in the caller's private
 diagnostics. Errors elsewhere retain their existing behavior. Producers must
-independently bind the actual owner identity and inherited slice, use the
+independently bind the actual owner identity and selected slice, use the
 accepted executable descriptor for the invocation, and close their creation and
 migration paths before cleanup. Descriptor transport alone is not executable
 acceptance; the queue lock does not prevent arbitrary external cgroup migration.
@@ -1196,10 +1212,10 @@ To change any of them for typed runs, set it on the runner unit (a drop-in under
 `~/.config/systemd/user/genesis-code-intel.service.d/`, then
 `systemctl --user daemon-reload`), not in the calling shell. A grant issued
 before such a change refuses acceptance afterwards, as any other changed input
-does. The Codebase `inherit` route still takes its slice from the calling
-process's control group (#5507), and the calling process's `GENESIS_HOME` still
-selects which queue and lock files it uses; neither enters the native
-environment.
+does. The Codebase `inherit` route takes its slice from the runner unit's
+`Slice=`, read in the same service read as these switches (#5507). The calling
+process's `GENESIS_HOME` still selects which queue and lock files it uses; it
+does not enter the native environment.
 
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
@@ -1239,10 +1255,13 @@ The captured runner exposes a private initial-owner endpoint for both providers.
 validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload
 children. Only the first acknowledged reservation releases its sealed runtime.
-For inherited routing, the original boot/PID/start snapshot brackets the actual
-owner-slice lookup and remains bound through the reservation checks. It does
-not exclude arbitrary external cgroup migration; the child and reporter still
-independently verify their original parent, route and scope before preparation.
+For the typed Codebase `inherit` route, the installed indexing runner service
+supplies the slice. Grant, claim, accept, and timer policy read that service
+property in the same service read as the runner's switches, and launch
+explicitly targets the reserved slice. The
+boot/PID/start identity remains bound through reservation. The child and
+reporter independently verify their original parent, route and scope before
+preparation.
 The owner installs its monitor and output handling, samples the original scope,
 then checks both children again before sending the one startup ACK. A manager
 read cannot turn an earlier alive check into permission for a dead monitor.
@@ -1497,8 +1516,10 @@ with `--provider gitnexus`. The reference must be nonempty, NUL-free and at most
 
 Acceptance rechecks the spent grant, original source, run mode and attempt debt,
 clean terminal/control/cleanup witnesses, current policy and current captured
-source. CBM configuration and executable observations remain inside the shared
-lifecycle lease; the observer becomes unusable when that lease closes. GitNexus
+source. If the configured runner slice changes, use a fresh supervised grant
+bound to the new policy. CBM configuration and executable observations remain
+inside the shared lifecycle lease. The observer becomes unusable when that
+lease closes. GitNexus
 reobserves its selected bytes and environment without acquiring a CBM lease.
 All original physical/control obligations are checked separately before the
 final evidence cutoff. No live collector runs after that cutoff.
@@ -1525,6 +1546,15 @@ Physical/control exclusion remains independent of provider coverage. This
 operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
+
+After the GitNexus native process exits successfully and the reporter records
+the terminal outcome, the reporter compares the worker cgroup's peak memory
+with its verified cap. A peak at or above 85%
+writes one warning to the indexing runner log
+(`~/.genesis/code-intelligence-runner.log` for timer runs). It includes the
+peak, cap, remaining bytes and invocation ID. A missing or invalid reading
+logs that headroom is unavailable. Queue settlement uses the recorded terminal
+outcome.
 
 Before reservation, selection reads metadata only: the selected Node inode and
 one packaged GitNexus entry must be identifiable without running Node, npm or

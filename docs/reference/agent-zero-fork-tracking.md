@@ -197,7 +197,9 @@ it continues using FAISS until the rebase.
 **Post-rebase approach:** Convert `genesis.memory` into a proper memory plugin
 matching upstream's `plugins/memory/` structure. Disable upstream's default
 memory plugin. AZ's recall/memorize extensions work unchanged — they call tool
-names, not FAISS directly. Full plan: `docs/plans/az-rebase-plugin-migration.md`.
+names, not FAISS directly. (The standalone `az-rebase-plugin-migration.md` plan was
+removed in #499; see `docs/architecture/genesis-agent-zero-integration.md` for the
+plugin-trajectory integration architecture.)
 
 Upstream's `development` branch already decoupled memory into a plugin
 (`plugins/memory/`, v1.0.0, stable), confirming this is the intended extension
@@ -212,7 +214,7 @@ modified).
 | `src/genesis/memory/az_adapter.py` | Document ↔ Qdrant payload translation, area filter extraction, subdir mapping |
 | `src/genesis/qdrant/collections.py` | `get_point()`, `scroll_points()` — ID-based retrieval and paginated listing |
 | `scripts/migrate_faiss_to_qdrant.py` | One-time FAISS → Qdrant migration (re-embeds via EmbeddingProvider) |
-| `docs/plans/az-rebase-plugin-migration.md` | Comprehensive rebase + plugin conversion plan |
+| `docs/architecture/genesis-agent-zero-integration.md` | Agent Zero integration architecture (replaces `az-rebase-plugin-migration.md`, removed in #499) |
 
 See `docs/architecture/genesis-agent-zero-integration.md` for full interface
 contract and backend mapping.

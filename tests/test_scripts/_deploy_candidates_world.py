@@ -37,7 +37,7 @@ HOOK_NAMES = (
     "pre-push",
     "pre-merge-commit",
 )
-HELPER_NAMES = ("emit_bugfix_audit.py", "db_admission_check.py")
+HELPER_NAMES = ("emit_bugfix_audit.py", "db_admission_check.py", "review_marker_storage.py")
 LOCKED = ("add", "drop", "rebuild")
 # `systemctl --user show genesis-server -p ExecStartPre -p TimeoutStartUSec` for a
 # unit that runs the boot repair (the shape MEASURED on systemd 255).

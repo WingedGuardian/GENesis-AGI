@@ -779,7 +779,8 @@ def print_json_bounded(
     # (the Stop event's additionalContext), git_discard_guard (envelope backstop
     # behind its own whole-note selection), git_push_guard, issue_dup_advisory,
     # main_checkout_guard, plan_confidence_reminder (defence-in-depth — a fixed
-    # string far under budget), pr_close_advisory and rm_trash_advisory (one
+    # string far under budget), pr_close_advisory, rm_trash_advisory and
+    # worktree_archive_advisory (one
     # fixed-shape note each; the return value is not checked because a trimmed
     # note is still a true note and the hook enforces nothing), procedure_advisor,
     # and secrets_env_access_guard (a backstop behind the NOTE clips in
