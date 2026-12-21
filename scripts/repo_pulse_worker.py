@@ -674,7 +674,17 @@ def _print_next_for_validation(
                 # merged on it is judged there, where the listing is sure to hold it,
                 # unless this is the last window.
                 floor = since.isoformat() if last else (since + timedelta(days=1)).isoformat()
-                for n in [n for n, r in pending.items() if str(r["merged_at"])[:10] >= floor]:
+                # The floor defers a boundary-day row to the next window because the
+                # listing there is sure to hold it — but only its ABSENCE is uncertain
+                # here. A row the listing already holds carries the same data in either
+                # window, and when the window budget is reached there is no next window:
+                # deferring its judgement would fail a scan whose decisive pick is in
+                # hand (Devin Review BUG on #5977).
+                for n in [
+                    n
+                    for n, r in pending.items()
+                    if str(r["merged_at"])[:10] >= floor or n in listed
+                ]:
                     row = pending.pop(n)
                     pr = listed.get(n)
                     if pr is None:
