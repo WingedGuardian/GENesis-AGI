@@ -36,6 +36,7 @@ from typing import Any
 from genesis.learning.procedural.lesson_shape import LIVE_LESSON_SQL
 from genesis.memory import graph_expansion
 from genesis.memory.intent import classify_intent, classify_stance
+from genesis.memory.query_embedding import prepare_recall_query
 from genesis.util.loop_diag import default_executor_pending
 
 logger = logging.getLogger(__name__)
@@ -218,14 +219,23 @@ def _degraded_reasons(
         reasons.append("rerank_breaker_open")
     if engine_stats.get("rerank_skipped_ratelimited"):
         reasons.append("rerank_ratelimited")
+    if engine_stats.get("rerank_skipped_query_withheld"):
+        reasons.append("rerank_query_withheld")
     rerank_specific = any(
         engine_stats.get(k)
-        for k in ("rerank_timed_out", "rerank_skipped_breaker_open", "rerank_skipped_ratelimited")
+        for k in (
+            "rerank_timed_out",
+            "rerank_skipped_breaker_open",
+            "rerank_skipped_ratelimited",
+            "rerank_skipped_query_withheld",
+        )
     )
     # Reranking runs on query TEXT + candidate content, not the vector, so a
     # missing embedding never explains a rerank that did not run — only a
     # rerank-specific reason replaces the generic one.
-    if rerank_requested and not engine_stats.get("rerank_executed") and not rerank_specific:
+    # Do not flag rerank_not_executed when there were no candidates (zero-hit
+    # recall returns early before reranking can execute).
+    if rerank_requested and not engine_stats.get("rerank_executed") and not rerank_specific and not (trace or {}).get("zero_hit"):
         reasons.append("rerank_not_executed")
     return reasons
 
@@ -988,12 +998,15 @@ async def proactive_context(
             "budget": budget,
         }
     try:
-        # Embed once (cache-shared with recall's internal embed of the same text
-        # → a warm hit) — reused for procedure cosine + returned for the ambient
-        # fold.
+        # Decide once what of the prompt may leave the box; recall below reuses
+        # the decision. Embed once (cache-shared with recall's internal embed of
+        # the same text → a warm hit) — reused for procedure cosine + returned
+        # for the ambient fold.
         t_embed = time.monotonic()
+        recall_query = None  # recall decides for itself if this step fails
         try:
-            vector, _available = await retriever._embed_query(prompt)
+            recall_query = await prepare_recall_query(prompt, db)
+            vector, _available = await retriever._embed_query(recall_query)
         except Exception:
             logger.debug("proactive embed failed — degrading", exc_info=True)
         timings["embed"] = round((time.monotonic() - t_embed) * 1000, 1)
@@ -1031,6 +1044,7 @@ async def proactive_context(
             # 4.5s route budget isn't spent on post-result DB writes (ac27b693).
             defer_side_effects=True,
             trace=trace,
+            prepared=recall_query,
         )
         timings["recall"] = round((time.monotonic() - t_recall) * 1000, 1)
 

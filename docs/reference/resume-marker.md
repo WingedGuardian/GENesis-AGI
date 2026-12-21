@@ -51,6 +51,22 @@ far back, and if that runs out of time the outcome is the same: the ✓ stays.
 The morning sweep applies the same rule to every marked session that is not
 live, so a crash or a missed SessionEnd is caught the next morning.
 
+## The trade-off is kept (#5641)
+
+An active session still shows the ✓ until it exits, including a `/clear`-born
+child: `/clear` in a marked session opens a new session whose transcript begins
+with a copy of the parent's ✓ title. Claude Code 2.1.299 also offers dropping
+the ✓ at the first prompt: a hook can return
+`hookSpecificOutput.sessionTitle` (from `UserPromptSubmit` or `SessionStart`),
+and Claude Code adopts it as the in-memory title and keeps re-appending it. That
+route is not used. Every title set that way, and every `/rename`, also writes an
+`agent-name` line, and the sweep skips any transcript with an `agent-name` (a
+named session keeps its name), so a session stripped through `sessionTitle`
+would never be marked again. Owner decision (2026-12-12): keep the design, the
+strip stays at SessionEnd and named sessions stay skipped. Revisit if the sweep
+gains a way to tell a hook-written `agent-name` from a user rename, or if
+Claude Code changes either behaviour.
+
 ## Marking (the morning sweep)
 
 `cc/resume_marker/sweep.py` runs at 06:00 in the user's timezone on the

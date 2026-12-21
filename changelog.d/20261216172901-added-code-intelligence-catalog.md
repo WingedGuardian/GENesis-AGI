@@ -1,0 +1,1 @@
+- Added a versioned code intelligence catalog with task recipes, observed provider menus and a check for tool inventory drift.

@@ -11,6 +11,7 @@ from fastmcp.exceptions import ToolError
 
 from genesis.db.crud import procedural
 from genesis.mcp.request_service import initialize_request_service
+from genesis.memory.query_embedding import _decision as authorized_decision
 from genesis.observability.provider_activity import ProviderActivityTracker
 from tests.test_mcp.test_request_service_initialization import (
     database as database,
@@ -52,7 +53,7 @@ async def test_actual_procedure_counters_activity_and_embedding_heartbeat(databa
 
     @server.tool()
     async def embed_probe() -> bool:
-        _, available = await memory._retriever._embed_query("synthetic")
+        _, available = await memory._retriever._embed_query(authorized_decision("synthetic", "synthetic"))
         return available
 
     async with Client(server) as first, Client(server) as second:

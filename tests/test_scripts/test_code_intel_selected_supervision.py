@@ -196,3 +196,35 @@ def test_cbm_selected_claim_rechecks_enablement_and_lease_before_consuming(selec
             supervisor.claim_selected(data)
         assert not calls and not consumed and tables(queue) == before
     assert not held and all(stream.closed for stream in streams) and not activity.exists()
+
+
+@pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
+def test_claim_from_another_session_matches_its_grant(selection, tmp_path, monkeypatch, provider):
+    """#5497: the claim recomputes policy and source in a different caller environment."""
+    supervisor, modules, grant, data, activity, _ = supervised_case(selection, tmp_path, monkeypatch, provider)
+    calls = inert_owner(modules, monkeypatch)
+    monkeypatch.setenv('TERM', 'another-terminal')
+    monkeypatch.setenv('CODE_INTEL_WATCHDOG_LOAD_MAX', '99')
+    monkeypatch.chdir(tmp_path)
+    reply = supervisor.claim_selected(data)
+    assert reply['state'] == 'open' and reply['launch_authority'] is False and len(calls) == 1
+    assert not activity.exists()
+
+
+def test_changed_runner_slice_refuses_claim_and_preserves_the_grant(selection, tmp_path, monkeypatch):
+    supervisor, modules, _, data, activity, _ = supervised_case(selection, tmp_path, monkeypatch, 'cbm')
+    calls = inert_owner(modules, monkeypatch)
+    queue = modules['queue']
+    before = tables(queue)
+    manager, configuration = modules['scope'].ScopeManager, modules['unit'].runner_configuration
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', lambda: (configuration()[0], 'changed.slice'))
+
+    def capacity(self, name, observe):
+        assert name == 'changed.slice'
+        observe('/changed.slice')
+
+    monkeypatch.setattr(manager, 'require_slice_capacity', capacity)
+    with pytest.raises(ValueError, match='selected request or policy changed'):
+        supervisor.claim_selected(data)
+    assert not calls and not activity.exists()
+    assert tables(queue) == before

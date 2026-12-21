@@ -156,7 +156,7 @@ def _commit_fixture(root):
 
 
 def build_consumer(queue, tmp_path, monkeypatch, provider_setup):
-    root, source, first = case(tmp_path, monkeypatch, "runner")
+    root, source, first = case(tmp_path, monkeypatch, "runner", proc_view_seam=True)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GENESIS_HOME", str(tmp_path / ".genesis"))
     lib = root / "scripts/lib"

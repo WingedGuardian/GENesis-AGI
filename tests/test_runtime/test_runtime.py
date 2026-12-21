@@ -236,6 +236,25 @@ class TestBootstrap:
             await rt2.bootstrap()
             assert rt2.is_bootstrapped is True
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["full", "readonly"])
+    async def test_bootstrap_runs_the_configuration_topic_reconcile(self, mode):
+        """Built is not wired: every bootstrap starts the configuration-topic step."""
+        import asyncio
+
+        rt = GenesisRuntime.instance()
+        ran = asyncio.Event()
+
+        async def fake_reconcile():
+            ran.set()
+
+        with (
+            _patched_bootstrap(rt),
+            patch("genesis.runtime.init.topics.reconcile_config_topics", fake_reconcile),
+        ):
+            await rt.bootstrap(mode=mode)
+            await asyncio.wait_for(ran.wait(), timeout=5)
+
 
 class TestShutdown:
     @pytest.mark.asyncio

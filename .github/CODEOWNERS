@@ -70,6 +70,7 @@
 /scripts/genesis_session_end.py     @WingedGuardian
 /scripts/genesis_stop_hook.py       @WingedGuardian
 /scripts/genesis_urgent_alerts.py   @WingedGuardian
+/scripts/learned_rules_context.py   @WingedGuardian
 /scripts/plan_bookmark_hook.py      @WingedGuardian
 /scripts/pretool_check.py           @WingedGuardian
 /scripts/proactive_memory_hook.py   @WingedGuardian
@@ -79,6 +80,7 @@
 /scripts/review_invalidate_on_commit.py @WingedGuardian
 /scripts/review_scope.py            @WingedGuardian
 /scripts/review_state.py            @WingedGuardian
+/scripts/review_commit_epoch.py     @WingedGuardian
 /scripts/review_deadline.py         @WingedGuardian
 /scripts/structured_answer_capture.py @WingedGuardian
 /scripts/surface_handoffs.py        @WingedGuardian
@@ -88,6 +90,7 @@
 /scripts/external_review.py             @WingedGuardian
 /scripts/premise_gate.py                @WingedGuardian
 /scripts/issue_labels.py                @WingedGuardian
+/scripts/issue_evidence.py              @WingedGuardian
 /config/issue_labels.yaml               @WingedGuardian
 /scripts/delivery_marker.py             @WingedGuardian
 /scripts/review_budget.py               @WingedGuardian

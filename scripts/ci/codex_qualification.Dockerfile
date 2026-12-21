@@ -7,8 +7,8 @@ RUN pip install --no-cache-dir -c /opt/test-tools.txt pytest pytest-asyncio pyte
 # Public reference package. Verify before extraction; preserve native companion layout.
 RUN python - <<'PY'
 import base64, hashlib, io, tarfile, urllib.request
-data = urllib.request.urlopen('https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-linux-x64.tgz', timeout=120).read()
-assert base64.b64encode(hashlib.sha512(data).digest()).decode() == '1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg=='  # pragma: allowlist secret (public npm package SHA-512 integrity)
+data = urllib.request.urlopen('https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-x64.tgz', timeout=120).read()
+assert base64.b64encode(hashlib.sha512(data).digest()).decode() == 'DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw=='  # pragma: allowlist secret (public npm package SHA-512 integrity)
 with tarfile.open(fileobj=io.BytesIO(data)) as archive:
     archive.extractall('/opt/codex', filter='data')
 PY
@@ -27,7 +27,7 @@ RUN mkdir -p /work/home && python -m pytest -q tests/test_hooks/test_codex_fixtu
 # Freeze native collection and source/binary hashes before any native test runs.
 RUN python -m pytest --collect-only -q -p tests.test_hooks.codex_qualification \
     tests/test_hooks/test_codex_native.py tests/test_hooks/test_codex_validator_adapter_native.py \
-    tests/test_hooks/test_codex_compatibility_native.py
+    tests/test_hooks/test_codex_compatibility_native.py tests/test_hooks/test_codex_commit_activation_native.py
 RUN pip freeze > /fixture/python-packages.txt && dpkg-query -W > /fixture/os-packages.txt
 RUN mkdir /evidence && chown 65532:65532 /evidence
 USER 65532:65532

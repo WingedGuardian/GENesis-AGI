@@ -23,6 +23,7 @@ native_read_unit_state = shared.read_unit_state
 
 @pytest.fixture(autouse=True)
 def private_user_home(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_SERENA_SDK_STDIO", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setattr(
@@ -74,6 +75,31 @@ def test_launch_routes_only_exact_main(tmp_path, monkeypatch, context, which):
     else:
         assert argv[:4] == ["/bin/serena", "start-mcp-server", "--context", context]
         assert argv[4:] == (["--project", str(linked)] if project else ["--project-from-cwd"])
+
+
+@pytest.mark.parametrize("context", shared.PROFILES)
+def test_sdk_pilot_changes_only_checked_claude_main(tmp_path, monkeypatch, context):
+    main = checkout(tmp_path / "main")
+    branch = checkout(main / "branch", linked=True)
+    monkeypatch.setenv("GENESIS_SERENA_SDK_STDIO", "1")
+    monkeypatch.setattr(shared, "read_settings", lambda _: {"main": str(main), "enabled": True})
+    monkeypatch.setattr(shared, "binary", lambda name: "/bin/" + name)
+    monkeypatch.setattr(shared, "provider_python", lambda _: "/provider/python")
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(shared, "active_project", lambda unit: main)
+    command, locked = shared.launch_command(context, main)
+    assert locked
+    if context == "claude-code":
+        assert command == [
+            "/provider/python", "-I", str(SCRIPT.with_name("serena_stdio.py")), "9165",
+        ]
+    else:
+        assert command[0] == "/bin/terse"
+    command, locked = shared.launch_command(context, branch)
+    assert not locked and command[0] == "/bin/serena" and command[-1] == str(branch)
+    monkeypatch.setattr(shared, "active_project", lambda unit: branch)
+    with pytest.raises(ValueError, match="different checkout"):
+        shared.launch_command(context, main)
 
 
 def test_failed_shared_service_does_not_spawn_stdio_duplicate(tmp_path, monkeypatch):

@@ -26,16 +26,26 @@ async def create(
     labeled_surplus: int = 0,
     delivery_id: str | None = None,
     content_hash: str | None = None,
+    delivered_at: str | None = None,
 ) -> str:
+    """Insert one history row and commit it.
+
+    Pass ``delivered_at`` only where delivery is already confirmed: the row
+    and its timestamp then land in this single INSERT/commit, so a stop can
+    never leave a committed success row with a NULL ``delivered_at`` (which
+    ``delivered_topic_exists`` and the dedup checks rightly cannot see).
+    Omit it (the default) for pending/failed records written before any
+    send; ``record_delivery`` remains the stamp for such pre-existing rows.
+    """
     await db.execute(
         """INSERT INTO outreach_history
            (id, person_id, signal_type, topic, category, salience_score, channel,
-            message_content, drive_alignment, labeled_surplus, delivery_id,
-            content_hash, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+             message_content, drive_alignment, labeled_surplus, delivery_id,
+             content_hash, delivered_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (id, person_id, signal_type, topic, category, salience_score, channel,
          message_content, drive_alignment, labeled_surplus, delivery_id,
-         content_hash, created_at),
+         content_hash, delivered_at, created_at),
     )
     await db.commit()
     return id

@@ -1,0 +1,83 @@
+{
+  "env": {
+    "GENESIS_CODE_INTEL_PILOT": "1"
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "^(Explore|genesis-codebase-mapper)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(rg:*)",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          },
+          {
+            "type": "command",
+            "if": "Bash(grep:*)",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      },
+      {
+        "matcher": "^(Grep|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Read|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook\" hooks/code_intel_pilot.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}

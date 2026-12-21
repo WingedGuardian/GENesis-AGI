@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import select
 import shlex
 import signal
@@ -23,6 +24,33 @@ def control_environment(reserved, policy, unit):
     return selected
 
 
+RESERVATION_KEYS = ('CODE_INTEL_CHILD_REQUIRE_WORKLOAD_SLICE', 'CODE_INTEL_CHILD_CAP_BYTES',
+                    'CODE_INTEL_CHILD_SCOPE_UNIT', 'CODE_INTEL_CHILD_RESERVE_BYTES',
+                    'CODE_INTEL_FILE_CACHE_RESERVE_BYTES')
+
+
+def native_base_environment(control, runner, provider):
+    """The fixed list a native indexer runs with and is fingerprinted over (#5497).
+
+    Values come from the runner unit's environment or the uid, never from the
+    caller, so the timer, a grant, its claim and its acceptance agree. Only the
+    keys control_environment derives from the reservation are taken from it.
+    """
+    uid = os.getuid()
+    try:
+        home = runner.get('HOME') or pwd.getpwuid(uid).pw_dir
+        path = runner['PATH']
+    except KeyError as error:
+        raise ValueError('runner environment has no PATH or home directory') from error
+    selected = {key: control[key] for key in RESERVATION_KEYS}
+    if provider == 'gitnexus':
+        selected.update((key, value) for key, value in runner.items() if key.startswith('GITNEXUS_'))
+    selected.update(PATH=path, HOME=home,
+                    XDG_RUNTIME_DIR=runner.get('XDG_RUNTIME_DIR') or f'/run/user/{uid}',
+                    GENESIS_HOME=runner.get('GENESIS_HOME') or home + '/.genesis')
+    return selected
+
+
 def scope_command(snapshot, modules, ack_fd):
     """One protected Bash exec preserves the actual reporter child birth."""
     value, _ = modules['queued'].runtime_inputs(snapshot, modules)
@@ -30,11 +58,10 @@ def scope_command(snapshot, modules, ack_fd):
     if ack_fd < 3:
         raise ValueError('startup ACK must use a private descriptor')
     reserved, policy = value['reservation'], value['policy']
-    route = '--slice-inherit' if reserved['route'] == 'inherit' else '--slice=' + reserved['slice']
     literal_scope_args = modules['systemd'].literal_scope_args
     argv = ['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--no-ask-password',
             *literal_scope_args(executable='/usr/bin/systemd-run', env=modules['unit'].systemctl_env()),
-            route, '--unit=' + reserved['unit'],
+            '--slice=' + reserved['slice'], '--unit=' + reserved['unit'],
             '-p', 'MemoryMax=' + str(reserved['cap_bytes']), '-p', 'MemorySwapMax=0',
             '-p', 'IOWeight=' + policy['io_weight'], '-p', 'CPUQuota=' + policy['cpu_quota'],
             '-p', 'RuntimeMaxSec=' + str(policy['wall_seconds']),
@@ -55,7 +82,8 @@ def monitor_command(snapshot, modules, child_pid):
                  iowait_max='_WD_IOWAIT_MAX', bad_samples='_WD_BAD_SAMPLES',
                  continuous_pause_max='_WD_CONT_PAUSE_MAX')
     settings = {names[key]: raw for key, raw in policy['watchdog'].items()}
-    settings.update(MODE=reserved['run_mode'], _WD_WALL_FAST=str(policy['wall_seconds']),
+    settings.update(MODE=reserved['run_mode'], CPU_QUOTA=policy['cpu_quota'],
+                    _WD_WALL_FAST=str(policy['wall_seconds']),
                     _WD_WALL_FULL=str(policy['wall_seconds']))
     program = '\n'.join(snapshot.buffers[name].decode('utf-8') for name in (
         'scripts/lib/proc_pressure.sh', 'scripts/lib/code_intel_scope.sh'))
@@ -88,9 +116,19 @@ _wd_kill() {
         *) exit 125 ;;
     esac
 }
+_WD_PRESSURE_SOURCE="$(pressure_source)"
+if [ "$_WD_PRESSURE_SOURCE" = incus ]; then
+    _WD_SAMPLE_STATUS=0
+    pressure_sample incus idle "$_WD_LOAD_MAX" "$_WD_IOWAIT_MAX" >/dev/null || _WD_SAMPLE_STATUS=$?
+    if [ "$_WD_SAMPLE_STATUS" -eq 2 ]; then
+        _log "watchdog: container pressure unavailable before startup"
+        exit 125
+    fi
+fi
 _wd_send ready
 '''
-    program += '_watchdog scope ' + shlex.quote(reserved['unit']) + ' ' + str(child_pid) + ' || exit "$?"\n'
+    program += ('_watchdog scope ' + shlex.quote(reserved['unit']) + ' ' + str(child_pid)
+                + ' "$_WD_PRESSURE_SOURCE" || exit "$?"\n')
     # Even a completed policy request waits for owner-requested retirement.
     # EOF interrupts policy/retirement waits; a sampler remains a live producer.
     program += 'while ! _wd_cancelled; do _wd_wait "$_WD_INTERVAL"; done\n'

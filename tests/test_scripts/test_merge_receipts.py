@@ -131,6 +131,32 @@ def test_the_tables_count_verdicts_sigils_stand_ins_and_rows(repo):
     assert summary["incomplete"] == {"Gate-session": 1, "Gate-verdict": 1, "Gate-rows": 1}
 
 
+def test_a_cli_stand_in_with_its_evidence_hash_is_a_clean_receipt(repo):
+    """#5028: a `# cli-review=` merge writes `cli-<reviewer>@<head12>` plus
+    Gate-stand-in-evidence; the reader takes both through the shared grammar."""
+    repo(
+        _message(
+            "e (#5)",
+            _receipt(
+                **{
+                    "Gate-verdict": "OVERRIDDEN",
+                    "Gate-rows": "mergeable=ok codex-at-head=waived",
+                    "Gate-sigils": "cli-review=codex-freshness:cli:kimi-k3",
+                    "Gate-stand-in": "cli-kimi-k3@" + "a" * 12,
+                    "Gate-stand-in-evidence": "sha256:0123456789ab",
+                }
+            ),
+        )
+    )
+    merges = merge_receipts.read_log("HEAD", None, None)
+    (m,) = merges
+    assert m["cls"] == merge_receipts.RECEIPT, m["problems"]
+    assert m["gate"]["Gate-stand-in-evidence"] == "sha256:0123456789ab"
+    summary = merge_receipts.tabulate(merges)
+    assert summary["stand_ins"] == {"cli-kimi-k3": 1}
+    assert summary["sigils"] == {"cli-review": 1}
+
+
 def test_the_window_is_the_committer_date_window(repo):
     repo(_message("old (#1)", _receipt()), "2026-11-01T12:00:00+00:00")
     repo(_message("mid (#2)", _receipt()), "2026-11-15T12:00:00+00:00")

@@ -18,7 +18,7 @@ def qualify_bytes(monkeypatch, lookup, *payloads):
     digests = []
     for payload in payloads:
         digest = hashlib.sha256(payload).hexdigest()
-        records[digest] = MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))
+        records[digest] = MappingProxyType(dict(version="fixture", worker="fixture-stock-worker", index_policy=None))
         digests.append(digest)
     monkeypatch.setitem(lookup.__globals__, "RELEASES", MappingProxyType(records))
     return digests

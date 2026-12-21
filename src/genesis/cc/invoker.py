@@ -231,10 +231,14 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
     MEASURED 2026-09-08: the unit declared ``-500`` while the live process ran at
     ``100``, because a user manager cannot lower oom_score_adj below the inherited
     ``oom_score_adj_min`` of 0 without CAP_SYS_RESOURCE — the write fails silently.
-    The unit now declares an achievable ``100``. Only the direction this function
-    uses is actually available to us: RAISING needs no privilege, LOWERING is
-    always refused, so every rung of the kill order has to be built by pushing
-    sacrificial processes UP rather than protecting important ones DOWN.
+    The unit now declares an achievable ``100``. RAISING needs no privilege.
+    LOWERING is allowed down to the inherited ``oom_score_adj_min`` and is
+    refused only below that floor without CAP_SYS_RESOURCE (measured on an
+    owned CapEff-zero child on Linux 6.8: 0 -> 500 -> 100 -> 0 accepted, then
+    -1 refused with EACCES and the value left unchanged). What an unprivileged
+    manager cannot do is protect a process DOWN below its inherited floor, so
+    every rung of the kill order below that floor has to be built by pushing
+    sacrificial processes UP.
     """
     try:
         Path(f"/proc/{pid}/oom_score_adj").write_text(str(score))
@@ -1934,14 +1938,26 @@ async def _emit_invocation_failed_event(
         raise
 
 
+#: Fork subagents are denied in every session Genesis launches (owner ruling
+#: 2026-12-16): a fork inherits the parent's whole context and has acted as the
+#: parent before (committed and nearly pushed), and no owner is present to stop it.
+#: A permission deny holds in every permission mode, ``--dangerously-skip-
+#: permissions`` included, and matches only the fork type: named subagents run.
+#: Terminal sessions the owner starts are not launched here and keep forks.
+FORK_DENY: dict[str, list[str]] = {"deny": ["Agent(fork)"]}
+
+
 def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
     """Generate (idempotently) the minimal CC settings file injected into every
     dispatched session, and return its absolute path — or ``None`` if the
     launcher is unavailable.
 
     ``env_pins`` adds a settings ``env`` block (see ``_settings_env_pins``) and
-    writes it to a sibling file named for its content; without it the legacy
-    hooks-only file is written, unchanged.
+    writes it to a sibling file named for its WHOLE content; without it the
+    legacy file is written.
+
+    It also carries ``permissions`` = :data:`FORK_DENY`, which CC merges with
+    every other settings level (a deny at any level wins).
 
     (The name is historical: the span hook was this file's first tenant. It now
     carries the small set of hooks a dispatch cannot otherwise receive.)
@@ -2011,6 +2027,7 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
         return None
 
     payload: dict[str, object] = {
+        "permissions": FORK_DENY,
         "hooks": {
             "PreToolUse": [
                 {
@@ -2090,10 +2107,11 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
         # the same key pinned to "" here, Bash sees length 0, also when the
         # variable is exported in the inherited environment. Per-content file
         # name: the content is constant for a given pin set, so concurrent
-        # writers agree, and a process on older code — which rewrites the
-        # legacy path with its own hooks-only payload — never touches it.
+        # writers agree. The name hashes the WHOLE payload, not just the pins:
+        # a process still on older code writes its own payload (without the
+        # fork deny, say) under its own name, never over this file.
         payload["env"] = dict(sorted(env_pins.items()))
-        digest = hashlib.sha256(json.dumps(payload["env"]).encode()).hexdigest()[:12]
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
         path = path.with_name(f"{path.stem}-{digest}{path.suffix}")
     desired = json.dumps(payload, indent=2)
 
@@ -2681,8 +2699,11 @@ class CCInvoker:
         )
         span_settings = None if probing_provider() else cc_span_settings_path(pins)
         self._refuse_unenforceable_allowlist(inv, span_settings)
-        # Preserve the environment pins when the hook file is unavailable.
-        return span_settings or json.dumps({"env": dict(sorted(pins.items()))})
+        # Preserve the environment pins and the fork deny when the hook file is
+        # unavailable.
+        return span_settings or json.dumps(
+            {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
+        )
 
     def _build_env(self, inv: CCInvocation | None = None) -> dict[str, str]:
         if inv is not None and inv.peer_segment is not None:
@@ -4311,7 +4332,7 @@ class CCInvoker:
             model_requested=str(invocation.model),
             via_proxy=bool(invocation.anthropic_base_url),
             bg_truncated=bg_truncated,
-            tools_used=tuple(tools_seen),
+            tools_used=None if oversized_dropped else tuple(tools_seen),
             stream_lines_dropped=oversized_dropped,
         )
         if bg_truncated:

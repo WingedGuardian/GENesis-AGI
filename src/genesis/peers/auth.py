@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from flask import Flask, current_app, has_app_context, request
 
 from genesis.dashboard.auth import (
+    boot_secret_key,
     check_bearer_token,
     conflicts_with_cached_internal_token,
     get_dashboard_password,
@@ -45,10 +46,12 @@ def credential_conflicts(names: tuple[str, ...], *, app: Flask | None = None) ->
         app = current_app
     # Match Flask's loaded active/fallback signing authority. Requests never
     # reopen the credential file, and a cleared file cannot change a live key.
+    # With no app (a scheduled job in the server), the key the server loaded at
+    # boot: the key file may have been replaced or removed since.
     signing_keys = (
         (app.secret_key, *(app.config.get("SECRET_KEY_FALLBACKS") or ()))
         if app is not None and app.secret_key
-        else ()
+        else tuple(key for key in (boot_secret_key(),) if key)
     )
     for name in names:
         value = configured[name]

@@ -78,7 +78,7 @@ def test_each_pin_satisfies_pyprojects_range():
 def test_the_test_job_installs_under_the_pins():
     assert (
         'pip install -e ".[test,transcript-analytics]" -c .github/test-tools/requirements.txt'
-        in _step_runs("test")
+        in _step_runs("test-shard")
     )
 
 

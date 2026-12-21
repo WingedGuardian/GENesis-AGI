@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
+import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import NamedTuple
 
 import aiosqlite
 
+from genesis.db.credential_keys import CREDENTIAL_WHERE
 from genesis.db.crud._fts import fetch_fts
 
 # #2426: a credential reference's value is held out of knowledge_units.body
@@ -29,6 +34,10 @@ DETAIL_PLACEHOLDER = "[description held in the reference secret store]"
 _VALUE_MARKER = "\n\nValue: "
 _TRAILER_PREFIXES = ("Tags: ", "Captured: ")
 
+INLINE_CREDENTIAL = f"{CREDENTIAL_WHERE} AND secret_ref IS NULL"
+INLINE_CREDENTIAL_PARAMETERS = (CREDENTIAL_DOMAIN,)
+LEGACY_RETIREMENT_WORK_TYPE = "legacy_credential_retirement"
+
 
 def holds_secret(project_type: str | None, domain: str | None) -> bool:
     """True for a reference whose value is held out of the indexed body."""
@@ -43,6 +52,73 @@ def _reference_row(project_type: str | None, domain: str | None) -> bool:
     return (project_type or "").strip().lower() == "reference" and (
         (domain or "").strip().lower().startswith("reference.")
     )
+
+
+# Every credential row's body with its held value: what a recall query is
+# checked against before it leaves the box (memory/query_embedding.py).
+_CREDENTIAL_SNAPSHOT = (
+    "SELECT k.body, k.secret_ref, s.value FROM knowledge_units k "  # noqa: S608 - static predicate
+    "LEFT JOIN reference_secrets s ON s.id = k.secret_ref "
+    f"WHERE {CREDENTIAL_WHERE}"
+)
+_CREDENTIAL_PARAMETERS = (CREDENTIAL_DOMAIN,)
+
+
+def read_credential_snapshot(reader: sqlite3.Connection) -> list[tuple]:
+    """The snapshot through a caller-owned synchronous connection."""
+    return reader.execute(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS).fetchall()
+
+
+async def credential_snapshot(db) -> list[tuple]:
+    """The snapshot on *db*'s own connection, as its transaction sees it."""
+    return list(await db.execute_fetchall(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS))
+
+
+async def committed_credential_snapshot(db) -> list[tuple]:
+    """The snapshot as committed, isolated from a shared writer's transaction."""
+    return list(await db.execute_committed_fetchall(_CREDENTIAL_SNAPSHOT, _CREDENTIAL_PARAMETERS))
+
+
+async def main_database_path(db: aiosqlite.Connection) -> Path | None:
+    """The file behind *db*'s main schema, or None for an in-memory database."""
+    databases = await db.execute_fetchall("PRAGMA database_list")
+    return next((Path(filename) for _, name, filename in databases if name == "main" and filename), None)
+
+
+@asynccontextmanager
+async def legacy_credential_transaction(db: aiosqlite.Connection):
+    """Use an owned file-backed writer for the full publication transaction."""
+    from genesis.db.connection import get_db
+
+    path = await main_database_path(db)
+    conn = await get_db(path, existing_only=True, reconnect=False) if path else db
+    try:
+        async with conn.execute("BEGIN IMMEDIATE"):
+            pass
+        yield conn
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    finally:
+        if path:
+            await conn.close()
+
+
+async def inline_credential_unit_ids(db: aiosqlite.Connection) -> list[str]:
+    rows = await db.execute_fetchall(
+        f"SELECT id FROM knowledge_units WHERE {INLINE_CREDENTIAL} ORDER BY rowid",  # noqa: S608
+        INLINE_CREDENTIAL_PARAMETERS,
+    )
+    return [row[0] for row in rows]
+
+
+async def count_inline_credentials(db: aiosqlite.Connection) -> int:
+    rows = await db.execute_fetchall(
+        f"SELECT COUNT(*) FROM knowledge_units WHERE {INLINE_CREDENTIAL}",  # noqa: S608
+        INLINE_CREDENTIAL_PARAMETERS,
+    )
+    return rows[0][0]
 
 
 async def _insert_secret(
@@ -136,6 +212,72 @@ async def observe_credential_key(
     if row is None:
         return KeyObservation(None, None, None, None)
     return KeyObservation(row[0], row[1], row[3], row[2], row[4], row[5])
+
+
+def legacy_key_digest(key: str) -> str:
+    """Exact historical key equality, recorded only in held metadata."""
+    return hashlib.sha256(b"genesis:legacy-credential-key\0" + key.encode()).hexdigest()
+
+
+async def hold_inline_credential_revision(
+    db: aiosqlite.Connection,
+    *,
+    legacy: dict,
+    new_key: str,
+    body: str,
+    value: str,
+    detail: str | None,
+    meta: str | None,
+) -> str:
+    """Canonicalize an observed inline revision inside the caller's transaction."""
+    held = await _insert_secret(db, value, detail, meta)
+    # Publish the held pair and the canonical spelling in the same statement.
+    async with db.execute(
+        "UPDATE knowledge_units SET project_type = 'reference', domain = ?, concept = ?, "  # noqa: S608
+        f"body = ?, secret_ref = ? WHERE {INLINE_CREDENTIAL} "
+        "AND id = ? AND concept = ? AND body = ? AND qdrant_id IS ?",
+        (
+            CREDENTIAL_DOMAIN, new_key, body, held, *INLINE_CREDENTIAL_PARAMETERS,
+            legacy["id"], legacy["concept"], legacy["body"], legacy["qdrant_id"],
+        ),
+    ) as cursor:
+        if cursor.rowcount != 1:
+            raise CredentialKeyChanged("the legacy credential changed during publication")
+    return held
+
+
+async def resolve_credential_update_key(
+    db: aiosqlite.Connection, *, project_type: str, domain: str, concept: str,
+) -> tuple[str, KeyObservation]:
+    """Resolve an authorized exact key, including the alias of a migrated unit."""
+    observed = await observe_credential_key(db, project_type=project_type, domain=domain, concept=concept)
+    if not observed.absent:
+        return concept, observed
+    rows = await db.execute_fetchall(
+        "SELECT k.concept, k.id, k.secret_ref, k.qdrant_id, s.value, s.detail, s.meta "
+        "FROM knowledge_units k JOIN reference_secrets s ON s.id = k.secret_ref "
+        "WHERE k.project_type = ? AND k.domain = ? "
+        "AND json_extract(CASE WHEN json_valid(s.meta) THEN s.meta END, "
+        "'$._identity.legacy_key_digest') = ? LIMIT 2",
+        (project_type, domain, legacy_key_digest(concept)),
+    )
+    if len(rows) > 1:
+        raise CredentialKeyChanged("multiple live aliases for a credential update key")
+    if not rows:
+        # A generic ingest before the held-value writer could store a credential
+        # under another spelling of its project or domain. Only inline rows
+        # remain in that state, and publishing one gives it the canonical spelling.
+        rows = await db.execute_fetchall(
+            f"SELECT id, qdrant_id FROM knowledge_units WHERE {INLINE_CREDENTIAL} AND concept = ? LIMIT 2",  # noqa: S608
+            (*INLINE_CREDENTIAL_PARAMETERS, concept),
+        )
+        if len(rows) > 1:
+            raise CredentialKeyChanged("multiple legacy spellings hold a credential update key")
+        if rows:
+            return concept, KeyObservation(rows[0][0], None, rows[0][1], None)
+        return concept, observed
+    canonical, *snapshot = rows[0]
+    return canonical, KeyObservation(*snapshot)
 
 
 class CredentialEntry(NamedTuple):
@@ -290,6 +432,17 @@ def _meta_fields(meta: str | None) -> tuple[str | None, str | None, tuple[str, .
     spans = identity.get("masked_spans")
     spans = tuple(x for x in spans if isinstance(x, str)) if isinstance(spans, list) else None
     return given, origin, spans, identity.get("value_is_prose") is True
+
+
+def credential_legacy_digest(meta: str | None) -> str | None:
+    """Recover the optional private alias while rotating its held record."""
+    try:
+        data = json.loads(meta) if meta else None
+    except ValueError:
+        return None
+    identity = data.get(IDENTITY_META) if isinstance(data, dict) else None
+    digest = identity.get("legacy_key_digest") if isinstance(identity, dict) else None
+    return digest if isinstance(digest, str) else None
 
 
 async def get_reference_pair(
@@ -1154,7 +1307,7 @@ async def increment_retrieved_batch(
     return cursor.rowcount
 
 
-async def delete(db: aiosqlite.Connection, unit_id: str) -> bool:
+async def delete(db: aiosqlite.Connection, unit_id: str, *, _commit: bool = True) -> bool:
     """Delete a knowledge unit from knowledge_units and knowledge_fts.
 
     A credential's secret row goes with it through the delete trigger
@@ -1167,5 +1320,6 @@ async def delete(db: aiosqlite.Connection, unit_id: str) -> bool:
         "DELETE FROM knowledge_fts WHERE unit_id = ?", (unit_id,)
     )
     await sweep_orphan_secrets(db)
-    await db.commit()
+    if _commit:
+        await db.commit()
     return cursor.rowcount > 0

@@ -826,7 +826,7 @@
     },
     {
       "name": "contributor_issue_propose",
-      "description": "Propose a public GitHub issue for the Contributor Work-Log — sanitize it\nserver-side and, if clean, hold it for owner approval on the dashboard.\n\nNOTHING is posted by this call. In the default ``propose_only`` mode an\napproved hold is still dry-run (never posted); flip the ``contributor_worklog``\nlever to ``live`` to actually post. Blocked drafts create NO row.\n\nArgs:\n    title: issue title (sanitized here; must be public-safe).\n    body: issue body / description (sanitized here).\n    labels: GitHub label names. On the configured public TRACKER repo this is\n        REQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\n        environment label (``good first issue`` / ``first-timers-only`` /\n        ``needs-genesis-instance`` / ``help wanted``) — a proposal missing either\n        is ``rejected`` with no row. ``area:other`` is the cross-cutting escape\n        hatch. A post to a DIFFERENT repo is not subject to this policy.\n    repo: target ``owner/name``. Defaults to this install's public repo.\n    source: provenance — \"follow_up\" (backlog-derived) or \"codebase\".\n    source_follow_up_id: originating follow_up id, for the close-loop link\n        (stored on ``source_ref``). Optional.\n\nReturns a status dict: ``held`` (parked + approval created), ``blocked``\n(sanitizer findings, no row), ``rejected`` (missing a required area:* or\ndifficulty/environment label, no row), ``duplicate`` / ``backpressure`` (no\nrow), ``disabled`` (mode off), or ``error``.",
+      "description": "Propose a public GitHub issue for the Contributor Work-Log — sanitize it\nserver-side and, if clean, hold it for owner approval on the dashboard.\n\nNOTHING is posted by this call. In the default ``propose_only`` mode an\napproved hold is still dry-run (never posted); flip the ``contributor_worklog``\nlever to ``live`` to actually post. Blocked drafts create NO row.\n\nArgs:\n    title: issue title (sanitized here; must be public-safe).\n    body: issue body / description (sanitized here).\n    labels: GitHub label names. On the configured public TRACKER repo this is\n        REQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\n        environment label (``good first issue`` / ``first-timers-only`` /\n        ``needs-genesis-instance`` / ``help wanted`` / ``maintainers-only``) — a\n        proposal missing either is ``rejected`` with no row. An invitation (any\n        of those but ``maintainers-only``) also needs ``kind:defect`` or\n        ``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use\n        ``maintainers-only`` for work waiting on a maintainer. ``design-decided``\n        is refused. ``area:other`` is the cross-cutting escape hatch. A post to\n        a DIFFERENT repo is not subject to this policy.\n    repo: target ``owner/name``. Defaults to this install's public repo.\n    source: provenance — \"follow_up\" (backlog-derived) or \"codebase\".\n    source_follow_up_id: originating follow_up id, for the close-loop link\n        (stored on ``source_ref``). Optional.\n\nReturns a status dict: ``held`` (parked + approval created), ``blocked``\n(sanitizer findings, no row), ``rejected`` (missing a required area:* or\ndifficulty/environment label, an invitation without kind:defect/docs, or\n``design-decided``; no row), ``duplicate`` / ``backpressure`` (no\nrow), ``disabled`` (mode off), or ``error``.",
       "inputSchema": {
         "properties": {
           "title": {
@@ -1771,7 +1771,7 @@
     },
     {
       "name": "loop_closure_status",
-      "description": "Is Genesis's self-learning loop actually closed, or is learning falling\nthrough the cracks?\n\nPer-artifact funnel — captured → surfaced → actuated → measured → leak —\nacross procedures, skills, observations, reflections, follow-ups and ego\nproposals, plus Outcome Bus health (signal tiers, per-domain success, ego\ncalibration ECE trend). ``open_seams`` names exactly what is captured but\nnever acted on or measured. Read-only; does NOT change behaviour.",
+      "description": "Is Genesis's self-learning loop actually closed, or is learning falling\nthrough the cracks?\n\nPer-artifact funnel — captured → surfaced → actuated → measured → leak —\nacross procedures, skills, observations, reflections, follow-ups and ego\nproposals, plus Outcome Bus health (signal tiers, per-domain success, ego\ncalibration ECE trend), plus ``misses``: failed tool calls over 30 days and\nthe share that repeat a failure reason another session hit earlier, or the\nsame one at least a day before the window. ``open_seams`` names exactly\nwhat is captured but never acted on or measured. Read-only; does NOT\nchange behaviour.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -5493,7 +5493,7 @@
   "peer": [
     {
       "name": "genesis_ask",
-      "description": "Hand Genesis a task or question and wait up to wait_s seconds (max 480) for the answer.\n\nEach call runs a full Genesis background session (minutes, not seconds) on\nthe owner's shared model limits, and at most two run at once across every\nconnected agent. Use it for what this session cannot do itself (messaging,\nGenesis's memory, its other tools), not for quick lookups.\nGenesis starts with NO knowledge of this session: write a self-contained\nbrief (goal, relevant facts, file contents it needs, what done looks like).\nPass context_id from an earlier answer to continue that conversation.\nprofile: \"observe\" (default: read-only, answers questions, cheaper model)\nor \"interact\" (can act: send messages, file reports, browse; runs on the\nlargest model). Choose interact only when Genesis must DO something, and\nname the exact destination (which server and channel, which repo, which\nperson): Genesis can act only where it has access.\nin_reply_to: the message_id of a genesis_inbox message this answers; it\nneeds that message's context_id too.\nmessage_id: pass the message_id an earlier call returned to retry that\nexact send (same text and options); it never duplicates work. Omit it for\na new request. If the answer is not ready in wait_s, call genesis_check.",
+      "description": "Hand Genesis a task or question and wait up to wait_s seconds (max 480) for the answer.\n\nEach call runs a full Genesis background session (minutes, not seconds) on\nthe owner's shared model limits, and at most two run at once across every\nconnected agent. Use it for what this session cannot do itself (messaging,\nGenesis's memory, its other tools), not for quick lookups.\nGenesis starts with NO knowledge of this session: write a self-contained\nbrief (goal, relevant facts, file contents it needs, what done looks like).\nPass context_id from an earlier answer to continue that conversation.\nprofile: omit it to let Genesis choose: a same-owner agent gets \"interact\"\n(can act: send messages, file reports, browse; runs on the largest model)\nwhen Genesis's autonomy level allows it, else \"observe\"; a cross-owner\nagent gets \"observe\". Pass \"observe\" to keep a question read-only. When\nGenesis must DO something, name the exact destination (which server and\nchannel, which repo, which person): it can act only where it has access.\nin_reply_to: the message_id of a genesis_inbox message this answers; it\nneeds that message's context_id too.\nmessage_id: pass the message_id an earlier call returned to retry that\nexact send (same text and options); it never duplicates work. Omit it for\na new request. If the answer is not ready in wait_s, call genesis_check.",
       "inputSchema": {
         "properties": {
           "message": {
@@ -5511,12 +5511,19 @@
             "default": null
           },
           "profile": {
-            "default": "observe",
-            "enum": [
-              "observe",
-              "interact"
+            "anyOf": [
+              {
+                "enum": [
+                  "observe",
+                  "interact"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "type": "string"
+            "default": null
           },
           "effort": {
             "anyOf": [

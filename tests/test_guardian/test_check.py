@@ -296,6 +296,32 @@ class TestStoragePoolExitMargin:
         assert "near exhaustion" not in reminder.body
 
     @pytest.mark.asyncio
+    async def test_no_reminder_while_the_reading_is_under_every_line(
+        self, config: GuardianConfig
+    ) -> None:
+        """A tier held only by the margin, with the reading back under the warn
+        line, sends no 6-hourly reminder and keeps its reminder clock; once the
+        reading is over the line again the reminder goes out."""
+        dispatcher = self._dispatcher()
+        state = config.state_path / "pool_alert_state.json"
+        await self._tick(config, dispatcher, _btrfs_pool(76.0))  # warn: pages
+        data = json.loads(state.read_text())
+        data["last_alert_at"] = "2000-01-01T00:00:00+00:00"  # reminder due
+        state.write_text(json.dumps(data))
+
+        await self._tick(config, dispatcher, _btrfs_pool(73.0))  # held at warn, measured ok
+        assert dispatcher.send.call_count == 1
+        after = json.loads(state.read_text())
+        assert after["tier"] == "warn"
+        assert after["last_alert_at"] == "2000-01-01T00:00:00+00:00"
+
+        await self._tick(config, dispatcher, _btrfs_pool(75.5))  # over the line again
+        assert dispatcher.send.call_count == 2
+        reminder = dispatcher.send.call_args_list[-1].args[0]
+        assert reminder.title == "Storage pool WARN"
+        assert reminder.body.startswith("sustained warn")
+
+    @pytest.mark.asyncio
     async def test_held_crit_does_not_propose_provisioning(self, config: GuardianConfig) -> None:
         dispatcher = self._dispatcher()
         with patch("genesis.guardian.check._maybe_propose_provisioning", AsyncMock()) as propose:

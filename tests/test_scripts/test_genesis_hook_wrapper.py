@@ -60,6 +60,78 @@ def test_wrapper_never_sigpipes_on_invocation():
         assert proc.returncode != 141, f"SIGPIPE (141)! stderr={proc.stderr!r}"
 
 
+# ── venv-missing branch (issue #2072) ────────────────────────────────────────
+
+
+def _make_install_no_venv(tmp_path):
+    """A fake install root with the wrapper and a probe script but NO venv.
+
+    The root is its own git repo so ``git rev-parse --git-common-dir`` resolves
+    to itself regardless of where tmp_path lives: HOOK_ROOT, MAIN_ROOT and
+    GENESIS_ROOT are then all this root, and none of them has
+    ``.venv/bin/python``. Without the git init an ambient enclosing repo (when
+    tmp_path is inside a checkout that does have a venv) could supply one.
+    """
+    root = tmp_path / "fakeinstall"
+    (root / ".claude" / "hooks").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    shutil.copy(_WRAPPER, root / ".claude" / "hooks" / "genesis-hook")
+    (root / ".claude" / "hooks" / "genesis-hook").chmod(0o755)
+    (root / "scripts" / "probe.py").write_text("print('SHOULD_NOT_RUN')\n")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True, env=env)
+    return root
+
+
+def _invoke_no_venv(root, *, allowlist=None):
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("GENESIS_HOOK_DEV_LOCAL", "GENESIS_BASH_ALLOWLIST")
+    }
+    if allowlist is not None:
+        env["GENESIS_BASH_ALLOWLIST"] = allowlist
+    return subprocess.run(
+        [str(root / ".claude" / "hooks" / "genesis-hook"), "probe.py"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
+    )
+
+
+def test_venv_missing_exits_1_with_clear_error(tmp_path):
+    """No ``.venv/bin/python`` anywhere: exit 1, exact stderr, probe never runs.
+
+    Following ``test_gateway_ram_status.py::test_ram_status_no_venv``: build a
+    fake install with no venv and assert both the return code and the stderr
+    substring. The venv-missing branch is otherwise unverified:
+    ``test_wrapper_never_sigpipes_on_invocation`` accepts either exit 0 or 1.
+    """
+    root = _make_install_no_venv(tmp_path)
+    assert not (root / ".venv" / "bin" / "python").exists()
+    proc = _invoke_no_venv(root)
+    assert proc.returncode == 1, proc.stderr
+    assert "ERROR: Genesis venv not found" in proc.stderr
+    assert "SHOULD_NOT_RUN" not in proc.stdout
+
+
+def test_venv_missing_allowlist_session_exits_2(tmp_path):
+    """The same branch under an allowlist must fail closed (exit 2), not 1.
+
+    Exit 1 is non-blocking to Claude Code, so in a session that restricts Bash
+    to an allowlist a hook that could not run would silently permit the call.
+    ``_cannot_run`` refuses with exit 2 there; this pins that on the
+    venv-missing path specifically.
+    """
+    root = _make_install_no_venv(tmp_path)
+    proc = _invoke_no_venv(root, allowlist="gh")
+    assert proc.returncode == 2, proc.stderr
+    assert "ERROR: Genesis venv not found" in proc.stderr
+    assert "BLOCKED: this session restricts Bash to [gh]" in proc.stderr
+    assert "SHOULD_NOT_RUN" not in proc.stdout
+
+
 # ── main-tree hook resolution (fleet-drift fix, 2026-08) ─────────────────────
 
 

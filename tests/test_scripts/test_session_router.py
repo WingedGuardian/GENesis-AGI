@@ -13,7 +13,9 @@ def test_router_defaults_to_spec_and_names_one_type_per_session():
     assert "load both, in order" not in text
     assert "leaves it a **spec session**, the default" in text
     assert "names a task, not a type" in text
-    assert "keeps it, and writes it as the first word of its mission line" in text
+    assert "A session writes its type as the first word of its mission line" in text
+    assert "an earlier type keeps and records that type" in text
+    assert "mission line records the type in its work handoff" in text
     assert "a type word counts only when it names the session" in text
     assert "without `GENESIS_SESSION_SUPERVISED=1`" in text
     assert "`GENESIS_BUILDER_KEY`" in text

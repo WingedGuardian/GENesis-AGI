@@ -59,5 +59,6 @@ The Incus shared mount bridges the two sides:
 Subdirectories:
 - `briefing/` — Genesis→Guardian (service baselines, metric norms, recent activity)
 - `findings/` — Guardian→Genesis (diagnosis results for post-recovery learning)
-- `guardian/` — Genesis→Guardian (Telegram credentials)
+- `guardian/` — Genesis→Guardian (Telegram credentials; `taps.jsonl`, the owner's taps on a
+  Guardian question that Genesis's bot caught and passed on)
 - `sentinel/` — Sentinel→Guardian (state, last run, logs)

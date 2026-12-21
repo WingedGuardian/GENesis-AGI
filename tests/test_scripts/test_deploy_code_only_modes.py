@@ -475,6 +475,63 @@ def test_a_sync_hooks_failure_is_reported_not_fatal(station):
     assert "left a user-modified git hook alone" in r.stdout, r.stdout
 
 
+_INDEX_STUB = (
+    "import os, sys\n"
+    "n = sum(os.readlink(f'/proc/self/fd/{fd}').endswith('update.lock')\n"
+    "        for fd in os.listdir('/proc/self/fd') if os.path.exists(f'/proc/self/fd/{fd}'))\n"
+    "with open(os.environ['INDEX_LOG'], 'a') as log:\n"
+    "    log.write('ran ' + ' '.join(sys.argv[1:]) + '\\n' + f'lock-fds={n}\\n')\n"
+    "sys.exit(int(os.environ.get('INDEX_RC', '0')))\n"
+)
+
+
+def test_a_pull_that_moves_head_queues_a_code_intel_reindex_without_the_lock(station):
+    """The stub exists only upstream, so it ran from the merged tree."""
+    log = station["tmp"] / "index.log"
+    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
+    r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log)))
+    assert r.returncode == 0, r.stderr
+    root = str(station["root"])
+    assert log.read_text().splitlines() == [
+        f"ran write --repo {root} --tools both --mode fast", "lock-fds=0"], log.read_text()
+    assert "Code-intel reindex queued" in r.stdout
+
+
+def test_a_deploy_that_moves_head_queues_a_code_intel_reindex(station):
+    log = station["tmp"] / "index.log"
+    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
+    r = _run(station, env=_env(station, INDEX_LOG=str(log), GIT_COMMITTER_DATE=_later(station)))
+    assert r.returncode == 0, r.stderr
+    assert log.read_text().splitlines()[0].startswith("ran write --repo "), log.read_text()
+    assert "Code-intel reindex queued" in r.stdout
+
+
+def test_a_pull_at_the_tip_queues_no_reindex(station):
+    log = station["tmp"] / "index.log"
+    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
+    _git(station["root"], "pull", "-q", "--ff-only")
+    r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log)))
+    assert r.returncode == 0, r.stderr
+    assert not log.exists(), "a pull that moved nothing queued a reindex"
+
+
+def test_a_failed_reindex_request_is_reported_not_fatal(station):
+    log = station["tmp"] / "index.log"
+    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
+    r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log), INDEX_RC="2"))
+    assert r.returncode == 0, r.stderr
+    assert "code-intel reindex request was not queued" in r.stdout, r.stdout
+
+
+def test_restart_queues_no_reindex(station):
+    log = station["tmp"] / "index.log"
+    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
+    _git(station["root"], "pull", "-q", "--ff-only")
+    r = _run(station, "restart", env=_env(station, INDEX_LOG=str(log)))
+    assert r.returncode == 0, r.stderr
+    assert not log.exists(), "restart queued a reindex"
+
+
 def test_restart_does_not_touch_the_git_hooks(station):
     log = station["tmp"] / "sync.log"
     _advance_upstream(station, "hooks", {"scripts/hooks/sync-hooks.sh": _SYNC_STUB})

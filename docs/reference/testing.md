@@ -115,9 +115,11 @@ parametrized cases make the collected item count higher still). The suite runs
 without external service dependencies -- Qdrant, Ollama, and LLM APIs are
 mocked in unit tests.
 
-**Runtime.** CI's `test` job runs the suite on four pytest-xdist workers
-(`-n 4 --dist=loadfile --max-worker-restart=0`; xdist is pinned in
-`.github/test-tools/requirements.txt`). MEASURED 2026-11-05 over 6 runs: the
+**Runtime.** CI runs the suite as four `test-shard (n)` jobs, each on four
+pytest-xdist workers (`-n 4 --dist=loadfile --max-worker-restart=0`; xdist is
+pinned in `.github/test-tools/requirements.txt`). The single job had grown to
+51-79 min (12 green main runs, 2026-12-12/13); see "Shards" below. Before the
+split, MEASURED 2026-11-05 over 6 runs: the
 `Run tests` step's median was 33.35 min, against 117.0 serial, with the same
 test ids (62,766), and a 7.8 GB memory peak. A local `-n` run is unsupported:
 that peak is too much for a shared box, and the full-suite guard refuses it.
@@ -139,7 +141,7 @@ Two ceilings bound the suite, and they are different things:
   (`install_runtime_extras`; a code-only deploy warns when it is missing).
   Without it a run starts with a warning saying so, because a hung test then
   holds the box-wide test lock until it is killed by hand.
-- `timeout-minutes: 180` on CI's `test` job bounds the whole job, for a hang
+- `timeout-minutes: 180` on each CI `test-shard` job bounds the whole job, for a hang
   the per-test timeout cannot catch. It must stay above (max job + one
   per-test kill), or it would pre-empt the per-test limit and make it dead
   code. The serial job had reached 82-146 min by 2026-11-05; on four workers
@@ -149,12 +151,134 @@ The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
 
+**Shards (#5030).** Three jobs replace the single one, and the required check
+keeps its name, `test`:
+
+- `test-plan` lists the test files from the tree (`git ls-files`, pytest's
+  default `python_files`, the shards' own `--ignore` flags) and assigns each to
+  one of four shards, longest first, by its summed junit time in the newest
+  successful main push run that still has a `junit-test-report`
+  (`scripts/ci/shard_plan.py plan`). The durations only steer balance. With
+  none (no report, or GitHub's API failing) each file goes to its sha256 shard,
+  with a warning. It uploads `shard-plan-<attempt>`, and its sha256 travels in
+  the job's outputs.
+- `test-shard (1..4)` each download that plan, verify its sha256, and run the
+  usual command with `--test-shard=K/4` (`tests/_shard_select.py`: keep the
+  plan's files for shard K, write a manifest per worker). Inside a shard xdist
+  orders the files itself (most tests first). The workflow's read-only token
+  never reaches a test step: no `permissions`, no `GH_TOKEN`, and a checkout
+  that persists no credentials.
+  Each uploads ONE artifact, `test-shard-<n>-<attempt>`: its `junit.xml`,
+  `rerun-ledger.json`, the manifests, `collected-ids.json` (its test ids before
+  selection, each with the file it was collected from, and the modules it
+  skipped at collection) and `shard-outcome.json`. Its own step
+  summary names its failures and retries.
+- `test` binds each shard to the result of its latest job: the newest
+  `test-shard-<n>-<k>` artifact uploaded after that job started. A partial
+  re-run lists the shards it did not re-run under the new attempt with their
+  original start, so their earlier artifacts still count, while a re-run shard
+  that uploaded nothing never falls back to its old one. It merges the
+  four reports and ledgers into the `junit-test-report` and
+  `rerun-ledger-<attempt>` that `skip-floor`, `flaky-report` and later runs
+  read, and uploads both before judging. It then refuses unless every file a
+  shard ran is the plan's for that shard, no test reached an outcome in two
+  shards, and each shard's ledger accounts for exactly the tests it collected
+  (`missing == 0`). Every test id any shard collected before selection must
+  reach an outcome in the shard owning its file, so a file the owner's
+  environment cannot collect, while another shard's can, turns `test` red and
+  is named. A collection skip enters the merged report only from the owning
+  shard; a collection error from any shard. Shards that collect different totals (an optional
+  dependency, a different runner image) are printed side by side as a
+  diagnostic, never refused, and also raised as a warning on the run page. The
+  same table shows each shard's collection time (its slowest worker): every
+  shard still collects the whole suite before selecting its files, a fixed
+  cost to watch. The live-writes census stays per shard,
+  report only. `test` is red when the planner or any shard is red or missing.
+
+Re-running: "Re-run failed jobs" re-runs the red shards (and `test`) against the
+SAME plan, because the planner's outputs persist into the re-run. After 14 days
+the plan and the shard artifacts have expired: `test` and the shards then say
+so, and only "Re-run all jobs" recovers. A partial re-run makes `flaky-report`
+comment again on open `flaky` issues for the shards that were not re-run; that
+is noise, not a missed flake.
+
+API budget: the planner makes about 3 REST calls (a list of runs, an artifact
+listing and the report download, plus one listing per candidate run without a
+report; a failed download is tried up to twice more). `test` makes 6, the jobs
+list, the run's artifact list and one download per shard of exactly the artifact
+it selected, each tried up to twice more if it fails. A shard result is never
+read from a bulk download, so a partial one cannot stand in for it. Shards
+download the plan through the runtime token. The planner's start and end and `test`'s end print `gh api rate_limit`
+into their step summaries.
+
+**Skip floor (#5025).** A test that starts skipping does not turn the run red,
+so the required `skip-floor` job, which runs after `test`, compares the ids
+skipped or xfailed in the `test` job's junit report with those of a qualified
+main run (`scripts/ci/skip_floor.py`):
+
+- The base is a previous run's report, because pytest evaluates `skipif` at
+  setup and collecting the base tree shows no skips. It is the newest
+  first-parent commit at or before the one the change lands on whose CI push run
+  has a green `test` job, a `junit-test-report` artifact and, where it has a
+  retry ledger, `missing == 0`. The search reaches back through the 14-day report
+  retention, not a fixed number of commits.
+- A new skip in a test file touched since that base is explained. Any other new
+  skip fails, unless a visible line `Skip-added: <test file or id>: <reason>`
+  names its file or id, in the PR body or in the message of a commit since the
+  base. A line excuses only what it names, one line per file. A squash merge
+  carries its PR's body, so a skip another PR already explained is not charged
+  to the next one. In the PR body, a line that names no test file and no skipped
+  id is refused; in another commit's message it is ignored with a notice. A skip
+  only the weekly 3.14 run sees is named by its test file: the 3.12 PR run can
+  check the file, and the weekly floor reads the squash message, which carries
+  the body.
+- On main, a run becomes a base only when its own floor compared and passed,
+  or found no qualified base within the 14-day report retention (the bootstrap:
+  every report there expired, or every run there was disqualified). The bootstrap
+  seeds only on a positive signal: the base search writes `bootstrap=true` when
+  it ran to its end, and the floor passes it on as `--bootstrap`. A run with a
+  floor also needs its (unexpired) retry ledger. The
+  step `Skip floor seeds a base` records that. A red floor, one cancelled before
+  it judged, one whose base search failed or wrote nothing, or one that warned
+  because GitHub's API failed or answered malformed seeds nothing, so a
+  skip nobody explained keeps main red until a commit explains it, flagged at
+  every merge by the merge gate's main-CI note. A PR run may use any green-test
+  base, so a PR is judged only on its own change and not on another merge's skip.
+- A base report that does not parse, or records a collection error (a partial
+  skip set), is passed over for an older one; the run's own report with such an
+  error is refused, and seeds nothing. The job reads its own report by
+  the artifact id the `test` job's upload returned, so a rerun of the test job
+  never reads an earlier attempt's report. A test file is resolved from its
+  junit class path; when two files fit, neither explains the skip, and only a
+  `Skip-added:` line naming the id excuses it.
+- A line naming a file excuses every new skip in it, including one a later PR
+  adds while the base still predates that line.
+  A changed `conftest.py` above the file is named as the likely cause but
+  explains nothing, since `tests/conftest.py` covers the whole suite.
+- Tests no longer skipped are listed only. If no base run qualifies, or GitHub's
+  API cannot be read, the job warns and passes, and the summary says the skip
+  axis was not compared. A missing report when the tests ran is refused, and so
+  is a malformed `Skip-added:` line in the PR body (a blank one included), base
+  or no base.
+
+After adding a `Skip-added:` line, re-run the `skip-floor` job alone (about a
+minute), not the suite.
+
+The weekly Python 3.14 workflow runs the same comparison against its own
+previous run, because its skip set differs from 3.12's by design. That base is
+the newest earlier 3.14 run whose test step finished, passed or failed, and
+whose own `Skip floor seeds a base` step succeeded. Its retry ledger must show
+`missing == 0`, the positive record that every collected test reached a result:
+a run that stopped early (a pytest internal error) has a partial skip set. Both
+searches list runs the same way, so a listing cut off by its page cap warns and
+seeds nothing. Only commit messages can carry the escape there.
+
 **Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
 pytest-rerunfailures, pinned beside xdist). The forced count outranks any
 `@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
 that fails and then passes does not fail the run, but it is never silent:
 
-- A change's own test files get no retry at all. The `test` job's "List the
+- A change's own test files get no retry at all. Each `test-shard` job's "List the
   change's test files" step lists every `.py` file the change touches (from
   the base `collected-floor` uses, failing closed where it does), and the run
   passes each to `--rerun-exclude-path`. A change's own flaky test fails its
@@ -167,8 +291,9 @@ that fails and then passes does not fail the run, but it is never silent:
   missing (seen once in 16 runs, cause not established); this check keeps such
   a run red.
 - The "Account for retried tests" step lists every retried test, and every
-  test with no outcome, in the run summary. Test execution, accounting and
-  artifact upload use `runtime/rerun-ledger.json` from successful storage
+  test with no outcome, in each shard's summary and again, merged, in `test`'s.
+  In a shard, test execution, accounting and packing use
+  `runtime/rerun-ledger.json` from successful storage
   preparation, or `$RUNNER_TEMP/rerun-ledger.json` if preparation did not
   succeed or its ledger output is empty.
 - On a main push, the `flaky-report` job files each retried test as a `flaky`
@@ -571,8 +696,9 @@ Ordinary CI keeps its existing runtime dependency ranges. The shared-only
 protocol and shared CLI suites require the exact versions admitted by
 `genesis.mcp.shared_http._settings.require_qualified_stack`; an unsupported
 ordinary environment explicitly skips the eleven SDK-specific modules before
-SDK imports. The caller-path policy and read-location API tests remain ordinary
-tests; the policy also runs in the qualified protocol selection.
+SDK imports. The caller-path policy, read-location API and ordinary preparation
+tests remain ordinary tests; policy and preparation also run in the qualified
+protocol selection.
 Pure configuration and missing/later-version refusal tests remain ordinary
 tests in `tests/test_mcp/test_shared_http_settings.py`.
 
@@ -584,8 +710,8 @@ qualification refusal becomes a collection error in this job. No production
 version, feature, credential or rollout gate changes.
 
 The protocol step names admission, policy, actual HTTP, shared CLI, explicit
-forwarder and forwarder HTTP-error modules, the caller-path suites, and the
-SDK-independent credential reader tests. The CLI checks start all four real factories with disposable local
+forwarder and forwarder HTTP-error modules, the caller-path suites, ordinary
+health/memory preparation, and SDK-independent credential reader tests. The CLI checks start all four real factories with disposable local
 dependencies, exercise catalog/authentication/read calls over TCP, and observe
 SDK shutdown and registered-owner drainage before resource closure on SIGTERM.
 They also exercise path/abstract readiness datagrams after bind and cleanup on
@@ -624,12 +750,24 @@ The ingestion fixtures verify the actual PageIndex wrapper stages eligible
 documents and removes the copy after submission. The shared fixture exercises
 this through stdio and HTTP in both protocol eras. The worker checks cover
 refusal, copy failures, SDK failure and cancellation while submission settles.
+Ordinary preparation checks enter the actual health/memory lifespans through
+the public in-memory transport, compare complete catalogs, preserve integer and
+string handler IDs, and read seeded SQLite data. They cover both protocol eras,
+external/validator discovery and direct-call refusal, degraded/missing DB and
+memory read-pool success/fallback/closure. The ordinary launchers remain runtime
+consumers of these preparations and retain their separate stdio regression suite.
+For local pre-change comparison, `GENESIS_ORDINARY_BOOTSTRAP_ORACLE` selects a
+retained launcher script only inside the disposable capsule; the candidate copy
+is restored after each completed child. Without it, CI compares the current
+bootstrap and direct prepared consumer against the independent names/data checks.
+`GENESIS_ORDINARY_PREPARATION_EVIDENCE_DIR` optionally preserves synthetic child
+receipts outside pytest's successful-temp-directory cleanup.
 They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 387 cases. Installation, collection, test or report-check failure
+and a floor of 403 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
-checks its actual head/base result. Ordinary skip-budget changes require observed
-skip identities; this workflow does not raise that budget automatically.
+checks its actual head/base result. The main suite has no skip budget for this
+workflow to raise: its skip floor compares skip ids (above, #5025).
 
 For a local run, use an already qualified isolated interpreter and the same
 strict test flag, then run the workflow's report check. Changing installed
