@@ -24,14 +24,20 @@ deploys from. Do not mutate it in place.
 - **Never edit tracked files in the main checkout directly.** Make changes on a
   branch in a git worktree and open a PR; the checkout is advanced only by a
   deploy, never by hand.
-- **Deploy only through the scripts** — `scripts/update.sh` (full update) or
-  `scripts/deploy_code_only.sh` (locked code-only pull + restart). Do not run
+- **Deploy only through the scripts** — `scripts/update.sh` (full update),
+  `scripts/deploy_code_only.sh` (locked code-only pull + restart), or
+  `scripts/deploy_candidates` within the limits below. Do not run
   `git pull`, `git checkout <ref>`, `git reset`, or `pip install` against the
   checkout yourself: those bypass the deploy lock, the guardian pause, and the
   serving-commit record that the deploy path maintains.
-- **Never run `scripts/deploy_candidates`.** It is the operator tool for the
-  local `live` integration branch — running unmerged candidate branches on this
-  install before their PRs merge — not a development action.
+- **Run `scripts/deploy_candidates` only as the session router allows**
+  (`.claude/skills/genesis-development/SKILL.md`, "When a session is
+  finished"): a build, rebuilder or multi-purpose session may add its own
+  branch to the local `live` integration branch (`add`, then `rebuild`, then a
+  restart) when its next item needs that code running, and drops it afterwards.
+  A branch that changes a hook needs the owner's yes. A reviewer or validating
+  session may run `rebuild`, `status` and `list` to deploy while the install is
+  on `live`. Never build on `live` itself.
 
 ## Reading a merge record
 
@@ -330,7 +336,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **retrospective** (`src/genesis/skills/retrospective/SKILL.md`) — Post-interaction retrospective analysis — use after completing a significant task, conversation, or phase to extract lessons, identify process improvements, and update procedures
 - **revive-pr** (`.claude/skills/revive-pr/SKILL.md`) — Revalidate and revive a stalled Genesis pull request or rebuild one sent back for rework. Use for an explicit revival session or a request to rebuild from a rework spec.
 - **shelve** (`.claude/skills/shelve/SKILL.md`) — Shelve the current session — create a bookmark so you can find and resume it later with /unshelve.
-- **spec-session** (`.claude/skills/spec-session/SKILL.md`) — This skill should be used when a session SPECIFIES a Genesis change before it is planned or built: shaping the problem, the PRD, the architecture and the tickets a build session will take. It is the default for a foreground development session whose type the owner did not state. Load `genesis-development` (the shared core) first. Do NOT load it for building (`build-session`), closing open PRs (`closing-session`), or post-merge verification (`validating-merges`).
+- **spec-session** (`.claude/skills/spec-session/SKILL.md`) — This skill should be used when a session SPECIFIES a Genesis change before it is planned or built: shaping the problem, the PRD, the architecture and the tickets a build session will take. It is the usual recommendation when a foreground development session asks the owner for its type. Load `genesis-development` (the shared core) first. Do NOT load it for building (`build-session`), closing open PRs (`closing-session`), or post-merge verification (`validating-merges`).
 - **stealth-browser** (`src/genesis/skills/stealth-browser/SKILL.md`) — Anti-detection behaviour for Genesis browser automation - what the Camoufox tools already do, what the agent must still do, Cloudflare Turnstile handling, and per-site notes for bot-hostile sites
 - **subsystem-map** (`.claude/skills/subsystem-map/SKILL.md`) — This skill should be used before answering "does Genesis have X", "does Genesis lack X", auditing Genesis capabilities, comparing Genesis to an external system, or reviewing/summarizing the architecture. It routes to the canonical judgment-layer subsystem map so audits start from the map, not from a cold grep. Also fires after changing a subsystem's capabilities, to keep the map current.
 - **taste** (`.claude/skills/taste/SKILL.md`) — Use before generating, editing, or reviewing any user interface — a dashboard panel, a landing page, an email, a slide, an app screen. Sets three deliberate design dials (variance, motion, density) BEFORE generation so the output has a point of view instead of defaulting to the timid, uniform look that reads as "AI made this". Applies to Genesis's OWN dashboard UI, not only things built for others.
