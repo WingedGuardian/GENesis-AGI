@@ -388,6 +388,42 @@ def test_a_typed_mission_names_its_type_and_both_skills(
 
 @pytest.mark.parametrize("source", ["compact", "resume"])
 @pytest.mark.parametrize(
+    ("mission", "names_revive_pr"),
+    [
+        ("Rebuilder: rework of a sent-back PR", True),
+        ("Revival: a sent-back PR", True),
+        ("rebuilder: lower-case", True),
+        ("Build: PR 0 for #5635", False),
+        ("Reviewer: drive the queue", False),
+        ("Spec: shape the thing", False),
+        ("Multi-purpose: whatever the owner asks", False),
+        ("Closing: drive the queue", False),
+        ("Validating: post-merge E2E", False),
+        ("", False),
+    ],
+)
+def test_only_a_rebuilder_is_told_to_reload_revive_pr(tmp_path, mission, names_revive_pr, source):
+    """The router has a rebuilder load `revive-pr` as well as `build-session`.
+    The alias still reads as build, so the line keeps the build type and adds the
+    one skill; a plain build session is not sent to the revival skill."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission or None)
+    (line,) = _type_lines(_ctx._charter_emission_block(SID, source, db_path=db))
+    assert ("`revive-pr`" in line) == names_revive_pr
+    if names_revive_pr:
+        assert line.startswith("_Session type: build.") and "`build-session`" in line
+
+
+def test_a_builder_slot_is_not_told_to_reload_revive_pr(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "board-key-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None)
+    (line,) = _type_lines(_block(db))
+    assert line.startswith("_Session type: build.") and "`revive-pr`" not in line
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize(
     "mission", ["Multi-purpose: whatever the owner asks", "Multipurpose: same"]
 )
 def test_a_multi_purpose_session_names_the_core_and_the_skill_for_the_work(

@@ -2430,12 +2430,19 @@ _SESSION_TYPE_SKILLS = {
     "closing": "closing-session",
     "validating": "validating-merges",
 }
-#: Other names the router gives a type (owner, 2026-12-21).
+#: Other names the router gives a type (owner, 2026-12-21), plus `multipurpose`,
+#: a spelling of `multi-purpose` the router does not use but a session may write.
 _SESSION_TYPE_ALIASES = {
     "rebuilder": "build",
     "revival": "build",
     "reviewer": "closing",
     "multipurpose": "multi-purpose",
+}
+#: A skill a name loads on top of its type's: the router has a rebuilder load
+#: `revive-pr` as well as `build-session`.
+_SESSION_TYPE_EXTRA_SKILLS = {
+    "rebuilder": "revive-pr",
+    "revival": "revive-pr",
 }
 #: A multi-purpose session has no type skill of its own: it loads the one for the
 #: work in hand, which this hook cannot know.
@@ -2455,18 +2462,22 @@ def _session_type_line(mission: str, source: str) -> str:
     The type is the mission's first word with its colon (`Build:`), the form the
     router tells a session to write. A bare verb ("Build the seam") is a task,
     not a type. The router's other names map to their type (`Rebuilder:` is
-    build, `Reviewer:` is closing), and a multi-purpose session, which has no
-    type skill of its own, is told to reload the core and the skill for the work
-    in hand. With no type, a board builder slot reads as build (the key test
-    `scripts/hooks/builder_guard.py` uses); an explicit type word outranks it. Otherwise the line says to record
-    one, conditionally: research and inbox sessions hold charters too.
+    build, `Reviewer:` is closing; a rebuilder is also told to reload
+    `revive-pr`), and a multi-purpose session, which has no type skill of its
+    own, is told to reload the core and the skill for the work in hand.
+
+    With no type word the router knows, a board builder slot reads as build (the
+    key test `scripts/hooks/builder_guard.py` uses); a known type word outranks
+    the slot. Otherwise the line says to record a type, conditionally: research
+    and inbox sessions hold charters too.
     """
     if source not in ("compact", "resume"):
         return ""
     words = mission.split()
     head, colon, _ = words[0].partition(":") if words else ("", "", "")
-    type_word = head.lower() if colon else ""
-    type_word = _SESSION_TYPE_ALIASES.get(type_word, type_word)
+    name = head.lower() if colon else ""
+    type_word = _SESSION_TYPE_ALIASES.get(name, name)
+    extra = _SESSION_TYPE_EXTRA_SKILLS.get(name)
     if type_word == _MULTI_PURPOSE:
         if source == "compact":
             return (
@@ -2488,16 +2499,19 @@ def _session_type_line(mission: str, source: str) -> str:
             " `genesis-development`, run its router, and start your mission with the"
             " type (e.g. `Build:`)._"
         )
+    skills = (
+        f"`genesis-development` and `{skill}`"
+        if extra is None
+        else f"`genesis-development`, `{skill}` and `{extra}`"
+    )
     if source == "compact":
         return (
             f"_Session type: {type_word}. Compaction cut long skills short: reload"
-            f" `genesis-development` and `{skill}` with the Skill tool before your"
-            " next edit or decision._"
+            f" {skills} with the Skill tool before your next edit or decision._"
         )
     return (
-        f"_Session type: {type_word}. Unless `genesis-development` and `{skill}` are"
-        " whole in this window, load them with the Skill tool before your next edit"
-        " or decision._"
+        f"_Session type: {type_word}. Unless {skills} are whole in this window, load"
+        " them with the Skill tool before your next edit or decision._"
     )
 
 
