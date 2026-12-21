@@ -162,6 +162,9 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
   outright; within one, later commits must be pure `--amend` with no intervening
   git command. `cd "$VAR" && git commit` fails closed with a *branch-verification*
   message, which reads like a branch problem and is not: use a literal path.
+- The shared checker accepts a named-file `source` or `.` in a case arm or a
+  separate `bash -c` invocation before a reviewed feature-branch commit. It
+  still applies the normal branch and review requirements to that commit.
 - **Worktree removal is not yours to do.** `git worktree remove` is blocked;
   `scripts/worktree_lifecycle.py` owns it: it archives stale worktrees on a
   daily timer and never deletes them (archive retention is off, #2504). Leave a dead worktree alone.
