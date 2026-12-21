@@ -424,6 +424,13 @@ def test_a_roomier_quota_does_not_bind(tmp_path):
     assert lo - SLACK_MIB <= free <= hi + SLACK_MIB
     # used = total - free, so it falls between the matching bounds.
     assert sv_total - hi - SLACK_MIB <= used <= sv_total - lo + SLACK_MIB, "rate input is the pool's usage, not the qgroup's 10 MiB"
+    # Residual-window decision (spec acceptance 3): the before/after bracket
+    # cannot be restructured away without changing dg_measure's caller
+    # contract — the measurement is a single statvfs inside the shell call,
+    # but parallel tests can allocate and release inside that call in amounts
+    # larger than SLACK_MIB, and no test-side restructuring can observe that.
+    # The accepted residual: a transient allocation larger than the slack can
+    # still fool the bracket; restructuring was judged disproportionate.
     # Internal consistency, scoped to the pool-binding case (#4976). Today the
     # pool path DERIVES used = total - free, so this cannot fail — it is a
     # drift guard for the day any figure is measured independently (the live
