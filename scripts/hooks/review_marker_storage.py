@@ -37,6 +37,16 @@ def _retire_committed_worktree_marker() -> None:
     store = Path.home() / ".genesis"
     marker = store / "review_markers" / f"{worktree_key(root)}.json"
     try:
+        # Cancel an in-flight publication before clearing its destination.
+        # A writer that already renamed its pending file is cleared below.
+        marker.with_suffix(".pending").unlink(missing_ok=True)
+    finally:
+        # A cancellation error must not strand the previously published mark.
+        _retire_published_marker(store, marker)
+
+
+def _retire_published_marker(store: Path, marker: Path) -> None:
+    try:
         (store / "review_state.json").lstat()
     except FileNotFoundError:
         marker.unlink(missing_ok=True)

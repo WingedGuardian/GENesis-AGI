@@ -124,6 +124,10 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
   audit and commit means re-marking.
 - **`evidence-path` and `mark` key off the PROCESS cwd**, not a flag. Run them
   from the same worktree as the commit or the key diverges silently.
+- If another writer is publishing a mark or the commit identity changes
+  during review marking, `mark` can refuse. Check HEAD, the staged changes
+  and the review evidence again before re-marking. Leave the worktree's
+  `.lock` file in place. The operating system releases the lock on exit.
 - **A successful commit WIPES the marker.** The next commit needs a fresh review;
   this is deliberate, not a bug.
 - **`--match-head-commit` is mechanically required**, not a nicety — the merge

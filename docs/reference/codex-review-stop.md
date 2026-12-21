@@ -109,8 +109,18 @@ also outside its protection claim. It is not a universal enforcement boundary.
 ## Worktree marker freshness for future activation
 
 New review markers can record the worktree HEAD and file-backed reflog identity.
-The mark command records this only when it can read the same identity before
-and after computing the staged hashes. With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
+The mark command samples the identity before reading review evidence and
+checks it again before and after publishing the marker. Updated writers
+take a per-worktree lock during publication and replace the complete file
+atomically. A busy lock, a changed identity, or retirement detected during
+publication makes marking fail. Check the worktree and the staged diff
+before marking again. Sync the managed hooks along with the writer. The
+updated post-commit helper cancels the worktree's pending publication
+before retiring the marker, including when commit succeeds just before
+replacement. Older helpers cannot cancel that pending file. A later
+cleanup can still require a fresh mark.
+
+With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
 marker reads require that identity to still match. A stale or unbound marker
 cannot clear a review requirement in this mode, even if it is still on disk
 after a successful commit. The strict reader uses the selected worktree's

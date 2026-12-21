@@ -1,0 +1,1 @@
+- Review marking now reports a conflict when a commit changes the worktree during marking. Updated writers publish complete markers atomically and refuse to overwrite a newer commit's review with an earlier one.

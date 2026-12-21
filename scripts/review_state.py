@@ -52,6 +52,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -630,30 +631,28 @@ def get_marker_depth(
     return (level if isinstance(level, str) else None), bool(state.get("adversarial"))
 
 
-def mark_reviewed(
-    agent_output_path: str | None = None,
-    cwd: str | None = None,
-    *,
-    clean: bool = False,
-    source: str = "internal",
-) -> bool:
-    """Write the per-worktree review marker after verifying evidence.
+@contextmanager
+def _pending_marker(path: Path):
+    """Register before checking evidence, even on legacy installs without a reflog."""
+    import fcntl
 
-    The authoritative gate is Check 2 (code-reviewer agent output). Check 1
-    (gstack telemetry) is advisory — it annotates the marker but never refuses,
-    because gstack is not installed on many hosts (see ``_verify_review_log``).
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep this inode across replacements and retirement. Never queue an old mark.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Git unlinks this name before retiring the published marker. Either
+        # the rename wins and is retired, or the rename itself is cancelled.
+        scratch = path.with_suffix(".pending")
+        scratch.unlink(missing_ok=True)  # interrupted publisher
+        with os.fdopen(os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            try:
+                yield scratch, stream
+            finally:
+                scratch.unlink(missing_ok=True)
 
-    ``source`` records WHO PRODUCED THE FINDINGS this mark represents:
-    ``"internal"`` (the DEFAULT, a same-model review) or ``"external"`` (a
-    non-Anthropic cross-model reviewer), with ``clean`` recording an external
-    review's OUTCOME. Both are recorded in the marker; nothing counts rounds. Any
-    value other than ``"external"`` is normalized to ``"internal"``.
 
-    Returns True if the marker was written. Returns False if the authoritative
-    evidence check failed or strict mode could not bind a stable commit epoch.
-    """
-    # Normalize to the safe direction: only an explicit "external" counts.
-    source = "external" if source == "external" else "internal"
+def _review_details(agent_output_path: str | None, cwd: str | None, source: str, clean: bool) -> dict | None:
+    """Collect evidence and staged hashes while managed cleanup can cancel this mark."""
     # Check 1 (advisory): gstack corroboration — recorded, never refuses.
     _review_found, review_msg = _verify_review_log()
 
@@ -663,7 +662,7 @@ def mark_reviewed(
     if not agent_ok:
         print(f"REFUSED: {agent_msg}", file=sys.stderr)
         print("Dispatch the genesis-architect agent (adversarial audit) first.", file=sys.stderr)
-        return False
+        return None
 
     # Review-DEPTH signals — COMPUTED here, never self-reported by the caller.
     # ``level`` is the staged-change substantiality; ``adversarial`` is the derived
@@ -684,10 +683,7 @@ def mark_reviewed(
     except OSError as e:
         depth_msg = f"evidence unreadable ({e})"
 
-    # Authoritative evidence present — write the per-worktree marker.
-    state_file = _state_file(cwd)
-    epoch = _commit_epoch(cwd)
-    state = {
+    return {
         "diff_hash": get_current_diff_hash(cwd=cwd),
         # FULL-patch content hash — a belt-and-suspenders bind for the depth gate (an
         # audit of diff A must not clear a different diff B). diff_hash is now OID-based
@@ -703,14 +699,60 @@ def mark_reviewed(
         "source": source,  # internal (same-model) | external (cross-model)
         "outcome": ("clean" if clean else "defects") if source == "external" else None,
     }
-    if epoch is not None and epoch == _commit_epoch(cwd):
-        state["commit_epoch"] = epoch
-    elif _require_commit_epoch():
-        print("REFUSED: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
+
+
+def mark_reviewed(
+    agent_output_path: str | None = None,
+    cwd: str | None = None,
+    *,
+    clean: bool = False,
+    source: str = "internal",
+) -> bool:
+    """Write the per-worktree review marker after verifying evidence.
+
+    The authoritative gate is Check 2 (code-reviewer agent output). Check 1
+    (gstack telemetry) is advisory — it annotates the marker but never refuses,
+    because gstack is not installed on many hosts (see ``_verify_review_log``).
+
+    ``source`` records WHO PRODUCED THE FINDINGS this mark represents:
+    ``"internal"`` (the DEFAULT, a same-model review) or ``"external"`` (a
+    non-Anthropic cross-model reviewer), with ``clean`` recording an external
+    review's OUTCOME. Both are recorded in the marker; nothing counts rounds. Any
+    value other than ``"external"`` is normalized to ``"internal"``.
+
+    Returns True if the marker was written. Returns False if the authoritative
+    evidence check failed or the publication could not be confirmed.
+    """
+    source = "external" if source == "external" else "internal"
+    path = _state_file(cwd)
+    try:
+        with _pending_marker(path) as (scratch, stream):
+            epoch = _commit_epoch(cwd)
+            if epoch is None and _require_commit_epoch():
+                print("REFUSED: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
+                      file=sys.stderr)
+                return False
+            state = _review_details(agent_output_path, cwd, source, clean)
+            if state is None:
+                return False
+            if epoch is not None:
+                state["commit_epoch"] = epoch
+            stream.write(json.dumps(state, indent=2))
+            stream.flush()
+            if _commit_epoch(cwd) != epoch:
+                print("REFUSED: Worktree commit identity changed. Check it and re-mark.", file=sys.stderr)
+                return False
+            scratch.replace(path)
+            # Delayed cleanup can retire our marker without changing HEAD
+            # again. Check the inode we still hold open, never unlink a successor.
+            if _commit_epoch(cwd) != epoch or not os.path.samestat(os.fstat(stream.fileno()), path.lstat()):
+                print("REFUSED: Review marker superseded. Check the worktree and re-mark.", file=sys.stderr)
+                return False
+    except OSError as exc:
+        print(f"REFUSED: Could not publish the review marker ({exc}). Check the worktree and re-mark.",
               file=sys.stderr)
         return False
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(json.dumps(state, indent=2))
+    level, adversarial, depth_msg = state["level"], state["adversarial"], state["depth_evidence"]
     # Loud feedback when a substantial change was marked WITHOUT adversarial-audit
     # structure: the commit-time depth gate will block it (this is the fast-feedback).
     if level == "substantial" and not adversarial:
