@@ -117,7 +117,9 @@ that has outgrown the entry stops and goes to the owner.
    `docs/reference/holdout.md` has the rules.
 9. **Hand off.** A handoff file carries, within its first 10 lines, a line
    `For: <type> session`, where the type is one of `spec`, `build`, `closing`
-   or `validating`. A spec carries no such line. The builder runs
+   or `validating` (`rebuilder` and `reviewer` name build and closing; a
+   multi-purpose session is opened by the owner, never by a handoff). A spec
+   carries no such line. The builder runs
    `references/spec-converge.md` against the spec before its PR
    (build-session, "Verify BEFORE the PR"), using the approved report's ids.
 

@@ -359,6 +359,10 @@ _TYPE_CASES = [
     ("Build: PR 0 for #5635", "build", "build-session"),
     ("Closing: drive the queue", "closing", "closing-session"),
     ("Validating: post-merge E2E", "validating", "validating-merges"),
+    # The router's other names for two types (owner, 2026-12-21).
+    ("Rebuilder: rework of a sent-back PR", "build", "build-session"),
+    ("Reviewer: drive the queue", "closing", "closing-session"),
+    ("Revival: a sent-back PR", "build", "build-session"),
 ]
 
 
@@ -380,6 +384,28 @@ def test_a_typed_mission_names_its_type_and_both_skills(
     assert "Skill tool" in line
     # The line rides the header: it is the first thing after the heading.
     assert block.splitlines()[:3] == ["## Session Charter (persists across compaction)", "", line]
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize(
+    "mission", ["Multi-purpose: whatever the owner asks", "Multipurpose: same"]
+)
+def test_a_multi_purpose_session_names_the_core_and_the_skill_for_the_work(
+    tmp_path, source, mission, monkeypatch
+):
+    """A multi-purpose session has no type skill of its own, so the line names the
+    core and the skill for the work in hand. An explicit type word outranks a
+    board builder slot's key, as it does for every type. After a compaction the
+    wording is the unconditional one, as for the other types."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "slot-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission)
+    (line,) = _type_lines(_ctx._charter_emission_block(SID, source, db_path=db))
+    assert line.startswith("_Session type: multi-purpose.")
+    assert "`genesis-development`" in line and "the type skill for the work in hand" in line
+    assert "build-session" not in line
+    assert ("Compaction cut long skills short" in line) == (source == "compact")
+    assert ("Unless" in line) == (source == "resume")
 
 
 def test_compact_and_resume_word_the_reload_differently(tmp_path):
