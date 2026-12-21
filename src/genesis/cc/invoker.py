@@ -21,7 +21,7 @@ from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 
-from genesis.cc import final_status, oom, roster
+from genesis.cc import final_status, oom, roster, turn_deadline
 from genesis.cc.checkout_lock import CheckoutAdmission, admit_launch
 from genesis.cc.child_env import pin_dispatched_env
 from genesis.cc.exceptions import (
@@ -45,6 +45,7 @@ from genesis.cc.provider_readiness import (
     provider_status_isolated,
     rate_limit_rejected,
 )
+from genesis.cc.turn_deadline import MANAGED_TURN_PINS
 from genesis.cc.types import (
     PROBE_CALLER_TAG,
     CCInvocation,
@@ -473,6 +474,32 @@ def _main_checkout_guard_entry(genesis_hook: Path, matcher: str) -> dict[str, ob
             },
         ],
     }
+
+
+def _turn_deadline_hooks(env_pins: dict[str, str] | None) -> dict[str, list[dict[str, object]]]:
+    """The wrap-up hook's registrations (#5933, D3), exactly when ``env_pins`` are
+    the managed-turn variant's, so the hook is present wherever its limits are.
+    Empty when the launcher is absent: the hook could not run."""
+    if not turn_deadline.carries_managed_pins(env_pins):
+        return {}
+    from genesis import env
+
+    genesis_hook = env.repo_root() / ".claude" / "hooks" / "genesis-hook"
+    return turn_deadline.hook_registrations(genesis_hook) if genesis_hook.exists() else {}
+
+
+def _launch_pins(inv: CCInvocation, settings_pins: dict[str, str] | None) -> dict[str, str]:
+    """The settings ``env`` a launch pins: the credential and confinement pins
+    (computed by the async spawn paths, or here), plus the per-session helper caps
+    of a same-owner managed turn. One function for the launch and for the
+    allowlist check, so both name the same hash-named settings file."""
+    pins = (
+        settings_pins
+        if settings_pins is not None
+        else _settings_env_pins(tuple(inv.bash_allowlist))
+    )
+    # The confinement pins win any future key clash with the per-turn limits.
+    return {**MANAGED_TURN_PINS, **pins} if inv.managed_turn else pins
 
 
 # A sealed `gh` configuration for allowlisted sessions. Shared rather than
@@ -1969,11 +1996,14 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
     this file via ``--settings`` injects JUST these hooks; CC merges them with
     the user's settings, leaving every other hook untouched.
 
-    Three hooks, ALL registered UNCONDITIONALLY, which is what lets this stay a
-    single fixed path written idempotently, with no per-invocation content for
-    two concurrent dispatches to race over. The first two are documented no-ops
+    Three hooks are registered in every variant, which is what lets each variant
+    stay one path written idempotently, with no per-invocation content for two
+    concurrent dispatches to race over. The first two are documented no-ops
     unless an environment variable is set; the third is not a no-op — it is
-    always on, and is here precisely so dispatched sessions get it too:
+    always on, and is here precisely so dispatched sessions get it too. A fourth,
+    ``turn_deadline_hook``, belongs only to the variant whose pins carry
+    ``MANAGED_TURN_PINS`` (a same-owner managed peer turn, #5933); its content is
+    still fixed for that pin set (see ``_turn_deadline_hooks``):
 
     * ``cc_span_hook`` (PostToolUse) no-ops unless ``GENESIS_TRACE_ID`` is set.
       This is the *single* registration — the repo-level one was removed to
@@ -2097,6 +2127,9 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
             "PostToolUseFailure": [_main_checkout_guard_entry(genesis_hook, "^Bash$")],
         },
     }
+    # Appended after the entries above (the tests pin cc_span_hook at index 0).
+    for event, entries in _turn_deadline_hooks(env_pins).items():
+        payload["hooks"][event].extend(entries)  # type: ignore[index]
     path = _CC_SPAN_SETTINGS_PATH
     if env_pins:
         # Settings `env` is applied AFTER launch and outranks every lower
@@ -2428,12 +2461,7 @@ class CCInvoker:
         file if seal preparation failed on one of the two calls.
         """
         allowlist = ",".join(inv.bash_allowlist)
-        pins = (
-            settings_pins
-            if settings_pins is not None
-            else _settings_env_pins(tuple(inv.bash_allowlist))
-        )
-        span_settings = cc_span_settings_path(pins)
+        span_settings = cc_span_settings_path(_launch_pins(inv, settings_pins))
         if span_settings is None:
             raise RuntimeError(
                 f"Refusing to launch: this invocation restricts Bash to "
@@ -2692,18 +2720,17 @@ class CCInvoker:
         # _settings_env_pins.
         # The async run paths compute the pins in a worker thread (the seal
         # preparation behind them can block on a lock) and pass them in.
-        pins = (
-            settings_pins
-            if settings_pins is not None
-            else _settings_env_pins(tuple(inv.bash_allowlist))
-        )
+        pins = _launch_pins(inv, settings_pins)
         span_settings = None if probing_provider() else cc_span_settings_path(pins)
         self._refuse_unenforceable_allowlist(inv, span_settings)
-        # Preserve the environment pins and the fork deny when the hook file is
-        # unavailable.
-        return span_settings or json.dumps(
-            {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
-        )
+        if span_settings:
+            return span_settings
+        # Preserve the environment pins, the fork deny and a managed turn's
+        # wrap-up hook when the hook file is unavailable.
+        inline: dict[str, object] = {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
+        if hooks := _turn_deadline_hooks(pins):
+            inline["hooks"] = hooks
+        return json.dumps(inline)
 
     def _build_env(self, inv: CCInvocation | None = None) -> dict[str, str]:
         if inv is not None and inv.peer_segment is not None:

@@ -95,7 +95,16 @@ async def test_outer_selection_execution_and_final_observers(managed, monkeypatc
         assert all(inv.peer_segment.deadline_at == deadline for inv in calls)
         assert len({inv.peer_segment.segment_id for inv in calls}) == 3
         assert all(inv.disable_tools and inv.mcp_config is None and not inv.safe_mode for inv in calls)
+        # #5933: the deadline line, never the wrap-up env or the managed-turn marker.
+        stamp = f"{datetime.fromisoformat(meta['deadline_at']):%Y-%m-%d %H:%M} UTC"
+        # (calls also holds the readiness probes, fresh invocations by design.)
+        assert stamp in actual[0].system_prompt
+        assert actual[0].env_overrides is None and not actual[0].managed_turn
     else:
+        # #5933 A-3: the launched invocation is the roster failover candidate
+        # ("backup"), and it keeps the marker and the wrap-up env.
+        assert actual[0].managed_turn
+        assert "GENESIS_TURN_DEADLINE_AT" in (actual[0].env_overrides or {})
         assert tuple(observed) == ("backup", 1)
         assert fallback_state.read().fallback == "backup"
         assert peer_availability.read_peer("backup").available
