@@ -1,0 +1,1 @@
+Fixed: inbox eval-memory extraction no longer crashes on a malformed extractor response whose `kind` is a list or dict — the entry is dropped and the rest of the batch is preserved, per the parser's documented contract (#3764).

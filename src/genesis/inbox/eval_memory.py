@@ -141,7 +141,7 @@ def _parse_eval_memory_array(text: str) -> list[EvalMemory] | None:
         kind = item.get("kind")
         if not isinstance(content, str) or not content.strip():
             continue
-        if kind not in _VALID_KINDS:
+        if not isinstance(kind, str) or kind not in _VALID_KINDS:
             continue
         raw_tags = item.get("tags")
         if isinstance(raw_tags, list):
