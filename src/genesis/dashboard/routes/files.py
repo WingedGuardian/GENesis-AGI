@@ -14,10 +14,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
+from werkzeug.datastructures import FileStorage
 
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard import _tracked_edit as tracked_edit
 from genesis.dashboard._blueprint import blueprint
+from genesis.dashboard._gate_paths import _resolve_or_none, _touches_gate, created_by_mkdir
 from genesis.dashboard.auth import (
     api_mutation_auth_disabled,
     has_internal_bearer,
@@ -575,12 +577,9 @@ def _in_a_trash(resolved: Path) -> bool:
     return any(resolved.is_relative_to(store) for store in _trash_stores())
 
 
-def _resolve_or_none(path: Path) -> Path | None:
-    """``path.resolve()``, or None when it cannot be resolved (a symlink loop)."""
-    try:
-        return resolve_refusing_loops(path)
-    except (OSError, RuntimeError):
-        return None
+_GATE_REFUSAL = {
+    "error": "the approval gate's policy files are changed on the settings page, not via the browser"
+}
 
 
 def _resolved_allowed_roots() -> Iterator[Path]:
@@ -904,6 +903,8 @@ def file_write():
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.is_local_layer(target):
         return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
     if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
@@ -946,6 +947,8 @@ def file_create():
     target, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if target.exists():
         return jsonify({"error": "Already exists"}), 409
     if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
@@ -1002,6 +1005,8 @@ def file_rename():
         return jsonify({"error": reason}), 403
 
     dest = source.parent / new_name
+    if _touches_gate(source) or _touches_gate(dest):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.holds_identity_dir(source) or any(
         identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
     ):
@@ -1044,6 +1049,8 @@ def file_delete():
         return jsonify({"error": "Not found"}), 404
     if target.is_dir():
         return jsonify({"error": "Cannot delete directories via browser — use terminal"}), 400
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
         # The shipped file is tracked; its local layer is written under the
         # identity lock. Edit the shipped file's text instead.
@@ -1151,7 +1158,22 @@ def file_upload():
         or blocked is not None
     ):
         return jsonify({"error": "Path not allowed"}), 403
+    # A gate overlay may be a dangling link into the uploads dir: creating its
+    # target would create the overlay, and could turn the gate off silently.
+    # Each gate check is on a path this request actually creates: every
+    # directory mkdir may make (the uploads root itself included), every
+    # subdirectory, then the final, deduplicated file name.
+    created = [
+        *created_by_mkdir(dest_dir),
+        *(_UPLOAD_DIR.joinpath(*subdirs[: i + 1]) for i in range(len(subdirs))),
+    ]
+    if any(_touches_gate(path) for path in created):
+        return jsonify(_GATE_REFUSAL), 403
 
+    return _save_upload(file, resolved_dir, subdirs, base_name)
+
+
+def _save_upload(file: FileStorage, resolved_dir: Path, subdirs: list[str], base_name: str):
     # Create the validated destination and write. Guard the filesystem ops: a
     # relpath subdir can collide with an existing file (FileExistsError), and
     # writes can fail (disk full, permissions) — return a clean error, not a
@@ -1165,6 +1187,10 @@ def file_upload():
             return jsonify(blocked[0]), blocked[1]
         if checked_dest.parent != resolved_dir or checked_dest != dest:
             return jsonify({"error": "Path not allowed"}), 403
+        # The gate check is on the exact entry this request creates (the final,
+        # deduplicated name); the create-only open below never follows a link.
+        if _touches_gate(checked_dest):
+            return jsonify(_GATE_REFUSAL), 403
         checked_path = os.path.realpath(checked_dest)
         upload_prefix = os.path.realpath(_UPLOAD_DIR).rstrip(os.sep) + os.sep
         if not checked_path.startswith(upload_prefix) or checked_path != os.fspath(dest):
@@ -1189,7 +1215,7 @@ def file_upload():
 
     return jsonify(
         {
-            "path": str(dest_dir / safe_name),
+            "path": str(_UPLOAD_DIR.joinpath(*subdirs, safe_name)),
             "filename": rel_display,
             "size": file_size,
         }
