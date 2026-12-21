@@ -107,14 +107,70 @@ def test_empty_log_body_is_an_error_not_a_silent_file(tmp_path, capsys):
 
 def test_an_existing_output_file_is_never_overwritten(tmp_path, capsys):
     """After a rerun the earlier attempt's log is no longer served for the
-    job, so the file on disk can be the only copy — a default re-run must
-    refuse rather than destroy it (Devin Review on #5978)."""
+    job, so the file on disk can be the only copy. The fetch must not destroy
+    it — and must not be BLOCKED by it either, or one saved shard would wedge
+    the rest of a family: the new body goes to the next free -2 name, the
+    write line naming it so nothing is implicit (Devin Review on #5978)."""
     out = tmp_path / "log.txt"
     out.write_text("the only copy of attempt one")
     rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh())
-    assert rc == 2
-    assert "refusing to overwrite" in capsys.readouterr().err
+    assert rc == 0
     assert out.read_text() == "the only copy of attempt one"
+    assert (tmp_path / "log-2.txt").read_text() == FULL_LOG
+    assert "log-2.txt" in capsys.readouterr().out
+
+
+def test_a_saved_shard_does_not_block_the_rest_of_the_family(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ci-job-99-test-shard-1.log").write_text("kept")
+    rc = _mod.main(["99", "test-shard"], gh=_shard_gh())
+    assert rc == 0
+    assert (tmp_path / "ci-job-99-test-shard-1.log").read_text() == "kept"
+    assert (tmp_path / "ci-job-99-test-shard-1-2.log").read_text() == SHARD1_LOG
+    assert (tmp_path / "ci-job-99-test-shard-2.log").read_text() == SHARD2_LOG
+
+
+def test_colliding_normalized_names_write_distinct_files(tmp_path, capsys, monkeypatch):
+    """'sh (a/b)' and 'sh (a-b)' both normalize toward sh-a-b: two jobs, two
+    bodies, and neither may replace the other (Devin Review on #5978)."""
+    jobs = {"jobs": [
+        {"name": "sh (a/b)", "databaseId": 1},
+        {"name": "sh (a-b)", "databaseId": 2},
+    ]}
+    bodies = {1: _ts("one\n", 1) + _ts("== 1 passed in 1s ==", 2) + "\n",
+              2: _ts("two\n", 1) + _ts("== 2 passed in 1s ==", 2) + "\n"}
+
+    def gh(argv):
+        if argv[:2] == ["run", "view"]:
+            return (0, json.dumps(jobs), "")
+        if argv[:2] == ["repo", "view"]:
+            return (0, "owner/repo\n", "")
+        if argv[0] == "api":
+            job_id = int(argv[1].split("jobs/")[1].split("/")[0])
+            return (0, bodies[job_id], "")
+        raise AssertionError(argv)
+
+    monkeypatch.chdir(tmp_path)
+    rc = _mod.main(["99", "sh"], gh=gh)
+    assert rc == 0
+    logs = sorted(p.read_text() for p in tmp_path.glob("ci-job-99-*.log"))
+    assert len(logs) == 2 and any("one" in t for t in logs) and any("two" in t for t in logs), logs
+
+
+def test_printed_lines_cannot_drive_the_operators_terminal(tmp_path, capsys):
+    """A pull request's test output is attacker-controlled; printed verbatim,
+    an escape sequence in a FAILED line reaches the operator's terminal.
+    Printing escapes control characters; the saved file stays raw."""
+    evil = "FAILED tests/x.py::t - \x1b]52;c;aWd0\x07\x1b[8;0;0t boom"
+    log = _ts(evil, 1) + "\n" + _ts(SUMMARY, 2) + "\n"
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 0
+    printed = capsys.readouterr().out
+    assert "\x1b" not in printed, "raw escape bytes must never reach the terminal"
+    assert "\\x1b" in printed, "the escape is named visibly in the output"
+    assert evil.split("\x1b")[0] in printed
+    assert out.read_text() == log, "the saved file stays raw evidence"
 
 
 SHARD_JOBS = {

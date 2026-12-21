@@ -46,6 +46,15 @@ _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
 # must match the content, not the prefix, or they never fire on a real log.
 _TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+Z ")
 _FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _terminal_safe(line: str) -> str:
+    """A line printed to the operator's terminal is attacker-controlled input:
+    a pull request's test output can carry escape sequences, and the jobs-logs
+    body reaches this script verbatim. Escape the control characters rather
+    than handing the terminal raw bytes; the saved file stays raw evidence."""
+    return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", line)
 
 
 def _gh(argv: list[str]) -> tuple[int, str, str]:
@@ -128,9 +137,21 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
 
     # Never overwrite a saved log: after a rerun the earlier attempt's body is
     # no longer served for the job, so the file on disk may be the only copy.
-    for _, path in targets:
-        if path.exists():
-            return _fail(f"{path} already exists — refusing to overwrite it; move it away or pass --out")
+    # The protection is preservation, not refusal — an existing file must not
+    # block the rest of a matrix family, and two instance names can normalize
+    # to the same filename. Dedupe wget-style instead: the next free -2, -3…
+    # suffix, named loudly in the per-job write line so nothing is implicit.
+    resolved: list[tuple[dict, Path]] = []
+    taken: set[Path] = set()
+    for job, path in targets:
+        candidate = path
+        n = 1
+        while candidate in taken or candidate.exists():
+            n += 1
+            candidate = path.with_name(f"{path.stem}-{n}{path.suffix}")
+        taken.add(candidate)
+        resolved.append((job, candidate))
+    targets = resolved
 
     incomplete = []
     for job, path in targets:
@@ -149,9 +170,9 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
         if failures:
             print(f"\n{len(failures)} FAILED/ERROR line(s) in {job['name']}:")
             for line in failures[:50]:
-                print(f"  {line}")
+                print(f"  {_terminal_safe(line)}")
         if summary:
-            print(f"\npytest summary ({job['name']}): {summary[-1]}")
+            print(f"\npytest summary ({job['name']}): {_terminal_safe(summary[-1])}")
         else:
             incomplete.append(job["name"])
 
