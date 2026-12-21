@@ -35,7 +35,13 @@ _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
 
 
 def _gh(argv: list[str]) -> tuple[int, str, str]:
-    proc = subprocess.run(["gh", *argv], capture_output=True, text=True)
+    # CI logs are exactly the kind of bulk text that can carry invalid UTF-8;
+    # strict decoding would crash main() with a traceback instead of the
+    # readable non-zero exit every failure mode here is required to produce.
+    # backslashreplace keeps the bytes greppable rather than silently dropped.
+    proc = subprocess.run(
+        ["gh", *argv], capture_output=True, text=True, errors="backslashreplace"
+    )
     return proc.returncode, proc.stdout, proc.stderr
 
 
