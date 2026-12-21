@@ -248,3 +248,14 @@ def test_qdrant_requires_the_literal_enabled_state_not_an_exit_code():
     )
     assert "_qdrant_state=$(systemctl --user is-enabled qdrant.service" in body
     assert '[ "$_qdrant_state" = "enabled" ]' in body
+
+
+def test_qdrant_readiness_probes_are_time_bounded():
+    """A /collections probe with no timeout hangs the installer if Qdrant accepts
+    the socket but never answers. Every readiness probe must cap request time."""
+    block = _extract_service_block("qdrant")
+    probes = [ln.strip() for ln in block.splitlines()
+              if "curl " in ln and "/collections" in ln and not ln.lstrip().startswith("#")]
+    assert probes, "no /collections probes found in the qdrant block — extraction stale"
+    for ln in probes:
+        assert "--max-time" in ln, f"unbounded /collections probe: {ln}"

@@ -1455,8 +1455,12 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
         setup_warn "qdrant.service is not durably enabled (state: ${_qdrant_state:-unknown}) — it will not survive a reboot"
     fi
 
-    # Start Qdrant if it isn't running
-    if ! curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
+    # Start Qdrant if it isn't running. Every probe is bounded
+    # (--connect-timeout/--max-time, matching the health check at the top of this
+    # script) so a socket that accepts the connection but never answers can't
+    # hang the installer — the retry count alone bounds attempts, not the time
+    # spent inside each one.
+    if ! curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
         if systemctl --user start qdrant 2>/dev/null; then
             echo "    + qdrant started"
         else
@@ -1466,10 +1470,11 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
             # within the window, so the warning that counts is the not-ready one.
             echo "    WARNING: could not start qdrant"
         fi
-        # Wait for Qdrant to initialize (retry up to 30s)
+        # Wait for Qdrant to become ready: up to 15 attempts, 2s apart (≈30s when
+        # probes fail fast; bounded probes cap the worst case rather than hanging).
         _qdrant_ready=0
         for _i in $(seq 1 15); do
-            if curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
+            if curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
                 _qdrant_ready=1
                 echo "    + Qdrant ready"
                 break
@@ -1477,8 +1482,8 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
             sleep 2
         done
         if [ "$_qdrant_ready" = "0" ]; then
-            echo "    WARNING: Qdrant not responding after 30s — check: journalctl --user -u qdrant"
-            setup_warn "Qdrant not responding after 30s (journalctl --user -u qdrant)"
+            echo "    WARNING: Qdrant did not become ready — check: journalctl --user -u qdrant"
+            setup_warn "Qdrant did not become ready (journalctl --user -u qdrant)"
         fi
     fi
 fi
