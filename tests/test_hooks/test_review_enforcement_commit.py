@@ -2648,6 +2648,34 @@ def test_sourcing_a_named_file_is_not_a_redirect(repo: Path, home: Path, command
 
 
 @pytest.mark.parametrize(
+    "prefix",
+    [
+        'case ready in ready) source "$HOME/activate";; esac && ',
+        'case ready in ready) . "$HOME/activate";; esac && ',
+        "bash -c 'source /ordinary/activate; true' && ",
+        "bash -lc 'source /ordinary/activate; echo GIT_DIR' && ",
+        'f(){ printf "%s" "$(date)"; }; ',
+        'f(){ find . -name "$(date +%F)"; }; ',
+        'f(){ printf "%s" source "$(date)"; }; ',
+    ],
+    ids=[
+        "case-arm", "case-arm-dot", "child-shell", "child-shell-bundle",
+        "function", "dot-argument", "source-argument",
+    ],
+)
+@pytest.mark.parametrize("on_main", [False, True], ids=["feature", "main"])
+def test_ordinary_shell_context_preserves_commit_policy(
+    repo: Path, home: Path, prefix: str, on_main: bool
+) -> None:
+    if on_main:
+        _git(repo, "checkout", "-q", "main")
+    _mark(repo, home)
+    result = _run_hook(prefix + "git commit -m fixture", repo, home, payload_cwd=str(repo))
+    assert result.returncode == (2 if on_main else 0), result.stdout + result.stderr
+    assert ("Direct commits to main" in result.stderr) == on_main, result.stderr
+
+
+@pytest.mark.parametrize(
     ("piece", "expected"),
     [
         ("source  (cmd) \\", True),

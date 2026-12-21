@@ -95,7 +95,9 @@ try:
     # degrades with it rather than through a fallback of its own.
     from git_repo_selection import raw_sets_repo_env, seg_redirects_repo, seg_sets_repo_env  # noqa: E402
     from shell_parse import (  # noqa: E402
+        PolicySegment,
         analyze_checked,
+        analyze_policy,
         commit_skips_hooks,
         gh_pr_subcommand,
         git_subcommand,
@@ -322,6 +324,10 @@ _FD_DEFAULT = re.compile(r"\$\{[^}]*?[-=+?](?:/+|(?:\.\./)+)(?:dev|proc)/")
 #: A bare `/dev` or `/proc` (no further component): `f=/dev; source $f/stdin`.
 _FD_DIR = re.compile(r"^(?:/+|(?:\.\./)+)(?:dev|proc)$")
 _SOURCE_WORDS = ("source", ".")
+_BRACED_FUNCTION_HEADER = re.compile(
+    r"^\s*(?:function\s+[A-Za-z_][A-Za-z_0-9]*\s*(?:\(\s*\)\s*)?"
+    r"|[A-Za-z_][A-Za-z_0-9]*\s*\(\s*\)\s*)\{"
+)
 
 
 def _is_fd_path(word: str) -> bool:
@@ -353,7 +359,18 @@ def _command_feeds_fd(command: str) -> bool:
     return False
 
 
-def _sources_generated_text(raw: str, segs: list, fd_fed: bool = False) -> bool:
+def _function_may_source(seg: PolicySegment) -> bool:
+    """Read the first command when the parser folds it into a function header."""
+    if not _defines_function(seg) or not any(word in _SOURCE_WORDS for word in seg.argv):
+        return False
+    header = _BRACED_FUNCTION_HEADER.match(seg.raw)
+    if header is None:
+        return True
+    body, blind = analyze_policy(seg.raw[header.end() :])
+    return blind is not None or any(command.exe in _SOURCE_WORDS for command in body)
+
+
+def _sources_generated_text(raw: str, segs: list[PolicySegment], fd_fed: bool = False) -> bool:
     """Whether a `source`/`.` in this piece runs text another command generates.
 
     Decided from the parsed piece, never from a character scan: a plain expansion
@@ -368,7 +385,11 @@ def _sources_generated_text(raw: str, segs: list, fd_fed: bool = False) -> bool:
     that path or part of it (`f=/dev/stdin; source $f`, `f=/dev; source $f/stdin`,
     a `for` loop over `<(…)`), and a later piece cannot tell.
     """
-    if any(getattr(s, "depth", 0) > 0 for s in segs):
+    # The parser can leave a function's first command in the definition's
+    # argv. A substitution in a function with no source is irrelevant here.
+    if not any(seg.exe in _SOURCE_WORDS or _function_may_source(seg) for seg in segs):
+        return False
+    if any(seg.scope_kind == "substitution" for seg in segs):
         return True
     words = words_with_quoting(raw)
     if words is None:  # quoting unknown: any substitution or paren counts
@@ -397,6 +418,13 @@ def _sources_generated_text(raw: str, segs: list, fd_fed: bool = False) -> bool:
     return False
 
 
+def _runs_child_script(command: PolicySegment, segs: list[PolicySegment]) -> bool:
+    # The last two position components select a nested body and its command.
+    return command.exe in _CHILD_SHELLS and any(
+        seg.scope_kind == "shell" and seg.position[:-2] == command.position for seg in segs
+    )
+
+
 def _sets_repo_env_for_commit(raw: str, fd_fed: bool = False) -> bool:
     """Whether a top-level piece before the commit leaves a GIT_DIR-family variable set
     in the commit's own shell.
@@ -411,38 +439,31 @@ def _sets_repo_env_for_commit(raw: str, fd_fed: bool = False) -> bool:
     runs generated text (``_sources_generated_text``); ``fd_fed`` is
     ``_command_feeds_fd`` of the whole command.
     """
-    segs, blind = analyze_checked(raw)
+    segs, blind = analyze_policy(raw)
     if blind is not None or not segs:
         sources = re.search(r"(?:^|[\s;&|{(])(?:source|\.)\s", raw)
         return raw_sets_repo_env(raw) or bool(sources and re.search(r"\$\(|`|\(", raw))
-    top = [s for s in segs if getattr(s, "depth", 0) == 0]
+    top = [seg for seg in segs if seg.scope_kind == "root" and seg.raw]
+    command = top[0] if len(top) == 1 else None
+    if command is not None and _runs_child_script(command, segs):
+        # The words invoking the child still execute in the commit's shell.
+        return seg_sets_repo_env(command)
     # A function body, or text `source`/`.` runs in this shell: the parser cannot see
     # what they assign, so naming a repository variable counts as setting it, and so
     # does a `source`/`.` of generated text (the body's first command shares the
     # definition's piece).
-    if any(_defines_function(s) for s in top):
+    # A source from a case arm also counts. The parser nests that arm even
+    # though it runs in the same shell as the commit.
+    if any(_defines_function(seg) for seg in top) or any(seg.exe in _SOURCE_WORDS for seg in segs):
         return (
             bool(_REPO_VARIABLE.search(raw))
             or raw_sets_repo_env(raw)
             or _sources_generated_text(raw, segs, fd_fed)
         )
-    # Any depth: a case arm runs in this shell, and the parser nests its body. A
-    # `source` inside a substitution also lands here and counts, erring to refuse.
-    if any(getattr(s, "exe", "") in _SOURCE_WORDS for s in segs):
-        # Like eval, but only for generated text: a variable that names the file
-        # selects nothing a literal path could not.
-        return (
-            bool(_REPO_VARIABLE.search(raw))
-            or raw_sets_repo_env(raw)
-            or _sources_generated_text(raw, segs, fd_fed)
-        )
-    if len(top) == 1:
-        seg = top[0]
-        argv = list(getattr(seg, "argv", None) or [])
-        exe = getattr(seg, "exe", "")
-        child = (exe in _CHILD_SHELLS and "-c" in argv) or exe == "coproc"
-        if exe not in _SHELL_KEYWORDS and (child or _SUBSTITUTION.search(raw)):
-            return seg_sets_repo_env(seg)
+    if command is not None:
+        child = (command.exe in _CHILD_SHELLS and "-c" in command.argv) or command.exe == "coproc"
+        if command.exe not in _SHELL_KEYWORDS and (child or _SUBSTITUTION.search(raw)):
+            return seg_sets_repo_env(command)
     return raw_sets_repo_env(raw)
 
 
