@@ -393,3 +393,50 @@ def test_partially_measured_directory_at_end_is_omitted_while_complete_entries_r
     assert "a_complete.bin" in text
     assert "b_partial_dir" not in text
     assert "Total: 105 MB" in text
+
+
+def _end_env(tmp_path, monkeypatch):
+    """The session-end writes pointed into the test home, foreground session."""
+    tmp, genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    flag = genesis / "cc_context_enabled"
+    flag.write_text("1")
+    monkeypatch.setattr(_end, "_FLAG", flag)
+    monkeypatch.setattr(_end, "_LAST_SESSION_FILE", genesis / "last.json")
+    monkeypatch.setattr(_end, "_PENDING_BOOKMARK_FILE", genesis / "pending.json")
+    monkeypatch.setattr(_end, "_PATCHES_FILE", genesis / "patches.json")
+    monkeypatch.setattr(_end, "_trigger_essential_knowledge_regen", lambda: None)
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"session_id": sid, "reason": "clear"}))
+    )
+    return tmp, genesis, sdir, sid
+
+
+def test_a_failing_receipt_does_not_skip_the_session_end_writes(tmp_path, monkeypatch, capsys):
+    """The receipt is advisory: an unexpected error in it must not stop the
+    last-session write that follows, and the failure is logged, not lost."""
+    _tmp, genesis, _sdir, sid = _end_env(tmp_path, monkeypatch)
+
+    def boom(*_args):
+        raise TypeError("unexpected receipt failure")
+
+    monkeypatch.setattr(_end, "_emit_end_of_session_receipt", boom)
+
+    _end.main()
+
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+    assert "tmp receipt skipped" in capsys.readouterr().err
+    assert "unexpected receipt failure" in (genesis / "logs" / "session_end.log").read_text()
+
+
+def test_a_non_utf8_snapshot_is_no_snapshot(tmp_path, monkeypatch):
+    """Nothing stubbed: an undecodable snapshot yields no receipt, and the
+    session-end writes still happen."""
+    tmp, genesis, sdir, sid = _end_env(tmp_path, monkeypatch)
+    (sdir / "tmp_snapshot.json").write_bytes(b"\xff\xfe{}")
+    _sparse(tmp / "big.bin", 101 * _MB)
+
+    _end.main()
+
+    assert not (sdir / "tmp_receipt.json").exists()
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid

@@ -136,7 +136,19 @@ def main() -> None:
     # 100 MB, largest first, capped at 15 lines, with the total. Queued for
     #    delivery when this same session next starts; runs in background
     #    sessions too (#2651: the advisory must behave the same there).
-    _emit_end_of_session_receipt(session_id, now)
+    #    Advisory: an unexpected error here must not skip the end-of-session
+    #    writes that follow.
+    try:
+        _emit_end_of_session_receipt(session_id, now)
+    except Exception as exc:  # noqa: BLE001 — advisory receipt, never fatal
+        print(f"SessionEnd hook: tmp receipt skipped: {exc!r}", file=sys.stderr)
+        # stderr from a SessionEnd hook reaches only the CC debug log, so the failure
+        # is also kept where a later look can find it.
+        with contextlib.suppress(OSError):
+            log_dir = _GENESIS_DIR / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_dir / "session_end.log", "a") as fh:
+                fh.write(f"{now} tmp receipt skipped for {session_id!r}: {exc!r}\n")
 
     # Skip Genesis-dispatched background sessions for the metadata writes below.
     if os.environ.get("GENESIS_CC_SESSION") == "1":
@@ -314,7 +326,7 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
         return
     try:
         data = json.loads(snap_file.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return  # corrupt/invalid snapshot — treat as no snapshot
     if not isinstance(data, dict):
         return  # corrupt/invalid snapshot — treat as no snapshot

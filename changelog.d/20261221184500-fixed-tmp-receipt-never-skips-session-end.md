@@ -1,0 +1,1 @@
+- A ~/tmp snapshot that is not valid UTF-8 is now treated as no snapshot, and any other error while building the end-of-session ~/tmp receipt no longer stops the session-end hook before it writes the last-session metadata, the pending bookmark and the transcript backup.
