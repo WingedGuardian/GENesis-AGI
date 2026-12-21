@@ -109,15 +109,32 @@ also outside its protection claim. It is not a universal enforcement boundary.
 ## Worktree marker freshness for future activation
 
 New review markers can record the worktree HEAD and file-backed reflog identity.
-The mark command records this only when it can read the same identity before
-and after computing the staged hashes. With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
+The mark command samples the identity before reading review evidence and
+checks it again before and after publishing the marker. Updated writers
+take a per-worktree lock during publication and replace the complete file
+atomically. A busy lock, a changed identity, or retirement detected during
+publication makes marking fail. Check the worktree and the staged diff
+before marking again. Sync the managed hooks along with the writer. The
+updated post-commit helper cancels the worktree's pending publication
+before retiring the marker, including when commit succeeds just before
+replacement. Older helpers cannot cancel that pending file. A later
+cleanup can still require a fresh mark.
+
+With `GENESIS_REQUIRE_REVIEW_EPOCH=1`,
 marker reads require that identity to still match. A stale or unbound marker
 cannot clear a review requirement in this mode, even if it is still on disk
 after a successful commit. The strict reader uses the selected worktree's
 marker and treats unreadable, malformed or larger-than-1-MiB records as
-invalid. Strict marking exits with an error and leaves the marker untouched
-when a stable reflog identity cannot be established. Ordinary sessions keep
-their existing review policy.
+invalid. Strict marking requires a usable reflog. Ordinary marking can still
+proceed if the identity stays unavailable throughout. Both writers refuse
+when availability changes during marking.
+
+Failures before replacement leave the previous file alone unless Git retires
+it. If confirmation fails after replacement, the writer replaces its own
+unconfirmed marker with an empty object to prevent legacy fallback. A newer
+mark is left alone. Readers do not wait for confirmation, so wait for `mark`
+to succeed before committing. If storage errors prevent retirement, check the
+worktree and re-mark before using it. Neither reader's lookup policy changes.
 
 The reflog fingerprint uses a 4 KiB tail. Strict mode validates the complete
 final reflog record up to 1 MiB, including its terminating newline.
