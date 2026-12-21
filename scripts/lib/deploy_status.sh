@@ -70,6 +70,10 @@ _RUNTIME_FRESH_SCRIPTS=(
     # Not under scripts/, but the same kind: cc/invoker.py runs the allowlist
     # guard through this launcher in the server, and reads its exit code.
     .claude/hooks/genesis-hook
+    # Same kind again: secret_values.py (fresh-listed above, for the ruling
+    # judge) loads this plugin helper afresh by path on every run, so a pull
+    # changing it voids validation just like a change to its loader (#5386).
+    plugins/genesis-secret-redact/bin/known_values.py
 )
 # The paths the server LOADS: the editable install imports src/ from disk,
 # startup reads config/, pyproject.toml is the install's own metadata, plus the

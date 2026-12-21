@@ -458,6 +458,16 @@ def _named_by_listed(listed: list[str]) -> set[str]:
                 for word in re.findall(r"[A-Za-z0-9_.-]+\.(?:sh|py)\b", line):
                     if (here / word).is_file():
                         named.add((here / word).relative_to(REPO).as_posix())
+        if path.endswith(".py"):
+            # Constant `/`-join chains into the plugins/ tree are loadable
+            # server code too (scripts/hooks/secret_values.py loads
+            # plugins/genesis-secret-redact/bin/known_values.py through one).
+            # Gated on plugins/ deliberately: scripts/ chains are already
+            # covered by the import scan, and wider following would pull in
+            # data and config paths that are not server code.
+            for chain in _chains(REPO / path):
+                if chain.startswith("plugins/") and (REPO / chain).is_file():
+                    named.add(chain)
     return named
 
 
@@ -469,6 +479,12 @@ _OUTSIDE_SCRIPTS: dict[str, tuple[str, str]] = {
         "cc/invoker.py",
         "the server runs the Bash-allowlist guard through this launcher before "
         "launching a scoped session, and reads its exit code",
+    ),
+    "plugins/genesis-secret-redact/bin/known_values.py": (
+        "scripts/hooks/secret_values.py",
+        "loaded afresh by secret_values.py (itself fresh-listed for the ruling "
+        "judge) on every judge run — a pull changing it voids validation the "
+        "same way",
     ),
 }
 
@@ -554,6 +570,31 @@ def test_listed_sibling_helper_calls_bind_only_the_declared_literal_shape(tmp_pa
     assert _named_by_listed(['scripts/lib/facade.py']) == ({'scripts/lib/helper.py'} if expected else set())
 
 
+def test_listed_plugin_join_chain_is_followed(tmp_path, monkeypatch):
+    """A constant `/`-join chain into the plugins/ tree is loadable server
+    code: secret_values.py loads known_values.py through exactly this shape.
+    Chains that do not start at plugins/ are not followed — scripts/ chains
+    are the import scan's job, and anything wider pulls in data paths."""
+    hooks = tmp_path / "scripts/hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "facade.py").write_text(
+        "from pathlib import Path\n"
+        "_L = Path(__file__).resolve().parents[2] / \"plugins\" / \"genesis-secret-redact\" / \"bin\" / \"known_values.py\"\n"
+        "_D = Path(__file__).resolve().parents[2] / \"plugins\" / \"absent\" / \"missing.py\"\n"
+        "_X = Path(__file__).resolve().parents[1] / \"data\" / \"not_code.py\"\n"
+    )
+    plugin = tmp_path / "plugins/genesis-secret-redact/bin"
+    plugin.mkdir(parents=True)
+    (plugin / "known_values.py").write_text("# loaded plugin helper\n")
+    data = tmp_path / "scripts/data"
+    data.mkdir()
+    (data / "not_code.py").write_text("# exists but is not a plugins/ chain\n")
+    monkeypatch.setitem(globals(), "REPO", tmp_path)
+    assert _named_by_listed(["scripts/hooks/facade.py"]) == {
+        "plugins/genesis-secret-redact/bin/known_values.py"
+    }
+
+
 def test_every_retained_facade_sibling_is_recognized_and_reloadable():
     facade = 'scripts/lib/index_marker.py'
     tree = ast.parse((REPO/facade).read_text())
@@ -580,7 +621,10 @@ def test_every_listed_script_is_consumed_and_exists():
     consuming = {t for key, _ in _src_refs().items() if key not in EXEMPT for t in [key[1]]}
     consuming |= _named_by_listed(listed)
     for path, (rel, _why) in _OUTSIDE_SCRIPTS.items():
-        if path in _chains(REPO / "src" / "genesis" / rel):
+        consumers = [REPO / "src" / "genesis" / rel]
+        if rel.startswith("scripts/"):
+            consumers.append(REPO / rel)
+        if any(c.is_file() and path in _chains(c) for c in consumers):
             consuming.add(path)
     for path in listed:
         assert (REPO / path).is_file(), f"{path} is listed but is not a file"
@@ -713,6 +757,7 @@ _FRESH = (
     "scripts/lib/code_intel_cbm_worker.py",
     "scripts/lib/cbm_disable_file.sh",
     ".claude/hooks/genesis-hook",
+    "plugins/genesis-secret-redact/bin/known_values.py",
 )
 
 
