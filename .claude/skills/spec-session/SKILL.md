@@ -3,8 +3,8 @@ name: spec-session
 description: >
   This skill should be used when a session SPECIFIES a Genesis change before it
   is planned or built: shaping the problem, the PRD, the architecture and the
-  tickets a build session will take. It is the default for a foreground
-  development session whose type the owner did not state. Load
+  tickets a build session will take. It is the usual recommendation when a
+  foreground development session asks the owner for its type. Load
   `genesis-development` (the shared core) first. Do NOT load it for building
   (`build-session`), closing open PRs (`closing-session`), or post-merge
   verification (`validating-merges`).

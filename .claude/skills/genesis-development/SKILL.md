@@ -49,29 +49,34 @@ workflow and approval handoff. The same assignment rules apply.
 
 **A channel conversation** (Telegram, the dashboard, or another channel Genesis
 marks `GENESIS_SESSION_SUPERVISED=1`) has no session type: it stays universal,
-and the spec default below does not apply to it.
+and the question below about its type does not apply to it.
 
 **A foreground session with the owner present** takes its type from,
 in this order: the owner's words naming a type (a type word counts only when it
 names the session: "this is a build session", "build session for X"); a handoff file's `For: <type> session`
 line; a handed-over spec whose frontmatter status counts as approved (its first
 word is `approved`), which makes it a build session. Anything else, including a
-handed-over spec with any other status, leaves it a **spec session**, the
-default.
-- A request for a change ("fix X", "add Y", "build X") names a task, not a type: the
-  session is a spec session and runs the spec process, unless the change is on
-  the skip list (spec-session, "Skipping the spec stage").
+handed-over spec with any other status, leaves the type unnamed: the session
+**asks the owner which type it is**, through `AskUserQuestion` (in plain text
+where the client has no question tool) in its first
+reply, recommending one (owner ruling, 2026-12-21). Until the owner answers it
+edits no file in the repo, even for a change on the skip list; read-only
+diagnosis of a failure may start while it waits.
+- A request for a change ("fix X", "add Y", "build X") names a task, not a type:
+  the session asks, and recommends spec unless the change is on the skip list
+  (spec-session, "Skipping the spec stage").
 - A request whose work is the open-PR queue ("close out the open PRs") names a
   closing session, and one whose work is verifying a merged PR ("validate the
   merged PRs") names a validating session.
-- A change on the skip list makes the session a build session once it has said
-  which entry applies. So do the owner's words in conversation skipping the
-  spec stage, at any time, an outage included; the session records them.
+- Once the session has a type (named, or answered), a change on the skip list
+  makes it a build session once it has said which entry applies. So do the owner's words in conversation skipping the
+  spec stage (which also answer the type question), at any time, an outage
+  included; the session records them.
 - Diagnosing a failure needs no spec under any type.
 - A closing or validating session, foreground or dispatched, that edits the
   repo to fix a finding on an existing PR is covered by that PR's own contract:
   its fix is checked against that PR's spec and plan, and it is not a new build.
-- A foreground development session states its type in its first reply, so the
+- A foreground development session whose type was named states it in its first reply, so the
   owner can correct it before any work starts.
 - A session writes its type as the first word of its mission line (`Spec:`,
   `Build:`, `Closing:`, `Validating:`, `Multi-purpose:`; `Rebuilder:` and
@@ -135,7 +140,7 @@ default.
 says so. **A dispatched session** (no owner attending: Genesis launched it with
 `GENESIS_CC_SESSION=1` and without `GENESIS_SESSION_SUPERVISED=1`, or it is a
 board builder slot, which sets `GENESIS_BUILDER_KEY`) takes its type from its
-dispatcher's prompt, never the foreground default;
+dispatcher's prompt and never asks for one;
 one whose task is to change the repo is a build session for the task its
 prompt names. Its contract is an approved spec or an issue answering all nine
 premise items, named in its prompt, or, for the task executor, the build spec
