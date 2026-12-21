@@ -388,6 +388,84 @@ class TestOtherRepositories:
         cmd = f"{CREATE} --repo {self.STRANGER}"
         assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 0
 
+    def test_a_cd_that_may_not_run_into_an_other_checkout_cannot_be_verified(self, box):
+        # If the conditional `cd` is skipped, gh runs in the public worktree, whose
+        # branch nobody reviewed: a review of the scratch checkout's branch must not
+        # let it through.
+        scratch = box.tmp / "scratch"
+        scratch.mkdir()
+        _git(scratch, "init", "-q", "-b", "feat/s")
+        _git(scratch, "remote", "add", "origin", f"https://github.com/{self.STRANGER}.git")
+        _git(scratch, "commit", "-q", "--allow-empty", "-m", "base")
+        _agent(box, branch="feat/s", cwd=scratch)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {scratch}; {CREATE}"
+        r = _run(box, cmd, cwd=box.wt)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_cd_that_may_not_run_out_of_an_other_checkout_cannot_be_verified(self, box):
+        # The mirror: started in an unreviewed scratch checkout, a skipped `cd` into
+        # the reviewed public worktree leaves gh opening a PR from the scratch branch.
+        scratch = box.tmp / "scratch"
+        scratch.mkdir()
+        _git(scratch, "init", "-q", "-b", "feat/s")
+        _git(scratch, "remote", "add", "origin", f"https://github.com/{self.STRANGER}.git")
+        _git(scratch, "commit", "-q", "--allow-empty", "-m", "base")
+        _agent(box)  # feat/x, the public worktree's branch
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=scratch)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_cd_that_may_not_run_between_public_worktrees_cannot_be_verified(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)  # feat/x only
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_an_opening_cd_then_a_skippable_one_cannot_be_verified(self, box):
+        # gh lands in the opening cd's unreviewed worktree if the second cd is skipped.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)  # feat/x only
+        cmd = f"cd {other}; test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_two_skippable_cds_cannot_be_verified(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"test -f {box.tmp}/a || cd {other}; test -f {box.tmp}/b && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_repeated_skippable_cd_cannot_be_verified(self, box):
+        # A repeated `cd` text is looked up at its first occurrence, which would put the
+        # directory before it outside any repo; with both conditional cds skipped gh
+        # runs in the unreviewed worktree.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        t = box.tmp
+        cmd = (
+            f"true; cd {t}; cd {box.wt}; cd {t}; cd {other}; "
+            f"test -f {t}/n && cd {t}; test -f {t}/m && cd {box.wt}; {CREATE}"
+        )
+        r = _run(box, cmd, cwd=t)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_a_relative_cd_after_a_skippable_one_cannot_be_verified(self, box):
+        _agent(box)
+        cmd = f"test -f {box.tmp}/n && cd {box.tmp}/worktrees; test -f {box.tmp}/m && cd gate-work; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_a_cd_that_may_not_run_from_outside_any_repo_still_passes(self, box):
+        _agent(box)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        assert _run(box, cmd, cwd=box.tmp).returncode == 0
+
     def test_a_dispatched_create_on_an_other_repo_cannot_be_waived(self, box):
         cmd = f"{CREATE} --repo {self.STRANGER}  {SIGIL}"
         r = _run(box, cmd, cwd=box.tmp, dispatched=True)
@@ -3202,3 +3280,31 @@ def test_an_out_of_range_stamp_reads_as_unfinished_not_an_error(tmp_path, monkey
     parent.write_text((filler + "\n") * 50)
     monkeypatch.setattr(gate, "_NOTICE_CHUNK", 200)
     assert gate._run_ended(run, {"stop_reason": None, "model": "m"}, str(parent)) is False
+
+
+class _BudgetSpentOnImport:
+    """A finder that raises the gate's budget error when the classifier is imported."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "repo_scope":
+            raise self.exc
+        return None
+
+
+def test_a_spent_budget_during_the_classifier_import_is_not_read_as_out(monkeypatch):
+    gate = _gate()
+    monkeypatch.delitem(sys.modules, "repo_scope", raising=False)
+    finder = _BudgetSpentOnImport(gate._BudgetSpent("the check ran past the hook's time budget"))
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    with pytest.raises(gate._BudgetSpent):
+        gate._other_scope(["someone/profile"])
+
+
+def test_an_unimportable_classifier_still_reads_as_out(monkeypatch):
+    gate = _gate()
+    monkeypatch.delitem(sys.modules, "repo_scope", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_BudgetSpentOnImport(ImportError("x")), *sys.meta_path])
+    assert gate._other_scope(["someone/profile"]) == "out"

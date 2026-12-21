@@ -68,9 +68,9 @@ this adds no marker, no receipt and nothing to retire. The threat model is autop
 not an adversary: hooks run as the session's user, so a session could forge a file.
 
 SCOPE. Only where ``genesis.yaml`` declares a public repo, and the create targets it or a
-repository proven not Genesis's (below). The target is read from (an
+repository proven not Genesis's (below). The target is read from an
 explicit ``--repo`` or ``GH_REPO``, else what `gh repo set-default` stored, else any remote of
-the checkout). No declared repo
+the checkout. No declared repo
 means out of scope, as for ``_no_pr_block_applies`` and for its reason: a clone that
 declares nothing must not be refused. An unreadable ``genesis.yaml`` looks the same, so it
 turns this off too, and the session is told. The wiring ships to every clone; this
@@ -1119,6 +1119,8 @@ def _other_scope(slugs: list[str]) -> str:
     (``public`` here, which AM-4 keeps out), is out of scope as before (spec AM-3)."""
     try:
         import repo_scope  # noqa: PLC0415
+    except _BudgetSpent:  # the alarm landed during the import: "could not verify"
+        raise
     except Exception:  # noqa: BLE001 — an unreadable classifier leaves today's scope
         return "out"
     found = any(repo_scope.classify_slug(s) == "other" for s in slugs)
@@ -1216,6 +1218,33 @@ def _cd_may_not_have_run(segs: list, seg) -> bool:
         elif not opening:
             return True
     return False
+
+
+def _skipped_cd_dirs(guard, segs: list, seg, cmd: str, payload) -> list:
+    """The directory in effect just before each `cd` that may not run: where gh runs
+    if that `cd` is skipped. Unresolvable ones come back as ``_CWD_UNKNOWN``, and so do
+    two cases ``_effective_cwd`` cannot answer: a repeated `cd` (it looks a segment up by
+    its text, so the first occurrence wins), and a relative `cd` after a skippable one
+    (it resolves against a directory that depends on whether the earlier one ran)."""
+    opening, skippable, dirs, seen = True, False, [], set()
+    for earlier in segs:
+        if earlier is seg:
+            break
+        repeated = earlier.raw in seen
+        seen.add(earlier.raw)
+        if earlier.exe != "cd":
+            opening = False
+            continue
+        if opening:
+            continue
+        target = guard._cd_target(earlier.raw)
+        relative = isinstance(target, str) and not os.path.isabs(os.path.expanduser(target))
+        if repeated or (skippable and relative):
+            dirs.append(guard._CWD_UNKNOWN)
+        else:
+            dirs.append(guard._effective_cwd(cmd, payload, earlier))
+        skippable = True
+    return dirs
 
 
 def _retargeted_before(segs: list, seg) -> bool:
@@ -1674,10 +1703,26 @@ def _judge(
         if flags.repo is None and untracked:
             raise _Unverifiable("a step changes directory in a way this cannot follow")
         retargeted = _retargeted_before(segs, seg)
-        if _target_scope(guard, flags, cmd, cwd, canonical, retargeted=retargeted) == "out":
-            named = flags.repo is not None or os.environ.get("GH_REPO")
-            if not named and _cd_may_not_have_run(segs, seg):
-                raise _Unverifiable("a `cd` after another step may not have run; use --repo")
+        scope = _target_scope(guard, flags, cmd, cwd, canonical, retargeted=retargeted)
+        # A skipped `cd` leaves gh in the directory before it, while the scope and head
+        # above were read through the `cd`. So unless the repo is named, the create is
+        # unverifiable when either side of a `cd` that may not run is gated: the target
+        # (not public, since a public target's own head is judged below) or the
+        # directory in effect just before any such `cd`.
+        named = flags.repo is not None or os.environ.get("GH_REPO")
+        if (
+            not named
+            and _cd_may_not_have_run(segs, seg)
+            and (
+                scope != "public"
+                or any(
+                    _target_scope(guard, flags, cmd, d, canonical, retargeted=retargeted) != "out"
+                    for d in _skipped_cd_dirs(guard, segs, seg, cmd, payload)
+                )
+            )
+        ):
+            raise _Unverifiable("a `cd` after another step may not have run; use --repo")
+        if scope == "out":
             return False, head, None, None, "", None
         if flags.head is None and (untracked or _moved_before(segs, seg)):
             raise _Unverifiable("an earlier step may change the branch; name it with --head")
