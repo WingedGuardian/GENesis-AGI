@@ -2466,6 +2466,215 @@ def test_depth_hint_covers_a_squash_merge(repo: Path, home: Path) -> None:
     assert res.returncode == 2
     assert "git integration sentinel is present" in res.stderr
     assert "squash merge" in res.stderr
+
+
+# ─── Rule 1 and more than one `git -C` (#5830) ────────────────────────────────
+#
+# git applies `-C` options one after another, so `git -C / -C <repo> commit`
+# commits in <repo>. Rule 1 read only the first `-C` and checked `/`, so the
+# direct-to-main block never fired. More than one global `-C` now makes the
+# commit's directory unknown, which Rule 1 refuses.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C / -C {repo} commit -m wip",
+        "git -C {repo} -C . commit -m wip",
+        "git -C {parent} -C repo commit -m wip",
+    ],
+)
+def test_more_than_one_dash_c_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, command: str
+) -> None:
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(repo=repo, parent=repo.parent), repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    assert "more than one `git -C`" in res.stderr
+
+
+def test_one_dash_c_on_a_feature_branch_still_commits(repo: Path, home: Path) -> None:
+    """NEGATIVE CONTROL: a single `-C` keeps resolving as before."""
+    _mark(repo, home)
+    res = _run_hook(f"git -C {repo} commit -m wip", repo, home)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    ("argv", "values"),
+    [
+        (["git", "-C", "/", "-c", "k=v", "-C", "/r", "commit"], ["/", "/r"]),
+        (["git", "--no-pager", "-C", "/a", "commit", "-C", "HEAD"], ["/a"]),
+        (["git", "commit", "-C", "HEAD"], []),
+        (["git", "-C", "", "-C", "/r", "commit"], ["", "/r"]),
+    ],
+)
+def test_every_global_dash_c_is_collected(argv: list[str], values: list[str]) -> None:
+    """Only the global `-C`s before the subcommand count; `commit -C <commit>` is the
+    subcommand's own flag. An interleaved `-c <value>` is skipped, not read."""
+    assert _invalidator._seg_dash_C_values(argv) == values
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git --git-dir={other}/.git --work-tree={other} commit -m wip",
+        "git --git-dir={other}/.git commit -m wip",
+        "GIT_DIR={other}/.git git commit -m wip",
+        "env GIT_DIR={other}/.git git commit -m wip",
+        "git --git-dir {other}/.git commit -m wip",
+        "export GIT_DIR={other}/.git; git commit -m wip",
+        "export GIT_DIR={other}/.git; cd {repo} && git commit -m wip",
+        # bash runs these bodies in the commit's own shell (#5836 round 1 audit).
+        "case a in a) export GIT_DIR={other}/.git;; esac; git commit -m wip",
+        "case a in a) export GIT_DIR=$(echo {other}/.git);; esac; git commit -m wip",
+        "function f {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "f(){{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "f () {{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "source <(echo 'export GIT_DIR={other}/.git'); git commit -m wip",
+        "f ( ) {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "source <(echo export GIT_D\"\"IR={other}/.git); git commit -m wip",
+    ],
+)
+def test_a_repository_redirect_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, tmp_path: Path, command: str
+) -> None:
+    """`--git-dir`/`GIT_DIR` make git commit in a repository the cwd does not
+    name; Rule 1 read the cwd's branch (feature/x here) and let a commit onto
+    the other repository's main through (measured on main, #5830 review)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "-c", "init.defaultBranch=main", "init", "-q")
+    (other / "f.py").write_text("x = 1\n")
+    _git(other, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(other=other, repo=repo), repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    # The refusal names the redirect, not only cwd causes, so the session drops it.
+    assert "GIT_DIR" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "bash -c 'export GIT_DIR={other}/.git; git log -1'",
+        "echo $(export GIT_DIR={other}/.git)",
+        "echo `export GIT_DIR={other}/.git`",
+        "/bin/bash -c 'export GIT_DIR={other}/.git'",
+    ],
+)
+def test_a_child_shell_export_does_not_redirect_the_commit(
+    repo: Path, home: Path, tmp_path: Path, child: str
+) -> None:
+    """An assignment in a child shell (`bash -c`, `$(…)`) never reaches the shell
+    that runs the commit, so a reviewed commit after it is judged as usual, not
+    refused as redirected (Codex, #5836 round 1)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _mark(repo, home)
+    command = child.format(other=other) + " && git commit -m wip"
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+# `source`/`.` runs a file's text in the commit's own shell. It counts as a redirect
+# when that text is generated (a substitution in the piece, or an operand under
+# /dev or /proc that an fd, here-string or heredoc feeds), and not when a plain
+# expansion only names the file (Codex, #5836 round 2).
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "source <(echo export GIT_DIR=/x) && git commit -m x",
+        ". <(cat f) && git commit -m x",
+        "source `cmd` && git commit -m x",
+        ". $(cmd) && git commit -m x",
+        "{ source <(cmd); } && git commit -m x",
+        "if true; then source <(cmd); fi && git commit -m x",
+        'source /dev/stdin <<< "export GIT_DIR=/x" && git commit -m x',
+        'exec 3<<<"export GIT_DIR=/x"; source /dev/fd/3 && git commit -m x',
+        "exec 3< <(printf x); source /dev/fd/3 && git commit -m x",
+        "f(){ source <(cmd); }; f && git commit -m x",
+        'eval "$(printf x)" && git commit -m x',
+        # A variable or loop word carries the /dev path or `<(…)` (#5836 round 2 audit).
+        "for f in <(cmd); do source $f; done && git commit -m x",
+        "for f in /dev/stdin; do source $f; done <<< x && git commit -m x",
+        "f=/dev/stdin; source $f <<< x && git commit -m x",
+        "source ${f:-/dev/stdin} <<< x && git commit -m x",
+        'source "/de""v/stdin" <<< x && git commit -m x',
+        "source ../../../dev/stdin <<< x && git commit -m x",
+        "case a in a) source <(cmd);; esac && git commit -m x",
+        "f=/dev; source $f/stdin <<< x && git commit -m x",
+        "printf -v f '%s/stdin' /dev; source $f <<< x && git commit -m x",
+    ],
+)
+def test_sourcing_generated_text_counts_as_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'source "$HOME/genesis/.venv/bin/activate" && git commit -m x',
+        "source ~/genesis/.venv/bin/activate && git commit -m x",
+        'source "${HOME}/x/activate" && git commit -m x',
+        'source "$VIRTUAL_ENV/bin/activate" && git commit -m x',
+        "source $'/abs/activate' && git commit -m x",
+        'source f "$1" && git commit -m x',
+        'source "dir (copy)/activate" && git commit -m x',
+        "source .venv/bin/activate 2>$LOG && git commit -m x",
+        'source .venv/bin/activate && git commit -m "$(printf wip)"',
+        "source .venv/bin/activate; echo $PATH; git commit -m x",
+        # A literal redirect target is not a word, so it does not mark the command.
+        'source "$HOME/genesis/.venv/bin/activate" 2>/dev/null && git commit -m x',
+        'for f in a b; do source "$f"; done && git commit -m x',
+    ],
+)
+def test_sourcing_a_named_file_is_not_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    ("piece", "expected"),
+    [
+        ("source  (cmd) \\", True),
+        ("source $(cmd) \\", True),
+        ("source .venv/bin/activate \\", False),
+    ],
+)
+def test_an_unreadable_source_piece_counts_any_substitution(piece: str, expected: bool) -> None:
+    """A piece ending in a line continuation is unreadable to the parser; there a
+    `source` beside a substitution or a process substitution's `(` counts."""
+    import review_enforcement_commit as gate
+
+    assert shell_parse.analyze_checked(piece)[1] is not None  # the blind branch
+    assert gate._sets_repo_env_for_commit(piece) is expected
+
+
+def test_sourcing_a_named_file_still_cannot_commit_onto_main(repo: Path, home: Path) -> None:
+    """CONTROL: the allowed spelling keeps Rule 1's direct-to-main block."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook('source "$HOME/genesis/.venv/bin/activate" && git commit -m x', repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "Direct commits to main" in res.stderr
+
+
 # ─── Rule 1 on a repository that is not Genesis's (#2500, spec A-2) ──────────
 #
 # `repo_scope` classifies the commit's repository from its remotes and the
