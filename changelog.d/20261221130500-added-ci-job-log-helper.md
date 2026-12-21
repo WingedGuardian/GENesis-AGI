@@ -1,1 +1,1 @@
-Added: `scripts/ci_job_log.py` — fetch a complete CI job log through the jobs-logs API route (the CLI's `--log` silently truncates long logs mid-suite), surfacing the pytest summary and FAILED/ERROR lines and loudly flagging server-side-truncated bodies (#1800).
+- Added: `scripts/ci_job_log.py` — fetch a complete CI job log through the jobs-logs API route (the CLI's `--log` silently truncates long logs mid-suite), surfacing the pytest summary and FAILED/ERROR lines and loudly flagging server-side-truncated bodies (#1800).
