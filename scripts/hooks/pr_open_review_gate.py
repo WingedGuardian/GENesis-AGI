@@ -98,7 +98,13 @@ substitution, ``find -exec``, ``flock``, ``watch``, ``script -c``, ``ssh``, ``gh
 config spellings of a repo beyond the plain ones (``source ./e.sh``, ``GIT_CONFIG_GLOBAL``).
 These need a deliberate spelling, which the threat model excludes. With no stored default
 and more than one remote, any remote naming the public repo puts a create in scope;
-`gh repo set-default` or ``--repo`` settles it. A command the parser cannot read at all (over its length bound, a
+`gh repo set-default` or ``--repo`` settles it. On the host side, the gate reads a hostless
+``owner/repo`` against ``GH_HOST`` only: a login to a single enterprise host in gh's own
+config (which gh would also use) reads as GitHub.com and is gated, a hostless selector naming
+the public repo is gated whatever ``GH_HOST`` says, only the ``GH_HOST`` the hook inherits is
+read (a command that sets or clears it before a hostless create is not), and a remote reached
+through an ssh host alias stays out of scope as unproven. A first-step ``cd`` that is piped or sent to
+the background runs in a subshell and is not caught. A command the parser cannot read at all (over its length bound, a
 subcommand built by expansion, ``eval``) is not judged here: the push guard's blind-spot
 net refuses it, and a test pins that.
 
@@ -1123,7 +1129,12 @@ def _other_scope(slugs: list[str]) -> str:
         raise
     except Exception:  # noqa: BLE001 — an unreadable classifier leaves today's scope
         return "out"
-    found = any(repo_scope.classify_slug(s) == "other" for s in slugs)
+    found = False
+    for slug in slugs:
+        _time_left()  # the alarm is one-shot: never start another config read past it
+        if repo_scope.classify_slug(slug) == "other":
+            found = True
+            break
     # The classifier swallows its own read errors as `unknown`, an alarm that fired
     # during its config read included, so a spent budget is checked here rather
     # than read as "out" (W3: a spent budget is "could not verify").
@@ -1136,6 +1147,12 @@ def _selector_scope(guard, value: str) -> str:
     identity = guard._repo_identity_from_url(value)
     if identity is not None:
         return _other_scope([identity[1]]) if _on_github(identity) else "out"
+    # A hostless `owner/repo` targets GH_HOST when it is set (`gh help environment`),
+    # and a host other than GitHub.com stays out of scope.
+    host = (os.environ.get("GH_HOST") or "").strip().casefold().removesuffix(":443")
+    host = host or "github.com"
+    if not _on_github((host, "")):
+        return "out"
     normalized = guard._normalize_repo(value)
     return _other_scope([normalized]) if normalized else "out"
 
@@ -1692,6 +1709,7 @@ def _judge(
     head = (flags.head or "").rsplit(":", 1)[-1] or "this branch"
     note = ""
     try:
+        _time_left()  # a later create in the same command may start past the budget
         if flags.unknown:  # it may have taken the next word, so nothing read after it holds
             raise _Unverifiable("the command has a word or option this check does not know")
         cwd = guard._effective_cwd(cmd, payload, seg)

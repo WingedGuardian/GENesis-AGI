@@ -127,6 +127,7 @@ def _run(
     }
     env.pop("GENESIS_CC_SESSION", None)
     env.pop("GH_REPO", None)
+    env.pop("GH_HOST", None)
     if dispatched:
         env["GENESIS_CC_SESSION"] = "1"
     env.update(extra_env or {})
@@ -373,6 +374,40 @@ class TestOtherRepositories:
     def test_a_stored_default_on_an_other_repo_is_gated(self, box):
         _git(box.main, "config", "remote.origin.gh-resolved", self.STRANGER)
         assert _run(box).returncode == 2
+
+    def test_a_hostless_repo_on_an_enterprise_host_stays_out_of_scope(self, box):
+        env = {"GH_HOST": "ghe.example.com"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 0
+        env = {"GH_HOST": "ghe.example.com", "GH_REPO": self.STRANGER}
+        assert _run(box, cwd=box.tmp, extra_env=env).returncode == 0
+
+    def test_an_inline_gh_host_does_not_refuse_an_enterprise_checkout(self, box):
+        _git(box.main, "remote", "set-url", "origin", "https://ghe.example.com/corp/app.git")
+        assert _run(box, f"GH_HOST=ghe.example.com {CREATE}", cwd=box.main).returncode == 0
+        cmd = f"GH_HOST=ghe.example.com {CREATE} --repo https://ghe.example.com/corp/app"
+        assert _run(box, cmd, cwd=box.main).returncode == 0
+
+    def test_an_inline_gh_host_does_not_refuse_a_reviewed_public_create(self, box):
+        _agent(box)
+        assert _run(box, f"GH_HOST=github.com {CREATE}").returncode == 0
+        assert _run(box, f"GH_HOST=github.com {CREATE} --repo {PUBLIC}").returncode == 0
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "gh pr create --title t --body-file - <<'EOF'\nSet GH_HOST=ghe.example.com first.\nEOF",
+            'gh pr create --title "t" --body "GH_HOST=x is how to target GHE"',
+        ],
+    )
+    def test_gh_host_text_in_a_body_is_not_an_assignment(self, box, cmd):
+        _agent(box)
+        assert _run(box, cmd).returncode == 0
+
+    def test_a_hostless_repo_with_gh_host_github_is_still_gated(self, box):
+        env = {"GH_HOST": "github.com"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 2
 
     def test_a_companion_repo_stays_out_of_scope(self, box):
         assert _run(box, f"{CREATE} --repo acme/elsewhere", cwd=box.tmp).returncode == 0
@@ -3351,3 +3386,30 @@ def test_an_unimportable_classifier_still_reads_as_out(monkeypatch):
     monkeypatch.delitem(sys.modules, "repo_scope", raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BudgetSpentOnImport(ImportError("x")), *sys.meta_path])
     assert gate._other_scope(["someone/profile"]) == "out"
+
+
+def test_no_classifier_read_starts_after_the_budget_is_spent(monkeypatch):
+    """The alarm fires once; a later config read would have no deadline at all."""
+    gate = _gate()
+    reads = []
+    fake = type(sys)("repo_scope")
+    fake.classify_slug = lambda slug: reads.append(slug) or "unknown"
+    monkeypatch.setitem(sys.modules, "repo_scope", fake)
+    monkeypatch.setattr(gate, "_deadline", time.monotonic() - 1)
+    with pytest.raises(gate._BudgetSpent):
+        gate._other_scope(["a/one", "b/two"])
+    assert reads == []
+
+
+def test_a_create_that_starts_past_the_budget_reads_nothing(monkeypatch):
+    """A later create in one command may start after the budget is spent."""
+    gate = _gate()
+    monkeypatch.setattr(gate, "_deadline", time.monotonic() - 1)
+
+    class Guard:
+        def _effective_cwd(self, *_a, **_k):
+            pytest.fail("a directory was read after the budget was spent")
+
+    seg = type("Seg", (), {"argv": ["gh", "pr", "create"], "raw": "gh pr create"})()
+    needs_yes, _head, why, *_rest = gate._judge(Guard(), [seg], seg, "gh pr create", {}, "o/r")
+    assert needs_yes and "time budget" in why
