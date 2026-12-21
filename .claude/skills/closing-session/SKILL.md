@@ -2296,6 +2296,50 @@ proposed for closing because none could be rebased. A per-guarantee check found
 all eight still delivering something main lacks, and the base PR's own closing
 comment said the stack "need[s] re-specifying"; all eight were sent back.
 
+**An outside contributor's PR** (owner rulings, 2026-12-21). Judge it by how
+well it solves its issue, one PR at a time, never by a rule applied to a batch.
+On work that is still wanted, flawed code is a send-back with a rework spec,
+whatever the round, never a close. Each PR comes out one of three ways:
+1. **It solves the issue the way the maintainers want.** Keep it in review and
+   drive it to merge, even when the issue is labelled `maintainers-only`: that
+   label stops new takers, it is not a verdict on a PR already open.
+2. **It waits on a decision only the owner can make** (an open design choice,
+   whether its approach is wanted). Ask the owner, with the options and what
+   each costs; leave the PR open meanwhile.
+3. **The owner does not want its approach and the work will be built
+   in-house.** Close it only on the owner's own decision: given in the
+   conversation, or in an owner comment no session wrote (every session posts
+   as the owner's account, so no session's comment is that decision; when you
+   cannot tell who wrote one, ask the owner, which is case 2). Quote the
+   decision and its reason in the closing comment. Without it, the PR is case 2.
+   This is an owner-ruled exception to the rule above that a PR closes only
+   when its problem is dead: the owner keeping the work in-house is that
+   decision for this PR.
+
+Three things are never a reason to close an outside PR:
+- **First-timer status.** A `first-timers-only` issue taken by someone who has
+  contributed before: review the PR on its merits and merge it if it holds up,
+  and tell them that later `first-timers-only` issues are for newcomers.
+- **A label alone.** `maintainers-only` from a default or a bulk relabel records
+  no decision about the PR.
+- **A check only a live install can run.** When what remains is acceptance on a
+  running Genesis that the contributor does not have, that run is maintainer
+  work. A contributor's fork code never runs on a maintainer's machine before
+  merge (standing owner rule), so the run comes after merge. Before merging,
+  write that acceptance into the PR body's `E2E:` line so the validating
+  session takes it up (a run that writes live data still needs the owner's
+  yes, per validating-merges). A failed run goes to the owner, and the change
+  is reverted, as the owner ruled, through a maintainer's revert PR;
+  validating-merges never reverts on its own.
+
+Instance (2026-12-13/14): 14 PRs from one contributor were closed (one has
+since been reopened). One was closed only because its issue was reserved for
+first-time contributors, though the closing comment said its tests covered the
+issue well. Several were wanted work with fixable code that should have been
+sent back. A bulk relabel within hours moved most of their issues, and the
+issues of many of the contributor's open PRs, to `maintainers-only` without a
+decision about any of them.
+
 If you believe any other PR should be retired and nobody is picking it up, that
 is a question for the user, not a judgment call for the review station.
 
