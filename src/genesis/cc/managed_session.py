@@ -526,14 +526,16 @@ def _reported(result, capture):
     return tokens, cost
 
 
-async def _run_record(request, result, state, capture, *, read_transcript=True):
+async def _run_record(
+    request, result, state, capture, *, read_transcript=True, spawned=False
+):
     """What the run showed, folded into the result (D7). Returns the session-row
     columns and the metadata keys finalize writes in its one statement.
 
     One rule for every path: a column is written only for a figure Claude Code
-    reported or the transcript measured. A turn whose stream showed nothing never
-    started, so its zeros are true; past that, a missing figure is unknown and is
-    left out (metadata says so), never written as 0.
+    reported or the transcript measured. A turn that was never spawned and showed
+    no stream made no model call, so its zeros are true (spec AM-2); past that, a
+    missing figure is unknown and is left out (metadata says so), never written as 0.
     """
     from genesis.cc.direct_session import _transcript_path_for
     from genesis.cc.turn_capture import (
@@ -545,16 +547,23 @@ async def _run_record(request, result, state, capture, *, read_transcript=True):
 
     columns: dict = {}
     extra: dict = {}
-    started = capture.saw_stream
+    started = capture.saw_stream or spawned
     if capture.saw_init:
-        if not result.cc_session_id:
-            result.cc_session_id = capture.cc_session_id
-        columns["cc_session_id"] = result.cc_session_id
+        # The validated init id wins: only a UUID reaches the row (spec AM-2).
+        result.cc_session_id = capture.cc_session_id
+        columns["cc_session_id"] = capture.cc_session_id
         if capture.model:
             columns["model"] = capture.model
             # What ran, not what was asked for (a no-result exit reports the latter).
             result.model_used = capture.model
         else:
+            extra["model_unverified"] = True
+    else:
+        if is_session_id(result.cc_session_id):
+            columns["cc_session_id"] = result.cc_session_id
+        else:
+            result.cc_session_id = ""
+        if started:
             extra["model_unverified"] = True
     tokens, cost = _reported(result, capture)
     if tokens is None and not started:
@@ -573,10 +582,16 @@ async def _run_record(request, result, state, capture, *, read_transcript=True):
             extra["transcript_usage"] = {**totals, "lower_bound": True}
             tokens = (totals["input_tokens"], totals["output_tokens"])
         else:
-            if not request.contained_peer:
+            if path:
                 logger.warning(
                     "Transcript for %s unreadable; token columns left, stream lower "
                     "bound recorded",
+                    result.session_id[:8],
+                )
+            elif not request.contained_peer:
+                logger.info(
+                    "No init recorded for %s; token columns left, stream lower bound "
+                    "recorded",
                     result.session_id[:8],
                 )
             extra["stream_usage"] = {**capture.usage_totals(), "lower_bound": True}
@@ -594,10 +609,24 @@ async def _run_record(request, result, state, capture, *, read_transcript=True):
     return columns, extra
 
 
+async def _spawned(runner, session_id) -> bool:
+    """Whether the turn's child was spawned (the spawn record). Unknown counts as
+    spawned, so a failed read never turns an unknown figure into a known zero."""
+    if session_id in getattr(runner, "_spawned_sessions", ()):
+        return True
+    try:
+        row = await cc_sessions.get_by_id(runner._session_manager.db, session_id)
+    except Exception:  # noqa: BLE001
+        logger.debug("Spawn record unreadable for %s", session_id[:8], exc_info=True)
+        return True
+    return bool(metadata(row).get("execution_started")) if row else False
+
+
 async def _finalize(runner, request, result, state, capture):
+    spawned = await _spawned(runner, result.session_id)
     try:
         await _settle_init_write(capture)
-        columns, record = await _run_record(request, result, state, capture)
+        columns, record = await _run_record(request, result, state, capture, spawned=spawned)
     except Exception as exc:  # noqa: BLE001 - the receipt must commit whatever this hits
         logger.warning(
             "Run record unavailable for %s; finalizing with the result's own figures "
@@ -608,10 +637,12 @@ async def _finalize(runner, request, result, state, capture):
         # The same rule without the file read; nothing invented if even that fails.
         try:
             columns, record = await _run_record(
-                request, result, state, capture, read_transcript=False
+                request, result, state, capture, read_transcript=False, spawned=spawned
             )
         except Exception:  # noqa: BLE001
-            columns, record = {}, {"cost_unknown": True}
+            logger.debug("Run record fallback failed for %s", result.session_id[:8], exc_info=True)
+            result.cc_session_id = ""
+            columns, record = {}, {"cost_unknown": True, "model_unverified": True}
     path = Path.home() / ".genesis" / "output" / f"bg-session-{result.session_id}.md"
     committed = False
     try:
@@ -619,20 +650,13 @@ async def _finalize(runner, request, result, state, capture):
         committed = True
     except Exception:
         state, result.success, result.error = "failed", False, "result_unavailable"
-    launched = None
+    # Read before _store_result rewrites the metadata: only a run whose child
+    # launched can have stopped with part of its stream unread. execution_started is
+    # written when the child spawns and no later state change clears it, so a cancel
+    # or deadline cannot hide a launch; an unreadable record counts as launched.
+    launched = spawned
     while True:
         try:
-            if launched is None:
-                # Read before _store_result rewrites the metadata: only a run whose
-                # child launched can have stopped with part of its stream unread.
-                row = await cc_sessions.get_by_id(runner._session_manager.db, result.session_id)
-                meta = metadata(row) if row else {}
-                # execution_started is written when the child process spawns, after
-                # its slot and provider were admitted (managed_fallback), and no later
-                # state change clears it, so a cancel or deadline cannot hide a launch.
-                launched = result.session_id in getattr(
-                    runner, "_spawned_sessions", ()
-                ) or bool(meta.get("execution_started"))
             await runner._store_result(
                 result.session_id,
                 request,

@@ -156,7 +156,10 @@ contained turn runs without a transcript and records the id only. Finalization
 waits up to 5 seconds for that write; past it, it cancels the write and records
 the same values itself. Finalization writes the metadata and the session-row
 columns in one statement: the session id, the model the `init` event reported
-(`model_unverified: true` in metadata when it reported none) and the token totals.
+(`model_unverified: true` in metadata when it reported none, or when no `init` was
+recorded) and the token totals. Only a session id in UUID form reaches the row; the
+validated `init` id wins over the run's own. Metadata `model_used` takes the same
+model as the column.
 
 **Tokens.** When Claude Code's result event arrives, the token columns take the
 input and output tokens of its `modelUsage`, summed over every model: that covers
@@ -183,6 +186,10 @@ the stream's sums go to metadata `stream_usage` with `lower_bound: true`, becaus
 a streamed line carries the usage from before its message finished and
 under-counts output tokens. A same-owner turn whose transcript cannot be read is
 recorded the same way, with a warning in the server log.
+
+A turn that was never spawned (no spawn record) and showed no stream made no
+model call: it records zero tokens and cost 0.0 as known figures. A spawned turn
+whose stream showed nothing is treated like any other started run.
 
 **Cost.** The cost column is written only when Claude Code reported a cost. A run
 cut off before its result event, or a result that carried no cost, gets

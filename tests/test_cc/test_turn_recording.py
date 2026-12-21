@@ -563,7 +563,7 @@ def test_an_init_id_that_is_not_a_uuid_is_not_recorded():
 
 
 def test_a_helpers_last_message_takes_its_tool_result_usage(tmp_path):
-    """AM-11: a helper's file keeps its last message's early snapshot; the main
+    """D7.5: a helper's file keeps its last message's early snapshot; the main
     transcript's Agent tool result carries the final usage and replaces it. A
     helper with no tool result yet keeps its file's figure (a lower bound)."""
     from genesis.cc.turn_capture import transcript_usage
@@ -595,7 +595,7 @@ def test_a_helpers_last_message_takes_its_tool_result_usage(tmp_path):
 
 
 async def test_a_result_event_without_cost_leaves_the_cost_unknown(native_file):
-    """AM-11: a cancel after a result event that reported tokens but no cost
+    """D7.4: a cancel after a result event that reported tokens but no cost
     records the tokens and marks the cost unknown, never 0.0."""
     runner, db, invoker = native_file
     result_event = StreamEvent.from_raw(
@@ -620,7 +620,7 @@ async def test_a_result_event_without_cost_leaves_the_cost_unknown(native_file):
 
 
 async def test_an_unreadable_transcript_is_logged(native_file, caplog):
-    """AM-11: a same-owner turn whose transcript cannot be read falls back to the
+    """D7.5: a same-owner turn whose transcript cannot be read falls back to the
     stream lower bound and says so."""
     runner, db, invoker = native_file
 
@@ -958,3 +958,72 @@ async def test_a_run_that_never_started_writes_only_checked_zeros(native_file):
     row, meta = await _row(db, sid)
     assert (row["cost_usd"], row["input_tokens"], row["output_tokens"]) == (0.0, 0, 0)
     assert "cost_unknown" not in meta
+
+
+async def test_a_spawned_turn_with_no_stream_is_unknown_not_zero(native_file):
+    """Spec AM-2: a child that was spawned but showed no events may have made a
+    model call, so its figures are unknown, not a known zero."""
+    runner, db, invoker = native_file
+
+    async def run(invocation, on_event=None):
+        runner._spawned_sessions.add(sid)
+        await asyncio.Event().wait()
+
+    invoker.run_streaming.side_effect = run
+    req = request(timeout_s=2)
+    sid = await prepare(db, req)
+    await cc_sessions.set_turn_totals(db, sid, cost_usd=0.75, input_tokens=3, output_tokens=4)
+    await runner.adopt(sid, req)
+    await _settled(runner, sid)
+    row, meta = await _row(db, sid)
+    assert (row["cost_usd"], row["input_tokens"], row["output_tokens"]) == (0.75, 3, 4)
+    assert meta["cost_unknown"] is True
+    assert meta["model_unverified"] is True
+
+
+async def test_a_run_id_that_is_not_a_uuid_never_reaches_the_row(native_file):
+    """Spec AM-2: with no recorded init, the run's own session id is kept only in
+    UUID form; nothing builds a transcript path from anything else."""
+    runner, db, invoker = native_file
+
+    async def run(invocation, on_event=None):
+        await on_event(init(session="../../x"))
+        return output(session_id="../../x", cost_usd=0.1, input_tokens=2, output_tokens=3)
+
+    invoker.run_streaming.side_effect = run
+    req = request()
+    sid = await prepare(db, req)
+    await runner.adopt(sid, req)
+    await _settled(runner, sid)
+    row, meta = await _row(db, sid)
+    assert not row["cc_session_id"]
+    assert not meta.get("cc_session_id") and not meta.get("transcript_path")
+    assert meta["model_unverified"] is True
+
+
+def test_a_linked_helper_directory_is_not_followed(tmp_path):
+    from genesis.cc.turn_capture import transcript_usage
+
+    main = tmp_path / f"{CC_ID}.jsonl"
+    _write_transcript(main, [_msg("m1", 1, 2)])
+    elsewhere = tmp_path / "elsewhere"
+    _write_transcript(elsewhere / "agent-x.jsonl", [_msg("x1", 100, 100)])
+    (tmp_path / CC_ID).mkdir()
+    (tmp_path / CC_ID / "subagents").symlink_to(elsewhere)
+    assert transcript_usage(main)["output_tokens"] == 2
+
+
+async def test_a_uuid_run_id_without_init_reaches_column_and_metadata(native_file):
+    """Spec AM-2(b): with no captured init, a UUID id from the run itself is
+    recorded on the column and in metadata alike."""
+    runner, db, invoker = native_file
+    invoker.run_streaming.side_effect = None
+    invoker.run_streaming.return_value = output(
+        session_id=CC_ID, cost_usd=0.1, input_tokens=2, output_tokens=3
+    )
+    req = request()
+    sid = await prepare(db, req)
+    await runner.adopt(sid, req)
+    await _settled(runner, sid)
+    row, meta = await _row(db, sid)
+    assert row["cc_session_id"] == CC_ID == meta["cc_session_id"]

@@ -208,7 +208,7 @@ def transcript_usage(path: Path) -> dict[str, int] | None:
 
     A helper's own file keeps its LAST message's early usage snapshot; the final
     usage is on the Agent tool result in the main transcript, so it replaces that
-    message's (AM-11). MEASURED 2026-12-21 on CC 2.1.299, 3 of 3 runs with helpers:
+    message's (D7.5). MEASURED 2026-12-21 on CC 2.1.299, 5 of 5 runs with helpers:
     equal to Claude Code's own totals on all four counts (the helper files alone
     gave 67-86% of the output tokens). A helper with no tool result yet (still
     running at the cut-off, or started in the background) keeps its file's figure,
@@ -217,7 +217,11 @@ def transcript_usage(path: Path) -> dict[str, int] | None:
     files are read (a link or a pipe is skipped), and totals past the count bound
     make the result None.
     """
-    files = [path, *sorted((path.parent / path.stem / "subagents").glob("*.jsonl"))]
+    session_dir = path.parent / path.stem
+    helpers = session_dir / "subagents"
+    # A linked directory is not followed (O_NOFOLLOW guards only the file itself).
+    linked = session_dir.is_symlink() or helpers.is_symlink()
+    files = [path, *([] if linked else sorted(helpers.glob("*.jsonl")))]
     by_message: dict[str, dict] = {}
     finals: dict[str, dict] = {}
     for index, file in enumerate(files):
