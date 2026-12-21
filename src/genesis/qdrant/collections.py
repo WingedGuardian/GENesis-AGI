@@ -26,13 +26,16 @@ COLLECTIONS = ["episodic_memory", "knowledge_base"]
 _PROTECTED_COLLECTIONS = frozenset(COLLECTIONS)
 
 
-def get_client(url: str | None = None) -> QdrantClient:
-    """Return a Qdrant client instance."""
+def get_client(url: str | None = None, *, timeout: int | None = None) -> QdrantClient:
+    """Return a Qdrant client instance. ``timeout`` (seconds) overrides the
+    client library's default request timeout when given."""
     if url is None:
         from genesis.env import qdrant_url
 
         url = qdrant_url()
-    return QdrantClient(url=url)
+    if timeout is None:
+        return QdrantClient(url=url)
+    return QdrantClient(url=url, timeout=timeout)
 
 
 # Payload fields used in search filters. Without payload indexes,

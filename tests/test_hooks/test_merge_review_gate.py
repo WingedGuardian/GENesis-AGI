@@ -988,7 +988,7 @@ class TestCheckPrReviewFindings:
             )
             should_block, msg = guard_module._check_pr_review_findings("100")
         assert should_block
-        assert "review-override" in msg
+        assert "findings override" in msg
 
     def test_p1_finding_blocks_merge(self, guard_module):
         """Review with [P1] marker blocks merge."""
@@ -4687,7 +4687,7 @@ class TestReportRendersGateDetail:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(
@@ -4836,7 +4836,10 @@ class TestReportRendersGateDetail:
         # `_check_mergeable` returns a bare status string with no message to render;
         # it is the only gate legitimately exempt. Anything else added to this set
         # needs its justification written beside it.
-        no_detail_gates = {"_check_mergeable"}
+        # `_check_delivery_read` returns ONE line by construction (line breaks are
+        # stripped so a gh error cannot print a forged `merge-with` line of its own),
+        # and the report prints that line plus the owner-decision line itself.
+        no_detail_gates = {"_check_mergeable", "_check_delivery_read"}
 
         body = ast.parse(
             textwrap.dedent(inspect.getsource(guard_module.check_pr_report))
@@ -5191,9 +5194,11 @@ class TestReportRendersGateDetail:
 class TestGateDetailSelectsRatherThanAmputates:
     """The line cap bounds a hostile message; it must not eat the recovery line.
 
-    Every gate puts its remedy LAST — "Or append '# scheduled-review-override' to
-    merge without the missing review(s)" — so a plain head-slice tells the
-    operator they are blocked and not how to proceed. That is the failure mode
+    Every gate puts its remedy LAST — today an owner's decision on a line of its
+    own, such as "To merge without the missing review(s): get the owner's
+    scheduled-review override (closing-session skill)." — so a plain head-slice
+    tells the operator they are blocked and not how to proceed. The remedies in
+    these tests are SYNTHETIC bounding inputs, not current gate wording. That is the failure mode
     of truncation generally: it is the ABSENCE of a decision about what matters
     (Codex P2, PR #1638).
     """
@@ -5204,7 +5209,7 @@ class TestGateDetailSelectsRatherThanAmputates:
         cap = guard_module._GATE_TEXT_MAX_LINES
         tail = guard_module._GATE_TEXT_TAIL_LINES
         body = [f"detail row {i}" for i in range(cap * 3)]
-        remedy = "Or append '# scheduled-review-override' to merge."
+        remedy = "To merge anyway: get the owner's override (synthetic remedy line)."
         msg = "\n".join(["summary:", *body, remedy])
 
         out = guard_module._sanitize_gate_text(msg)
@@ -5228,7 +5233,7 @@ class TestGateDetailSelectsRatherThanAmputates:
     def test_a_short_message_is_untouched(self, guard_module):
         """CONTROL: the selection path must not disturb the ordinary case, which
         is every message the gate actually emits."""
-        msg = "summary:\n  [P1] a finding\nOr append '# review-override'."
+        msg = "summary:\n  [P1] a finding\nTo accept it: get the owner's override (synthetic)."
         assert guard_module._sanitize_gate_text(msg) == msg
 
     def test_the_omission_count_is_honest(self, guard_module):
@@ -5251,12 +5256,13 @@ class TestGateDetailSelectsRatherThanAmputates:
         LAST clause in it. A head-only character slice therefore reproduces exactly
         the defect this class exists to prevent, one dimension down, and it did:
         MEASURED, the real message arrived cut mid-word at "…to merge without a",
-        losing the '# stale-review-override' route with nothing to say a cut had
-        happened.
+        losing the override route with nothing to say a cut had happened. (That
+        route now sits on a line of its own; the remedy below is a synthetic
+        bounding input, not current gate wording.)
         """
         import re as _re
 
-        remedy = "or append '# stale-review-override' to merge without a current review."
+        remedy = "synthetic remedy: get the owner's override to merge without a current review."
         msg = "summary line\n  " + ("PADDING word. " * 60) + remedy
         out = guard_module._sanitize_gate_text(msg)
         line = out.split("\n")[1]
@@ -5732,7 +5738,7 @@ class TestPerLaneThreshold:
 
         monkeypatch.setattr(guard_module, "_pr_changed_files_uncached", _fake)
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda *a, **k: "b" * 40)
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda *a, **k: "b" * 40)
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda *a, **k: ("b" * 40, None))
 
         # The pin-receipt gate's read, before any head is known.
         assert guard_module._pr_changed_files("100") == ["src/old.py"]
@@ -6392,7 +6398,7 @@ class TestUncountedFindingsReachTheRow:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(

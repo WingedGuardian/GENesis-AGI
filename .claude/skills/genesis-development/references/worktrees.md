@@ -109,8 +109,9 @@ over.
   same command opens its PR: exactly `git push -u origin HEAD && gh pr create
   --title "..." --body-file <file>` (ready, never `--draft`; title AND body, or
   one `--fill` flag; literal values), from the branch's own checkout. Other
-  push spellings keep their ask; the guarantee that no branch stays public
-  unchecked is the server-side leak scan on branch pushes, not this hook. A
+  push spellings keep their ask; what checks a public branch is the server-side
+  leak scan on branch pushes, not this hook (it runs only on a branch carrying
+  its workflow, and catches accidental leaks rather than being a boundary). A
   branch that is not ready for a PR stays committed locally, unpushed. Full
   rule and what it does not model: the build-session SKILL, "A FIRST
   push of the CURRENT branch".

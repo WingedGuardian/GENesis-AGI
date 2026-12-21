@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from genesis.board import config as board_config
+from genesis.issue_invitations import invitation_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +415,11 @@ async def propose(
             "status": "error",
             "reason": "the draft contains a board marker (<!-- genesis-board:... -->); remove it",
         }
+    # An invitation only beside kind:defect/docs; never design-decided (owner rulings
+    # 2026-12-12/13). Refused at propose, so an approved hold never strands on it.
+    refusal = invitation_refusal(label_list)
+    if refusal:
+        return {"status": "error", "reason": refusal}
 
     resolved, error = await _resolve_source(db, source)
     if error:

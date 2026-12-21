@@ -9,6 +9,10 @@ Versioning follows Genesis release stages (v3.0a → v3.0b → v3.1 → v4.0a…
 
 ## [Unreleased]
 
+### Changed
+
+- Move the Genesis Codex validator qualification reference to Codex CLI 0.177.4. The native suites and contained CI image use the verified Linux x64 release. Existing validator homes that match the current profile can be reused.
+
 ## [v3.0b21] - 2026-12-06
 
 ### Added

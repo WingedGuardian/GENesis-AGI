@@ -16,6 +16,7 @@ import contextlib
 import itertools
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -534,6 +535,70 @@ def test_notice_lines(env):
     assert codebase_mcp.notice(_collect().facts) == ""
     env(registered=False)
     assert codebase_mcp.notice(_collect().facts) == ""
+
+
+@pytest.mark.parametrize("journal_exit", [0, 1, 2])
+def test_setup_notice_reports_only_an_observed_runner_namespace_failure(monkeypatch, capsys, journal_exit):
+    invocation_id = "1234567890abcdef1234567890abcdef"
+    answers = iter([
+        subprocess.CompletedProcess([], 0, stdout=f"LoadState=loaded\nProtectSystem=strict\nInvocationID={invocation_id}\n"),
+        subprocess.CompletedProcess([], journal_exit),
+    ])
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return next(answers)
+
+    monkeypatch.setattr(codebase_mcp, "read_facts", lambda *args: {"registered": False})
+    monkeypatch.setattr(codebase_mcp.subprocess, "run", run)
+    assert codebase_mcp.main(["--repo", "/fixture"]) == 0
+    assert calls[0][0][:4] == ["/usr/bin/systemctl", "--user", "show", "genesis-code-intel.service"]
+    journal, limits = calls[1]
+    assert "_SYSTEMD_INVOCATION_ID=" + invocation_id in journal
+    assert "--user-unit=genesis-code-intel.service" in journal
+    assert "CODE_FUNC=exec_invoke" in journal and "--boot" in journal
+    pattern = next(argument.removeprefix("--grep=") for argument in journal if argument.startswith("--grep="))
+    failure = "Failed to set up user namespacing for unprivileged user, ignoring: Permission denied"
+    assert re.search(pattern, "genesis-code-intel.service: " + failure)
+    assert not re.search(pattern, "other-runner.service: " + failure)
+    assert limits["stdout"] == subprocess.DEVNULL and limits["timeout"] <= 5
+    if journal_exit == 0:
+        assert "filesystem sandbox may be ineffective" in capsys.readouterr().out
+    else:
+        assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected"),
+    [
+        ("LoadState=not-found\nProtectSystem=strict\nInvocationID=" + "1" * 32, ""),
+        ("LoadState=loaded\nProtectSystem=no\nInvocationID=" + "1" * 32, ""),
+        ("LoadState=loaded\nProtectSystem=strict\nInvocationID=" + "0" * 32, "unverified"),
+        ("LoadState=loaded\nProtectSystem=strict\nInvocationID=malformed", "unverified"),
+        ("LoadState=loaded\nProtectSystem=strict\nInvocationID=", "unverified"),
+    ],
+)
+def test_sandbox_notice_skips_journal_without_strict_unit_invocation(monkeypatch, properties, expected):
+    def show(argv, **kwargs):
+        assert argv[0] == "/usr/bin/systemctl"
+        return subprocess.CompletedProcess(argv, 0, stdout=properties)
+
+    monkeypatch.setattr(codebase_mcp.subprocess, "run", show)
+    notice = codebase_mcp.runner_sandbox_notice()
+    assert notice == (f"Indexing runner: filesystem sandbox {expected} (no usable invocation ID)" if expected else "")
+
+
+def test_setup_notice_keeps_setup_error_and_sandbox_advisory(monkeypatch, capsys):
+    def unavailable(*args):
+        raise codebase_mcp.Unanswerable("fixture unavailable")
+
+    monkeypatch.setattr(codebase_mcp, "read_facts", unavailable)
+    monkeypatch.setattr(codebase_mcp, "runner_sandbox_notice", lambda: "Indexing runner: sandbox advisory")
+    assert codebase_mcp.main(["--repo", "/fixture"]) == 0
+    setup, runner = capsys.readouterr().out.splitlines()
+    assert "setup state could not be checked (fixture unavailable)" in setup
+    assert runner == "Indexing runner: sandbox advisory"
 
 
 def test_collector_is_registered():

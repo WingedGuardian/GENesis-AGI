@@ -25,6 +25,9 @@ Genesis itself, or using Genesis for something else?"
 This is the shared core. Each session type has its own skill: load it with the
 Skill tool, or Read its file if this text reached you by injection.
 
+For ordinary Codex sessions, load `genesis-external-client` for the supported
+workflow and approval handoff. The same assignment rules apply.
+
 - **spec**, shaping a change before anyone plans it: `spec-session`
   (`.claude/skills/spec-session/SKILL.md`).
 - **build**, one item from Ready to its open PR, including rework from a
@@ -59,14 +62,14 @@ default.
   repo to fix a finding on an existing PR is covered by that PR's own contract:
   its fix is checked against that PR's spec and plan, and it is not a new build.
 - A session writes its type as the first word of its mission line (`Spec:`,
-  `Build:`, `Closing:`, `Validating:`). After a compaction its type is that
-  word, and it loads that type's skill; it runs this router again only when its
-  mission line names no type. A session that has already edited the repo under
-  an earlier type keeps it, and writes it as the first word of its mission line. A session has
-  one type at a time, and changes type only on the owner's word or by stating a
+  `Build:`, `Closing:`, `Validating:`). A Codex session without a registered
+  mission line records the type in its work handoff. After compaction, recover
+  the recorded type and load its skill. Run this router again only when
+  there is no recorded type. A session that has already edited the repo under
+  an earlier type keeps and records that type. A session has one type at a time
+  and changes type only on the owner's word or by stating a
   skip-list entry. An owner who keeps one
-  session for both spec and build changes its type, and its mission line, when
-  the build starts.
+  session for both spec and build updates its recorded type when the build starts.
 
 **A subagent** follows its prompt and loads a type skill only when the prompt
 says so. **A dispatched session** (no owner attending: Genesis launched it with
@@ -91,6 +94,36 @@ items by line.
 Build and closing sessions Read
 `.claude/skills/genesis-development/references/commit-path.md` before their
 first commit.
+
+## Rules at every step
+
+These hold at every step of the work, not only while their section is in view. After a compaction this list may be all that is left of this skill. Each line quotes its rule word for word from the section it names, which stays authoritative; a CI test keeps the quotes in sync.
+
+- "**Private-data scan before every push (public repo).** Grep the ENTIRE diff (`git diff origin/main...HEAD`) for private/identifying data — real names, company/product names, emails, IPs, private career/project specifics, verbatim user messages. Check ALL surfaces, not just prose: **source comments, docstrings, and test fixtures/data** are the easy misses." (see "Private data never reaches")
+- "If a value may carry a credential, token, or personal data, the unbounded default does NOT apply — for UNAUTHORIZED egress and for storage you cannot vouch for: there, fail closed, omit wholesale with a marker as the "omit explicitly" rule (build-session, "Select, don't amputate") says, and keep only non-sensitive metadata." (see "Size defaults are never")
+- "Destination governs DISCLOSURE: what may cross a trust boundary is decided by where it lands, whoever wrote it — a user-authored secret bound for an external channel still gets scanned — and quarantined when a SUPPORTED pattern matches. Say that precisely, because the scanner is a high-confidence pattern gate by its own declaration, not a general secret filter: content carrying a secret outside its pattern set passes as safe, so nothing downstream may lean on that gate as proof of cleanliness (`security/output_scanner.py`; verified 2026-09-05)." (see "Size defaults are never")
+- "Authorship is a RISK INPUT to sanitization, and the treatment itself is chosen by the CONSUMING SINK: the same stranger-authored email fields are HTML-escaped and truncated where the sink renders raw HTML (`outreach/engagement.py` `_sanitize_ping_field`, whose docstring names both the threat and the destination; verified 2026-09-04) and stored UNESCAPED where the sink is a parameterised database column (`db/crud/email_threads.py` `record_reply`; verified 2026-09-04)." (see "Size defaults are never")
+- "**When something you told the owner turns out false after they decided on it, stop, state the corrected fact, and ask that decision again before going on.**" (see "A premise behind an owner's decision")
+- "**Ask in the same turn you learn it**, through `AskUserQuestion`, before any further work that depends on the decision. Do not finish the step first and report the correction afterwards: the owner decided on the old fact, so work built since then has no decision behind it. (In a build, when a failed step showed the wrong premise, the investigator runs first: build-session, "Classing a departure".) A session with no owner present (a dispatched session, or a client without that tool) stops the dependent work and puts the question, with the corrected fact, in its returned output or on the PR, scrubbed like any public text." (see "A premise behind an owner's decision")
+- "**If your reason for picking a command, a flag, a value or a procedure is a claim about how something OUTSIDE this repo behaves — git, the shell, the harness, a provider API — then "which of these is right?" is an experiment you have not run, not a judgement you are entitled to make.** Run it first. Ship what the run says." (see "Measure, Do Not Choose")
+- "**And where you cannot measure, READ THE AUTHORITATIVE SOURCE — never your own recollection of it.** Measurement is the top of the ladder; this is the rung below, and the one most often skipped because recall feels like knowledge. For any claim about how something OUTSIDE this repo behaves — a flag's semantics, an exit code's meaning, an API's contract, a shell builtin's edge case — the order is MEASURE > the authoritative document (the vendor's own reference, the man page, the spec) > everything else." (see "Measure, Do Not Choose")
+- "**What an external system DOES with a value is the whole path the value travels, not the file you opened.**" (see "Measure, Do Not Choose")
+- "Before such a claim goes into a premise, an amendment, a code comment or a review reply, trace the value through every stage from where it enters the system to where it takes effect, in both directions from the stage you read, and cite each stage." (see "Measure, Do Not Choose")
+- "Every FINALIZED plan gets exactly ONE `genesis-architect` review — premise check, scope drift, architecture — before it is presented for approval. The agent's Step 0.5/0.6 take the plan file as input; hand it the path. Revisions made in answer to that review do not re-trigger it; the one exception is a part whose design the plan deferred (below), which gets its own review once that design is written." (see "Architecture Review")
+- "Before coding that part, write its design, and give the part its own architect review." (see "Architecture Review")
+- "Your confidence is based on what you know; checking callers reveals what you don't. Serena `find_referencing_symbols` is live — run it." (see "Anti-Rationalization")
+- "Records not created in-session are lost. File/reuse the public issue now while context is fresh; use a private task only for CLAUDE.md's concrete unavoidable disclosure harm. Verify the receipt." (see "Anti-Rationalization")
+- "A separate PR never means a separate session. In-scope work waits only on one of the three grounds in CLAUDE.md "Where deferred work goes" (blocked on an unmet precondition, gated on time or data, big enough to derail the session) or the user's direction (#1721)." (see "Anti-Rationalization")
+- "The budget decides, not you: a head that drew findings is a round whatever its class. Read the count from `review_budget.py`, and commit the round's reflection before its fixes. (Internal same-model reviews are never rounds.)" (see "Anti-Rationalization")
+- "The round and fix-attempt caps CONSUME standing approval. Going past the lane's terminal round (or fix #4) on an old instruction is a violation, not obedience." (see "Anti-Rationalization")
+- "**A different model is the real correctness gate; Codex is the default.** A Claude reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth gate while the cross-model review remains due." (see "The review chain")
+- "**Unavailable is established by ASKING**: comment `@codex review`, wait, and read the reply." (see "The review chain")
+- "Do not merge on a same-model-only review." (see "The review chain")
+- "**The Bash TOOL's own timeout is separate from the Timeout Policy (build-session) — default 120000ms, HARD CEILING 600000ms (10 min).** An inner `timeout N …` INSIDE the command does NOT extend it: the tool wrapper SIGTERMs the whole call at its own `timeout` param (default 120000ms → exit 143)." (see "The Bash tool's own timeout")
+- "Deploys are the exception: detach them, never `run_in_background` (`.claude/skills/validating-merges/SKILL.md`, "Deploys: detach `update.sh` from the session")." (see "The Bash tool's own timeout")
+- "Concurrent session safety exists because "quick" commits have destroyed work before. Always worktree." (see "Anti-Rationalization")
+- "**Finish the work and clear blockers to entering review BEFORE opening a PR.**" (see "PR readiness and mode")
+- "**A session opens every PR in regular, non-draft mode.** Never create a PR with `--draft`. The exception is the runtime's own automated openers, which open drafts by design: the executor's build lane (`autonomy/executor/pr_open.py`) and the contribution opener (`contribution/pr_opener.py`)." (see "PR readiness and mode")
 
 ## On-Load Mindset
 
@@ -411,9 +444,15 @@ never receive the value.
 
 ### Code Intelligence
 
-CLAUDE.md "Code Intelligence" picks the tool by the question. The decision
-matrix and freshness model: `.claude/docs/code-intelligence.md`; syntax, the
-`CodeRelation` edge model and Cypher examples: `.claude/docs/code-intelligence-guide.md`.
+At first exploration use the route in CLAUDE.md “Code Intelligence”.
+For a Python caller check, discover a deferred tool with
+`ToolSearch select:mcp__serena__find_referencing_symbols` and call it with
+the definition file and name. Give a development subagent the target
+checkout and question. A client started on main can still serve main
+while editing a linked tree. Verify branch-sensitive results locally and
+use local search immediately if the tool is unavailable or slow.
+See `.claude/docs/code-intelligence.md` for the decision matrix and
+`.claude/docs/code-intelligence-guide.md` for graph syntax.
 
 ### Anti-Rationalization
 
@@ -439,8 +478,10 @@ thinking any of these, STOP — you are rationalizing a shortcut.
 ### The review chain: a different model is the gate
 
 - **A different model is the real correctness gate; Codex is the default.** A Claude
-  reviewer shares this model's blind spots, so it clears the LOCAL depth gate but is not
-  the cross-model gate. When the GitHub Codex reviewer is unavailable AND the install
+  reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth
+  gate while the cross-model review remains due. On a Codex-authored change,
+  verify reviewer-model independence separately from the required GitHub review.
+  When the GitHub Codex reviewer is unavailable AND the install
   has an approved alternative external reviewer — a DIFFERENT model, with explicit
   per-use user approval every time — run it non-interactively over the diff with an
   adversarial mandate. Which reviewer that is (if any) is install-local and belongs in
@@ -470,6 +511,18 @@ thinking any of these, STOP — you are rationalizing a shortcut.
   **Verify it saw a diff at all**: a clean verdict that does not demonstrate WHAT it
   reviewed is void, and a false clean from the cross-model gate is worse than no review.
   Do not merge on a same-model-only review.
+- **A named model is not a route.** "Use model X" names a model, not a vendor,
+  transport or API. Resolve the name to the route this install has sanctioned for the
+  PURPOSE at hand: `config/model_routing.yaml` (with its install overlay
+  `config/model_routing.local.yaml`, `docs/architecture/CONFIG_SOURCES.md`) maps call
+  sites to providers, while `config/model_profiles.yaml` only describes models and where
+  they are available, not what this install has sanctioned. An install may keep further
+  routes (a reviewer, for example) in local config the public repo does not ship, so
+  "not in the repo" never means "does not exist". A provider registered for one purpose
+  (triage, say) is not thereby a route for another (review). If no sanctioned route is
+  found, stop and ask; never supply the transport yourself. Your training data answers
+  with the best-known vendor for that model, not the one this install uses, and a key
+  that happens to exist in `secrets.env` is not permission to call that service.
 
 ### Private data never reaches the public repo
 

@@ -388,6 +388,13 @@ def chunk_messages(
     return chunks
 
 
+#: A message longer than ``EXTRACT_MAX_CHARS`` reaches the extractor cut to its
+#: first ``EXTRACT_KEEP_CHARS`` characters (``format_chunk_for_extraction``); a
+#: reader that must see only what the extractor saw applies the same cut.
+EXTRACT_MAX_CHARS = 2000
+EXTRACT_KEEP_CHARS = 1800
+
+
 def format_chunk_for_extraction(messages: list[ConversationMessage]) -> str:
     """Format a chunk of messages as text suitable for LLM extraction.
 
@@ -404,8 +411,8 @@ def format_chunk_for_extraction(messages: list[ConversationMessage]) -> str:
 
         # Truncate very long messages to keep extraction focused
         text = msg.text
-        if len(text) > 2000:
-            text = text[:1800] + "\n[... truncated ...]"
+        if len(text) > EXTRACT_MAX_CHARS:
+            text = text[:EXTRACT_KEEP_CHARS] + "\n[... truncated ...]"
 
         parts.append(f"{role_label}{timestamp}{tools_note}:\n{text}")
 

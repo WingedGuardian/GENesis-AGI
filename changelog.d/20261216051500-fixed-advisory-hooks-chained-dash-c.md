@@ -1,0 +1,1 @@
+- The pre-push privacy review and the repo-routing guard now follow git when a command passes more than one `git -C`: a relative one joins the directory the previous one chose. They used to read it against the shell's directory, which could check a different repository or none, so a private-data warning or a wrong-repository block could be silently skipped.

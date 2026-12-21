@@ -1,0 +1,1 @@
+- Foreground Claude sessions can opt into task-specific code lookup suggestions, Python call-site hints and local usage counters with `--settings .claude/code-intelligence-pilot.json`.

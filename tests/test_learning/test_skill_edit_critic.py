@@ -72,7 +72,7 @@ async def test_clean_verdict():
     assert critic["verdict"] == "clean"
     assert critic["score"] == 0.9
     assert critic["pathologies"] == []
-    assert critic["rubric_version"] == "1.0.0"
+    assert critic["rubric_version"] == sec._RUBRIC_VERSION
 
 
 async def test_flagged_verdict_parses_pathologies():
@@ -271,7 +271,7 @@ async def test_wiring_flagged_verdict_logs_and_still_stages(db, tmp_path, monkey
             "score": 0.1,
             "pathologies": ["constraint_stripping"],
             "change_size": "minor",
-            "rubric_version": "1.0.0",
+            "rubric_version": "1.1.0",
         }
 
     monkeypatch.setattr(sec, "run_critic", fake_run_critic)
@@ -299,7 +299,7 @@ async def test_wiring_clean_verdict_logged_low_priority(db, tmp_path, monkeypatc
     applicator, skill_md, proposal, restore = _minor_applicator_setup(tmp_path)
 
     async def fake_run_critic(**kwargs):
-        return {"verdict": "clean", "score": 0.95, "pathologies": [], "rubric_version": "1.0.0"}
+        return {"verdict": "clean", "score": 0.95, "pathologies": [], "rubric_version": "1.1.0"}
 
     monkeypatch.setattr(sec, "run_critic", fake_run_critic)
     try:

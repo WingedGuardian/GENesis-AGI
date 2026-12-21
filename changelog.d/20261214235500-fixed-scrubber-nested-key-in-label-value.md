@@ -1,0 +1,1 @@
+- **The secret scrubber now also redacts a credential that appears inside another redacted value.** Once any rule has redacted something, each later rule also checks the original text of the lines that redaction touched. Text with nothing to redact, and every line no redaction touches, are unchanged.

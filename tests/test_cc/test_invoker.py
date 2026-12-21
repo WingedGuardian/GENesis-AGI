@@ -3599,6 +3599,86 @@ async def test_bg_truncation_explains_a_missing_result_better_than_a_drop_does(
     )
 
 
+def _bg_ceiling_no_result_stream(*events: dict) -> bytes:
+    """A stream that ends at the background wait ceiling, before any result."""
+    return _make_stream_lines(
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        *events,
+    )
+
+
+def _tool_use_event(name: str) -> dict:
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surviving_tools", [(), ("Read",)])
+async def test_bg_ceiling_fallback_withholds_the_tool_inventory_after_a_drop(
+    invoker, monkeypatch, surviving_tools
+):
+    """The no-result background-ceiling fallback is a SECOND attachment site
+    for `tools_used`, and it must apply the same incomplete-observation rule
+    as the result-present branch.
+
+    A dropped event means the runtime's inventory has a hole. Reporting the
+    surviving names as a tuple asserts a complete inventory to triage, which
+    keys `tool_calls_from_runtime` on non-None-ness
+    (`learning/triage/summarizer.py:203`) — so with zero surviving tool
+    events it is told NO tools ran, and with one it is told that one is the
+    whole list. None is the existing "no runtime report" value and already
+    means exactly this.
+    """
+    _no_host_syscalls(monkeypatch)
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "oversized"}]}},
+        *[_tool_use_event(name) for name in surviving_tools],
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "keep me"}]}},
+    ]
+    proc = _streaming_proc(_bg_ceiling_no_result_stream(*events), raise_on=(1,))
+    proc.stderr = _make_mock_stderr(b"Background tasks still running after 600s; terminating.\n")
+    proc.pid = 424205  # explicit + distinct; never a mock default
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert 1 in proc.stdout.reads, proc.stdout.reads  # the drop really happened
+    assert output.text == "keep me", "the partial deliverable was discarded"
+    assert output.bg_truncated is True, "the truncation notice was lost"
+    assert output.stream_lines_dropped == 1
+    assert output.tools_used is None, (
+        "the background-ceiling fallback reported an authoritative tool "
+        f"inventory ({output.tools_used!r}) after dropping a stream event"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_names, expected", [((), ()), (("Read",), ("Read",))]
+)
+async def test_bg_ceiling_fallback_keeps_the_inventory_on_a_clean_stream(
+    invoker, monkeypatch, tool_names, expected
+):
+    """CONTROL for the test above: on a stream that dropped nothing, the same
+    fallback keeps its runtime report. `()` stays `()` ("watched, saw no
+    tools") and a real tuple stays authoritative; collapsing either to None
+    would make the drop assertion pass by never reporting anything."""
+    _no_host_syscalls(monkeypatch)
+    events = [
+        *[_tool_use_event(name) for name in tool_names],
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "partial"}]}},
+    ]
+    proc = _streaming_proc(_bg_ceiling_no_result_stream(*events))
+    proc.stderr = _make_mock_stderr(b"Background tasks still running after 600s; terminating.\n")
+    proc.pid = 424206  # explicit + distinct; never a mock default
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert output.bg_truncated is True
+    assert output.stream_lines_dropped == 0
+    assert output.tools_used == expected
+
+
 @pytest.mark.asyncio
 async def test_an_empty_result_without_a_drop_is_still_the_cap_signature(invoker, monkeypatch):
     """CLAUSE COVER for `oversized_dropped` in the result guard.

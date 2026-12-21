@@ -30,6 +30,15 @@ def _isolate_oom_membership(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_pending_bookmark(tmp_path, monkeypatch):
+    # Creating or reusing a foreground session drains pending bookmarks in the
+    # background; a drain against the real file would claim and drop it.
+    from genesis.cc.session_manager import SessionManager
+
+    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", tmp_path / "pending_bookmark.json")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cc_span_settings(tmp_path, monkeypatch):
     from genesis.cc import invoker as inv_mod
 

@@ -25,6 +25,8 @@ HOOK = ROOT / "scripts" / "hooks" / "pr_open_review_gate.py"
 PUBLIC = "acme/widgets"
 CREATE = 'gh pr create --title "t" --body "b"'
 SIGIL = "# pr-review-waived"
+#: What a refusal names instead of the sigil (the gate's ``_OWNER_DECISIONS``).
+WAIVER = "PR-review waiver"
 
 
 def _git(cwd, *args):
@@ -34,6 +36,14 @@ def _git(cwd, *args):
         capture_output=True,
     )
 
+
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The hook reads its own environment, which pytest inherits from the session
+    running it: a Genesis session would otherwise change these verdicts."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
 
 @pytest.fixture
 def box(tmp_path):
@@ -103,6 +113,7 @@ def _run(
     dispatched=False,
     transcript="default",
     extra_env=None,
+    session_id="s1",
 ):
     env = {
         **os.environ,
@@ -118,7 +129,7 @@ def _run(
         "tool_name": "Bash",
         "tool_input": {"command": cmd},
         "cwd": str(cwd if cwd is not None else box.wt),
-        "session_id": "s1",
+        "session_id": session_id,
     }
     if transcript == "default":
         payload["transcript_path"] = str(box.transcript)
@@ -144,7 +155,8 @@ class TestEvidence:
     def test_no_review_refuses_and_names_the_branch_and_the_fix(self, box):
         done = _run(box)
         assert done.returncode == 2
-        assert "feat/x" in done.stderr and "/deep-review" in done.stderr and SIGIL in done.stderr
+        assert "feat/x" in done.stderr and "/deep-review" in done.stderr and WAIVER in done.stderr
+        assert SIGIL not in done.stderr  # the remedy names the decision, not its syntax
 
     @pytest.mark.parametrize(
         "agent_type",
@@ -388,6 +400,31 @@ class TestOverride:
         done = _run(box, f"{CREATE} {SIGIL}", dispatched=True)
         assert done.returncode == 2 and "dispatched" in done.stderr
         assert _rows(box) == []
+
+    def test_a_detached_builder_cannot_use_it(self, box):
+        """A builder carries GENESIS_BUILDER_KEY and no GENESIS_CC_SESSION (so it can
+        push), and nobody attends it: no owner was there to say yes."""
+        done = _run(box, f"{CREATE} {SIGIL}", extra_env={"GENESIS_BUILDER_KEY": "b1"})
+        assert done.returncode == 2 and "detached builder" in done.stderr
+        assert _rows(box) == []
+
+    def test_an_owner_attended_conversation_can_use_it(self, box):
+        """A channel chat the owner is in (owner ruling 8aaa436e): same rule as merge."""
+        done = _run(
+            box,
+            f"{CREATE} {SIGIL}",
+            dispatched=True,
+            extra_env={"GENESIS_SESSION_SUPERVISED": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+        assert [r["session"] for r in _rows(box)] == ["attended"]
+
+    def test_the_row_carries_the_payload_session_id(self, box, monkeypatch):
+        for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            monkeypatch.delenv(var, raising=False)
+        sid = "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"
+        assert _run(box, f"{CREATE} {SIGIL}", session_id=sid).returncode == 0
+        assert [r["session_id"] for r in _rows(box)] == [sid]
 
     def test_a_dispatched_session_with_a_review_passes(self, box):
         _agent(box)
@@ -1045,7 +1082,7 @@ class TestThirdReview:
         _agent(box)
         done = _run(box, cmd)
         assert _could_not_verify(done) and "/deep-review" not in done.stderr
-        assert SIGIL in done.stderr
+        assert WAIVER in done.stderr and SIGIL not in done.stderr
 
     def test_a_no_review_refusal_names_the_write_tool(self, box):
         assert "Write tool" in _run(box).stderr
@@ -1454,6 +1491,10 @@ class TestABlockDiscardsTheWholeCommand:
 # --- The spec check (spec-is-the-contract, PR 4) ---------------------------------------
 
 DEPART = "# departure-approved"
+#: What the CONTRADICTS refusal names instead of the sigil. Only that refusal says it
+#: this way: the could-not-verify refusal says "their spec-departure approval", so a
+#: pin on this still tells the two apart, as the old sigil pin did.
+DEPART_DECISION = "the owner's spec-departure approval"
 SPECS = Path(os.environ.get("HOME", "~")).expanduser() / ".genesis" / "output" / "specs"
 NAMED = "Review the diff against the spec ~/.genesis/output/specs/x-design.md and the plan."
 #: A re-review that names the branch: only such a run replaces a CONTRADICTS (AM-23).
@@ -1485,7 +1526,7 @@ class TestSpecCheck:
     def test_a_contradicts_verdict_refuses_and_names_the_marker(self, box):
         _agent(box, prompt=NAMED, text=CONTRA)
         done = _srun(box)
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
         assert "worktree path in its prompt" in done.stderr
 
@@ -1618,6 +1659,26 @@ class TestSpecCheck:
         _agent(box, prompt=NAMED, text=CONTRA)
         assert _srun(box, f"{CREATE} {DEPART}", dispatched=True).returncode == 2
 
+    def test_the_marker_is_refused_for_a_detached_builder(self, box):
+        _agent(box, prompt=NAMED, text=CONTRA)
+        done = _srun(box, f"{CREATE} {DEPART}", extra_env={"GENESIS_BUILDER_KEY": "b1"})
+        assert done.returncode == 2 and "detached builder" in done.stderr
+
+    def test_the_marker_is_allowed_in_an_owner_attended_conversation(self, box, monkeypatch):
+        for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            monkeypatch.delenv(var, raising=False)
+        sid = "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"
+        _agent(box, prompt=NAMED, text=CONTRA)
+        done = _srun(
+            box,
+            f"{CREATE} {DEPART}",
+            dispatched=True,
+            extra_env={"GENESIS_SESSION_SUPERVISED": "1"},
+            session_id=sid,
+        )
+        assert done.returncode == 0, done.stderr
+        assert [(r["session"], r["session_id"]) for r in _rows(box)] == [("attended", sid)]
+
     def test_the_marker_without_a_departure_logs_nothing(self, box):
         _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
         assert _srun(box, f"{CREATE} {DEPART}").returncode == 0
@@ -1668,7 +1729,7 @@ class TestSpecCheck:
         _agent(box, prompt=NAMED, text=CONTRA)
         cmd = self._bogus_with_spec(box)
         done = _srun(box, f"{cmd} {SIGIL}")
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         done = _srun(box, f"{cmd} {SIGIL} departure-approved")
         assert done.returncode == 0, done.stderr
         labels = sorted((r["sigil"], r["waived"]) for r in _rows(box))
@@ -1726,14 +1787,14 @@ class TestSpecCheck:
     def test_a_create_naming_the_contradicted_spec_is_still_held(self, box):
         self._two_specs(box)
         done = _srun(box, _body_file(box, "What.\n\nSpec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
 
     def test_a_create_naming_no_spec_is_held_by_any_contradiction(self, box):
         """Leaving the `Spec:` line out must not dodge a contradiction about this branch."""
         self._two_specs(box)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_an_unverified_name_holds_only_its_own_spec(self, box):
         """A review that named another spec's report and printed no verdict leaves that
@@ -1893,7 +1954,7 @@ class TestSpecCheck:
         _ended(box, "agent-x", 1_000_000)
         _ended(box, "agent-y", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert 'Contradicts: R-1 "the gate"' in done.stderr
 
     def test_a_later_review_not_naming_the_branch_does_not_drop_its_contradiction(self, box):
@@ -1903,7 +1964,7 @@ class TestSpecCheck:
         for i, name in enumerate(("agent-x1", "agent-x2", "agent-y")):
             _ended(box, name, 1_000_000 + i)
         done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_a_malformed_review_naming_this_branch_holds_any_named_spec(self, box):
         _agent(box, prompt=HERE, text="Spec check: CONTRADICTS", name="agent-x")
@@ -2064,7 +2125,7 @@ class TestSpecCheck:
         (home / "output" / "specs").mkdir(parents=True)
         (home / "output" / "specs" / "x-design.md").write_text("# x\n")
         done = _srun(box, extra_env=env)
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert _srun(box, f"{CREATE} {DEPART}", extra_env=env).returncode == 0
         _agent(box, prompt=HERE, text="Spec check: CLEAN x-design", name="agent-a2")
         _ended(box, "agent-a1", 1_000_000)
@@ -2446,7 +2507,7 @@ class TestUntiedRunsHoldButNeverClear:
         self._review(box)
         _agent(box, prompt=f"Review {other}. " + NAMED, text=CONTRA)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
 
     def test_an_untied_clean_neither_clears_nor_counts_as_the_review(self, box):
         other = self._other(box)
@@ -2456,7 +2517,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a1", 1_000_000)
         _ended(box, "agent-a2", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         _clear_agents(box)
         _agent(box, prompt=untied, text=CLEAN_X)
         done = _srun(box, _body_file(box, "What.\n"))
@@ -2484,7 +2545,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a3", 1_000_002)
         _ended(box, "agent-a4", 1_000_003)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_an_untied_contradiction_replaces_an_older_tied_clean(self, box):
         other = self._other(box)
@@ -2493,7 +2554,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-a1", 1_000_000)
         _ended(box, "agent-a2", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_an_untied_unverified_name_clears_only_on_a_tied_verdict(self, box):
         other = self._other(box)
@@ -2537,7 +2598,7 @@ class TestUntiedRunsHoldButNeverClear:
         _ended(box, "agent-y", 1_000_000)
         _ended(box, "agent-x", 1_000_001)
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
 
     def test_that_branch_naming_hold_clears_on_a_newer_review_of_this_worktree(self, box):
         other = self._other(box)
@@ -2566,7 +2627,7 @@ class TestUntiedRunsHoldButNeverClear:
         self._review(box)
         _agent(box, branch="feat/third", prompt=prompt, text=CONTRA, name="agent-a1")
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         _clear_agents(box)
         self._review(box)
         _agent(
@@ -2600,7 +2661,7 @@ def test_a_clean_naming_this_worktree_through_dot_dot_keeps_a_contradiction(box)
     _ended(box, "agent-a1", 1_000_000)
     _ended(box, "agent-a2", 1_000_001)
     done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
-    assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+    assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
     assert 'Contradicts: R-1 "the gate"' in done.stderr
 
 
@@ -2778,7 +2839,7 @@ class TestRemedyTexts:
     def test_the_departure_refusal_names_the_held_spec_and_the_path(self, box):
         _agent(box, prompt=NAMED, text=CONTRA)
         done = _srun(box, _body_file(box, "What.\n"))
-        assert done.returncode == 2 and DEPART in done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr
         assert "(x-design.md)" in done.stderr and f"`{box.wt}` {FIRST}" in done.stderr
 
     def test_with_no_review_able_to_clear_it_only_the_owners_yes_is_offered(self, box):
@@ -2786,7 +2847,7 @@ class TestRemedyTexts:
         _git(box.main, "branch", "fix")
         _agent(box, branch="fix", prompt=NAMED, text=CONTRA)
         done = _srun(box, f"{_body_file(box, 'What.')} --head fix", cwd=box.main)
-        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert done.returncode == 2 and DEPART_DECISION in done.stderr, done.stderr
         assert "run `genesis-architect` again" not in done.stderr
 
     def test_the_no_verdict_refusal_names_the_path(self, box):
@@ -2828,3 +2889,256 @@ def test_a_tie_module_that_cannot_load_blocks(tmp_path):
         cwd=tmp_path,
     )
     assert done.returncode == 2 and "DEGRADED" in done.stderr, done.stderr
+
+
+# --- #4921: a finished run whose final line has no stop_reason ------------------------
+
+_RUN_END = "2026-12-15T10:00:00.000Z"
+
+
+def _null_run(box, name="agent-n1", model="claude-opus-5-5", later=None, **kw):
+    """A run whose final assistant line has ``stop_reason: null``, every record timed.
+    ``later`` appends records after it (a resume's user record, say)."""
+    _agent(box, name=name, stop=None, model=model, **kw)
+    path = box.transcript.with_suffix("") / "subagents" / f"{name}.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    for line in lines:
+        line["timestamp"] = _RUN_END
+    lines.extend(later or [])
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return name[len("agent-") :]
+
+
+def _notice(agent_id, status="completed", at="2026-12-15T10:00:01.000Z", op="enqueue"):
+    return {
+        "type": "queue-operation",
+        "operation": op,
+        "timestamp": at,
+        "content": (
+            f"<task-notification>\n<task-id>{agent_id}</task-id>\n"
+            f"<tool-use-id>toolu_x</tool-use-id>\n<status>{status}</status>\n"
+            f"<summary>Agent finished</summary>\n<result>done</result>\n</task-notification>"
+        ),
+    }
+
+
+def _parent(box, *records):
+    with box.transcript.open("a") as f:
+        for record in records:
+            f.write(json.dumps(record) + "\n")
+
+
+class TestNullStopReason:
+    def test_a_newer_completed_notice_counts_the_run(self, box):
+        _parent(box, _notice(_null_run(box)))
+        assert _run(box).returncode == 0
+
+    def test_no_notice_is_still_no_review(self, box):
+        _null_run(box)
+        done = _run(box)
+        assert done.returncode == 2 and "no independent review" in done.stderr
+
+    @pytest.mark.parametrize("status", ["killed", "failed", "stopped"])
+    def test_a_run_that_did_not_complete_is_no_review(self, box, status):
+        _parent(box, _notice(_null_run(box), status=status))
+        assert _run(box).returncode == 2
+
+    def test_a_resumed_run_does_not_count_on_its_old_notice(self, box):
+        resumed = {"type": "user", "timestamp": "2026-12-15T10:05:00.000Z",
+                   "message": {"role": "user", "content": "one more thing"}}
+        _parent(box, _notice(_null_run(box, later=[resumed])))
+        assert _run(box).returncode == 2
+
+    def test_a_usage_limited_run_never_counts(self, box):
+        _parent(box, _notice(_null_run(box, model="<synthetic>")))
+        assert _run(box).returncode == 2
+
+    def test_a_late_remove_record_is_not_a_notice(self, box):
+        agent_id = _null_run(box)
+        _parent(box, _notice(agent_id, op="remove", at="2026-12-15T11:00:00.000Z"))
+        assert _run(box).returncode == 2
+
+    def test_quoted_notices_are_not_notices(self, box):
+        agent_id = _null_run(box)
+        text = _notice(agent_id)["content"]
+        quoted_by_model = {"type": "assistant", "timestamp": "2026-12-15T10:00:02.000Z",
+                           "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+        in_a_tool_result = {"type": "user", "timestamp": "2026-12-15T10:00:03.000Z",
+                            "message": {"role": "user", "content": [
+                                {"type": "tool_result", "content": text}]}}
+        other = _notice("zz", at="2026-12-15T10:00:04.000Z")
+        other["content"] = other["content"].replace("<result>done", f"<result>{text}")
+        _parent(box, quoted_by_model, in_a_tool_result, other)
+        assert _run(box).returncode == 2
+
+    def test_a_renamed_key_is_still_the_format_tripwire_not_a_notice_lookup(self, box):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / "agent-n1.jsonl"
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        lines[-1]["message"]["stopReason"] = lines[-1]["message"].pop("stop_reason")
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        _parent(box, _notice(agent_id))
+        assert _could_not_verify(_run(box))
+
+    def test_an_untimed_run_does_not_count(self, box):
+        _agent(box, name="agent-n1", stop=None)  # no timestamps at all
+        _parent(box, _notice("n1"))
+        assert _run(box).returncode == 2
+
+    @pytest.mark.parametrize(
+        "later",
+        [
+            {"type": "user", "timestamp": "not-a-time"},
+            {"type": "user", "timestamp": "2026-12-15T10:05:00.000"},  # naive
+            {"type": "user"},  # missing
+            {"type": "user", "timestamp": 1765792800},  # not a string
+            {"type": "fork-context-ref", "timestamp": "not-a-time"},
+        ],
+    )
+    def test_a_later_record_with_no_readable_time_leaves_the_run_unfinished(self, box, later):
+        """CodeRabbit on #5856: skipping it would leave the cutoff before a resume."""
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 2
+
+    def test_a_later_line_that_does_not_parse_leaves_the_run_unfinished(self, box):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+        with path.open("a") as f:
+            f.write('{"type": "user", "timest\n')
+        _parent(box, _notice(agent_id))
+        assert _run(box).returncode == 2
+
+    def test_an_untimed_fork_context_ref_still_lets_the_run_count(self, box):
+        """The one record type Claude Code writes with no timestamp key."""
+        _parent(box, _notice(_null_run(box, later=[{"type": "fork-context-ref"}])))
+        assert _run(box).returncode == 0
+
+    def test_an_offset_stamp_reads_like_a_z_stamp(self, box):
+        later = {"type": "user", "timestamp": "2026-12-15T10:00:00.500+00:00"}
+        _parent(box, _notice(_null_run(box, later=[later])))
+        assert _run(box).returncode == 0
+
+    def test_a_notice_at_exactly_the_runs_last_record_counts(self, box):
+        _parent(box, _notice(_null_run(box), at=_RUN_END))
+        assert _run(box).returncode == 0
+
+    def test_a_newer_killed_notice_outranks_an_older_completed_one(self, box):
+        agent_id = _null_run(box)
+        _parent(box, _notice(agent_id), _notice(agent_id, "killed", at="2026-12-15T10:00:05.000Z"))
+        assert _run(box).returncode == 2
+
+    def test_a_late_written_old_record_does_not_end_the_scan_early(self, box):
+        """S1: an attachment stamped 19 min before the run lands after its notice."""
+        agent_id = _null_run(box)
+        late = {"type": "attachment", "timestamp": "2026-12-15T09:41:00.000Z"}
+        _parent(box, _notice(agent_id), late)
+        assert _run(box).returncode == 0
+
+    def test_a_notice_with_no_timezone_does_not_count(self, box):
+        _parent(box, _notice(_null_run(box), at="2026-12-15T10:00:01.000"))
+        assert _run(box).returncode == 2
+
+    @pytest.mark.parametrize("stop", ["tool_use", "stop_sequence"])
+    def test_other_stop_reasons_stay_unfinished_whatever_the_notice(self, box, stop):
+        agent_id = _null_run(box)
+        path = box.transcript.with_suffix("") / "subagents" / "agent-n1.jsonl"
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        lines[-1]["message"]["stop_reason"] = stop
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        _parent(box, _notice(agent_id))
+        assert _run(box).returncode == 2
+
+    def test_a_counted_spec_review_is_read_for_its_verdict(self, box):
+        _agent(box, text="All good.", name="agent-plain")
+        agent_id = _null_run(box, prompt=NAMED, text=CONTRA, name="agent-spec")
+        assert _srun(box).returncode == 0  # unfinished: its verdict is not read
+        _parent(box, _notice(agent_id))
+        done = _srun(box)
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+
+def _gate():
+    spec = importlib.util.spec_from_file_location("gate_under_test_4921", HOOK)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
+
+
+@pytest.mark.parametrize("line", ["null", "[1, 2]", "3", '"text"'])
+def test_a_tail_line_that_is_not_a_record_has_no_newest_time(tmp_path, line):
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    run.write_text(json.dumps({"type": "user", "timestamp": _RUN_END}) + "\n" + line + "\n")
+    assert gate._newest_record(run) is None
+
+
+def test_the_cut_first_line_of_a_long_run_is_not_read(tmp_path, monkeypatch):
+    """Past the tail window the read starts mid-line; that fragment is dropped, not judged."""
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    record = json.dumps({"type": "user", "timestamp": _RUN_END, "x": "y" * 200})
+    run.write_text((record + "\n") * 20)
+    monkeypatch.setattr(gate, "_TAIL_MAX", 1000)  # lands inside a record
+    assert gate._newest_record(run) == gate._when(_RUN_END)
+
+
+def test_a_notice_scan_skips_a_line_that_is_not_a_record(tmp_path):
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    stray = json.dumps(["queue-operation", "task-notification"])
+    parent.write_text(json.dumps(_notice("n1")) + "\n" + stray + "\n")
+    assert gate._NoticeScan(parent).notice("n1", gate._when(_RUN_END))[1] == "completed"
+
+
+def test_the_notice_scan_stops_at_its_byte_cap(tmp_path, monkeypatch):
+    """Past the cap the run reads as unfinished: one more review, never a wrong pass."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z", "x": "y" * 500})
+    parent.write_text(json.dumps(_notice("n1")) + "\n" + (filler + "\n") * 400)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 4096)
+    cutoff = gate._when(_RUN_END)
+    monkeypatch.setattr(gate, "_NOTICE_SCAN_MAX", 8192)
+    assert gate._NoticeScan(parent).notice("n1", cutoff) is None
+    monkeypatch.setattr(gate, "_NOTICE_SCAN_MAX", 10**9)
+    assert gate._NoticeScan(parent).notice("n1", cutoff)[1] == "completed"
+
+
+def test_the_notice_scan_stops_once_it_is_past_the_cutoff(tmp_path, monkeypatch):
+    """Records older than the run cannot hold its notice, so the scan stops there and
+    leaves the rest of a large parent unread."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    old = json.dumps({"type": "user", "timestamp": "2026-12-14T10:00:00.000Z", "x": "y" * 500})
+    parent.write_text(json.dumps(_notice("n1", at="2026-12-14T09:00:00.000Z")) + "\n"
+                      + (old + "\n") * 400)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 4096)
+    scan = gate._NoticeScan(parent)
+    assert scan.notice("n1", gate._when(_RUN_END)) is None
+    assert scan.scanned <= 4096 and not scan.done
+
+
+def test_a_notice_line_longer_than_a_chunk_is_read_whole(tmp_path, monkeypatch):
+    """A line straddling chunk edges is carried, not cut, so its notice still reads."""
+    gate = _gate()
+    parent = tmp_path / "p.jsonl"
+    notice = _notice("n1")
+    notice["content"] = notice["content"].replace("<result>done", "<result>" + "z" * 5000)
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z"})
+    parent.write_text((filler + "\n") * 50 + json.dumps(notice) + "\n" + (filler + "\n") * 50)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 1000)
+    assert gate._NoticeScan(parent).notice("n1", gate._when(_RUN_END))[1] == "completed"
+
+
+def test_an_out_of_range_stamp_reads_as_unfinished_not_an_error(tmp_path, monkeypatch):
+    """A run stamped year 1 makes the scan's stop margin overflow while it looks for a
+    notice that is not there: that reads as unfinished, never as an escaped error."""
+    gate = _gate()
+    run = tmp_path / "agent-n1.jsonl"
+    run.write_text(json.dumps({"type": "assistant", "timestamp": "0001-01-01T00:00:00.000Z",
+                               "message": {"stop_reason": None, "model": "m"}}) + "\n")
+    parent = tmp_path / "p.jsonl"
+    filler = json.dumps({"type": "user", "timestamp": "2026-12-15T10:00:02.000Z"})
+    parent.write_text((filler + "\n") * 50)
+    monkeypatch.setattr(gate, "_NOTICE_CHUNK", 200)
+    assert gate._run_ended(run, {"stop_reason": None, "model": "m"}, str(parent)) is False

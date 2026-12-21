@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 from typing import TYPE_CHECKING
 
 from genesis.db.integrity import DatabaseIntegrityError
@@ -23,11 +24,20 @@ async def init(rt: GenesisRuntime) -> None:
 
         # Must run before init_db(): init_db creates/seeds schema and is already
         # a writer.  A corrupt database is never opened write-capable.
-        await asyncio.to_thread(
-            require_healthy_database,
-            DEFAULT_DB_PATH,
-            source="runtime-startup",
-        )
+        # It reads the whole file, so on a slow or fragmented disk it can hold
+        # startup for minutes; log its duration so that is visible.
+        started = time.monotonic()
+        try:
+            await asyncio.to_thread(
+                require_healthy_database,
+                DEFAULT_DB_PATH,
+                source="runtime-startup",
+            )
+        finally:
+            logger.info(
+                "Startup database integrity check took %.1fs",
+                time.monotonic() - started,
+            )
 
         rt._db = await init_db()
         logger.info("Genesis DB initialized")

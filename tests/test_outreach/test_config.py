@@ -111,3 +111,47 @@ delivery_routing:
         assert config.delivery_routing["default"] == "dm"  # user override preserved
     finally:
         path.unlink()
+
+
+def test_peer_collect_defaults_and_round_trip(tmp_path):
+    """The collector's loop brakes load with their defaults, and the saver writes
+    the block back: it writes a fixed key set, so a missing entry would drop an
+    owner's raised limit the next time any preference is saved."""
+    from genesis.outreach.config import save_outreach_config
+
+    shipped = load_outreach_config(Path(__file__).parents[2] / "config" / "outreach.yaml")
+    assert (shipped.peer_collect_max_per_context, shipped.peer_collect_max_per_remote_daily) == (
+        6,
+        40,
+    )
+    missing = load_outreach_config(Path("/nonexistent"))
+    assert (missing.peer_collect_max_per_context, missing.peer_collect_max_per_remote_daily) == (
+        6,
+        40,
+    )
+
+    path = tmp_path / "outreach.yaml"
+    path.write_text(
+        "peer_collect:\n  max_auto_turns_per_context: 2\n  max_auto_turns_per_remote_daily: 9\n"
+    )
+    raised = load_outreach_config(path)
+    assert (raised.peer_collect_max_per_context, raised.peer_collect_max_per_remote_daily) == (2, 9)
+    save_outreach_config(raised, path)
+    again = load_outreach_config(path)
+    assert (again.peer_collect_max_per_context, again.peer_collect_max_per_remote_daily) == (2, 9)
+    save_outreach_config(again, path)
+    assert load_outreach_config(path) == again
+
+    # The file is owner-edited with no other validator: anything but a whole
+    # number >= 1 falls back to the default instead of reaching the collector.
+    for block in (
+        "peer_collect:\n  max_auto_turns_per_context: '6'\n",
+        "peer_collect:\n  max_auto_turns_per_context: 0\n",
+        "peer_collect:\n  max_auto_turns_per_context: null\n",
+        "peer_collect:\n  max_auto_turns_per_context: true\n",
+        "peer_collect:\n",
+        "peer_collect: [1]\n",
+        "peer_collect: x\n",
+    ):
+        path.write_text(block)
+        assert load_outreach_config(path).peer_collect_max_per_context == 6, block

@@ -1,0 +1,1 @@
+- An `outreach_preferences` save now merges into the current `outreach.yaml` instead of the startup snapshot, so hand edits made since server start are no longer reverted.

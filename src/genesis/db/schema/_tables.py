@@ -4,6 +4,7 @@ All tables live in a single genesis.db with WAL mode.
 Schema is derived from docs/architecture/genesis-v3-autonomous-behavior-design.md.
 """
 
+from genesis.db.credential_keys import CREDENTIAL_LOOKUP_INDEX
 from genesis.db.relay_voice_schema import RELAY_VOICE_PENDING_INDEX
 
 # ─── Table DDL ────────────────────────────────────────────────────────────────
@@ -19,6 +20,39 @@ CREATE TABLE IF NOT EXISTS peer_outbox (
     created_at TEXT NOT NULL,
     acknowledged_at TEXT,
     PRIMARY KEY(peer_id,epoch,message_id)
+)
+    """,
+    'peer_remotes': """
+CREATE TABLE IF NOT EXISTS peer_remotes (
+    peer_id TEXT PRIMARY KEY REFERENCES peers(peer_id),
+    url TEXT NOT NULL,
+    token_name TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+    """,
+    'peer_collected': """
+CREATE TABLE IF NOT EXISTS peer_collected (
+    peer_id TEXT NOT NULL REFERENCES peers(peer_id),
+    epoch TEXT NOT NULL,
+    remote_message_id TEXT NOT NULL,
+    remote_context_id TEXT NOT NULL,
+    local_session_id TEXT,
+    local_context_id TEXT,
+    state TEXT NOT NULL CHECK(state IN ('limited','admitted','reply_pending','reply_held','replied','no_reply','failed')),
+    detail TEXT,
+    in_text TEXT,
+    out_text TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt IN (1,2)),
+    owner_action TEXT CHECK(owner_action IN ('release','drop')),
+    collected_at TEXT NOT NULL,
+    admitted_at TEXT,
+    acked_at TEXT,
+    finished_at TEXT,
+    reply_first_attempt_at TEXT,
+    reply_alerted_at TEXT,
+    PRIMARY KEY(peer_id,epoch,remote_message_id)
 )
     """,
     'peer_settings': """
@@ -86,6 +120,15 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             trigger_spec      TEXT,                        -- JSON: {patterns, repeat} for a lesson (learning/procedural/lesson_shape.py)
             lesson            TEXT,                        -- JSON: {authored_via, authored_in, origin, reviewed, authored_at}; NULL = an earned procedure
             created_session_id TEXT                        -- source session at insert, never rewritten (the lesson cap counts it; #4717)
+        )
+    """,
+    "lesson_cap_reservations": """
+        CREATE TABLE IF NOT EXISTS lesson_cap_reservations (
+            token         TEXT PRIMARY KEY,     -- one builder call's reservation (#4965)
+            cc_session_id TEXT NOT NULL,        -- source session whose cap slots are held
+            slots         INTEGER NOT NULL CHECK (slots > 0),
+            created_at    TEXT NOT NULL,
+            expires_at    TEXT NOT NULL          -- a crashed holder's slots free themselves here
         )
     """,
     "attention_events": """
@@ -1011,8 +1054,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
     # (crud/knowledge.secret_ref_trigger_ddl, created in _migrations.py) refuse a
     # credential unit naming no row, and delete the row a unit stops naming;
     # sweep_orphan_secrets removes rows an interrupted upsert left unnamed.
-    # Read only through memory/reference_ops.resolve_value. Retention: one row
-    # per credential unit, retired with it. Backed up with the rest of
+    # Reference lookup reads held values for audited reveal. Recall query
+    # embedding reads a committed snapshot to prevent outbound disclosure.
+    # Retention: one row per credential unit, retired with it. Backed up with the rest of
     # genesis.db. Migration 20261105043443_reference_secrets creates the same
     # table, column and triggers on an existing database.
     "reference_secrets": """
@@ -2771,6 +2815,78 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         created_at  TEXT NOT NULL
     )
     """,
+    # Topic store: what a name means (topic-lookup spec D-1). New-Store
+    # justification + retention in migration 20261213172626_topic_store;
+    # DDL byte-identical to it.
+    "topics": """
+    CREATE TABLE IF NOT EXISTS topics (
+        id              TEXT PRIMARY KEY,
+        display_name    TEXT NOT NULL,
+        kind            TEXT NOT NULL,
+        config_ref      TEXT,
+        merged_into     TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_names": """
+    CREATE TABLE IF NOT EXISTS topic_names (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT NOT NULL,
+        topic_id        TEXT NOT NULL REFERENCES topics(id),
+        source_class    TEXT NOT NULL
+                          CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        generic         INTEGER NOT NULL DEFAULT 0,
+        generic_set_by  TEXT,
+        use_count       INTEGER NOT NULL DEFAULT 0,
+        last_used_at    TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_members": """
+    CREATE TABLE IF NOT EXISTS topic_members (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic_id        TEXT NOT NULL REFERENCES topics(id),
+        entity_id       TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        verdict_id      TEXT,
+        created_at      TEXT NOT NULL,
+        retired_at      TEXT
+    )
+    """,
+    "topic_lines": """
+    CREATE TABLE IF NOT EXISTS topic_lines (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic_id          TEXT NOT NULL REFERENCES topics(id),
+        kind              TEXT NOT NULL,
+        text              TEXT NOT NULL,
+        source_class      TEXT NOT NULL
+                            CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        cited_memory_ids  TEXT NOT NULL DEFAULT '[]',
+        quote             TEXT,
+        verdict_id        TEXT,
+        created_at        TEXT NOT NULL,
+        retired_at        TEXT
+    )
+    """,
+    "topic_rejections": """
+    CREATE TABLE IF NOT EXISTS topic_rejections (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        topic_id        TEXT NOT NULL,
+        source_class    TEXT NOT NULL
+                          CHECK (source_class IN ('owner','owner_directed','config','inferred')),
+        created_at      TEXT NOT NULL
+    )
+    """,
+    "topic_meta": """
+    CREATE TABLE IF NOT EXISTS topic_meta (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        version         INTEGER NOT NULL DEFAULT 0
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
@@ -2802,6 +2918,8 @@ KNOWLEDGE_FTS5_DDL = """
 INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_peer_outbox_collect ON peer_outbox(peer_id, epoch, created_at, message_id) WHERE acknowledged_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_peer_outbox_context ON peer_outbox(peer_id, epoch, context_id, created_at, message_id)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_collected_context ON peer_collected(peer_id, epoch, remote_context_id, collected_at)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_collected_state ON peer_collected(state, peer_id)",
     "CREATE INDEX IF NOT EXISTS idx_autonomy_events_cat_time ON autonomy_events(category, occurred_at)",
     "CREATE INDEX IF NOT EXISTS idx_cch_cell_time ON calibration_cell_history(domain, metric, snapshot_at)",
     "CREATE INDEX IF NOT EXISTS idx_attention_events_session ON attention_events(session_id)",
@@ -3013,6 +3131,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_memory_meta_deprecated ON memory_metadata(deprecated)",
     "CREATE INDEX IF NOT EXISTS idx_memory_meta_superseded_by ON memory_metadata(superseded_by)",
     # knowledge_units
+    CREDENTIAL_LOOKUP_INDEX,
     "CREATE INDEX IF NOT EXISTS idx_knowledge_units_qdrant_id ON knowledge_units(qdrant_id)",
     # The secret_ref triggers and the orphan sweep look units up by secret_ref.
     "CREATE INDEX IF NOT EXISTS idx_knowledge_units_secret_ref ON knowledge_units(secret_ref) "
@@ -3172,6 +3291,14 @@ INDEXES = [
     "ON learned_rule_evidence(rule_id, kind, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_learned_rules_history_rule "
     "ON learned_rules_history(rule_id, id)",
+    # Topic store: identical to migration 20261213172626.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_config_ref_live "
+    "ON topics(config_ref) WHERE config_ref IS NOT NULL AND retired_at IS NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_names_live "
+    "ON topic_names(name, topic_id) WHERE retired_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_topic_names_name ON topic_names(name)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_members_live "
+    "ON topic_members(entity_id) WHERE retired_at IS NULL",
 ]
 
 # ─── Seed Data ────────────────────────────────────────────────────────────────
