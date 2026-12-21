@@ -2471,6 +2471,91 @@ async def test_status_callback_on_rate_limit():
 
 
 @pytest.mark.asyncio
+async def test_stale_status_observation_does_not_overwrite_newer_recovery(monkeypatch):
+    """A deferred rate-limit event older than a recovery must be ignored."""
+    statuses: list[str] = []
+    clock = [100.0]
+
+    async def on_status(s: str):
+        statuses.append(s)
+
+    inv = CCInvoker(claude_path="claude", on_cc_status_change=on_status)
+    inv._clock = lambda: clock[0]
+    inv._last_was_error = True
+
+    await inv._notify_status_change(CCRateLimitError(), observed_at=100.0)
+    clock[0] = 200.0
+    await inv._notify_status_change(None)
+    await inv._notify_status_change(CCRateLimitError(), observed_at=100.0)
+
+    assert statuses == ["RATE_LIMITED", "NORMAL"]
+    assert not inv._last_was_error
+
+
+@pytest.mark.asyncio
+async def test_deferred_rate_limit_after_eof_does_not_overwrite_newer_recovery(monkeypatch):
+    """A rate_limit_event observed before a concurrent NORMAL must not flip it back."""
+    _no_host_syscalls(monkeypatch)
+    clock = [100.0]
+    statuses: list[str] = []
+
+    async def on_status(s: str):
+        statuses.append(s)
+
+    inv = CCInvoker(claude_path="claude", on_cc_status_change=on_status)
+    inv._clock = lambda: clock[0]
+    inv._last_was_error = True
+    lines = _make_stream_lines(
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "hello"}]}},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}},
+    ).splitlines(keepends=True)
+    recovered = False
+
+    class _RecoveringStdout:
+        def __init__(self):
+            self._i = 0
+
+        async def readline(self):
+            nonlocal recovered
+            if self._i < len(lines):
+                line = lines[self._i]
+                self._i += 1
+                return line
+            if not recovered:
+                recovered = True
+                clock[0] = 200.0
+                await inv._notify_status_change(None)
+            return b""
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            line = await self.readline()
+            if not line:
+                raise StopAsyncIteration
+            return line
+
+    proc = AsyncMock()
+    proc.stdout = _RecoveringStdout()
+    proc.stdin = _make_mock_stdin()
+    proc.stderr = _make_mock_stderr()
+    proc.wait = AsyncMock()
+    proc.terminate = MagicMock()
+    proc.returncode = 0
+    proc.pid = 424215
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await inv.run_streaming(CCInvocation(prompt="test"))
+
+    assert output.text == "hello"
+    assert recovered
+    assert statuses == ["NORMAL"]
+    assert not inv._last_was_error
+
+
+@pytest.mark.asyncio
 async def test_status_callback_recovery_after_failure():
     """Success after a failure triggers NORMAL callback."""
     statuses: list[str] = []

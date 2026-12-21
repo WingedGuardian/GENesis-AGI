@@ -2161,6 +2161,7 @@ class CCInvoker:
         self._on_model_downgrade = on_model_downgrade
         self._on_cc_empty_output = on_cc_empty_output
         self._last_was_error = False
+        self._last_status_observed_at = float("-inf")
         self._status_lock = asyncio.Lock()
         self._protected_paths = protected_paths
         # `claude --version` per binary FILE identity — see _cc_version. Per
@@ -2315,12 +2316,13 @@ class CCInvoker:
         *,
         over_limit: int | None = None,
         depth_dropped: int | None = None,
+        observed_at: float | None = None,
     ) -> bool:
         """Classify the final quota state without discarding a usable answer."""
         if not rate_limit_rejected(raw_event):
             return False
         err = CCRateLimitError("CC rate limited (stream event)", raw_event=raw_event)
-        await self._notify_status_change(err)
+        await self._notify_status_change(err, observed_at=observed_at)
         if output.text.strip():
             return True
         if output.stream_lines_dropped:
@@ -3183,7 +3185,9 @@ class CCInvoker:
         # Generic process error
         return CCProcessError(source)
 
-    async def _notify_status_change(self, error: CCError | None) -> None:
+    async def _notify_status_change(
+        self, error: CCError | None, *, observed_at: float | None = None
+    ) -> None:
         """Notify callback about CC status changes.
 
         Protected by _status_lock to prevent concurrent invocations from
@@ -3191,11 +3195,19 @@ class CCInvoker:
 
         Args:
             error: The CC error, or None on recovery (success after failure).
+            observed_at: When the status evidence was observed. A notification
+                older than the last accepted observation is dropped so a
+                deferred rate-limit event cannot overwrite a newer recovery.
         """
         if provider_status_isolated() or self._on_cc_status_change is None:
             return
+        if observed_at is None:
+            observed_at = self._clock()
 
         async with self._status_lock:
+            if observed_at < self._last_status_observed_at:
+                return
+            self._last_status_observed_at = observed_at
             if error is None:
                 # Recovery
                 self._last_was_error = False
@@ -3790,6 +3802,7 @@ class CCInvoker:
         event_types: list[str] = []
         tools_seen: list[str] = []
         rate_limit_raw: dict | None = None
+        rate_limit_observed_at: float | None = None
         timed_out = False
         terminated_after_result = False
         evidence = None
@@ -3936,6 +3949,7 @@ class CCInvoker:
                         # Retain the raw payload (otherwise discarded) so the
                         # durability layer can parse a reset time off it.
                         rate_limit_raw = event_raw
+                        rate_limit_observed_at = self._clock()
                     logger.debug("CC stream event #%d: type=%s", line_count, etype)
 
                     # `StreamEvent.from_raw` keeps only the FIRST recognized
@@ -4272,7 +4286,11 @@ class CCInvoker:
             # A later allowed state supersedes a rejection. A real final
             # refusal still updates health, while any valid answer is delivered.
             if await self._observe_stream_limit(
-                output, rate_limit_raw, over_limit=oversized_dropped, depth_dropped=depth_dropped
+                output,
+                rate_limit_raw,
+                over_limit=oversized_dropped,
+                depth_dropped=depth_dropped,
+                observed_at=rate_limit_observed_at,
             ):
                 await self._fire_downgrade_callback(output)
                 return output
@@ -4352,7 +4370,8 @@ class CCInvoker:
             # leaving through the no-replay path, as the success path does.
             if rate_limit_rejected(rate_limit_raw):
                 await self._notify_status_change(
-                    CCRateLimitError("CC rate limited (stream event)", raw_event=rate_limit_raw)
+                    CCRateLimitError("CC rate limited (stream event)", raw_event=rate_limit_raw),
+                    observed_at=rate_limit_observed_at,
                 )
             raise _unreplayable_after_drop(
                 dropped_lines,
@@ -4384,7 +4403,11 @@ class CCInvoker:
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
         if await self._observe_stream_limit(
-                output, rate_limit_raw, over_limit=oversized_dropped, depth_dropped=depth_dropped
+                output,
+                rate_limit_raw,
+                over_limit=oversized_dropped,
+                depth_dropped=depth_dropped,
+                observed_at=rate_limit_observed_at,
             ):
             await self._fire_downgrade_callback(output)
             return output
