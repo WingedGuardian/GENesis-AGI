@@ -97,14 +97,16 @@ session's type, and this skill is for a session the router made one.
   "Which session are you?") makes a closing session.
 - **A cloud coding agent (Devin) is a third kind of builder.** It works from the
   public repo in its own VM, with no access to an install: no running Genesis, no
-  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only
-  self-contained, spec-complete work whose tests run in CI, off the enforcement-hook
-  surface, as a public issue. The `devin-ready` label hands it over and starts a
+  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only work
+  that passes premise-check.md's fit check ("Check the fit too"), as a public
+  issue. The `devin-ready` label hands it over and starts a
   paid session, so a session applies it only after the owner explicitly approves
   that issue in conversation. Once approved, the session applies the label itself;
   the owner does not apply it by hand. Run `python3 scripts/premise_gate.py check
   <issue>` first and apply the label only when it exits 0 (premise-check.md,
-  "Check before applying the label").
+  "Check before applying the label"). Make the fit check before proposing the
+  label and again before applying it: a complete premise form does not make
+  the work buildable without an install.
   Its PRs join the same queue (closing-session, "Devin-built PRs").
 
 The handoff between them is **the PR itself** (why the two are split, and the
