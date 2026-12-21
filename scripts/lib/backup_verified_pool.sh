@@ -49,7 +49,9 @@ _backup_pool_admit() {
     _TRANSCRIPT_COUNT=$(wc -l < "$_T2_VERIFY_DIR/rows") || return 1
     _TRANSCRIPT_COUNT=$((_TRANSCRIPT_COUNT - 1))
     backend_check_atomic_new "$_T2_OBJECTS" "$_T2_VERIFY_DIR" || return 1
-    _backup_reserve_date
+    _backup_reserve_date &&
+        _backup_listing_has backend_list_dirs_strict "$_T2_HOST_DIR" &&
+        _backup_listing_has backend_list_dirs_strict "$_T2_DIR"
 }
 
 _backup_reserve_date() {
@@ -57,6 +59,12 @@ _backup_reserve_date() {
         log "WARNING: off-site snapshot could not reserve its exact date"
         return 1
     }
+}
+
+_backup_listing_has() {
+    local list="$1" target="$2" listing
+    listing=$("$list" "${target%/*}") || return 1
+    grep -Fxq -- "${target##*/}" <<< "$listing"
 }
 
 _backup_capture_location() {
@@ -163,12 +171,12 @@ _backup_tier2_put() {
     backend_get_probe "$target" "$readback" && cmp -s -- "$source" "$readback" &&
         backend_fence_file "$target" || return 1
     case "$relative" in
-        COMPLETE|extra/*)
+        COMPLETE) _backup_listing_has backend_list_strict "$target" ;;
+        extra/*)
             # Extras use the existing per-archive gap reporting, independently
             # of the required inventory and the final receipt.
-            local listing
-            listing=$(backend_list_strict "${target%/*}") || return 1
-            grep -Fxq -- "${target##*/}" <<< "$listing"
+            _backup_listing_has backend_list_strict "${target%/*}" &&
+                _backup_listing_has backend_list_strict "$target"
             ;;
         *) _T2_VERIFIED_PATHS+=("$target") ;;
     esac
@@ -176,15 +184,19 @@ _backup_tier2_put() {
 
 _backup_verify_core_inventory() {
     local target parent name listing
-    local -A inventoried=() visible=()
+    local -A inventoried=() visible=() checked=()
     for target in "${_T2_VERIFIED_PATHS[@]}"; do
-        parent=${target%/*}
-        if [ -z "${inventoried[$parent]:-}" ]; then
-            listing=$(backend_list_strict "$parent") || return 1
-            while IFS= read -r name; do visible["$parent/$name"]=1; done <<< "$listing"
-            inventoried["$parent"]=1
-        fi
-        [ -n "${visible[$target]:-}" ] || return 1
+        while [ "$target" != "$_T2_DIR" ] && [ -z "${checked[$target]:-}" ]; do
+            parent=${target%/*}
+            if [ -z "${inventoried[$parent]:-}" ]; then
+                listing=$(backend_list_strict "$parent") || return 1
+                while IFS= read -r name; do visible["$parent/$name"]=1; done <<< "$listing"
+                inventoried["$parent"]=1
+            fi
+            [ -n "${visible[$target]:-}" ] || return 1
+            checked["$target"]=1
+            target=$parent
+        done
     done
 }
 

@@ -396,6 +396,55 @@ def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):
     assert set(host.iterdir()) == before
 
 
+def test_verified_writer_requires_exact_recovery_hierarchy():
+    helper = _BACKUP.parent / "lib/backup_verified_pool.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            r"""
+source "$1"
+_T2_DIR=Genesis/fixture-host/20261221T000001Z
+_T2_VERIFIED_PATHS=("$_T2_DIR/eval/golden/note.gpg")
+eval_name=eval
+golden_name=golden
+backend_list_strict() {
+    case "$1" in
+        "$_T2_DIR") printf '%s\n' "$eval_name" ;;
+        "$_T2_DIR/eval") printf '%s\n' "$golden_name" ;;
+        "$_T2_DIR/eval/golden") printf '%s\n' note.gpg ;;
+        *) return 1 ;;
+    esac
+}
+_backup_verify_core_inventory
+golden_name=GOLDEN
+if _backup_verify_core_inventory; then exit 1; fi
+golden_name=golden
+eval_name=EVAL
+if _backup_verify_core_inventory; then exit 1; fi
+backend_list_dirs_strict() {
+    case "$1" in
+        Genesis) printf '%s\n' "${host_name:-fixture-host}" ;;
+        Genesis/fixture-host) printf '%s\n' "${stamp:-20261221T000001Z}" ;;
+        *) return 1 ;;
+    esac
+}
+_backup_listing_has backend_list_dirs_strict Genesis/fixture-host
+_backup_listing_has backend_list_dirs_strict "$_T2_DIR"
+host_name=FIXTURE-HOST
+if _backup_listing_has backend_list_dirs_strict Genesis/fixture-host; then exit 1; fi
+stamp=20261221t000001z
+if _backup_listing_has backend_list_dirs_strict "$_T2_DIR"; then exit 1; fi
+""",
+            "verified hierarchy fixture",
+            str(helper),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_local_backend_writes_dated_snapshot_to_real_fs(backup_env, tmp_path):
     """End-to-end through the `local` backend (no stub): backup.sh writes a REAL
     dated snapshot tree to GENESIS_BACKUP_LOCAL_PATH with the encrypted SQL dump +
