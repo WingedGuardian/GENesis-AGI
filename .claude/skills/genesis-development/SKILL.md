@@ -44,8 +44,9 @@ workflow and approval handoff. The same assignment rules apply.
 - **multi-purpose**, a session the owner opens to do any kind of work. It loads
   the type skill for the work in hand, and that skill's rules apply while it does
   that work, except where "When a session is finished" below says otherwise. It
-  trades structure for freedom, so it is only ever named by the owner, never a
-  default.
+  trades structure for freedom, so only the owner names it, with one exception:
+  a foreground session whose type is unnamed works as multi-purpose while the
+  owner's answer to the type question is pending (below).
 
 **A channel conversation** (Telegram, the dashboard, or another channel Genesis
 marks `GENESIS_SESSION_SUPERVISED=1`) has no session type: it stays universal,
@@ -59,19 +60,23 @@ word is `approved`), which makes it a build session. Anything else, including a
 handed-over spec with any other status, leaves the type unnamed: the session
 **asks the owner which type it is**, through `AskUserQuestion` (in plain text
 where the client has no question tool) in its first
-reply, recommending one (owner ruling, 2026-12-21). Until the owner answers it
-edits no file in the repo, even for a change on the skip list; read-only
-diagnosis of a failure may start while it waits.
+reply, recommending one, and works as a **multi-purpose** session until the
+owner answers, writing `Multi-purpose: (type pending)` at the start of its
+mission line (owner rulings, 2026-12-21). The answer re-types the session from
+then on; work already done stays done. A session whose mission still says
+`(type pending)` asks again after a compaction or resume.
 - A request for a change ("fix X", "add Y", "build X") names a task, not a type:
   the session asks, and recommends spec unless the change is on the skip list
   (spec-session, "Skipping the spec stage").
 - A request whose work is the open-PR queue ("close out the open PRs") names a
   closing session, and one whose work is verifying a merged PR ("validate the
   merged PRs") names a validating session.
-- Once the session has a type (named, or answered), a change on the skip list
-  makes it a build session once it has said which entry applies. So do the owner's words in conversation skipping the
-  spec stage (which also answer the type question), at any time, an outage
-  included; the session records them.
+- A change on the skip list makes a spec session a build session once it has
+  said which entry applies; a multi-purpose session, one awaiting the type
+  answer included, stays multi-purpose and applies `build-session`'s skip-list
+  rule to that work. The owner's words in conversation skipping the spec stage
+  make the session a build session (which also answers the type question), at
+  any time, an outage included; the session records them.
 - Diagnosing a failure needs no spec under any type.
 - A closing or validating session, foreground or dispatched, that edits the
   repo to fix a finding on an existing PR is covered by that PR's own contract:
@@ -85,7 +90,8 @@ diagnosis of a failure may start while it waits.
   mission line records the type in its work handoff. After compaction, recover
   the recorded type and load its skill. Run this router again only when
   there is no recorded type. A session that has already edited the repo under
-  an earlier type keeps and records that type. A session has one type at a time
+  an earlier type keeps and records that type, unless the owner has since named
+  another (an answer to the type question re-types it). A session has one type at a time
   and changes type only on the owner's word or by stating a
   skip-list entry. An owner who keeps one
   session for both spec and build updates its recorded type when the build starts.

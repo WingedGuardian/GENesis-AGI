@@ -424,7 +424,13 @@ def test_a_builder_slot_is_not_told_to_reload_revive_pr(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("source", ["compact", "resume"])
 @pytest.mark.parametrize(
-    "mission", ["Multi-purpose: whatever the owner asks", "Multipurpose: same"]
+    "mission",
+    [
+        "Multi-purpose: whatever the owner asks",
+        "Multipurpose: same",
+        # The router's form while the owner's type answer is pending.
+        "Multi-purpose: (type pending) fix the seam",
+    ],
 )
 def test_a_multi_purpose_session_names_the_core_and_the_skill_for_the_work(
     tmp_path, source, mission, monkeypatch
