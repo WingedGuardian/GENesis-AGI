@@ -10,7 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from genesis.cc.exceptions import CCProcessError, CCStreamTruncatedError, CCTimeoutError
+from genesis.cc.exceptions import (
+    CCProcessError,
+    CCRateLimitError,
+    CCStreamTruncatedError,
+    CCTimeoutError,
+)
 from genesis.cc.invoker import CCInvoker
 from genesis.cc.types import (
     CCInvocation,
