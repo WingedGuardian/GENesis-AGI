@@ -829,7 +829,7 @@ def capture_rows(captures):
     return rows
 
 
-def pool_manifest(directory, target, snapshot, scratch, password):
+def pool_manifest(directory, target, snapshot, scratch, password, *, generation=None):
     document, authenticated = capture_index(directory, scratch, password)
     checkpoint = CaptureCheckpoint(directory, scratch, password, document, authenticated)
     _, failures = attest_captures(directory, scratch, password, document, checkpoint)
@@ -838,7 +838,10 @@ def pool_manifest(directory, target, snapshot, scratch, password):
     if failures:
         raise ValueError("; ".join(failures))
     rows = []
-    for source in sorted(directory.glob("*.gpg")):
+    selected = sorted(source for source in directory.iterdir() if source.suffix == ".gpg")
+    if {source.name for source in selected} != document["captures"].keys():
+        raise ValueError("transcript capture inventory changed after authentication")
+    for source in selected:
         if source.is_symlink() or not source.is_file() or not _CAPTURE_NAME.fullmatch(source.name):
             raise ValueError("invalid local transcript capture")
         before = fingerprint(source.stat())
@@ -851,7 +854,9 @@ def pool_manifest(directory, target, snapshot, scratch, password):
             raise ValueError("capture changed while building manifest")
         rows.append([source.name, object_id, before[2]])
     document = {"version": 1, "snapshot": snapshot, "captures": rows}
-    pool_rows(document, snapshot)
+    if generation is not None:
+        document.update(version=2, host=snapshot.rsplit("/", 1)[0], generation=generation)
+    pool_rows(document, snapshot, generation=generation)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-manifest-") as temp:
         plain = Path(temp) / "manifest.json"
         plain.write_text(json.dumps(document))
@@ -990,7 +995,8 @@ def main():
     if args.operation in ("pool-manifest", "pool-read"):
         if args.operation == "pool-manifest":
             rows = pool_manifest(
-                Path(args.source), args.destination, args.snapshot, args.scratch, password
+                Path(args.source), args.destination, args.snapshot, args.scratch, password,
+                generation=args.generation,
             )
         else:
             rows = pool_read(
@@ -998,6 +1004,8 @@ def main():
             )
         for row in rows:
             print("\t".join(map(str, row)))
+        if args.operation == "pool-manifest" and args.generation is not None:
+            print(".")
         return 0
     if args.operation == "backup":
         return backup(Path(args.source), args.destination, args.scratch, password, args.project)

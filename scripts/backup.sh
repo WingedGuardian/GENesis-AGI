@@ -61,6 +61,12 @@ source "$_SCRIPT_DIR/lib/live_system_guard.sh"
 refuse_if_test_fenced_live "$GENESIS_DIR" || exit 97
 # shellcheck source=scripts/lib/backup_backends.sh
 source "$_SCRIPT_DIR/lib/backup_backends.sh"
+# shellcheck source=scripts/lib/transcript_pool.sh
+source "$_SCRIPT_DIR/lib/transcript_pool.sh"
+# shellcheck source=scripts/lib/transcript_pool_seed.sh
+source "$_SCRIPT_DIR/lib/transcript_pool_seed.sh"
+# shellcheck source=scripts/lib/backup_verified_pool.sh
+source "$_SCRIPT_DIR/lib/backup_verified_pool.sh"
 # Durable alert queue (F.3): if a Telegram alert can't send, persist it so the
 # container drainer delivers it on recovery instead of losing it to a log line.
 # Guarded no-op fallback if the lib is ever not co-located.
@@ -308,6 +314,7 @@ _on_exit() {
     _alert_backup_failed || true
     _write_status || true
     backend_cleanup || true
+    if declare -F _backup_pool_cleanup >/dev/null; then _backup_pool_cleanup || true; fi
     # N2: the SQL section's temps (the dump's count file and the encrypted
     # candidate) must not outlive the script if it died mid-section.
     rm -f "${_SQL_COUNT:-}" "${_SQL_ARTIFACT_TMP:-}" 2>/dev/null || true
@@ -341,6 +348,9 @@ LOG_PREFIX="[genesis-backup]"
 # shellcheck source=scripts/lib/load_secrets.sh
 source "$_SCRIPT_DIR/lib/load_secrets.sh"
 load_secrets_file "$SECRETS_FILE"
+_T2_POOL_MODE="${GENESIS_BACKUP_TRANSCRIPT_POOL:-flat}"
+_T2_CAPTURE_DIR=""
+_T2_SOURCE_INCOMPLETE=false
 
 # Escrow lookup for the SF4 round-trip (shared with restore.sh).
 # shellcheck source=scripts/lib/passphrase_escrow.sh
@@ -381,6 +391,12 @@ _send_telegram() {
 GENESIS_BIG_TMP="${GENESIS_BACKUP_TMPDIR:-$HOME/tmp}"
 mkdir -p "$GENESIS_BIG_TMP"
 log "big-temp dir: $GENESIS_BIG_TMP"
+if [ -n "${GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR:-}" ] &&
+    ! _backup_capture_location "$GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR"; then
+    _FAILURE_CLASS="non_db"
+    _FAILURE_STAGE="transcript_capture_location"
+    die "verified capture directory is unsafe for backup collection"
+fi
 
 # The SF4 round-trip below proves the fresh artifact restores: it decrypts the
 # dump and rebuilds the whole database from it. The decrypted dump is never
@@ -905,6 +921,7 @@ for collection in episodic_memory knowledge_base; do
         # continue. It is nevertheless an incomplete backup: persist and alert
         # it as a non-DB failure instead of reporting a false success.
         log "WARNING: Qdrant unreachable probing $collection (HTTP $_probe_code) — skipping (rebuildable from SQL)"
+        _T2_SOURCE_INCOMPLETE=true
         _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }Qdrant unreachable probing $collection (HTTP $_probe_code)"
         if [ "$_FAILURE_CLASS" = "none" ]; then
             _FAILURE_CLASS="non_db"
@@ -983,7 +1000,9 @@ log "Backing up CC transcripts..."
 mkdir -p transcripts
 # Purge any pre-encryption plaintext transcripts (staging only — NOT the .gpg).
 find transcripts -maxdepth 1 -name '*.jsonl' -type f -delete 2>/dev/null || true
-if [ -d "$TRANSCRIPT_DIR" ]; then
+if [ "$_T2_POOL_MODE" = verified ]; then
+    log "Verified transcript capture will prepare the off-site snapshot"
+elif [ -d "$TRANSCRIPT_DIR" ]; then
     if ! $_ENCRYPT_READY; then
         log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping transcripts (refusing plaintext)"
     else
@@ -1009,21 +1028,22 @@ log "Backing up auto-memory..."
 mkdir -p memory
 # Purge any pre-encryption plaintext memory files.
 find memory -type f ! -name '*.gpg' -delete 2>/dev/null || true
-if [ -d "$MEMORY_DIR" ]; then
+if _backup_source_directory "$MEMORY_DIR"; then
     if ! $_ENCRYPT_READY; then
         log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping memory (refusing plaintext)"
     else
         # Walk the memory directory, preserve relative structure, encrypt each file.
         # Skip re-encryption when the encrypted copy is newer than the source.
         while IFS= read -r -d '' src; do
+            if [ "$src" = "//find-failed" ]; then _T2_SOURCE_INCOMPLETE=true; break; fi
             rel="${src#$MEMORY_DIR/}"
             dst="memory/${rel}.gpg"
             mkdir -p "$(dirname "$dst")"
-            if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+            if [ "$_T2_POOL_MODE" != verified ] && [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
                 continue
             fi
-            encrypt_file "$src" "$dst" stamp || log "WARNING: failed to encrypt $rel"
-        done < <(find "$MEMORY_DIR" -type f -print0)
+            encrypt_file "$src" "$dst" stamp || { _T2_SOURCE_INCOMPLETE=true; log "WARNING: failed to encrypt $rel"; }
+        done < <(_backup_find_checked "$MEMORY_DIR" -type f)
         _MEMORY_COUNT=$(find memory -type f -name '*.gpg' 2>/dev/null | wc -l)
         log "Memory: $_MEMORY_COUNT files (encrypted)"
     fi
@@ -1044,10 +1064,19 @@ fi
 log "Backing up local config overlays..."
 mkdir -p config_overrides
 _LOCAL_OVERLAY_COUNT=0
-if [ -d "$GENESIS_DIR/config" ]; then
-    find "$GENESIS_DIR/config" -maxdepth 1 -name "*.local.yaml" | while IFS= read -r f; do
-        cp "$f" config_overrides/ && _LOCAL_OVERLAY_COUNT=$(( _LOCAL_OVERLAY_COUNT + 1 ))
-    done
+if _backup_source_directory "$GENESIS_DIR/config"; then
+    if [ "$_T2_POOL_MODE" = verified ]; then
+        while IFS= read -r -d '' f; do
+            if [ "$f" = "//find-failed" ] || ! cp -- "$f" config_overrides/; then
+                _T2_SOURCE_INCOMPLETE=true
+                break
+            fi
+        done < <(_backup_find_checked "$GENESIS_DIR/config" -maxdepth 1 -name '*.local.yaml')
+    else
+        find "$GENESIS_DIR/config" -maxdepth 1 -name "*.local.yaml" | while IFS= read -r f; do
+            cp "$f" config_overrides/ && _LOCAL_OVERLAY_COUNT=$(( _LOCAL_OVERLAY_COUNT + 1 ))
+        done
+    fi
     _LOCAL_OVERLAY_COUNT=$(find config_overrides -name "*.local.yaml" 2>/dev/null | wc -l)
     log "Local overlays: $_LOCAL_OVERLAY_COUNT files"
 fi
@@ -1068,7 +1097,7 @@ fi
 # holding recalled memory content: PII-bearing like section 4, and expensive
 # to recreate. Install-local (~/.genesis/eval), absent on a fresh install. ---
 _EVAL_DIR="$HOME/.genesis/eval"
-if [ -d "$_EVAL_DIR" ]; then
+if _backup_source_directory "$_EVAL_DIR"; then
     log "Backing up eval golden sets..."
     mkdir -p eval
     # Purge any pre-encryption plaintext.
@@ -1077,14 +1106,15 @@ if [ -d "$_EVAL_DIR" ]; then
         log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping eval (refusing plaintext)"
     else
         while IFS= read -r -d '' src; do
+            if [ "$src" = "//find-failed" ]; then _T2_SOURCE_INCOMPLETE=true; break; fi
             rel="${src#"$_EVAL_DIR"/}"
             dst="eval/${rel}.gpg"
             mkdir -p "$(dirname "$dst")"
-            if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+            if [ "$_T2_POOL_MODE" != verified ] && [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
                 continue
             fi
-            encrypt_file "$src" "$dst" stamp || log "WARNING: failed to encrypt eval/$rel"
-        done < <(find "$_EVAL_DIR" -type f -print0)
+            encrypt_file "$src" "$dst" stamp || { _T2_SOURCE_INCOMPLETE=true; log "WARNING: failed to encrypt eval/$rel"; }
+        done < <(_backup_find_checked "$_EVAL_DIR" -type f)
         _EVAL_COUNT=$(find eval -type f -name '*.gpg' 2>/dev/null | wc -l)
         log "Eval golden sets: $_EVAL_COUNT files (encrypted)"
     fi
@@ -1176,6 +1206,7 @@ find identity -type f ! -name '*.gpg' -delete 2>/dev/null || true
 if [ -L "$_IDENTITY_SRC" ]; then
     # find does not descend a symlinked start point, so nothing would be captured:
     # the kept copies stay as they are and the run reports the gap.
+    _T2_SOURCE_INCOMPLETE=true
     log "WARNING: $_IDENTITY_SRC is a symlink — identity copies left as they are"
     _identity_gap "*" "identity directory is a symlink"
 elif [ -d "$_IDENTITY_SRC" ]; then
@@ -1198,6 +1229,7 @@ elif [ -d "$_IDENTITY_SRC" ]; then
                 || _identity_list_ok=false
         fi
         if ! $_identity_list_ok; then
+            _T2_SOURCE_INCOMPLETE=true
             log "WARNING: could not list $_IDENTITY_SRC — identity copies left as they are"
             _identity_gap "*" "listing failed"
         else
@@ -1214,12 +1246,14 @@ elif [ -d "$_IDENTITY_SRC" ]; then
                 # The off-site restore reads back only names matching restore.sh's
                 # payload rule; a name outside it would be uploaded and never come back.
                 if [[ ! "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: identity/$name has characters restore cannot read back; not backed up (rename it)"
                     _identity_gap "$name" "name restore cannot read"
                     continue
                 fi
                 dst="identity/$name.gpg"
                 if [ -L "$src" ]; then
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: identity/$name is a symlink — not followed; its last copy is kept"
                     _identity_gap "$name" "symlink, last copy kept"
                     continue
@@ -1238,11 +1272,13 @@ elif [ -d "$_IDENTITY_SRC" ]; then
                 if encrypt_file "$src" "$dst" stamp; then
                     _identity_proven+=("$name.gpg")
                 else
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: failed to encrypt identity/$name — this snapshot lacks its current copy"
                     _identity_gap "$name" "not captured"
                 fi
             done <"$_identity_list"
             if [ "$_identity_read" -ne "$_identity_listed" ]; then
+                _T2_SOURCE_INCOMPLETE=true
                 log "WARNING: read $_identity_read of $_identity_listed identity names — the rest keep their last copies"
                 _identity_gap "(listing)" "read stopped early"
             fi
@@ -1296,6 +1332,7 @@ _ucfg_real_is_extra() {
     return 1
 }
 if [ -L "$_USER_CONFIG_SRC" ]; then
+    _T2_SOURCE_INCOMPLETE=true
     log "WARNING: $_USER_CONFIG_SRC is a symlink — user config copies left as they are"
     if ! _ucfg_real_is_extra; then
         _ucfg_gap "*" "config directory is a symlink; list its real directory in GENESIS_BACKUP_EXTRA_DIRS"
@@ -1318,6 +1355,7 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
         if ! $_ucfg_list_ok; then
             # A partial listing is never used: the readable files keep their last copies
             # and the run reports the gap, so the snapshot is not marked complete.
+            _T2_SOURCE_INCOMPLETE=true
             log "WARNING: could not list $_USER_CONFIG_SRC — user config copies left as they are"
             _ucfg_gap "*" "listing failed"
         else
@@ -1337,6 +1375,7 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
                     # `__` stands for `/`, so a name that already holds `__`, or puts a
                     # `_` next to a `/`, would decode to another path.
                     *__*|*_/*|*/_*)
+                        _T2_SOURCE_INCOMPLETE=true
                         log "WARNING: user config $rel has '__' or a '_' beside a '/' in its path, which the flat copy cannot keep apart — not backed up"
                         _ucfg_gap "$rel" "name the flat copy cannot keep apart"
                         continue ;;
@@ -1344,12 +1383,14 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
                 _ucfg_flat="${rel//\//__}.gpg"
                 # The off-site restore reads back only names matching its payload rule.
                 if [[ ! "$_ucfg_flat" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: user config $rel has characters restore cannot read back; not backed up (rename it)"
                     _ucfg_gap "$rel" "name restore cannot read"
                     continue
                 fi
                 dst="user_config/$_ucfg_flat"
                 if [ -L "$src" ]; then
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: user config $rel is a symlink — not followed; its last copy is kept"
                     _ucfg_gap "$rel" "symlink, last copy kept"
                     continue
@@ -1369,12 +1410,14 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
                     if [ ! -e "$src" ] && [ ! -L "$src" ] && [ -x "$(dirname -- "$src")" ]; then
                         log "User config: $rel was removed during the run; its last copy stays"
                     else
+                        _T2_SOURCE_INCOMPLETE=true
                         log "WARNING: failed to encrypt user config $rel — this snapshot lacks its current copy"
                         _ucfg_gap "$rel" "not captured"
                     fi
                 fi
             done <"$_ucfg_list"
             if [ "$_ucfg_read" -ne "$_ucfg_listed" ]; then
+                _T2_SOURCE_INCOMPLETE=true
                 log "WARNING: read $_ucfg_read of $_ucfg_listed user config names — the rest keep their last copies"
                 _ucfg_gap "(listing)" "read stopped early"
             fi
@@ -1453,8 +1496,11 @@ else
     _bdir_real="$(realpath -m -- "$BACKUP_DIR")"
     _btmp_real="$(realpath -m -- "$GENESIS_BIG_TMP")"
     _lroot_real=""
+    _extra_local_root_known=true
     if [ "$(_backend_resolve)" = local ] && [ -n "${GENESIS_BACKUP_LOCAL_PATH:-}" ]; then
-        _lroot_real="$(realpath -m -- "$GENESIS_BACKUP_LOCAL_PATH")"
+        if ! IFS= read -r -d '' _lroot_real < <(_t_ctl realpath -m -z -- "$GENESIS_BACKUP_LOCAL_PATH"); then
+            _extra_local_root_known=false
+        fi
     fi
     # Class 3 — an archive is only worth keeping if a restore can extract it. The
     # restore helper refuses a Python whose tarfile lacks the 2025 extraction-filter
@@ -1479,6 +1525,10 @@ else
     for _d in "${_extra_dirs[@]+"${_extra_dirs[@]}"}"; do
         [ -n "$_d" ] || continue
         _extra_listed=$((_extra_listed + 1))
+        if [ "$_extra_local_root_known" != true ]; then
+            _extra_skip "off-site root separation could not be established" "$_d"
+            continue
+        fi
         # The quoted "~" patterns match the literal `~` TEXT a config value carries,
         # which is then expanded here by hand — not a tilde the shell should expand.
         # shellcheck disable=SC2088
@@ -1513,7 +1563,7 @@ else
             continue
         fi
         _overlap=""
-        for _guard in "$_bdir_real" "$_btmp_real" "$_lroot_real"; do
+        for _guard in "$_bdir_real" "$_btmp_real" "$_lroot_real" "$_T2_CAPTURE_DIR"; do
             [ -n "$_guard" ] || continue
             case "$_abs/" in "$_guard"/*) _overlap="$_guard" ;; esac
             case "$_guard/" in "$_abs"/*) _overlap="$_guard" ;; esac
@@ -1888,6 +1938,7 @@ if [ -f "$SECRETS_FILE" ]; then
             _SECRETS_OK=true
             log "Secrets: encrypted with GPG"
         else
+            _T2_SOURCE_INCOMPLETE=true
             log "WARNING: secrets encryption failed"
         fi
     else
@@ -1907,16 +1958,18 @@ mkdir -p creds
 _CREDS_COUNT=0
 if $_ENCRYPT_READY; then
     # Whole ~/.ssh (keys, config, known_hosts) — regular files only.
-    if [ -d "$HOME/.ssh" ]; then
+    if _backup_source_directory "$HOME/.ssh"; then
         mkdir -p creds/ssh
         while IFS= read -r -d '' _f; do
+            if [ "$_f" = "//find-failed" ]; then _T2_SOURCE_INCOMPLETE=true; break; fi
             _base="$(basename "$_f")"
             if encrypt_file "$_f" "creds/ssh/${_base}.gpg"; then
                 _CREDS_COUNT=$(( _CREDS_COUNT + 1 ))
             else
+                _T2_SOURCE_INCOMPLETE=true
                 log "WARNING: failed to encrypt ssh/${_base}"
             fi
-        done < <(find "$HOME/.ssh" -maxdepth 1 -type f -print0)
+        done < <(_backup_find_checked "$HOME/.ssh" -maxdepth 1 -type f)
     fi
     # Named single files → creds/<flatname>.gpg
     for _spec in \
@@ -1932,6 +1985,7 @@ if $_ENCRYPT_READY; then
         if encrypt_file "$_srcf" "creds/${_dstn}.gpg"; then
             _CREDS_COUNT=$(( _CREDS_COUNT + 1 ))
         else
+            _T2_SOURCE_INCOMPLETE=true
             log "WARNING: failed to encrypt ${_dstn}"
         fi
     done
@@ -1971,6 +2025,135 @@ else
     log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping creds backup (refusing plaintext)"
 fi
 
+_backup_publish_tier1() {
+    # --- Ensure .gitignore excludes Tier 2 files ---
+    # Tier 1 (git): memory/, identity/, user_config/, config_overrides/, secrets/, infrastructure/, audit/
+    # Tier 2 (off-site): data/, transcripts/, extra/
+    if ! grep -q '^data/$' .gitignore 2>/dev/null; then
+        cat >> .gitignore << 'GITIGNORE'
+# Tier 2 files — backed up off-site, not GitHub
+data/
+transcripts/
+GITIGNORE
+        log "Added Tier 2 exclusions to .gitignore"
+    fi
+    # extra/ (§6f) joined Tier 2 after the block above shipped: an existing install
+    # already has that block, so it would never receive this line from it.
+    if ! grep -qx 'extra/' .gitignore 2>/dev/null; then
+        # Keep the appended line on its own even if the file lacks a final newline.
+        if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
+        printf 'extra/\n' >> .gitignore
+        log "Added extra/ to the Tier 2 .gitignore exclusions"
+    fi
+    if ! grep -qx '.extra-manifest' .gitignore 2>/dev/null; then
+        if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
+        printf '.extra-manifest\n.extra-manifest.tmp\n' >> .gitignore
+        log "Added .extra-manifest to the .gitignore exclusions"
+    fi
+    # The card vault's staging names (§8): a run killed between copy and rename must
+    # never commit a half-written set.
+    if ! grep -qx 'creds/\*\*/\.\*\.tmp' .gitignore 2>/dev/null; then
+        if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
+        printf 'creds/**/.*.tmp\n' >> .gitignore
+        log "Added the credential staging names to the .gitignore exclusions"
+    fi
+    # encrypt_file's partials (.genesis-partial.<pid>.XXXXXX) and the SQL dump's
+    # staged artifact (data/.genesis.sql.gpg.partial.<pid>): a run killed
+    # mid-encrypt leaves one. Never commit one, and sweep those whose writer is
+    # gone (#4391). The backup-restore lock admits one run per GENESIS_HOME; the
+    # sweep also leaves a partial whose pid is alive, but the plaintext purges in
+    # §4, §5 and §6f do not. Two runs sharing this repo under different GENESIS_HOME
+    # values are not supported: one can remove the other's partial, which costs the
+    # victim a WARNING and keeps its previous copy (`touch -c` and `mv -T` then fail).
+    # The .gitignore lines ignore such FILES only: the second re-includes a directory
+    # of that name, whose contents git could otherwise never commit, and the third an
+    # encrypted copy (a partial's name never ends in .gpg).
+    if ! grep -qxF '.genesis-partial.*' .gitignore 2>/dev/null; then
+        if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
+        printf '.genesis-partial.*\n!.genesis-partial.*/\n!.genesis-partial.*.gpg\n' >> .gitignore
+        log "Added the encryption partials to the .gitignore exclusions"
+    fi
+    while IFS= read -r -d '' _partial; do
+        _pbase="${_partial##*/}"
+        case "$_pbase" in
+            .genesis-partial.*) _ppid="${_pbase#.genesis-partial.}"; _ppid="${_ppid%%.*}" ;;
+            *) _ppid="${_pbase##*.partial.}" ;;
+        esac
+        case "$_ppid" in ''|*[!0-9]*) continue ;; esac
+        [ "$_ppid" = "$$" ] && continue
+        kill -0 "$_ppid" 2>/dev/null && continue
+        rm -f -- "$_partial" && log "Removed an encryption partial left by an interrupted run: $_partial"
+    done < <(find transcripts memory eval identity user_config data secrets creds -type f \( -name '.genesis-partial.*' \
+        ! -name '*.gpg' -o -path 'data/.genesis.sql.gpg.partial.*' \) -print0 2>/dev/null)
+
+    # --- Commit and push (Tier 1 only) ---
+    log "Committing backup..."
+    if [ "$_T2_POOL_MODE" = verified ] || [ -n "$_T2_CAPTURE_DIR" ]; then
+        if ! _backup_tier1_index_safe || ! _backup_tier1_stage || ! _backup_tier1_index_safe; then
+            _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }Tier 1 index or history cannot be verified"
+            if [ "$_FAILURE_CLASS" = none ]; then
+                _FAILURE_CLASS=non_db
+                _FAILURE_STAGE=git_index
+            fi
+            log "ERROR: withheld Tier 1 publication to protect off-site-only data"
+            return 0
+        fi
+    else
+        git add -A
+    fi
+    if git diff --cached --quiet; then
+        log "No changes since last backup"
+        # Remote is in sync only if HEAD is not ahead of upstream — a PRIOR run's push
+        # may have failed, leaving unpushed commits despite a clean worktree today.
+        # Push them now rather than waiting for a run that has changes of its own.
+        _PENDING_PUSH="$(backup_unpushed_count)"
+        if [ "$_PENDING_PUSH" = 0 ]; then
+            _TIER1_PUSHED=true
+        elif [ -n "$_PENDING_PUSH" ]; then
+            log "Pushing ${_PENDING_PUSH} backup commit(s) an earlier run could not push"
+            if backup_push_with_retry log; then
+                _TIER1_PUSHED=true
+                log "Earlier backup commit(s) pushed"
+            else
+                _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
+                if [ "$_FAILURE_CLASS" = "none" ]; then
+                    _FAILURE_CLASS="non_db"
+                    _FAILURE_STAGE="git_push"
+                fi
+                log "ERROR: git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
+            fi
+        fi
+    else
+        # Explicit error handling — set -e is suppressed by ||.
+        # Without this, a corrupt git repo silently kills the script
+        # (as happened 2026-05-08 through 2026-05-25: 17 days unnoticed).
+        if git commit -m "backup: $(date -Iseconds)" --quiet 2>&1; then
+            if ! backup_push_with_retry log; then
+                # Append, never overwrite — an earlier SF3/SF4 failure reason must
+                # survive into the status file alongside the push failure.
+                _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — backup exists locally only (not replicated to remote)"
+                if [ "$_FAILURE_CLASS" = "none" ]; then
+                    _FAILURE_CLASS="non_db"
+                    _FAILURE_STAGE="git_push"
+                fi
+                log "ERROR: git push failed — backup exists locally only (not replicated to remote)"
+            else
+                _TIER1_PUSHED=true
+                log "Backup committed and pushed"
+            fi
+        else
+            _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git commit failed (corrupt repo or index error)"
+            if [ "$_FAILURE_CLASS" = "none" ]; then
+                _FAILURE_CLASS="non_db"
+                _FAILURE_STAGE="git_commit"
+            fi
+            log "ERROR: git commit failed — repository may need re-clone from remote"
+        fi
+    fi
+}
+
+if [ "$_T2_POOL_MODE" = verified ]; then _backup_publish_tier1; fi
+
 # --- Tier 2: upload large files to the off-site backend (pluggable) ---
 # Destination is selectable (none/local/smb) via GENESIS_BACKUP_TIER2_BACKEND —
 # the public repo prescribes no provider. The dated snapshot tree
@@ -1979,9 +2162,17 @@ fi
 # _T2_STATUS value strings (ok/partial/not_configured/no_smbclient) are unchanged
 # — they're read by the dashboard + health alerts.
 _T2_STATUS="skipped"
-backend_init
+_T2_INIT_OK=true
+if [ "$_T2_POOL_MODE" = verified ]; then
+    backend_init || _T2_INIT_OK=false
+else
+    backend_init
+fi
 _T2_BACKEND="$(backend_name)"
-if [ "$_T2_BACKEND" = "none" ]; then
+if [ "$_T2_INIT_OK" != true ]; then
+    log "WARNING: could not initialize verified snapshot backend"
+    _T2_STATUS="partial"
+elif [ "$_T2_BACKEND" = "none" ]; then
     log "Tier 2 backup target not configured — large files are local-only"
     _T2_STATUS="not_configured"
 elif ! backend_available; then
@@ -1992,33 +2183,37 @@ elif ! backend_available; then
         log "WARNING: Tier 2 backend '$_T2_BACKEND' is not available — Tier 2 backup skipped"
         _T2_STATUS="not_configured"
     fi
+elif ! _backup_pool_admit; then
+    _T2_STATUS="partial"
+    log "WARNING: off-site snapshot admission failed"
 else
-    # Off-site host dir. Defaults to $(hostname), but an explicit
-    # GENESIS_BACKUP_NAS_HOST override is REQUIRED when two machines share a
-    # hostname AND a Tier-2 target, so their snapshot histories stay separate.
-    # Symmetric with restore.sh, which
-    # already reads GENESIS_BACKUP_NAS_HOST to locate the source snapshot dir.
-    _T2_HOST_DIR="Genesis/${GENESIS_BACKUP_NAS_HOST:-$(hostname)}"
-    # Per-run DATED snapshot dir — a consistent point-in-time copy that restore.sh
-    # selects the latest COMPLETE of.
-    _T2_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-    _T2_DIR="${_T2_HOST_DIR}/${_T2_STAMP}"
-
-    # Create the snapshot directory tree (backend_mkdir creates ancestors;
+    # Create the snapshot directory tree (_backup_tier2_mkdir creates ancestors;
     # pre-existing levels are idempotent).
-    backend_mkdir "${_T2_DIR}/data"
-    backend_mkdir "${_T2_DIR}/qdrant"
-    backend_mkdir "${_T2_DIR}/transcripts"
-
     _T2_OK=true
+    _T2_VERIFIED_PATHS=()
+    _backup_tier2_mkdir "${_T2_DIR}/data"
+    _backup_tier2_mkdir "${_T2_DIR}/qdrant"
+    _backup_tier2_mkdir "${_T2_DIR}/transcripts"
+
 
     # Upload Qdrant snapshots — FRESH ones only (SF3). A .gpg left on disk by
     # a prior run (this run's snapshot failed) must not be stamped into a new
     # dated snapshot: it would misrepresent recency. The stale local
     # file is kept (last-good copy); the failure already pages via
     # _QDRANT_FAILED above.
-    for f in data/qdrant/*.gpg; do
-        [ -f "$f" ] || continue
+    if [ "$_T2_POOL_MODE" = verified ]; then
+        _qdrant_payloads=()
+        for _coll in $_QDRANT_FRESH; do
+            _qdrant_payloads+=("data/qdrant/$_coll.snapshot.gpg")
+        done
+    else
+        _qdrant_payloads=(data/qdrant/*.gpg)
+    fi
+    for f in "${_qdrant_payloads[@]}"; do
+        if [ ! -f "$f" ]; then
+            if [ "$_T2_POOL_MODE" = verified ]; then _T2_OK=false; fi
+            continue
+        fi
         fname=$(basename "$f")
         _coll="${fname%.snapshot.gpg}"
         case " $_QDRANT_FRESH " in
@@ -2028,7 +2223,7 @@ else
                 continue
                 ;;
         esac
-        if backend_put "$f" "${_T2_DIR}/qdrant/$fname"; then
+        if _backup_tier2_put "$f" "${_T2_DIR}/qdrant/$fname"; then
             log "  off-site: uploaded $fname"
         else
             log "WARNING: off-site upload failed for $fname"
@@ -2044,7 +2239,7 @@ else
     # escrow-drift → DR box can't decrypt) dump is withheld, forcing NO COMPLETE
     # this run so restore keeps falling back to the last verified-good snapshot.
     if [ -f data/genesis.sql.gpg ] && $_SQL_FRESH && $_SQL_RESTORABLE; then
-        if backend_put "data/genesis.sql.gpg" "${_T2_DIR}/data/genesis.sql.gpg"; then
+        if _backup_tier2_put "data/genesis.sql.gpg" "${_T2_DIR}/data/genesis.sql.gpg"; then
             log "  off-site: uploaded genesis.sql.gpg"
         else
             log "WARNING: off-site upload failed for genesis.sql.gpg"
@@ -2058,19 +2253,29 @@ else
     elif [ -f data/genesis.sql.gpg ]; then
         log "WARNING: genesis.sql.gpg is stale (not regenerated this run) — excluded from off-site snapshot"
         _T2_OK=false
+    elif [ "$_T2_POOL_MODE" = verified ]; then
+        log "WARNING: verified snapshot lost its required SQLite payload"
+        _T2_OK=false
     fi
 
-    # Upload transcripts (part of the off-site snapshot)
-    for f in transcripts/*.gpg; do
-        [ -f "$f" ] || continue
-        fname=$(basename "$f")
-        if backend_put "$f" "${_T2_DIR}/transcripts/$fname"; then
-            log "  off-site: uploaded transcripts/$fname"
-        else
-            log "WARNING: off-site upload failed for transcripts/$fname"
+    if [ "$_T2_POOL_MODE" = verified ]; then
+        if ! _backup_pool_objects; then
+            log "WARNING: verified transcript object or inventory publication failed"
             _T2_OK=false
         fi
-    done
+    else
+        # Upload transcripts (part of the off-site snapshot)
+        for f in transcripts/*.gpg; do
+            [ -f "$f" ] || continue
+            fname=$(basename "$f")
+            if _backup_tier2_put "$f" "${_T2_DIR}/transcripts/$fname"; then
+                log "  off-site: uploaded transcripts/$fname"
+            else
+                log "WARNING: off-site upload failed for transcripts/$fname"
+                _T2_OK=false
+            fi
+        done
+    fi
 
     # Upload memory / config overlays / secrets — previously git-Tier-1 only. Including
     # them here makes the off-site snapshot a COMPLETE copy, so a no-git fresh-box DR can
@@ -2083,41 +2288,51 @@ else
     # includes DOTFILES (e.g. a transient .consolidate-lock), so a glob would silently drop
     # leading-dot names and leave the off-site copy short of Tier-1. Process substitution
     # (not `find | while`) keeps the loop in THIS shell so the _T2_OK flip survives.
-    backend_mkdir "${_T2_DIR}/memory"
+    _backup_tier2_mkdir "${_T2_DIR}/memory"
+    _memory_depth=()
+    if [ "$_T2_POOL_MODE" = flat ]; then _memory_depth=(-maxdepth 1); fi
     while IFS= read -r -d '' f; do
-        fname=$(basename "$f")
-        if backend_put "$f" "${_T2_DIR}/memory/$fname"; then
+        if [ "$f" = "//find-failed" ]; then
+            if [ "$_T2_POOL_MODE" = verified ]; then _T2_OK=false; fi
+            break
+        fi
+        fname="${f#memory/}"
+        if _backup_tier2_put "$f" "${_T2_DIR}/memory/$fname"; then
             log "  off-site: uploaded memory/$fname"
         else
             log "WARNING: off-site upload failed for memory/$fname"
             _T2_OK=false
         fi
-    done < <(find memory -maxdepth 1 -type f -name '*.gpg' -print0 2>/dev/null)
+    done < <(_backup_find_checked memory "${_memory_depth[@]}" -type f -name '*.gpg')
 
     # Upload eval golden sets (§6c) into the COMPLETE off-site snapshot so a
     # no-git fresh-box DR rehydrates them (restore §4b) — without this they were
     # Tier-1-git-only. Encrypted; nests under eval/golden/, so mirror the
-    # relative path (backend_mkdir is idempotent). A failed upload of a present
+    # relative path (_backup_tier2_mkdir is idempotent). A failed upload of a present
     # file flips _T2_OK, same contract as the payloads above.
     if [ -d eval ]; then
-        backend_mkdir "${_T2_DIR}/eval"
+        _backup_tier2_mkdir "${_T2_DIR}/eval"
         while IFS= read -r -d '' f; do
+            if [ "$f" = "//find-failed" ]; then
+                if [ "$_T2_POOL_MODE" = verified ]; then _T2_OK=false; fi
+                break
+            fi
             rel="${f#eval/}"
             _sub="$(dirname "$rel")"
-            [ "$_sub" != "." ] && backend_mkdir "${_T2_DIR}/eval/${_sub}"
-            if backend_put "$f" "${_T2_DIR}/eval/${rel}"; then
+            [ "$_sub" != "." ] && _backup_tier2_mkdir "${_T2_DIR}/eval/${_sub}"
+            if _backup_tier2_put "$f" "${_T2_DIR}/eval/${rel}"; then
                 log "  off-site: uploaded eval/${rel}"
             else
                 log "WARNING: off-site upload failed for eval/${rel}"
                 _T2_OK=false
             fi
-        done < <(find eval -type f -name '*.gpg' -print0 2>/dev/null)
+        done < <(_backup_find_checked eval -type f -name '*.gpg')
     fi
 
     # Upload the per-install identity files (§6e) into the COMPLETE snapshot so a
     # no-git fresh-box DR rehydrates them. Flat by construction (maxdepth 1).
     if [ -d identity ]; then
-        backend_mkdir "${_T2_DIR}/identity"
+        _backup_tier2_mkdir "${_T2_DIR}/identity"
         while IFS= read -r -d '' f; do
             if [ "$f" = "//find-failed" ]; then
                 log "WARNING: could not list identity/ for the off-site upload"
@@ -2125,7 +2340,7 @@ else
                 continue
             fi
             fname=$(basename "$f")
-            if backend_put "$f" "${_T2_DIR}/identity/$fname"; then
+            if _backup_tier2_put "$f" "${_T2_DIR}/identity/$fname"; then
                 log "  off-site: uploaded identity/$fname"
             else
                 log "WARNING: off-site upload failed for identity/$fname"
@@ -2137,7 +2352,7 @@ else
 
     # Upload the user config copies (§6g): flat by construction.
     if [ -d user_config ]; then
-        backend_mkdir "${_T2_DIR}/user_config"
+        _backup_tier2_mkdir "${_T2_DIR}/user_config"
         while IFS= read -r -d '' f; do
             if [ "$f" = "//find-failed" ]; then
                 log "WARNING: could not list user_config/ for the off-site upload"
@@ -2145,7 +2360,7 @@ else
                 continue
             fi
             fname=$(basename "$f")
-            if backend_put "$f" "${_T2_DIR}/user_config/$fname"; then
+            if _backup_tier2_put "$f" "${_T2_DIR}/user_config/$fname"; then
                 log "  off-site: uploaded user_config/$fname"
             else
                 log "WARNING: off-site upload failed for user_config/$fname"
@@ -2163,7 +2378,7 @@ else
         backend_mkdir "${_T2_DIR}/extra" || true  # a failed put below is counted per archive
         for fname in "${_EXTRA_BUILT[@]}"; do
             f="extra/$fname"
-            if backend_put "$f" "${_T2_DIR}/extra/${fname}"; then
+            if _backup_tier2_put "$f" "${_T2_DIR}/extra/${fname}"; then
                 _EXTRA_UPLOADED+=("$fname")
                 log "  off-site: uploaded extra/${fname}"
             else
@@ -2178,23 +2393,27 @@ else
         done
     fi
 
-    backend_mkdir "${_T2_DIR}/config_overrides"
+    _backup_tier2_mkdir "${_T2_DIR}/config_overrides"
     while IFS= read -r -d '' f; do
+        if [ "$f" = "//find-failed" ]; then
+            if [ "$_T2_POOL_MODE" = verified ]; then _T2_OK=false; fi
+            break
+        fi
         fname=$(basename "$f")
-        if backend_put "$f" "${_T2_DIR}/config_overrides/$fname"; then
+        if _backup_tier2_put "$f" "${_T2_DIR}/config_overrides/$fname"; then
             log "  off-site: uploaded config_overrides/$fname"
         else
             log "WARNING: off-site upload failed for config_overrides/$fname"
             _T2_OK=false
         fi
-    done < <(find config_overrides -maxdepth 1 -type f -name '*.local.yaml' -print0 2>/dev/null)
+    done < <(_backup_find_checked config_overrides -maxdepth 1 -type f -name '*.local.yaml')
 
     # Secrets is best-effort: a MISSING payload (no passphrase → no .gpg) is not an
     # off-site failure (that path already fails the backup via _SQLITE_LINES=0); only a
     # failed upload of a PRESENT payload flips _T2_OK.
     if [ -f secrets/secrets.env.gpg ]; then
-        backend_mkdir "${_T2_DIR}/secrets"
-        if backend_put "secrets/secrets.env.gpg" "${_T2_DIR}/secrets/secrets.env.gpg"; then
+        _backup_tier2_mkdir "${_T2_DIR}/secrets"
+        if _backup_tier2_put "secrets/secrets.env.gpg" "${_T2_DIR}/secrets/secrets.env.gpg"; then
             log "  off-site: uploaded secrets/secrets.env.gpg"
         else
             log "WARNING: off-site upload failed for secrets/secrets.env.gpg"
@@ -2208,9 +2427,13 @@ else
     # the flat creds/payment_vault.tar.gpg); a failed upload of a present file
     # flips _T2_OK, same contract as the payloads above.
     if [ -d creds ]; then
-        backend_mkdir "${_T2_DIR}/creds"
-        [ -d creds/ssh ] && backend_mkdir "${_T2_DIR}/creds/ssh"
+        _backup_tier2_mkdir "${_T2_DIR}/creds"
+        [ -d creds/ssh ] && _backup_tier2_mkdir "${_T2_DIR}/creds/ssh"
         while IFS= read -r -d '' f; do
+            if [ "$f" = "//find-failed" ]; then
+                if [ "$_T2_POOL_MODE" = verified ]; then _T2_OK=false; fi
+                break
+            fi
             rel="${f#creds/}"
             # The clone keeps the last good vault archive when this run's vault step
             # did not succeed. The snapshot carries it under another name, so it is
@@ -2218,45 +2441,45 @@ else
             if [ "$rel" = "$PAYMENT_VAULT_ARCHIVE" ] && [ "$_PV_STATUS" != ok ]; then
                 rel="$PAYMENT_VAULT_LAST_GOOD"
             fi
-            if backend_put "$f" "${_T2_DIR}/creds/${rel}"; then
+            if _backup_tier2_put "$f" "${_T2_DIR}/creds/${rel}"; then
                 log "  off-site: uploaded creds/${rel}"
             else
                 log "WARNING: off-site upload failed for creds/${rel}"
                 _T2_OK=false
             fi
-        done < <(find creds -type f -name '*.gpg' -print0 2>/dev/null)
+        done < <(_backup_find_checked creds -type f -name '*.gpg')
     fi
 
     # Mark the snapshot COMPLETE only when every upload succeeded, so restore never
     # picks a half-uploaded snapshot (it selects the latest COMPLETE one). If the
     # marker itself fails to upload, the snapshot is unusable for restore — treat
     # that as an off-site failure (partial + alert), not ok.
+    if [ "$_T2_OK" = true ] && [ "$_T2_POOL_MODE" = verified ]; then
+        if ! _backup_verify_core_inventory; then
+            log "WARNING: verified snapshot core inventory check failed"
+            _T2_OK=false
+        elif ! _backup_pool_final_pass; then
+            log "WARNING: verified transcript final object check failed"
+            _T2_OK=false
+        fi
+    fi
     if [ "$_T2_OK" = true ]; then
-        _T2_MARKER=$(mktemp)  # uploaded only after a full snapshot
+        if [ "$_T2_POOL_MODE" = verified ]; then
+            _T2_MARKER="$_T2_VERIFY_DIR/complete-marker"
+        else
+            _T2_MARKER=$(mktemp)
+        fi
         # The marker lists the extra archives this snapshot holds. restore.sh reads it
         # back to know what to expect, because a failed off-site LISTING looks the same
         # as an empty one, while a failed download of this file is detectable.
-        {
-            printf 'genesis-snapshot 1\n'
-            for _n in "${_EXTRA_UPLOADED[@]+"${_EXTRA_UPLOADED[@]}"}"; do
-                printf 'extra %s\n' "$_n"
-            done
-            for _n in "${_EXTRA_SKIP_LABELS[@]+"${_EXTRA_SKIP_LABELS[@]}"}"; do
-                printf 'skipped %s\n' "$_n"
-            done
-            for _n in "${_EXTRA_PARTIAL_LABELS[@]+"${_EXTRA_PARTIAL_LABELS[@]}"}"; do
-                printf 'partial %s\n' "$_n"
-            done
-            case "$_PV_STATUS" in
-                ok | absent) ;;
-                *) printf 'payment_vault %s\n' "$_PV_STATUS" ;;
-            esac
-        } > "$_T2_MARKER"
-        if ! backend_put "$_T2_MARKER" "${_T2_DIR}/COMPLETE"; then
-            log "WARNING: off-site upload failed for COMPLETE marker — snapshot unusable for restore"
+        if ! _backup_complete_receipt > "$_T2_MARKER"; then
+            log "WARNING: could not construct COMPLETE receipt"
+            _T2_OK=false
+        elif ! _backup_tier2_put "$_T2_MARKER" "${_T2_DIR}/COMPLETE"; then
+            log "WARNING: off-site COMPLETE marker could not be confirmed"
             _T2_OK=false
         fi
-        rm -f "$_T2_MARKER"
+        rm -f "$_T2_MARKER" || log "WARNING: could not remove temporary COMPLETE receipt"
     fi
 
     if [ "$_T2_OK" = true ] && [ $((_EXTRA_UPLOAD_FAILED + _EXTRA_SKIPPED + _EXTRA_PARTIAL)) -gt 0 ]; then
@@ -2286,120 +2509,13 @@ else
         fi
     fi
 fi
-backend_cleanup
-
-# --- Ensure .gitignore excludes Tier 2 files ---
-# Tier 1 (git): memory/, identity/, user_config/, config_overrides/, secrets/, infrastructure/, audit/
-# Tier 2 (off-site): data/, transcripts/, extra/
-if ! grep -q '^data/$' .gitignore 2>/dev/null; then
-    cat >> .gitignore << 'GITIGNORE'
-# Tier 2 files — backed up off-site, not GitHub
-data/
-transcripts/
-GITIGNORE
-    log "Added Tier 2 exclusions to .gitignore"
-fi
-# extra/ (§6f) joined Tier 2 after the block above shipped: an existing install
-# already has that block, so it would never receive this line from it.
-if ! grep -qx 'extra/' .gitignore 2>/dev/null; then
-    # Keep the appended line on its own even if the file lacks a final newline.
-    if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
-    printf 'extra/\n' >> .gitignore
-    log "Added extra/ to the Tier 2 .gitignore exclusions"
-fi
-if ! grep -qx '.extra-manifest' .gitignore 2>/dev/null; then
-    if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
-    printf '.extra-manifest\n.extra-manifest.tmp\n' >> .gitignore
-    log "Added .extra-manifest to the .gitignore exclusions"
-fi
-# The card vault's staging names (§8): a run killed between copy and rename must
-# never commit a half-written set.
-if ! grep -qx 'creds/\*\*/\.\*\.tmp' .gitignore 2>/dev/null; then
-    if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
-    printf 'creds/**/.*.tmp\n' >> .gitignore
-    log "Added the credential staging names to the .gitignore exclusions"
-fi
-# encrypt_file's partials (.genesis-partial.<pid>.XXXXXX) and the SQL dump's
-# staged artifact (data/.genesis.sql.gpg.partial.<pid>): a run killed
-# mid-encrypt leaves one. Never commit one, and sweep those whose writer is
-# gone (#4391). The backup-restore lock admits one run per GENESIS_HOME; the
-# sweep also leaves a partial whose pid is alive, but the plaintext purges in
-# §4, §5 and §6f do not. Two runs sharing this repo under different GENESIS_HOME
-# values are not supported: one can remove the other's partial, which costs the
-# victim a WARNING and keeps its previous copy (`touch -c` and `mv -T` then fail).
-# The .gitignore lines ignore such FILES only: the second re-includes a directory
-# of that name, whose contents git could otherwise never commit, and the third an
-# encrypted copy (a partial's name never ends in .gpg).
-if ! grep -qxF '.genesis-partial.*' .gitignore 2>/dev/null; then
-    if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
-    printf '.genesis-partial.*\n!.genesis-partial.*/\n!.genesis-partial.*.gpg\n' >> .gitignore
-    log "Added the encryption partials to the .gitignore exclusions"
-fi
-while IFS= read -r -d '' _partial; do
-    _pbase="${_partial##*/}"
-    case "$_pbase" in
-        .genesis-partial.*) _ppid="${_pbase#.genesis-partial.}"; _ppid="${_ppid%%.*}" ;;
-        *) _ppid="${_pbase##*.partial.}" ;;
-    esac
-    case "$_ppid" in ''|*[!0-9]*) continue ;; esac
-    [ "$_ppid" = "$$" ] && continue
-    kill -0 "$_ppid" 2>/dev/null && continue
-    rm -f -- "$_partial" && log "Removed an encryption partial left by an interrupted run: $_partial"
-done < <(find transcripts memory eval identity user_config data secrets creds -type f \( -name '.genesis-partial.*' \
-    ! -name '*.gpg' -o -path 'data/.genesis.sql.gpg.partial.*' \) -print0 2>/dev/null)
-
-# --- Commit and push (Tier 1 only) ---
-log "Committing backup..."
-git add -A
-if git diff --cached --quiet; then
-    log "No changes since last backup"
-    # Remote is in sync only if HEAD is not ahead of upstream — a PRIOR run's push
-    # may have failed, leaving unpushed commits despite a clean worktree today.
-    # Push them now rather than waiting for a run that has changes of its own.
-    _PENDING_PUSH="$(backup_unpushed_count)"
-    if [ "$_PENDING_PUSH" = 0 ]; then
-        _TIER1_PUSHED=true
-    elif [ -n "$_PENDING_PUSH" ]; then
-        log "Pushing ${_PENDING_PUSH} backup commit(s) an earlier run could not push"
-        if backup_push_with_retry log; then
-            _TIER1_PUSHED=true
-            log "Earlier backup commit(s) pushed"
-        else
-            _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
-            if [ "$_FAILURE_CLASS" = "none" ]; then
-                _FAILURE_CLASS="non_db"
-                _FAILURE_STAGE="git_push"
-            fi
-            log "ERROR: git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
-        fi
-    fi
+if [ "$_T2_POOL_MODE" = verified ]; then
+    backend_cleanup || log "WARNING: could not remove temporary backend credentials"
 else
-    # Explicit error handling — set -e is suppressed by ||.
-    # Without this, a corrupt git repo silently kills the script
-    # (as happened 2026-05-08 through 2026-05-25: 17 days unnoticed).
-    if git commit -m "backup: $(date -Iseconds)" --quiet 2>&1; then
-        if ! backup_push_with_retry log; then
-            # Append, never overwrite — an earlier SF3/SF4 failure reason must
-            # survive into the status file alongside the push failure.
-            _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — backup exists locally only (not replicated to remote)"
-            if [ "$_FAILURE_CLASS" = "none" ]; then
-                _FAILURE_CLASS="non_db"
-                _FAILURE_STAGE="git_push"
-            fi
-            log "ERROR: git push failed — backup exists locally only (not replicated to remote)"
-        else
-            _TIER1_PUSHED=true
-            log "Backup committed and pushed"
-        fi
-    else
-        _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git commit failed (corrupt repo or index error)"
-        if [ "$_FAILURE_CLASS" = "none" ]; then
-            _FAILURE_CLASS="non_db"
-            _FAILURE_STAGE="git_commit"
-        fi
-        log "ERROR: git commit failed — repository may need re-clone from remote"
-    fi
+    backend_cleanup
 fi
+
+if [ "$_T2_POOL_MODE" != verified ]; then _backup_publish_tier1; fi
 
 # The copies `vault migrate` kept beside the vault hold every card it had, and
 # its unsealed key opens them: deleted once this run's archive of the migrated

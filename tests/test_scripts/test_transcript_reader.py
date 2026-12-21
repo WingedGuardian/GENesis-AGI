@@ -411,6 +411,30 @@ def test_verified_manifest_requires_exact_marker_and_selection_binding(field, va
         archive.pool_rows(manifest, snapshot, generation=generation)
 
 
+def test_writer_refuses_capture_disappearing_after_attestation(tmp_path, monkeypatch):
+    _, captures, scratch, name = selection_setup(tmp_path, monkeypatch)
+    original_attest = archive.attest_captures
+
+    def attest_then_remove(*args, **kwargs):
+        result = original_attest(*args, **kwargs)
+        assert not result[1]
+        (captures / name).unlink()
+        return result
+
+    monkeypatch.setattr(archive, "attest_captures", attest_then_remove)
+    target = tmp_path / "manifest.gpg"
+    with pytest.raises(ValueError, match="inventory changed after authentication"):
+        archive.pool_manifest(
+            captures,
+            target,
+            "Genesis/fixture-host/20261221T000001Z",
+            scratch,
+            b"fixture",
+            generation="0" * 32,
+        )
+    assert not target.exists()
+
+
 def test_shell_pooled_snapshot_restores_matching_formats_without_preference(sandbox, tmp_path, legacy_pair):
     host = sandbox['offsite'] / 'Genesis/archive-host'
     _snapshot(sandbox, 'archive-host', _NEW)

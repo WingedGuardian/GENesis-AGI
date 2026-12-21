@@ -178,6 +178,39 @@ Seed batches are separate from dated backups. Continue ordinary backups during
 the migration and leave previously recoverable dates available. A successfully
 exported batch can recover its verified captures after local staging is lost.
 
+## Enable verified publication
+
+The guarded writer uses the normal backup entry. Set
+`GENESIS_BACKUP_TRANSCRIPT_POOL=verified` and set
+`GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the absolute, private directory used
+for seeding. Commission the generation first. Use a dedicated directory under
+the home directory, outside the backup clone, the off-site root, and the
+directories included by backup producers such as `.claude` and `.genesis`.
+The directory must be owned by the backup account and use mode 0700.
+Transient writer files, including decrypted work, stay in a private
+subdirectory there. Allow room on that filesystem for transfer and
+verification scratch. The default `flat` setting remains available for
+rollback. Both modes refuse to reuse an existing snapshot date.
+
+When enabled, the writer checks all project captures, verifies fresh database
+backups, and completes the private Git backup attempt before the off-site
+transfer. An unverified capture, mismatched retained flat copy, unavailable
+generation or same-date collision leaves the off-site attempt unconfirmed.
+Existing dated snapshots stay in place. A new date is complete only after the
+writer verifies required payloads and reads every referenced final pool object
+back from storage. An unchanged repeat still verifies the referenced objects
+and uploads no new transcript objects when their bytes match.
+
+Unsafe capture directory overlap stops collection before Git staging. A verified
+date also remains unconfirmed if a required core file cannot be produced,
+opened with the current backup passphrase where applicable, or listed by the
+backend under the name the restore reader selects. The payment vault's
+last-good copy retains its existing explicit gap reporting.
+
+Qualify both scheduled and pre-update backup work before enabling verified mode
+on a live install. Confirm the first verified date with a fresh restore, and
+check that an earlier date remains recoverable.
+
 ## Historical snapshot retention
 
 Backup retains existing dated off-site snapshots while historical transcript

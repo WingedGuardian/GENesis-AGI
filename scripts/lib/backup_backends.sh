@@ -104,10 +104,10 @@ backend_init() {
             _BACKEND_NAS="${GENESIS_BACKUP_NAS:-}"
             # Creds in a temp file (not on the command line — avoids /proc/*/cmdline
             # + ps exposure). The CALLER removes it via backend_cleanup in its EXIT.
-            _BACKEND_CREDS="$(mktemp)"
-            chmod 600 "$_BACKEND_CREDS"
+            _BACKEND_CREDS="$(mktemp)" || return 1
+            chmod 600 "$_BACKEND_CREDS" || return 1
             printf 'username=%s\npassword=%s\n' \
-                "${GENESIS_BACKUP_NAS_USER:-}" "${GENESIS_BACKUP_NAS_PASS:-}" > "$_BACKEND_CREDS"
+                "${GENESIS_BACKUP_NAS_USER:-}" "${GENESIS_BACKUP_NAS_PASS:-}" > "$_BACKEND_CREDS" || return 1
             ;;
         local)
             _BACKEND_LOCAL_ROOT="${GENESIS_BACKUP_LOCAL_PATH:-}"

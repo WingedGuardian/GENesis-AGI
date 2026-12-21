@@ -219,6 +219,183 @@ def _run_local(backup_env, offsite_root: Path, extra_env: dict | None = None):
     )
 
 
+def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    home = backup_env["home"]
+    clone = home / "backups/genesis-backups"
+    clone.rename(tmp_path / "original-clone")
+    empty_remote = tmp_path / "empty.git"
+    _git("init", "-q", "--bare", "--initial-branch=main", str(empty_remote), cwd=tmp_path)
+    _git("clone", "-q", str(empty_remote), str(clone), cwd=tmp_path)
+    root = home / ".claude/projects"
+    nested = root / "another-project/session/subagents/agent-test.jsonl"
+    nested.parent.mkdir(parents=True)
+    nested.write_text('{"type":"user","message":"synthetic"}\n')
+    captures = home / "verified-captures"
+    env = {
+        "HOME": str(home),
+        "GENESIS_DIR": str(backup_env["gd"]),
+        "GENESIS_HOME": str(home / ".genesis"),
+        "GENESIS_BACKUP_PASSPHRASE": "testpass",
+        "GENESIS_BACKUP_NAS_HOST": "writer-fixture",
+        "GENESIS_BACKUP_TIER2_BACKEND": "local",
+        "GENESIS_BACKUP_LOCAL_PATH": str(offsite),
+        "GENESIS_BACKUP_TRANSCRIPT_POOL": "verified",
+        "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(captures),
+        "PATH": os.environ["PATH"],
+    }
+    commissioned = subprocess.run(
+        ["bash", str(_BACKUP.with_name("transcript_pool_migration.sh")), "commission"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    generation = commissioned.stdout.strip()
+    _make_stub(
+        backup_env["bind"] / "curl",
+        "#!/bin/bash\n"
+        'case "$*" in\n'
+        '  *" -w "*episodic_memory) printf "200" ;;\n'
+        '  *" -w "*knowledge_base) printf "404" ;;\n'
+        '  *" -X POST "*episodic_memory/snapshots) '
+        """printf '{"result":{"name":"fixture.snapshot"}}' ;;\n"""
+        '  *episodic_memory/snapshots/fixture.snapshot*" -o "*) '
+        'printf "synthetic snapshot" > "${@: -1}" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n",
+    )
+    result = _run_local(
+        backup_env, offsite, env | {"PATH": f"{backup_env['bind']}:{os.environ['PATH']}"}
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    host = offsite / "Genesis/writer-fixture"
+    markers = list(host.glob("*/COMPLETE"))
+    assert len(markers) == 1, result.stdout + result.stderr
+    marker = markers[0]
+    assert marker.read_text().splitlines()[:4] == [
+        "genesis-snapshot 1",
+        "transcript-pool 1",
+        "transcript-pool-format 2",
+        f"transcript-pool-generation {generation}",
+    ]
+    assert (marker.parent / "transcripts/manifest-v2.json.gpg").is_file()
+    assert (marker.parent / "TRANSCRIPT_POOL").is_file()
+    qdrant = marker.parent / "qdrant/episodic_memory.snapshot.gpg"
+    assert _gpg(home, "-d", str(qdrant)) == b"synthetic snapshot"
+    objects = host / "transcript-verified" / generation / "objects"
+    [obj] = objects.glob("*.gpg")
+    assert len(list(captures.glob("*.gpg"))) == 1
+    status_path = home / ".genesis/backup_status.json"
+    first_status = json.loads(status_path.read_text())
+    assert first_status["tier2_status"] == "ok" and first_status["tier1_pushed"], (
+        first_status,
+        result.stdout,
+        result.stderr,
+    )
+    tracked = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=empty_remote, text=True
+    ).splitlines()
+    assert "memory/note.md.gpg" in tracked
+    assert "config_overrides/sample.local.yaml" in tracked
+    assert not any(
+        path.startswith(("data/", "transcripts/", "extra/", ".extra-manifest"))
+        or path.endswith(".jsonl.gpg")
+        for path in tracked
+    )
+
+    # An opted-in run cannot publish over this exact date or alter its bytes.
+    clock = backup_env["bind"] / "date"
+    _make_stub(
+        clock,
+        "#!/bin/bash\n"
+        f'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo {marker.parent.name}; '
+        'else exec /usr/bin/date "$@"; fi\n',
+    )
+    marker_before = marker.read_bytes()
+    sql = marker.parent / "data/genesis.sql.gpg"
+    sql_before = sql.read_bytes()
+    repeat_env = env | {"PATH": f"{backup_env['bind']}:{os.environ['PATH']}"}
+    repeated = _run_local(backup_env, offsite, repeat_env)
+    assert repeated.returncode == 0, repeated.stdout + repeated.stderr
+    assert "could not reserve its exact date" in repeated.stdout
+    assert marker.read_bytes() == marker_before
+    assert sql.read_bytes() == sql_before
+    rollback = _run_local(
+        backup_env,
+        offsite,
+        repeat_env
+        | {
+            "GENESIS_BACKUP_TRANSCRIPT_POOL": "flat",
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": "",
+        },
+    )
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert "could not reserve its exact date" in rollback.stdout
+    assert marker.read_bytes() == marker_before
+    assert sql.read_bytes() == sql_before
+    clock.unlink()
+
+    # A corrupt object at the final name still appears in the listing.
+    # The newer date must remain unconfirmed after reading its exact bytes.
+    original = obj.read_bytes()
+    damaged = bytes([original[0] ^ 1]) + original[1:]
+    obj.write_bytes(damaged)
+    _next_second()
+    corrupt = _run_local(backup_env, offsite, repeat_env)
+    assert corrupt.returncode == 0, corrupt.stdout + corrupt.stderr
+    corrupt_status = json.loads(status_path.read_text())
+    assert corrupt_status["tier2_status"] == "partial" and corrupt_status["tier1_pushed"]
+    assert list(host.glob("*/COMPLETE")) == [marker]
+    assert obj.read_bytes() == damaged
+
+    # An occupied capture path inside Git is unsafe even before Tier 2.
+    before = set(host.iterdir())
+    unsafe_capture = clone / "private"
+    unsafe_capture.mkdir()
+    (unsafe_capture / "fixture.jsonl.gpg").write_bytes(b"test only")
+    git_before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone)
+    rejected = _run_local(
+        backup_env,
+        offsite,
+        repeat_env
+        | {
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(unsafe_capture),
+        },
+    )
+    assert rejected.returncode == 1, rejected.stdout + rejected.stderr
+    assert "capture directory is unsafe for backup collection" in rejected.stdout
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone) == git_before
+    assert not subprocess.check_output(["git", "ls-files", "private"], cwd=clone)
+    assert set(host.iterdir()) == before
+    (unsafe_capture / "fixture.jsonl.gpg").unlink()
+    unsafe_capture.rmdir()
+
+    # A retained encrypted-looking memory file without a live source must
+    # still be readable by this date's restore before the date can complete.
+    obj.write_bytes(original)
+    stale_memory = clone / "memory" / "vanished.md.gpg"
+    stale_memory.write_bytes(b"synthetic unreadable retained payload")
+    _next_second()
+    unreadable = _run_local(backup_env, offsite, repeat_env)
+    assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
+    assert "snapshot core ciphertext cannot be read" in unreadable.stdout
+    unreadable_status = json.loads(status_path.read_text())
+    assert unreadable_status["tier2_status"] == "partial" and unreadable_status["tier1_pushed"]
+    assert list(host.glob("*/COMPLETE")) == [marker]
+    assert stale_memory.read_bytes() == b"synthetic unreadable retained payload"
+    before = set(host.iterdir())
+
+    # A reachable HTTP error is not equivalent to a confirmed missing Qdrant collection.
+    _make_stub(backup_env["bind"] / "curl", '#!/bin/bash\nprintf "503"\n')
+    unreachable = _run_local(backup_env, offsite, repeat_env)
+    assert "off-site snapshot admission failed" in unreachable.stdout
+    unreachable_status = json.loads(status_path.read_text())
+    assert unreachable_status["tier2_status"] == "partial" and unreachable_status["tier1_pushed"]
+    assert set(host.iterdir()) == before
+
+
 def test_local_backend_writes_dated_snapshot_to_real_fs(backup_env, tmp_path):
     """End-to-end through the `local` backend (no stub): backup.sh writes a REAL
     dated snapshot tree to GENESIS_BACKUP_LOCAL_PATH with the encrypted SQL dump +

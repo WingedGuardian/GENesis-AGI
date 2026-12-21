@@ -1,0 +1,1 @@
+- Add opt-in verified all-project transcript publication through the normal backup entry, with verified payloads and create-only dated snapshots.

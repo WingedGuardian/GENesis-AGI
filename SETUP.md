@@ -252,12 +252,17 @@ Requires `smbclient` (`sudo apt-get install smbclient`).
 
 Off-site snapshots are written under `<share>/Genesis/<host>/`, where `<host>`
 defaults to the machine's hostname. **If you back up two machines that share a
-hostname to the same NAS, give each a distinct label** or their retention prunes
-will delete each other's snapshots:
+hostname to the same NAS, give each a distinct label** so backups and restores
+use separate host directories:
 ```
 GENESIS_BACKUP_NAS_HOST=this-machine-label
 ```
 (`restore.sh` reads the same variable to find the source snapshot dir.)
+
+The default transcript writer uses flat dated snapshots. For opt-in verified
+all-project capture, first qualify the storage backend, commission its
+generation, and seed the retained captures. Follow the
+[transcript backup and restore procedures](docs/reference/transcript-restore.md#enable-verified-publication).
 
 **Extra directories (optional).** To keep install-local data no other backup
 section knows about, list directories under your home directory, separated by
