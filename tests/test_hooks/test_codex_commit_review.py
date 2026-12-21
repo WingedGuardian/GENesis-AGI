@@ -43,7 +43,9 @@ def event(worktree, *args):
 def isolated_env(fixture_home):
     return {
         **{k: v for k, v in os.environ.items() if k.startswith(("_TEST_REVIEW_BUDGET_", "_TEST_GH_CODEX_"))},
-        "PATH": os.defpath,
+        # The contained interpreter lives outside os.defpath. The budget
+        # launcher and the Git post-commit hook both invoke python3 by name.
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
         "HOME": str(fixture_home),
         "GENESIS_HOME": str(fixture_home / ".genesis"),
         "GIT_CONFIG_NOSYSTEM": "1",

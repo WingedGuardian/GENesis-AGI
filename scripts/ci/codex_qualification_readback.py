@@ -27,7 +27,7 @@ def required_cases():
     adapters = {f"tests/test_hooks/test_codex_validator_adapter_native.py::test_native_adapter_controls_sink[{case}-{instrument}-{client}]"
                 for instrument, cases in (("adapter", allow + deny), ("noop", deny)) for case in cases for client in CLIENTS}
     commits = {f"tests/test_hooks/test_codex_commit_activation_native.py::test_project_commit[{case}-{client}]"
-               for case in ("disabled", "current", "missing", "stale", "approval", "dependency", "drift")
+               for case in ("disabled", "current", "missing", "stale", "approval", "dependency", "drift", "select")
                for client in CLIENTS}
     return (hooks | adapters | commits | {f"{prefix}test_native_approval[{decision}]" for decision in APPROVAL_DECISIONS}
             | {f"{prefix}test_canonical_ask_route[{mode}-{client}]" for mode in ASK_MODES for client in CLIENTS}
@@ -107,7 +107,7 @@ def check_inherited_receipt(nodeid, root, evidence):
                 or (refs / "selected").read_text().strip() != after
                 or (refs / "launcher").read_text().strip() != before
                 or (refs / "feature/reflection").read_text().strip() != before
-                or bool(markers) != (case in {"stale", "approval", "drift", "dependency"})):
+                or bool(markers) != (case in {"stale", "approval", "drift", "dependency", "select"})):
             raise ValueError("native commit effect contradicts its case")
         return
     if "test_codex_native.py::" in nodeid:

@@ -43,6 +43,49 @@ def pin(env, hook):
     env[PIN + "SHA256"] = hashlib.sha256(hook.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("args", [
+    ["-a"], ["-qam", "test"], ["--all"], ["--include", "f.py"], ["--only"],
+    ["-p"], ["--interactive"], ["--patc"], ["--inte"], ["f.py"], ["--", "f.py"],
+    ["--pathspec-from-file=paths"], ["--pathspec-from-f=paths"], ["--gpg-sign", "-a"],
+    ["--gpg-sign", "f.py"], ["-Skey", "-i"], ["--fixup=reword:HEAD"], ["--unknown"],
+    ["--gpg-sign", "-m", "another message"],
+])
+def test_active_selection_refused(repo, home, monkeypatch, args):  # noqa: F811
+    install(repo)
+    prepare_case("current", repo, home, monkeypatch)
+    (repo / "f.py").write_text("value = 99\n")
+    payload = event(repo, "-m", "fixture", *args)
+    result = invoke(repo, payload, isolated_env(home) | {FLAG: "1"})
+    assert result.returncode == 2 and "staged-only" in result.stderr and not result.stdout
+
+
+@pytest.mark.parametrize("args", [
+    ["-qsm", "message with [scope]"], ["-m", "-a"], ["-mtext", "--amend"],
+    ["--author=test", "--message", "f.py"], ["--no-edit", "--amend"], ["--gpg-sign=key"],
+    ["-Skey", "-F", "msg"], ["--allow-empty", "--cleanup=verbatim", "-F", "file"],
+])
+def test_active_index_only_forms(adapter, tmp_path, args):  # noqa: F811
+    calls = []
+    assert adapter.decide(event(tmp_path, *args), staged_only=True,
+                          check_commit=lambda *_: calls.append(True)) is None
+    assert calls == [True]
+
+
+def test_active_non_commit_and_unresolved_words(repo, home, monkeypatch):  # noqa: F811
+    install(repo)
+    env = isolated_env(home)
+    payload = event(repo, *prepare_case("current", repo, home, monkeypatch))
+    for suffix in (" -a", " -m $MESSAGE", " -m *", " -m {one,two}", " -m $MESSAGE --dry-run"):
+        action = event(repo)
+        action["tool_input"]["command"] += suffix
+        result = invoke(repo, action, env | {FLAG: "1"})
+        assert result.returncode == 2 and "staged-only" in result.stderr
+    assert invoke(repo, event(repo, "-am", "fixture"), env).returncode == 0
+    payload["tool_input"]["command"] = "git status --short"
+    assert invoke(repo, payload, env | {FLAG: "1"}).returncode == 0
+    assert invoke(repo, event(repo, "--dry-run", "-a"), env | {FLAG: "1"}).returncode == 0
+
+
 @pytest.mark.parametrize(("case", "reason"), [
     ("missing", "without review"), ("current", None), ("docs", None),
     ("stale", "without review"), ("insufficient-depth", "depth"),

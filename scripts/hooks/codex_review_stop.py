@@ -36,6 +36,7 @@ from shell_parse import (  # noqa: E402
     git_subcommand,
     git_subcommand_index,
     mentions,
+    words_with_quoting,
 )
 
 
@@ -159,8 +160,45 @@ def _request_identity_reason(argv: list[str]) -> Fixable | None:
     )
 
 
+def _literal_commit(seg) -> bool:
+    """A message expansion can inject a path or consume an apparent dry-run flag."""
+    words = words_with_quoting(seg.raw)
+    return words is not None and [word for word, _ in words] == seg.argv and all(
+        "$" not in word and "`" not in word
+        and (quoted or not any(ch in word for ch in "*?[{}"))
+        for word, quoted in words
+    )
+
+
+def _index_only(args: list[str]) -> bool:
+    """Accept only exact metadata options. Git accepts abbreviated selectors."""
+    values = {"--message", "--file", "--author", "--date", "--template",
+              "--reuse-message", "--reedit-message", "--cleanup", "--squash"}
+    switches = {"--amend", "--no-edit", "--edit", "--signoff", "--reset-author",
+                "--quiet", "--verbose", "--allow-empty", "--allow-empty-message",
+                "--no-gpg-sign", "--no-verify", "--verify", "--no-dry-run"}
+    rest = iter(args)
+    for arg in rest:
+        name, eq, _ = arg.partition("=")
+        if arg in switches or name == "--gpg-sign" or (name == "--trailer" and eq):
+            continue
+        if name in values:
+            if not eq and next(rest, None) is None:
+                return False
+            continue
+        # -S takes only an attached key. Message/file options take the
+        # remaining cluster or the next word, even if it resembles a flag.
+        match = re.fullmatch(r"-[eqsv]*(?:([mFCctS])(.*))?", arg, re.DOTALL)
+        if not match or arg == "-":
+            return False
+        if match[1] and match[1] != "S" and not match[2] and next(rest, None) is None:
+            return False
+    return True
+
+
 def decide(
     payload: object, *, check_commit: Callable[[dict, str], str | None] | None = None,
+    staged_only: bool = False,
 ) -> str | None:
     """None permits execution; a reason requires denial, never a native ask."""
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
@@ -176,6 +214,8 @@ def decide(
         if mentions(command, re.compile(r"\b(?:git|gh)\b")):
             return Fixable(f"Cannot classify this shell action: {blind.cause}. {blind.hint}")
         return None
+    if staged_only and any(git_subcommand(seg.argv) == "commit" and not _literal_commit(seg) for seg in segs):
+        return Fixable("Use literal staged-only commit arguments. Put complex messages in a file with -F.")
     actions = [
         seg for seg in segs if not _non_mutating(seg) and (
             git_subcommand(seg.argv) == "commit" or (
@@ -202,6 +242,16 @@ def decide(
                 "Use git -C followed by one literal absolute directory that is already "
                 "its own real path (no symlink, no .., no /proc/self link; check it with "
                 "realpath); other global options are unsupported."
+            )
+        # The shared checker must independently take its content-bound path.
+        # Its fallback trusts marker age for forms it regards as selecting paths.
+        if staged_only and (
+            not _index_only(seg.argv[git_subcommand_index(seg.argv) + 1:])
+            or commits._commit_can_select_content(seg.argv)
+        ):
+            return Fixable(
+                "Use a staged-only commit. Stage the intended changes separately, review and mark "
+                "that index, then run git -C /absolute/worktree commit -m 'message' without paths."
             )
         if check_commit is not None:
             return check_commit(payload, effective_cwd)
@@ -332,7 +382,7 @@ def shared_commit_main(*, active: bool = False) -> int:
             raise Refused("Could not establish the Codex tool's working directory.")
         if not isinstance(command, str) or not command.strip():
             raise Refused("Could not read the Codex tool action.")
-        reason = decide(payload, check_commit=check_commit)
+        reason = decide(payload, check_commit=check_commit, staged_only=active)
         if reason is not None:
             print(f"BLOCKED: {reason}", file=sys.stderr)
             if not isinstance(reason, Fixable):

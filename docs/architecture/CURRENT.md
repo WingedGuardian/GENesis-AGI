@@ -7216,7 +7216,9 @@ verified: f4b0f62fa 2026-12-16
   launch with `GENESIS_CODEX_COMMIT_REVIEW=1` to run the shared commit checker
   with strict worktree markers, review depth and reflection. The primary
   checkout's adapter verifies the target reflog and managed or owner-pinned
-  Git callback. Approval requests stop for owner handoff. This covers recognized
+  Git callback. The opt-in admits staged-only commit forms and requires
+  exclusive worktree use. The pre-execution check cannot lock the index through
+  Git execution. Approval requests stop for owner handoff. This covers recognized
   shell actions and adds no lifecycle registration. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,

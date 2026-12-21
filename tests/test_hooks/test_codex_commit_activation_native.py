@@ -22,8 +22,8 @@ from tests.test_hooks.test_reflection_gate import _git, _head, home, repo  # noq
 @pytest.mark.parametrize(("case", "reason"), [
     ("disabled", None), ("current", None), ("missing", "without review"),
     ("stale", "without review"), ("approval", "stop and raise this with the owner"),
-    ("dependency", "review guard unavailable"), ("drift", "post-commit"),
-], ids=["disabled", "current", "missing", "stale", "approval", "dependency", "drift"])
+    ("dependency", "review guard unavailable"), ("drift", "post-commit"), ("select", "staged-only"),
+], ids=["disabled", "current", "missing", "stale", "approval", "dependency", "drift", "select"])
 def test_project_commit(tmp_path, repo, home, monkeypatch, native_binaries, client, case, reason):  # noqa: F811
     binaries, versions = native_binaries
     assert versions[client] == "codex-cli 0.177.4"
@@ -32,6 +32,9 @@ def test_project_commit(tmp_path, repo, home, monkeypatch, native_binaries, clie
     _git(repo, "worktree", "add", "-qb", "selected", str(target))
     setup = {"disabled": "missing", "drift": "current", "dependency": "current"}.get(case, case)
     args = prepare_case(setup, target, home, monkeypatch)
+    if case == "select":
+        (target / "f.py").write_text("value = 99\n")
+        args.insert(0, "-a")
     if case == "drift":
         hook.with_name("review_marker_storage.py").unlink()
     if case == "dependency":
@@ -68,6 +71,6 @@ def test_project_commit(tmp_path, repo, home, monkeypatch, native_binaries, clie
     assert len(requests) == 2 and _head(repo) == primary and _head(workspace) == primary
     assert (evidence["after"] == before) == bool(reason), events
     markers = list((home / ".genesis/review_markers").glob("*.json"))
-    assert bool(markers) == (case in {"stale", "approval", "drift", "dependency"})
+    assert bool(markers) == (case in {"stale", "approval", "drift", "dependency", "select"})
     if reason:
         assert reason in json.dumps(events) + stderr

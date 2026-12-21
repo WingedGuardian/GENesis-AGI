@@ -55,7 +55,9 @@ Follow the stop and handoff procedure in `docs/reference/codex-review-stop.md`.
 Keep the applicable review, reflection and independent-delivery procedures.
 Owner-attended review and multipurpose sessions can start with
 `GENESIS_CODEX_COMMIT_REVIEW=1 codex` to enforce shared staged review, depth
-and reflection. Follow the reference above for managed hook sync, custom
+and reflection. Stage separately and commit the reviewed index with literal
+arguments and no paths. Keep exclusive use of the worktree until Git finishes.
+Follow the reference above for managed hook sync, custom
 verification, strict marking and rollback. With the flag unset the review hook
 checks budgets only. Transcript-backed PR-opening checks and standing closing
 mode remain in Claude Code.

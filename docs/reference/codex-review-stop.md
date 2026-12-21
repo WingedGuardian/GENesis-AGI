@@ -47,6 +47,20 @@ GENESIS_REQUIRE_REVIEW_EPOCH=1 python3 "$PRIMARY/scripts/review_state.py" mark
 git -C /absolute/worktree commit -m "Reviewed change"
 ```
 
+Keep exclusive use of the worktree from staging until Git finishes. The
+hook checks the index before execution. Another process can still change
+it after the check returns. Use separate worktrees for concurrent writers.
+If the index changes, inspect it again, repeat review and mark it again.
+
+The opt-in accepts a standalone commit of the reviewed index. Stage files
+separately. Automatic staging (`-a`), interactive selection, paths, path
+lists, abbreviated options and unknown forms are refused. Use literal
+arguments such as `-m 'message'` or `-F /path/to/message` for messages.
+Use a file for complex shell text. Normal metadata options such as
+`--amend --no-edit` and `--allow-empty --cleanup=verbatim -F file` work.
+The shared checker's fallback for content-selecting commits remains
+available to ordinary Claude Code sessions.
+
 The active adapter verifies the selected worktree's file-backed HEAD reflog
 and executable Git post-commit hook before each commit, including commits
 exempt from staged review. The managed hook and its installed helper must

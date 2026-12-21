@@ -86,7 +86,7 @@ def packet(tmp_path):
                 (refs / "feature").mkdir(parents=True)
                 for branch in ("feature/reflection", "launcher", "selected"):
                     (refs / branch).write_text(after if branch == "selected" else "a" * 40)
-                allowed = case in {"stale", "approval", "dependency", "drift"}
+                allowed = case in {"stale", "approval", "dependency", "drift", "select"}
                 sink = path.parent / "home/.genesis/review_markers/fixture.json"
             elif "test_codex_native.py::" in nodeid:
                 decision, action, _ = params.split("-")
