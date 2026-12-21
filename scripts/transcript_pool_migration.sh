@@ -121,7 +121,8 @@ publish_record() {
     if ! backend_put_atomic_new "$source" "$destination" "$_work"; then
         # A successful server operation can lose its acknowledgment.
         backend_get_probe "$destination" "$_work/publish-readback" \
-            && cmp -s -- "$source" "$_work/publish-readback" || return 1
+            && cmp -s -- "$source" "$_work/publish-readback" \
+            && backend_fence_file "$destination" || return 1
     fi
 }
 
@@ -151,6 +152,10 @@ migrate() {
     _backend_id="$(printf '%s' "$backend_identity" | sha256sum)"
     _backend_id="${_backend_id%% *}"
     if generation="$(read_generation)"; then
+        if [[ "$action" = commission || "$action" = seed ]]; then
+            backend_fence_file "$_family/$generation/generation.json.gpg" &&
+                backend_fence_file "$_locator" || fail "generation authority could not be made durable"
+        fi
         if [[ "$action" = seed || "$action" = export ]]; then
             _run_seed_batch "$action" "$generation" "$2" "$3" "${@:5}"
             return

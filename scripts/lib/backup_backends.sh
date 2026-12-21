@@ -34,6 +34,7 @@
 #   backend_get_probe <remote-file> <local-file>   0 transferred, 3 absent, 1 unknown
 #   backend_check_atomic_new <remote-dir> <scratch>   0 create-only publish works, 4 unsupported, 1 unknown
 #   backend_put_atomic_new <local-file> <remote-file> <scratch>   verify stage, publish without replacement
+#   backend_fence_file <remote-file>   sync a Local file and its directory chain
 #   backend_exists <remote-path>             exit 0 if present, else 1
 #   backend_delete <remote-path-or-dir>      recursive delete
 #   backend_available                        exit 0 if the backend tool/config is usable
@@ -600,6 +601,24 @@ backend_check_atomic_new() {
     esac
 }
 
+backend_fence_file() {
+    local relative="$1"
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        smb) return 0 ;;  # Samba retains the verified transfer contract.
+        local)
+            _local_generated_entry "$relative" file || return 1
+            local -a entries=("$_BACKEND_LOCAL_ROOT/$relative")
+            while [[ "$relative" = */* ]]; do
+                relative="${relative%/*}"
+                entries+=("$_BACKEND_LOCAL_ROOT/$relative")
+            done
+            _t_xfer sync -- "${entries[@]}" "$_BACKEND_LOCAL_ROOT"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 # Stage in the same directory. SMB PUT can replace files, so the caller must
 # hold the shared writer lock in the private namespace. Also require affirmative
 # absence at the randomly generated stage name before ever writing to it.
@@ -613,7 +632,9 @@ backend_put_atomic_new() {
                 stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$parent" .partial.XXXXXXXXXX); then
                 if _t_xfer cp -T -- "$source" "$stage" &&
                     _t_xfer cmp -s -- "$source" "$stage" &&
-                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target"; then
+                    _t_xfer sync -- "$stage" &&
+                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target" &&
+                    backend_fence_file "$target"; then
                     rc=0
                 fi
                 _t_ctl rm -f -- "$stage" || true

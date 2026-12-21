@@ -1,6 +1,8 @@
 """Exercise verified-generation commissioning through the operator command."""
 
 import fcntl
+import hashlib
+import importlib
 import os
 import re
 import shutil
@@ -617,3 +619,58 @@ def test_seed_and_export_refuse_truncated_row_stream(migration, tmp_path):
     assert partial.returncode == 1
     assert "row read was incomplete" in partial.stderr
     assert command("export", seed.stdout.strip(), tmp_path, 30).returncode == 0
+
+
+def test_local_seed_fences_inventory_and_objects_even_on_retry(migration, tmp_path):
+    command, target, _, _ = migration
+    generation = command("commission").stdout.strip()
+    captures, capture = _seed_captures(tmp_path)
+    sync = tmp_path / "sync"
+    log = tmp_path / "sync.log"
+    sync.write_text(
+        '#!/usr/bin/env bash\n'
+        '{ printf "%s\\t" "$@"; printf "\\n"; } >>"$FIXTURE_SYNC_LOG"\n'
+        'if [[ -n "${FIXTURE_FAIL_FENCE:-}" && "$*" == *"$FIXTURE_FAIL_FENCE"* ]]; then exit 1; fi\n'
+        'exec /usr/bin/sync "$@"\n'
+    )
+    sync.chmod(0o700)
+    settings = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "FIXTURE_SYNC_LOG": str(log)}
+    seeded = command("seed", "new", captures, 30, **settings)
+    assert seeded.returncode == 0, seeded.stderr
+    batch = seeded.stdout.strip()
+    remote = target / "Genesis/unit-host/transcript-verified" / generation
+    inventory = remote / "seeds" / f"{batch}.json.gpg"
+    obj = next((remote / "objects").glob("*.gpg"))
+    claims = [line.rstrip("\t").split("\t") for line in log.read_text().splitlines()]
+    for file in (inventory, obj):
+        assert ["--", *map(str, (file, file.parent, remote, *remote.parents[:3], target))] in claims
+    assert any("/seeds/.partial." in arg for claim in claims for arg in claim)
+
+    retry = command("seed", batch, captures, 30, **settings, FIXTURE_FAIL_FENCE=str(obj))
+    assert retry.returncode == 1
+    assert "unresolved" in retry.stderr
+    assert obj.read_bytes() == capture.read_bytes()
+    recovered = command("seed", batch, captures, 30, **settings)
+    assert recovered.returncode == 0, recovered.stderr
+
+
+def test_export_refuses_success_after_directory_sync_failure(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent / "lib"))
+    seed = importlib.import_module("transcript_seed")
+    source = tmp_path / "download"
+    payload = b"fixture ciphertext already verified by the GPG layer"
+    source.write_bytes(payload)
+    name = "fixture.jsonl.gpg"
+    row = [name, f"{time.time_ns()}-{hashlib.sha256(payload).hexdigest()}.gpg", len(payload)]
+    target = tmp_path / name
+
+    def fail_fence(directory):
+        assert directory == tmp_path
+        raise OSError("fixture directory sync failure")
+
+    monkeypatch.setattr(seed, "verify_capture", lambda *_: None)
+    monkeypatch.setattr(seed, "_fsync_directory", fail_fence)
+    with pytest.raises(OSError, match="fixture directory sync failure"):
+        seed.export_capture(source, target, row, tmp_path, b"synthetic")
+    assert target.read_bytes() == payload
+    assert not list(tmp_path.glob(".seed-export-*"))

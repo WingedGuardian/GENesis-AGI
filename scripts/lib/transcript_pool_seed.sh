@@ -18,7 +18,8 @@ _seed_install_object() {
     backend_put_atomic_new "$_work/seed-source" "$remote" "$_work" || true
     # Success and uncertain promotion both require evidence at the final name.
     backend_get_probe "$remote" "$_work/seed-final" &&
-        _seed_verify_object "$_work/seed-final" "$object" "$size"
+        _seed_verify_object "$_work/seed-final" "$object" "$size" &&
+        backend_fence_file "$remote"
 }
 
 _run_seed_batch() {
@@ -52,6 +53,9 @@ _run_seed_batch() {
     fi
     _seed_python read "$_work/seed-inventory-download" "$_work" "${bind[@]}" > "$_work/seed-rows" \
         || fail "seed inventory could not be authenticated"
+    if [ "$action" = seed ]; then
+        backend_fence_file "$inventory" || fail "seed inventory could not be made durable"
+    fi
 
     if [ "$action" = export ]; then
         export_dir="$(mktemp -d -p "$input" "seed-export-$batch.XXXXXXXX")" \
@@ -73,7 +77,8 @@ _run_seed_batch() {
                 _seed_python export "$downloaded" "$_work" --target "$export_dir/$name" \
                     --object-id "$object" --size "$size" || rc=1
             else
-                _seed_verify_object "$downloaded" "$object" "$size" || rc=1
+                _seed_verify_object "$downloaded" "$object" "$size" &&
+                    backend_fence_file "$remote" || rc=1
             fi
         elif [ "$rc" -eq 3 ] && [ "$action" = seed ]; then
             if ! $checked_objects; then

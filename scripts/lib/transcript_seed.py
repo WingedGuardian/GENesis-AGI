@@ -16,6 +16,8 @@ from transcript_archive import (
     _POOL_GENERATION,
     _POOL_HOST,
     _capture_timestamp,
+    _fence_directory_entries,
+    _fsync_directory,
     capture_index,
     capture_rows,
     checksum,
@@ -83,18 +85,23 @@ def export_capture(source, target, row, scratch, key):
     pool_verify(source, object_id, size)
     verify_capture(source, name, scratch, key)
     timestamp = _capture_timestamp(object_id.split("-", 1)[0])
-    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".seed-export-") as stage:
-        with source.open("rb") as capture:
-            shutil.copyfileobj(capture, stage)
-        stage.flush()
-        pool_verify(Path(stage.name), object_id, size)
-        os.utime(stage.fileno(), ns=(timestamp, timestamp))
-        if os.fstat(stage.fileno()).st_mtime_ns != timestamp:
-            raise ValueError("export filesystem cannot preserve capture time")
-        os.fsync(stage.fileno())
+    fd, stage = tempfile.mkstemp(dir=target.parent, prefix=".seed-export-")
+    try:
+        with os.fdopen(fd, "wb") as destination, source.open("rb") as capture:
+            shutil.copyfileobj(capture, destination)
+            destination.flush()
+            pool_verify(Path(stage), object_id, size)
+            os.utime(destination.fileno(), ns=(timestamp, timestamp))
+            if os.fstat(destination.fileno()).st_mtime_ns != timestamp:
+                raise ValueError("export filesystem cannot preserve capture time")
+            os.fsync(destination.fileno())
         # The export directory was created for this attempt. Link the complete
         # bytes into view without replacing an existing name on a collision.
-        os.link(stage.name, target)
+        os.link(stage, target)
+    finally:
+        Path(stage).unlink(missing_ok=True)
+    _fsync_directory(target.parent)
+    _fence_directory_entries(target.parent)
 
 
 def main():

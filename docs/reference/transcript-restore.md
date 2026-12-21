@@ -157,10 +157,16 @@ never reached the share, start a new batch. If the local capture now has
 different bytes, keep the old batch for recovery and give the new bytes a
 separate batch.
 
+With the Local backend, seed flushes staged files before promotion and flushes
+the inventory, objects and their directory entries before reporting success.
+An unsuccessful flush leaves the batch unconfirmed. Retry the same ID to check
+the existing bytes and finish the flush without replacing them.
+
 Export authenticates the selected inventory and verifies both the ciphertext
 and its decoded capture before installing the encrypted copy. It prints the
 path of a new private directory under the supplied output parent and preserves
-capture modification times. A partial export leaves its verified files
+capture modification times. Success requires flushing the files and directory
+entries. A partial export leaves its verified files
 available and reports unresolved rows. A batch exits 1 for incomplete work,
 73 for contention, or 124 when its deadline expires. On cancellation or
 deadline the supervisor terminates the worker group, with two seconds for
