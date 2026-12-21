@@ -125,9 +125,16 @@ marker reads require that identity to still match. A stale or unbound marker
 cannot clear a review requirement in this mode, even if it is still on disk
 after a successful commit. The strict reader uses the selected worktree's
 marker and treats unreadable, malformed or larger-than-1-MiB records as
-invalid. Strict marking exits with an error and leaves the marker untouched
-when a stable reflog identity cannot be established. Ordinary sessions keep
-their existing review policy.
+invalid. Strict marking requires a usable reflog. Ordinary marking can still
+proceed if the identity stays unavailable throughout. Both writers refuse
+when availability changes during marking.
+
+Failures before replacement leave the previous file alone unless Git retires
+it. If confirmation fails after replacement, the writer replaces its own
+unconfirmed marker with an empty object to prevent legacy fallback. A newer
+mark is left alone. Readers do not wait for confirmation, so wait for `mark`
+to succeed before committing. If storage errors prevent retirement, check the
+worktree and re-mark before using it. Neither reader's lookup policy changes.
 
 The reflog fingerprint uses a 4 KiB tail. Strict mode validates the complete
 final reflog record up to 1 MiB, including its terminating newline.

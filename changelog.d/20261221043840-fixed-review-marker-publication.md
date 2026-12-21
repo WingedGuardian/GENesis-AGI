@@ -1,1 +1,1 @@
-- Review marking now reports a conflict when a commit changes the worktree during marking. Updated writers publish complete markers atomically and refuse to overwrite a newer commit's review with an earlier one.
+- Review marking now reports a conflict if the commit or reflog availability changes during marking. Updated writers retire unconfirmed markers without clearing newer reviews. Sync the managed Git hooks to cancel pending marks on commit.

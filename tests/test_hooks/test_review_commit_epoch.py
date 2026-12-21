@@ -292,6 +292,50 @@ def test_marker_publication_failure_and_recovery(review_repo, monkeypatch, phase
     assert state.has_valid_review_marker(cwd)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("failure", ["commit", "transient", "error", "recovered", "successor"])
+def test_failed_confirmation_cannot_grant_review_credit(review_repo, monkeypatch, failure, legacy):
+    state, repo, evidence = review_repo
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    if legacy:
+        state._LEGACY_STATE_FILE.write_bytes(marker.read_bytes())
+    newer = dict(json.loads(marker.read_text()), newer=True)
+    epoch = state._commit_epoch
+    samples = 0
+
+    def sample(worktree):
+        nonlocal samples
+        samples += 1
+        if failure == "recovered" and samples < 3:
+            return None
+        if samples == 3:
+            if failure == "commit":
+                git(repo, "commit", "--allow-empty", "-qm", "after publication")
+            elif failure == "error":
+                raise OSError("fixture confirmation failure")
+            elif failure != "recovered":
+                if failure == "successor":
+                    replacement = marker.with_suffix(".new")
+                    replacement.write_text(json.dumps(newer))
+                    replacement.replace(marker)
+                return None
+        return epoch(worktree)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "_commit_epoch", sample)
+        if failure in {"commit", "recovered"}:
+            patch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+        assert not state.mark_reviewed(str(evidence), cwd=cwd)
+    assert samples == 3
+    assert json.loads(marker.read_text()) == (newer if failure == "successor" else {})
+    assert state.has_valid_review_marker(cwd) == (failure == "successor")
+    monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    assert state.has_valid_review_marker(cwd) == (failure == "successor")
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+
+
 def test_pending_file_from_interrupted_writer_is_never_review_credit(review_repo):
     state, repo, evidence = review_repo
     cwd = str(repo)

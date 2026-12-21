@@ -651,6 +651,25 @@ def _pending_marker(path: Path):
                 scratch.unlink(missing_ok=True)
 
 
+def _confirm_publication(path: Path, scratch: Path, fd: int, cwd: str | None, epoch: str | None) -> bool:
+    """Confirm under the writer lock, retiring only our own refused publication."""
+    confirmed = False
+    try:
+        confirmed = _commit_epoch(cwd) == epoch and os.path.samestat(os.fstat(fd), path.lstat())
+        return confirmed
+    finally:
+        if not confirmed:
+            # The original inode stays open, so its identity cannot be recycled.
+            # Reuse the now vacant pending name and its cleanup. A complete empty
+            # object shadows global fallback without changing either reader.
+            with scratch.open("x") as tombstone:
+                tombstone.write("{}\n")
+            # Publishers share the lock. Concurrent Git cleanup can only cancel
+            # this rename or retire the marker itself.
+            if os.path.samestat(os.fstat(fd), path.lstat()):
+                os.replace(scratch, path)
+
+
 def _review_details(agent_output_path: str | None, cwd: str | None, source: str, clean: bool) -> dict | None:
     """Collect evidence and staged hashes while managed cleanup can cancel this mark."""
     # Check 1 (advisory): gstack corroboration — recorded, never refuses.
@@ -743,13 +762,12 @@ def mark_reviewed(
                 print("REFUSED: Worktree commit identity changed. Check it and re-mark.", file=sys.stderr)
                 return False
             scratch.replace(path)
-            # Delayed cleanup can retire our marker without changing HEAD
-            # again. Check the inode we still hold open, never unlink a successor.
-            if _commit_epoch(cwd) != epoch or not os.path.samestat(os.fstat(stream.fileno()), path.lstat()):
+            if not _confirm_publication(path, scratch, stream.fileno(), cwd, epoch):
                 print("REFUSED: Review marker superseded. Check the worktree and re-mark.", file=sys.stderr)
                 return False
     except OSError as exc:
-        print(f"REFUSED: Could not publish the review marker ({exc}). Check the worktree and re-mark.",
+        print(f"REFUSED: Could not verify review evidence or marker publication ({exc}). "
+              "Check the worktree and re-mark before relying on any remaining marker.",
               file=sys.stderr)
         return False
     level, adversarial, depth_msg = state["level"], state["adversarial"], state["depth_evidence"]
