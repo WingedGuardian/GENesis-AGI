@@ -7211,12 +7211,15 @@ verified: f4b0f62fa 2026-12-16
   substitution-built scripts, variable-named programs). Guards that do not
   read the blind spot (`full_suite_guard`, `worktree_cwd_guard`,
   `pr_open_review_gate`, `issue_premise_gate`) are unchanged by it.
-  Codex's local CLI also has a budget-only shell action hook in
-  `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
-  existing commit/request budget decisions, denies approval-required or unknown
-  evidence, and returns control to the user without native approval or Genesis
-  lifecycle registration. It does not enforce the Claude Code commit reflection gate or
-  cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
+  The Codex review hook in `.codex/config.toml` checks commit and request
+  budgets by default. Owner-attended review and multipurpose sessions can
+  launch with `GENESIS_CODEX_COMMIT_REVIEW=1` to run the shared commit checker
+  with strict worktree markers, review depth and reflection. The primary
+  checkout's adapter verifies the target reflog and managed or owner-pinned
+  Git callback. The opt-in admits staged-only commit forms and requires
+  exclusive worktree use. The pre-execution check cannot lock the index through
+  Git execution. Approval requests stop for owner handoff. This covers recognized
+  shell actions and adds no lifecycle registration. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,
   confirmation consumption, findings, reflection keys, marks and reviewer
