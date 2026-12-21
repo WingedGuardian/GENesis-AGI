@@ -1,5 +1,6 @@
 """Exercise verified-generation commissioning through the operator command."""
 
+import errno
 import fcntl
 import hashlib
 import importlib
@@ -673,4 +674,34 @@ def test_export_refuses_success_after_directory_sync_failure(tmp_path, monkeypat
     with pytest.raises(OSError, match="fixture directory sync failure"):
         seed.export_capture(source, target, row, tmp_path, b"synthetic")
     assert target.read_bytes() == payload
+    assert not list(tmp_path.glob(".seed-export-*"))
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_export_on_filesystem_without_hard_links(tmp_path, monkeypatch, target_exists):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent / "lib"))
+    seed = importlib.import_module("transcript_seed")
+    source = tmp_path / "download"
+    payload = b"synthetic fixture ciphertext"
+    source.write_bytes(payload)
+    name = "fixture.jsonl.gpg"
+    timestamp = time.time_ns()
+    row = [name, f"{timestamp}-{hashlib.sha256(payload).hexdigest()}.gpg", len(payload)]
+    target = tmp_path / name
+
+    def refuse_link(*_):
+        raise OSError(errno.EOPNOTSUPP, "fixture filesystem refuses hard links")
+
+    monkeypatch.setattr(seed, "verify_capture", lambda *_: None)
+    monkeypatch.setattr(seed.os, "link", refuse_link)
+    if target_exists:
+        existing = b"existing bytes must survive"
+        target.write_bytes(existing)
+        with pytest.raises(FileExistsError):
+            seed.export_capture(source, target, row, tmp_path, b"synthetic")
+        assert target.read_bytes() == existing
+    else:
+        seed.export_capture(source, target, row, tmp_path, b"synthetic")
+        assert target.read_bytes() == payload
+        assert target.stat().st_mtime_ns == timestamp
     assert not list(tmp_path.glob(".seed-export-*"))
