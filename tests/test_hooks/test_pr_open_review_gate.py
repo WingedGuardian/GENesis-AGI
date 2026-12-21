@@ -461,6 +461,49 @@ class TestOtherRepositories:
         r = _run(box, cmd, cwd=box.tmp)
         assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
 
+    def test_a_second_opening_cd_may_not_run(self, box):
+        # `cd /missing && cd <reviewed>; gh pr create`: the first cd fails, the second
+        # is skipped, and gh runs in the unreviewed worktree.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"cd {box.tmp}/missing && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_an_or_chained_opening_cd_may_not_run(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"cd {other} || cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_named_repo_does_not_pin_the_head_through_a_skippable_cd(self, box):
+        # #5971: --repo pins the target only; gh opens the branch it was left on.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE} --repo {PUBLIC}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "--head" in r.stderr, r.stderr
+
+    def test_a_named_repo_and_head_pass_through_a_skippable_cd(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = (
+            f"test -f {box.tmp}/nonexistent && cd {box.wt}; "
+            f"{CREATE} --repo {PUBLIC} --head feat/x"
+        )
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 0, r.stderr
+
+    def test_a_cd_after_the_create_does_not_count(self, box):
+        _agent(box)
+        assert _run(box, f"{CREATE} --repo {PUBLIC} && cd {box.tmp}").returncode == 0
+        assert _run(box, f"{CREATE}; cd {box.tmp}; echo done").returncode == 0
+
     def test_a_cd_that_may_not_run_from_outside_any_repo_still_passes(self, box):
         _agent(box)
         cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"

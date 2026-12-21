@@ -1208,14 +1208,14 @@ def _directory_untracked(guard, segs: list, seg) -> bool:
 
 
 def _cd_may_not_have_run(segs: list, seg) -> bool:
-    """A `cd` after any other step may be conditional, or text in a heredoc body."""
-    opening = True
-    for earlier in segs:
+    """A `cd` after the first step may not run: it can be conditional, follow a `cd`
+    that failed (`cd a && cd b`), or be text in a heredoc body. Only a first-step `cd`
+    is certain, and a missing target there fails the directory read itself. A `cd`
+    after the create does not count."""
+    for i, earlier in enumerate(segs):
         if earlier is seg:
             return False
-        if earlier.exe != "cd":
-            opening = False
-        elif not opening:
+        if i and earlier.exe == "cd":
             return True
     return False
 
@@ -1226,16 +1226,13 @@ def _skipped_cd_dirs(guard, segs: list, seg, cmd: str, payload) -> list:
     two cases ``_effective_cwd`` cannot answer: a repeated `cd` (it looks a segment up by
     its text, so the first occurrence wins), and a relative `cd` after a skippable one
     (it resolves against a directory that depends on whether the earlier one ran)."""
-    opening, skippable, dirs, seen = True, False, [], set()
-    for earlier in segs:
+    skippable, dirs, seen = False, [], set()
+    for i, earlier in enumerate(segs):
         if earlier is seg:
             break
         repeated = earlier.raw in seen
         seen.add(earlier.raw)
-        if earlier.exe != "cd":
-            opening = False
-            continue
-        if opening:
+        if earlier.exe != "cd" or i == 0:  # a first-step `cd` always runs
             continue
         target = guard._cd_target(earlier.raw)
         relative = isinstance(target, str) and not os.path.isabs(os.path.expanduser(target))
@@ -1721,9 +1718,17 @@ def _judge(
                 )
             )
         ):
-            raise _Unverifiable("a `cd` after another step may not have run; use --repo")
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name --repo and --head"
+            )
         if scope == "out":
             return False, head, None, None, "", None
+        # A named repo pins the target, never the branch: the head is still read
+        # through a `cd` that may not run, and gh would open the branch it was left on.
+        if named and flags.head is None and _cd_may_not_have_run(segs, seg):
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name the branch with --head"
+            )
         if flags.head is None and (untracked or _moved_before(segs, seg)):
             raise _Unverifiable("an earlier step may change the branch; name it with --head")
         if sum(s.raw == seg.raw for s in segs) > 1:  # `_effective_cwd` stops at the first
