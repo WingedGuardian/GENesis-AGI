@@ -107,6 +107,18 @@ def test_parse_drops_unhashable_kinds_and_preserves_batch():
     out = parse_eval_memory_response(text)
     assert [m.content for m in out] == ["good one", "good two"]
 
+
+def test_parse_survives_overflow_confidence():
+    """Same 'Never raises' class as the unhashable kinds: an enormous integer
+    confidence overflows float() — the entry keeps default confidence."""
+    text = _json_array(
+        {"content": "huge", "kind": "user_signal", "tags": [], "confidence": 10**1000},
+        {"content": "after", "kind": "user_signal", "tags": [], "confidence": 0.5},
+    )
+    out = parse_eval_memory_response(text)
+    assert [m.content for m in out] == ["huge", "after"]
+    assert 0.0 <= out[0].confidence <= 1.0
+
 def test_parse_confidence_defaults_and_clamps():
     text = _json_array(
         {"content": "a", "kind": "user_signal", "tags": [], "confidence": "hi"},  # bad
