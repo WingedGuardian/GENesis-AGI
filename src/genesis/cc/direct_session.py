@@ -1033,6 +1033,25 @@ def pages_immediately(request: DirectSessionRequest) -> bool:
     )
 
 
+# The session-row columns a result write may set beside its metadata.
+_RESULT_COLUMNS = frozenset({"cc_session_id", "model", "cost_usd", "input_tokens", "output_tokens"})
+
+
+def _transcript_path_for(request, cc_session_id: str) -> str:
+    """CC transcript path for a session id, "" when there is none to name.
+
+    CC's project-key convention: working_dir ~/.genesis/background-sessions ->
+    project key -home-ubuntu--genesis-background-sessions -> transcript .jsonl.
+    CC encodes EVERY non-alphanumeric char (incl. the leading dot of ~/.genesis)
+    as '-', so use cc_project_key; a bare .replace("/", "-") leaves the dot and
+    yields a wrong path. Contained peers run with no transcript.
+    """
+    if not cc_session_id or request.contained_peer:
+        return ""
+    project_key = cc_project_key(background_session_dir())
+    return str(Path.home() / ".claude" / "projects" / project_key / f"{cc_session_id}.jsonl")
+
+
 @dataclass
 class DirectSessionResult:
     """What the background session produced."""
@@ -2303,12 +2322,17 @@ class DirectSessionRunner:
         result: DirectSessionResult,
         *,
         extra_metadata: dict | None = None,
+        columns: dict | None = None,
     ) -> None:
         """Merge result data into cc_sessions.metadata (read-merge-write).
 
         ``extra_metadata`` keys merge LAST (e.g. the rate-limit park stamp
         ``{"park_id": ...}`` that lets campaign bookkeeping follow a parked
         session to its resumed delivery instead of recording a false error).
+
+        ``columns`` are written in the SAME statement as the metadata, so the two
+        never disagree after a crash (the managed finalize, #5933 AM-1). Only the
+        names in ``_RESULT_COLUMNS`` are accepted.
         """
         from genesis.db.crud import cc_sessions
 
@@ -2334,12 +2358,7 @@ class DirectSessionRunner:
         # NOTE: CC encodes EVERY non-alphanumeric char (incl. the leading
         # dot of ~/.genesis) as '-', so use cc_project_key — a bare
         # .replace("/", "-") leaves the dot and yields a wrong path.
-        transcript_path = ""
-        if result.cc_session_id and not request.contained_peer:
-            project_key = cc_project_key(background_session_dir())
-            transcript_path = str(
-                Path.home() / ".claude" / "projects" / project_key / f"{result.cc_session_id}.jsonl"
-            )
+        transcript_path = _transcript_path_for(request, result.cc_session_id)
 
         existing.update(
             {
@@ -2372,9 +2391,13 @@ class DirectSessionRunner:
         if extra_metadata:
             existing.update(extra_metadata)
 
+        names = list(columns or {})
+        if set(names) - _RESULT_COLUMNS:
+            raise ValueError(f"Unknown result columns: {sorted(set(names) - _RESULT_COLUMNS)}")
+        assignments = "".join(f", {name} = ?" for name in names)
         await db.execute(
-            "UPDATE cc_sessions SET metadata = ? WHERE id = ?",
-            (json.dumps(existing), session_id),
+            f"UPDATE cc_sessions SET metadata = ?{assignments} WHERE id = ?",  # noqa: S608 - names from _RESULT_COLUMNS
+            (json.dumps(existing), *(columns[name] for name in names), session_id),
         )
         await db.commit()
 

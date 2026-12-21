@@ -145,3 +145,49 @@ They are never replayed. A live registered receipt is excluded from the stale
 background reaper. Retained receipts survive normal restart, not deliberate
 database deletion or rollback. Existing output-file retention is independent:
 a connector must verify the artifact exists before promising a full result.
+
+## What the session row records
+
+A managed turn records what actually ran (#5933). When the stream's first `init`
+event arrives, a background task writes the Claude Code session id to the
+`cc_session_id` column and the id and transcript path to metadata, in one
+transaction on its own connection, so a restart mid-run still leaves them. A
+contained turn runs without a transcript and records the id only. Finalization
+waits up to 5 seconds for that write; past it, it cancels the write and records
+the same values itself. Finalization writes the metadata and the session-row
+columns in one statement: the session id, the model the `init` event reported
+(`model_unverified: true` in metadata when it reported none) and the token totals.
+
+**Tokens.** When Claude Code's result event arrives, the token columns take the
+input and output tokens of its `modelUsage`, summed over every model: that covers
+every agent in the session. The event's own `usage` counts the main agent only,
+and measured runs with helpers showed it at a half to three quarters of the
+total. A cancel that lands after the result event (during the child's cleanup)
+records the same figures.
+
+A run cut off before its result event takes its token columns from the session's
+transcript and its helpers' transcripts (latest usage per message id, metadata
+`transcript_usage`). A helper's own file can keep its last message's early
+usage, so that message takes the final usage the main transcript records on the
+helper's Agent tool result. On completed runs these totals matched Claude Code's
+own on all four counts when measured. On a cut-off run they are exact for every
+finished message and miss any message in flight, and a helper with no result yet
+(still running, or started in the background) keeps its file's figure, so
+`transcript_usage` always carries `lower_bound: true`. Only regular files are
+read, and a count of 2^53 or more is not taken as a count, so no total can
+overflow the integer columns; only a UUID `init` session id is recorded, since it
+names the transcript file.
+
+A contained turn has no transcript; its token columns are left as they were and
+the stream's sums go to metadata `stream_usage` with `lower_bound: true`, because
+a streamed line carries the usage from before its message finished and
+under-counts output tokens. A same-owner turn whose transcript cannot be read is
+recorded the same way, with a warning in the server log.
+
+**Cost.** The cost column is written only when Claude Code reported a cost. A run
+cut off before its result event, or a result that carried no cost, gets
+`cost_unknown: true` in metadata and the column is not written. The column's
+default is 0.0, so such a row still reads 0.0 there; metadata is where it says
+the cost is unknown (#5964 tracks showing it as unknown where the column is
+read). Metadata `usage` holds null, not 0, for any figure that is unknown, and
+boot reconciliation never writes an unknown cost or token count to the columns.
