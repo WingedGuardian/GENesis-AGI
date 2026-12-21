@@ -699,7 +699,10 @@ def test_a_too_deep_scan_fails_closed_at_the_window_budget(tmp_path, repo, capsy
     run = _runner(prs)
     out = _pick(db, repo, run, capsys)
     assert _picked(out) is None, out
-    assert "nothing picked" in out and "budget" in out, out
+    assert "nothing picked" in out, out
+    # The fail-closed reason must name the depth explicitly — a vague 'budget
+    # exceeded' would not tell the operator how deep the scan got.
+    assert "12-window budget" in out and "rows still unreached" in out, out
     calls = sum(1 for c in run.calls if c[1] == "pr")
     assert calls == 12, f"scan must stop at the 12-window budget, made {calls} calls"
 
