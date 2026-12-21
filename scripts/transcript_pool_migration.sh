@@ -1,15 +1,30 @@
 #!/usr/bin/env bash
-# Commission or inspect the authenticated v2 transcript generation.
+# Manage the authenticated v2 transcript generation and seed batches.
 set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $(basename "$0") {commission|status}"
+    local command="${0##*/}"
+    echo "Usage: $command {commission|status}"
+    echo "       $command seed {new|BATCH} CAPTURE_DIR SECONDS [CAPTURE_NAME ...]"
+    echo "       $command export BATCH OUTPUT_PARENT SECONDS"
 }
 
+_SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "${1:-}" in
     --help|-h) usage; exit 0 ;;
     commission|status) [ "$#" -eq 1 ] || { usage >&2; exit 2; } ;;
+    seed|export)
+        if [ "$#" -lt 4 ] || [[ "$3" != /* || ! "$4" =~ ^[1-9][0-9]{0,5}$ ]] ||
+            { [[ ! "$2" =~ ^[a-f0-9]{32}$ ]] && [[ "$1:$2" != seed:new ]]; } ||
+            { [ "$#" -gt 4 ] && [[ "$1:$2" != seed:new ]]; }; then
+            usage >&2
+            exit 2
+        fi
+        if [ "$0" != transcript-pool-worker ]; then
+            exec python3 "$_SCRIPT_DIR/lib/transcript_seed_deadline.py" "$_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@"
+        fi
+        ;;
     *) usage >&2; exit 2 ;;
 esac
 
@@ -24,7 +39,6 @@ if [ -z "${HOME:-}" ]; then
     export HOME
 fi
 
-_SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GENESIS_DIR="${GENESIS_DIR:-$HOME/genesis}"
 # shellcheck source=scripts/lib/live_system_guard.sh
 source "$_SCRIPT_DIR/lib/live_system_guard.sh"
@@ -50,6 +64,8 @@ source "$_SCRIPT_DIR/lib/passphrase_escrow.sh"
 source "$_SCRIPT_DIR/lib/backup_backends.sh"
 # shellcheck source=scripts/lib/transcript_pool.sh
 source "$_SCRIPT_DIR/lib/transcript_pool.sh"
+# shellcheck source=scripts/lib/transcript_pool_seed.sh
+source "$_SCRIPT_DIR/lib/transcript_pool_seed.sh"
 
 _secrets_file="$(genesis_secrets_path "$GENESIS_DIR")"
 load_secrets_file "$_secrets_file"
@@ -70,6 +86,10 @@ cleanup() {
     if [ -n "$_work" ]; then rm -rf -- "$_work"; fi
 }
 trap cleanup EXIT
+if [ "$0" = transcript-pool-worker ]; then
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 backend_init || fail "could not initialize backup backend"
 
 GENESIS_BIG_TMP="${GENESIS_BACKUP_TMPDIR:-$HOME/tmp}"
@@ -114,7 +134,6 @@ migrate() {
     # Each transfer stays in the worker's process group so a signal to the
     # launcher can stop its whole job before the shared lock is released.
     set +m
-    trap - EXIT INT TERM
     _BACKEND_TIMEOUT_OPTIONS=(--foreground)
     local action="$1" generation directory kind backend_identity _backend_id
     case "$(backend_name)" in
@@ -132,12 +151,17 @@ migrate() {
     _backend_id="$(printf '%s' "$backend_identity" | sha256sum)"
     _backend_id="${_backend_id%% *}"
     if generation="$(read_generation)"; then
+        if [[ "$action" = seed || "$action" = export ]]; then
+            _run_seed_batch "$action" "$generation" "$2" "$3" "${@:5}"
+            return
+        fi
         printf '%s\n' "$generation"
         return 0
     else
         [ "$?" -eq 3 ] || fail "existing generation authority could not be verified"
     fi
     if [ "$action" = status ]; then return 3; fi
+    [ "$action" = commission ] || fail "commission the generation before migrating batches"
 
     generation="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
     for kind in generation locator; do
@@ -185,11 +209,13 @@ migrate() {
     printf '%s\n' "$confirmed"
 }
 
-# The launcher keeps the lock and uses Bash's interruptible wait for the
-# separate worker group. A second signal cannot interrupt group shutdown.
-cancel_migration() {
-    local status="$1" worker="${_worker:-${!:-}}" attempt
-    trap '' INT TERM
+if [ "$0" = transcript-pool-worker ]; then
+    migrate "$@"
+    exit
+fi
+
+stop_migration_worker() {
+    local worker="$1" attempt
     if [ -n "$worker" ]; then
         kill -TERM -- "-$worker" 2>/dev/null || true
         for ((attempt = 0; attempt < 20; attempt++)); do
@@ -197,15 +223,25 @@ cancel_migration() {
             sleep 0.1
         done
         kill -KILL -- "-$worker" 2>/dev/null || true
-        wait "$worker" 2>/dev/null || true
     fi
+}
+
+# Keep the lock until Bash's interruptible wait and group shutdown complete.
+cancel_migration() {
+    local status="$1" worker="${_worker:-${!:-}}"
+    trap '' INT TERM
+    stop_migration_worker "$worker"
+    if [ -n "$worker" ]; then wait "$worker" 2>/dev/null || true; fi
     exit "$status"
 }
 
 trap 'cancel_migration 130' INT
 trap 'cancel_migration 143' TERM
 set -m
-migrate "$1" &
+( trap - EXIT INT TERM; migrate "$@" ) &
 _worker=$!
 set +m
-wait "$_worker"
+_result=0
+wait "$_worker" || _result=$?
+if [ "$_result" -gt 128 ]; then cancel_migration "$_result"; fi
+exit "$_result"

@@ -4,6 +4,9 @@ This document is the implementation-side workflow for portability/publicization
 work. It is intentionally narrow and does not replace broader architecture
 documentation.
 
+For verified transcript generation commissioning, bounded seeding and
+recovery of a seed batch, see [snapshot-bound transcript restore](transcript-restore.md#seed-and-verify-a-batch).
+
 ## Before Changing Runtime Code
 
 1. Take a VM snapshot or equivalent host-level backup.

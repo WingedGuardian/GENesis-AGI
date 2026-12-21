@@ -129,6 +129,49 @@ probe files, renames one onto the other, reads both back and deletes them. It
 stops with an error naming the backend when the server replaced the file, and
 also when the refusal could not be confirmed.
 
+## Seed and verify a batch
+
+Use the commissioned generation and the same backend, host and backup
+passphrase as `status`. Choose a window clear of scheduled backup and update
+work. Prepare a private directory of encrypted captures outside the backup
+clone. Use the archive tool's `backup` operation for all-project captures and
+copy retained flat `.jsonl.gpg` files into that private directory, preserving
+their bytes and modification times. Reuse the capture directory across batches.
+The archive command reads the backup passphrase on standard input. Keep it
+out of command history and process arguments.
+
+```bash
+bash scripts/transcript_pool_migration.sh seed new /private/captures 900
+bash scripts/transcript_pool_migration.sh seed "$batch_id" /private/captures 900
+bash scripts/transcript_pool_migration.sh export "$batch_id" /private/exports 900
+```
+
+Supply a positive time budget in seconds. To start with a subset, append the
+exact capture filenames after the budget on `seed new`. With no names it
+selects every `.gpg` capture in the directory. Save the printed batch ID. Seed
+authenticates the captures and publishes a bound, immutable inventory before
+transferring objects. Once that inventory exists, retry by ID. Each retry
+reads and checks final ciphertext, stages only missing objects with matching
+local bytes, and leaves conflicting final bytes in place. If the inventory
+never reached the share, start a new batch. If the local capture now has
+different bytes, keep the old batch for recovery and give the new bytes a
+separate batch.
+
+Export authenticates the selected inventory and verifies both the ciphertext
+and its decoded capture before installing the encrypted copy. It prints the
+path of a new private directory under the supplied output parent and preserves
+capture modification times. A partial export leaves its verified files
+available and reports unresolved rows. A batch exits 1 for incomplete work,
+73 for contention, or 124 when its deadline expires. On cancellation or
+deadline the supervisor terminates the worker group, with two seconds for
+orderly shutdown. A GNU timeout also fences the worker group if the supervisor
+is forcibly stopped. An abrupt stop can leave private scratch or remote
+staging. Retry the published batch to verify the final objects.
+
+Seed batches are separate from dated backups. Continue ordinary backups during
+the migration and leave previously recoverable dates available. A successfully
+exported batch can recover its verified captures after local staging is lost.
+
 ## Historical snapshot retention
 
 Backup retains existing dated off-site snapshots while historical transcript

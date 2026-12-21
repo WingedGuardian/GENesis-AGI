@@ -1,0 +1,140 @@
+"""Build and read encrypted seed inventories and verify seed exports."""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+from transcript_archive import (
+    _CAPTURE_NAME,
+    _POOL_GENERATION,
+    _POOL_HOST,
+    _capture_timestamp,
+    capture_index,
+    capture_rows,
+    checksum,
+    crypt,
+    fingerprint,
+    pool_verify,
+    verify_capture,
+)
+
+
+def inventory_rows(directory, names, scratch, key):
+    index, _ = capture_index(directory, scratch, key)
+    retained = index["captures"]
+    selected = names or sorted(path.name for path in directory.iterdir() if path.suffix == ".gpg")
+    if not selected:
+        raise ValueError("seed selection is empty")
+    if not names and retained.keys() - set(selected):
+        raise ValueError("authenticated history names missing captures")
+    rows = []
+    for name in selected:
+        if _CAPTURE_NAME.fullmatch(name) is None:
+            raise ValueError("invalid seed capture name")
+        source = directory / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("seed capture is missing or not regular")
+        before = fingerprint(source.stat())
+        timestamp = _capture_timestamp(str(before[3]))
+        digest = checksum(source)
+        if name in retained and retained[name] != digest:
+            raise ValueError("ciphertext differs from retained capture history")
+        verify_capture(source, name, scratch, key)
+        if fingerprint(source.stat()) != before or checksum(source) != digest:
+            raise ValueError("seed capture changed during verification")
+        rows.append([name, f"{timestamp}-{digest}.gpg", before[2]])
+    return capture_rows(rows)
+
+
+def seed_bindings(host, generation, batch):
+    if (
+        _POOL_HOST.fullmatch(host) is None
+        or _POOL_GENERATION.fullmatch(generation) is None
+        or _POOL_GENERATION.fullmatch(batch) is None
+    ):
+        raise ValueError("invalid seed inventory binding")
+    return {"version": 1, "host": host, "generation": generation, "batch": batch}
+
+
+def read_inventory(document, bindings):
+    if (
+        not isinstance(document, dict)
+        or type(document.get("version")) is not int
+        or any(document.get(key) != value for key, value in bindings.items())
+    ):
+        raise ValueError("seed inventory does not match the requested batch")
+    rows = capture_rows(document.get("captures"))
+    if not rows:
+        raise ValueError("seed selection is empty")
+    for _, object_id, _ in rows:
+        _capture_timestamp(object_id.split("-", 1)[0])
+    return rows
+
+
+def export_capture(source, target, row, scratch, key):
+    name, object_id, size = capture_rows([row])[0]
+    pool_verify(source, object_id, size)
+    verify_capture(source, name, scratch, key)
+    timestamp = _capture_timestamp(object_id.split("-", 1)[0])
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".seed-export-") as stage:
+        with source.open("rb") as capture:
+            shutil.copyfileobj(capture, stage)
+        stage.flush()
+        pool_verify(Path(stage.name), object_id, size)
+        os.utime(stage.fileno(), ns=(timestamp, timestamp))
+        if os.fstat(stage.fileno()).st_mtime_ns != timestamp:
+            raise ValueError("export filesystem cannot preserve capture time")
+        os.fsync(stage.fileno())
+        # The export directory was created for this attempt. Link the complete
+        # bytes into view without replacing an existing name on a collision.
+        os.link(stage.name, target)
+
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, lambda number, _frame: sys.exit(128 + number))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("write", "read", "export"))
+    parser.add_argument("source", type=Path)
+    parser.add_argument("scratch", type=Path)
+    parser.add_argument("--target", type=Path)
+    parser.add_argument("--host")
+    parser.add_argument("--generation")
+    parser.add_argument("--batch")
+    parser.add_argument("--name", action="append", default=[])
+    parser.add_argument("--object-id")
+    parser.add_argument("--size", type=int)
+    args = parser.parse_args()
+    key = sys.stdin.buffer.read()
+    if args.operation == "export":
+        seed_row = [args.target.name, args.object_id, args.size]
+        export_capture(args.source, args.target, seed_row, args.scratch, key)
+        return
+    bindings = seed_bindings(args.host, args.generation, args.batch)
+    with tempfile.TemporaryDirectory(dir=args.scratch, prefix="seed-inventory-") as temp:
+        plain = Path(temp) / "inventory.json"
+        if args.operation == "write":
+            rows = inventory_rows(args.source, args.name, args.scratch, key)
+            plain.write_text(json.dumps(bindings | {"captures": rows}))
+            crypt(plain, args.target, key)
+        else:
+            crypt(args.source, plain, key, decrypt=True)
+            rows = read_inventory(json.loads(plain.read_text()), bindings)
+    for row in rows:
+        print("\t".join(map(str, row)))
+    if args.operation == "read":
+        print(".")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, OverflowError, KeyError, tarfile.TarError, subprocess.CalledProcessError):
+        sys.exit("transcript seed: inventory or capture verification failed")
