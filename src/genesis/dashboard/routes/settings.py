@@ -8,6 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard.auth import has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -19,6 +20,8 @@ from genesis.mcp.health.settings import (
     _local_filename,
     _prepare_ego_settings_write,
     _settings_write_lock,
+    file_viewer_secrets_on,
+    file_viewer_secrets_turns_on,
     gate_disable_error,
 )
 
@@ -196,6 +199,18 @@ async def settings_update(domain_name: str):
             if errors:
                 return jsonify({"error": "Validation failed", "details": errors}), 422
 
+            # Turning the file-viewer secrets lever ON needs a caller that PROVED it is
+            # the operator (a signed-in session). The internal bearer a background
+            # session can hold does not; turning it OFF stays open to any caller.
+            if (
+                domain_name == "file_viewer_secrets"
+                and file_viewer_secrets_turns_on(_load_yaml_merged(domain.config_filename), changes)
+                and not has_verified_credential()
+            ):
+                return jsonify({
+                    "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
+                }), 403
+
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
             # silently), and a confirmed disable is announced via Telegram below.
@@ -215,6 +230,9 @@ async def settings_update(domain_name: str):
                 and _load_yaml_merged(domain.config_filename).get(
                     "manual_approval_required", True,
                 ) is False
+            )
+            secrets_lever_was_on = domain_name == "file_viewer_secrets" and file_viewer_secrets_on(
+                _load_yaml_merged(domain.config_filename),
             )
 
             # Write changes to the local overlay (not the base file)
@@ -242,6 +260,19 @@ async def settings_update(domain_name: str):
             from genesis.mcp.health.settings import resolve_gate_disable_alert
 
             await resolve_gate_disable_alert("user via dashboard PUT")
+        if domain_name == "file_viewer_secrets":
+            # Announced through the same critical-observation page the MCP path
+            # uses (paged to Telegram by the server's critical-observations job).
+            from genesis.mcp.health.settings import (
+                resolve_file_viewer_secrets_alert,
+                write_file_viewer_secrets_alert,
+            )
+
+            now_on = file_viewer_secrets_on(merged)
+            if now_on and not secrets_lever_was_on:
+                await write_file_viewer_secrets_alert("user via dashboard PUT")
+            elif secrets_lever_was_on and not now_on:
+                await resolve_file_viewer_secrets_alert("user via dashboard PUT")
         _strip_hidden(domain, merged)
         return jsonify({
             "domain": domain_name,
