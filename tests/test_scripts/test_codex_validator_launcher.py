@@ -682,7 +682,7 @@ def branch_launch(launcher, qualified_tree, monkeypatch, tmp_path):
     branch = tmp_path / "branch"
     subprocess.run(["git", "-C", str(runtime), "worktree", "add", "--detach", str(branch), base],
                    check=True, capture_output=True, env=fixture_git_environment())
-    entry_sources = ("scripts/codex-validator", "scripts/codex_validator_launcher.py")
+    entry_sources = sorted(launcher.ENTRY_SOURCES)
     for rel in entry_sources:
         (branch / rel).write_bytes(b"branch candidate\n")
     subprocess.run(["git", "-C", str(branch), "add", *entry_sources], check=True, env=fixture_git_environment())
@@ -691,8 +691,8 @@ def branch_launch(launcher, qualified_tree, monkeypatch, tmp_path):
     head = launcher.git(branch, "rev-parse", "HEAD").decode().strip()
     home, inspections, executions = tmp_path / "profile", [], []
     monkeypatch.setattr(launcher, "RUNTIME", branch)
-    monkeypatch.setattr(launcher.shutil, "which", lambda _: "/usr/bin/true")
-    monkeypatch.setattr(launcher, "check_binary", lambda _: None)
+    monkeypatch.setattr(launcher, "select_binary", lambda **_: "/usr/bin/true")
+    monkeypatch.setattr(launcher, "check_binary", lambda _, **kwargs: None)
     monkeypatch.setattr(launcher, "check_no_deploy", lambda: None, raising=False)
     monkeypatch.setattr(launcher.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(launcher.sys.stdout, "isatty", lambda: True)
@@ -748,7 +748,7 @@ def test_device_auth_uses_validated_dedicated_login(branch_launch, monkeypatch, 
     with pytest.raises(captured):
         invoke("login", flag=owner_branch, qualified=head, device_auth=True)
     binary, argv, env = executions[0]
-    assert argv == [binary, "--no-daemon", "login", "--device-auth"]
+    assert argv == [binary, "--no-daemon", "-c", module.NATIVE_CODEX_CONFIG, "login", "--device-auth"]
     assert env["CODEX_HOME"] == str(home)
     assert not inspections and not (home / "auth.json").exists()
 
@@ -782,7 +782,7 @@ def test_owner_branch_mode_uses_only_main_execution_roots(branch_launch, monkeyp
             assert "--strict-config" in argv
             assert argv[argv.index("--disable") + 1] == "apps"
         else:
-            assert argv == [executions[0][0], "--no-daemon", "login"]
+            assert argv == [executions[0][0], "--no-daemon", "-c", module.NATIVE_CODEX_CONFIG, "login"]
     else:
         assert invoke(operation) == 0
     assert inspections == {"prepare": [False, True], "check": [True], "run": [True], "login": []}[operation]
@@ -858,7 +858,7 @@ def test_normal_main_admission_remains_available(branch_launch, monkeypatch, ope
         assert len(executions) == 1
         binary, argv, _ = executions[0]
         if operation == "login":
-            assert argv == [binary, "--no-daemon", "login"]
+            assert argv == [binary, "--no-daemon", "-c", module.NATIVE_CODEX_CONFIG, "login"]
         else:
             assert "--strict-config" in argv
             assert argv[argv.index("--disable") + 1] == "apps"
@@ -924,8 +924,8 @@ async def test_signal_callbacks_preserve_retirement_and_restore_handlers(
     ("codex-cli 0.164.0", True, True),
     ("codex-cli 0.165.0", True, True),
     ("codex-cli 0.173.0", True, True),
-    ("codex-cli 0.177.4", True, False),
-    ("codex-cli 0.177.4\n", True, False),
+    ("codex-cli 0.179.0", True, False),
+    ("codex-cli 0.179.0\n", True, False),
     ("codex-cli 1.0.0", True, True),
     ("codex-cli 0.177.4-alpha.1", True, True),
     ("codex-cli 0.177.4+build.1", True, True),
@@ -936,7 +936,7 @@ async def test_signal_callbacks_preserve_retirement_and_restore_handlers(
     ("unrecognized version", False, False),
     ("", False, False),
 ])
-def test_binary_preflight_warns_on_unqualified_versions(launcher, monkeypatch, capsys, reported, accepted, warning):
+def test_binary_preflight_owner_override(launcher, monkeypatch, capsys, reported, accepted, warning):
     from types import SimpleNamespace
 
     def version(argv, **kwargs):
@@ -945,8 +945,10 @@ def test_binary_preflight_warns_on_unqualified_versions(launcher, monkeypatch, c
         return SimpleNamespace(stdout=reported)
 
     monkeypatch.setattr(launcher.subprocess, "run", version)
+    tools = launcher._harness_tools(ROOT)
+    monkeypatch.setitem(tools, "verify_binaries", lambda *args: None)
     if accepted:
-        launcher.check_binary("/owned/codex")
+        launcher.check_binary("/owned/codex", allow_unqualified=True)
     else:
         with pytest.raises(ValueError, match="Unrecognized Codex version"):
             launcher.check_binary("/owned/codex")
@@ -954,10 +956,40 @@ def test_binary_preflight_warns_on_unqualified_versions(launcher, monkeypatch, c
     assert not captured.out
     if warning:
         assert reported.strip() in captured.err
-        assert "codex-cli 0.177.4" in captured.err
+        assert f"codex-cli {tools['codex_pin']().version}" in captured.err
         assert "unqualified" in captured.err
     else:
         assert not captured.err
+
+
+def test_binary_preflight_refuses_a_foreign_pair_without_executing_it(launcher, tmp_path):
+    binary = tmp_path / "codex"
+    receipt = tmp_path / "started"
+    binary.write_text(f"#!/bin/sh\n: > '{receipt}'\nprintf 'codex-cli 0.165.0\\n'\n")
+    binary.chmod(0o755)
+    with pytest.raises(ValueError, match="qualified Codex"):
+        launcher.check_binary(str(binary))
+    assert not receipt.exists()
+
+
+def test_select_binary_prefers_the_managed_release_until_owner_override(launcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    foreign = tmp_path / "other-codex"
+    foreign.touch()
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: str(foreign))
+    relocated = tmp_path / "relocated"
+    relocated.mkdir()
+    (tmp_path / ".local").symlink_to(relocated, target_is_directory=True)
+    tools = launcher._harness_tools(ROOT)
+    pin = tools["codex_pin"]()
+    release = tools["release_dir"](tmp_path, pin)
+    release.mkdir(parents=True)
+    managed = release / "codex"
+    managed.touch()
+    assert launcher.select_binary(allow_unqualified=False) == str(managed)
+    with pytest.raises(ValueError, match="qualified Codex"):
+        launcher.check_binary(str(managed))
+    assert launcher.select_binary(allow_unqualified=True) == str(foreign)
 
 
 def test_binary_preflight_refuses_failed_version_command(launcher, monkeypatch):
@@ -965,8 +997,23 @@ def test_binary_preflight_refuses_failed_version_command(launcher, monkeypatch):
         raise subprocess.CalledProcessError(1, args[0])
 
     monkeypatch.setattr(launcher.subprocess, "run", fail)
+    monkeypatch.setitem(launcher._harness_tools(ROOT), "verify_binaries", lambda *args: None)
     with pytest.raises(subprocess.CalledProcessError):
         launcher.check_binary("/owned/codex")
+
+
+def test_pin_loader_uses_qualified_file_without_importing_lib(launcher, monkeypatch, tmp_path):
+    foreign = tmp_path / "lib"
+    foreign.mkdir()
+    (foreign / "__init__.py").write_text("raise AssertionError('foreign lib loaded')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    launcher._harness_tools.cache_clear()
+    try:
+        source = launcher._harness_tools(ROOT)
+        assert Path(source["__file__"]) == ROOT / launcher.HARNESS_ALIGN
+        assert source["codex_pin"]().name == "codex"
+    finally:
+        launcher._harness_tools.cache_clear()
 
 
 @pytest.mark.parametrize("operation", ["init-objects", "add-index"])

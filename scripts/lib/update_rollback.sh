@@ -702,6 +702,9 @@ PYEOF
 # ($GENESIS_ROOT, not a fixed home path), with any interpreter that can run
 # stdlib sqlite3 — so a broken venv, which stops the WRITER, cannot also blind
 # this reader to the row a previous run left.
+# With a commit and retry outcome, reports the unrelated degradation to carry
+# forward from a success at that commit. A successful retry refreshes history
+# only when the latest row recorded a harness failure.
 _latest_update_status() {
     local db_path="$GENESIS_ROOT/data/genesis.db"
     if [ ! -f "$db_path" ]; then
@@ -714,7 +717,8 @@ _latest_update_status() {
         echo "unreadable"
         return 0
     fi
-    GH_DB_PATH="$db_path" "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
+    GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" GH_HARNESS_RESULT="${2:-}" \
+        "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
 import os
 import sqlite3
 import sys
@@ -726,14 +730,35 @@ try:
         # started_at is `date -Iseconds` (LOCAL time plus offset): order by the
         # instant, not the text, or a DST fall-back puts a later run behind an
         # earlier one.
+        commit = os.environ["GH_HARNESS_COMMIT"]
+        columns = "status, new_commit, degraded_subsystems" if commit else "status"
         row = con.execute(
-            "SELECT status FROM update_history ORDER BY datetime(started_at) DESC LIMIT 1"
+            f"SELECT {columns} FROM update_history "
+            "ORDER BY datetime(started_at) DESC, rowid DESC LIMIT 1"
         ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc).lower():
             raise
         row = None
-    print((row[0] or "") if row else "")
+    if not commit:
+        print((row[0] or "") if row else "")
+    elif row and row[0] == "success" and row[1] == commit:
+        degraded = (row[2] or "").split(",")
+        retry_failed = os.environ["GH_HARNESS_RESULT"] == "failed"
+        if retry_failed or "harness_pins" in degraded:
+            # No-delta updates recheck backup, server health and the CC and
+            # Guardian sync targets. Preserve the activation-only findings
+            # from the manifest comparison, which they do not repeat.
+            rechecked = {
+                "", "harness_pins", "genesis-server-not-restarted",
+                "container_cc_sync", "cc_env_missing", "guardian_config_unreadable",
+                "guardian_host_unreachable", "guardian_host_node", "guardian_host_cc",
+            }
+            remaining = [
+                name for name in degraded
+                if name not in rechecked and not name.startswith(("backup:", "cc_updater_suppression_"))
+            ]
+            print("carry," + ",".join(remaining))
 except Exception:
     sys.exit(1)
 PYEOF

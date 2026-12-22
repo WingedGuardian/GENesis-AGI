@@ -7291,9 +7291,11 @@ verified: f4b0f62fa 2026-12-16
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex CLI 0.177.4 reference binary.
-  The launcher warns on other recognizable versions and retains its startup
-  inspection/refusal checks; those inspect state, not actual tool denial.
+  The managed installer and native qualification share the Codex reference.
+  The validator verifies both executable digests before startup and requires
+  an explicit one-launch owner override for an unqualified binary. Startup
+  inspection checks configuration and discovery. Actual tool decisions are
+  exercised during release qualification.
   Release-time native allow/deny controls do not certify future clients.
   It supplies no service/timer wiring, copied credentials, deploy authority or
   lifecycle enrollment. See `docs/reference/codex-validator-launcher.md` for

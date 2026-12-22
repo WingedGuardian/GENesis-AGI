@@ -2012,6 +2012,21 @@ _metadata_python() {
     return 1
 }
 
+# Called after rollback-capable stages, also on same-head updates so a
+# transient package failure can heal without a code change or another restart.
+_align_harness_pins() {
+    local aligner="$GENESIS_ROOT/scripts/lib/harness_align.py" interpreter
+    HARNESS_PINS_DEGRADED=""
+    HARNESS_PINS_ALIGNED=0
+    [ -f "$aligner" ] || return 0
+    if ! interpreter="$(_metadata_python 11)" || ! "$interpreter" -I -S "$aligner"; then
+        echo "  WARNING: Harness alignment incomplete. The next update will retry."
+        HARNESS_PINS_DEGRADED="harness_pins"
+    else
+        HARNESS_PINS_ALIGNED=1
+    fi
+}
+
 # ── update_history helper ────────────────────────────────
 
 # BEGIN success-degraded-subsystems (extracted by tests/test_scripts/test_update_success_records.py)
@@ -2610,6 +2625,7 @@ _tier2_pending_since_baseline() {
     local _baseline="" _rc=0 _activated=""
     local -a _tier2=(scripts/systemd scripts/bootstrap.sh scripts/update.sh
         scripts/lib/cc_version.sh scripts/cc_settings_align.sh scripts/setup_claude_config.py
+        scripts/ci/codex_qualification_pin.toml scripts/lib/antigravity_pin.toml scripts/lib/harness_align.py
         config/cc-global-settings.yaml .claude/settings.json scripts/hooks pyproject.toml)
     if [ "${ON_LIVE:-0}" = 1 ] \
         && _activated="$(git -C "$GENESIS_ROOT" rev-parse -q --verify 'refs/genesis/live-activated^{commit}' 2>/dev/null)" \
@@ -2711,6 +2727,7 @@ elif _nothing_new; then
     # pins): a pin bump pulled MANUALLY before this run, or an earlier failed
     # sync, must not leave drift in place just because the merge was a no-op.
     _sync_deploy_targets
+    _align_harness_pins
     _flush_deploy_summary "Changed outside the checkout:"
     # Clear stale recovery signals. If genesis-server was up when THIS run
     # started (present in WERE_RUNNING), any prior update failure was already
@@ -2742,16 +2759,35 @@ elif _nothing_new; then
     _nd_base_degraded="${HOST_CC_DEGRADED:-$PRE_UPDATE_DEGRADED}"
     _nd_degraded="$(_success_degraded_subsystems \
         "${HOST_CC_DEGRADED:-}" "$_nd_server_not_restarted")"
-    if [ -f "$HOME/.genesis/last_update_failure.json" ] \
+    if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
+        _nd_base_degraded="${_nd_base_degraded:+$_nd_base_degraded,}$HARNESS_PINS_DEGRADED"
+        _nd_degraded="${_nd_degraded:+$_nd_degraded,}$HARNESS_PINS_DEGRADED"
+    fi
+    _nd_harness_history=""
+    _nd_harness_recovered=0
+    if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
+        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" failed)"
+    elif [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ] && [ "$_nd_server_not_restarted" = false ]; then
+        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" aligned)"
+        [[ "$_nd_harness_history" != carry,* ]] || _nd_harness_recovered=1
+    fi
+    if [[ "$_nd_harness_history" == carry,* ]]; then
+        IFS=, read -r -a _nd_retained <<< "${_nd_harness_history#carry,}"
+        for _nd_marker in "${_nd_retained[@]}"; do
+            if [[ ",$_nd_degraded,${PRE_UPDATE_DEGRADED:-}," != *",$_nd_marker,"* ]]; then
+                _nd_degraded="${_nd_degraded:+$_nd_degraded,}$_nd_marker"
+            fi
+        done
+    fi
+    if [ "$_nd_harness_history" = unreadable ]; then
+        echo "  NOTE: Update history was unreadable during harness alignment. Keeping the last recorded outcome."
+    elif [ -f "$HOME/.genesis/last_update_failure.json" ] \
         && [ "$_nd_server_not_restarted" = "false" ]; then
         rm -f "$HOME/.genesis/last_update_failure.json"
         _record_update_history "success" "" "$_nd_degraded"
         echo "  Cleared stale update-failure marker (server running, code current)."
-    elif [ -n "$_nd_base_degraded" ]; then
-        # A row is written here only to persist a degradation, as before: a
-        # no-change run with nothing degraded records nothing, whatever the
-        # server's state, because a success row names HEAD and every
-        # "what is deployed" reader counts it.
+    elif [ -n "$_nd_base_degraded" ] || [ "$_nd_harness_recovered" = 1 ]; then
+        # Record a degradation, or a verified harness retry for a healthy server.
         # With the server down, the latest record must stay the latest when it
         # is anything but a success: P6's recovery detection reads only the
         # newest status, and when last_update_failure.json was never written,
@@ -2764,7 +2800,12 @@ elif _nothing_new; then
         case "$_nd_last_status" in
             "" | success)
                 # The writer appends PRE_UPDATE_DEGRADED itself; show what the row carries.
-                echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
+                if [ "$_nd_harness_recovered" = 1 ]; then
+                    echo "  Harness alignment recovered."
+                fi
+                if [ -n "$_nd_degraded${PRE_UPDATE_DEGRADED:-}" ]; then
+                    echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
+                fi
                 _record_update_history "success" "" "$_nd_degraded"
                 ;;
             unreadable)
@@ -2857,7 +2898,8 @@ echo "--- Running bootstrap ---"
 # Bootstrap also takes its direct parent being that pid (how an update.sh from
 # before the token calls it), so the token is what keeps a call that is not a
 # direct child, a subshell or a wrapper, working.
-GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
+GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 GENESIS_HARNESS_PINS_AFTER_HEALTH=1 \
+    "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
 echo "  Bootstrap complete"
 echo ""
 
@@ -3363,6 +3405,7 @@ fi
 _guardian_resume
 
 _sync_deploy_targets
+_align_harness_pins
 
 # ── Refresh CLAUDE.md blocks (hoisted OUT of the downtime window) ──────────
 # Pure-local regeneration (local ifaces / a local yaml / the last-collected
@@ -3450,6 +3493,9 @@ fi
 # or "surfaced, not silent" is only true of the console output of one run.
 if [ -n "${DEGRADED:-}" ]; then
     _p6_degraded="${_p6_degraded:+$_p6_degraded,}$DEGRADED"
+fi
+if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
+    _p6_degraded="${_p6_degraded:+$_p6_degraded,}$HARNESS_PINS_DEGRADED"
 fi
 _record_update_history "success" "" "$_p6_degraded"
 # BEGIN live-activated-record (extracted by tests/test_scripts/test_update_live.py)

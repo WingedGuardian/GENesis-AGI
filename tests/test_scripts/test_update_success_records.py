@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.test_scripts._update_source import update_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -169,7 +171,7 @@ def test_no_delta_path_never_records_success_over_an_unresolved_failure() -> Non
     last_update_failure.json was never written that row is the only signal it has.
     """
     text = update_text()
-    start = text.index('elif [ -n "$_nd_base_degraded" ]; then')
+    start = text.index('elif [ -n "$_nd_base_degraded" ]')
     branch = text[start : text.index("Nothing to do.", start)]
     assert '_nd_last_status="$(_latest_update_status)"' in branch
     guard = branch[branch.index('case "$_nd_last_status" in') : branch.index("esac")]
@@ -184,7 +186,7 @@ def test_no_delta_path_never_records_success_over_an_unresolved_failure() -> Non
     assert re.findall(r"(\w+)=\"\$\(_latest_update_status\)\"", text) == ["_nd_last_status"]
     assert text.count('case "$(_latest_update_status)" in') == 1
     assert 'case "$(_latest_update_status)" in' in _block(text, "restart-owed")
-    assert text.count("SELECT status FROM update_history ORDER BY datetime(started_at) DESC") == 1
+    assert text.count("ORDER BY datetime(started_at) DESC, rowid DESC LIMIT 1") == 1
 
 
 def test_noop_history_does_not_duplicate_pre_update_degraded() -> None:
@@ -570,3 +572,57 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                             )
                         assert failure.exists() is (has_failure and not back), (label, r.stdout)
     assert cases == 2 * 2 * 2 * 2 * 6
+
+
+@pytest.mark.parametrize(
+    ("aligned", "server_ok", "latest_status", "prior_commit", "prior_markers", "expected"),
+    [
+        (True, True, "success", "abc123",
+         "container_cc_sync,cc_env_missing,guardian_host_cc,backup:tier1,"
+         "cc_updater_suppression_unverified,check:manifest-interpreter-failed,harness_pins",
+         "check:manifest-interpreter-failed"),
+        (True, True, "success", "abc123", "harness_pins,genesis-server-not-restarted", ""),
+        (True, True, "success", "abc123", "cc", None),
+        (True, True, "success", "abc000", "cc,harness_pins", None),
+        (True, True, "failed", "abc123", "cc,harness_pins", None),
+        (True, False, "success", "abc123", "cc,harness_pins", None),
+        (False, True, "success", "abc123", "cc", "harness_pins,cc"),
+        (False, True, "success", "abc123", "cc,harness_pins", "harness_pins,cc"),
+        (False, False, "failed", "abc123", "cc", None),
+        (False, True, "unreadable", "abc123", "", None),
+    ],
+)
+def test_harness_retry_supersedes_only_current_success(
+    tmp_path, aligned, server_ok, latest_status, prior_commit, prior_markers, expected,
+):
+    text = update_text()
+    db = tmp_path / "data/genesis.db"
+    if latest_status == "unreadable":
+        db.parent.mkdir()
+        db.write_text("unreadable history")
+    else:
+        _history_db(db)
+        with sqlite3.connect(db) as con:
+            con.execute(
+                "INSERT INTO update_history (status, new_commit, degraded_subsystems, started_at) "
+                "VALUES (?, ?, ?, '2026-01-01')",
+                (latest_status, prior_commit, prior_markers),
+            )
+    script = (
+        "set -Eeuo pipefail\n"
+        + _block(text, "deploy-outcome-probes")
+        + _block(text, "success-degraded-subsystems")
+        + f"_metadata_python() {{ echo '{sys.executable}'; }}\n"
+        + f"_server_health_ok() {{ return {0 if server_ok else 1}; }}\n"
+        + '_record_update_history() { echo "RECORD[$1|$3]"; }\n'
+        + "WERE_RUNNING=(genesis-server)\n"
+        + ("HARNESS_PINS_ALIGNED=1\n" if aligned else "HARNESS_PINS_DEGRADED=harness_pins\n")
+        + "PRE_UPDATE_DEGRADED=\nNEW_COMMIT=abc123\n"
+        + _no_delta_block(text)
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], check=True, capture_output=True, text=True,
+        env=_clean_env(GENESIS_ROOT=str(tmp_path), HOME=str(tmp_path)),
+    )
+    records = [line for line in result.stdout.splitlines() if line.startswith("RECORD")]
+    assert records == ([f"RECORD[success|{expected}]"] if expected is not None else [])

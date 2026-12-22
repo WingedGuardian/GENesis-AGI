@@ -8,8 +8,8 @@ with its recorded base and the Linux x64 package named in the
 checks the archive SHA-512 before extraction and checks the SHA-256 of the
 executables in their package layout. Both contained workflows use this image
 and their independent readers require both pinned executable hashes. The
-qualification pin selects a test binary. The validator launcher has a separate
-runtime reference until candidate qualification and installer alignment finish.
+qualification pin also selects the managed Codex release for the
+[installer and updater](harness-version-pins.md).
 
 Execution is inside a read-only, unprivileged container with no network, host
 bind mounts, credentials or capabilities. A unique owned Docker volume retains
@@ -253,9 +253,9 @@ overrides above to select the contained reference. Earlier receipts remain
 historical evidence, and each version change requires fresh qualification.
 The standalone launcher-discovery, role, constructor and shared-quote probes
 still use their 0.177.4 reference. The shared-quote test also binds both binary
-SHA-256 values explicitly. The launcher warns on recognizable versions outside
-its reference and runs startup inspection. Inspection alone cannot establish
-actual tool denial on another version.
+SHA-256 values explicitly. The [validator launcher](codex-validator-launcher.md)
+checks the managed pair before startup inspection. Inspection alone cannot
+establish actual tool denial on another version.
 
 An owned copy of the reference executable also needs the bundled
 `codex-code-mode-host` beside it for `functions.exec` dispatch. Preserve that

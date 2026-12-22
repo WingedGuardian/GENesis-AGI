@@ -10,12 +10,14 @@ import json
 import os
 import pwd
 import re
+import runpy
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tomllib
+from functools import cache
 from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parent.parent
@@ -35,14 +37,20 @@ from genesis.mcp.external_profiles import profile_tools  # noqa: E402
 from genesis.util.proc_kill import confirm_process_exit  # noqa: E402
 from genesis.util.tasks import tracked_task  # noqa: E402
 
-VERSION = "codex-cli 0.177.4"
 HOOK_TREES = ("scripts/hooks", ".claude/hooks")
-ENTRY_SOURCES = frozenset({"scripts/codex-validator", "scripts/codex_validator_launcher.py"})
+HARNESS_ALIGN = "scripts/lib/harness_align.py"
+CODEX_PIN = "scripts/ci/codex_qualification_pin.toml"
+NATIVE_CODEX_CONFIG = "check_for_update_on_startup=false"
+ENTRY_SOURCES = frozenset({
+    "scripts/codex-validator", "scripts/codex_validator_launcher.py", CODEX_PIN, HARNESS_ALIGN,
+})
 EXTRA_SOURCES = (
     "scripts/codex-validator",
     "scripts/codex_validator_launcher.py",
     "scripts/codex_external_mcp.py",
     "scripts/genesis_mcp_server.py",
+    CODEX_PIN,
+    HARNESS_ALIGN,
     ".claude/mcp/run-mcp-server",
     "src/genesis/__init__.py",
     "src/genesis/caller_context.py",
@@ -300,6 +308,8 @@ async def _inspect(binary: str, runtime: Path, home: Path, env: dict, *, trusted
         [
             binary,
             "--no-daemon",
+            "-c",
+            NATIVE_CODEX_CONFIG,
             "--strict-config",
             "--disable",
             "apps",
@@ -414,17 +424,54 @@ async def _inspect(binary: str, runtime: Path, home: Path, env: dict, *, trusted
         await finish_child(proc)
 
 
-def check_binary(binary: str) -> None:
-    result = subprocess.run([binary, "--version"], check=True, capture_output=True, text=True)
+@cache
+def _harness_tools(entry_root: Path) -> dict:
+    # Qualification checks these exact sources before binary selection. Avoid
+    # module search paths and bytecode caches for this admission dependency.
+    return runpy.run_path(str(entry_root / HARNESS_ALIGN), run_name="_genesis_harness_align")
+
+
+def check_binary(binary: str, *, allow_unqualified: bool = False) -> None:
+    tools = _harness_tools(RUNTIME)
+    pin = tools["codex_pin"]()
+    expected = f"codex-cli {pin.version}"
+    candidate = Path(binary)
+    verified = False
+    try:
+        if candidate.name != pin.executable:
+            raise ValueError("unexpected executable name")
+        tools["verify_binaries"](candidate.parent, pin)
+        verified = True
+    except (OSError, ValueError) as error:
+        if not allow_unqualified:
+            print(f"Validator requires the qualified Codex {pin.version} executable pair. Run the full update.",
+                  file=sys.stderr)
+            raise ValueError("Unqualified Codex executable pair") from error
+    result = subprocess.run([binary, "--version"], check=True, capture_output=True, text=True, timeout=5)
     reported = result.stdout.strip()
     if not re.fullmatch(r"codex-cli [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", reported):
         raise ValueError("Unrecognized Codex version")
-    if reported != VERSION:
+    if not verified or reported != expected:
+        if not allow_unqualified:
+            raise ValueError("Unqualified Codex version")
         print(
-            f"Warning: {reported}; tested reference is {VERSION}. "
-            "Tool dispatch behavior on this version is unqualified; startup inspects policy and trust only.",
+            f"Warning: {reported} uses an unqualified executable pair or version. "
+            f"The qualified reference is {expected}.",
             file=sys.stderr,
         )
+
+
+def select_binary(*, allow_unqualified: bool) -> str:
+    tools = _harness_tools(RUNTIME)
+    pin = tools["codex_pin"]()
+    managed = tools["release_dir"](Path.home().resolve(), pin) / pin.executable
+    binary = str(managed) if not allow_unqualified and os.path.lexists(managed.parent) else shutil.which("codex")
+    if binary is None:
+        raise ValueError("Codex unavailable")
+    resolved = str(Path(binary).resolve())
+    if not allow_unqualified and binary == str(managed) and resolved != binary:
+        raise ValueError("Managed Codex executable path has changed")
+    return resolved
 
 
 def main() -> int:
@@ -435,6 +482,8 @@ def main() -> int:
     parser.add_argument("--qualified-commit")
     parser.add_argument("--owner-branch-test", action="store_true")
     parser.add_argument("--device-auth", action="store_true", help="Use device-code authentication for login")
+    parser.add_argument("--allow-unqualified-binary", action="store_true",
+                        help="Owner override for this launch only. Select Codex from PATH.")
     args = parser.parse_args()
     if args.device_auth and args.operation != "login":
         parser.error("--device-auth is only valid with login")
@@ -446,16 +495,15 @@ def main() -> int:
         if os.environ.get("GENESIS_CC_SESSION"):
             raise ValueError("Inherited Genesis session context is not permitted")
         runtime = execution_root(args.owner_branch_test)
-        if args.owner_branch_test:
+        if args.owner_branch_test or args.operation in {"check", "run"}:
             if not args.qualified_commit:
-                raise ValueError("Owner branch test requires its exact qualified commit")
+                raise ValueError("Name the exact commit from the native qualification receipt")
             check_qualification(runtime, args.qualified_commit)
-            check_no_deploy()
-        binary = shutil.which("codex")
-        if binary is None:
-            raise ValueError("Codex unavailable")
-        binary = str(Path(binary).resolve())
-        check_binary(binary)
+        else:
+            check_sources(runtime, git(runtime, "rev-parse", "HEAD").decode().strip())
+        check_no_deploy()
+        binary = select_binary(allow_unqualified=args.allow_unqualified_binary)
+        check_binary(binary, allow_unqualified=args.allow_unqualified_binary)
         env = environment(runtime, home)
         if args.operation == "prepare":
             if not args.model or not args.model.strip():
@@ -480,14 +528,10 @@ def main() -> int:
         if args.operation == "login":
             if args.owner_branch_test:
                 check_qualification(runtime, args.qualified_commit)
-            login_argv = [binary, "--no-daemon", "login"]
+            login_argv = [binary, "--no-daemon", "-c", NATIVE_CODEX_CONFIG, "login"]
             if args.device_auth:
                 login_argv.append("--device-auth")
             os.execve(binary, login_argv, env)  # noqa: S606 - resolved client, fixed argv
-        if not args.qualified_commit:
-            raise ValueError("Name the exact commit from the native qualification receipt")
-        check_qualification(runtime, args.qualified_commit)
-        check_no_deploy()
         asyncio.run(inspect(binary, runtime, home, env, trusted=True))
         check_qualification(runtime, args.qualified_commit)
         profile_bytes(home, runtime, trusted=True)
@@ -507,7 +551,8 @@ def main() -> int:
         )
         os.execve(  # noqa: S606 - resolved client, fixed argv
             binary,
-            [binary, "--no-daemon", "--strict-config", "--disable", "apps", "-C", str(runtime), prompt],
+            [binary, "--no-daemon", "-c", NATIVE_CODEX_CONFIG, "--strict-config",
+             "--disable", "apps", "-C", str(runtime), prompt],
             env,
         )
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
