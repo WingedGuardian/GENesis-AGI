@@ -35,7 +35,7 @@ from pathlib import Path
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 from hook_input import session_path  # noqa: E402
-from tmp_usage import WalkBudget, measure_entry  # noqa: E402
+from tmp_usage import WalkBudget, list_top_level, measure_entry  # noqa: E402
 
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _GENESIS_DIR = Path.home() / ".genesis"
@@ -107,12 +107,37 @@ def _append_session_patch(
     try:
         path.write_text(json.dumps(existing))
     except OSError as exc:
-        print(f"SessionEnd hook: failed to write session patch: {exc}", file=sys.stderr)
+        _warn(f"SessionEnd hook: failed to write session patch: {exc}")
+
+
+def _warn(message: str) -> None:
+    """A note on stderr that can never raise: every caller is already a failure
+    path, and a closed or broken stderr must not turn it into an abort."""
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):
+        # Retire the broken stream, or its unflushed buffer fails again at
+        # interpreter shutdown and the hook exits nonzero anyway. Later notes
+        # in this run are knowingly dropped: stderr here reaches only the CC
+        # debug log, and the receipt failure is also in session_end.log.
+        with contextlib.suppress(OSError):
+            sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+
+
+def _tmp_dir_present() -> bool:
+    """``~/tmp`` exists; an error reading it counts as absent (nothing to diff)."""
+    try:
+        return _TMP_DIR.exists()
+    except OSError:
+        return False
 
 
 def main() -> None:
-    if not _FLAG.exists():
-        return
+    try:
+        if not _FLAG.exists():
+            return
+    except OSError:
+        return  # an unreadable flag must not fail the hook
 
     # Parse hook input from stdin. The receipt runs for every session, so it
     # must happen before the background-session return below.
@@ -141,13 +166,15 @@ def main() -> None:
     try:
         _emit_end_of_session_receipt(session_id, now)
     except Exception as exc:  # noqa: BLE001 — advisory receipt, never fatal
-        print(f"SessionEnd hook: tmp receipt skipped: {exc!r}", file=sys.stderr)
+        _warn(f"SessionEnd hook: tmp receipt skipped: {exc!r}")
         # stderr from a SessionEnd hook reaches only the CC debug log, so the failure
         # is also kept where a later look can find it.
         with contextlib.suppress(OSError):
             log_dir = _GENESIS_DIR / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
-            with open(log_dir / "session_end.log", "a") as fh:
+            with open(
+                log_dir / "session_end.log", "a", encoding="utf-8", errors="backslashreplace"
+            ) as fh:
                 fh.write(f"{now} tmp receipt skipped for {session_id!r}: {exc!r}\n")
 
     # Skip Genesis-dispatched background sessions for the metadata writes below.
@@ -188,7 +215,7 @@ def main() -> None:
         }
         _LAST_SESSION_FILE.write_text(json.dumps(session_data))
     except OSError as exc:
-        print(f"SessionEnd hook: failed to write session state: {exc}", file=sys.stderr)
+        _warn(f"SessionEnd hook: failed to write session state: {exc}")
 
     # 2. Write pending bookmark data (for auto-bookmark on next session start)
     if messages:
@@ -202,7 +229,7 @@ def main() -> None:
             }
             _PENDING_BOOKMARK_FILE.write_text(json.dumps(bookmark_data))
         except OSError as exc:
-            print(f"SessionEnd hook: failed to write pending bookmark: {exc}", file=sys.stderr)
+            _warn(f"SessionEnd hook: failed to write pending bookmark: {exc}")
 
     # 3. Append session patch for cognitive state freshness — only for sessions
     #    that actually had messages. A zero-message session (e.g. one ended
@@ -270,10 +297,7 @@ def _backup_worktree_transcript(transcript_path: str) -> None:
         try:
             shutil.copy2(tp, backup_path)
         except OSError as exc:
-            print(
-                f"SessionEnd hook: worktree transcript backup failed: {exc}",
-                file=sys.stderr,
-            )
+            _warn(f"SessionEnd hook: worktree transcript backup failed: {exc}")
 
 
 def _trigger_essential_knowledge_regen() -> None:
@@ -290,7 +314,10 @@ def _trigger_essential_knowledge_regen() -> None:
 
 
     _LOG_DIR = _GENESIS_DIR / "logs"
-    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
     _log_file = _LOG_DIR / "ek_regen.log"
     with contextlib.suppress(OSError):
         log_fh = open(_log_file, "a")  # noqa: SIM115
@@ -349,19 +376,24 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
 
     # Measure current ~/tmp entries with the same shared walk budget.
     current: dict[str, tuple[int, bool]] = {}  # name -> (size in bytes, complete)
-    if _TMP_DIR.exists():
+    if _tmp_dir_present():
         # One shared budget for the whole scan (see WalkBudget): the total
         # walk is bounded even when ~/tmp has many top-level entries.
         budget = WalkBudget()
         try:
-            for entry in sorted(_TMP_DIR.iterdir()):
+            # Listed under its own cap (tmp_usage.list_top_level): past it nothing
+            # is listed, and an entry this side never measured is never reported.
+            entries, _listed_all = list_top_level(_TMP_DIR)
+            for entry in entries:
                 if entry.is_symlink():
                     continue
-                if not (entry.is_dir() or entry.is_file()):
+                if not (
+                    entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)
+                ):
                     continue
                 if budget.exhausted:
                     break
-                current[entry.name] = measure_entry(entry, budget)
+                current[entry.name] = measure_entry(Path(entry.path), budget)
         except OSError:
             pass
 

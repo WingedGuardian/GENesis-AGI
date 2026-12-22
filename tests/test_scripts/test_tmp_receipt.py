@@ -15,6 +15,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parents[2]
 
 
@@ -54,6 +56,10 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setattr(_end, "_TMP_DIR", tmp)
     monkeypatch.setattr(_snap, "_TMP_DIR", tmp)
     monkeypatch.setattr(_snap, "_SESSIONS_DIR", sessions)
+    flag = genesis / "cc_context_enabled"
+    flag.write_text("1")
+    monkeypatch.setattr(_snap, "_FLAG", flag)
+    monkeypatch.setattr(_end, "_FLAG", flag)
     # A fresh bounded writer per test: the module-level one accumulates its
     # budget across emissions, and a shared instance would leak between tests.
     monkeypatch.setattr(_snap, "_OUT", _snap.BoundedStdout(label="test"))
@@ -440,3 +446,190 @@ def test_a_non_utf8_snapshot_is_no_snapshot(tmp_path, monkeypatch):
 
     assert not (sdir / "tmp_receipt.json").exists()
     assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+
+
+def test_listing_past_its_cap_returns_nothing(tmp_path, monkeypatch):
+    for name in "edcba":
+        (tmp_path / name).write_text("x")
+    monkeypatch.setattr(_usage, "_MAX_LISTED", 3)
+    assert _usage.list_top_level(tmp_path) == ([], False)  # never an arbitrary subset
+    monkeypatch.setattr(_usage, "_MAX_LISTED", 5)
+    listed, complete = _usage.list_top_level(tmp_path)
+    assert [p.name for p in listed] == list("abcde") and complete is True
+
+
+def test_a_start_scan_past_the_listing_cap_is_incomplete(tmp_path, monkeypatch):
+    tmp, *_ = _env(tmp_path, monkeypatch)
+    for name in "abcde":
+        (tmp / name).write_text("x")
+    monkeypatch.setattr(sys.modules["tmp_usage"], "_MAX_LISTED", 2)
+    entries, complete = _snap._scan_tmp_dir()
+    assert entries == {} and complete is False
+
+
+def test_snapshot_is_not_written_when_session_context_is_off(tmp_path, monkeypatch):
+    _tmp, genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(_snap, "_FLAG", genesis / "absent-flag")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+    assert not (sdir / "tmp_snapshot.json").exists()
+
+
+def test_a_closed_stderr_does_not_skip_the_session_end_writes(tmp_path, monkeypatch):
+    _tmp, genesis, _sdir, sid = _end_env(tmp_path, monkeypatch)
+
+    def boom(*_args):
+        raise TypeError("unexpected receipt failure")
+
+    monkeypatch.setattr(_end, "_emit_end_of_session_receipt", boom)
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr("sys.stderr", closed)
+
+    _end.main()
+
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+    if sys.stderr is not closed:
+        sys.stderr.close()  # the devnull handle _warn opened
+
+
+def test_the_receipt_itself_treats_a_non_utf8_snapshot_as_none(tmp_path, monkeypatch):
+    """Called directly, past the outer guard: the read site must not raise."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    (sdir / "tmp_snapshot.json").write_bytes(b"\xff\xfe{}")
+    _sparse(tmp / "big.bin", 101 * _MB)
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_an_unwritable_receipt_log_still_lets_the_writes_run(tmp_path, monkeypatch):
+    _tmp, genesis, _sdir, sid = _end_env(tmp_path, monkeypatch)
+    (genesis / "logs").write_text("a file where the log directory would go")
+
+    def boom(*_args):
+        raise TypeError("unexpected receipt failure – non-ascii")
+
+    monkeypatch.setattr(_end, "_emit_end_of_session_receipt", boom)
+    _end.main()
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+
+
+def test_a_receipt_that_cannot_be_written_never_raises(tmp_path, monkeypatch):
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _snapshot(sdir, {})
+    _sparse(tmp / "big.bin", 101 * _MB)
+    (sdir / "tmp_receipt.json").mkdir()  # the write target is a directory
+    _end._emit_end_of_session_receipt(sid, _NOW)
+
+
+def test_warn_retires_a_broken_stderr(monkeypatch):
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr("sys.stderr", closed)
+    _end._warn("SessionEnd hook: note")
+    assert sys.stderr is not closed and not sys.stderr.closed
+    sys.stderr.close()  # the devnull handle _warn opened
+
+
+def test_a_broken_stderr_pipe_does_not_fail_the_hook_at_exit(tmp_path):
+    """The real script as a process: an unflushed note on a broken pipe would
+    otherwise fail again at interpreter shutdown (exit 120)."""
+    import os
+    import subprocess
+
+    home = tmp_path / "home"
+    gen = home / ".genesis"
+    (gen / "sessions" / "s1").mkdir(parents=True)
+    (gen / "cc_context_enabled").write_text("1")
+    (gen / "logs").write_text("not a dir")  # regen returns before spawning
+    (gen / "last_foreground_session.json").mkdir()  # the write fails, so _warn runs
+    (home / "tmp").mkdir()
+    r, w = os.pipe()
+    os.close(r)  # the stderr reader is gone: EPIPE
+    try:
+        p = subprocess.run(
+            [sys.executable, str(_REPO / "scripts/genesis_session_end.py")],
+            input=json.dumps({"session_id": "s1", "reason": "clear"}).encode(),
+            stderr=w,
+            env={"HOME": str(home), "PATH": os.environ.get("PATH", "")},
+            timeout=60,
+        )
+    finally:
+        os.close(w)
+    assert p.returncode == 0
+
+
+def test_an_unreadable_flag_skips_both_hooks_quietly(tmp_path, monkeypatch):
+    _tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+
+    class Raises:
+        def exists(self):
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(_snap, "_FLAG", Raises())
+    monkeypatch.setattr(_end, "_FLAG", Raises())
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+    assert not (sdir / "tmp_snapshot.json").exists()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _end.main()
+
+
+def test_a_tmp_dir_that_cannot_be_checked_reads_as_an_incomplete_scan(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+
+    class Unreadable:
+        def exists(self):
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(_snap, "_TMP_DIR", Unreadable())
+    assert _snap._scan_tmp_dir() == ({}, False)
+    monkeypatch.setattr(_end, "_TMP_DIR", Unreadable())
+    assert _end._tmp_dir_present() is False
+
+
+def test_an_entry_removed_mid_scan_is_absent_not_incomplete(tmp_path, monkeypatch):
+    tmp, *_ = _env(tmp_path, monkeypatch)
+    (tmp / "a_gone").write_text("x")
+    (tmp / "b_stays").write_text("y")
+    real = _snap.list_top_level
+
+    def list_then_delete(directory):
+        listed = real(directory)
+        (tmp / "a_gone").unlink()  # removed after the listing, before the visit
+        return listed
+
+    monkeypatch.setattr(_snap, "list_top_level", list_then_delete)
+    entries, complete = _snap._scan_tmp_dir()
+    assert set(entries) == {"b_stays"} and complete is True
+
+
+def test_the_receipt_failure_log_is_written_as_utf8(tmp_path, monkeypatch):
+    """Under a non-UTF-8 default encoding a non-ASCII error must still be logged."""
+    _tmp, genesis, _sdir, sid = _end_env(tmp_path, monkeypatch)
+    import builtins
+
+    def ascii_default_open(*args, **kwargs):
+        kwargs.setdefault("encoding", "ascii")
+        return builtins.open(*args, **kwargs)
+
+    monkeypatch.setattr(_end, "open", ascii_default_open, raising=False)
+
+    def boom(*_args):
+        raise TypeError("receipt failure – non-ascii")
+
+    monkeypatch.setattr(_end, "_emit_end_of_session_receipt", boom)
+    _end.main()
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+    assert "receipt failure" in (genesis / "logs" / "session_end.log").read_text("utf-8")
+
+
+def test_regen_returns_when_its_log_dir_cannot_be_made(tmp_path, monkeypatch):
+    import subprocess
+
+    genesis = tmp_path / "home" / ".genesis"
+    genesis.mkdir(parents=True)
+    (genesis / "logs").write_text("a file where the log directory would go")
+    monkeypatch.setattr(_end, "_GENESIS_DIR", genesis)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("spawned"))
+    _end._trigger_essential_knowledge_regen()

@@ -39,10 +39,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hook_input import read_payload, session_id, session_path  # noqa: E402
 from hook_output import BoundedStdout  # noqa: E402
-from tmp_usage import WalkBudget, measure_entry  # noqa: E402
+from tmp_usage import WalkBudget, list_top_level, measure_entry  # noqa: E402
 
 _TMP_DIR = Path.home() / "tmp"
 _SESSIONS_DIR = Path.home() / ".genesis" / "sessions"
+# The same switch genesis_session_end.py checks: with it off, SessionEnd never
+# diffs, so a snapshot written here would never be read.
+_FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 
 _OUT = BoundedStdout(label="tmp-receipt")
 
@@ -55,7 +58,11 @@ def _scan_tmp_dir() -> tuple[dict[str, tuple[int, float, bool]], bool]:
     and measured completely without exhausting the shared ``WalkBudget``.
     """
     snapshot: dict[str, tuple[int, float, bool]] = {}
-    if not _TMP_DIR.exists():
+    try:
+        present = _TMP_DIR.exists()
+    except OSError:
+        return snapshot, False
+    if not present:
         return snapshot, True
     # One shared budget for the whole scan: _MAX_ENTRIES visited entries in
     # total, however many top-level entries ~/tmp has (a per-entry cap alone
@@ -63,18 +70,24 @@ def _scan_tmp_dir() -> tuple[dict[str, tuple[int, float, bool]], bool]:
     budget = WalkBudget()
     scan_complete = True
     try:
-        entries = sorted(_TMP_DIR.iterdir())
+        entries, listed_all = list_top_level(_TMP_DIR)
+        if not listed_all:
+            scan_complete = False
         for entry in entries:
             if entry.is_symlink():
                 continue
-            if not (entry.is_dir() or entry.is_file()):
+            if not (entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)):
                 continue
             if budget.exhausted:
                 scan_complete = False
                 break
             try:
-                size, entry_complete = measure_entry(entry, budget)
+                size, entry_complete = measure_entry(Path(entry.path), budget)
                 mtime = entry.stat().st_mtime
+            except FileNotFoundError:
+                # Removed since the listing (the entry's type comes from the listing):
+                # absent, as a visit-time check would have found it.
+                continue
             except OSError:
                 scan_complete = False
                 continue
@@ -150,6 +163,11 @@ def _deliver_pending_receipts(sid: str = "") -> None:
 
 
 def main() -> None:
+    try:
+        if not _FLAG.exists():
+            return
+    except OSError:
+        return  # never block a session start over an unreadable flag
     payload = read_payload()
     sid = session_id(payload, default="")
 
