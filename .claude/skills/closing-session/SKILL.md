@@ -954,7 +954,9 @@ it** (owner ruling, 2026-10-19):
     a critical-lane path; then the merge question says "self-attested". A DRIFT
     that adds a mechanism, or `intended=not-stated|unsupported`, is named in the
     merge question and needs the owner's per-PR yes (see the owner's-call
-    list). The gate does not enforce this yet: it is a rule you keep;
+    list). The delivery gate blocks unusable delivery reads and
+    `intended=not-stated|unsupported`. The separate owner decision for DRIFT
+    that adds a mechanism is a rule the session applies;
   - its shape is in order: from 500 to 1,000 counted lines the body carries a
     `Shape:` line, and the PR does not itself carry `needs-rework` or
     `needs-architecture-session` (the merge gate checks neither);
@@ -2294,6 +2296,50 @@ proposed for closing because none could be rebased. A per-guarantee check found
 all eight still delivering something main lacks, and the base PR's own closing
 comment said the stack "need[s] re-specifying"; all eight were sent back.
 
+**An outside contributor's PR** (owner rulings, 2026-12-21). Judge it by how
+well it solves its issue, one PR at a time, never by a rule applied to a batch.
+On work that is still wanted, flawed code is a send-back with a rework spec,
+whatever the round, never a close. Each PR comes out one of three ways:
+1. **It solves the issue the way the maintainers want.** Keep it in review and
+   drive it to merge, even when the issue is labelled `maintainers-only`: that
+   label stops new takers, it is not a verdict on a PR already open.
+2. **It waits on a decision only the owner can make** (an open design choice,
+   whether its approach is wanted). Ask the owner, with the options and what
+   each costs; leave the PR open meanwhile.
+3. **The owner does not want its approach and the work will be built
+   in-house.** Close it only on the owner's own decision: given in the
+   conversation, or in an owner comment no session wrote (every session posts
+   as the owner's account, so no session's comment is that decision; when you
+   cannot tell who wrote one, ask the owner, which is case 2). Quote the
+   decision and its reason in the closing comment. Without it, the PR is case 2.
+   This is an owner-ruled exception to the rule above that a PR closes only
+   when its problem is dead: the owner keeping the work in-house is that
+   decision for this PR.
+
+Three things are never a reason to close an outside PR:
+- **First-timer status.** A `first-timers-only` issue taken by someone who has
+  contributed before: review the PR on its merits and merge it if it holds up,
+  and tell them that later `first-timers-only` issues are for newcomers.
+- **A label alone.** `maintainers-only` from a default or a bulk relabel records
+  no decision about the PR.
+- **A check only a live install can run.** When what remains is acceptance on a
+  running Genesis that the contributor does not have, that run is maintainer
+  work. A contributor's fork code never runs on a maintainer's machine before
+  merge (standing owner rule), so the run comes after merge. Before merging,
+  write that acceptance into the PR body's `E2E:` line so the validating
+  session takes it up (a run that writes live data still needs the owner's
+  yes, per validating-merges). A failed run goes to the owner, and the change
+  is reverted, as the owner ruled, through a maintainer's revert PR;
+  validating-merges never reverts on its own.
+
+Instance (2026-12-13/14): 14 PRs from one contributor were closed (one has
+since been reopened). One was closed only because its issue was reserved for
+first-time contributors, though the closing comment said its tests covered the
+issue well. Several were wanted work with fixable code that should have been
+sent back. A bulk relabel within hours moved most of their issues, and the
+issues of many of the contributor's open PRs, to `maintainers-only` without a
+decision about any of them.
+
 If you believe any other PR should be retired and nobody is picking it up, that
 is a question for the user, not a judgment call for the review station.
 
@@ -2721,7 +2767,16 @@ The review-findings gate specifically:
    interpreter's inline code and a carrier such as `eval` or `find -exec`, #5155;
    its residuals are listed in `_past_terminal_route_deny`). A review whose body states more inline
    comments than are present (CodeRabbit, Devin) is listed `[possibly deleted]`:
-   advisory, never a block, like every review-body finding.
+   advisory, never a block, like every review-body finding. Devin's stated count
+   also covers findings it delivered in the review body itself
+   (`devin-review-body-findings`, #5789). The marker's count is subtracted only
+   when it equals the body's `devin-review-comment` tag count (one tag per body
+   finding, read outside fenced code); tags are never subtracted. The round
+   counter counts the body findings as one body key (`r<review id>:<count>`),
+   the larger of marker and tags when they disagree. If no inline comment
+   survives and the remaining stated count is above zero, the body states more
+   than one count, or its marker disagrees with its tags, the round budget reads
+   `review_findings_deleted`; with an inline comment left it stays readable.
    It is a RULE because it used to be an ACCIDENT: before the lanes existed the
    single threshold was 1.0 and a P1 scores exactly 1.0, so the floor held by
    arithmetic, unnamed and untested — and raising any threshold would have

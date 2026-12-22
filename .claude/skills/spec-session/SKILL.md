@@ -3,8 +3,8 @@ name: spec-session
 description: >
   This skill should be used when a session SPECIFIES a Genesis change before it
   is planned or built: shaping the problem, the PRD, the architecture and the
-  tickets a build session will take. It is the default for a foreground
-  development session whose type the owner did not state. Load
+  tickets a build session will take. It is the usual recommendation when a
+  foreground development session asks the owner for its type. Load
   `genesis-development` (the shared core) first. Do NOT load it for building
   (`build-session`), closing open PRs (`closing-session`), or post-merge
   verification (`validating-merges`).
@@ -117,7 +117,9 @@ that has outgrown the entry stops and goes to the owner.
    `docs/reference/holdout.md` has the rules.
 9. **Hand off.** A handoff file carries, within its first 10 lines, a line
    `For: <type> session`, where the type is one of `spec`, `build`, `closing`
-   or `validating`. A spec carries no such line. The builder runs
+   or `validating` (`rebuilder` and `reviewer` name build and closing; a
+   multi-purpose session is opened by the owner, never by a handoff). A spec
+   carries no such line. The builder runs
    `references/spec-converge.md` against the spec before its PR
    (build-session, "Verify BEFORE the PR"), using the approved report's ids.
 

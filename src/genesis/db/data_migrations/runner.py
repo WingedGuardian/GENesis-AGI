@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -173,11 +174,10 @@ class DataMigrationRunner:
             if not hasattr(mod, "migrate") or not hasattr(mod, "verify"):
                 raise AttributeError(f"Data migration {name} missing migrate()/verify()")
 
-            # migrate() and verify() are SYNC (they open their own sqlite/qdrant
-            # connections and do blocking I/O) — run off the event loop so a long
-            # backfill never stalls the loop the awareness/reflection ticks share.
-            summary = await asyncio.to_thread(mod.migrate)
-            verified = await asyncio.to_thread(mod.verify)
+            # Older migrations use blocking SQLite/Qdrant clients. An async
+            # migration can share the runtime's loop-owned publication locks.
+            summary = await self._call(mod.migrate)
+            verified = await self._call(mod.verify)
             if not verified:
                 await _ledger_write(
                     lambda: crud.mark_failed(
@@ -236,6 +236,12 @@ class DataMigrationRunner:
             )
             logger.error("Data migration %s failed: %s", name, exc, exc_info=True)
             return {"id": mid, "name": name, "success": False, "error": str(exc)}
+
+    @staticmethod
+    async def _call(function):
+        if inspect.iscoroutinefunction(function):
+            return await function()
+        return await asyncio.to_thread(function)
 
 
 def _module_requires_operator(path: Path) -> bool:

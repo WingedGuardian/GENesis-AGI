@@ -239,6 +239,9 @@ try:
     from review_findings import (
         is_cr_marker_line as _is_cr_marker_line,
     )
+    from review_findings import (
+        stated_inline_count as _rf_stated_inline_count,
+    )
 except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate only.
     # Only the exception's TYPE name is rendered, never the exception: even
     # __str__ can raise (the hook_input block above), and an exception escaping
@@ -274,6 +277,9 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
 
     def _devin_finding(body):  # type: ignore[no-redef]
+        raise RuntimeError(_REVIEW_FINDINGS_ERROR)
+
+    def _rf_stated_inline_count(login, body):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
 
     def _is_cr_marker_line(line):  # type: ignore[no-redef]
@@ -2265,9 +2271,22 @@ def _stated_inline_count(login: str, body: str, devin: frozenset, coderabbit: fr
     agree with the comments present; CodeRabbit 347 of 352 (5 short by one, one
     of them a proven deletion). So a shortfall is a NOTE, never a block: the
     review-body channel is advisory at every severity (owner ruling 2026-09-09).
+
+    Devin's count is ``review_findings.stated_inline_count``, the one the round
+    counter reads: its "found N" less the findings it delivered in the body
+    itself (#5789), which no inline comment carries. When that reads None (a
+    body-findings marker that disagrees with its tags, or no single count), the
+    body's own "found N" is compared unreduced, as before #5789: an untrusted
+    marker never quiets the note.
     """
-    rx = _DEVIN_FOUND_RE if login in devin else _CR_POSTED_RE if login in coderabbit else None
-    if rx is None:
+    if login in devin:
+        stated = _rf_stated_inline_count(login, body or "")
+        if stated is not None:
+            return stated
+        rx = _DEVIN_FOUND_RE
+    elif login in coderabbit:
+        rx = _CR_POSTED_RE
+    else:
         return None
     counts = rx.findall(body or "")
     return int(counts[0]) if len(counts) == 1 else None
@@ -8890,6 +8909,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/bash_safety_hook.sh",  # the global Bash chokepoint
             "scripts/review_scope.py",  # substantiality classifier (feeds THIS gate)
             "scripts/review_state.py",  # review markers + evidence
+            "scripts/review_commit_epoch.py",  # strict marker and hook verification
             "scripts/review_budget.py",  # distinct-head policy evaluator
             "scripts/review_findings.py",  # reviewer list + severity parsers
             "scripts/review_reflection.py",  # round reflection tool + validator
@@ -8920,6 +8940,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/genesis_session_end.py",
             "scripts/genesis_stop_hook.py",
             "scripts/genesis_urgent_alerts.py",
+            "scripts/learned_rules_context.py",
             "scripts/plan_bookmark_hook.py",
             "scripts/pretool_check.py",
             "scripts/proactive_memory_hook.py",
