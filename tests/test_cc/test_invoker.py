@@ -177,7 +177,7 @@ def test_session_persistence_can_be_disabled_without_changing_the_default(invoke
     assert "--no-session-persistence" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
 
-def test_disable_tools_is_explicit_and_probe_settings_keep_only_env(invoker, monkeypatch):
+def test_disable_tools_is_explicit_and_probe_settings_keep_env_and_fork_deny(invoker, monkeypatch):
     from genesis.cc.provider_readiness import isolated_provider
 
     hooks = MagicMock(return_value="/unused-hooks.json")
@@ -185,7 +185,9 @@ def test_disable_tools_is_explicit_and_probe_settings_keep_only_env(invoker, mon
     with isolated_provider(probe=True):
         args = invoker._build_args(CCInvocation(prompt="probe", disable_tools=True))
     assert args[args.index("--tools") + 1] == ""
-    assert set(json.loads(args[args.index("--settings") + 1])) == {"env"}
+    probe_settings = json.loads(args[args.index("--settings") + 1])
+    assert set(probe_settings) == {"env", "permissions"}
+    assert probe_settings["permissions"] == {"deny": ["Agent(fork)"]}
     hooks.assert_not_called()
     assert "--tools" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
@@ -206,13 +208,17 @@ def test_build_args_includes_span_settings(invoker, monkeypatch):
 
 def test_build_args_pins_inline_when_the_settings_file_is_unavailable(invoker, monkeypatch):
     """No settings FILE (launcher absent, unwritable ~/.genesis): the env pins
-    still reach the session, inline, so no dispatch launches unpinned."""
+    and the fork deny still reach the session, inline, so no dispatch launches
+    unpinned or able to fork."""
     import genesis.cc.invoker as inv_mod
 
     monkeypatch.setattr(inv_mod, "cc_span_settings_path", lambda *_a, **_k: None)
     args = invoker._build_args(CCInvocation(prompt="hi"))
     inline = json.loads(args[args.index("--settings") + 1])
-    assert inline == {"env": {var: "" for var in sorted(inv_mod._GH_CREDENTIAL_ENV)}}
+    assert inline == {
+        "env": {var: "" for var in sorted(inv_mod._GH_CREDENTIAL_ENV)},
+        "permissions": {"deny": ["Agent(fork)"]},
+    }
 
 
 def _fake_genesis_hook_repo(tmp_path):
@@ -3599,6 +3605,86 @@ async def test_bg_truncation_explains_a_missing_result_better_than_a_drop_does(
     )
 
 
+def _bg_ceiling_no_result_stream(*events: dict) -> bytes:
+    """A stream that ends at the background wait ceiling, before any result."""
+    return _make_stream_lines(
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        *events,
+    )
+
+
+def _tool_use_event(name: str) -> dict:
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surviving_tools", [(), ("Read",)])
+async def test_bg_ceiling_fallback_withholds_the_tool_inventory_after_a_drop(
+    invoker, monkeypatch, surviving_tools
+):
+    """The no-result background-ceiling fallback is a SECOND attachment site
+    for `tools_used`, and it must apply the same incomplete-observation rule
+    as the result-present branch.
+
+    A dropped event means the runtime's inventory has a hole. Reporting the
+    surviving names as a tuple asserts a complete inventory to triage, which
+    keys `tool_calls_from_runtime` on non-None-ness
+    (`learning/triage/summarizer.py:203`) — so with zero surviving tool
+    events it is told NO tools ran, and with one it is told that one is the
+    whole list. None is the existing "no runtime report" value and already
+    means exactly this.
+    """
+    _no_host_syscalls(monkeypatch)
+    events = [
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "oversized"}]}},
+        *[_tool_use_event(name) for name in surviving_tools],
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "keep me"}]}},
+    ]
+    proc = _streaming_proc(_bg_ceiling_no_result_stream(*events), raise_on=(1,))
+    proc.stderr = _make_mock_stderr(b"Background tasks still running after 600s; terminating.\n")
+    proc.pid = 424205  # explicit + distinct; never a mock default
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert 1 in proc.stdout.reads, proc.stdout.reads  # the drop really happened
+    assert output.text == "keep me", "the partial deliverable was discarded"
+    assert output.bg_truncated is True, "the truncation notice was lost"
+    assert output.stream_lines_dropped == 1
+    assert output.tools_used is None, (
+        "the background-ceiling fallback reported an authoritative tool "
+        f"inventory ({output.tools_used!r}) after dropping a stream event"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_names, expected", [((), ()), (("Read",), ("Read",))]
+)
+async def test_bg_ceiling_fallback_keeps_the_inventory_on_a_clean_stream(
+    invoker, monkeypatch, tool_names, expected
+):
+    """CONTROL for the test above: on a stream that dropped nothing, the same
+    fallback keeps its runtime report. `()` stays `()` ("watched, saw no
+    tools") and a real tuple stays authoritative; collapsing either to None
+    would make the drop assertion pass by never reporting anything."""
+    _no_host_syscalls(monkeypatch)
+    events = [
+        *[_tool_use_event(name) for name in tool_names],
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "partial"}]}},
+    ]
+    proc = _streaming_proc(_bg_ceiling_no_result_stream(*events))
+    proc.stderr = _make_mock_stderr(b"Background tasks still running after 600s; terminating.\n")
+    proc.pid = 424206  # explicit + distinct; never a mock default
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert output.bg_truncated is True
+    assert output.stream_lines_dropped == 0
+    assert output.tools_used == expected
+
+
 @pytest.mark.asyncio
 async def test_an_empty_result_without_a_drop_is_still_the_cap_signature(invoker, monkeypatch):
     """CLAUSE COVER for `oversized_dropped` in the result guard.
@@ -6811,6 +6897,32 @@ def test_cc_span_settings_path_with_pins_writes_a_sibling_env_file(monkeypatch, 
     data = json.loads(Path(first).read_text())
     assert data["env"] == pins
     assert data["hooks"]["PostToolUse"], "the dispatch hooks must stay registered"
+
+
+def test_span_settings_deny_fork_subagents_and_nothing_else(monkeypatch, tmp_path):
+    """Every launched session carries the exact fork deny: never a bare "Agent",
+    which would remove every subagent."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    data = json.loads(Path(inv_mod.cc_span_settings_path({"GH_TOKEN": ""})).read_text())
+    assert data["permissions"] == {"deny": ["Agent(fork)"]}
+
+
+def test_span_settings_name_hashes_the_whole_payload(monkeypatch, tmp_path):
+    """Same pins, different payload: a different file, so a process on older
+    code (no fork deny) never rewrites the file this code hands to --settings."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    pins = {"GH_TOKEN": ""}
+    first = inv_mod.cc_span_settings_path(pins)
+    monkeypatch.setattr(inv_mod, "FORK_DENY", {"deny": []})
+    assert inv_mod.cc_span_settings_path(pins) != first
 
 
 def test_build_args_passes_the_pinned_settings_file(invoker, monkeypatch, tmp_path):

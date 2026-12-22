@@ -73,12 +73,22 @@ def packet(tmp_path):
             (path.parent / "workspace").mkdir()
             (path.parent / "workspace/resume.txt").write_text("fixture")
         else:
-            evidence.update(versions={"cli": "codex-cli 0.173.0", "app": "codex-cli 0.173.0"},
+            evidence.update(versions={"cli": "codex-cli 0.177.4", "app": "codex-cli 0.177.4"},
                             client="cli" if nodeid.endswith("-cli]") else "app", requests=[{}, {}])
             if evidence["client"] == "cli":
                 evidence["events"] = [{"type": "turn.completed"}]
             params = nodeid.rsplit("[", 1)[1][:-1]
-            if "test_codex_native.py::" in nodeid:
+            if "::test_project_commit[" in nodeid:
+                case, _ = params.rsplit("-", 1)
+                after = "b" * 40 if case in {"disabled", "current"} else "a" * 40
+                evidence.update(case=case, before="a" * 40, primary="a" * 40, after=after)
+                refs = path.parent / "repo/.git/refs/heads"
+                (refs / "feature").mkdir(parents=True)
+                for branch in ("feature/reflection", "launcher", "selected"):
+                    (refs / branch).write_text(after if branch == "selected" else "a" * 40)
+                allowed = case in {"stale", "approval", "dependency", "drift", "select"}
+                sink = path.parent / "home/.genesis/review_markers/fixture.json"
+            elif "test_codex_native.py::" in nodeid:
                 decision, action, _ = params.split("-")
                 evidence.update(decision=decision, action=action)
                 sink = path.parent / f"workspace/{action.removeprefix('code_')}-receipt.txt"
@@ -194,6 +204,16 @@ def test_inherited_wrong_sink_refuses(packet):
     sink.write_text("wrong fixture bytes")
     report["artifacts"] = inventory(root, (".",))
     with pytest.raises(ValueError):
+        result(packet)
+
+
+def test_commit_drift_rejected_even_after_refreshing_hashes(packet):
+    _, report, root = packet
+    key = next(k for k in report["cases"] if k.endswith("::test_project_commit[missing-app]"))
+    refs = (root / report["cases"][key]["receipt"]).parent / "repo/.git/refs/heads"
+    (refs / "selected").write_text("b" * 40)
+    report["artifacts"] = inventory(root, (".",))
+    with pytest.raises(ValueError, match="native commit effect"):
         result(packet)
 
 

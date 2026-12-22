@@ -53,6 +53,7 @@ SHELL_GUARDS = {
     "capped_read_advisory": 10,
     "rm_trash_advisory": 10,
     "pr_close_advisory": 10,
+    "worktree_archive_advisory": 10,
 }
 MAIN_CHECKOUT_TIMEOUT = 30
 FILE_GUARDS = {"main_checkout_guard": MAIN_CHECKOUT_TIMEOUT, "secrets_env_access_guard": 15}
@@ -105,7 +106,7 @@ def prepare(payload: object) -> list[tuple[list[str], dict, int]]:
     return calls
 
 
-async def run_guard(argv: list[str], payload: dict, timeout: int) -> str:
+async def run_guard(argv: list[str], payload: dict, timeout: int, *, require_allow: bool = False) -> str:
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)}
     # The project hook already chose the primary root and interpreter. Invoke
     # children there without having the launcher reinterpret a separate gitdir.
@@ -130,7 +131,7 @@ async def run_guard(argv: list[str], payload: dict, timeout: int) -> str:
         out, err = await asyncio.wait_for(asyncio.shield(communication), timeout)
         if child.returncode not in (0, 2):
             raise RuntimeError(f"Guard exited with status {child.returncode}")
-        return child_result(child.returncode, out, err, event)
+        return child_result(child.returncode, out, err, event, require_allow=require_allow)
     finally:
         if child is not None:
             pgid = child.pid

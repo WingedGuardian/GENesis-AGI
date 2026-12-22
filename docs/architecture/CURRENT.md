@@ -94,7 +94,7 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 6a96fe673 2026-11-28
+verified: 65cb19e23 2026-12-10
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
@@ -280,14 +280,51 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
-  Only `reference_ops` reads the secret row: `compose_body` puts the value and
-  the description back for `reference_lookup` (behind its audit log),
+  The post-boot backfill (#5482) migrates legacy credential references to held
+  storage. It preserves unit identity and authorized updates, publishes the
+  held row and retirement record in one transaction, and uses the standard
+  delete cascade after a retired point loses its final reference. Verification
+  stays pending while any conversion or retirement remains.
+  `reference_ops` reads the secret row for disclosure. `compose_body` puts the
+  value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and
   `resolve_value` the value alone. When a unit was repointed after its row was
   read, they re-read the unit's current body, value and description with one
   statement (`knowledge_crud.get_reference_pair`), so a body never comes back
-  beside another write's secret. A credential is therefore found by its
-  name and tags only; the dashboard list shows the description placeholder. Identifier kinds (url, network,
+  beside another write's secret. Each hybrid, proactive, DRIFT or MCP recall
+  request decides once (`query_embedding.prepare_recall_query`) what of its
+  query may leave the box: it checks the query against a committed credential
+  snapshot and scrubs it. The embedding cache and backend, the reranker, and
+  corrective grading and web search receive only that decision's text, and each
+  skips its call when the query is withheld; recall then uses local keyword
+  retrieval. The `recall_fired` eval event stores only that outbound text (a
+  withheld query stores `query_withheld` and no text), and the J-9 relevance
+  judge decides again on every stored query before sending it. A stored value
+  is matched by its key-like strings: runs of 6+ characters mixing letters and
+  digits or of 8+ digits, plus joins of its runs: within one chunk, and across
+  consecutive runs that each hold a digit (a key, PIN, phone, card or IBAN
+  written with separators; a label word ends the group however it is
+  attached, so `pin:4821 3907` gives `48213907`). Not matched: digits split
+  by a word (`PIN 1234 and 5678` queried as `12345678`; joining all of a
+  value's digit runs withheld 12 more of 7,923 real recall queries, measured
+  2026-12-13), and a key queried without an adjacent run that holds a digit
+  (`v2 4821 3907`, `2fa 4821 3907`, `4821 3907 exp1`, `4821 3907 12/27`,
+  `key1 Zq7m Wk3p`), since that run joins the group and sub-joins are not
+  needles; and a key whose groups span a `.` between runs (`ab1 c2.d3 e4`
+  queried as `ab1c2d3e4`), since a group ends at such a dot (grouping across
+  dotted numbers withheld 15 more of 7,931 real queries); it is caught only as
+  a whole chunk or written whole. These are found anywhere in the query's letters and digits, so
+  quoting, escaping, separators and joined literals do not hide them; a long
+  one also matches by any 12-character slice. Every value also matches as all
+  its runs in order; a value of plain words matches only that way, so part of
+  it is not caught. Old-format bodies ignore the formatters' own Tags and Captured
+  lines. Not decoded: base64, hex, octal and `\N{}` escapes, percent-encoded
+  non-ASCII, and look-alike characters from other scripts. The lookup index
+  contains normalized classification keys and unit IDs. Each decision
+  reads the named database through its own read-only connection. The ambient
+  worker also opens its DRIFT database with a quoted read-only URI. An
+  unavailable check uses keyword retrieval. A credential is found by its name and tags only. The dashboard
+  list shows the description placeholder. Identifier kinds (url, network,
   account, fact) keep their value in the body, because it is what their lookups
   search for. NOT covered yet: the episodic memory the extraction job stores
   for the same conversation text, which still carries an auto-captured value.
@@ -368,6 +405,31 @@ Easy-to-forget mechanisms:
   the stored-text repair, dedup also checks the old rewritten form). Editing the
   alias file re-keys nothing: existing `norm_name`s keep the old key until a
   re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Stored-text repair** (data migration d20261215064530, planner
+  `memory/alias_repair.py`, rows and planning shared with the read-only
+  `scripts/alias_text_repair_dry_run.py` through `memory/alias_repair_rows.py`):
+  puts back each path or identifier token the old rule rewrote, only where one
+  original spelling is proven (linked knowledge unit, source transcript lines,
+  install reference set, repo source text, slot names) and only in rows written
+  before the fix reached disk (`fix_cutoff`, computed once and kept in
+  `~/.genesis/backups/alias-text-repair-state.json`). It waits (retrying at boot)
+  while a memory MCP server that started before the fix's arrival (the later of the
+  delivering update's completion and the HEAD reflog move, plus 1 s) is alive, while the
+  process table cannot be fully read, while a candidate memory still has a pending
+  embedding the recovery worker has not embedded, or while a read it needs fails
+  now (Qdrant, the embedder, a git or database read behind the cutoff), and
+  reports any wait past 7 days as a health observation. Each attempt first appends the old
+  text, payload content and vector of every copy it will change to its own 0600
+  backup (`alias-text-repair-<ts>-<attempt>.jsonl`), then updates existing Qdrant
+  points only (`update_vectors` + `set_payload`, never an upsert), then SQLite
+  guarded on the old text, then records the repaired memories' anchors, then
+  appends an `applied` marker for the chunk (verify judges only applied copies).
+  Each attempt first puts any backed-up point that is out of step with its text
+  back in step.
+  `scripts/revert_alias_text_repair.py` restores each copy's earliest recorded
+  state, and refuses until the migration has completed unless `--force`. The HEAD reflog it dates the fix from is read through
+  `observability/head_reflog.py`, the one seam onto `scripts/lib/serving_commit.py`
+  (also used by the graph census).
   **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
@@ -400,6 +462,32 @@ Easy-to-forget mechanisms:
   (`is_dispatched_session_env`) so no autonomous path can self-approve an
   irreversible merge. Bitemporal timestamps are canonicalized at the write gate
   (`db/timeutil.canonical_iso`, migration 0050).
+
+**Topic store (topic-lookup spec, PRs 1a and 1b)** — six tables (`topics`,
+`topic_names`, `topic_members`, `topic_lines`, `topic_rejections`,
+`topic_meta`), written through `db/crud/topics.py` only. Rows are never
+deleted: retiring sets `retired_at`, and partial unique indexes over live rows
+let a retired name, member or configuration topic be added again. A topic, name
+or member write is insert-or-get (`Written(id, created)`); a card line is always
+inserted; the retire helpers check the stored class in their own UPDATE. A call
+that writes a row bumps `topic_meta.version` once, and a helper that owns its
+commit ends its transaction on every path it returns through (found row,
+constraint refusal, retire that matched nothing). Names are
+keyed by `memory/topic_names.normalize` (NFKC, casefold, whitespace collapse,
+edge punctuation and symbols stripped; a digits-only name normalises to empty
+and is skipped). The data migration `d20261213182358_seed_topics` seeds, once
+and in batched commits, one topic per active named entity (product, device,
+repo, subsystem, person, org, host, install, project) and per active concept
+mentioned at least 5 times on at least 3 distinct days; entities of one type
+whose names match after NFKC, casefold and whitespace share a topic. The
+configuration topics (peers, with an optional `names:` list in
+`config/peers.yaml`, the model roster, and enrolled agent peers) are reconciled
+by `memory/topic_config.ensure_config_topics` in a background task at every
+runtime bootstrap (server, bridge and any other bootstrapping process), on its
+own connection as one `BEGIN IMMEDIATE` transaction: a removed entry retires
+its topic and a re-added one restores it, an unreadable source changes nothing,
+and a concept named exactly like a configured model joins that model's topic.
+Nothing reads the store yet; the `topic` tool arrives in the next PR.
 
 **Consolidation (dream cycle)** — `memory/dream_cycle.py` (~1480 LOC):
 weekly clustering (Sun 4am) persists a value-ranked worklist to
@@ -717,6 +805,11 @@ ignores `valid_at` (the bake-off oracle's as-of shape would hide the 5.7% of
 rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
+
+**Shadow entity lane.** The shadow recall probe resolves query n-grams using
+the entity name index. It follows matching merged names by entity ID and puts
+active name matches ahead of redirects for the same n-gram. Fuzzy extraction
+uses its similarity scorer and candidates from the same type or concept cluster.
 
 **Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
 `memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
@@ -1117,7 +1210,9 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
     (or `-r` to resume), `--model opus` (Claude Code's alias for the latest Opus,
     so no version is pinned and a saved `/model` default cannot change it), the
     interactive slots' permission mode, and `config/builder_settings.json` for
-    its subagent caps. A missing or malformed caps file refuses the launch.
+    its subagent caps and its `Agent(fork)` permission deny (no fork subagents in a
+    session with no owner present). A missing or malformed caps file refuses the
+    launch.
   - **Attach:** builders share the slot numbers, so an operator's
     `ssh <host>-N` joins a running builder in `cc-N` (the intended attach path).
 
@@ -1638,7 +1733,7 @@ judgments, without changing outbound governance or granting authority.
 
 ```yaml subsystem-map
 entry: autonomy-egress
-modules: [autonomy, outreach, distribution, content, campaigns]
+modules: [autonomy, outreach, distribution, content, campaigns, issue_invitations.py]
 verified: 0164dd1f0 2026-10-14
 ```
 
@@ -1710,7 +1805,9 @@ verified: 0164dd1f0 2026-10-14
   (title+body+labels — every string that egresses) and enforces the label policy
   ON THE CONFIGURED PUBLIC TRACKER (fail-closed, AFTER the scan: a proposal missing
   an `area:*` domain label or a difficulty/environment label —
-  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS` — is `rejected` with no row; a
+  `_AREA_LABELS`/`_ENV_DIFFICULTY_LABELS`, or one carrying an invitation without
+  `kind:defect`/`kind:docs` or carrying `design-decided` (`genesis.issue_invitations`,
+  shared with board promotion) — is `rejected` with no row; a
   human-approved cross-repo post is not subject to the policy), then HOLDS it: the
   `approval_requests` row FIRST, then `pending_issue_posts` (mirroring the email
   gate). By default each hold is per-item owner-approved on the dashboard (excluded
@@ -2192,7 +2289,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: d70924fb5 2026-11-15
+verified: db68d6165 2026-12-19
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
@@ -2286,8 +2383,17 @@ the shared banner is not an assertion about all concurrent sessions.
   `agent_send` is denied to observe/restricted mail profiles and available to
   permitted interact turns. Pending/deferred delivery preserves typed message
   identity. ACKs confer no owner engagement or approval. This is a pull channel,
-  not an HTTP sender or new listener; the separately operated peer client must
-  durably deduplicate before ACK/execution. See `docs/reference/agent-outbox.md`.
+  not a new listener; an external peer client must durably deduplicate before
+  ACK/execution. See `docs/reference/agent-outbox.md`.
+  `peers/collector.py` is Genesis's own client of that contract, for another
+  Genesis owned by the same person: the `peer_collect` job (learning scheduler,
+  every 2 min) polls each enabled `peer_remotes` entry over HTTPS (30 s, no
+  redirects), admits a turn in-process through `ConversationService.send` before
+  ACKing, and posts the disclosed full result back as the reply. `peer_collected`
+  holds each message's state and texts; `peer_collect` in outreach.yaml sets the
+  per-context and per-day loop brakes. A turn cut off by a restart after it started
+  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:
   it yields at startup, exit 200, when the genesis-server process lock is
@@ -2295,7 +2401,16 @@ the shared banner is not an assertion about all concurrent sessions.
   status.json; the server hosts the same adapter via
   `hosting/standalone.py`. The polling stall watchdog records liveness
   from successful EMPTY getUpdates round trips too —
-  `LivenessHTTPXRequest` — so idle chat is not a stall); voice (HA,
+  `LivenessHTTPXRequest` — so idle chat is not a stall. A tap on a host
+  Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
+  the Guardian, which cannot read Telegram while this bot does: it is appended
+  to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
+  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
+  line answers its current question). When that write fails, or the owner taps
+  the Guardian's "Let me read directly", the adapter stops polling for 15 min
+  (`pause_polling`, serialised with the stall restart; the watchdog is stopped
+  and restarted with it) and records each pause in
+  `~/.genesis/telegram_pauses.jsonl` and as a `guardian.telegram_paused` event); voice (HA,
   OUTBOUND-only — inbound voice arrives via `dashboard/routes/voice_api.py`;
   uses `media_player.play_media`, never `assist_satellite.announce` which
   reopens the mic); Discord webhook; email SMTP. All env-gated. "OpenClaw" here
@@ -2389,14 +2504,20 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Provider upgrades require a drained, disabled sharing window;
+  remain in place. Scoped verification at this stamp covers the optional
+  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  expiry errors, negotiated protocol headers and simultaneous clients on
+  disposable providers. It uses
+  the qualified provider SDK. Default clients continue through Terse.
+  Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.
   External Codebase has pinned configuration staging/diagnostics and bounded
   native query unit entry points in `scripts/codebase_managed.py`.
   The captured worker's immutable release records select an exact configured
   build across staging, managed execution, queue source identity and worker argv.
-  Only v0.11.0 is currently qualified; future releases require their own reviewed
+  v0.11.0 and v0.12.1 are qualified (v0.12.1 with 21,200-file / 300 MiB discovery
+  limits); future releases require their own reviewed
   record and native acceptance. A different supported binary at the configured
   path still refuses; policy updates do not update existing settings or consent.
   Scoped CBM verification uses isolated configuration and captured-owner execution
@@ -2465,7 +2586,8 @@ the shared banner is not an assertion about all concurrent sessions.
   from the installed runner unit's environment, never the calling process, so a
   grant, its claim and its acceptance compute the same identity from different
   sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
-  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
+  policy source"). The Codebase `inherit` slice is the runner unit's `Slice=`,
+  read in the same service read as its environment.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -2522,7 +2644,9 @@ the shared banner is not an assertion about all concurrent sessions.
   settles as a preparation refusal (pending, uncharged, no provider hold) and the
   runner logs its MiB numbers; a refused claim logs a line each tick, and a request
   whose attempts keep ending pending for 2 h (from its first unresolved attempt)
-  queues a health alert.
+  queues a health alert. A claim refused because the provider holds a recorded
+  safety hold queues a health alert at once, per provider, repeated daily until
+  supervised recovery clears the hold.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible
@@ -2964,7 +3088,12 @@ verified: 6b33f10fa 2026-12-05
   resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
   (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  SOUL+VOICE, then the owner's STEERING and (in `live`) the learned global
+  rules, through it, not via the loader; that block reaches direct sessions
+  that pass no prompt of their own and the eval bench (which leaves out the
+  learned rules). Deep/Strategic reflection and perception read STEERING
+  separately; the other background builders (task-executor steps, inbox,
+  mail, sentinel, campaigns, research) carry none (#5524). `STEERING.local.md` is the
   owner's own layer (dashboard editor); the triage pipeline no longer appends
   captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
@@ -2990,7 +3119,22 @@ verified: 204c69c1f 2026-11-22
   Proxmox disk/RAM provisioning verbs) and container side (`watchdog.py`
   monitors the host Guardian every awareness tick, incl. git-SHA code-drift
   detection; the drift comparison runs only on `main` and `live`, while the
-  host reconcilers that share its version probe run on any branch).
+  host reconcilers that share its version probe run on any branch; after two
+  reads of a Guardian stuck in confirmed_dead/recovering/recovered it runs the
+  gateway's `reset-state`, but never while the Guardian holds an owner approval
+  question open (`open_gate`) or a Deny for the current outage
+  (`denied_incident` == `first_failure_at`); `reset-state` makes the same
+  check itself with the Guardian timer stopped, refuses while a Guardian check
+  runs or its timer cannot be stopped, itself restarts only a timer it stopped
+  (the watchdog still restarts the timer after a successful reset), and
+  otherwise clears those fields with the outage). Every 10 minutes, whatever the
+  heartbeat, it also reads the Guardian status: a question or Deny held for over
+  6 h while Genesis's server runs is reported to the owner once per hold (a
+  question: a Guardian pause stands it down; a Deny: the failing signals are
+  named and the Sentinel is asked to investigate, once the owner approves, and
+  asked again each interval until it accepts; `guardian/held_report.py`). The
+  host only publishes those hold fields once the persisted Guardian gate ships
+  (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
@@ -4106,6 +4250,13 @@ verified: 41c7343b3 2026-11-15
   reach the rows) in every
   startup/resume/compact window (NOT clear) — position within the window is not
   guaranteed, since CC concatenates parallel hook output in COMPLETION order.
+  On compact/resume its header also names the session-type skills to reload,
+  read from the mission's `Spec:`/`Build:`/`Closing:`/`Validating:` first word,
+  or the router's other names for them (`Rebuilder:` and `Revival:` read as
+  build and also name `revive-pr`, `Reviewer:` as closing; `Multi-purpose:`
+  names the core and the skill for the work in hand) (a builder slot with none
+  reads as build; none at all asks a development session to record one) — a
+  pointer, never skill text (#5635).
   A ledger read that hits its fetch cap is ANNOUNCED in the footer, never
   silently dropped. `genesis_urgent_alerts.py` emits a per-turn
   INVENTORY — `[Ledger open: N | mission: …]` plus one `- <full-32-hex-id>
@@ -4788,9 +4939,16 @@ verified: 242ea4a32 2026-11-30
   terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
   (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
   the global rules right after STEERING. Chat gets them in new conversations
-  only: a resumed turn carries no system prompt (`cc/conversation.py`). The session-start hook and dispatched sessions do not read
-  them yet. Do not switch the lever to `live` before consolidation and the
-  undo page land (#5525).
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). Direct
+  sessions without a prompt of their own read it through
+  `cc/session_config._load_identity_block`. At session start
+  `scripts/learned_rules_context.py`, its own SessionStart entry with its own
+  output budget (never the steering part's room), emits the global rules and
+  then the dev rules (sessions in a Genesis checkout); it prints nothing for a
+  dispatched session, outside `live`, or when nothing is rendered, and one
+  UNKNOWN line when a live file holds text the reader refused or could not
+  read. Do not switch the lever to `live` before consolidation and the undo
+  page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -5628,6 +5786,9 @@ logger or unrelated exceptions with copied text and no provenance.
   copying, and refuses an item on another volume;
   `python -m genesis.trash list|restore`. Callers: cognitive rollback and the
   dashboard's file-browser and memory-file deletes (`docs/reference/trash.md`).
+  File-browser mutations refuse Git metadata paths, including resolved aliases,
+  separate Git administrative directories, and directory renames that would
+  move a nested checkout's metadata.
   Task-worktree creation now refuses retained or occupied state. Stdlib only.
 - **Worktree reaper trash** (`scripts/worktree_lifecycle.py`, outside `src/`;
   read at 26218b962, 2026-11-10): the daily hygiene run archives stale
@@ -6947,7 +7108,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 9665e4a35 2026-12-08
+verified: f4b0f62fa 2026-12-16
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7053,12 +7214,15 @@ verified: 9665e4a35 2026-12-08
   substitution-built scripts, variable-named programs). Guards that do not
   read the blind spot (`full_suite_guard`, `worktree_cwd_guard`,
   `pr_open_review_gate`, `issue_premise_gate`) are unchanged by it.
-  Codex's local CLI also has a budget-only shell action hook in
-  `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
-  existing commit/request budget decisions, denies approval-required or unknown
-  evidence, and returns control to the user without native approval or Genesis
-  lifecycle registration. It does not enforce the future reflection gates or
-  cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
+  The Codex review hook in `.codex/config.toml` checks commit and request
+  budgets by default. Owner-attended review and multipurpose sessions can
+  launch with `GENESIS_CODEX_COMMIT_REVIEW=1` to run the shared commit checker
+  with strict worktree markers, review depth and reflection. The primary
+  checkout's adapter verifies the target reflog and managed or owner-pinned
+  Git callback. The opt-in admits staged-only commit forms and requires
+  exclusive worktree use. The pre-execution check cannot lock the index through
+  Git execution. Approval requests stop for owner handoff. This covers recognized
+  shell actions and adds no lifecycle registration. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,
   confirmation consumption, findings, reflection keys, marks and reviewer
@@ -7072,6 +7236,9 @@ verified: 9665e4a35 2026-12-08
   primary checkout and passes the native tool's working directory into the
   shared guards. Paired Bash events report tracked changes to the primary
   checkout using the same advisory as Claude Code.
+  Ordinary Codex sessions discover the canonical development, spec, build and
+  closing skills via repository symlinks. The external-client skill documents
+  the current review workflow and the limits of Codex enforcement.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator
@@ -7124,7 +7291,7 @@ verified: 9665e4a35 2026-12-08
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.173.0 reference binary.
+  Interactive native qualification records a Codex CLI 0.177.4 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
@@ -7178,7 +7345,14 @@ verified: 9665e4a35 2026-12-08
   `.agents/skills/validating-merges` links to the canonical skill with explicit
   Codex MCP mapping, no lifecycle enrollment and no deploy/fix/push/merge rules.
   Discovery alone does not qualify or activate the dedicated validator.
-  The same project configuration exposes 15 explicitly named GitNexus tools
+  Scoped verification at this stamp covers foreground discovery. The
+  code-intelligence skill gives explicit lookup routes. Claude's optional
+  `.claude/code-intelligence-pilot.json` adds question-specific guidance
+  for foreground work and supported exploration subagents. It can point to
+  calls in Python text already returned by Read and records private session
+  counters. It grants no tools and starts no provider. See
+  `.claude/docs/code-intelligence.md` for scope and fallback.
+  The Codex project configuration exposes 15 explicitly named GitNexus tools
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and

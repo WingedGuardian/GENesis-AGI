@@ -131,13 +131,15 @@ class TestAlertConditions:
 
     @pytest.mark.asyncio
     async def test_qdrant_alert_fires_at_50pct_boundary(self):
-        """Threshold lowered from ==100% to >=50% (2026-06-13). 1/2 failures
+        """Threshold lowered from ==100% to >=50% (2026-06-13). 2/4 failures
         (50%) must fire, and the message must report the actual rate."""
         from genesis.mcp import health_mcp
 
         tracker = ProviderActivityTracker()
         tracker.record("qdrant.search", latency_ms=5000, success=False)
-        tracker.record("qdrant.search", latency_ms=10, success=True)  # 1/2 = 50%
+        tracker.record("qdrant.search", latency_ms=5000, success=False)
+        tracker.record("qdrant.search", latency_ms=10, success=True)
+        tracker.record("qdrant.search", latency_ms=10, success=True)  # 2/4 = 50%
 
         old_tracker = health_mcp._activity_tracker
         old_service = health_mcp._service
@@ -178,6 +180,39 @@ class TestAlertConditions:
             alerts = await health_mcp._impl_health_alerts()
             q = [a for a in alerts if a["id"] == "provider:qdrant_unreachable"]
             assert len(q) == 0
+        finally:
+            health_mcp._activity_tracker = old_tracker
+            health_mcp._service = old_service
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "alert_id", "outcomes"),
+        [
+            ("qdrant.search", "provider:qdrant_unreachable", [False]),
+            ("qdrant.search", "provider:qdrant_unreachable", [False, True]),
+            ("episodic_memory_embedding", "provider:embedding_failing", [False]),
+        ],
+    )
+    async def test_a_single_failed_call_raises_no_rate_alert(self, provider, alert_id, outcomes):
+        """One slow call after a restart (1/1, or 1/2) is not an outage: the
+        failure-rate alerts need two failed calls in the window."""
+        from genesis.mcp import health_mcp
+
+        tracker = ProviderActivityTracker()
+        for ok in outcomes:
+            tracker.record(provider, latency_ms=5000 if not ok else 10, success=ok)
+
+        old_tracker = health_mcp._activity_tracker
+        old_service = health_mcp._service
+        try:
+            health_mcp._activity_tracker = tracker
+            health_mcp._service = MagicMock()
+            health_mcp._service.snapshot = AsyncMock(return_value={
+                "call_sites": {}, "queues": {}, "cc_sessions": {},
+                "infrastructure": {}, "services": {}, "awareness": {},
+            })
+            alerts = await health_mcp._impl_health_alerts()
+            assert [a for a in alerts if a["id"] == alert_id] == []
         finally:
             health_mcp._activity_tracker = old_tracker
             health_mcp._service = old_service

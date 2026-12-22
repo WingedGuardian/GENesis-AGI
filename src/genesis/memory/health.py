@@ -10,6 +10,7 @@ import logging
 import os
 import random
 import sqlite3
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -144,34 +145,186 @@ async def near_duplicate_stats(
     }
 
 
-async def orphan_stats(db: aiosqlite.Connection, *, min_age_days: int = 7) -> dict:
-    """Count memories with no links and older than *min_age_days*."""
-    cutoff = (datetime.now(UTC) - timedelta(days=min_age_days)).isoformat()
-    try:
-        cursor = await db.execute("SELECT COUNT(*) FROM memory_metadata")
-        (total,) = await cursor.fetchone()
+_ORPHAN_COUNT_SQL = """
+    SELECT COUNT(*) FROM memory_metadata m
+    WHERE m.created_at < ?
+      AND NOT EXISTS (
+          SELECT 1 FROM memory_links l
+          WHERE l.source_id = m.memory_id OR l.target_id = m.memory_id
+      )
+"""
 
-        cursor = await db.execute(
-            """
-            SELECT COUNT(*) FROM memory_metadata m
-            WHERE m.created_at < ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM memory_links l
-                  WHERE l.source_id = m.memory_id OR l.target_id = m.memory_id
-              )
-            """,
-            (cutoff,),
-        )
-        (orphans,) = await cursor.fetchone()
-    except aiosqlite.Error:
-        logger.error("Failed to compute orphan stats", exc_info=True)
-        return {"error": "DB unavailable"}
 
+def _orphan_result(total: int, orphans: int) -> dict:
     return {
         "total_memories": total,
         "orphans": orphans,
         "orphan_pct": round(orphans / total * 100, 2) if total else 0.0,
     }
+
+
+async def orphan_stats(db: aiosqlite.Connection, *, min_age_days: int = 7) -> dict:
+    """Count memories with no links and older than *min_age_days*.
+
+    Two index probes per memory: on a large store and a busy disk this runs for
+    minutes. Request paths use ``orphan_stats_cached`` instead.
+    """
+    cutoff = (datetime.now(UTC) - timedelta(days=min_age_days)).isoformat()
+    try:
+        cursor = await db.execute("SELECT COUNT(*) FROM memory_metadata")
+        (total,) = await cursor.fetchone()
+
+        cursor = await db.execute(_ORPHAN_COUNT_SQL, (cutoff,))
+        (orphans,) = await cursor.fetchone()
+    except aiosqlite.Error:
+        logger.error("Failed to compute orphan stats", exc_info=True)
+        return {"error": "DB unavailable"}
+
+    return _orphan_result(total, orphans)
+
+
+# ---------------------------------------------------------------------------
+# orphan_stats for the health snapshot: a daily cache, refreshed off the shared
+# connection.
+#
+# The health snapshot runs about once a minute (the host Guardian probes the
+# health endpoint on every check). Running the orphan count there put a query
+# that took 296 s on a saturated disk onto the shared connection, where every
+# other statement queued behind it. The orphan percentage moves slowly and
+# nothing acts on it minute to minute, so the snapshot now serves the last
+# result and a single-flight background task recounts it at most once a day, on
+# its own read-only connection, the same way top_tags is refreshed below. The
+# first count waits _ORPHAN_BOOT_DELAY_S after this module is first imported
+# (lazily, by the first health snapshot), so it stays out of the boot's own disk
+# load; a failed count retries after _ORPHAN_RETRY_S rather than on every
+# snapshot. Cancelling the refresh task (server shutdown: asyncio.run cancels
+# tasks, then waits up to 300 s for worker threads) sets an event the count's
+# SQLite progress handler checks, so the count stops wherever it is and cannot
+# hold a restart (a wait on a lock is not interruptible, but busy_timeout caps
+# it at 5 s). While it runs, the hourly WAL TRUNCATE checkpoint can wait up
+# to its busy timeout for this reader, as it can for top_tags.
+# ---------------------------------------------------------------------------
+
+_ORPHAN_TTL_S = 86400.0
+_ORPHAN_RETRY_S = 3600.0
+_ORPHAN_BOOT_DELAY_S = 600.0
+_orphan_cache: dict | None = None
+_orphan_next_due: float = time.monotonic() + _ORPHAN_BOOT_DELAY_S
+_orphan_refresh_in_flight: bool = False
+# SQLite calls the progress handler every this many VM instructions; checking an
+# Event that often costs nothing measurable and stops a count within milliseconds.
+_ORPHAN_PROGRESS_STEPS = 10_000
+
+
+def _orphan_stats_disabled() -> bool:
+    """Env kill switch: disables the background orphan recount entirely."""
+    return os.environ.get("GENESIS_ORPHAN_STATS_DISABLED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _reset_orphan_state() -> None:
+    """Test seam: reset the cache to a fresh process start."""
+    global _orphan_cache, _orphan_next_due, _orphan_refresh_in_flight  # noqa: PLW0603
+    _orphan_cache = None
+    _orphan_next_due = time.monotonic() + _ORPHAN_BOOT_DELAY_S
+    _orphan_refresh_in_flight = False
+
+
+def _scan_orphan_stats(
+    db_path: str, min_age_days: int = 7, cancel: threading.Event | None = None
+) -> dict:
+    """Run the orphan count on a fresh READ-ONLY connection (off the event loop).
+
+    ``mode=ro`` sees un-checkpointed WAL writes (``immutable=1`` would not) and
+    never touches the shared aiosqlite connection. Once *cancel* is set, the
+    progress handler aborts whatever statement is running and the next one, so a
+    cancel lands wherever the count is.
+    """
+    cutoff = (datetime.now(UTC) - timedelta(days=min_age_days)).isoformat()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        if cancel is not None:
+            conn.set_progress_handler(lambda: 1 if cancel.is_set() else 0, _ORPHAN_PROGRESS_STEPS)
+        conn.execute("PRAGMA busy_timeout=5000")
+        (total,) = conn.execute("SELECT COUNT(*) FROM memory_metadata").fetchone()
+        if cancel is not None and cancel.is_set():
+            return {"error": "cancelled"}
+        (orphans,) = conn.execute(_ORPHAN_COUNT_SQL, (cutoff,)).fetchone()
+        return _orphan_result(total, orphans)
+    except sqlite3.Error as exc:
+        if cancel is not None and cancel.is_set():
+            return {"error": "cancelled"}
+        logger.warning("Orphan count on the read-only connection failed", exc_info=True)
+        return {"error": f"DB unavailable: {exc}"}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+async def _refresh_orphan_stats(db_path: str) -> None:
+    """Background recount: update the cache and the next due time, clear the flag.
+
+    A failure keeps an earlier good result (the percentage moves slowly) and
+    retries after ``_ORPHAN_RETRY_S``; with no earlier result the error itself
+    is served, so the snapshot still reads degraded.
+    """
+    global _orphan_cache, _orphan_next_due, _orphan_refresh_in_flight  # noqa: PLW0603
+    cancel = threading.Event()
+    try:
+        result = await asyncio.to_thread(_scan_orphan_stats, db_path, 7, cancel)
+        if "error" in result:
+            if _orphan_cache is None or "error" in _orphan_cache:
+                _orphan_cache = result
+            _orphan_next_due = time.monotonic() + _ORPHAN_RETRY_S
+        else:
+            _orphan_cache = {**result, "computed_at": datetime.now(UTC).isoformat()}
+            _orphan_next_due = time.monotonic() + _ORPHAN_TTL_S
+            logger.info("Orphan stats recounted in background: %s", result)
+    except asyncio.CancelledError:
+        # Cancelling the task does not stop its worker thread; the event does,
+        # through the count's progress handler.
+        cancel.set()
+        raise
+    except Exception:
+        _orphan_next_due = time.monotonic() + _ORPHAN_RETRY_S
+        logger.warning("Background orphan recount failed", exc_info=True)
+    finally:
+        _orphan_refresh_in_flight = False
+
+
+async def orphan_stats_cached(db: aiosqlite.Connection) -> dict:
+    """The last orphan count, recounted at most daily off the shared connection.
+
+    Returns ``{"pending": True}`` until the first count lands. Never runs the
+    count on *db*; at most it reads the database path from it.
+    """
+    global _orphan_refresh_in_flight  # noqa: PLW0603
+    due = time.monotonic() >= _orphan_next_due
+    if due and not _orphan_refresh_in_flight and not _orphan_stats_disabled():
+        # Claim single-flight before the first await, as _maybe_refresh_top_tags
+        # does; until the task is scheduled, the finally below owns the flag.
+        _orphan_refresh_in_flight = True
+        scheduled = False
+        try:
+            db_path = await _main_db_path(db)
+            if db_path is not None:
+                tracked_task(_refresh_orphan_stats(db_path), name="orphan_stats_refresh")
+                scheduled = True
+        except Exception:
+            logger.warning("Failed to schedule the orphan recount", exc_info=True)
+        finally:
+            if not scheduled:
+                _orphan_refresh_in_flight = False
+    if _orphan_cache is None:
+        if _orphan_stats_disabled():
+            return {"pending": True, "disabled": True}
+        return {"pending": True}
+    return dict(_orphan_cache)
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +454,7 @@ async def _main_db_path(db: aiosqlite.Connection) -> str | None:
             if row[1] == "main":
                 return row[2] or None
     except aiosqlite.Error:
-        logger.warning("Failed to resolve main db path for top_tags scan", exc_info=True)
+        logger.warning("Failed to resolve main db path for a read-only scan", exc_info=True)
     return None
 
 

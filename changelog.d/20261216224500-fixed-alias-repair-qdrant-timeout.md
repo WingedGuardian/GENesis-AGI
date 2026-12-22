@@ -1,0 +1,1 @@
+- The memory alias-text repair no longer gives up when one Qdrant write takes longer than five seconds. Its Qdrant client now allows 60 s per request, and a write that still times out is retried twice before the repair waits for the next boot.

@@ -190,10 +190,10 @@ async def memory_health(db: aiosqlite.Connection | None) -> dict:
         from genesis.memory.health import (
             distribution_stats,
             growth_stats,
-            orphan_stats,
+            orphan_stats_cached,
         )
 
-        orphans = await orphan_stats(db)
+        orphans = await orphan_stats_cached(db)
         distribution = await distribution_stats(db)
         growth = await growth_stats(db)
 

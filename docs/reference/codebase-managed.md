@@ -182,10 +182,14 @@ No alternate executable or uncapped execution path is provided by the launcher.
 
 ## Configure
 
-Run from the primary Genesis checkout, using the accepted v0.11.0 Linux x86_64
-portable binary from the [upstream release](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0).
-Other builds/platforms require native acceptance and a reviewed release record
-before use; currently only that release is qualified.
+Run from the primary Genesis checkout, using an accepted Linux x86_64 portable
+binary: [v0.11.0](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0)
+or [v0.12.1](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.12.1).
+v0.12.1 indexes with the discovery limits in its record (21,200 files, 300 MiB of
+source, about four times a measured eligible corpus); the provider enforces them.
+In qualification a repository over either limit was refused at discovery, its
+serving index was kept and the request stayed pending. Other builds/platforms require native
+acceptance and a reviewed release record before use.
 The binary must be a regular executable file, rather than a symlink.
 
 ```bash
@@ -402,6 +406,22 @@ staging directory.
 Failed staging is not an exemption from whole-install uninstall. Existing
 documented deletion roots can still contain it. State outside those roots is
 not automatically deleted merely because a settings file names it.
+
+### Indexing runner filesystem sandbox notice
+
+Install, bootstrap, and update warn that the indexing runner's filesystem
+sandbox may be ineffective if systemd logged a user namespace setup failure.
+The check uses the observed `genesis-code-intel.service` invocation in this
+boot. Run the same diagnostic from the deployed checkout.
+
+```bash
+.venv/bin/python -m genesis.infra_profile.codebase_mcp --repo "$PWD"
+```
+
+With `ProtectSystem=strict` and no usable invocation ID, the installer reports
+that the sandbox is unverified. Rerun the diagnostic after the next timer tick.
+Verify filesystem protection with a disposable write probe under the same unit
+settings.
 
 ## Whole-install removal
 
@@ -753,18 +773,16 @@ interrupted initialization is kept as is. Restore checks a clean SQLite copy
 read-only and refuses any other journal in a bundle, so a certified bundle never
 holds a hot journal. Certification then runs the production `strict-cutover` and
 `automatic-ready` commands on a second throwaway copy, removed afterwards, and
-writes `restore-verified` only when both exit 0. So `restore-verified` means
-the production commands accept the copy, not that every key and constraint is
-present: strict cutover currently accepts a queue whose `provider_state` lost
-its key (#5555). A successful rehearsal returns
+writes `restore-verified` only when both exit 0. The production commands
+check the keys used for queue writes and deduplication. A successful rehearsal returns
 the schema version and the cutover state and leaves `restore-verified` next to
 `index-requests`. A failure
 keeps the available copy for diagnosis. Keep the bundle intact and treat both
 locations as private queue data. Production replacement requires its own
 recovery decision.
 
-`automatic-ready` checks the required queue columns on the same read-only
-snapshot as the completion record. It exits 0 for validated completion,
+`automatic-ready` checks the required queue columns and write keys on the same
+read-only snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an
 observation error. Older
 captured readers refuse the positive flag. A ready result permits the
@@ -965,7 +983,7 @@ removal; replaced or unreadable visible ancestors cannot.
 The queued observer reports an intent callback's `RuntimeError` as refusal
 before child creation, preserving its type/message in the caller's private
 diagnostics. Errors elsewhere retain their existing behavior. Producers must
-independently bind the actual owner identity and inherited slice, use the
+independently bind the actual owner identity and selected slice, use the
 accepted executable descriptor for the invocation, and close their creation and
 migration paths before cleanup. Descriptor transport alone is not executable
 acceptance; the queue lock does not prevent arbitrary external cgroup migration.
@@ -1044,6 +1062,22 @@ once that has lasted 2 hours, counted from its first still-unresolved attempt
 (time spent waiting for an idle host does not count; a consumed or failed
 attempt resets it). The alert is per request, and the alert queue's 24-hour
 dedup repeats it daily while the condition lasts.
+When a claim is refused because the provider holds a recorded safety hold (the
+claim's own predicate, which `status-recovery` reports as
+`recorded_provider_hold`), the runner also queues a health alert right away,
+keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
+repeated daily by the same dedup. It names `status-recovery` and the supervised
+recovery verbs, and says that an `unbound` possible writer, which `request-retry`
+refuses, cannot be cleared that way and needs investigation first. It repeats
+while a retry grant is open but not yet claimed
+(`status-recovery` shows the grant), pauses while no request is pending (a
+claimed trial removes it), and stops for good once `accept-retry` accepts the
+hold. Only the provider hold alerts: a claim refused for a control obligation,
+which the queue reconciles itself, logs the line above without an alert (#2798
+tracks a broader queue health check). A request refused for another reason (in
+flight, no longer pending) does not alert, nor does a held request while CBM is disabled or the
+host is not idle (the runner skips those before claiming). A hold check that
+fails logs `hold state unavailable` and the tick continues.
 
 Provider safety persists across ordinary enqueue and commit generations. The
 reader recognizes coverage only from the exact selected trial's clean terminal,
@@ -1178,10 +1212,10 @@ To change any of them for typed runs, set it on the runner unit (a drop-in under
 `~/.config/systemd/user/genesis-code-intel.service.d/`, then
 `systemctl --user daemon-reload`), not in the calling shell. A grant issued
 before such a change refuses acceptance afterwards, as any other changed input
-does. The Codebase `inherit` route still takes its slice from the calling
-process's control group (#5507), and the calling process's `GENESIS_HOME` still
-selects which queue and lock files it uses; neither enters the native
-environment.
+does. The Codebase `inherit` route takes its slice from the runner unit's
+`Slice=`, read in the same service read as these switches (#5507). The calling
+process's `GENESIS_HOME` still selects which queue and lock files it uses; it
+does not enter the native environment.
 
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
@@ -1221,10 +1255,13 @@ The captured runner exposes a private initial-owner endpoint for both providers.
 validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload
 children. Only the first acknowledged reservation releases its sealed runtime.
-For inherited routing, the original boot/PID/start snapshot brackets the actual
-owner-slice lookup and remains bound through the reservation checks. It does
-not exclude arbitrary external cgroup migration; the child and reporter still
-independently verify their original parent, route and scope before preparation.
+For the typed Codebase `inherit` route, the installed indexing runner service
+supplies the slice. Grant, claim, accept, and timer policy read that service
+property in the same service read as the runner's switches, and launch
+explicitly targets the reserved slice. The
+boot/PID/start identity remains bound through reservation. The child and
+reporter independently verify their original parent, route and scope before
+preparation.
 The owner installs its monitor and output handling, samples the original scope,
 then checks both children again before sending the one startup ACK. A manager
 read cannot turn an earlier alive check into permission for a dead monitor.
@@ -1479,8 +1516,10 @@ with `--provider gitnexus`. The reference must be nonempty, NUL-free and at most
 
 Acceptance rechecks the spent grant, original source, run mode and attempt debt,
 clean terminal/control/cleanup witnesses, current policy and current captured
-source. CBM configuration and executable observations remain inside the shared
-lifecycle lease; the observer becomes unusable when that lease closes. GitNexus
+source. If the configured runner slice changes, use a fresh supervised grant
+bound to the new policy. CBM configuration and executable observations remain
+inside the shared lifecycle lease. The observer becomes unusable when that
+lease closes. GitNexus
 reobserves its selected bytes and environment without acquiring a CBM lease.
 All original physical/control obligations are checked separately before the
 final evidence cutoff. No live collector runs after that cutoff.
@@ -1507,6 +1546,15 @@ Physical/control exclusion remains independent of provider coverage. This
 operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
+
+After the GitNexus native process exits successfully and the reporter records
+the terminal outcome, the reporter compares the worker cgroup's peak memory
+with its verified cap. A peak at or above 85%
+writes one warning to the indexing runner log
+(`~/.genesis/code-intelligence-runner.log` for timer runs). It includes the
+peak, cap, remaining bytes and invocation ID. A missing or invalid reading
+logs that headroom is unavailable. Queue settlement uses the recorded terminal
+outcome.
 
 Before reservation, selection reads metadata only: the selected Node inode and
 one packaged GitNexus entry must be identifiable without running Node, npm or

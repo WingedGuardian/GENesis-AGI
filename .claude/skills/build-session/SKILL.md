@@ -35,6 +35,43 @@ Genesis differs from the ruleset below; it wins), then
 the smallest complete change: reuse what exists before writing anything new).
 Read both, in that order; they are not on-demand reference.
 
+### Rules at every step
+
+These hold at every step of a build, on top of the core's list in `genesis-development`. After a compaction this list may be all that is left of this skill. Each line quotes its rule word for word from the section it names, which stays authoritative; a CI test keeps the quotes in sync.
+
+- "An `implementation-defect` or a `design-decision` is the builder's to make: fixed or decided, built, and listed in the PR body under `Departures:`, one line each with its class. A `plan-change` or a `contract-discovery` is approved only by the owner's answer to a question prompt, asked before it is built; a departure the builder did not raise, which the reviewer found in code already built, is asked before the PR opens." (see "Building from a spec")
+- "When the builder cannot tell which class applies, or a spec line has two readings that lead to different results, it asks the owner; it never defaults to the class that needs no approval. **A builder never infers the owner's approval from silence, a passing test, the code as built, or an approval given for something else.**" (see "Building from a spec")
+- "For a candidate `plan-change` or `contract-discovery` caused by a failed step, first dispatch a fresh `genesis-investigator` with the failure output and the step. Do not ask the owner until its root cause is in the revision entry; if it finds none, the entry says so with what it tried, and you ask anyway." (see "Building from a spec")
+- "Return to plan mode and write, under "Changed in this revision": an id `PC-<n>` (from 1 in that plan, never reused); the class; the plan part and spec ids it affects; what failed, with evidence; the root cause; the replacement; each premise of the replacement with how it was checked; the consequences; `Kept:` naming the work that survives; `Failed approach:` naming what must not be tried again; and `Owner answer: pending`." (see "Building from a spec")
+- "An entry still reading `Owner answer: pending` approves nothing." (see "Building from a spec")
+- "After an approved `plan-change` or `contract-discovery`, undo the failed part and rebuild it from the revised plan, never patch it forward: save its diff as a patch under `~/.genesis/output/` (`git diff --binary <source> > <patch>`), restore the tracked files with `git restore --source=<source> --staged --worktree :/`, and send new untracked files through `genesis.trash`." (see "Building from a spec")
+- "The builder never edits a spec above that heading, and never writes a `Confirmed:` line: only the closing session does, on the owner's words to it." (see "Building from a spec")
+- "**Only a run you can undo qualifies.** A script that deletes, prunes, restores, deploys to the host, pushes, posts or sends a message, or writes to any live store (the database, Qdrant, the graph engine) does NOT run before it merges." (see "Verify BEFORE the PR")
+- "**Never run on the live install before it merges:** a branch's migration, privacy, egress or credential handling, anything that loosens a gate other sessions rely on, and anything whose verification needs days or a machine the owner does not control." (see "Verify BEFORE the PR")
+- "`GENESIS_HOOK_DEV_LOCAL=1` on that ONE launcher call switches it, and stderr announces the switch. Never set it session-wide or in `settings.json`: your own commits and pushes would then run under the gate you are still editing." (see "Verify BEFORE the PR")
+- "Read the file's imports before running it, and print `genesis.__file__` when in doubt." (see "Verify BEFORE the PR")
+- "So runtime code (`src/genesis/**`) is verified by tests, or by the options `.claude/skills/genesis-development/references/worktrees.md` lists for runtime checks, never by a live run, until there is a supported way to run a branch in the live runtime." (see "Verify BEFORE the PR")
+- "NEW behaviour on a risky surface (memory, graph, database) ships behind a shadow flag, and the session never flips it: the owner does, after verifying." (see "Verify BEFORE the PR")
+- "**Iterate with the owner.** When acceptance needs the owner's hands (a device, a chat channel, another machine they use, or something only they can see), do not open the PR on a guess." (see "Verify BEFORE the PR")
+- "**The owner says they cannot test it this session, or the session ends before they confirm:** a `follow_up_create` row naming the owner test still owed and where the code is (branch, worktree path, head SHA). Never write the change up as verified." (see "Verify BEFORE the PR")
+- "**Work built from a spec converges against it before the PR.**" (see "Verify BEFORE the PR")
+- "**So when a null result is handed to anyone — a subagent, a peer session, a PR body, the user — state the DENOMINATOR and the METHOD'S BLIND SPOT in the same breath as the number, and say in words that it is not proof.**" (see "Acceptance Bar")
+- "**Measure the REMEDY, not only the finding** (#2255). A finding has to be demonstrated; a fix is usually asserted, and review, tests and mutation all grade the finding rather than the fix. So run the original exploit against the fixed code, then run its ADJACENT spellings." (see "Acceptance Bar")
+- "**Scope first, because bounding is often correct.** What makes something an amputation is LOSS — the value cut here was the only copy. Nothing else." (see "Select, don't amputate")
+- "**There, do not truncate.** Not strings, not lists, not context, not output. Reaching for a character cap is a signal that a question was skipped, not answered." (see "Select, don't amputate")
+- "**A real need to truncate is a CONVERSATION to have, not a magic number to pick alone.** If you catch yourself choosing 300 or 200 or 1000, stop and raise it. **When there is nobody to raise it with** — an unattended background session — the rule is NOT "never pick a number". It is **never pick one silently.**" (see "Select, don't amputate")
+- "**Iron Law: no fix proposals until root-cause investigation completes.**" (see "Debugging Discipline")
+- "**A root cause is VERIFIED TO CERTAINTY, or it is not a root cause** (from #1605). A mechanism you have not tested is a HYPOTHESIS, and stating it in the grammar of a diagnosis is worse than saying nothing: the fix is then designed against fiction and looks correct while the real cause keeps firing." (see "Debugging Discipline")
+- "**Advisory is the default and the first step.** Escalating to a BLOCK needs a specific, credible, MEASURED reason — the risk is that severe, or that frequent." (see "Advisory is the default")
+- "**This governs GUARDS — advisory nudges and friction hooks — never APPROVAL BOUNDARIES.** Anything that gates autonomy expansion, spending, destruction of data, or publication to an external surface is a sovereignty boundary, not friction to be tuned: never a downgrade candidate, and proposing to relax one is itself the failure." (see "Advisory is the default")
+- "**Never replace a runtime the CURRENT session depends on — that is a HANDOFF, not a repair.**" (see "Common Traps")
+- "**No install-specific values in code.** IPs, hostnames, usernames, absolute `/home/<user>` paths, GitHub slugs, timezones: these belong in generated local config (`~/.genesis/config/genesis.yaml`, written by `setup-local-config.sh`) or config overlays — never in committed code, defaults, or tests." (see "Generalizability Gate")
+- "**A settings lever for every autonomous behavior.** Anything that acts without a user in the loop — detached workers, scheduled jobs, auto-writes — ships its operator lever in the SAME PR: a settings domain (`off | propose_only | live` or equivalent) plus an env kill switch, with invalid values degrading toward LESS write authority (precedents: `repo_pulse` domain + `GENESIS_REPO_PULSE_DISABLED`; `session_ledger_shadow` live-coerced to shadow)." (see "Generalizability Gate")
+- "**Retention for every unbounded store.** Any table, log, or directory that grows without bound ships its prune path in the SAME PR, wired into `disk_hygiene.sh` or an existing retention tick (precedents: repo-pulse 45d prune; ledger-shadow 45d prune; label-aware attention-snapshot GC; hook audit stores 5 MB size trim)." (see "Generalizability Gate")
+- "**A gate that says "ask the owner" means ask.** Do it even when you caused the block yourself and judge the block correct. Never rewrite history (reset, re-merge, sigils) to get past the gate: that judgment is the one the message reserves for the owner." (see "Public Repo & Release Workflow")
+- "**Once a branch is pushed: merge main IN, never rebase it** — force-push is banned, so a rebased pushed branch diverges from its remote with no way to publish the rewrite." (see "Public Repo & Release Workflow")
+- "**In a reconciliation merge, the base wins on policy.** The merge commit may DELETE from your branch (a rule main superseded, a test that pinned your now-dead behavior); it may never re-litigate main." (see "Public Repo & Release Workflow")
+
 ### Where your session ENDS — build sessions and closing sessions
 
 **A session that writes code and a session that drives a PR to merge are
@@ -60,14 +97,16 @@ session's type, and this skill is for a session the router made one.
   "Which session are you?") makes a closing session.
 - **A cloud coding agent (Devin) is a third kind of builder.** It works from the
   public repo in its own VM, with no access to an install: no running Genesis, no
-  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only
-  self-contained, spec-complete work whose tests run in CI, off the enforcement-hook
-  surface, as a public issue. The `devin-ready` label hands it over and starts a
+  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only work
+  that passes premise-check.md's fit check ("Check the fit too"), as a public
+  issue. The `devin-ready` label hands it over and starts a
   paid session, so a session applies it only after the owner explicitly approves
   that issue in conversation. Once approved, the session applies the label itself;
   the owner does not apply it by hand. Run `python3 scripts/premise_gate.py check
   <issue>` first and apply the label only when it exits 0 (premise-check.md,
-  "Check before applying the label").
+  "Check before applying the label"). Make the fit check before proposing the
+  label and again before applying it: a complete premise form does not make
+  the work buildable without an install.
   Its PRs join the same queue (closing-session, "Devin-built PRs").
 
 The handoff between them is **the PR itself** (why the two are split, and the
@@ -175,6 +214,14 @@ semaphore) with no other recovery mechanism.
 
 ### Verify Outcomes, Not Just Tests
 
+When planning a change, check upstream impact with `mcp__gitnexus__impact`
+if its snapshot covers the target. Before choosing tests, ask
+`mcp__ripwire__situational_awareness` about the actual worktree diff.
+Discover deferred tools with `ToolSearch select:<exact name>`. Cross-check
+aliases, dynamic tests and uncommitted changes against source. Continue
+with local search on a miss, wrong checkout or delay. These are leads
+for test selection and never replace the functional and E2E runs below.
+
 `ruff check . && pytest -v` is the minimum bar, not the finish line.
 After tests pass, verify the actual end-to-end outcome the change
 delivers. Diff behavior between main and your changes when relevant.
@@ -250,6 +297,20 @@ next session reads a confident sentence as a measured one. Those surfaces are
 ENUMERABLE, which makes the check mechanical rather than a mood.
 `.claude/skills/genesis-development/references/high-stakes-verification.md` §11 carries the canonical surface list
 and the walk; do not keep a second copy of that list here.
+
+### Building from an issue: re-observe it first
+
+Before building an issue, see its problem happen on a fresh current main: the
+command, its output and the commit go in the plan's `Observed:` answer. An issue
+describes the tree on the day it was filed. One was already fixed while it sat
+open, and the line references in others drifted by 31 to about 230 lines within
+days. When the problem no longer reproduces, the build stops there: report that,
+with the command and the commit, and close or update the issue instead.
+
+A fix the issue names is a suggestion, not the scope. The plan's premise check
+derives the fix again from what you observed: of 24 sampled issues that were not
+worth building, 15 named a fix, so naming one says nothing about whether it is
+right. Issues and plans cite symbols (`module.function`), not line numbers.
 
 ### Building from a spec: the departure rules
 
@@ -2097,8 +2158,15 @@ axis 1 above; keep the two in step:
 
 ### Publishing: a PR opens only after an independent review
 
-**`gh pr create` on the configured public repo is refused until a reviewer has read
-the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** This
+**When Claude Code loads the PR-opening hook, `gh pr create` on the configured
+public repo is refused until a reviewer has read the branch
+(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** The same
+holds on a repository `repo_scope` proves is not Genesis's (`other`: a profile README, a
+scratch repo; owner, 2026-12-14); the private fork, the companion repositories and anything it cannot
+classify stay out of scope.
+In Codex, complete the independent review before opening the PR
+and retain its evidence. The Claude Code transcript check and waiver mechanics
+below are specific to that hook. Codex enforcement is tracked in #3864. This
 sits on top of the review table above, whose "None" rows govern a COMMIT: a docs or
 one-line PR still needs a reviewer, or the owner's yes, to open. It reads Claude Code's
 own records of this session's subagents, so writing an evidence file does not satisfy
@@ -2119,9 +2187,9 @@ default branch does, since its record cannot say which branch the worktree held.
 stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a review
 from another session do not count.
 
-The override is `# pr-review-waived` on the create command, and it records the owner's
-yes given in conversation: ask first, every time. It is logged, and a dispatched session
-cannot use it. A create on that repo it cannot judge says "could not verify": an option it
+The override is `# pr-review-waived` (the PR-review waiver) on the create command, and it
+records the owner's yes given in conversation: ask first, every time. It is logged, and refused in a session with no owner present (a dispatched session or
+a detached builder). A create on that repo it cannot judge says "could not verify": an option it
 does not know, an unreadable selector, an earlier git step that may change the branch (name
 the branch with `--head`), a directory the command has yet to create, or subagent records it
 cannot read. Out of scope means another repo was named by a command it can read in full, the
@@ -2133,8 +2201,10 @@ text that mentions a create goes through the Write tool.
 **A spec-named review is read too.** When a finished, tied `genesis-architect` run's last
 line is `Spec check: CONTRADICTS <spec>.md`, the create is refused with that run's
 `Contradicts:` lines until the owner answers ("Building from a spec") and either a new
-review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` on the
-create (logged; refused in a dispatched session). A run whose prompt names a spec in the
+review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` (the
+spec-departure approval) on the create (logged; refused with no owner present: a
+dispatched session or a detached builder). The gate's refusals name these two decisions
+in words and leave the syntax to this passage. A run whose prompt names a spec in the
 install's spec folder and whose last line is no verdict is "could not verify" until a newer
 run's verdict names that spec, or a newer run whose prompt names it prints any verdict. A body whose `Spec:` line names a spec (a `.md` name, or one in the spec folder; a
 `Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
@@ -2185,6 +2255,9 @@ A blocked call, `secrets.env` and ask keys:
   its PR in the same command — otherwise it is DENIED, whatever `push_publish`
   says.** The re-push no-open-PR block only catches a branch on its NEXT push,
   so a session that stopped after one push left the branch public with no PR.
+  On branch pushes, `ci.yml` triggers only for `main`. Open a PR to `main`
+  for automatic PR CI on a feature branch. The workflow also supports manual
+  dispatch. The separate branch leak scan is described below.
   The one accepted shape is
   `git push -u origin HEAD && gh pr create --title "..." --body-file <file>`:
   one plain `git push` of the current branch (no `cd`, `git -C`, prefix,
@@ -2218,9 +2291,12 @@ A blocked call, `secrets.env` and ask keys:
   leave a branch public with no PR until its next push, which the re-push block
   then refuses. Modelling git/gh semantics from shell text is the open-set
   trap described under "Never hand-roll `gh`/bash/CLI argv parsing" (and in
-  `scripts/hooks/pr_close_advisory.py`'s docstring). **The guarantee that no
-  branch reaches the public repo unchecked is the SERVER-SIDE leak scan that
-  runs on every branch push, not this hook.**
+  `scripts/hooks/pr_close_advisory.py`'s docstring). **What checks a branch
+  that reaches the public repo is the SERVER-SIDE leak scan
+  (`.github/workflows/branch-leak-scan.yml`), not this hook.** For pushes that
+  update a non-`main` branch, it uses the workflow at the pushed commit. A
+  branch can go unscanned if that commit lacks the workflow or changes it to
+  disable the scan. Where the scan runs, it catches accidental leaks.
 - **Only the main session publishes.** An Agent-tool worker (the hook input
   carries `agent_id`) may run git and gh only from an ALLOWLIST, whatever
   `push_publish` says (owner policy 2026-10-05; an allowlist since 2026-10-10,
@@ -2268,7 +2344,8 @@ python scripts/check_frozen_clock.py
 ```
 
 Do NOT run the full pytest suite locally (it is banned, and the concurrent-test
-guard blocks a second run anyway) — CI's `test` job is the blocking one.
+guard blocks a second run anyway) — CI's required `test` check, the aggregate of
+the `test-shard` jobs, is the blocking one.
 
 **Detecting a running pytest: match argv STRUCTURE, never a substring.** Any
 check that greps command lines for `pytest` matches ITS OWN command line —
@@ -2594,10 +2671,14 @@ Standard open-source workflow: PRs go directly to the public repo.
   change makes: a failure you inherited from another PR or from main gets the
   owner's yes before you add it (#4471). A branch cut before #2743 that still edits the old
   `--min-collected` line resolves that conflict by taking main's side and
-  deleting its own floor paragraph. The `--ceiling` (skip count) still lives on
-  the dormancy-guard line: raise it only in the commit that adds the skip,
-  counted on the CI runner from the junit report, never locally (installed
-  tools differ, so local skip counts are the wrong denominator).
+  deleting its own floor paragraph. The skip axis has no number either (#5025):
+  the `skip-floor` job compares the ids skipped in your run with a qualified main
+  run's, and a new skip in a file your change did not touch fails. Make the skip
+  in the test's own file, or add a line `Skip-added: <test file or id>: <reason>`
+  per file to the PR body and re-run the `skip-floor` job alone (about a minute).
+  A changed `conftest.py` above it is named as the
+  likely cause but does not explain it. A branch cut before #5025 that edits the
+  old `--ceiling` line resolves that conflict by taking main's side.
 - **README is public-authoritative** — the public repo's `README.md` is
   hand-crafted and must NEVER be overwritten.
 - **Never edit `CHANGELOG.md` in an ordinary PR — add a `changelog.d/`

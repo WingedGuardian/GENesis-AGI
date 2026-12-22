@@ -219,7 +219,7 @@ _NO_PEER_TURN_CONTROL = [
     "mcp__genesis-memory__document_delete",
 ]
 # Recording a ruling stays open to a peer holding owner_relay, which relays the
-# owner's own decisions (a decision talked through with Muse is recorded here);
+# owner's own decisions (a decision talked through with a peer assistant is recorded here);
 # a peer without that grant cannot write the owner's rulings (#5502).
 _NO_PEER_TURN_RULINGS = ["mcp__genesis-health__ego_decision"]
 

@@ -201,6 +201,84 @@ class TestGitCleanFailsClosedOnGuardCrash:
         assert self._run_broken(tmp_path, cmd).returncode != 2
 
 
+# --- Degraded path without python3 (issue #2072) ---
+#
+# Both delegation sites in bash_safety_hook.sh (rm below, git-clean above)
+# fall back to dependency-free shell globs when python3 is absent
+# (`command -v python3` fails) or when a guard crashes. The guard-crashed
+# git-clean cell was covered above; the python3-absent half of that site and
+# both halves of the rm site were not. The assertions below name the
+# FALLBACK's own BLOCKED wording, which differs from the Python guards'
+# wording, so a pass proves the fallback ran rather than the guard or a
+# fail-open allow.
+
+_NO_PYTHON3_TOOLS = ("bash", "cat", "dirname", "env", "git", "grep", "head", "jq", "sed")
+
+
+def _run_without_python3(tmp_path: Path, command: str) -> subprocess.CompletedProcess:
+    """Run the REAL hook on a PATH holding every tool it needs except python3.
+
+    A bare empty PATH would not reach either delegate site: jq/cat missing
+    would leave CMD unparsed and the hook would exit 0 at the payload check.
+    So build a bin dir of symlinks to the tools the hook uses up to and at the
+    sites (cat/jq to read the payload, git for the in-genesis probe, grep/sed
+    for the fallback scans, dirname for SCRIPT_DIR) and omit python3/python.
+    The hook itself is launched via the symlinked bash by path, so the
+    restricted PATH cannot hide the interpreter running it.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    for tool in _NO_PYTHON3_TOOLS:
+        src = shutil.which(tool)
+        assert src is not None, f"required tool {tool!r} not on PATH"
+        link = bindir / tool
+        if not link.exists():
+            link.symlink_to(src)
+    assert shutil.which("python3", path=str(bindir)) is None, "PATH still resolves python3"
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    env = dict(os.environ)
+    env.pop("GENESIS_BASH_ALLOWLIST", None)
+    env["PATH"] = str(bindir)
+    return subprocess.run(
+        [str(bindir / "bash"), str(HOOK)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=_OUTSIDE,
+    )
+
+
+class TestGitCleanDegradesWithoutPython3:
+    """python3 absent at the git-clean site: the coarse fallback blocks clean.
+
+    Complements TestGitCleanFailsClosedOnGuardCrash (guard present but
+    crashing) with the other cause of the same branch (`_py` empty or guard
+    file absent leaves the fallback in charge).
+    """
+
+    @pytest.mark.parametrize("cmd", ["git clean -f", "git clean -fd", "git clean --force"])
+    def test_clean_still_blocked_without_python3(self, tmp_path, cmd):
+        r = _run_without_python3(tmp_path, cmd)
+        assert r.returncode == 2
+        # Fallback-only wording: the Python guard's block names git-discard-guard.
+        assert "Preview with 'git clean -nd'" in r.stderr
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "git clean -nd",
+            "git clean --dry-run",
+            "git clean -f  # discard-override",
+            "git checkout clean-branch",
+        ],
+    )
+    def test_non_destructive_allowed_without_python3(self, tmp_path, cmd):
+        """Dry-run, override and non-clean verbs stay allowed on the fallback,
+        so the block above is the fallback discriminating, not refusing all."""
+        assert _run_without_python3(tmp_path, cmd).returncode == 0
+
+
 # --- rm delegation: FP cluster fixed, real dangers still block ---
 
 
@@ -237,6 +315,89 @@ class TestRmDelegation:
         """A protected path merely MENTIONED (not an rm target) — old FP."""
         home = os.path.expanduser("~")
         assert _run(f"rm /tmp/x && echo {home}/backups").returncode == 0
+
+
+class TestRmDegradesOnGuardCrash:
+    """rm site, guard-crashed cause: legacy globs run instead of failing open.
+
+    Mirrors TestGitCleanFailsClosedOnGuardCrash for the second delegation
+    site, which previously had no degrade test at all. Both guards are pinned:
+    the first (destructive_command_guard) crashes before protected_paths_guard
+    runs; the second crashes after the first ran clean. The hook breaks out of
+    the loop on the first non-zero exit either way and falls back.
+    """
+
+    def _run_broken_rm(self, tmp_path: Path, cmd: str, broken: str) -> subprocess.CompletedProcess:
+        scripts = tmp_path / "scripts"
+        (scripts / "hooks").mkdir(parents=True)
+        shutil.copy(HOOK, scripts / "bash_safety_hook.sh")
+        for guard in ("destructive_command_guard.py", "protected_paths_guard.py"):
+            # The crashing guard raises at import (python exits 1); the other
+            # is an empty module (exits 0), so only `broken` fails.
+            body = "import _genesis_nonexistent_module_xyz_  # noqa\n" if guard == broken else ""
+            (scripts / "hooks" / guard).write_text(body)
+        payload = json.dumps({"tool_input": {"command": cmd}, "tool_name": "Bash"})
+        env = dict(os.environ)
+        env.pop("GENESIS_BASH_ALLOWLIST", None)
+        return subprocess.run(
+            ["bash", str(scripts / "bash_safety_hook.sh")],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=_OUTSIDE,
+        )
+
+    @pytest.mark.parametrize(
+        "broken",
+        ["destructive_command_guard.py", "protected_paths_guard.py"],
+    )
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "rm -rf /",
+            # Healthy delegation ALLOWS this deep path (TestRmDelegation);
+            # the legacy `rm -rf /` glob blocks any absolute target, so a
+            # degraded block here proves the fallback ran, not a fail-open.
+            "rm -rf /tmp/a/b/c/d",
+            "rm -rf .venv",
+        ],
+    )
+    def test_broad_rm_still_blocked_on_guard_crash(self, tmp_path, broken, cmd):
+        r = self._run_broken_rm(tmp_path, cmd, broken)
+        assert r.returncode == 2
+        # Fallback-only wording (the guards' messages name depth/protection).
+        assert "BLOCKED: rm -rf on broad paths is not allowed" in r.stderr
+
+    @pytest.mark.parametrize(
+        "broken",
+        ["destructive_command_guard.py", "protected_paths_guard.py"],
+    )
+    def test_non_broad_rm_allowed_on_guard_crash(self, tmp_path, broken):
+        """A plain file removal matches no legacy glob and stays allowed, so
+        the blocks above are the fallback discriminating, not refusing all rm."""
+        assert self._run_broken_rm(tmp_path, "rm -f /tmp/x.txt", broken).returncode == 0
+
+
+class TestRmDegradesWithoutPython3:
+    """rm site, python3-absent cause: same legacy-glob fallback as a crash.
+
+    No test previously removed python3 from PATH, so the `_py` empty half of
+    this branch (delegation skipped entirely, `_delegated` stays 0) was
+    unexercised.
+    """
+
+    @pytest.mark.parametrize(
+        "cmd",
+        ["rm -rf /", "rm -rf /tmp/a/b/c/d", "rm -rf .venv"],
+    )
+    def test_broad_rm_still_blocked_without_python3(self, tmp_path, cmd):
+        r = _run_without_python3(tmp_path, cmd)
+        assert r.returncode == 2
+        assert "BLOCKED: rm -rf on broad paths is not allowed" in r.stderr
+
+    def test_non_broad_rm_allowed_without_python3(self, tmp_path):
+        assert _run_without_python3(tmp_path, "rm -f /tmp/x.txt").returncode == 0
 
 
 # --- Force-push detection: FLAG token in the SAME segment ---
