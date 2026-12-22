@@ -394,11 +394,14 @@ async def test_check_wrapper_swallows_exceptions(db, monkeypatch):
 
 
 async def test_check_wrapper_noop_without_db(monkeypatch):
-    async def _raise(*_a, **_kw):
-        raise AssertionError("must not be called without a db")
+    # Asserted after the call: an assertion raised inside the wrapper would be
+    # swallowed by its own exception guard, and the test could never fail.
+    from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(settings_mod, "reconcile_gate_disable_alert", _raise)
+    reconcile = AsyncMock()
+    monkeypatch.setattr(settings_mod, "reconcile_gate_disable_alert", reconcile)
     await loop._check_approval_gate_disabled(None)
+    reconcile.assert_not_awaited()
 
 
 def _no_tracked_task(monkeypatch):
