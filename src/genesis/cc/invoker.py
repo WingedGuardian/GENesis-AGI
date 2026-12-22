@@ -3186,7 +3186,11 @@ class CCInvoker:
         return CCProcessError(source)
 
     async def _notify_status_change(
-        self, error: CCError | None, *, observed_at: float | None = None
+        self,
+        error: CCError | None,
+        *,
+        observed_at: float | None = None,
+        notify_normal: bool = True,
     ) -> None:
         """Notify callback about CC status changes.
 
@@ -3198,6 +3202,10 @@ class CCInvoker:
             observed_at: When the status evidence was observed. A notification
                 older than the last accepted observation is dropped so a
                 deferred rate-limit event cannot overwrite a newer recovery.
+            notify_normal: Report NORMAL on an accepted success even when not
+                recovering from an error. The streaming/run success paths pass
+                False so they record the observation without firing a duplicate
+                callback; direct recovery notifications keep the default.
         """
         if provider_status_isolated() or self._on_cc_status_change is None:
             return
@@ -3209,9 +3217,10 @@ class CCInvoker:
                 return
             if error is None:
                 # Record every success observation so a later-arriving stale
-                # rejection cannot overwrite it. Only fire NORMAL on recovery.
+                # rejection cannot overwrite it. Only report NORMAL on recovery
+                # unless the caller asks for it explicitly.
                 self._last_status_observed_at = observed_at
-                if not self._last_was_error:
+                if not self._last_was_error and not notify_normal:
                     return
                 self._last_was_error = False
                 try:
@@ -3607,7 +3616,9 @@ class CCInvoker:
             raise err
 
         # Success — record the observation even when no recovery callback is needed
-        await self._notify_status_change(None, observed_at=success_observed_at)
+        await self._notify_status_change(
+            None, observed_at=success_observed_at, notify_normal=False
+        )
         await self._fire_downgrade_callback(output)
         # Silent-cap detection: a non-error, non-rate-limited return that reached
         # here with empty text (returncode==0 above rules out rate-limit text).
@@ -4333,7 +4344,9 @@ class CCInvoker:
                 )
 
             # Success — record the observation even when no recovery callback is needed
-            await self._notify_status_change(None, observed_at=result_observed_at)
+            await self._notify_status_change(
+                None, observed_at=result_observed_at, notify_normal=False
+            )
             await self._fire_downgrade_callback(output)
             # Silent-cap detection: reaching here means is_error=False AND no
             # effective quota refusal (both handled above) — empty text is the signal.
@@ -4420,7 +4433,9 @@ class CCInvoker:
             ):
             await self._fire_downgrade_callback(output)
             return output
-        await self._notify_status_change(None, observed_at=no_result_observed_at)
+        await self._notify_status_change(
+            None, observed_at=no_result_observed_at, notify_normal=False
+        )
         await self._fire_downgrade_callback(output)
         # As with a result event, informational quota events do not explain
         # empty output. Effective refusals were already handled above.

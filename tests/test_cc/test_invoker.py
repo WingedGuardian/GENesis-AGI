@@ -2499,7 +2499,7 @@ async def test_stale_status_observation_does_not_overwrite_newer_recovery(monkey
 
 @pytest.mark.asyncio
 async def test_deferred_rejection_does_not_overwrite_success_when_already_normal():
-    """A success while not in error state must still record its observation time."""
+    """A direct success notification reports NORMAL and records its time."""
     statuses: list[str] = []
 
     async def on_status(s: str):
@@ -2511,7 +2511,7 @@ async def test_deferred_rejection_does_not_overwrite_success_when_already_normal
     await inv._notify_status_change(None, observed_at=200.0)
     await inv._notify_status_change(CCRateLimitError(), observed_at=100.0)
 
-    assert statuses == []
+    assert statuses == ["NORMAL"]
     assert not inv._last_was_error
 
 
