@@ -110,7 +110,6 @@ async def test_authorized_cancel_tap_cancels_and_edits_the_card(db, monkeypatch)
 @pytest.mark.asyncio
 async def test_a_second_tap_says_the_card_is_closed(db, monkeypatch):
     from genesis.autonomy.task_unblock import CLOSED_LABEL
-
     from genesis.channels.telegram import _task_unblock_tap
 
     await _card(db)
@@ -131,3 +130,23 @@ async def test_malformed_tap_data_is_answered_as_closed(db):
     update = _update(123, "tunblock:cancel")
     await _handlers(db)["callback_query"](update, MagicMock())
     assert CLOSED_LABEL in update.callback_query.edit_message_text.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_cancel_pops_up_and_leaves_the_card_and_buttons(db, monkeypatch):
+    """A Cancel refused only because the blocking run is still finishing is
+    answered with a pop-up; the card is not edited, so its buttons stay."""
+    from genesis.autonomy.task_unblock import BUSY_LABEL
+    from genesis.channels.telegram import _task_unblock_tap
+
+    await _card(db)
+    executor = MagicMock()
+    executor.cancel_blocked = AsyncMock(return_value=False)
+    executor.has_run = MagicMock(return_value=True)
+    monkeypatch.setattr(_task_unblock_tap, "_task_executor", lambda: executor)
+    update = _update(123, "tunblock:cancel:req-1")
+    await _handlers(db)["callback_query"](update, MagicMock())
+    update.callback_query.answer.assert_called_once_with(text=BUSY_LABEL, show_alert=True)
+    update.callback_query.edit_message_text.assert_not_called()
+    assert (await ar_crud.get_by_id(db, "req-1"))["status"] == "pending"
+    assert (await task_states.get_by_id(db, "t-tap"))["current_phase"] == "blocked"

@@ -689,6 +689,48 @@ class TestStepExecution:
         # 3 steps = 3 invoker.run calls
         assert mock_invoker.run.call_count == 3
 
+    async def test_a_workaround_retry_that_reports_failed_stops_with_a_cancel_only_card(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A failed step's workaround retry whose session reports failed is not
+        thrown away: the task blocks there (kind step_failed, Cancel only) and
+        nothing re-runs the step (no due diligence, research or exit gate)."""
+        from genesis.cc.final_status import FinalStatus
+
+        call_count = {"n": 0}
+
+        async def _run(inv):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return FakeCCOutput(is_error=True, error_message="failed")
+            out = FakeCCOutput(text='{"result": "half done"}')
+            out.final_status = FinalStatus("failed", "migration half applied")
+            return out
+
+        mock_invoker.run = AsyncMock(side_effect=_run)
+        mock_decomposer.decompose = AsyncMock(return_value=[
+            {"idx": 0, "type": "code", "description": "Do X", "complexity": "low", "dependencies": []},
+        ])
+        workaround = AsyncMock()
+        workaround.search = AsyncMock(
+            return_value=WorkaroundResult(found=True, approach="Try different approach"),
+        )
+
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround,
+        )
+
+        assert await engine.execute("t-001") is False
+        assert mock_invoker.run.call_count == 2  # the step, then the one workaround retry
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert blocker["kind"] == "step_failed"
+        assert "migration half applied" in blocker["description"]
+
     async def test_step_failure_tries_workaround(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
         mock_subprocess,
@@ -751,6 +793,32 @@ class TestStepExecution:
         assert "Need API key" in blocker["description"]
         assert blocker["kind"] == "question"
 
+    async def test_a_step_reporting_failed_blocks_with_the_cancel_only_kind(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """The session's final report says failed: the step blocks (never
+        auto re-run) and the blocker's kind is ``step_failed``, so the owner's
+        card offers Cancel only, never Retry (owner ruling)."""
+        from genesis.cc.final_status import FinalStatus
+
+        out = FakeCCOutput(text='{"result": "half done"}')
+        out.final_status = FinalStatus("failed", "tests fail")
+        mock_invoker.run = AsyncMock(return_value=out)
+        mock_decomposer.decompose = AsyncMock(return_value=[
+            {"idx": 0, "type": "code", "description": "Edit", "complexity": "low", "dependencies": []},
+        ])
+
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+
+        assert await engine.execute("t-001") is False
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert blocker["kind"] == "step_failed"
+        assert "tests fail" in blocker["description"]
+
 
 # ---------------------------------------------------------------------------
 # Blocker kinds (#2124): each block site names its kind; the card's buttons
@@ -760,9 +828,13 @@ class TestStepExecution:
 _EXPECTED_KINDS = {
     "Plan review found gaps": "gate",
     "Pre-mortem confidence": "gate",
-    "Step blocked": "question",
-    "Blocked during due diligence retry": "question",
-    "Blocked during exit gate retry": "question",
+    # A step's block: its own kind (``step_failed`` for a reported failure)
+    # or ``question``.
+    "Step blocked": "block_kind|question",
+    "Blocked during workaround retry": "block_kind|question",
+    "Blocked during due diligence retry": "block_kind|question",
+    "Blocked during research retry": "block_kind|question",
+    "Blocked during exit gate retry": "block_kind|question",
     "verify.review_error": "review_error",
     "escalation": "gate",
     "blocker_msg": "gate",
@@ -783,10 +855,20 @@ def test_every_block_site_passes_its_kind():
                 and node.func.attr == "_persist_blocker"):
             continue
         kinds = [k.value for k in node.keywords if k.arg == "kind"]
-        assert len(kinds) == 1 and isinstance(kinds[0], ast.Constant), ast.unparse(node)
+        assert len(kinds) == 1, ast.unparse(node)
+        kind = kinds[0]
+        if isinstance(kind, ast.BoolOp):
+            # ``<result>.block_kind or "question"``
+            left, right = kind.values
+            assert isinstance(kind.op, ast.Or) and isinstance(right, ast.Constant)
+            assert isinstance(left, ast.Attribute) and left.attr == "block_kind"
+            value = f"block_kind|{right.value}"
+        else:
+            assert isinstance(kind, ast.Constant), ast.unparse(node)
+            value = kind.value
         description = ast.unparse(node.args[1])
         key = next((k for k in _EXPECTED_KINDS if k in description), description)
-        seen[key] = kinds[0].value
+        seen[key] = value
     assert seen == _EXPECTED_KINDS
 
 

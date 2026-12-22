@@ -7,13 +7,19 @@ card whose buttons depend on the blocker's ``kind`` (owner ruling):
 - ``question`` (a step reported blocked): Retry + Cancel. Retry re-runs the
   step from its start without an answer.
 - ``review_error`` (the verify-phase reviewer errored): Resume + Cancel.
-- ``gate``, ``step_failed``, or no kind (a blocker written before kinds
-  existed): Cancel only, because a resume would repeat the same check.
+- ``step_failed`` (the step's session reported failed, so it may have done
+  part of its work): Cancel only.
+- ``gate``, or no kind (a blocker written before kinds existed): Cancel only,
+  because a resume would repeat the same check.
 
-Retry and Resume approve the row; the dispatcher's Path 1b claims it and
-resumes the task (``approval_requests.claim_approved_for_task``). Cancel moves
-the task BLOCKED -> CANCELLED first and then rejects the row, so an answered
-card never leaves a BLOCKED task behind.
+Retry and Resume approve the row, only while the task is still BLOCKED; the
+dispatcher's Path 1b claims it and resumes the task
+(``approval_requests.claim_approved_for_task``). Cancel moves the task
+BLOCKED -> CANCELLED first, only while the row is still pending, and then
+rejects the row, so an answered card never leaves a BLOCKED task behind and
+two taps never both act. A Cancel refused because a run of the task is still
+active (the run that blocked it, finishing its card) answers ``BUSY_LABEL``
+and leaves the card open.
 
 The card never expires (``timeout_at`` NULL), is re-sent each dispatcher cycle
 while undelivered and every ``REASK_HOURS`` once delivered, and stands down
@@ -51,6 +57,9 @@ REMINDER_SIGNAL_TYPE = "blocked_task_reminder"
 #: ``callback_data`` prefix: ``tunblock:<choice>:<request_id>``.
 CALLBACK_PREFIX = "tunblock"
 CLOSED_LABEL = "This card is no longer open"
+#: Answer to a Cancel refused only because a run of the task is still active
+#: (usually the run that blocked it, still sending this card): the card stays open.
+BUSY_LABEL = "A run of this task is still active; tap Cancel again in a moment"
 VOICE_TEXT = "A task is blocked and needs your input."
 
 _CHOICES: dict[str, tuple[str, ...]] = {
@@ -91,16 +100,34 @@ def _context(row: dict) -> dict:
     return ctx if isinstance(ctx, dict) else {}
 
 
-async def cancel_blocked_task(db: Any, task_id: str, *, executor: Any = None) -> bool:
+async def cancel_blocked_task(
+    db: Any,
+    task_id: str,
+    *,
+    executor: Any = None,
+    while_pending: str | None = None,
+    blocked_at: str | None = None,
+) -> bool:
     """Cancel a BLOCKED task through the executor when there is one.
 
     ``executor.cancel_blocked`` refuses while a run of the task is in flight
     and emits ``task.phase_changed``. Without an executor (the legacy bridge)
     no run can be in flight in this process, so the guarded write alone is safe.
+    ``while_pending`` (a card's request id) and ``blocked_at`` (its block)
+    also require that card to be still pending and the task still blocked on
+    that block, in the same write.
     """
     if executor is not None:
-        return await executor.cancel_blocked(task_id)
-    return await task_states.cancel_if_blocked(db, task_id, datetime.now(UTC).isoformat())
+        return await executor.cancel_blocked(
+            task_id, while_pending=while_pending, blocked_at=blocked_at
+        )
+    return await task_states.cancel_if_blocked(
+        db,
+        task_id,
+        datetime.now(UTC).isoformat(),
+        while_pending=while_pending,
+        blocked_at=blocked_at,
+    )
 
 
 async def ensure_card(db: Any, pipeline: Any, task_row: dict, *, executor: Any = None) -> str:
@@ -205,6 +232,11 @@ def format_card(task_row: dict, ctx: dict) -> str:
         )
     elif kind == "review_error":
         lines.append("Resume runs the review again.")
+    elif kind == "step_failed":
+        lines.append(
+            "The step reported that it failed, possibly after doing part of its "
+            "work, so the only choice here is to cancel."
+        )
     else:
         lines.append("A resume would repeat the same check, so the only choice here is to cancel.")
     return "\n".join(lines)
@@ -340,15 +372,28 @@ async def apply_tap(
         return CLOSED_LABEL
     resolved_by = f"telegram:button:{user_id}"
     now_iso = datetime.now(UTC).isoformat()
+    task_id = str(ctx.get("task_id") or "")
+    blocked_at = str(ctx.get("blocked_at") or "")
     if choice in ("retry", "resume"):
-        ok = await ar_crud.resolve(
-            db, request_id, status="approved", resolved_at=now_iso, resolved_by=resolved_by
+        # Only while the task is still BLOCKED, so a concurrent Cancel that
+        # won never leaves an approved request for a cancelled task.
+        ok = await ar_crud.approve_if_task_blocked(
+            db,
+            request_id,
+            task_id=task_id,
+            blocked_at=blocked_at,
+            resolved_at=now_iso,
+            resolved_by=resolved_by,
         )
         return _TAP_LABEL[choice] if ok else CLOSED_LABEL
-    # Cancel: the phase first, then the row, so an answered card never leaves
-    # the task BLOCKED.
-    task_id = str(ctx.get("task_id") or "")
-    if not await cancel_blocked_task(db, task_id, executor=executor):
+    # Cancel: the phase first (only while this card is still pending, so a
+    # concurrent Retry that won is never undone), then the row, so an answered
+    # card never leaves the task BLOCKED.
+    if not await cancel_blocked_task(
+        db, task_id, executor=executor, while_pending=request_id, blocked_at=blocked_at
+    ):
+        if executor is not None and executor.has_run(task_id):
+            return BUSY_LABEL
         return CLOSED_LABEL
     await ar_crud.resolve(
         db, request_id, status="rejected", resolved_at=now_iso, resolved_by=resolved_by

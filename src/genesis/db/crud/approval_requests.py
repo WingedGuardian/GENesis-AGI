@@ -287,6 +287,37 @@ async def resolve(
     return cursor.rowcount > 0
 
 
+async def approve_if_task_blocked(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    task_id: str,
+    blocked_at: str,
+    resolved_at: str,
+    resolved_by: str | None = None,
+) -> bool:
+    """Approve a pending request only while its task is still BLOCKED on that block.
+
+    One statement, so a Retry tap racing a Cancel tap on the same card never
+    approves a request for a task the Cancel has already cancelled
+    (``task_states.cancel_if_blocked(..., while_pending=)`` is the other half),
+    and an answer to an earlier block never releases a later one
+    (``blocked_at`` must match the task's blocker).
+    """
+    cursor = await db.execute(
+        """UPDATE approval_requests
+           SET status = 'approved', resolved_at = ?, resolved_by = ?
+           WHERE id = ?
+             AND status = 'pending'
+             AND EXISTS (SELECT 1 FROM task_states
+                         WHERE task_id = ? AND current_phase = 'blocked'
+                           AND (CASE WHEN json_valid(blockers) THEN json_extract(blockers, '$.blocked_at') END) = ?)""",
+        (resolved_at, resolved_by, id, task_id, blocked_at),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
 async def update_context(
     db: aiosqlite.Connection, id: str, *, context: str,
 ) -> bool:

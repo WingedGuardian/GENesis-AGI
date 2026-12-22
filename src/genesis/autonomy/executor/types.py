@@ -214,6 +214,10 @@ class StepResult:
     duration_s: float = 0.0
     artifacts: list[str] = field(default_factory=list)
     blocker_description: str | None = None
+    #: The blocker kind a ``blocked`` result asks for (``task_unblock``
+    #: choices); None means ``question``. ``step_failed`` when the session
+    #: reported failed, which the card offers Cancel only (owner ruling).
+    block_kind: str | None = None
 
 
 # ---------------------------------------------------------------------------

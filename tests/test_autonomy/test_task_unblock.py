@@ -194,6 +194,10 @@ async def test_buttons_follow_the_kind(db, kind, expected):
     assert _buttons(pipe.sent[0][2]) == [f"tunblock:{c}:{rid}" for c in expected]
     if expected == ["cancel"]:
         assert "the only choice here is to cancel" in pipe.sent[0][0]
+    if kind == "step_failed":
+        # not the gate wording: a failed step is not "the same check"
+        assert "reported that it failed" in pipe.sent[0][0]
+        assert "repeat the same check" not in pipe.sent[0][0]
 
 
 @pytest.mark.asyncio
@@ -524,22 +528,107 @@ async def test_cancel_leaves_a_task_that_already_left_blocked_alone(db):
 
 
 @pytest.mark.asyncio
-async def test_cancel_racing_a_resume_leaves_the_resume_alone(db):
-    """A run in flight (``_active_tasks``) refuses the cancel even while the
-    row still says blocked."""
+async def test_cancel_while_a_run_is_active_answers_busy_and_keeps_the_card(db):
+    """A run in flight (``_active_tasks``: the run that blocked the task, still
+    sending its card, or a resume) refuses the cancel, and the card says to
+    tap again instead of claiming it is closed; once the run is gone the same
+    card cancels."""
     from genesis.autonomy.executor.engine import CCSessionExecutor
-    from genesis.autonomy.task_unblock import CLOSED_LABEL, apply_tap
+    from genesis.autonomy.executor.types import TaskPhase
+    from genesis.autonomy.task_unblock import BUSY_LABEL, apply_tap
 
     rid = await _card(db)
     executor = CCSessionExecutor(
         db=db, invoker=AsyncMock(), decomposer=AsyncMock(), reviewer=AsyncMock()
     )
-    from genesis.autonomy.executor.types import TaskPhase
-
-    executor._active_tasks["t-blk"] = TaskPhase.BLOCKED
-    assert await apply_tap(db, rid, "cancel", 3, executor=executor) == CLOSED_LABEL
+    executor._active_tasks["t-blk"] = TaskPhase.EXECUTING
+    assert await apply_tap(db, rid, "cancel", 3, executor=executor) == BUSY_LABEL
     assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "blocked"
     assert (await ar_crud.get_by_id(db, rid))["status"] == "pending"
+
+    executor._active_tasks.pop("t-blk")
+    assert "ancel" in await apply_tap(db, rid, "cancel", 3, executor=executor)
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "cancelled"
+    assert (await ar_crud.get_by_id(db, rid))["status"] == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_read_the_card_before_a_retry_won_does_nothing(db, monkeypatch):
+    """Concurrent taps: Cancel read the row as pending, then Retry approved it.
+    Cancel must not cancel the task (the approved Retry stands)."""
+    from genesis.autonomy import task_unblock
+    from genesis.autonomy.task_unblock import CLOSED_LABEL, apply_tap
+
+    rid = await _card(db)
+    stale = await ar_crud.get_by_id(db, rid)
+    assert "Retry" in await apply_tap(db, rid, "retry", 1)
+
+    async def stale_read(_db, _id):
+        return stale
+
+    monkeypatch.setattr(task_unblock.ar_crud, "get_by_id", stale_read)
+    assert await apply_tap(db, rid, "cancel", 2) == CLOSED_LABEL
+    monkeypatch.undo()
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "blocked"
+    row = await ar_crud.get_by_id(db, rid)
+    assert row["status"] == "approved"
+    assert row["resolved_by"] == "telegram:button:1"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_concurrent_cancel_moved_the_phase_does_nothing(db):
+    """Concurrent taps: Cancel moved the task to cancelled and has not yet
+    rejected the row. Retry must not approve a request for a cancelled task."""
+    from genesis.autonomy.task_unblock import CLOSED_LABEL, apply_tap, cancel_blocked_task
+
+    rid = await _card(db)
+    assert await cancel_blocked_task(db, "t-blk", while_pending=rid) is True
+    assert await apply_tap(db, rid, "retry", 1) == CLOSED_LABEL
+    assert (await ar_crud.get_by_id(db, rid))["status"] == "pending"
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_the_two_tap_writes_each_check_the_other_side(db):
+    """Store level: Cancel needs the card pending; Retry needs the task blocked."""
+    now = datetime.now(UTC).isoformat()
+    rid = await _card(db)
+    await ar_crud.resolve(db, rid, status="approved", resolved_at=now)
+    assert await task_states.cancel_if_blocked(db, "t-blk", now, while_pending=rid) is False
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "blocked"
+    assert await task_states.cancel_if_blocked(db, "t-blk", now, while_pending="no-such") is False
+
+    rid2 = await _card(db, task_id="t-two")
+    await task_states.update(db, "t-two", current_phase="cancelled")
+    assert await ar_crud.approve_if_task_blocked(
+        db, rid2, task_id="t-two", blocked_at=BLOCKED_AT, resolved_at=now
+    ) is False
+    assert (await ar_crud.get_by_id(db, rid2))["status"] == "pending"
+    await task_states.update(db, "t-two", current_phase="blocked")
+    assert await ar_crud.approve_if_task_blocked(
+        db, rid2, task_id="t-two", blocked_at=BLOCKED_AT, resolved_at=now
+    ) is True
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_an_earlier_block_never_acts_on_a_later_one(db):
+    """The card's block is bound in the same write: a still-pending card for
+    block X neither approves nor cancels the task once it is blocked on Y."""
+    from genesis.autonomy.task_unblock import CLOSED_LABEL, apply_tap
+
+    rid = await _card(db)
+    later = json.dumps({
+        "description": "a later question",
+        "resume_phase": "executing",
+        "step_idx": 2,
+        "blocked_at": "2026-12-02T10:00:00+00:00",
+        "kind": "question",
+    })
+    await task_states.update(db, "t-blk", blockers=later)
+    assert await apply_tap(db, rid, "retry", 1) == CLOSED_LABEL
+    assert await apply_tap(db, rid, "cancel", 1) == CLOSED_LABEL
+    assert (await ar_crud.get_by_id(db, rid))["status"] == "pending"
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "blocked"
 
 
 # ── stand_down ────────────────────────────────────────────────────────────
@@ -1011,3 +1100,20 @@ def test_both_dashboard_queues_withhold_task_unblock_rows(route):
         body = app.test_client().get(route).get_json()
     got = body if isinstance(body, list) else body["pending_approvals"]
     assert [r["id"] for r in got] == ["c"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocker_that_is_not_json_fails_the_tap_guards_without_an_error(db):
+    """Plain-text blockers on a BLOCKED task (never written by the card path,
+    but legal in the table) simply do not match; no SQL error reaches a tap."""
+    now = datetime.now(UTC).isoformat()
+    rid = await _card(db)
+    await task_states.update(db, "t-blk", blockers="stuck on something")
+    assert await ar_crud.approve_if_task_blocked(
+        db, rid, task_id="t-blk", blocked_at=BLOCKED_AT, resolved_at=now
+    ) is False
+    assert await task_states.cancel_if_blocked(
+        db, "t-blk", now, while_pending=rid, blocked_at=BLOCKED_AT
+    ) is False
+    assert (await task_states.get_by_id(db, "t-blk"))["current_phase"] == "blocked"
+    assert (await ar_crud.get_by_id(db, rid))["status"] == "pending"

@@ -538,7 +538,7 @@ class CCSessionExecutor:
                         result.blocker_description or "Step blocked",
                         TaskPhase.EXECUTING,
                         step_idx=step["idx"],
-                        kind="question",
+                        kind=result.block_kind or "question",
                     )
                     return False
 
@@ -558,6 +558,15 @@ class CCSessionExecutor:
                         step_results[-1] = recovered
                         if trace:
                             self._tracer.record_step(trace, recovered)
+                        if recovered.status == "blocked":
+                            await self._persist_blocker(
+                                task_id,
+                                recovered.blocker_description or "Blocked during workaround retry",
+                                TaskPhase.EXECUTING,
+                                step_idx=step["idx"],
+                                kind=recovered.block_kind or "question",
+                            )
+                            return False
                         continue
 
                     # Layer 2: inline due diligence (quick web+memory)
@@ -584,7 +593,7 @@ class CCSessionExecutor:
                                 dd_retry.blocker_description or "Blocked during due diligence retry",
                                 TaskPhase.EXECUTING,
                                 step_idx=step["idx"],
-                                kind="question",
+                                kind=dd_retry.block_kind or "question",
                             )
                             return False
 
@@ -603,6 +612,15 @@ class CCSessionExecutor:
                         step_results[-1] = researched
                         if trace:
                             self._tracer.record_step(trace, researched)
+                        if researched.status == "blocked":
+                            await self._persist_blocker(
+                                task_id,
+                                researched.blocker_description or "Blocked during research retry",
+                                TaskPhase.EXECUTING,
+                                step_idx=step["idx"],
+                                kind=researched.block_kind or "question",
+                            )
+                            return False
                         continue
 
                     # Layer 4: exit gate loop (cap 10 — safety net only)
@@ -638,7 +656,7 @@ class CCSessionExecutor:
                                     retry.blocker_description or "Blocked during exit gate retry",
                                     TaskPhase.EXECUTING,
                                     step_idx=step["idx"],
-                                    kind="question",
+                                    kind=retry.block_kind or "question",
                                 )
                                 return False
                             # Update result for next gate cycle so it judges fresh evidence
@@ -1162,8 +1180,9 @@ class CCSessionExecutor:
         entirely.
 
         ``kind`` picks the card's choices (``task_unblock.choices_for``):
-        ``question`` (a step reported blocked), ``review_error`` (the
-        verify-phase reviewer errored) or ``gate`` (a quality gate failed).
+        ``question`` (a step reported blocked), ``step_failed`` (a step's
+        session reported failed), ``review_error`` (the verify-phase reviewer
+        errored) or ``gate`` (a quality gate failed).
         """
         from genesis.db.crud import task_states
 
@@ -1886,14 +1905,23 @@ class CCSessionExecutor:
         event.set()
         return True
 
-    async def cancel_blocked(self, task_id: str) -> bool:
+    async def cancel_blocked(
+        self,
+        task_id: str,
+        *,
+        while_pending: str | None = None,
+        blocked_at: str | None = None,
+    ) -> bool:
         """Cancel a BLOCKED task that has no run in this process.
 
         ``cancel_task`` only signals a running task, and a blocked task has
         none, so this is the cancel for one: the owner's card, and the
         dashboard and MCP cancel when ``cancel_task`` finds no run. Refused
-        while the task is in ``_active_tasks`` (a resume in flight); the write
-        itself is guarded on the phase still being ``blocked``.
+        while the task is in ``_active_tasks`` (a resume in flight, or the
+        run that blocked it still sending its card: ``has_run``); the write
+        itself is guarded on the phase still being ``blocked`` and, with
+        ``while_pending`` and ``blocked_at``, on that card's request still
+        being pending and the task still being blocked on that card's block.
         """
         from genesis.db.crud import task_states
 
@@ -1901,6 +1929,7 @@ class CCSessionExecutor:
             return False
         if not await task_states.cancel_if_blocked(
             self._db, task_id, datetime.now(UTC).isoformat(),
+            while_pending=while_pending, blocked_at=blocked_at,
         ):
             return False
         if self._event_bus:
@@ -1918,6 +1947,10 @@ class CCSessionExecutor:
                 )
         logger.info("Task %s: blocked -> cancelled", task_id)
         return True
+
+    def has_run(self, task_id: str) -> bool:
+        """True while a run of the task is in flight in this process."""
+        return task_id in self._active_tasks
 
     def resume_task(self, task_id: str) -> bool:
         """Resume a paused task."""

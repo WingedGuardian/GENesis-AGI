@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from genesis.autonomy.task_unblock import CLOSED_LABEL, apply_tap
+from genesis.autonomy.task_unblock import BUSY_LABEL, CLOSED_LABEL, apply_tap
 
 log = logging.getLogger(__name__)
 
@@ -26,13 +26,24 @@ def _task_executor():
         return None
 
 
-async def handle_task_unblock_tap(ctx, query, user) -> None:
-    """Act on an authorized user's tap and add the outcome to the card."""
+async def _answer(query, text: str | None = None) -> None:
     try:
-        await query.answer()
+        if text is None:
+            await query.answer()
+        else:
+            await query.answer(text=text, show_alert=True)
     except Exception:
-        log.debug("Failed to answer card tap (stale?)", exc_info=True)
+        # A lost pop-up is the owner's only reply to a busy tap: say so.
+        level = logging.DEBUG if text is None else logging.WARNING
+        log.log(level, "Failed to answer card tap (stale?)", exc_info=True)
 
+
+async def handle_task_unblock_tap(ctx, query, user) -> None:
+    """Act on an authorized user's tap and add the outcome to the card.
+
+    A busy answer (``BUSY_LABEL``) is shown as a pop-up and leaves the card and
+    its buttons as they are, so the owner can tap again.
+    """
     parts = (query.data or "").split(":", 2)
     if len(parts) != 3 or ctx.db is None:
         label = CLOSED_LABEL
@@ -49,8 +60,13 @@ async def handle_task_unblock_tap(ctx, query, user) -> None:
         except Exception:
             # Leave the card and its buttons as they are, so the owner can tap again.
             log.error("Card tap %s failed; nothing recorded", query.data, exc_info=True)
+            await _answer(query)
             return
         log.info("Card tap %s -> %s (user %s)", query.data, label, user.id)
+        if label == BUSY_LABEL:
+            await _answer(query, BUSY_LABEL)
+            return
+    await _answer(query)
 
     try:
         original = query.message.text_html or query.message.text or ""
