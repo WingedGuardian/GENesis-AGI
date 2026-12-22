@@ -251,85 +251,50 @@ async def test_every_pre_approved_tool_is_a_registered_tool(server):
     assert approved <= await _registered(server)
 
 
-# Every tool that runs without asking, per server. A tool joins this tier only
-# by editing this list, so each addition is a reviewed read-only classification.
-_PRE_APPROVED = {
-    "health": {
-        "bench_status",
-        "board_item",
-        "board_status",
-        "bootstrap_manifest",
-        "browser_sessions",
-        "browser_snapshot",
-        "build_lane_status",
-        "calibration_status",
-        "campaign_list",
-        "campaign_status",
-        "codebase_navigate",
-        "cognitive_modification_status",
-        "db_schema",
-        "direct_session_list",
-        "direct_session_status",
-        "ego_calibration_status",
-        "ego_goal_list",
-        "experiment_status",
-        "follow_up_list",
-        "health_alerts",
-        "health_errors",
-        "health_status",
-        "immunity_status",
-        "inbox_digest",
-        "job_health",
-        "loop_closure_status",
-        "module_list",
-        "open_question_list",
-        "provider_activity",
-        "reflex_status",
-        "session_address",
-        "session_charter",
-        "settings_get",
-        "settings_list",
-        "skill_usage_status",
-        "subsystem_heartbeats",
-        "task_detail",
-        "task_list",
-        "update_history_recent",
-        "zero_drop_status",
-    },
-    "memory": {
-        "conversation_history",
-        "entity_adjudication_list",
-        "knowledge_recall",
-        "knowledge_status",
-        "locate",
-        "memory_core_facts",
-        "memory_expand",
-        "memory_proactive",
-        "memory_recall",
-        "memory_stats",
-        "observation_query",
-        "procedure_recall",
-        "reference_export",
-        "reference_lookup",
-    },
-    "outreach": {
-        "marketing_prospects_list",
-        "outreach_digest",
-        "outreach_pending",
-        "outreach_queue",
-    },
-    "recon": {
-        "recon_findings",
-        "recon_github_read",
-        "recon_github_search",
-        "recon_run_github_discovery",
-    },
-}
+def _classification() -> dict:
+    return tomllib.loads(
+        (ROOT / "config" / "mcp_tool_classification.toml").read_text(encoding="utf-8")
+    )
 
 
-@pytest.mark.parametrize("server", sorted(_PRE_APPROVED))
-def test_the_pre_approved_set_is_exactly_the_reviewed_one(server):
-    assert set(_servers()[f"genesis-{server}"].get("tools", {})) == _PRE_APPROVED[server]
+def test_codex_preapprovals_match_the_shared_classification():
+    approved = {
+        name: {
+            tool for tool, options in server.get("tools", {}).items()
+            if options["approval_mode"] == "approve"
+        }
+        for name, server in _servers().items()
+        if name.startswith("genesis-")
+    }
+    classification = _classification()
+    assert classification.keys() == approved.keys()
+    for name, policy in classification.items():
+        assert set(policy["preapproved"]) == approved[name], name
+    assert "reference_lookup" in approved["genesis-memory"]
+
+
+def test_classification_lists_contain_no_duplicates():
+    for server, policy in _classification().items():
+        assert set(policy) == {"preapproved", "eager"}, server
+        for name, tools in policy.items():
+            assert isinstance(tools, list), (server, name)
+            assert len(set(tools)) == len(tools), (server, name)
+
+
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        ("health", {"session_ledger_add", "session_ledger_update"}),
+        ("memory", {"memory_recall", "memory_store", "procedure_recall"}),
+        ("outreach", set()),
+        ("recon", set()),
+    ],
+)
+async def test_eager_marks_match_the_stage_one_tool_selection(server, expected):
+    eager = set(_classification()[f"genesis-{server}"]["eager"])
+    assert eager == expected
+    if eager:
+        assert eager <= await _registered(server)
 
 
 # Tools that write, send, spend or spawn. None may be pre-approved; this list is
@@ -344,6 +309,8 @@ _NEVER_PRE_APPROVED = {
         "direct_session_run",
         "task_submit",
         "follow_up_create",
+        "session_ledger_add",
+        "session_ledger_update",
         "ego_decision",
         "ego_proposal_resolve",
         "web_fetch",
