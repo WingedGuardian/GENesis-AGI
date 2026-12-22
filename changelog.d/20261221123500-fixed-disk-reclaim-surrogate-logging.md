@@ -1,1 +1,1 @@
-Fixed: `disk_reclaim` no longer crashes mid-run when a cache directory or mount entry has a raw-byte (non-UTF-8) name — the log line escapes the undecodable bytes losslessly instead of raising `UnicodeEncodeError` on the print and file-write paths (#4239).
+- `disk_reclaim` no longer crashes mid-run when a cache directory or mount entry has a raw-byte (non-UTF-8) name — the log line escapes the undecodable bytes losslessly instead of raising `UnicodeEncodeError` on the print and file-write paths (#4239).
