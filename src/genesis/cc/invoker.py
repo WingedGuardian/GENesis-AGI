@@ -3207,9 +3207,12 @@ class CCInvoker:
         async with self._status_lock:
             if observed_at < self._last_status_observed_at:
                 return
-            self._last_status_observed_at = observed_at
             if error is None:
-                # Recovery
+                # Record every success observation so a later-arriving stale
+                # rejection cannot overwrite it. Only fire NORMAL on recovery.
+                self._last_status_observed_at = observed_at
+                if not self._last_was_error:
+                    return
                 self._last_was_error = False
                 try:
                     await self._on_cc_status_change("NORMAL")
@@ -3217,14 +3220,19 @@ class CCInvoker:
                     logger.warning("CC status callback failed on recovery", exc_info=True)
                 return
 
-            self._last_was_error = True
             if isinstance(error, CCQuotaExhaustedError):
                 status = "UNAVAILABLE"
             elif isinstance(error, CCRateLimitError):
                 status = "RATE_LIMITED"
             else:
-                # Other errors don't change CC status
+                # Generic errors keep error bookkeeping but do not change CC
+                # status or advance the status watermark, so a deferred
+                # rejection observed earlier is not discarded.
+                self._last_was_error = True
                 return
+
+            self._last_status_observed_at = observed_at
+            self._last_was_error = True
 
             try:
                 await self._on_cc_status_change(status)
@@ -3577,6 +3585,7 @@ class CCInvoker:
             raise err
 
         output = self._parse_output(stdout.decode(errors="replace"), invocation, elapsed)
+        success_observed_at = self._clock()
         output = await self._with_cost_semantics(output, invocation) if invocation.peer_segment else await self._with_cost_semantics(output)
         if _stderr_bg_truncated(stderr.decode(errors="replace")):
             output = replace(output, bg_truncated=True)
@@ -3597,9 +3606,8 @@ class CCInvoker:
             await self._notify_status_change(err)
             raise err
 
-        # Success — notify recovery if we were previously in error state
-        if self._last_was_error:
-            await self._notify_status_change(None)
+        # Success — record the observation even when no recovery callback is needed
+        await self._notify_status_change(None, observed_at=success_observed_at)
         await self._fire_downgrade_callback(output)
         # Silent-cap detection: a non-error, non-rate-limited return that reached
         # here with empty text (returncode==0 above rules out rate-limit text).
@@ -4213,6 +4221,7 @@ class CCInvoker:
             )
 
         if result_data is not None:
+            result_observed_at = self._clock()
             output = self._parse_result_dict(result_data, invocation, elapsed)
             output = await self._with_cost_semantics(output, invocation) if invocation.peer_segment else await self._with_cost_semantics(output)
             # () is a real report ("the runtime watched and saw no tool_use"),
@@ -4323,9 +4332,8 @@ class CCInvoker:
                     depth_dropped=depth_dropped,
                 )
 
-            # Success — notify recovery if previously errored
-            if self._last_was_error:
-                await self._notify_status_change(None)
+            # Success — record the observation even when no recovery callback is needed
+            await self._notify_status_change(None, observed_at=result_observed_at)
             await self._fire_downgrade_callback(output)
             # Silent-cap detection: reaching here means is_error=False AND no
             # effective quota refusal (both handled above) — empty text is the signal.
@@ -4384,6 +4392,7 @@ class CCInvoker:
             raise CCProcessError("Contained peer exited without a result")
 
         # No result event — treat collected text as response (success path)
+        no_result_observed_at = self._clock()
         output = CCOutput(
             session_id="",
             result_received=False,
@@ -4411,8 +4420,7 @@ class CCInvoker:
             ):
             await self._fire_downgrade_callback(output)
             return output
-        if self._last_was_error:
-            await self._notify_status_change(None)
+        await self._notify_status_change(None, observed_at=no_result_observed_at)
         await self._fire_downgrade_callback(output)
         # As with a result event, informational quota events do not explain
         # empty output. Effective refusals were already handled above.

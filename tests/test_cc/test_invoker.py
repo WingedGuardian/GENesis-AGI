@@ -2498,6 +2498,77 @@ async def test_stale_status_observation_does_not_overwrite_newer_recovery(monkey
 
 
 @pytest.mark.asyncio
+async def test_deferred_rejection_does_not_overwrite_success_when_already_normal():
+    """A success while not in error state must still record its observation time."""
+    statuses: list[str] = []
+
+    async def on_status(s: str):
+        statuses.append(s)
+
+    inv = CCInvoker(claude_path="claude", on_cc_status_change=on_status)
+    inv._last_was_error = False
+
+    await inv._notify_status_change(None, observed_at=200.0)
+    await inv._notify_status_change(CCRateLimitError(), observed_at=100.0)
+
+    assert statuses == []
+    assert not inv._last_was_error
+
+
+@pytest.mark.asyncio
+async def test_generic_error_does_not_advance_status_watermark():
+    """Generic errors must not make an earlier deferred rejection look stale."""
+    statuses: list[str] = []
+
+    async def on_status(s: str):
+        statuses.append(s)
+
+    inv = CCInvoker(claude_path="claude", on_cc_status_change=on_status)
+
+    await inv._notify_status_change(CCProcessError("boom"), observed_at=200.0)
+    assert statuses == []
+    assert inv._last_was_error
+
+    await inv._notify_status_change(CCRateLimitError(), observed_at=100.0)
+    assert statuses == ["RATE_LIMITED"]
+
+
+@pytest.mark.asyncio
+async def test_run_streaming_recovery_uses_success_observation_time(monkeypatch):
+    """Recovery must carry the time success was read, not the notify time."""
+    _no_host_syscalls(monkeypatch)
+    clock = [100.0]
+    statuses: list[str] = []
+
+    async def on_status(s: str):
+        statuses.append(s)
+
+    inv = CCInvoker(claude_path="claude", on_cc_status_change=on_status)
+    inv._clock = lambda: clock[0]
+    inv._last_was_error = True
+    data = _make_stream_lines(
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}},
+        _result_event("done"),
+    )
+    proc = _streaming_proc(data)
+    proc.pid = 424299
+
+    async def cost_semantics(output, *args, **kwargs):
+        clock[0] = 150.0
+        await inv._notify_status_change(CCRateLimitError(), observed_at=125.0)
+        return output
+
+    inv._with_cost_semantics = cost_semantics
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await inv.run_streaming(CCInvocation(prompt="test"))
+
+    assert output.text == "done"
+    assert statuses == ["RATE_LIMITED"]
+
+
+@pytest.mark.asyncio
 async def test_deferred_rate_limit_after_eof_does_not_overwrite_newer_recovery(monkeypatch):
     """A rate_limit_event observed before a concurrent NORMAL must not flip it back."""
     _no_host_syscalls(monkeypatch)
