@@ -2875,6 +2875,11 @@ async def write_file_viewer_secrets_alert(actor: str, db=None) -> None:
                 created_at=_datetime.now(_UTC).isoformat(),
                 content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
                 skip_if_duplicate=True,
+                # Explicit, so the caller's session env cannot stamp a different
+                # origin: the dedup matches on origin_class, and a writer in a
+                # dispatched or shared-service session plus the server tick would
+                # otherwise open two alerts for one enable.
+                origin_class="first_party",
             )
 
         if db is not None:

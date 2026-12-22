@@ -795,6 +795,27 @@ _XATTR_ABSENT = frozenset(
 )
 
 
+def _strip_inherited_acl(fd: int) -> None:
+    """Remove an access ACL the new temp file INHERITED from its directory.
+
+    ``mkstemp`` creates the temp inside the target's directory, and a directory
+    with a default ACL hands it an access ACL at creation. When the original
+    file has none, keeping that inherited one would let the later ``fchmod``
+    turn the original's group bits into its MASK, so a user the default ACL
+    names could read credentials the original never showed them. "No ACL here"
+    (ENODATA) and "this filesystem has none" (ENOTSUP/EOPNOTSUPP) are fine; any
+    other failure refuses the write, fail-closed like the ACL copy.
+    """
+    try:
+        os.removexattr(fd, _ACL_XATTR)
+    except OSError as exc:
+        if exc.errno in _XATTR_ABSENT:
+            return
+        raise OSError(
+            exc.errno, "cannot remove an inherited ACL from the new copy; not written"
+        ) from exc
+
+
 def _copy_xattrs(source: Path, fd: int) -> None:
     """Copy *source*'s extended attributes, POSIX ACL included, onto *fd*.
 
@@ -805,7 +826,9 @@ def _copy_xattrs(source: Path, fd: int) -> None:
     copied raises, and the write is refused with the original untouched.
     Any other attribute the filesystem or this uid cannot carry (``security.*``
     without privilege, a filesystem without xattrs) is skipped: losing it
-    never grants access.
+    never grants access. When the original has NO access ACL, one the temp
+    inherited from a default ACL on the directory is removed
+    (:func:`_strip_inherited_acl`).
     """
     if not hasattr(os, "listxattr"):
         return  # no xattr support on this platform: nothing to carry
@@ -819,6 +842,7 @@ def _copy_xattrs(source: Path, fd: int) -> None:
                 os.getxattr(os.fspath(source), _ACL_XATTR)
             except OSError as probe:
                 if probe.errno in _XATTR_ABSENT:
+                    _strip_inherited_acl(fd)
                     return
                 raise OSError(
                     probe.errno, "cannot read the file's ACL to keep it; not written"
@@ -827,8 +851,11 @@ def _copy_xattrs(source: Path, fd: int) -> None:
                 exc.errno, "cannot list the file's attributes to keep its ACL; not written"
             ) from exc
         if exc.errno in _XATTR_UNSUPPORTED:
+            _strip_inherited_acl(fd)
             return
         raise
+    if _ACL_XATTR not in names:
+        _strip_inherited_acl(fd)
     for name in names:
         try:
             os.setxattr(fd, name, os.getxattr(os.fspath(source), name))

@@ -816,16 +816,17 @@ def test_registering_the_routes_sweeps_stale_temps_with_the_setting_off(root):
 
     assert lever.effective_mode() == "off"
     old = time.time() - 3600
-    stale = root / "secrets.env.abcd1234.tmp"
-    fresh = root / "secrets.env.efgh5678.tmp"
+    stale = root / "secrets.env.genesis-viewer.abcd1234.tmp"
+    fresh = root / "secrets.env.genesis-viewer.efgh5678.tmp"
     foreign = root / "secrets.env.backup.tmp"
-    for p in (stale, fresh, foreign):
+    untagged = root / "secrets.env.abcd1234.tmp"  # an mkstemp shape, but not our tag
+    for p in (stale, fresh, foreign, untagged):
         p.write_text("x")
-    for p in (stale, foreign):
+    for p in (stale, foreign, untagged):
         os.utime(p, (old, old))
     target = root / "elsewhere.txt"
     target.write_text("x")
-    link = root / "secrets.env.zzzz9999.tmp"
+    link = root / "secrets.env.genesis-viewer.zzzz9999.tmp"
     link.symlink_to(target)
     os.utime(link, (old, old), follow_symlinks=False)
 
@@ -833,7 +834,7 @@ def test_registering_the_routes_sweeps_stale_temps_with_the_setting_off(root):
     app.register_blueprint(blueprint)  # record_once fires here, as at server start
 
     assert not stale.exists()
-    assert fresh.exists() and foreign.exists()
+    assert fresh.exists() and foreign.exists() and untagged.exists()
     assert link.is_symlink() and target.exists()
     assert (root / "secrets.env").read_text() == _CONTENT
 
@@ -987,7 +988,7 @@ def test_the_startup_sweep_covers_a_symlinked_files_directory(tmp_path, monkeypa
     configured.symlink_to(real)
     monkeypatch.setattr("genesis.env.secrets_path", lambda: configured)
     old = time.time() - 3600
-    stale = real_dir / "secrets.env.abcd1234.tmp"
+    stale = real_dir / "secrets.env.genesis-viewer.abcd1234.tmp"
     stale.write_text("x")
     os.utime(stale, (old, old))
 
@@ -1043,3 +1044,111 @@ def test_a_missing_integrity_target_answers_422(client, root, monkeypatch):
     assert resp.status_code == 422
     assert "unavailable" in resp.get_json()["error"]
     assert (root / "secrets.env").read_text() == _CONTENT
+
+
+# ── One alert per enable, whatever the writer's session origin (LOW-1) ─
+
+
+@pytest.mark.asyncio
+async def test_a_writer_with_a_session_origin_and_the_tick_share_one_alert(db, root, monkeypatch):
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    # A supervised dispatched session stamps its own origin on what it writes.
+    monkeypatch.setenv("GENESIS_SESSION_ORIGIN", "owner")
+    await settings_mod.write_file_viewer_secrets_alert("user via test", db=db)
+    # The server tick runs with no session origin.
+    monkeypatch.delenv("GENESIS_SESSION_ORIGIN", raising=False)
+    await _check_file_viewer_secrets_exposure(db)
+    rows = await db.execute_fetchall(
+        "SELECT origin_class FROM observations "
+        "WHERE source='file_viewer_secrets_guard' AND resolved = 0"
+    )
+    assert [r["origin_class"] for r in rows] == ["first_party"]
+
+
+def test_the_alert_source_is_first_party():
+    from genesis.memory.provenance import ORIGIN_FIRST_PARTY, _origin_from_source
+
+    assert _origin_from_source("file_viewer_secrets_guard") == ORIGIN_FIRST_PARTY
+
+
+# ── An ACL inherited from the directory is removed (LOW-3) ──────────
+
+
+def _mock_source_xattrs(monkeypatch, names, removexattr):
+    monkeypatch.setattr(files_mod.os, "listxattr", lambda _p: list(names), raising=False)
+    monkeypatch.setattr(files_mod.os, "getxattr", lambda _p, _n: b"value", raising=False)
+    monkeypatch.setattr(files_mod.os, "setxattr", lambda _fd, _n, _v: None, raising=False)
+    monkeypatch.setattr(files_mod.os, "removexattr", removexattr, raising=False)
+
+
+def test_an_inherited_acl_is_removed_when_the_original_has_none(client, root, monkeypatch):
+    _set_lever(root, 'mode: "on"\n')
+    removed: list[str] = []
+    _mock_source_xattrs(monkeypatch, ["user.note"], lambda _fd, name: removed.append(name))
+    assert _write(client, root / "secrets.env").status_code == 200
+    assert removed == [files_mod._ACL_XATTR]
+
+
+def test_an_original_acl_is_kept_not_removed(client, root, monkeypatch):
+    _set_lever(root, 'mode: "on"\n')
+    removed: list[str] = []
+    _mock_source_xattrs(monkeypatch, [files_mod._ACL_XATTR], lambda _fd, name: removed.append(name))
+    assert _write(client, root / "secrets.env").status_code == 200
+    assert removed == []
+
+
+@pytest.mark.parametrize(
+    ("errno_name", "expect_ok"),
+    [("ENODATA", True), ("EOPNOTSUPP", True), ("EPERM", False), ("EIO", False)],
+)
+def test_a_failed_acl_removal_fails_closed(client, root, monkeypatch, errno_name, expect_ok):
+    import errno
+
+    _set_lever(root, 'mode: "on"\n')
+
+    def fail(_fd, _name):
+        raise OSError(getattr(errno, errno_name), "remove")
+
+    _mock_source_xattrs(monkeypatch, [], fail)
+    resp = _write(client, root / "secrets.env")
+    if expect_ok:
+        assert resp.status_code == 200
+    else:
+        assert resp.status_code == 500 and "ACL" in resp.get_json()["error"]
+        assert (root / "secrets.env").read_text() == _CONTENT
+        assert sorted(p.name for p in root.iterdir()) == ["secrets.env"]
+
+
+def test_a_real_default_acl_does_not_widen_the_written_file(client, root):
+    """End to end with real ACLs, where the tools and the filesystem allow it."""
+    import os
+    import pwd
+    import shutil
+    import subprocess
+
+    if shutil.which("setfacl") is None:
+        pytest.skip("setfacl is not installed")
+    other = next(
+        (u.pw_name for u in pwd.getpwall() if u.pw_uid not in (0, os.geteuid())), None
+    )
+    if other is None:
+        pytest.skip("no second user to name in an ACL")
+    probe = subprocess.run(
+        ["setfacl", "-d", "-m", f"u:{other}:r", str(root)], capture_output=True, check=False
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"ACLs unsupported here: {probe.stderr.decode(errors='replace').strip()}")
+    _set_lever(root, 'mode: "on"\n')
+    secrets = root / "secrets.env"
+    secrets.chmod(0o640)
+    assert _write(client, secrets).status_code == 200
+    try:
+        os.getxattr(secrets, files_mod._ACL_XATTR)
+        has_acl = True
+    except OSError:
+        has_acl = False
+    assert not has_acl, "the written file kept an ACL inherited from its directory"
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o640
