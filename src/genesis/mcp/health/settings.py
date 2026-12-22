@@ -2851,8 +2851,10 @@ async def write_file_viewer_secrets_alert(actor: str, db=None) -> None:
     Same channel as :func:`write_gate_disable_alert`: the server's
     critical-observations job pages it to Telegram. Its own source, so a
     gate re-enable never resolves it (and vice versa). Idempotent: deduped on
-    a fixed hash against any OPEN alert, so the writers and the periodic
-    effective-state check never stack rows. Pass *db* to reuse a connection.
+    a fixed hash and a fixed origin against any OPEN alert, so the writers and
+    the periodic effective-state check never stack rows, and while the lever
+    stays on the tick keeps that one row open (:func:`reconcile_file_viewer_secrets_alert`):
+    one page per on period, no reminders. Pass *db* to reuse a connection.
     """
     try:
         import uuid as _uuid
@@ -2914,6 +2916,16 @@ async def resolve_file_viewer_secrets_alert(actor: str, db=None) -> None:
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"file_viewer_secrets off (seen via {actor})",
             )
+            # A row an expiry sweep closed while the runtime was down, during
+            # which the lever was turned off: mark that on period ended, so the
+            # next one opens and pages a new row instead of reopening this one.
+            await _observations.end_ttl_expired(
+                conn,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                resolution_notes=f"file_viewer_secrets off (seen via {actor}, after TTL expiry)",
+            )
 
         if db is not None:
             await _resolve(db)
@@ -2932,8 +2944,17 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
 
     Called every awareness tick, so the alert does not depend on which path
     turned the lever on: the settings tool, the dashboard, the config editor,
-    a hand edit of the YAML or a session with a shell all end up here. On ->
-    raise (deduped against the open alert); off -> resolve. Never raises.
+    a hand edit of the YAML or a session with a shell all end up here.
+
+    It pages ONCE per on period and never re-pages while the lever stays on,
+    outages included: a setting the owner chose must not nag. On -> first
+    restart the open row's TTL (``infrastructure_alert`` expires after 3 days,
+    and an expired row would make the next tick open, and page, a fresh one).
+    With no open row, a newest row closed only by a TTL sweep (the server was
+    down past the TTL; the boot-time sweep closed it) is reopened with its
+    ``surfaced_at`` kept, so it does not page again. Only otherwise is one
+    raised. Off -> resolve with a note that never starts ``auto-expired``, so
+    the next on period pages once again. Never raises.
     """
     if db is None:
         return
@@ -2945,7 +2966,37 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
         logger.debug("file_viewer_secrets state unreadable this tick", exc_info=True)
         return
     if on:
-        await write_file_viewer_secrets_alert("its effective state", db=db)
+        try:
+            from genesis.db.crud import observations as _observations
+
+            refreshed = await _observations.refresh_open_expiry(
+                db,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+            )
+        except Exception:
+            logger.debug("file_viewer_secrets alert refresh failed", exc_info=True)
+            refreshed = 0
+        if not refreshed:
+            # No open row. If only a TTL sweep closed the last one (an outage
+            # longer than the TTL, swept at boot), the lever has been on all
+            # along: reopen that row, which keeps its surfaced_at and so does
+            # not page again. Otherwise this is a new on period: raise.
+            try:
+                from genesis.db.crud import observations as _observations
+
+                reopened = await _observations.reopen_ttl_expired(
+                    db,
+                    source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                    type="infrastructure_alert",
+                    content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                )
+            except Exception:
+                logger.debug("file_viewer_secrets alert reopen failed", exc_info=True)
+                reopened = 0
+            if not reopened:
+                await write_file_viewer_secrets_alert("its effective state", db=db)
     else:
         await resolve_file_viewer_secrets_alert("its effective state", db=db)
 

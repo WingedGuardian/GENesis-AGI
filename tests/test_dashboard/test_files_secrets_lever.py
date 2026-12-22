@@ -878,6 +878,52 @@ def test_the_config_editor_refuses_the_lever_config(client, tmp_path, monkeypatc
     assert ok.status_code == 200 and other.read_text() == "a: 2\n"
 
 
+def test_the_config_editor_refuses_the_lever_overlay_and_aliases(client, tmp_path, monkeypatch):
+    """The lever's overlay outranks its base, and a symlink is judged by its
+    target. Only the lever's overlay is refused: other read-only configs'
+    overlays stay editable, as before."""
+    from genesis.dashboard.routes import config as config_routes
+
+    cfg = tmp_path / "cfgdir"
+    cfg.mkdir()
+    base = cfg / "file_viewer_secrets.yaml"
+    base.write_text('mode: "off"\n')
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    overlay.write_text('mode: "off"\n')
+    (cfg / "harmless.yaml").symlink_to(overlay)
+    (cfg / "innocent.yaml").symlink_to(base)
+    routing_overlay = cfg / "model_routing.local.yaml"
+    routing_overlay.write_text("a: 1\n")
+    other_overlay = cfg / "other_setting.local.yaml"
+    other_overlay.write_text("a: 1\n")
+    monkeypatch.setattr(config_routes, "_CONFIG_DIR", cfg)
+
+    for name in ("file_viewer_secrets.local.yaml", "harmless.yaml", "innocent.yaml"):
+        resp = client.put(f"/api/genesis/config-files/{name}", json={"content": 'mode: "on"\n'})
+        assert resp.status_code == 404, name
+    assert overlay.read_text() == 'mode: "off"\n' and base.read_text() == 'mode: "off"\n'
+    # Positive controls: a read-only config's overlay and an ordinary overlay
+    # both stay editable.
+    for path in (routing_overlay, other_overlay):
+        ok = client.put(f"/api/genesis/config-files/{path.name}", json={"content": "a: 2\n"})
+        assert ok.status_code == 200, path.name
+        assert path.read_text() == "a: 2\n"
+
+
+def test_the_config_editor_refuses_autonomy_rules(client, tmp_path, monkeypatch):
+    """readonly=True in the settings registry, so the editor refuses it too."""
+    from genesis.dashboard.routes import config as config_routes
+
+    cfg = tmp_path / "cfgdir"
+    cfg.mkdir()
+    rules = cfg / "autonomy_rules.yaml"
+    rules.write_text("rules: []\n")
+    monkeypatch.setattr(config_routes, "_CONFIG_DIR", cfg)
+    resp = client.put("/api/genesis/config-files/autonomy_rules.yaml", json={"content": "rules: [x]\n"})
+    assert resp.status_code == 404
+    assert rules.read_text() == "rules: []\n"
+
+
 # ── Alert follows the EFFECTIVE state (review M1b) ──────────────────
 
 
@@ -1313,3 +1359,210 @@ def test_a_symlinked_configured_path_is_written_through(client, root, monkeypatc
     assert link.is_symlink() and link.resolve() == real.resolve()
     assert real.read_text() == "API_KEY=changed\n"
     assert sorted(p.name for p in (root / "conf").iterdir()) == ["secrets.env"]
+
+
+# ── One page per on period, no reminders (owner: settings do not nag) ─
+
+
+@pytest.mark.asyncio
+async def test_an_open_alert_past_its_ttl_is_kept_not_recreated(db, root):
+    """infrastructure_alert expires after 3 days. While the lever stays on, the
+    tick keeps the ONE row open, so the expiry sweep never closes it and no
+    second row (a second page) is ever opened."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+    from genesis.db.crud import observations
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    # Its TTL has run out (as it would 3 days after it was written) but the
+    # sweep has not yet run.
+    await db.execute(
+        "UPDATE observations SET expires_at = datetime('now', '-1 minute') WHERE id = ?",
+        (first["id"],),
+    )
+    await db.commit()
+    await _check_file_viewer_secrets_exposure(db)
+    await observations.resolve_expired(db)
+    await _check_file_viewer_secrets_exposure(db)
+
+    rows = await db.execute_fetchall(
+        "SELECT id, resolved FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert [(r["id"], r["resolved"]) for r in rows] == [(first["id"], 0)]
+
+
+@pytest.mark.asyncio
+async def test_off_resolves_and_a_new_on_period_pages_once(db, root):
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    _set_lever(root, 'mode: "off"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    assert await _open_lever_alerts(db) == []
+
+    _set_lever(root, 'mode: "on"\n')
+    for _ in range(3):
+        await _check_file_viewer_secrets_exposure(db)
+    assert len(await _open_lever_alerts(db)) == 1
+    total = await db.execute_fetchall(
+        "SELECT COUNT(*) AS n FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert total[0]["n"] == 2  # one per on period
+
+
+@pytest.mark.asyncio
+async def test_a_writer_during_an_on_period_opens_no_second_row(db, root, monkeypatch):
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    monkeypatch.setenv("GENESIS_SESSION_ORIGIN", "owner")
+    await settings_mod.write_file_viewer_secrets_alert("user via test", db=db)
+    monkeypatch.delenv("GENESIS_SESSION_ORIGIN", raising=False)
+    await _check_file_viewer_secrets_exposure(db)
+    total = await db.execute_fetchall(
+        "SELECT COUNT(*) AS n FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert total[0]["n"] == 1
+
+
+# ── Outages: a TTL-swept row is reopened, not re-paged ──────────────
+
+
+async def _boot_style_sweep(db) -> int:
+    """The startup sweep's exact statement (db/schema/_migrations.py)."""
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC).isoformat()
+    cursor = await db.execute(
+        "UPDATE observations SET resolved = 1, resolved_at = ?, "
+        "resolution_notes = 'auto-expired (TTL, migration sweep)' "
+        "WHERE resolved = 0 AND expires_at IS NOT NULL AND datetime(expires_at) < datetime(?)",
+        (now, now),
+    )
+    await db.commit()
+    return cursor.rowcount
+
+
+@pytest.mark.asyncio
+async def test_a_row_swept_during_an_outage_is_reopened_not_repaged(db, root):
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    # It paged; then the server was down past the TTL; the boot sweep closes it.
+    await db.execute(
+        "UPDATE observations SET surfaced_at = datetime('now'), "
+        "expires_at = datetime('now', '-1 hour') WHERE id = ?",
+        (first["id"],),
+    )
+    await db.commit()
+    assert await _boot_style_sweep(db) == 1
+    assert await _open_lever_alerts(db) == []
+
+    await _check_file_viewer_secrets_exposure(db)  # first tick after boot
+
+    rows = await db.execute_fetchall(
+        "SELECT id, resolved, surfaced_at, expires_at > datetime('now', '+2 days') AS fresh "
+        "FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert len(rows) == 1, "a second row was opened for the same on period"
+    (row,) = rows
+    assert row["id"] == first["id"] and row["resolved"] == 0
+    assert row["surfaced_at"] is not None and row["fresh"] == 1
+    unsurfaced = await db.execute_fetchall(
+        "SELECT id FROM observations WHERE source='file_viewer_secrets_guard' "
+        "AND surfaced_at IS NULL AND resolved = 0"
+    )
+    assert unsurfaced == []
+
+
+@pytest.mark.asyncio
+async def test_off_seen_after_an_outage_then_on_pages_one_new_row(db, root):
+    """The lever was turned off while the server was down past the TTL: the boot
+    sweep closed the row as auto-expired, and the off tick marks that on period
+    ended. A later on period (a hand edit) opens and pages a NEW row instead of
+    reopening the old, already-paged one."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    await db.execute(
+        "UPDATE observations SET surfaced_at = datetime('now'), "
+        "expires_at = datetime('now', '-1 hour') WHERE id = ?",
+        (first["id"],),
+    )
+    await db.commit()
+    assert await _boot_style_sweep(db) == 1
+
+    _set_lever(root, 'mode: "off"\n')  # turned off during the outage
+    await _check_file_viewer_secrets_exposure(db)
+    _set_lever(root, 'mode: "on"\n')  # turned on again later, by hand
+    await _check_file_viewer_secrets_exposure(db)
+
+    unsurfaced = await db.execute_fetchall(
+        "SELECT id FROM observations WHERE source='file_viewer_secrets_guard' "
+        "AND surfaced_at IS NULL AND resolved = 0"
+    )
+    assert len(unsurfaced) == 1 and unsurfaced[0]["id"] != first["id"]
+
+
+@pytest.mark.asyncio
+async def test_off_then_on_opens_exactly_one_new_row(db, root):
+    """A row closed by the setting turning OFF is never reopened: the next on
+    period is a new one, and pages once."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    await db.execute("UPDATE observations SET surfaced_at = datetime('now') WHERE id = ?", (first["id"],))
+    await db.commit()
+    _set_lever(root, 'mode: "off"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    notes = await db.execute_fetchall(
+        "SELECT resolution_notes FROM observations WHERE id = ?", (first["id"],)
+    )
+    assert not notes[0]["resolution_notes"].startswith("auto-expired")
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    await _check_file_viewer_secrets_exposure(db)
+    rows = await db.execute_fetchall(
+        "SELECT id, resolved, surfaced_at FROM observations "
+        "WHERE source='file_viewer_secrets_guard' ORDER BY created_at"
+    )
+    assert len(rows) == 2
+    assert (rows[0]["id"], rows[0]["resolved"]) == (first["id"], 1)
+    assert rows[1]["resolved"] == 0 and rows[1]["surfaced_at"] is None  # pages once
+
+
+@pytest.mark.asyncio
+async def test_reopen_ttl_expired_reopens_only_a_ttl_closed_newest_row(db):
+    from genesis.db.crud import observations
+
+    async def add(row_id, created, resolved, notes):
+        await db.execute(
+            "INSERT INTO observations (id, source, type, content, priority, created_at, "
+            "content_hash, resolved, resolved_at, resolution_notes, surfaced_at) "
+            "VALUES (?, 's', 'infrastructure_alert', 'c', 'critical', ?, 'h', ?, ?, ?, ?)",
+            (row_id, created, resolved, created if resolved else None, notes, created),
+        )
+        await db.commit()
+
+    kw = {"source": "s", "type": "infrastructure_alert", "content_hash": "h"}
+    assert await observations.reopen_ttl_expired(db, **kw) == 0  # no row
+    await add("a", "2026-01-01T00:00:00+00:00", 1, "auto-expired (TTL)")
+    await add("b", "2026-01-02T00:00:00+00:00", 1, "turned off")
+    assert await observations.reopen_ttl_expired(db, **kw) == 0  # newest closed by "off"
+    await add("c", "2026-01-03T00:00:00+00:00", 1, "auto-expired (TTL, migration sweep)")
+    assert await observations.reopen_ttl_expired(db, **kw) == 1
+    row = dict((await db.execute_fetchall("SELECT * FROM observations WHERE id='c'"))[0])
+    assert row["resolved"] == 0 and row["resolved_at"] is None and row["resolution_notes"] is None
+    assert row["surfaced_at"] == "2026-01-03T00:00:00+00:00" and row["expires_at"]
+    assert await observations.reopen_ttl_expired(db, **kw) == 0  # newest is open now

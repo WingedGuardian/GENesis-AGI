@@ -1555,6 +1555,97 @@ async def refresh_open_expiry(
     return cursor.rowcount
 
 
+_TTL_EXPIRED_PREFIX = "auto-expired"
+
+
+async def reopen_ttl_expired(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    content_hash: str,
+) -> int:
+    """Reopen the newest row for this exact state if only its TTL closed it.
+
+    For a writer that keeps one row per condition and has just re-confirmed
+    the condition with no row open (:func:`refresh_open_expiry` changed
+    nothing). If the newest row of ``source`` + ``type`` + ``content_hash`` is
+    resolved and its ``resolution_notes`` start with ``auto-expired`` — the
+    daily :func:`resolve_expired` job or the boot-time migration sweep closed
+    it, typically after an outage longer than the TTL — the condition never
+    actually ended, so that row is reopened: ``resolved`` 0, resolution
+    cleared, ``expires_at`` one TTL from now (NULL for a type without one).
+    ``surfaced_at`` and ``surfaced_count`` are untouched, so a row that already
+    paged does not page again. A newest row closed for any other reason (the
+    condition cleared), or no row at all, is left alone: the caller creates a
+    new row. Returns the number of rows reopened (0 or 1).
+    """
+    ttl = _compute_ttl(type)
+    expires_at = (datetime.now(UTC) + ttl).isoformat() if ttl else None
+    cursor = await db.execute(
+        "UPDATE observations SET resolved = 0, resolved_at = NULL, "
+        "resolution_notes = NULL, expires_at = ? "
+        "WHERE id = (SELECT id FROM observations "
+        "            WHERE source = ? AND type = ? AND content_hash = ? "
+        "            ORDER BY created_at DESC, rowid DESC LIMIT 1) "
+        "AND resolved = 1 AND substr(resolution_notes, 1, ?) = ?",
+        (
+            expires_at,
+            source,
+            type,
+            content_hash,
+            len(_TTL_EXPIRED_PREFIX),
+            _TTL_EXPIRED_PREFIX,
+        ),
+    )
+    await db.commit()
+    if cursor.rowcount:
+        logger.info(
+            "Reopened a TTL-closed observation (source=%s type=%s): its condition never ended",
+            source,
+            type,
+        )
+    return cursor.rowcount
+
+
+async def end_ttl_expired(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    content_hash: str,
+    resolution_notes: str,
+) -> int:
+    """Record that a TTL-closed state really ended, so it is never reopened.
+
+    The companion of :func:`reopen_ttl_expired`, for the caller that has just
+    seen the condition clear with no row open: when the newest row of
+    ``source`` + ``type`` + ``content_hash`` was closed only by its TTL (an
+    expiry sweep, typically while the runtime was down), its
+    ``resolution_notes`` are rewritten to *resolution_notes*. Without this, a
+    condition that cleared and later returned would reopen that old,
+    already-surfaced row and never page. Returns the number of rows changed
+    (0 or 1).
+    """
+    cursor = await db.execute(
+        "UPDATE observations SET resolution_notes = ? "
+        "WHERE id = (SELECT id FROM observations "
+        "            WHERE source = ? AND type = ? AND content_hash = ? "
+        "            ORDER BY created_at DESC, rowid DESC LIMIT 1) "
+        "AND resolved = 1 AND substr(resolution_notes, 1, ?) = ?",
+        (
+            resolution_notes,
+            source,
+            type,
+            content_hash,
+            len(_TTL_EXPIRED_PREFIX),
+            _TTL_EXPIRED_PREFIX,
+        ),
+    )
+    await db.commit()
+    return cursor.rowcount
+
+
 async def open_surfaced_ids(
     db: aiosqlite.Connection,
     *,

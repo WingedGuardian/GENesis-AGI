@@ -1,14 +1,17 @@
 - **The file viewer's `secrets.env` setting is hardened, and file-viewer writes
   handle bad text cleanly.** An edit that would leave `secrets.env` empty or with no
   `KEY=value` line is refused (HTTP 422) and the file is left untouched. While
-  `file_viewer_secrets` is on, the owner has one open critical alert: the server
-  checks the setting's effective state every few minutes, so the alert follows a
-  change made by any route, including a direct edit of the YAML, and resolves once
-  it is off again. Turning it on is also refused for an unsupervised background
+  `file_viewer_secrets` is on, the owner has one open critical alert, paged once per
+  on period with no reminders while it stays on, server outages included: the server checks the setting's
+  effective state every few minutes and keeps that one alert open, so the alert
+  follows a change made by any route, including a direct edit of the YAML, and
+  resolves once it is off again. Turning it on is also refused for an unsupervised background
   session and, on the dashboard, for any caller without a signed-in session; that
   refusal is best-effort (a session that can edit files can still change the YAML),
   and the effective-state alert is the backstop. Turning it off is always allowed.
-  The dashboard's config editor no longer edits `file_viewer_secrets.yaml`. Saving the file
+  The dashboard's config editor no longer edits `file_viewer_secrets.yaml`, its
+  `.local.yaml` overlay or a symlink to either, and now also refuses
+  `autonomy_rules.yaml`, which the settings registry already marks read-only. Saving the file
   keeps its extended attributes and POSIX ACL, and refuses the save rather than
   drop an ACL it cannot copy. It also refuses to replace a read-only `secrets.env`
   (HTTP 403, and the viewer shows it as not writable) or one with another hard
