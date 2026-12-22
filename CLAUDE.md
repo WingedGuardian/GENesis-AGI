@@ -130,16 +130,22 @@ systemctl --user status genesis-server            # Verify server running
 
 ## Code Intelligence
 
-Pick the tool by the question (full matrix + freshness model:
-`.claude/docs/code-intelligence.md`): **Grep/Glob/Read** for text/configs;
-**Serena** (Python LSP) for symbols/references/rename — **always live**, the
-default for "who calls X / what breaks if I change Z"; **codebase-memory-mcp**
-for architecture/graph; **GitNexus** for deep blast-radius/flows/coupling —
-**snapshot-based**. From the main checkout, refresh with
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when freshness matters.
-Linked worktrees are deliberately not indexed; use Serena for live branch truth.
-GitNexus also drifts after pulling merged PRs. Prefer these over manual reads for dependency
-questions; none is a mandatory pre-edit gate.
+For a code question, use one relevant lookup early. If deferred, use
+`ToolSearch` with `select:` and the exact name, then call the tool.
+
+- Orient with `mcp__ripwire__explore` in the smallest relevant directory.
+  Verify partial results against source. For a changed tree
+  check `mcp__ripwire__situational_awareness` for affected tests.
+- Find Python callers with `mcp__serena__find_referencing_symbols` using the
+  definition file and name. Confirm the server is attached to the target checkout.
+- Trace graph edges with `mcp__codebase-memory-mcp__trace_path` or use
+  `mcp__gitnexus__impact` for upstream impact. Both use snapshots of main.
+
+Keep normal permissions. If a provider is absent, slow, stale or serving
+another tree, fall back immediately to local search. Follow import aliases and
+dynamic test loading. Use text search directly for literals, config and docs.
+No lookup gates an edit. Never index linked worktrees.
+See `.claude/docs/code-intelligence.md` for freshness checks and the pilot.
 
 ## Skill Library
 
@@ -170,11 +176,15 @@ components — invoke the `genesis-development` skill via the Skill tool
 immediately. Do NOT load it for Genesis-as-tool work (using
 Genesis to research, summarize, write content, or do non-Genesis tasks).
 
-A foreground development session whose type the owner has not stated is a
-**spec session**: load `spec-session` and write no code unless the change is on
-the spec skill's skip list; otherwise the build happens in a
-build session once a spec and an approved plan exist. The owner names the other
-three (build, closing, validating) when opening the session, or hands over a
+A foreground development session whose type the owner has not stated **asks
+the owner which type it is**, recommending one, in its first reply, and works
+as a multi-purpose session until the owner answers, loading the type skill for
+the work in hand, whose rules apply (owner rulings, 2026-12-21). The types are spec, build
+or rebuilder, closing or reviewer, validating, and multi-purpose. A spec session
+loads `spec-session` and must write no code unless the change is on the spec skill's skip
+list; otherwise the build happens in a build session once a spec and an
+approved plan exist. The owner names the type when opening the session, or
+hands over a
 handoff file whose `For:` line names the type, or a spec whose status is
 `approved`. A dispatched session takes its type from its dispatcher's prompt; a
 subagent and a channel conversation have none.
@@ -467,9 +477,9 @@ not its entry point. Resolve unknown caller context before starting the review.
 ## Reference Capture
 
 Credentials, URLs, IPs, and identifiers shared in conversation are
-auto-stored via `reference_store`. Retrieve with `reference_lookup`: a
-credential reference's value is held out of that reference's own search
-entries, which show a placeholder for it. Human view: the dashboard
+auto-stored via `reference_store`. The credential's own search entries carry
+placeholders for the held value and description. Authorized `reference_lookup`
+restores both and writes a credential access audit row. Human view: the dashboard
 **References** tab (browse/search/reveal/delete, live against the store).
 
 **Real-time capture is your responsibility.** When you create an account,
@@ -622,14 +632,19 @@ gate works, its exemption categories, and the unit rules for size bounds:
   only the owner's `# floor-accept` clears it. When Codex is out, a user-approved `# substitute-review` lets another
   reviewer's review at the exact head stand in for Codex (any GitHub App reviewer,
   such as Devin or CodeRabbit, except a bot the PR's own workflow drives and CodeQL)
-  — ask the user in conversation each time; the sigil records the yes.
+  — ask the user in conversation each time; the sigil records the yes. A CLI
+  reviewer (a model run outside GitHub) stands in for Codex only through
+  `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
+  at the exact head whose name the gate prints (refused with no owner present).
+  That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the
   user's `# floor-accept=<id>`; `# review-override` does not cover it. Findings on files
   outside the PR diff do not score; under the shipped `doc_findings: skip`,
   documentation findings do not score either. `codex-at-head: ok` is not "review is clear": read the
   `inline-findings` row, not just the Codex row.
-  **A review also comes before the PR.** `gh pr create` on the public repo is refused
+  **A review also comes before the PR.** `gh pr create` on the public repo, or on a repo proven not
+  Genesis's (a profile or scratch repo; its private fork and companion repos are exempt), is refused
   until a reviewer agent or `/code-review` of the branch has finished in this session;
   `# pr-review-waived` records the user's yes given in chat (build-session). Codex CLI
   sessions and normal dispatched sessions do not run this hook.
@@ -882,8 +897,18 @@ gate works, its exemption categories, and the unit rules for size bounds:
   **Actionable work is PUBLIC BY DEFAULT**, including install-local compatibility,
   operations, security-related code and compliance/guard gaps. Route by the harm
   of publishing the useful task, not by its owner or subsystem label. File a GitHub
-  issue whenever a useful description can be written safely. Filing needs no
-  per-instance approval within the session's authorized scope.
+  issue whenever a useful description can be written safely and the finding meets
+  the filing bar. Filing needs no per-instance approval within the session's
+  authorized scope.
+
+  **The filing bar (agent-found work).** An agent session files an issue only when
+  the finding cites something that happened in real operation (a live run, a real
+  session, a CI run, a query on a real install), or shows how normal use reaches
+  the trigger, or the owner asked for it. A finding that meets none of these is
+  recorded as a tabled item with a `dedup_key`, not an issue, and is promoted to an
+  issue when it is later seen in real operation. The bar does not apply to issues
+  the owner files or to security holes an attacker can reach. It never weakens FIX
+  NOW: it governs only what is filed for later.
 
   **Scrub the title, body and comments before publishing:** personal identifiers,
   private configuration, user-specific sensitive or reputationally damaging details
@@ -898,7 +923,9 @@ gate works, its exemption categories, and the unit rules for size bounds:
   avoid it. If it cannot be decided from the evidence, ask that concrete question.
   A genuinely private task goes through `follow_up_create`; plain text or a run log
   is not a task receipt. Nonactionable ideas consciously not pursued may be tabled
-  (`work_state="deferred_cold"`), but this is no exemption for unfinished real work.
+  (`work_state="deferred_cold"`), but this is no exemption for unfinished real work,
+  except a finding below the filing bar, which is tabled until it is seen in real
+  operation.
 
   Persist the measurement, route each actionable concern, verify its task readback,
   then claim it handled. Reuse a matching issue rather than duplicating it. If a
@@ -948,13 +975,16 @@ gate works, its exemption categories, and the unit rules for size bounds:
 - **NEVER hide broken things — FIX THEM.** Fix the root cause, not the
   symptom. This is a thinking rule, not just a code rule.
 - **Bugs you see get fixed or tracked — never ignored.** Fix now by default; a
-  deferred bug follows the routing above — a Genesis-repo bug becomes an ISSUE, a
-  someday/not-pursuing one becomes `tabled` — never a silent drop.
-- **Found a Genesis bug or defect? Track it on the repo's issue tracker — in
-  addition to fixing it, never instead.** Foreground: offer to file it (a
-  courtesy, not an approval gate). Background/dispatched: never post; record it
-  per your profile and state it in your returned output so the foreground files
-  it (`.claude/docs/mcp-tools-guide.md`, "Dispatched / background sessions").
+  deferred bug follows the routing above — a Genesis-repo bug that meets the filing
+  bar becomes an ISSUE, one below the bar or a someday/not-pursuing one becomes
+  `tabled` — never a silent drop.
+- **Found a Genesis bug or defect that meets the filing bar? Track it on the
+  repo's issue tracker — in addition to fixing it, never instead. One below the
+  bar is recorded as a tabled item: the filing hook refuses it as an issue and says
+  how.** Foreground: offer to file it (a courtesy, not an approval gate).
+  Background/dispatched: never post; record it per your profile and state it in
+  your returned output so the foreground files it, or tables it when it is below
+  the bar (`.claude/docs/mcp-tools-guide.md`, "Dispatched / background sessions").
   The privacy scrub and the disclosure-harm limit in "Where deferred work
   goes" (keep an item private only when its useful description necessarily
   reveals protected information or enables exploitation) apply.

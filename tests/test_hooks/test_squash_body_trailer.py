@@ -256,7 +256,7 @@ def _scheduled_marker(head=HEAD):
         f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in ("code-review", "leaks")
     )
     return json.dumps(
-        {"login": "owner", "author_association": "OWNER", "body": "Review done.\n" + markers}
+        {"login": "owner", "author_association": "OWNER", "body": "Review done.\nVERDICT: PASS\n" + markers}
     )
 
 
@@ -609,7 +609,7 @@ def test_an_allowed_merge_leaves_its_receipt_in_the_body_file(monkeypatch, capsy
     assert receipt == {
         "Gate-verdict": "PASSED",
         # pin-receipts and rework are out of scope for this PR (n/a), not ok.
-        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a",
+        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
         "Gate-sigils": "none",
         "Gate-session": "abcdef12",
         "Gate-install": "1234abcd",
@@ -832,6 +832,32 @@ def test_a_case_or_spacing_variant_of_a_receipt_key_is_refused(line):
         gh_merge.compose_squash_body(BODY + "\n" + line, HEAD, [])
 
 
+def test_the_cli_stand_in_evidence_key_round_trips():
+    """#5028: the CLI stand-in's file hash rides its own key, in the closed grammar,
+    so the strip and the retry match accept it and a free-text value never lands."""
+    receipt = gh_merge.compose_receipt(
+        {
+            "Gate-verdict": "OVERRIDDEN",
+            "Gate-stand-in": "cli-kimi-k3@" + HEAD[:12],
+            "Gate-stand-in-evidence": "sha256:0123456789ab",
+        }
+    )
+    assert "Gate-stand-in-evidence: sha256:0123456789ab" in receipt.splitlines()
+    assert "Gate-incomplete" not in receipt
+    text = gh_merge.with_receipt(EXPECTED, receipt)
+    assert gh_merge.strip_receipt(text) == EXPECTED
+    assert gh_merge.matches_with_receipt(text, EXPECTED)
+    bad = gh_merge.compose_receipt({"Gate-stand-in-evidence": "sha256:/home/x"})
+    assert bad == "Gate-incomplete: Gate-stand-in-evidence"
+
+
+def test_a_pr_body_line_starting_with_the_evidence_key_is_refused():
+    line = "Gate-stand-in-evidence: sha256:0123456789ab"
+    assert gh_merge.reserved_trailer_key(BODY + "\n" + line) == "Gate-stand-in-evidence"
+    with pytest.raises(ValueError, match="trailer key only the gate writes"):
+        gh_merge.compose_squash_body(BODY + "\n" + line, HEAD, [])
+
+
 # ── round-1 review fixes (#5027) ────────────────────────────────────────────
 
 
@@ -950,6 +976,7 @@ def test_the_arm_writes_the_ci_row_it_decided(
         ("review-override", {"review-body"}),
         ("scheduled-review-override", {"scheduled-claude"}),
         ("rework-override", {"rework"}),
+        ("delivery-override", {"delivery"}),
     ],
 )
 def test_a_sigil_that_skips_a_gate_reads_unverified_and_overridden(
@@ -1179,6 +1206,7 @@ _GATE_ROW = {
     "_check_inline_review_findings": "inline-findings",
     "_check_scheduled_claude_reviewed_head": "scheduled-claude",
     "_check_rework": "rework",
+    "_check_delivery_read": "delivery",
 }
 _ADVISORY = {"_check_e2e_plan"}
 

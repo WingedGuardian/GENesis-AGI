@@ -148,7 +148,7 @@ def _scheduled_marker(
     ``login == <repo owner>`` OR ``author_association == "OWNER"``. The repo owner here is
     ``owner`` (``REPO = "owner/repo"``), so the default satisfies BOTH arms."""
     markers = "\n".join(f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in kinds)
-    body = "Scheduled review complete.\n" + markers
+    body = "Scheduled review complete.\nVERDICT: PASS\n" + markers
     return json.dumps({"login": login, "author_association": author_association, "body": body})
 
 
@@ -1582,12 +1582,11 @@ def test_the_no_change_note_is_wired_and_never_moves_the_verdict(
     assert rc == 0, out
 
 
-@pytest.mark.parametrize("row_behaviour", ["advisory", "ok", "raises"])
-def test_the_delivery_row_is_advisory_and_never_moves_the_verdict(
-    monkeypatch, capsys, row_behaviour
-):
-    """Whatever the delivery row says, or if its read raises, the verdict and the
-    merge-with line are the ones a report without the row prints (spec acceptance 3)."""
+@pytest.mark.parametrize("row_behaviour", ["partial", "ok", "raises"])
+def test_the_delivery_row_blocks_unless_ok(monkeypatch, capsys, row_behaviour):
+    """#5029: the delivery row is BLOCKING. A settled read leaves the verdict and the
+    merge-with line as a report with a passing row prints them; anything else, a read
+    that raises included, is a failure that names the owner's decision in words."""
     _report_env(monkeypatch, scheduled=_scheduled_marker(HEAD))
     rc_pinned = _mod.check_pr_report("100", repo=REPO)
     pinned = capsys.readouterr().out
@@ -1597,18 +1596,28 @@ def test_the_delivery_row_is_advisory_and_never_moves_the_verdict(
     def fake_text(pr_num, repo, head):
         if row_behaviour == "raises":
             raise RuntimeError("boom")
-        return "ok (DELIVERS at head)" if row_behaviour == "ok" else "advisory — PARTIAL at head"
+        return ("DELIVERS at head", True) if row_behaviour == "ok" else ("PARTIAL at head", False)
 
     monkeypatch.setattr(_mod, "_delivery_row_text", fake_text)
     rc = _mod.check_pr_report("100", repo=REPO)
     out = capsys.readouterr().out
     row = next(ln for ln in out.splitlines() if ln.startswith("delivery"))
-    shown = {"raises": "could not check", "ok": "ok (DELIVERS", "advisory": "advisory — PARTIAL"}
+    shown = {
+        "raises": "BLOCK — could not check",
+        "ok": "ok (DELIVERS",
+        "partial": "BLOCK — PARTIAL",
+    }
     assert shown[row_behaviour] in row
-    assert rc == rc_pinned == 0, out
-    merge_with = [ln for ln in out.splitlines() if ln.startswith("merge-with")]
-    assert merge_with, out  # else the comparison below compares nothing
-    assert merge_with == [ln for ln in pinned.splitlines() if ln.startswith("merge-with")]
+    assert rc_pinned == 0, pinned
+    if row_behaviour == "ok":
+        assert rc == 0, out
+        merge_with = [ln for ln in out.splitlines() if ln.startswith("merge-with")]
+        assert merge_with, out  # else the comparison below compares nothing
+        assert merge_with == [ln for ln in pinned.splitlines() if ln.startswith("merge-with")]
+    else:
+        assert rc != 0, out
+        assert "get the owner's delivery-read waiver" in out, out
+        assert "# delivery-override" not in out, out  # the decision in words, never the sigil
 
 
 def test_check_pr_report_scheduled_absent_fails_verdict(monkeypatch, capsys):
@@ -1878,6 +1887,7 @@ _OWNER_ONLY = (
     "# scheduled-review-override",
     "# substitute-review",
     "# rework-override",
+    "# delivery-override",
     "# floor-accept=4242",
 )
 
@@ -1976,7 +1986,7 @@ def test_without_the_sigil_a_substitute_review_changes_nothing(monkeypatch, caps
     rc = _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
     captured = capsys.readouterr()
     assert rc == 2, "a Devin review at head satisfied freshness with no sigil and no ask"
-    assert "substitute-review" in captured.err  # the block names the route
+    assert "substitute-review approval" in captured.err  # the block names the route
 
 
 def test_stale_review_override_wins_over_substitute(monkeypatch, capsys):

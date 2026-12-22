@@ -20,6 +20,7 @@ from genesis.memory.corrective import (
     _retrieval_to_dict,
     maybe_correct_recall,
 )
+from genesis.memory.query_embedding import _decision as authorized_decision
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -53,6 +54,17 @@ def _patch_emit():
     """Stub the j9 calibration emit so tests don't depend on its addition."""
     with patch.object(corrective, "_log", new=AsyncMock(return_value=None)):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _authorized_query(monkeypatch):
+    """These tests grade and correct; the credential decision that may skip
+    both is covered against a real snapshot in test_query_embedding.py."""
+
+    async def allow(query, _db, prepared):
+        return prepared or authorized_decision(query, query)
+
+    monkeypatch.setattr(corrective, "resolve_recall_query", allow)
 
 
 @pytest.fixture

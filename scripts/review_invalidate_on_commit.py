@@ -77,6 +77,7 @@ try:
         _effective_diff_cwd,
         _resolve_against,
         _seg_dash_C,
+        _seg_dash_C_values,
     )
     from shell_parse import split_segments  # noqa: E402
 
@@ -158,7 +159,10 @@ def _effective_clear_cwd(command: str, payload: dict, segs: list):
             return _CWD_UNKNOWN
 
     # `git -C <dir>` redirects git WITHOUT moving the shell, so the post cwd
-    # (`base`) is not the commit's dir — resolve the -C target against it.
+    # (`base`) is not the commit's dir — resolve the -C target against it. More
+    # than one `-C` (git applies them in turn, #5830) is unknown: over-clear.
+    if len(_seg_dash_C_values(getattr(commit_seg, "argv", None))) > 1:
+        return _CWD_UNKNOWN
     dash_c = _seg_dash_C(getattr(commit_seg, "argv", None))
     if dash_c is not None:
         return _resolve_against(base, dash_c)

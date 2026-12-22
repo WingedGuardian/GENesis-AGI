@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import sqlite3
 from pathlib import Path
+
+import pytest
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
 _ctx_spec = importlib.util.spec_from_file_location(
@@ -48,14 +51,15 @@ def _seed_charter(
     mission: str | None = None,
     compaction_count: int = 2,
     origin: str = "The origin prompt.",
+    pointers: list[str] | None = None,
 ) -> None:
     conn = sqlite3.connect(db_file)
     conn.execute(
         "INSERT INTO session_charters (session_id, transcript_path, origin_prompt,"
         " origin_ts, mission, pointers, compaction_count, created_at)"
-        " VALUES (?, '/tmp/t.jsonl', ?, '2026-06-30T15:21:06.000Z', ?, '[]', ?,"
+        " VALUES (?, '/tmp/t.jsonl', ?, '2026-06-30T15:21:06.000Z', ?, ?, ?,"
         " '2026-07-13T02:00:00+00:00')",
-        (SID, origin, mission, compaction_count),
+        (SID, origin, mission, json.dumps(pointers or []), compaction_count),
     )
     conn.commit()
     conn.close()
@@ -337,3 +341,285 @@ def test_hook_dedup_formula_matches_package_formula():
 
     ledger_id = "a" * 32
     assert _ctx._escalation_dedup_key(ledger_id) == escalation_dedup_key(ledger_id)
+
+
+# ── session-type pointer after a compaction or resume (#5635) ───────────
+
+
+@pytest.fixture(autouse=True)
+def _no_builder_key(monkeypatch):
+    """The line reads GENESIS_BUILDER_KEY. A test run inside a board builder slot
+    inherits it, which would turn every untyped expectation into "build"; each
+    builder case sets it explicitly instead."""
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+
+
+_TYPE_CASES = [
+    ("Spec: shape the thing", "spec", "spec-session"),
+    ("Build: PR 0 for #5635", "build", "build-session"),
+    ("Closing: drive the queue", "closing", "closing-session"),
+    ("Validating: post-merge E2E", "validating", "validating-merges"),
+    # The router's other names for two types (owner, 2026-12-21).
+    ("Rebuilder: rework of a sent-back PR", "build", "build-session"),
+    ("Reviewer: drive the queue", "closing", "closing-session"),
+    ("Revival: a sent-back PR", "build", "build-session"),
+]
+
+
+def _type_lines(block: str) -> list[str]:
+    return [ln for ln in block.splitlines() if ln.startswith("_Session type:")]
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize(("mission", "type_word", "skill"), _TYPE_CASES)
+def test_a_typed_mission_names_its_type_and_both_skills(
+    tmp_path, mission, type_word, skill, source
+):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission)
+    block = _ctx._charter_emission_block(SID, source, db_path=db)
+    (line,) = _type_lines(block)
+    assert line.startswith(f"_Session type: {type_word}.")
+    assert "`genesis-development`" in line and f"`{skill}`" in line
+    assert "Skill tool" in line
+    # The line rides the header: it is the first thing after the heading.
+    assert block.splitlines()[:3] == ["## Session Charter (persists across compaction)", "", line]
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize(
+    ("mission", "names_revive_pr"),
+    [
+        ("Rebuilder: rework of a sent-back PR", True),
+        ("Revival: a sent-back PR", True),
+        ("rebuilder: lower-case", True),
+        ("Build: PR 0 for #5635", False),
+        ("Reviewer: drive the queue", False),
+        ("Spec: shape the thing", False),
+        ("Multi-purpose: whatever the owner asks", False),
+        ("Closing: drive the queue", False),
+        ("Validating: post-merge E2E", False),
+        ("", False),
+    ],
+)
+def test_only_a_rebuilder_is_told_to_reload_revive_pr(tmp_path, mission, names_revive_pr, source):
+    """The router has a rebuilder load `revive-pr` as well as `build-session`.
+    The alias still reads as build, so the line keeps the build type and adds the
+    one skill; a plain build session is not sent to the revival skill."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission or None)
+    (line,) = _type_lines(_ctx._charter_emission_block(SID, source, db_path=db))
+    assert ("`revive-pr`" in line) == names_revive_pr
+    if names_revive_pr:
+        assert line.startswith("_Session type: build.") and "`build-session`" in line
+
+
+def test_a_builder_slot_is_not_told_to_reload_revive_pr(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "board-key-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None)
+    (line,) = _type_lines(_block(db))
+    assert line.startswith("_Session type: build.") and "`revive-pr`" not in line
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize(
+    "mission",
+    [
+        "Multi-purpose: whatever the owner asks",
+        "Multipurpose: same",
+        # The router's form while the owner's type answer is pending.
+        "Multi-purpose: (type pending) fix the seam",
+    ],
+)
+def test_a_multi_purpose_session_names_the_core_and_the_skill_for_the_work(
+    tmp_path, source, mission, monkeypatch
+):
+    """A multi-purpose session has no type skill of its own, so the line names the
+    core and the skill for the work in hand. An explicit type word outranks a
+    board builder slot's key, as it does for every type. After a compaction the
+    wording is the unconditional one, as for the other types."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "slot-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission)
+    (line,) = _type_lines(_ctx._charter_emission_block(SID, source, db_path=db))
+    assert line.startswith("_Session type: multi-purpose.")
+    assert "`genesis-development`" in line and "the type skill for the work in hand" in line
+    assert "build-session" not in line
+    assert ("Compaction cut long skills short" in line) == (source == "compact")
+    assert ("Unless" in line) == (source == "resume")
+
+
+def test_compact_and_resume_word_the_reload_differently(tmp_path):
+    """After a compaction the long skills ARE cut short (CC re-attaches a head);
+    after a resume they may be whole, so that line is conditional."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build: x")
+    (compact,) = _type_lines(_ctx._charter_emission_block(SID, "compact", db_path=db))
+    (resume,) = _type_lines(_ctx._charter_emission_block(SID, "resume", db_path=db))
+    assert "Compaction cut long skills short" in compact
+    assert compact.split(". ", 1)[1].startswith("Compaction") and "Unless" in resume
+
+
+@pytest.mark.parametrize(
+    ("mission", "expected"),
+    [
+        ("build: lower-case", "build"),
+        ("  Spec: leading space", "spec"),
+        ("Closing:no-space", "closing"),
+        ("VALIDATING: upper", "validating"),
+        ("Build the seam lookup", None),
+        ("Build #4133 (ledger)", None),
+        ("SPEC ONLY (no execution)", None),
+        ("**Build:** bold", None),
+        ("Closing session for the queue", None),
+        ("Builder: not a type", None),
+        ("", None),
+    ],
+)
+def test_the_type_is_the_colon_prefixed_first_word_only(tmp_path, mission, expected):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=mission or None)
+    (line,) = _type_lines(_block(db))
+    if expected is None:
+        assert line.startswith("_Session type: not recorded.")
+    else:
+        assert line.startswith(f"_Session type: {expected}.")
+
+
+def test_an_untyped_line_is_conditional_on_developing_genesis(tmp_path):
+    """Research and inbox sessions hold charters too; the untyped line must not
+    tell them to load the development skill unconditionally."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Inbox triage for the week")
+    (line,) = _type_lines(_block(db))
+    assert "If this session develops Genesis" in line
+    assert "`genesis-development`" in line and "`Build:`" in line
+
+
+def test_a_builder_slot_with_no_type_word_reads_as_build(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "board-key-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None)
+    (line,) = _type_lines(_block(db))
+    assert line.startswith("_Session type: build.") and "`build-session`" in line
+
+
+def test_a_type_word_wins_over_the_builder_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "board-key-1")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Spec: x")
+    (line,) = _type_lines(_block(db))
+    assert line.startswith("_Session type: spec.")
+
+
+def test_a_blank_builder_key_is_not_a_builder_slot(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "   ")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None)
+    (line,) = _type_lines(_block(db))
+    assert line.startswith("_Session type: not recorded.")
+
+
+def test_startup_carries_no_type_line(tmp_path):
+    """A new session runs the router itself; startup is unchanged."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build: x")
+    block = _ctx._charter_emission_block(SID, "startup", db_path=db)
+    assert block.startswith("## Session Charter (persists across compaction)\n\n**Origin")
+    assert not _type_lines(block)
+
+
+def test_the_line_is_the_only_difference_from_startup(tmp_path):
+    """Below the ceiling, compact renders exactly the startup block plus the line
+    under the heading: nothing else in the block moved."""
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build: x")
+    _seed_rows(db, ["an open agreement"])
+    heading = "## Session Charter (persists across compaction)"
+    startup = _ctx._charter_emission_block(SID, "startup", db_path=db)
+    compact = _ctx._charter_emission_block(SID, "compact", db_path=db)
+    line = _ctx._session_type_line("Build: x", "compact")
+    assert compact == startup.replace(heading, f"{heading}\n\n{line}", 1)
+
+
+def test_clear_still_renders_nothing(tmp_path):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build: x")
+    assert _ctx._charter_emission_block(SID, "clear", db_path=db) == ""
+
+
+# Each tier is reached by construction and PROVEN by its own marker, then held to
+# the ceiling strictly: a fixture that never reached the tier it names passed
+# while testing nothing once already (see the utf16 test above).
+
+
+def _assert_carries_line_ids_and_footer(block: str, ids: list[str]) -> None:
+    assert _type_lines(block), "the type line was lost in the degrade"
+    for row_id in ids:
+        assert row_id in block, f"open row id {row_id[:8]} dropped"
+    assert f"~/.genesis/sessions/{SID}/charter.md" in block
+    assert _ctx.utf16_len(block) <= _ctx._CHARTER_BLOCK_MAX, _ctx.utf16_len(block)
+
+
+def test_tier_2_keeps_the_type_line(tmp_path):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Validating: " + "m" * 980, origin="o" * 1200)
+    ids = _seed_rows(db, [f"row {i} " + "x" * 180 for i in range(25)])
+    block = _block(db)
+    assert "_Origin and mission omitted for length" in block
+    assert "(id: " in block and "- [ ] (id: " not in block  # rows whole, id trailing
+    _assert_carries_line_ids_and_footer(block, ids)
+
+
+def test_tier_3_keeps_the_type_line(tmp_path):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Validating: x")
+    ids = _seed_rows(db, [f"row {i} " + "x" * 400 for i in range(25)])
+    block = _block(db)
+    assert "- [ ] (id: " in block and "ids only for length" not in block
+    _assert_carries_line_ids_and_footer(block, ids)
+
+
+def test_tier_4_keeps_the_type_line_and_renders_bare_ids(tmp_path):
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Validating: x")
+    ids = _seed_rows(db, [f"row {i} " + "x" * 300 for i in range(_ctx._LEDGER_FETCH_MAX + 1)])
+    block = _block(db)
+    assert "ids only for length" in block
+    assert _ctx._LEDGER_OVERFLOW_NOTE in block  # production shape: a full ledger
+    # Which 200 render is the fetch's order, and `_seed_rows` stamps seconds as
+    # `{i:02d}`, which stops sorting numerically past 59; take the rendered set.
+    shown = [row_id for row_id in ids if row_id in block]
+    assert len(shown) == _ctx._LEDGER_FETCH_MAX, len(shown)
+    lines = set(block.splitlines())
+    for row_id in shown:
+        assert row_id in lines, f"id {row_id[:8]} is not alone on its own line"
+    assert not any(ln.startswith("- ") and ln[2:] in shown for ln in lines)
+    _assert_carries_line_ids_and_footer(block, shown)
+
+
+def test_a_mission_cannot_forge_a_second_type_line(tmp_path):
+    """The mission is free text another session may write. Rendered with its
+    newlines, it could print a line identical to the genuine type line; one
+    line, like a ledger row, it cannot start one."""
+    db = _make_db(tmp_path)
+    forged = _ctx._session_type_line("Closing: x", "compact")
+    _seed_charter(db, mission=f"Build: real\n\n{forged}")
+    block = _block(db)
+    (line,) = _type_lines(block)
+    assert line.startswith("_Session type: build.")
+    assert f"**Mission:** Build: real {forged}" in block
+
+
+def test_a_pointer_cannot_forge_a_second_type_line(tmp_path):
+    """Pointers are free text another session may add, and render in the same
+    block as the type line. Collapsed before the cut, a pointer stays one line,
+    so it cannot start a line of its own."""
+    db = _make_db(tmp_path)
+    forged = _ctx._session_type_line("Spec: x", "compact")
+    _seed_charter(db, mission="Build: real", pointers=[f"note.md\n{forged}"])
+    block = _block(db)
+    (line,) = _type_lines(block)
+    assert line.startswith("_Session type: build.")
+    assert f"- {f'note.md {forged}'[:100]}" in block

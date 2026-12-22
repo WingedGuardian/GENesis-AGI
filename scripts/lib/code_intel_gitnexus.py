@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -206,6 +207,28 @@ printf '%s\0%s\0' "$(command -v node)" "$resolved"
             raise ValueError('canonical GN resolver differs from the reserved installation')
 
 
+def log_memory_headroom(proof, facts, invocation_id):
+    """Sample the completed worker's own scope while the reporter keeps it alive."""
+    scope = Path(facts["leaf"]["path"])
+    try:
+        if facts["reporter"]["pid"] != os.getpid() or proof._identity(scope) != facts["leaf"]:
+            raise ValueError("worker scope changed")
+        cap = proof._NUMBER((scope / "memory.max").read_text(), "memory.max")
+        peak = proof._NUMBER((scope / "memory.peak").read_text(), "memory.peak")
+        if not cap or cap != facts["memory_max"] or proof._identity(scope) != facts["leaf"]:
+            raise ValueError("worker memory cap or scope changed")
+        if peak * 100 < cap * 85:
+            return
+        message = (
+            f"GitNexus memory headroom warning: peak_bytes={peak} cap_bytes={cap} "
+            f"remaining_bytes={cap - peak} threshold=85%"
+        )
+    except (OSError, ValueError):
+        message = "GitNexus memory headroom unavailable"
+    with suppress(OSError):
+        print(f"code-intel: {message} invocation_id={invocation_id}", file=sys.stderr)
+
+
 def run(snapshot, modules, value, environment, *, startup, observe, verify):
     """Prepare only after registration; native results use the shared durable seam."""
     queued = None
@@ -241,7 +264,10 @@ def run(snapshot, modules, value, environment, *, startup, observe, verify):
     finally:
         if queued is not None:
             if queued.report is not None:
-                queued.terminal(provider_ok=(queued.report['outcome'] == 'complete'
-                                            and queued.report['payload_returncode'] == 0))
+                provider_ok = queued.report['outcome'] == 'complete' and queued.report['payload_returncode'] == 0
+                queued.terminal(provider_ok=provider_ok)
+                if provider_ok:
+                    log_memory_headroom(modules['proof'], queued.report['after'],
+                                        queued.registration['invocation_id'])
             elif queued.registration is not None and queued.launch is None:
                 queued.refuse_preparation()

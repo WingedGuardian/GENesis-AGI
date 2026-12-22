@@ -25,54 +25,128 @@ Genesis itself, or using Genesis for something else?"
 This is the shared core. Each session type has its own skill: load it with the
 Skill tool, or Read its file if this text reached you by injection.
 
+For ordinary Codex sessions, load `genesis-external-client` for the supported
+workflow and approval handoff. The same assignment rules apply.
+
 - **spec**, shaping a change before anyone plans it: `spec-session`
   (`.claude/skills/spec-session/SKILL.md`).
 - **build**, one item from Ready to its open PR, including rework from a
   send-back spec: `build-session` (`.claude/skills/build-session/SKILL.md`).
+  A build session whose item is a PR sent back with a rework spec is also called
+  a **rebuilder** (rebuilding, revival) session, and loads `revive-pr` too. A
+  revival request without a rework spec starts with `revive-pr`'s read-only
+  investigation, whose evidence picks the type.
 - **closing**, driving open PRs to merge and fixing their review findings:
-  `closing-session` (`.claude/skills/closing-session/SKILL.md`).
+  `closing-session` (`.claude/skills/closing-session/SKILL.md`). Also called a
+  **reviewer** session.
 - **validating**, post-merge verification, deploy and E2E: `validating-merges`
   (`.claude/skills/validating-merges/SKILL.md`).
+- **multi-purpose**, a session the owner opens to do any kind of work. It loads
+  the type skill for the work in hand, and that skill's rules apply while it does
+  that work, except where "When a session is finished" below says otherwise. It
+  trades structure for freedom, so only the owner names it, with one exception:
+  a foreground session whose type is unnamed works as multi-purpose while the
+  owner's answer to the type question is pending (below).
 
 **A channel conversation** (Telegram, the dashboard, or another channel Genesis
 marks `GENESIS_SESSION_SUPERVISED=1`) has no session type: it stays universal,
-and the spec default below does not apply to it.
+and the question below about its type does not apply to it.
 
 **A foreground session with the owner present** takes its type from,
 in this order: the owner's words naming a type (a type word counts only when it
 names the session: "this is a build session", "build session for X"); a handoff file's `For: <type> session`
 line; a handed-over spec whose frontmatter status counts as approved (its first
 word is `approved`), which makes it a build session. Anything else, including a
-handed-over spec with any other status, leaves it a **spec session**, the
-default.
-- A request for a change ("fix X", "add Y", "build X") names a task, not a type: the
-  session is a spec session and runs the spec process, unless the change is on
-  the skip list (spec-session, "Skipping the spec stage").
+handed-over spec with any other status, leaves the type unnamed: the session
+**asks the owner which type it is**, through `AskUserQuestion` (in plain text
+where the client has no question tool) in its first
+reply, recommending one, and works as a **multi-purpose** session until the
+owner answers, writing `Multi-purpose: (type pending)` at the start of its
+mission line (owner rulings, 2026-12-21). The answer re-types the session from
+then on; work already done stays done. A session whose mission still says
+`(type pending)` asks again after a compaction or resume.
+- A request for a change ("fix X", "add Y", "build X") names a task, not a type:
+  the session asks, and recommends spec unless the change is on the skip list
+  (spec-session, "Skipping the spec stage").
 - A request whose work is the open-PR queue ("close out the open PRs") names a
   closing session, and one whose work is verifying a merged PR ("validate the
   merged PRs") names a validating session.
-- A change on the skip list makes the session a build session once it has said
-  which entry applies. So do the owner's words in conversation skipping the
-  spec stage, at any time, an outage included; the session records them.
+- A change on the skip list makes a spec session a build session once it has
+  said which entry applies; a multi-purpose session, one awaiting the type
+  answer included, stays multi-purpose and applies `build-session`'s skip-list
+  rule to that work. The owner's words in conversation skipping the spec stage
+  make the session a build session (which also answers the type question), at
+  any time, an outage included; the session records them.
 - Diagnosing a failure needs no spec under any type.
 - A closing or validating session, foreground or dispatched, that edits the
   repo to fix a finding on an existing PR is covered by that PR's own contract:
   its fix is checked against that PR's spec and plan, and it is not a new build.
+- A foreground development session whose type was named states it in its first reply, so the
+  owner can correct it before any work starts.
 - A session writes its type as the first word of its mission line (`Spec:`,
-  `Build:`, `Closing:`, `Validating:`). After a compaction its type is that
-  word, and it loads that type's skill; it runs this router again only when its
-  mission line names no type. A session that has already edited the repo under
-  an earlier type keeps it, and writes it as the first word of its mission line. A session has
-  one type at a time, and changes type only on the owner's word or by stating a
+  `Build:`, `Closing:`, `Validating:`, `Multi-purpose:`; `Rebuilder:` and
+  `Revival:` are read as build and `Reviewer:` as closing, so a revival
+  investigation writes `Revival:` only once its type is build). A Codex session without a registered
+  mission line records the type in its work handoff. After compaction, recover
+  the recorded type and load its skill. Run this router again only when
+  there is no recorded type. A session that has already edited the repo under
+  an earlier type keeps and records that type, unless the owner has since named
+  another (an answer to the type question re-types it). A session has one type at a time
+  and changes type only on the owner's word or by stating a
   skip-list entry. An owner who keeps one
-  session for both spec and build changes its type, and its mission line, when
-  the build starts.
+  session for both spec and build updates its recorded type when the build starts.
+
+**When a session is finished** (owner ruling, 2026-12-21):
+
+| Type | Finished when | Drives a merge |
+|---|---|---|
+| spec | its spec is approved and handed off | no |
+| build, rebuilder | every PR it owes is open | never |
+| closing, reviewer | every PR it took on is merged, sent back, closed under an authorized replacement, or handed off with its `ready` follow-up | yes, under `closing-session`'s authorization rule |
+| validating | every merged PR it took on has a recorded open verdict, a closing verdict saved for independent review, or a tracked reason it has none | no |
+| multi-purpose | every ledger row is done or disposed of; an open PR completes a build row | only when the owner asks |
+
+- An acknowledgment ("ok", "continue", "do it", "keep going") continues the
+  current type; it never extends a session past the point where its type is
+  finished. Asked "are we done?", a build or rebuilder session that has opened
+  every PR it owes answers yes, and lists those PRs separately as waiting on
+  review. Unmerged PRs count against it only when its own remaining work cannot
+  be built without them.
+- When a build or rebuilder session's next item depends on one of its own open
+  PRs, it bases the next branch on that PR's branch and opens a stacked PR that
+  names its base. When the next item needs the earlier code running, it adds the
+  earlier branch to this install's local integration branch with
+  `scripts/deploy_candidates add`, then `rebuild`, then a restart, and opens both
+  PRs with the order they must merge in. The script's header has the rules: a
+  stack goes on as its top branch, and `add --pr` refuses a PR whose base is not
+  main, so a stacked branch is added without `--pr`.
+  - This route is for building the next item, not for verifying the earlier one
+    (build-session's "Verify BEFORE the PR" still governs that), and a branch on
+    that skill's never-run list never goes on it.
+  - A branch that changes a hook goes on only with the owner's yes; with no
+    owner present the session stops and reports instead. A branch that changes
+    no hook needs no yes, and the restart goes through
+    `scripts/deploy_code_only.sh restart`, which refuses while the server is
+    running work the restart would end.
+  - It never builds on the integration branch itself.
+  - The session that added a branch drops it
+    (`scripts/deploy_candidates drop <branch>`) once nothing it is building needs
+    it running, or leaves a `ready` follow-up naming the branch.
+  - While the install is on the integration branch, a reviewer or validating
+    session that needs to deploy may run `scripts/deploy_candidates rebuild`
+    (it retires merged candidates and re-checks the rest) and `status` or
+    `list`, never `add`, and never `drop` of another session's branch (owner,
+    2026-12-21).
+- A multi-purpose session has the same routes and one more: it may drive the
+  earlier PR through the merge gate instead. It asks the owner once which,
+  unless the owner has already said. Choosing that route is not merge
+  authorization: the merge itself still needs what `closing-session` requires.
 
 **A subagent** follows its prompt and loads a type skill only when the prompt
 says so. **A dispatched session** (no owner attending: Genesis launched it with
 `GENESIS_CC_SESSION=1` and without `GENESIS_SESSION_SUPERVISED=1`, or it is a
 board builder slot, which sets `GENESIS_BUILDER_KEY`) takes its type from its
-dispatcher's prompt, never the foreground default;
+dispatcher's prompt and never asks for one;
 one whose task is to change the repo is a build session for the task its
 prompt names. Its contract is an approved spec or an issue answering all nine
 premise items, named in its prompt, or, for the task executor, the build spec
@@ -91,6 +165,36 @@ items by line.
 Build and closing sessions Read
 `.claude/skills/genesis-development/references/commit-path.md` before their
 first commit.
+
+## Rules at every step
+
+These hold at every step of the work, not only while their section is in view. After a compaction this list may be all that is left of this skill. Each line quotes its rule word for word from the section it names, which stays authoritative; a CI test keeps the quotes in sync.
+
+- "**Private-data scan before every push (public repo).** Grep the ENTIRE diff (`git diff origin/main...HEAD`) for private/identifying data — real names, company/product names, emails, IPs, private career/project specifics, verbatim user messages. Check ALL surfaces, not just prose: **source comments, docstrings, and test fixtures/data** are the easy misses." (see "Private data never reaches")
+- "If a value may carry a credential, token, or personal data, the unbounded default does NOT apply — for UNAUTHORIZED egress and for storage you cannot vouch for: there, fail closed, omit wholesale with a marker as the "omit explicitly" rule (build-session, "Select, don't amputate") says, and keep only non-sensitive metadata." (see "Size defaults are never")
+- "Destination governs DISCLOSURE: what may cross a trust boundary is decided by where it lands, whoever wrote it — a user-authored secret bound for an external channel still gets scanned — and quarantined when a SUPPORTED pattern matches. Say that precisely, because the scanner is a high-confidence pattern gate by its own declaration, not a general secret filter: content carrying a secret outside its pattern set passes as safe, so nothing downstream may lean on that gate as proof of cleanliness (`security/output_scanner.py`; verified 2026-09-05)." (see "Size defaults are never")
+- "Authorship is a RISK INPUT to sanitization, and the treatment itself is chosen by the CONSUMING SINK: the same stranger-authored email fields are HTML-escaped and truncated where the sink renders raw HTML (`outreach/engagement.py` `_sanitize_ping_field`, whose docstring names both the threat and the destination; verified 2026-09-04) and stored UNESCAPED where the sink is a parameterised database column (`db/crud/email_threads.py` `record_reply`; verified 2026-09-04)." (see "Size defaults are never")
+- "**When something you told the owner turns out false after they decided on it, stop, state the corrected fact, and ask that decision again before going on.**" (see "A premise behind an owner's decision")
+- "**Ask in the same turn you learn it**, through `AskUserQuestion`, before any further work that depends on the decision. Do not finish the step first and report the correction afterwards: the owner decided on the old fact, so work built since then has no decision behind it. (In a build, when a failed step showed the wrong premise, the investigator runs first: build-session, "Classing a departure".) A session with no owner present (a dispatched session, or a client without that tool) stops the dependent work and puts the question, with the corrected fact, in its returned output or on the PR, scrubbed like any public text." (see "A premise behind an owner's decision")
+- "**If your reason for picking a command, a flag, a value or a procedure is a claim about how something OUTSIDE this repo behaves — git, the shell, the harness, a provider API — then "which of these is right?" is an experiment you have not run, not a judgement you are entitled to make.** Run it first. Ship what the run says." (see "Measure, Do Not Choose")
+- "**And where you cannot measure, READ THE AUTHORITATIVE SOURCE — never your own recollection of it.** Measurement is the top of the ladder; this is the rung below, and the one most often skipped because recall feels like knowledge. For any claim about how something OUTSIDE this repo behaves — a flag's semantics, an exit code's meaning, an API's contract, a shell builtin's edge case — the order is MEASURE > the authoritative document (the vendor's own reference, the man page, the spec) > everything else." (see "Measure, Do Not Choose")
+- "**What an external system DOES with a value is the whole path the value travels, not the file you opened.**" (see "Measure, Do Not Choose")
+- "Before such a claim goes into a premise, an amendment, a code comment or a review reply, trace the value through every stage from where it enters the system to where it takes effect, in both directions from the stage you read, and cite each stage." (see "Measure, Do Not Choose")
+- "Every FINALIZED plan gets exactly ONE `genesis-architect` review — premise check, scope drift, architecture — before it is presented for approval. The agent's Step 0.5/0.6 take the plan file as input; hand it the path. Revisions made in answer to that review do not re-trigger it; the one exception is a part whose design the plan deferred (below), which gets its own review once that design is written." (see "Architecture Review")
+- "Before coding that part, write its design, and give the part its own architect review." (see "Architecture Review")
+- "Your confidence is based on what you know; checking callers reveals what you don't. Serena `find_referencing_symbols` is live — run it." (see "Anti-Rationalization")
+- "Records not created in-session are lost. File/reuse the public issue now while context is fresh; use a private task only for CLAUDE.md's concrete unavoidable disclosure harm. Verify the receipt." (see "Anti-Rationalization")
+- "A separate PR never means a separate session. In-scope work waits only on one of the three grounds in CLAUDE.md "Where deferred work goes" (blocked on an unmet precondition, gated on time or data, big enough to derail the session) or the user's direction (#1721)." (see "Anti-Rationalization")
+- "The budget decides, not you: a head that drew findings is a round whatever its class. Read the count from `review_budget.py`, and commit the round's reflection before its fixes. (Internal same-model reviews are never rounds.)" (see "Anti-Rationalization")
+- "The round and fix-attempt caps CONSUME standing approval. Going past the lane's terminal round (or fix #4) on an old instruction is a violation, not obedience." (see "Anti-Rationalization")
+- "**A different model is the real correctness gate; Codex is the default.** A Claude reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth gate while the cross-model review remains due." (see "The review chain")
+- "**Unavailable is established by ASKING**: comment `@codex review`, wait, and read the reply." (see "The review chain")
+- "Do not merge on a same-model-only review." (see "The review chain")
+- "**The Bash TOOL's own timeout is separate from the Timeout Policy (build-session) — default 120000ms, HARD CEILING 600000ms (10 min).** An inner `timeout N …` INSIDE the command does NOT extend it: the tool wrapper SIGTERMs the whole call at its own `timeout` param (default 120000ms → exit 143)." (see "The Bash tool's own timeout")
+- "Deploys are the exception: detach them, never `run_in_background` (`.claude/skills/validating-merges/SKILL.md`, "Deploys: detach `update.sh` from the session")." (see "The Bash tool's own timeout")
+- "Concurrent session safety exists because "quick" commits have destroyed work before. Always worktree." (see "Anti-Rationalization")
+- "**Finish the work and clear blockers to entering review BEFORE opening a PR.**" (see "PR readiness and mode")
+- "**A session opens every PR in regular, non-draft mode.** Never create a PR with `--draft`. The exception is the runtime's own automated openers, which open drafts by design: the executor's build lane (`autonomy/executor/pr_open.py`) and the contribution opener (`contribution/pr_opener.py`)." (see "PR readiness and mode")
 
 ## On-Load Mindset
 
@@ -411,9 +515,15 @@ never receive the value.
 
 ### Code Intelligence
 
-CLAUDE.md "Code Intelligence" picks the tool by the question. The decision
-matrix and freshness model: `.claude/docs/code-intelligence.md`; syntax, the
-`CodeRelation` edge model and Cypher examples: `.claude/docs/code-intelligence-guide.md`.
+At first exploration use the route in CLAUDE.md “Code Intelligence”.
+For a Python caller check, discover a deferred tool with
+`ToolSearch select:mcp__serena__find_referencing_symbols` and call it with
+the definition file and name. Give a development subagent the target
+checkout and question. A client started on main can still serve main
+while editing a linked tree. Verify branch-sensitive results locally and
+use local search immediately if the tool is unavailable or slow.
+See `.claude/docs/code-intelligence.md` for the decision matrix and
+`.claude/docs/code-intelligence-guide.md` for graph syntax.
 
 ### Anti-Rationalization
 
@@ -439,8 +549,10 @@ thinking any of these, STOP — you are rationalizing a shortcut.
 ### The review chain: a different model is the gate
 
 - **A different model is the real correctness gate; Codex is the default.** A Claude
-  reviewer shares this model's blind spots, so it clears the LOCAL depth gate but is not
-  the cross-model gate. When the GitHub Codex reviewer is unavailable AND the install
+  reviewer shares a Claude builder's blind spots, so it clears the LOCAL depth
+  gate while the cross-model review remains due. On a Codex-authored change,
+  verify reviewer-model independence separately from the required GitHub review.
+  When the GitHub Codex reviewer is unavailable AND the install
   has an approved alternative external reviewer — a DIFFERENT model, with explicit
   per-use user approval every time — run it non-interactively over the diff with an
   adversarial mandate. Which reviewer that is (if any) is install-local and belongs in
@@ -470,6 +582,18 @@ thinking any of these, STOP — you are rationalizing a shortcut.
   **Verify it saw a diff at all**: a clean verdict that does not demonstrate WHAT it
   reviewed is void, and a false clean from the cross-model gate is worse than no review.
   Do not merge on a same-model-only review.
+- **A named model is not a route.** "Use model X" names a model, not a vendor,
+  transport or API. Resolve the name to the route this install has sanctioned for the
+  PURPOSE at hand: `config/model_routing.yaml` (with its install overlay
+  `config/model_routing.local.yaml`, `docs/architecture/CONFIG_SOURCES.md`) maps call
+  sites to providers, while `config/model_profiles.yaml` only describes models and where
+  they are available, not what this install has sanctioned. An install may keep further
+  routes (a reviewer, for example) in local config the public repo does not ship, so
+  "not in the repo" never means "does not exist". A provider registered for one purpose
+  (triage, say) is not thereby a route for another (review). If no sanctioned route is
+  found, stop and ask; never supply the transport yourself. Your training data answers
+  with the best-known vendor for that model, not the one this install uses, and a key
+  that happens to exist in `secrets.env` is not permission to call that service.
 
 ### Private data never reaches the public repo
 

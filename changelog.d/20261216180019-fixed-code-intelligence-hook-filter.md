@@ -1,0 +1,1 @@
+- Limited the optional Claude code intelligence Bash advisory to rg and grep so other commands skip hook startup.

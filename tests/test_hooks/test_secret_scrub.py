@@ -1193,10 +1193,18 @@ class TestQuotedKeyCredentials:
     def test_quoted_key_shapes_scale_linearly(self, unit):
         import time
 
-        def cost(n):
-            start = time.perf_counter()
-            s.scrub(unit * n)
-            return time.perf_counter() - start
+        def cost(n, runs=3):
+            # Best of three. The assertion is about the algorithm's growth, not
+            # the runner: in the 82k-test CI process one sample was measured at
+            # 2.5 s against 1.1 s locally, while the same unit scaled 2.00x per
+            # 2x input up to 8.3 MB on an idle machine. A stalled sample in
+            # either direction must not decide the verdict.
+            best = float("inf")
+            for _ in range(runs):
+                start = time.perf_counter()
+                s.scrub(unit * n)
+                best = min(best, time.perf_counter() - start)
+            return best
 
         small, large = cost(10000), cost(40000)
         assert large < 5.0
@@ -1303,6 +1311,71 @@ def test_a_long_run_of_labels_stays_linear():
     assert time.perf_counter() - start < 5
 
 
+def test_a_long_run_of_bare_labels_stays_linear():
+    start = time.perf_counter()
+    s.scrub("secret: abcdefgh12345678 " * 25_000)
+    s.scrub("the secret is abcdefgh12345678 " * 20_000)
+    assert time.perf_counter() - start < 5
+
+
+def test_assignments_that_share_one_value_run_stay_linear():
+    # Two or more assignments in ONE contiguous run: "=" and "/" are in the
+    # value alphabet, so the joined record is a single run and every label
+    # inside it starts another match. A greedy value floor re-scans the rest
+    # of that run per label, which is quadratic (measured 10.6 s on an 80 KB
+    # record before the floor was pinned to its exact count).
+    shape = "token=abcdefgh/" * 10_000
+    start = time.perf_counter()
+    out = s.scrub(shape)
+    assert time.perf_counter() - start < 5
+    assert "abcdefgh" not in out
+    assert out.count("[REDACTED]") == 1
+
+
+# A bare "secret" or "token" label (issue #5395). The two label groups above keep
+# their vocabulary; these carry their own grammar, so prose survives.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the secret is: hunter2here",
+        "secret: hunter2here",
+        "token is: abcdefgh12345678wxyz",
+        "secret = hunter2here",
+        "token: hunter2here123456",
+        "the secret is: hunter2here and then some",
+    ],
+)
+def test_a_bare_secret_or_token_label_redacts_its_value(text):
+    out = s.scrub(text)
+    assert "[REDACTED]" in out
+    assert "hunter2here" not in out and "abcdefgh12345678wxyz" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the secret is consistency",
+        "a token of thanks",
+        "the token is generated automatically",
+        "secret sauce recipe",
+        "the token expiry is 86400s",
+        "this is: fine",
+    ],
+)
+def test_a_bare_secret_or_token_label_leaves_prose_alone(text):
+    assert s.scrub(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["GH_TOKEN: opaquevalue123456789", "__TOKEN: opaquevalue123456789"],
+)
+def test_a_longer_name_ending_in_token_keeps_its_colon_form(text):
+    # The bare-label anchor rejects a preceding underscore: these are env labels,
+    # whose colon form is prose by the label fixtures, and must stay that way.
+    assert s.scrub(text) == text
+
+
 
 @pytest.mark.parametrize(
     "text",
@@ -1406,3 +1479,135 @@ class TestLabelIsColonFromContributor:
     @pytest.mark.parametrize("space", ["\xa0", "\x0c", "\x0b", " \t"])
     def test_is_separator_takes_any_space_on_its_line(self, space):
         assert "hunter2here" not in s.scrub(f"password is{space}: hunter2here")
+
+
+class TestALaterRuleKeyInsideAnEarlierPlaceholder:
+    """#5777: an earlier rule's placeholder could swallow the key a later rule needs.
+
+    A password label claims its value up to `;`, so the env rule never saw
+    `DB_PASSWORD=` inside that value, and its own wider span (running past the
+    `;`) was never found. A connection URL inside a label's value lost its
+    password the same way. Once any rule has redacted something, each later rule
+    also runs on the text before any rule ran, and those spans are joined.
+    """
+
+    V = "Zq9SyntheticValue77"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "pwd: password:abcd/DB_PASSWORD=x;{v}",
+            "password: abcd/API_KEY=x,{v}",
+            "password=redis://:ab;{v}@host.example",
+            "pwd: postgres://user:ab,{v}@host.example/db",
+            "pwd: a/DB_PASSWORD=x;{v} and SECRET_KEY=y;{v}",
+        ],
+    )
+    def test_the_later_rule_still_redacts(self, text):
+        out = s.scrub(text.format(v=self.V))
+        assert self.V not in out, out
+
+    def test_a_non_secret_env_key_stays_visible(self):
+        """CONTROL: the env rule's secret-key hint is still the only filter."""
+        out = s.scrub("password: abcd/PATH=x;keepme")
+        assert "keepme" in out, out
+
+    def test_a_substring_hint_costs_the_next_word(self):
+        """Known cost, pinned: the hint is a substring match, so AUTHOR_NAME counts
+        as a secret key and its value runs through `;` to the next space, exactly
+        as it already did on a standalone line."""
+        assert "keep" not in s.scrub("AUTHOR_NAME=x;keep")
+        assert "keep" not in s.scrub("password: abcd/AUTHOR_NAME=x;keep")
+
+    def test_the_original_text_pass_waits_for_a_redaction(self, monkeypatch):
+        """Before any rule redacts, the chained text IS the original, so the extra
+        pass is skipped: a secret-free input pays for one pass, not two."""
+        calls = []
+
+        def spy(rule, idx):
+            def run(t):
+                calls.append((idx, t))
+                return rule(t)
+
+            return run
+
+        rules = tuple(spy(r, i) for i, r in enumerate(s._RULES))
+        monkeypatch.setattr(s, "_RULES", rules)
+        s.scrub("plain words, nothing secret here at all")
+        assert len(calls) == len(rules), calls
+
+    def test_never_less_than_the_chain_alone(self):
+        """Seeded property: the join only adds spans, so every value the chained
+        rules redact stays redacted."""
+        import random
+
+        def chain_only(text):
+            done = s._Redactions(text)
+            for rule in s._RULES:
+                done.replace(rule(done.text))
+            return s._replaced(text, s._merged(done.spans + s._label_value_spans(text)))[0]
+
+        rng = random.Random(5777)
+        pieces = [
+            "password: {v}",
+            "API_KEY={v}",
+            "Authorization: Bearer {v}",
+            '"secret": "{v}"',
+            "https://u:{v}@h.example/p",
+            "pwd: abcd/DB_PASSWORD=x;{v}",
+            "token={v}",
+            "hello",
+        ]
+        for n in range(2000):
+            vals = [f"Zq{n}x{i}SynthValue" for i in range(3)]
+            parts = [rng.choice(pieces).format(v=v) for v in vals]
+            text = rng.choice([" ", ";", "\n", "&", "/"]).join(parts)
+            before, after = chain_only(text), s.scrub(text)
+            for v in vals:
+                assert not (v not in before and v in after), (text, before, after)
+class TestTheExtraPassStaysOnTheLinesARedactionTouched:
+    """#5798 round 1 (Devin): on the whole original text, a rule that can match across
+    lines (header, quoted key, env) ran from a quoted field name and a bracket inside a
+    log message over every later record. The extra pass now reads only the lines a
+    redaction touched, each alone, so a line nothing redacted keeps its text."""
+
+    DEVIN = (
+        '{"level":"error","authorization":"Bearer x","msg":"expected \\"token\\": [ at start"}\n'
+        '{"msg":"database connection refused"}\n'
+        '{"msg":"process exited","code":1}'
+    )
+
+    def test_records_after_a_quoted_key_and_bracket_survive(self):
+        out = s.scrub(self.DEVIN)
+        assert "database connection refused" in out, out
+        assert "process exited" in out, out
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Authorization: denied, expected "token": [ at start\nkeep line two\nkeep line three',
+            'Cookie: x API_KEY="\nkeep line two\nkeep line three" tail',
+            "sk-abcdefghijklmnopqrstuv-cookie:\nkeep line two",
+        ],
+    )
+    def test_a_line_no_rule_redacts_keeps_its_text(self, text):
+        out = s.scrub(text)
+        assert "keep line two" in out, out
+
+    def test_a_value_on_the_next_line_is_a_known_gap(self):
+        """KNOWN GAP, pinned (#5827; main leaks it too): the extra pass reads one line
+        at a time, so a nested key and a value that starts on the next line are never
+        seen together. Fixing #5827 turns this test red; update it then."""
+        v = "Zq9SyntheticValue77"
+        assert v in s.scrub('Cookie: sid=1; {"password": [\n"' + v + '"]')
+
+    def test_a_crlf_line_ending_survives(self):
+        """The trailing ``\\r`` of a CRLF line is not part of the line the rule reads."""
+        text = '{"cookie":"sid=1","msg":"bad \\"secret\\": { here"}\r\nnext line'
+        out = s.scrub(text)
+        assert out.endswith("\r\nnext line"), out
+
+    def test_a_key_on_a_later_line_of_a_multi_line_placeholder(self):
+        """Every line a redaction touches is read, not only its first."""
+        v = "Zq9SyntheticValue78"
+        assert v not in s.scrub('password = "a\nb SECRET_KEY=x"y;' + v + " tail")

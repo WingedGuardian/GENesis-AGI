@@ -79,7 +79,10 @@ LimitCORE=0
 # value: lowering below oom_score_adj_min (0, inherited from init) needs
 # CAP_SYS_RESOURCE, and the manager holds only CAP_WAKE_ALARM. Verified via
 # transient units: 500->500, 0->0, but -1->100 and -500->100. Raising always
-# works; lowering never does. So -500 was decoration, not protection.
+# works; lowering works down to the inherited oom_score_adj_min (0 here) and
+# is refused only below that floor without CAP_SYS_RESOURCE (owned CapEff-zero
+# child, Linux 6.8: 0 -> 500 -> 100 -> 0 accepted, -1 refused, unchanged).
+# So -500 was decoration, not protection: no value below the floor is achievable.
 #
 # DELETING the line would be WORSE than leaving it. `systemctl --user show`
 # reports 200 for any unit that does not set OOMScoreAdjust — systemd's own

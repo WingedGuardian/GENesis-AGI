@@ -30,10 +30,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("mode", ["read", "deny", "noop"])
 def test_pinned_shared_guard_sees_hash_free_escaped_word(tmp_path, monkeypatch, native_binaries, client, prefix, mode):
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.173.0"}
+    assert set(versions.values()) == {"codex-cli 0.177.4"}
     binary_hashes = {name: hashlib.sha256(Path(path).read_bytes()).hexdigest()
                      for name, path in binaries.items()}
-    expected_binary = bytes.fromhex("fd23df98 1d9e8453 e0ce40dd 40017ea0 d171bc46 d78e47dd e3ce793e e31d9d63").hex()
+    expected_binary = bytes.fromhex("3a06dba7 1debee8e 224a2456 767df200 81b94478 eae5341a f05a8ba5 f132885f").hex()
     assert set(binary_hashes.values()) == {expected_binary}
     binary = binaries[client]
     dependency = Path(os.environ.get("GENESIS_VALIDATOR_ADAPTER_SOURCE", ROOT)).resolve()

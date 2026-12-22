@@ -1,0 +1,1 @@
+- The pre-push privacy review resolves a `cd` the way bash does (`cd link/..` returns beside the link), so it scans the repository the push runs in. The repo-routing guard reads content markers from the repository root, so a wrong-repository file added or committed from a subdirectory is detected instead of silently skipped, including with `diff.relative` set.

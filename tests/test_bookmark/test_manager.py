@@ -241,3 +241,45 @@ async def test_search_finds_by_topic(mgr):
     assert any(r.cc_session_id == "sess-voice-1" for r in results)
     # Portfolio bookmark should not appear
     assert all(r.cc_session_id != "sess-portfolio-1" for r in results)
+
+
+@pytest.mark.asyncio
+async def test_create_micro_calls_on_indexed_after_the_index_write_before_extraction(mgr, db, monkeypatch):
+    """A caller holding a replayable claim releases it once the bookmark is
+    indexed, not after the slow extraction that follows."""
+    order: list[str] = []
+
+    async def extraction(*_a, **_k):
+        order.append("extraction")
+
+    monkeypatch.setattr(mgr, "_trigger_extraction", extraction)
+
+    async def on_indexed():
+        cursor = await db.execute("SELECT COUNT(*) FROM session_bookmarks")
+        order.append(f"indexed rows={(await cursor.fetchone())[0]}")
+
+    await mgr.create_micro(
+        cc_session_id="sess-claim", context_messages=[{"text": "hello"}],
+        on_indexed=on_indexed,
+    )
+    assert order == ["indexed rows=1", "extraction"]
+
+
+@pytest.mark.asyncio
+async def test_create_micro_skips_on_indexed_when_the_index_write_fails(mgr, monkeypatch):
+    import genesis.bookmark.manager as manager_mod
+
+    async def broken_create(*_a, **_k):
+        raise aiosqlite.OperationalError("database is closed")
+
+    monkeypatch.setattr(manager_mod.bookmark_crud, "create", broken_create)
+    called: list[bool] = []
+
+    async def on_indexed():
+        called.append(True)
+
+    await mgr.create_micro(
+        cc_session_id="sess-fail", context_messages=[{"text": "hello"}],
+        on_indexed=on_indexed,
+    )
+    assert called == []

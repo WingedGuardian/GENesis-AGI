@@ -1,0 +1,1 @@
+- After a compaction or a resume, a development session's injected charter now names the session-type skills to reload (`genesis-development` plus its spec, build, closing or validating skill), read from the type word that starts its mission. Claude Code keeps only the first part of a long skill across a compaction.

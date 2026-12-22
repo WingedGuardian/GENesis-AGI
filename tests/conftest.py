@@ -409,6 +409,7 @@ pytest_plugins = [
     "tests._litellm_isolation",
     "tests._rerun_ledger",
     "tests._session_config",
+    "tests._shard_select",
 ]
 
 
