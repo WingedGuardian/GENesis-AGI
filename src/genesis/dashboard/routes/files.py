@@ -6,14 +6,17 @@ dashboard.  Restricted to an allowlist of root directories for security.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import stat
+import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from flask import Response, jsonify, request, send_file
+from flask import Response, jsonify, make_response, request, send_file
 
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard import _tracked_edit as tracked_edit
@@ -21,6 +24,7 @@ from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.auth import (
     api_mutation_auth_disabled,
     has_internal_bearer,
+    has_verified_credential,
     is_authenticated,
 )
 from genesis.security.credential_names import (
@@ -554,6 +558,167 @@ def _is_allowed(path: Path) -> bool:
     return not _is_sqlite_artifact(resolved.name)
 
 
+_SECRETS_FILE_NAME = "secrets.env"
+
+
+def _is_viewer_secrets_file(path: Path | str, resolved: Path) -> bool:
+    """Is this the install's own ``secrets.env``, opened by the owner's lever?
+
+    The ONE exception to the credential rules in :func:`_is_allowed`, and only
+    for list, read and write (download, rename, delete and create never ask).
+    Every condition must hold, and each check is cheap before the next:
+
+    * the resolved leaf is named ``secrets.env`` — any other credential name
+      (``.env``, ``credentials.json``, ``*secret*``) never reaches the lever;
+    * the ``file_viewer_secrets`` lever is ``on`` (read live, degrades to off);
+    * the caller PROVED it is the operator (``has_verified_credential``), as
+      the dedicated secrets route requires before it reveals a value — on a
+      passwordless install nothing can prove that, so the lever stays inert;
+    * the resolved path is the file ``genesis.env.secrets_path()`` names,
+      after resolving symlinks. This resolved-path pin is what guarantees the
+      target: whatever the caller typed, only that one file is ever opened;
+    * the path as the caller spelled it, normalised LEXICALLY
+      (``normpath``/``abspath``, no symlink resolution), is that file's
+      configured or resolved spelling. This refuses a symlink named
+      ``secrets.env`` in another directory (even one pointing at the real
+      file) and any ``secrets.env`` elsewhere. Being lexical, it does NOT
+      refuse every symlink inside the typed path: ``<root>/lnk/../secrets.env``
+      normalises to ``<root>/secrets.env`` and passes, but it still reaches
+      only the configured file, because of the resolved-path pin above;
+    * the containment, trash and parent-component rules of ``_is_allowed``
+      still hold; only the leaf's own name is exempted. ``_is_allowed``'s
+      configured-database-area rule (and its SQLite-name rule) is NOT
+      re-applied here. That rule keeps the viewer from opening a live SQLite
+      database, its sidecars or anything in its data directory; the lever's
+      target is one dotenv file pinned by path, never a database, so skipping
+      the rule cannot open a database even if the file sat in that area;
+    * the configured path lies inside one of the viewer's allowed roots. When
+      the resolver names a file outside them (for example a home-config
+      location such as ``~/.config/genesis/secrets.env``), the lever has no
+      effect at all and the file stays unreachable through the viewer;
+    * it is a regular file.
+    """
+    if resolved.name.lower() != _SECRETS_FILE_NAME:
+        return False
+    from genesis.dashboard.file_viewer_secrets_config import secrets_visible
+
+    if not secrets_visible():
+        return False
+    try:
+        if not has_verified_credential():
+            return False
+    except Exception:
+        return False
+    try:
+        from genesis.env import secrets_path
+
+        configured = Path(secrets_path())
+    except Exception:
+        logger.warning("file routes: secrets path unresolvable — secrets.env stays refused", exc_info=True)
+        return False
+    configured_resolved = _resolve_or_none(configured)
+    if configured_resolved is None or resolved != configured_resolved:
+        return False
+    spelled = os.path.normpath(os.path.abspath(os.fspath(path)))
+    if spelled not in {
+        os.path.normpath(os.path.abspath(os.fspath(configured))),
+        os.fspath(configured_resolved),
+    }:
+        return False
+    root = next((r for r in _resolved_allowed_roots() if resolved.is_relative_to(r)), None)
+    if root is None or _in_a_trash(resolved):
+        return False
+    parents = resolved.relative_to(root).parts[:-1]
+    if any(_names_a_secret(part) or _is_credential_component(part) for part in parents):
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(resolved).st_mode)
+    except OSError:
+        return False
+
+
+#: A leftover temp file older than this is from a write that died (SIGKILL, OOM,
+#: power loss) — no live write takes anywhere near this long.
+_STALE_TEMP_AGE_S = 5 * 60
+
+#: ``tempfile.mkstemp`` names: 8 characters from this alphabet between our
+#: prefix and suffix (CPython's ``_RandomNameSequence``).
+_MKSTEMP_RANDOM = r"[a-z0-9_]{8}"
+
+
+def _temp_prefix(target: Path) -> str:
+    # ``secrets.env.`` — NOT a leading dot. The repo's ``.gitignore`` rule
+    # ``secrets.env.*`` matches ``secrets.env.XXXXXXXX.tmp``; a dot-prefixed
+    # name would not, and a temp a killed write left behind would then be an
+    # untracked, un-ignored copy of every credential in the checkout.
+    return f"{target.name}."
+
+
+def _sweep_stale_temps(target: Path) -> None:
+    """Remove temp files an earlier, killed write of *target* left behind.
+
+    Only names this module itself creates (``<name>.<8 mkstemp chars>.tmp``),
+    only regular files (never a symlink), and only ones untouched for
+    :data:`_STALE_TEMP_AGE_S`, so a concurrent live write is never disturbed.
+    Best-effort: a failure here never blocks the write.
+    """
+    pattern = re.compile(re.escape(_temp_prefix(target)) + _MKSTEMP_RANDOM + r"\.tmp")
+    cutoff = time.time() - _STALE_TEMP_AGE_S
+    try:
+        siblings = list(os.scandir(target.parent))
+    except OSError:
+        return
+    for entry in siblings:
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                os.unlink(entry.path)
+                logger.warning("file viewer: removed a stale secrets temp file: %s", entry.path)
+        except OSError:
+            continue
+
+
+def _write_preserving_mode(target: Path, content: str) -> None:
+    """Replace *target* atomically, keeping its permission bits and owner.
+
+    Used for the secrets file only: a torn write there loses every credential
+    the services load at their next start. The temp file is created 0600 by
+    ``mkstemp`` in the same directory, under a name ``.gitignore`` covers, and
+    given the original owner (best-effort) and mode through its open
+    descriptor before the rename, so the file is never wider than it was, not
+    even for an instant, and no path-based chmod can be raced. The directory
+    is fsynced after the rename so the new entry survives a power loss.
+    """
+    _sweep_stale_temps(target)
+    st = os.stat(target)
+    mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(dir=os.fspath(target.parent), prefix=_temp_prefix(target), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            # Not ours to give away when it fails; the server's own uid/gid stays.
+            with contextlib.suppress(PermissionError):
+                os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(fh.fileno(), mode)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    try:
+        dir_fd = os.open(os.fspath(target.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        # The file is already replaced; only the rename's durability is unconfirmed.
+        logger.warning("file viewer: directory fsync after secrets write failed", exc_info=True)
+
+
 def _worktree_trash_dir() -> Path:
     # Resolved as its writer resolves it (zero_drop_worker._default_trash_dir):
     # Path.home(), not GENESIS_HOME.
@@ -712,13 +877,19 @@ def _inside_git_admin_directory(path: Path, resolved: Path) -> bool:
         return True
 
 
-def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | None, tuple | None]:
+def _sanitize_path(
+    raw: str | None, *, mutation: bool = False, secrets_ok: bool = False
+) -> tuple[Path | None, tuple | None]:
     """Resolve and validate a user-supplied path.
 
     Returns ``(resolved_path, None)`` on success, or
     ``(None, (error_dict, status_code))`` on failure. Centralizes path
     canonicalization + allowlist validation so user input never reaches
     filesystem operations without sanitization.
+
+    ``secrets_ok`` is passed by the read and write routes only: it lets the
+    install's own ``secrets.env`` through when :func:`_is_viewer_secrets_file`
+    says the owner's lever allows it. Every other route leaves it False.
     """
     if not raw:
         return None, ({"error": "path required"}, 400)
@@ -726,7 +897,7 @@ def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | N
     resolved = _resolve_or_none(path)
     if resolved is None:
         return None, ({"error": "Path cannot be resolved"}, 400)
-    if not _is_allowed(resolved):
+    if not _is_allowed(resolved) and not (secrets_ok and _is_viewer_secrets_file(path, resolved)):
         return None, ({"error": "Path not allowed"}, 403)
     if mutation and (
         _is_git_metadata(path) or _is_git_metadata(resolved) or _inside_git_admin_directory(path, resolved)
@@ -803,7 +974,9 @@ def file_list():
         # Skip hidden files except known safe directories
         if entry.name.startswith(".") and entry.name not in (".claude", ".genesis"):
             continue
-        if entry.name.lower() in _BLOCKED_NAMES:
+        if entry.name.lower() in _BLOCKED_NAMES and not (
+            (r := _resolve_or_none(entry)) is not None and _is_viewer_secrets_file(entry, r)
+        ):
             continue
         # Not browsable, so not listed either: a trash, or a link into one. A
         # link that cannot be resolved (a loop) is no trash; it is listed and
@@ -831,12 +1004,27 @@ def file_read():
 
     Query params:
         path – absolute file path
+
+    Every response, success or refusal, carries ``Cache-Control: no-store``:
+    a read returns file contents (with the secrets lever on, every
+    credential), and no browser disk cache or proxy may keep a copy.
     """
+    resp = make_response(_file_read_response())
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Pragma"] = "no-cache"
+    return resp
+
+
+def _file_read_response():
     if (resp := _auth_or_403()) is not None:
         return resp
-    target, err = _sanitize_path(request.args.get("path"))
+    target, err = _sanitize_path(request.args.get("path"), secrets_ok=True)
     if err:
         return jsonify(err[0]), err[1]
+    if target.name.lower() == _SECRETS_FILE_NAME:
+        # Only the lever's one file reaches here under this name; every other
+        # secrets.env is refused by _BLOCKED_NAMES in _sanitize_path.
+        logger.warning("file viewer: secrets file read: %s (remote %s)", target, request.remote_addr)
     if (layer := identity_layer.layer_of(target)) is not None:
         # CONVERSATION/STEERING: the text sessions read, saved into the local layer.
         body, status = identity_layer.read_layer(identity_layer.identity_dir(), layer)
@@ -899,11 +1087,12 @@ def file_write():
     data = request.get_json(silent=True) or {}
     content = data.get("content")
 
-    target, err = _sanitize_path(data.get("path"), mutation=True)
+    target, err = _sanitize_path(data.get("path"), mutation=True, secrets_ok=True)
     if err:
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
+    is_secrets_file = target.name.lower() == _SECRETS_FILE_NAME
     if identity_layer.is_local_layer(target):
         return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
     if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
@@ -920,9 +1109,19 @@ def file_write():
         return jsonify({"error": "File not found — use create endpoint"}), 404
 
     try:
-        target.write_text(content, encoding="utf-8")
+        if is_secrets_file:
+            _write_preserving_mode(target, content)
+        else:
+            target.write_text(content, encoding="utf-8")
     except Exception as exc:
+        if is_secrets_file:
+            logger.warning(
+                "file viewer: secrets file write FAILED (%s): %s (remote %s)",
+                type(exc).__name__, target, request.remote_addr,
+            )
         return jsonify({"error": str(exc)}), 500
+    if is_secrets_file:
+        logger.warning("file viewer: secrets file written: %s (remote %s)", target, request.remote_addr)
 
     result = {"status": "ok", "path": str(target), "size": len(content)}
     from genesis.dashboard.routes import config as config_routes

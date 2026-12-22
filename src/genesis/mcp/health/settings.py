@@ -587,6 +587,22 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # re-read at every voice session start
     ),
+    "file_viewer_secrets": SettingsDomain(
+        name="file_viewer_secrets",
+        description=(
+            "Dashboard file viewer and the install's secrets.env — master `enabled` "
+            "+ `mode` off/on. off (default) refuses it like every credential file. "
+            "on lists, reads and edits the ONE file genesis.env.secrets_path() names "
+            "(after resolving symlinks): every credential in it becomes visible and "
+            "editable to anyone with dashboard access. Other credential files and "
+            "download/rename/delete stay refused. Invalid values degrade to off. "
+            "Env kill switch GENESIS_FILE_VIEWER_SECRETS_DISABLED=1. Read live per "
+            "request — no restart."
+        ),
+        config_filename="file_viewer_secrets.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read on every file-viewer request
+    ),
     "resilience": SettingsDomain(
         name="resilience",
         description="Resilience thresholds (flapping detection, recovery, CC rate limits)",
@@ -2213,6 +2229,25 @@ def _validate_voice_act(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_file_viewer_secrets(changes: dict) -> list[str]:
+    """Validate the file-viewer secrets lever (see
+    genesis.dashboard.file_viewer_secrets_config). Rejects bad WRITES so
+    settings_update reports the error instead of persisting e.g.
+    `enabled: "false"` (truthy) or `mode: true`."""
+    from genesis.dashboard.file_viewer_secrets_config import MODES
+
+    errors: list[str] = []
+    valid_keys = ("enabled", "mode")
+    for key, value in changes.items():
+        if key not in valid_keys:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
+        elif key == "enabled" and not isinstance(value, bool):
+            errors.append("'enabled' must be a boolean")
+        elif key == "mode" and value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_voice_recency_resume(changes: dict) -> list[str]:
     """Validate voice recency-resume lever changes (see
     genesis.channels.voice.voice_recency_resume_config). Rejects bad WRITES so
@@ -2444,6 +2479,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "main_checkout_guard": _validate_main_checkout_guard,
     "voice_act": _validate_voice_act,
     "voice_recency_resume": _validate_voice_recency_resume,
+    "file_viewer_secrets": _validate_file_viewer_secrets,
     "tts": _validate_tts,
     "ws3_immunity": _validate_ws3_immunity,
     "memory_recall": _validate_memory_recall,
