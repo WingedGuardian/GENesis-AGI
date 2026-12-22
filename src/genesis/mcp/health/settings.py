@@ -2787,6 +2787,15 @@ async def resolve_gate_disable_alert(actor: str) -> None:
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"gate re-enabled via {actor}",
             )
+            # A row the TTL already closed: mark its off period ended, so a
+            # later off period pages a new row instead of reopening this one.
+            await _observations.end_ttl_expired(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                content_hash=_GATE_DISABLE_ALERT_HASH,
+                resolution_notes=f"gate re-enabled via {actor} (after TTL expiry)",
+            )
     except Exception:
         logger.warning("Gate-disable alert resolve failed", exc_info=True)
 
@@ -2856,14 +2865,18 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
     (owner ruling). ``infrastructure_alert`` rows carry a 3-day TTL, so every
     tick that finds the gate still off restarts the open row's TTL
     (``refresh_open_expiry``) instead of letting the daily expiry sweep close
-    it and a fresh, unsurfaced row page again. The row closes when the gate
-    is back on; the next off period opens, and pages, one new row. One
-    exception: if the server was down for longer than the TTL, the boot-time
-    expiry step closes the row before the first tick, which then opens and
-    pages one new row.
+    it and a fresh, unsurfaced row page again. If the TTL closed it anyway
+    (the boot-time migration sweep after an outage longer than the TTL), the
+    first tick reopens that already-paged row (``reopen_ttl_expired``), so it
+    stays one alert per off period, outages included. The row closes when the
+    gate is back on, with notes starting "gate", never "auto-expired"; the
+    next off period opens, and pages, one new row.
 
     A dashboard Settings disable still sends its own direct Telegram notice,
     so the owner gets that notice plus this alert.
+
+    A full on-then-off cycle made entirely while the runtime is down is
+    never observed, so it reads as one continuous off period.
     """
     if db is None:
         return
@@ -2899,6 +2912,16 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
                 resolution_notes="gate effectively on again (awareness tick)",
                 content_hashes=[_GATE_DISABLE_ALERT_HASH],
             )
+            # A row the TTL closed while the runtime was down, during which the
+            # gate came back on: mark that off period ended, so the next one
+            # opens and pages a new row instead of reopening this one.
+            await _observations.end_ttl_expired(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                content_hash=_GATE_DISABLE_ALERT_HASH,
+                resolution_notes="gate effectively on again (after TTL expiry)",
+            )
             return
         # Page ONCE per off period (owner ruling): while a row is open, each
         # tick re-confirms it and restarts its TTL, so the daily expiry sweep
@@ -2906,6 +2929,18 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
         # Matched on source + type + hash, any origin, so a row an older
         # writer opened under another origin is kept rather than doubled.
         if await _observations.refresh_open_expiry(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
+            return
+        # Nothing open. If only the TTL closed the newest row (the daily
+        # sweep, or the boot-time migration sweep after an outage longer than
+        # the TTL), this is the same off period: reopen that already-paged row
+        # rather than page a new one. A gate-on resolve ("gate ..." notes)
+        # never matches, so a new off period still opens and pages one row.
+        if await _observations.reopen_ttl_expired(
             db,
             source=_GATE_DISABLE_ALERT_SOURCE,
             type=_GATE_DISABLE_ALERT_TYPE,

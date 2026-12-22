@@ -859,6 +859,52 @@ async def test_reopen_clears_the_resolution_and_keeps_surfaced_at(db):
     assert await observations.reopen(db, "missing") is False
 
 
+async def _reopen_ttl(db, content_hash="hash-a"):
+    return await observations.reopen_ttl_expired(
+        db, source="tunnel_monitor", type="infrastructure_alert", content_hash=content_hash
+    )
+
+
+@pytest.mark.parametrize("notes", ["auto-expired (TTL)", "auto-expired (TTL, migration sweep)"])
+async def test_reopen_ttl_expired_reopens_a_ttl_closed_newest_row(db, notes):
+    await _hashed(db, "r1", "hash-a")
+    await observations.mark_surfaced(db, ["r1"], "2026-01-01T01:00:00")
+    surfaced = (await observations.get_by_id(db, "r1"))["surfaced_at"]
+    await observations.resolve(db, "r1", resolved_at="2026-01-04T00:00:00", resolution_notes=notes)
+
+    assert await _reopen_ttl(db) == 1
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 0
+    assert row["resolved_at"] is None and row["resolution_notes"] is None
+    assert row["expires_at"] > "2026-01-04"  # one TTL from now
+    assert row["surfaced_at"] == surfaced
+    assert await _reopen_ttl(db) == 0  # already open
+
+
+async def test_reopen_ttl_expired_leaves_a_condition_cleared_row(db):
+    await _hashed(db, "r1", "hash-a")
+    await observations.resolve(
+        db, "r1", resolved_at="2026-01-04T00:00:00", resolution_notes="tunnel answers"
+    )
+    assert await _reopen_ttl(db) == 0
+    assert not await _open(db, "r1")
+    assert await _reopen_ttl(db, "hash-none") == 0  # no row at all
+
+
+async def test_reopen_ttl_expired_looks_only_at_the_newest_row(db):
+    await _hashed(db, "old", "hash-a", created_at="2026-01-01T00:00:00")
+    await _hashed(db, "new", "hash-a", created_at="2026-01-03T00:00:00")
+    await observations.resolve(
+        db, "old", resolved_at="2026-01-02T00:00:00", resolution_notes="auto-expired (TTL)"
+    )
+    await observations.resolve(
+        db, "new", resolved_at="2026-01-04T00:00:00", resolution_notes="tunnel answers"
+    )
+    assert await _reopen_ttl(db) == 0
+    assert not await _open(db, "old")
+
+
 async def test_set_expires_at_moves_only_an_open_row(db):
     await _hashed(db, "e1", "hash-a")
     assert await observations.set_expires_at(db, "e1", "2026-01-09T00:00:00") is True
@@ -881,3 +927,37 @@ async def test_update_content_rewrites_only_an_open_row_and_keeps_surfacing(db):
     assert await observations.update_content(db, "c1", "new text") is False  # unchanged
     await observations.resolve(db, "c1", resolved_at="2026-01-02T00:00:00", resolution_notes="x")
     assert await observations.update_content(db, "c1", "later") is False
+
+
+async def test_end_ttl_expired_marks_only_a_ttl_closed_newest_row(db):
+    """end_ttl_expired rewrites the note of a TTL-closed newest row (so
+    reopen_ttl_expired then leaves it alone) and touches nothing else."""
+    from genesis.db.crud import observations
+
+    async def make(row_id, created, notes):
+        await observations.create(
+            db, id=row_id, source="s", type="infrastructure_alert", content="c",
+            priority="critical", created_at=created, content_hash="h",
+        )
+        await db.execute(
+            "UPDATE observations SET resolved = 1, resolution_notes = ? WHERE id = ?",
+            (notes, row_id),
+        )
+        await db.commit()
+
+    await make("old", "2026-01-01T00:00:00+00:00", "auto-expired (TTL)")
+    await make("new", "2026-01-02T00:00:00+00:00", "auto-expired (TTL, migration sweep)")
+    n = await observations.end_ttl_expired(
+        db, source="s", type="infrastructure_alert", content_hash="h", resolution_notes="ended",
+    )
+    assert n == 1
+    rows = {r["id"]: r for r in await db.execute_fetchall("SELECT id, resolution_notes FROM observations")}
+    assert rows["new"]["resolution_notes"] == "ended"
+    assert rows["old"]["resolution_notes"] == "auto-expired (TTL)"  # not the newest: untouched
+    assert await observations.reopen_ttl_expired(
+        db, source="s", type="infrastructure_alert", content_hash="h",
+    ) == 0
+    # A newest row closed for another reason is left alone.
+    assert await observations.end_ttl_expired(
+        db, source="s", type="infrastructure_alert", content_hash="h", resolution_notes="x",
+    ) == 0

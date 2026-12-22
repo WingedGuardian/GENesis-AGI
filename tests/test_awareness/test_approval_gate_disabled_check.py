@@ -263,6 +263,133 @@ async def test_open_alert_past_its_ttl_survives_the_sweep_and_is_not_redone(db, 
     assert unsurfaced == []
 
 
+async def test_outage_longer_than_the_ttl_reopens_the_same_paged_row(db, policy_dir):
+    """The server was down past the 3-day TTL while the gate stayed off: the
+    boot-time migration sweep closes the open row before any tick runs. The
+    first tick reopens that already-paged row instead of paging a new one."""
+    from datetime import UTC, datetime
+
+    from genesis.db.crud import observations
+    from genesis.db.schema._migrations import _migrate_add_columns
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (row,) = await _rows(db, resolved=False)
+    await _backdate(db, row["id"], days=4)
+
+    await _migrate_add_columns(db)  # the boot path's expiry sweep
+    (swept,) = await _rows(db)
+    assert swept["resolved"] == 1
+    assert swept["resolution_notes"].startswith("auto-expired")
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    all_rows = await _rows(db)
+    assert [r["id"] for r in all_rows] == [row["id"]]
+    assert all_rows[0]["resolved"] == 0
+    assert all_rows[0]["surfaced_at"] is not None  # already paged
+    assert all_rows[0]["expires_at"] > datetime.now(UTC).isoformat()
+    assert await observations.get_unsurfaced(db, priority_filter=("critical",)) == []
+
+
+async def test_gate_fixed_during_an_outage_then_off_again_pages_one_new_row(db, policy_dir):
+    """The gate was turned back on while the server was down past the TTL: the
+    boot sweep closed the row as auto-expired and no tick saw the gate off
+    again before it came back on. The gate-on tick marks that period ended, so
+    a later off period opens and pages a new row instead of reopening the old,
+    already-paged one."""
+    from genesis.db.crud import observations
+    from genesis.db.schema._migrations import _migrate_add_columns
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    await _backdate(db, first["id"], days=4)  # paged, then a long outage
+
+    await _migrate_add_columns(db)  # boot sweep closes it as auto-expired
+    cfg.write_text("manual_approval_required: true\n")  # fixed during the outage
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (ended,) = await _rows(db, resolved=True)
+    assert not ended["resolution_notes"].startswith("auto-expired")
+
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    (new,) = await _rows(db, resolved=False)
+    assert new["id"] != first["id"]
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    assert [r["id"] for r in unsurfaced] == [new["id"]]
+
+
+async def test_mcp_reenable_after_a_ttl_close_ends_that_off_period(tmp_path, policy_dir, monkeypatch):
+    """The settings tool re-enables the gate when the TTL already closed the
+    row (no tick saw the gate on): the writer marks that off period ended, so
+    a later off period pages a new row instead of reopening the old one."""
+    import aiosqlite
+
+    from genesis.db.crud import observations
+    from genesis.db.schema import create_all_tables
+    from genesis.db.schema._migrations import _migrate_add_columns
+
+    db_path = tmp_path / "genesis.db"
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: db_path)
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+
+    async with aiosqlite.connect(db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        await create_all_tables(conn)
+        await conn.commit()
+        cfg.write_text("manual_approval_required: false\n")
+        await settings_mod.reconcile_gate_disable_alert(conn, policy_loader=_loader(cfg))
+        (first,) = await _rows(conn, resolved=False)
+        await _backdate(conn, first["id"], days=4)
+        await _migrate_add_columns(conn)  # boot sweep: auto-expired
+
+    await settings_mod.resolve_gate_disable_alert("test settings_update")
+
+    async with aiosqlite.connect(db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        (ended,) = await _rows(conn, resolved=True)
+        assert ended["resolution_notes"].startswith("gate re-enabled via test settings_update")
+        await settings_mod.reconcile_gate_disable_alert(conn, policy_loader=_loader(cfg))
+        (new,) = await _rows(conn, resolved=False)
+        assert new["id"] != first["id"]
+        unsurfaced = await observations.get_unsurfaced(conn, priority_filter=("critical",))
+        assert [r["id"] for r in unsurfaced] == [new["id"]]
+
+
+async def test_gate_on_then_off_again_after_a_paged_period_pages_one_new_row(db, policy_dir):
+    """A row closed by the gate coming back on is NOT reopened by the next off
+    period (that is a new period): one new, unsurfaced row pages once."""
+    from genesis.db.crud import observations
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    await _backdate(db, first["id"], days=1)  # paged
+
+    cfg.write_text("manual_approval_required: true\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (closed,) = await _rows(db, resolved=True)
+    assert not closed["resolution_notes"].startswith("auto-expired")
+
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    assert [r["id"] for r in await _rows(db, resolved=True)] == [first["id"]]
+    (new,) = await _rows(db, resolved=False)
+    assert new["id"] != first["id"]
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    assert [r["id"] for r in unsurfaced] == [new["id"]]
+
+
 async def test_new_off_period_after_resolve_opens_exactly_one_new_row(db, policy_dir):
     tmp, _ = policy_dir
     cfg = tmp / "autonomous_cli_policy.yaml"
