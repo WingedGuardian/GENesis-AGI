@@ -596,7 +596,8 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
             "(after resolving symlinks): every credential in it becomes visible and "
             "editable to anyone with dashboard access. Other credential files and "
             "download/rename/delete stay refused. Invalid values degrade to off. "
-            "Env kill switch GENESIS_FILE_VIEWER_SECRETS_DISABLED=1. Read live per "
+            "Env kill switch GENESIS_FILE_VIEWER_SECRETS_DISABLED (any value but "
+            "empty/0/false/no/off); an unreadable config layer also means off. Read live per "
             "request — no restart."
         ),
         config_filename="file_viewer_secrets.yaml",

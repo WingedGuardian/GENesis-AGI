@@ -20,10 +20,13 @@ Modes:
 The owner accepted the exposure (2026-12-22): while the lever is ``on``, every
 credential in the file is visible and editable to anyone with dashboard access.
 
-A missing or corrupt config degrades to DEFAULTS; an invalid ``mode`` (including
+A missing base config degrades to DEFAULTS; a base or overlay that exists but
+cannot be read or parsed (a dangling overlay symlink included) forces ``off``,
+never the last layer that did read. An invalid ``mode`` (including
 an unquoted YAML ``on``, which parses as the boolean True) or a non-boolean
 ``enabled`` degrades to ``off``. The env kill switch
-``GENESIS_FILE_VIEWER_SECRETS_DISABLED=1`` forces ``off``.
+``GENESIS_FILE_VIEWER_SECRETS_DISABLED`` forces ``off`` when set to any value
+except empty, ``0``, ``false``, ``no`` or ``off``.
 
 Dependency rule: stdlib + yaml + genesis.env + genesis._config_overlay only;
 ``genesis.mcp.health.settings`` imports the public ``MODES`` from here (never
@@ -61,29 +64,55 @@ def _base_path() -> Path:
     return repo_root() / "config" / _CONFIG_NAME
 
 
+#: What every unreadable layer yields: the lever OFF, whatever any other layer
+#: says. Falling back to "the layers that did read" would let an older, more
+#: permissive layer take effect when the one that turned the lever off cannot be
+#: read (a dangling overlay symlink, a YAML typo).
+_UNVERIFIABLE: dict[str, Any] = {"enabled": False, "mode": "off"}
+
+
 def load_config() -> dict[str, Any]:
     """Read the merged config fresh — per call, NO cache.
 
-    Deep-merges (defaults <- base yaml <- .local.yaml overlay). Missing or
-    corrupt files degrade layer by layer toward DEFAULTS.
+    Deep-merges (defaults <- base yaml <- .local.yaml overlay) when every layer
+    reads cleanly; the overlay keeps its normal precedence (user config dir
+    first, then the repo sibling). FAILS CLOSED otherwise: a base file that
+    exists but cannot be read or is not a mapping, or ANY overlay that cannot
+    be inspected or parsed (strict ``merge_local_overlay``, so a dangling user
+    overlay is read and fails rather than silently falling back to the
+    sibling), returns an OFF config. A missing base file is not a failure.
     """
     merged = copy.deepcopy(DEFAULTS)
     base_path = _base_path()
     base: dict[str, Any] = {}
     try:
-        loaded = yaml.safe_load(base_path.read_text()) or {}
-        if isinstance(loaded, dict):
-            base = loaded
+        loaded = yaml.safe_load(base_path.read_text())
     except FileNotFoundError:
-        pass
+        loaded = None
     except Exception:
-        logger.warning("file_viewer_secrets base config unreadable at %s", base_path)
+        logger.warning("file_viewer_secrets base config unreadable at %s — lever off", base_path)
+        return dict(_UNVERIFIABLE)
+    if loaded is not None:
+        if not isinstance(loaded, dict):
+            logger.warning("file_viewer_secrets base config at %s is not a mapping — lever off", base_path)
+            return dict(_UNVERIFIABLE)
+        base = loaded
     try:
-        base = merge_local_overlay(base, base_path)
+        base = merge_local_overlay(base, base_path, strict=True)
     except Exception:
-        logger.warning("file_viewer_secrets overlay merge failed", exc_info=True)
+        # strict mode raises without the parser's message (it can carry values).
+        logger.warning("file_viewer_secrets overlay unreadable — lever off", exc_info=True)
+        return dict(_UNVERIFIABLE)
     merged.update(base)
     return merged
+
+
+def _kill_switch_set() -> bool:
+    """Is the env kill switch set? Any value except empty, ``0``, ``false``,
+    ``no`` or ``off`` counts: an operator who writes ``=true`` or ``=yes``
+    meant "off", and a switch that ignored them would leave the lever on."""
+    value = os.environ.get(_ENV_KILL_SWITCH, "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
 
 
 def effective_mode() -> str:
@@ -92,7 +121,7 @@ def effective_mode() -> str:
     Env kill switch -> ``off``. Master ``enabled`` not exactly True -> ``off``.
     Any ``mode`` other than the string ``"on"`` -> ``off``.
     """
-    if os.environ.get(_ENV_KILL_SWITCH) == "1":
+    if _kill_switch_set():
         return "off"
     try:
         cfg = load_config()

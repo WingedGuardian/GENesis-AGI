@@ -473,7 +473,9 @@ def test_the_sweep_leaves_a_stale_temp_another_user_owns(client, root, monkeypat
     monkeypatch.setattr(files_mod.os, "geteuid", lambda: other_uid)
     monkeypatch.setattr(files_mod.os, "stat", stat_as_other_owner)
 
-    assert _write(client, root / "secrets.env").status_code == 200
+    # The sweep itself, as a write runs it. (A full write here would now be
+    # refused: the faked owner cannot be given to the new copy.)
+    files_mod._sweep_stale_temps(target)
     assert stale.exists()
 
 
@@ -518,3 +520,163 @@ def test_read_responses_carry_no_store(client, root):
     refused = _read(client, root / "secrets.env")
     assert refused.status_code == 403
     assert refused.headers["Cache-Control"] == "no-store"
+
+
+# ── An unreadable layer turns the lever OFF, never the last permissive one ─
+
+
+@pytest.fixture()
+def layers(tmp_path, monkeypatch):
+    """The lever's three layers in tmp: base, repo-sibling overlay, user overlay."""
+    from genesis import _config_overlay
+
+    base = tmp_path / "layers" / "file_viewer_secrets.yaml"
+    base.parent.mkdir()
+    user_dir = tmp_path / "layers-user"
+    user_dir.mkdir()
+    monkeypatch.setattr(lever, "_base_path", lambda: base)
+    monkeypatch.setattr(_config_overlay, "_user_config_dir", lambda: user_dir)
+    monkeypatch.delenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", raising=False)
+    return {
+        "base": base,
+        "sibling": base.with_name("file_viewer_secrets.local.yaml"),
+        "user": user_dir / "file_viewer_secrets.local.yaml",
+    }
+
+
+def test_a_dangling_disabling_user_overlay_over_an_enabled_sibling_is_off(layers, tmp_path):
+    layers["base"].write_text('mode: "off"\n')
+    layers["sibling"].write_text('mode: "on"\n')  # an older, permissive overlay
+    gone = tmp_path / "moved-dotfiles" / "file_viewer_secrets.local.yaml"
+    layers["user"].symlink_to(gone)  # the overlay that turned it off, now dangling
+    assert lever.effective_mode() == "off"
+
+
+def test_a_malformed_overlay_over_an_enabled_base_is_off(layers):
+    layers["base"].write_text('mode: "on"\n')
+    layers["user"].write_text("mode: [unclosed\n")
+    assert lever.effective_mode() == "off"
+
+
+def test_a_non_mapping_overlay_over_an_enabled_base_is_off(layers):
+    layers["base"].write_text('mode: "on"\n')
+    layers["sibling"].write_text("- on\n")
+    assert lever.effective_mode() == "off"
+
+
+def test_a_non_mapping_base_under_an_enabled_overlay_is_off(layers):
+    layers["base"].write_text("- just\n- a list\n")
+    layers["sibling"].write_text('mode: "on"\n')
+    assert lever.effective_mode() == "off"
+
+
+def test_readable_overlays_keep_their_precedence(layers):
+    layers["base"].write_text('mode: "off"\n')
+    assert lever.effective_mode() == "off"
+    layers["sibling"].write_text('mode: "on"\n')
+    assert lever.effective_mode() == "on"  # sibling over base
+    layers["user"].write_text('mode: "off"\n')
+    assert lever.effective_mode() == "off"  # user dir over sibling
+    layers["user"].write_text('mode: "on"\n')
+    layers["sibling"].write_text('mode: "off"\n')
+    assert lever.effective_mode() == "on"
+    layers["user"].unlink()
+    layers["base"].unlink()  # a MISSING base is not a failure
+    layers["sibling"].write_text('mode: "on"\n')
+    assert lever.effective_mode() == "on"
+
+
+def test_the_gate_reads_the_lever_through_the_same_loader(client, root, tmp_path, monkeypatch):
+    """secrets_visible() and effective_mode() share load_config: a dangling
+    user overlay over an enabled sibling keeps the file refused at the route."""
+    from genesis import _config_overlay
+
+    _set_lever(root, 'mode: "off"\n')
+    (tmp_path / "file_viewer_secrets.local.yaml").write_text('mode: "on"\n')
+    user_dir = tmp_path / "gate-user"
+    user_dir.mkdir()
+    (user_dir / "file_viewer_secrets.local.yaml").symlink_to(tmp_path / "nowhere.yaml")
+    monkeypatch.setattr(_config_overlay, "_user_config_dir", lambda: user_dir)
+    assert lever.secrets_visible() is False
+    assert _read(client, root / "secrets.env").status_code == 403
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "TRUE", "on"])
+def test_the_kill_switch_takes_any_truthy_value(client, root, monkeypatch, value):
+    _set_lever(root, 'mode: "on"\n')
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", value)
+    assert lever.effective_mode() == "off"
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "no", "off"])
+def test_the_kill_switch_unset_values_leave_the_lever_alone(root, monkeypatch, value):
+    _set_lever(root, 'mode: "on"\n')
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", value)
+    assert lever.effective_mode() == "on"
+
+
+# ── Owner and group are verified, never assumed (CodeRabbit Major) ──
+
+
+def _fstat_with(monkeypatch, *, uid_delta=0, gid_delta=0):
+    import os
+
+    real_fstat = os.fstat
+
+    def fake(fd):
+        st = real_fstat(fd)
+        fields = list(st)
+        fields[stat.ST_UID] += uid_delta
+        fields[stat.ST_GID] += gid_delta
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(files_mod.os, "fstat", fake)
+
+
+@pytest.mark.parametrize(("uid_delta", "gid_delta"), [(0, 1), (1, 0)])
+def test_an_unkept_owner_or_group_refuses_the_save(client, root, monkeypatch, uid_delta, gid_delta):
+    _set_lever(root, 'mode: "on"\n')
+    secrets = root / "secrets.env"
+    secrets.chmod(0o640)
+
+    def denied(*_a, **_k):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(files_mod.os, "fchown", denied)
+    _fstat_with(monkeypatch, uid_delta=uid_delta, gid_delta=gid_delta)
+    resp = _write(client, secrets)
+    assert resp.status_code == 409
+    error = resp.get_json()["error"]
+    assert "owner and group" in error and "pretend" not in error and str(root) not in error
+    assert secrets.read_text() == _CONTENT
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o640
+    assert sorted(p.name for p in root.iterdir()) == ["secrets.env"]
+
+
+def test_a_denied_fchown_that_already_matches_still_saves(client, root, monkeypatch):
+    """The same user owns both: fchown is refused but nothing changes hands."""
+    _set_lever(root, 'mode: "on"\n')
+
+    def denied(*_a, **_k):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(files_mod.os, "fchown", denied)
+    assert _write(client, root / "secrets.env").status_code == 200
+    assert (root / "secrets.env").read_text() == "API_KEY=changed\n"
+
+
+# ── A symlinked SECRETS_PATH is written THROUGH, the link kept ──────
+
+
+def test_a_symlinked_configured_path_is_written_through(client, root, monkeypatch):
+    _set_lever(root, 'mode: "on"\n')
+    real = root / "secrets.env"
+    (root / "conf").mkdir()
+    link = root / "conf" / "secrets.env"
+    link.symlink_to(real)
+    monkeypatch.setattr("genesis.env.secrets_path", lambda: link)
+    resp = _write(client, link)
+    assert resp.status_code == 200
+    assert link.is_symlink() and link.resolve() == real.resolve()
+    assert real.read_text() == "API_KEY=changed\n"
+    assert sorted(p.name for p in (root / "conf").iterdir()) == ["secrets.env"]

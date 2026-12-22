@@ -13,5 +13,8 @@
   The write is atomic, keeps the file's mode and owner, and uses a git-ignored temp
   name. File-viewer reads are sent with `Cache-Control: no-store`. Each read and
   write logs a warning with the path and the caller's address, never the contents.
-  Invalid values fall back to off, and `GENESIS_FILE_VIEWER_SECRETS_DISABLED=1`
-  forces it off.
+  Invalid values fall back to off, a config layer that cannot be read or parsed
+  (a dangling overlay symlink included) means off, and
+  `GENESIS_FILE_VIEWER_SECRETS_DISABLED` set to any value except empty, `0`,
+  `false`, `no` or `off` forces it off. A save whose temp file cannot be given the
+  original's owner and group is refused, leaving the file unchanged.

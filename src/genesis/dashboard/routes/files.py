@@ -692,14 +692,27 @@ def _sweep_stale_temps(target: Path) -> None:
             continue
 
 
+class SecretsOwnershipError(OSError):
+    """The new copy cannot carry the secrets file's owner and group."""
+
+    MESSAGE = (
+        "secrets.env not written: the server cannot give the new copy the file's "
+        "owner and group, so its permissions could reach a different group."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.MESSAGE)
+
+
 def _write_preserving_mode(target: Path, content: str) -> None:
     """Replace *target* atomically, keeping its permission bits and owner.
 
     Used for the secrets file only: a torn write there loses every credential
     the services load at their next start. The temp file is created 0600 by
     ``mkstemp`` in the same directory, under a name ``.gitignore`` covers, and
-    given the original owner (best-effort) and mode through its open
-    descriptor before the rename, so the file is never wider than it was, not
+    given the original owner and group (verified: when they cannot be kept the
+    temp is removed and :class:`SecretsOwnershipError` refuses the save, the
+    original untouched) and mode through its open descriptor before the rename, so the file is never wider than it was, not
     even for an instant, and no path-based chmod can be raced. The directory
     is fsynced after the rename so the new entry survives a power loss.
     """
@@ -709,12 +722,19 @@ def _write_preserving_mode(target: Path, content: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=os.fspath(target.parent), prefix=_temp_prefix(target), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            # Owner first, and VERIFIED before any content is written: the
+            # original's mode is about to be applied, and that mode is only safe
+            # on the original's owner and group (0640 on the server's own group
+            # could expose the file to a group the original never named). When
+            # fchown is not permitted, the check below refuses the save.
+            with contextlib.suppress(OSError):
+                os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            now = os.fstat(fh.fileno())
+            if (now.st_uid, now.st_gid) != (st.st_uid, st.st_gid):
+                raise SecretsOwnershipError
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-            # Not ours to give away when it fails; the server's own uid/gid stays.
-            with contextlib.suppress(PermissionError):
-                os.fchown(fh.fileno(), st.st_uid, st.st_gid)
             os.fchmod(fh.fileno(), mode)
         os.replace(tmp, target)
     except BaseException:
@@ -1125,6 +1145,12 @@ def file_write():
             _write_preserving_mode(target, content)
         else:
             target.write_text(content, encoding="utf-8")
+    except SecretsOwnershipError:
+        logger.warning(
+            "file viewer: secrets file write refused (owner/group cannot be kept), "
+            "file untouched: %s (remote %s)", target, request.remote_addr,
+        )
+        return jsonify({"error": SecretsOwnershipError.MESSAGE}), 409
     except Exception as exc:
         if is_secrets_file:
             logger.warning(
