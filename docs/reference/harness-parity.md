@@ -17,6 +17,19 @@ for approval behavior and the restricted unattended tool set. Neither external
 client has Claude Code's full transcript processing, compaction and end-of-session
 hooks, cross-session visibility, PR updates or code graph reminders.
 
+## MCP tool classification
+
+The [shared classification](../../config/mcp_tool_classification.toml) lists
+the existing Codex preapprovals by Genesis server and tool. Update the file
+and Codex's explicit approval entries together when changing that policy. The
+[owner launcher tests](../../tests/test_scripts/test_codex_owner_mcp.py) check
+both directions and preserve the prompt default on all four Genesis servers.
+
+The file also records which tools Antigravity will load eagerly when its MCP
+wiring lands. Eager loading controls when tool schemas are available. Writes
+such as storing a memory or changing a session ledger still require their
+normal approvals.
+
 ## Project instruction delivery
 
 AGENTS.md now links to the [Genesis Capability Surface](capability-surface.md)
