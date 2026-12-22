@@ -67,6 +67,9 @@ write-backs, but it still re-applies the external-world provenance label
 (`Memory·external`) and emits the gate-4 injection-shadow record for any
 blockable content it injects locally — the same injection-defense invariant the
 server path enforces. It self-heals on the next prompt once the server is back.
+On the server path, a note written by the session observer (tag `session_note`)
+renders as `Memory·observed`: it is the observer's inference from a session's tool
+activity, not a record a session wrote itself (the degraded path does not label it yet).
 
 ## Run budget — a soft deadline and a hard stop, both counted from process start
 
