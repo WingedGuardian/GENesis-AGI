@@ -2160,7 +2160,10 @@ axis 1 above; keep the two in step:
 
 **When Claude Code loads the PR-opening hook, `gh pr create` on the configured
 public repo is refused until a reviewer has read the branch
-(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).**
+(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** The same
+holds on a repository `repo_scope` proves is not Genesis's (`other`: a profile README, a
+scratch repo; owner, 2026-12-14); the private fork, the companion repositories and anything it cannot
+classify stay out of scope.
 In Codex, complete the independent review before opening the PR
 and retain its evidence. The Claude Code transcript check and waiver mechanics
 below are specific to that hook. Codex enforcement is tracked in #3864. This
