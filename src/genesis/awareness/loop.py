@@ -610,7 +610,7 @@ _INFRA_POSTURE_DETAIL = {
         "Code sessions (each spawns MCP subprocess trees) can exhaust it and hit "
         "'Cannot fork' while memory/CPU read green. Re-run scripts/bootstrap.sh "
         "(lib/memory_resilience.sh's pid_budget_apply lays a user-.slice "
-        "TasksMax=60% drop-in), or raise TasksMax manually if resources permit"
+        "TasksMax=80% drop-in), or raise TasksMax manually if resources permit"
     ),
     "oom_adj_declaration_not_applied": (
         "a genesis unit's DECLARED OOMScoreAdjust is not the value the kernel is "
@@ -3381,6 +3381,110 @@ async def _resolve_pid_budget_alert(db, pct: float | None) -> None:
         logger.info("PID budget healthy again: resolved %d alert observation(s)", resolved)
 
 
+_SESSIONS_SLICE = "genesis.slice"
+_SESSIONS_ALERT_PCT = 90.0
+# Below this the note resolves; the gap to the alert line stops a reading that
+# swings around 90% from opening and closing a row every tick.
+_SESSIONS_RESOLVE_PCT = 80.0
+_SESSIONS_SOURCE = "sessions_budget_monitor"
+_SESSIONS_ALERT_COOLDOWN_S = 3600.0
+_last_sessions_alert: float = 0.0
+
+
+def _sessions_budget(proc_self_cgroup: str = "/proc/self/cgroup",
+                     cgroup_root: str = "/sys/fs/cgroup") -> tuple[int, int] | None:
+    """(current, max) tasks of the Claude Code sessions' slice, or None.
+
+    The slice is a sibling of the server's app.slice under the user manager, so
+    it is found from the server's own cgroup path. None when the path, the
+    files or a finite cap are missing (an install without the slice cap).
+    """
+    try:
+        lines = Path(proc_self_cgroup).read_text().splitlines()
+        # The unified (v2) entry: "0::<path>" (on a hybrid host it is not first).
+        path = next(ln[3:] for ln in lines if ln.startswith("0::"))
+        marker = "/user@"
+        i = path.find(marker)
+        if i < 0:
+            return None
+        j = path.find("/", i + 1)
+        manager = path if j < 0 else path[:j]
+        base = Path(cgroup_root + manager) / _SESSIONS_SLICE
+        cap = (base / "pids.max").read_text().strip()
+        if cap == "max":
+            return None
+        return int((base / "pids.current").read_text().strip()), int(cap)
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
+async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> None:
+    """Note, without paging, when Claude Code sessions near their shared task cap.
+
+    The sessions' slice is capped below the user's budget on purpose
+    (scripts/systemd/genesis.slice.template), so the server shares the rest of
+    the budget with its own background sessions, services and login shells:
+    reaching that cap means a new session may fail to start, not that Genesis is
+    at risk. So it is a 'high' observation at most once an hour, never a page,
+    under its own source so the user slice's resolve never closes it; it
+    resolves here once the reading drops below _SESSIONS_RESOLVE_PCT.
+    """
+    global _last_sessions_alert  # noqa: PLW0603
+    if db is None:
+        return
+    if reading is None:
+        reading = _sessions_budget()
+    if reading is None:
+        return
+    current, maximum = reading
+    if maximum <= 0:
+        return
+    pct = current * 100.0 / maximum
+    if pct < _SESSIONS_RESOLVE_PCT:
+        try:
+            if await observations.has_unresolved_matching(
+                db, source=_SESSIONS_SOURCE, content_like="%"
+            ):
+                await observations.resolve_by_source_and_type(
+                    db,
+                    source=_SESSIONS_SOURCE,
+                    type="infrastructure_alert",
+                    resolved_at=datetime.now(UTC).isoformat(),
+                    resolution_notes=f"Claude Code sessions back below {_SESSIONS_RESOLVE_PCT:.0f}% of their cap",
+                )
+                _last_sessions_alert = 0.0
+        except Exception:
+            logger.debug("Failed to resolve sessions budget observation", exc_info=True)
+        return
+    if pct < _SESSIONS_ALERT_PCT:
+        return
+    now = _pid_clock()
+    if _last_sessions_alert and now - _last_sessions_alert < _SESSIONS_ALERT_COOLDOWN_S:
+        return
+    _last_sessions_alert = now
+    try:
+        # One row per episode: while a note is still open, the reading is not
+        # news (the hand-off in _check_pid_budget and the tick both call this).
+        if await observations.has_unresolved_matching(db, source=_SESSIONS_SOURCE, content_like="%"):
+            return
+        await observations.create(
+            db,
+            id=str(uuid.uuid4()),
+            source=_SESSIONS_SOURCE,
+            type="infrastructure_alert",
+            content=(
+                f"Claude Code sessions are at {current}/{maximum} tasks of their shared "
+                f"cap ({_SESSIONS_SLICE}). A new session, or a tool inside one, may fail "
+                "with 'Cannot fork' until some sessions close. The server, its "
+                "services and the background sessions it launches run outside this cap."
+            ),
+            priority="high",
+            created_at=datetime.now(UTC).isoformat(),
+        )
+    except Exception:
+        logger.warning("sessions budget observation failed", exc_info=True)
+
+
 async def _check_pid_budget(db, budget: dict | None = None) -> None:
     """Alert (explanatorily) when the BINDING cgroup PID/task budget runs low.
 
@@ -3428,6 +3532,25 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
         except Exception:
             logger.warning("pid budget breakdown could not run", exc_info=True)
     scope = budget.get("scope")
+    # The user slice is filling because the sessions filled their own cap: that
+    # cap working as designed is a dashboard note, not a page telling the owner
+    # to raise the user-slice limit (owner ruling 2026-12-16). Only while the
+    # tasks outside the sessions' slice are inside their own share: when they
+    # are not, the server's share is being squeezed and that still pages.
+    sessions = _sessions_budget()
+    if (
+        sessions is not None
+        and isinstance(scope, str)
+        and scope.startswith("user-")
+        and scope.endswith(".slice")
+        and sessions[1] > 0
+        and sessions[0] * 100.0 / sessions[1] >= _SESSIONS_ALERT_PCT
+    ):
+        others = (budget.get("current") or 0) - sessions[0]
+        others_share = (budget.get("max") or 0) - sessions[1]
+        if others_share > 0 and others * 100.0 / others_share < _SESSIONS_ALERT_PCT:
+            await _check_sessions_budget(db, sessions)
+            return
     now = _pid_clock()
     # Per-scope cooldown with escalation bypass: fire when the scope is new, its
     # window expired, or it ESCALATED to a higher severity; suppress a same-or-lower
@@ -3478,7 +3601,7 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
         where = f"{scope} PID budget" if scope else "User-slice PID budget"
         remedy = (
             "This is the per-user systemd TasksMax sub-cap. Raise the user-.slice "
-            "TasksMax (Genesis provisions 60% of the container PID budget by default) "
+            "TasksMax (Genesis provisions 80% of the container PID budget by default) "
             "or reduce concurrent sessions."
         )
     # Set before the await so a failed create still cools per-tick retries for the
@@ -3496,7 +3619,7 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
             type="infrastructure_alert",
             content=(
                 f"{where} at {pct:.0f}% ({current}/{maximum} tasks). When it fills, new "
-                f"processes fail with 'Cannot fork' even though memory/CPU/disk are fine. "
+                f"processes fail with 'Cannot fork' (a task limit, separate from memory). "
                 f"Each Claude Code session spawns MCP subprocess trees. {remedy}"
                 + (f" {breakdown['text']}" if breakdown else "")
                 + (
@@ -4685,6 +4808,7 @@ class AwarenessLoop:
             # internally. The blind spot that let a `Cannot fork` happen while every
             # other axis read green; the alert explains the binding sub-cap + remedy.
             await _check_pid_budget(self._db)
+            await _check_sessions_budget(self._db)
 
             # CC silent-cap detection — counts recent empty-output cognitive
             # completions (recorded by the invoker) and alerts on a run. Guarded

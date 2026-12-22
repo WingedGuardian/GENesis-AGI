@@ -19,6 +19,8 @@ from genesis.awareness import loop
 @pytest.fixture(autouse=True)
 def _reset_cooldown_and_mock_create(monkeypatch):
     monkeypatch.setattr(loop, "_last_pid_alerts", {})
+    # The sessions' slice is read from the live cgroup tree; pin it to "no reading".
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: None)
     create = AsyncMock()
     monkeypatch.setattr(loop.observations, "create", create)
     return create
@@ -81,7 +83,7 @@ async def test_slice_scope_names_user_slice_remedy(_reset_cooldown_and_mock_crea
     )
     content = create.await_args.kwargs["content"]
     assert "TasksMax" in content
-    assert "60%" in content  # the provisioned user-slice default
+    assert "80%" in content  # the provisioned user-slice default
 
 
 @pytest.mark.asyncio
@@ -539,3 +541,48 @@ async def test_healthy_with_no_db_does_nothing(_reset_cooldown_and_mock_create, 
     await loop._check_pid_budget(None, budget=_budget("healthy", 41.0))
     assert store.probe_calls == []
     store.resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_user_slice_filled_by_the_sessions_cap_is_a_note_not_a_page(
+    _reset_cooldown_and_mock_create, monkeypatch
+):
+    """The sessions filling their own cap is the design working: a 'high'
+    dashboard note naming that cap, never a critical page to raise the slice."""
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1700, 1800))
+    monkeypatch.setattr(loop, "_last_sessions_alert", 0.0)
+    # The who-holds-it snapshot is still taken: the hand-off comes after it.
+    from genesis.observability import pid_breakdown
+
+    snaps = []
+    monkeypatch.setattr(pid_breakdown, "snapshot_for", lambda b: snaps.append(b))
+    monkeypatch.setattr(loop.observations, "has_unresolved_matching", AsyncMock(return_value=False))
+    budget = _budget("error", 90.0, 2600, 3000, scope="user-1000.slice")
+    budget["path"] = "/sys/fs/cgroup/user.slice/user-1000.slice"
+    # Outside the sessions' slice: 2600 - 1700 = 900 of its 1200 share (75%).
+    await loop._check_pid_budget(object(), budget)
+    assert len(snaps) == 1
+    assert create.await_count == 1
+    kwargs = create.await_args.kwargs
+    assert kwargs["priority"] == "high"
+    assert "shared cap" in kwargs["content"]
+
+
+@pytest.mark.asyncio
+async def test_squeezed_server_share_still_pages_while_sessions_are_full(
+    _reset_cooldown_and_mock_create, monkeypatch
+):
+    """The sessions near their own cap must not hide a squeeze on the rest: here
+    the tasks outside the sessions' slice (2950 - 1640 = 1310) are past their
+    1200 share, so the server is about to hit 'Cannot fork' and that pages."""
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1640, 1800))
+    monkeypatch.setattr(loop, "_last_sessions_alert", 0.0)
+    await loop._check_pid_budget(
+        object(), _budget("error", 98.3, 2950, 3000, scope="user-1000.slice")
+    )
+    assert create.await_count == 1
+    kwargs = create.await_args.kwargs
+    assert kwargs["priority"] == "critical"
+    assert "shared cap" not in kwargs["content"]

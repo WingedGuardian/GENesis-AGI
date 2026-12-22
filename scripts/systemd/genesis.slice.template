@@ -1,0 +1,20 @@
+[Unit]
+Description=Genesis Claude Code sessions (interactive slots, indexing, code-search readers)
+
+[Slice]
+# One task cap for the Claude Code sessions people start: the interactive slot
+# scopes (genesis-slots.slice), indexing batches (genesis-workload.slice) and the
+# codebase-memory readers any session starts (genesis-cbm-query-clients.slice,
+# under genesis-cbm.slice) are children of this slice. The server, the graph engine, the other app services
+# and the background sessions the server launches run in app.slice, outside it,
+# so a pile of interactive sessions hits "Cannot fork" here first and cannot take
+# the tasks the server needs. (Background sessions move under this cap only once
+# their launches wait for room instead of failing.)
+#
+# A percentage of the box's task budget, resolved by systemd against the
+# container's pids.max (MEASURED: 45% read back as 1800 of 4000 in a user
+# scope), so it scales with each install. With the user slice at 80%
+# (scripts/lib/memory_resilience.sh), 45% leaves 35% of the box (1400 of 4000)
+# for app.slice (including the server's background sessions), login shells and
+# tmux panes, which held at most 1319 tasks at once (MEASURED, 127 snapshots).
+TasksMax=45%

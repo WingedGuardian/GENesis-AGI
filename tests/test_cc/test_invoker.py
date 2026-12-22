@@ -840,6 +840,8 @@ def test_scope_argv_carries_a_fixed_description():
         "MemoryHigh=62%",
         "-p",
         "MemoryMax=75%",
+        "-p",
+        "TasksMax=15%",
         "--",
     ]
 

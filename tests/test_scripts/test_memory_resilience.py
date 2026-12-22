@@ -391,7 +391,7 @@ def test_install_guards_the_lib_source():
     assert '[[ -f "$SCRIPT_DIR/lib/memory_resilience.sh" ]]' in text
 
 
-# ── pid_budget_apply (per-user-slice TasksMax=60% provisioning) ──────────────
+# ── pid_budget_apply (per-user-slice TasksMax=80% provisioning) ──────────────
 
 
 def _run_pid(env_overlay: dict) -> subprocess.CompletedProcess:
@@ -412,10 +412,25 @@ def test_pid_budget_apply_writes_percentage_dropin_and_reloads(tmp_path):
     env = _stage(tmp_path)
     result = _run_pid(env)
     assert result.returncode == 0, result.stderr
-    assert "PID ceiling raised" in result.stdout
+    assert "PID ceiling set" in result.stdout
     # A PERCENTAGE (self-calibrating), never an absolute count — the whole point.
-    assert _tasksmax_dropin(env).read_text() == _stamped("[Slice]\nTasksMax=60%\n")
+    assert _tasksmax_dropin(env).read_text() == _stamped("[Slice]\nTasksMax=80%\n")
+    # Each login session scope gets its own cap (agents started by hand).
+    session = Path(env["MEMRES_ETC_ROOT"]) / "systemd/system/session-.scope.d/90-genesis-tasksmax.conf"
+    assert session.read_text() == _stamped("[Scope]\nTasksMax=12%\n")
     assert "daemon-reload" in Path(env["SYSTEMCTL_LOG"]).read_text()
+
+
+def test_pid_budget_apply_upgrades_the_unstamped_legacy_60_percent_dropin(tmp_path):
+    """The 60% drop-in shipped before managed files were stamped; an install that
+    never updated since holds it unstamped and must still get the new value."""
+    env = _stage(tmp_path)
+    dropin = _tasksmax_dropin(env)
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("[Slice]\nTasksMax=60%\n")
+    result = _run_pid(env)
+    assert result.returncode == 0, result.stderr
+    assert dropin.read_text() == _stamped("[Slice]\nTasksMax=80%\n")
 
 
 def test_pid_budget_apply_is_idempotent(tmp_path):
@@ -449,7 +464,7 @@ def test_pid_budget_no_systemd_skips_cleanly(tmp_path):
 
 def test_pid_budget_dropin_wins_over_systemd_default():
     # 90- must sort AFTER systemd's stock 10-defaults.conf so last-assignment-wins
-    # makes our 60% the effective cap, not the 33% default.
+    # makes our 80% the effective cap, not the 33% default.
     assert "10-defaults.conf" < "90-genesis-tasksmax.conf"
 
 

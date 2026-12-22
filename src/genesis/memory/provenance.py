@@ -477,6 +477,7 @@ _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
         "nodatacow_monitor",
         "pid_budget_monitor",
         "procedure_rebuild",
+        "sessions_budget_monitor",
         "settings_guard",
         "stability_monitor",
         "surplus_monitor",

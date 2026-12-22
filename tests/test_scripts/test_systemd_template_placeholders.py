@@ -514,3 +514,16 @@ def test_the_first_projection_wait_reports_an_unusable_interpreter_apart(tmp_pat
     rc = subprocess.run([sys.executable, "-I", "-S", "-c", script], env=env, cwd=tmp_path, timeout=60).returncode
     assert rc == 2
     assert '"$_first_proj_rc" -eq 1' in _INSTALL_SH.read_text()
+
+
+def test_the_sessions_slice_caps_tasks_as_a_share_of_the_box():
+    """genesis.slice is the shared task cap for interactive Claude Code sessions:
+    one [Slice] TasksMax, a percentage so it scales with each install's pids.max,
+    and no placeholder for a renderer to miss."""
+    unit = TEMPLATE_DIR / "genesis.slice.template"
+    text = unit.read_text()
+    assert not _tokens_used(unit)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    slice_at = lines.index("[Slice]")
+    assert [ln for ln in lines if ln.startswith("TasksMax=")] == ["TasksMax=45%"]
+    assert lines.index("TasksMax=45%") > slice_at

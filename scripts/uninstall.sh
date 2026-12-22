@@ -659,7 +659,7 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
 
         # Remove systemd unit files
         SYSTEMD_DIR="$HOME/.config/systemd/user"
-        for f in "$SYSTEMD_DIR"/genesis-*.service "$SYSTEMD_DIR"/genesis-*.timer "$SYSTEMD_DIR/genesis-workload.slice" "$SYSTEMD_DIR/qdrant.service"; do
+        for f in "$SYSTEMD_DIR"/genesis-*.service "$SYSTEMD_DIR"/genesis-*.timer "$SYSTEMD_DIR/genesis-workload.slice" "$SYSTEMD_DIR/genesis.slice" "$SYSTEMD_DIR/qdrant.service"; do
             { [ -e "$f" ] || [ -L "$f" ]; } && safe_remove "$f" "systemd/$(basename "$f")"
         done
         # The user-manager oomd drop-ins (lib/memory_resilience.sh) sit on
@@ -670,6 +670,26 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
             { [ -e "$f" ] || [ -L "$f" ]; } && safe_remove "$f" "systemd/$d/genesis-oomd.conf"
         done
         systemctl --user daemon-reload 2>/dev/null || true
+        # The task-budget drop-ins (lib/memory_resilience.sh pid_budget_apply) are
+        # root-owned and apply to every user: left behind, each login session
+        # stays capped at 12% after Genesis is gone. Only these two names.
+        _tm_left=""
+        _tm_removed=""
+        for f in /etc/systemd/system/session-.scope.d/90-genesis-tasksmax.conf \
+                 /etc/systemd/system/user-.slice.d/90-genesis-tasksmax.conf; do
+            { [ -e "$f" ] || [ -L "$f" ]; } || continue
+            if sudo -n rm -f -- "$f" 2>/dev/null || rm -f -- "$f" 2>/dev/null; then
+                _tm_removed=1
+                ok "Removed $f"
+                REMOVED+=("$f")
+            else
+                _tm_left="$_tm_left $f"
+            fi
+        done
+        [ -z "$_tm_left" ] || warn "Task-budget drop-ins need root to remove:$_tm_left (then: sudo systemctl daemon-reload)"
+        if [ -n "$_tm_removed" ]; then
+            sudo -n systemctl daemon-reload 2>/dev/null || systemctl daemon-reload 2>/dev/null || true
+        fi
 
         # Remove cron entries (graceful — crontab may be empty or not installed)
         if command -v crontab &>/dev/null && crontab -l 2>/dev/null | grep -qE 'backup\.sh|inbox_sync\.sh'; then
