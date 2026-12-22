@@ -377,6 +377,9 @@ _READONLY_CONFIGS = frozenset({
     "model_profiles.yaml",
     "model_routing.yaml",
     "recon_watchlist.yaml",
+    # Turning it on exposes every credential in secrets.env; it changes only
+    # through the settings routes, which demand a signed-in session and alert.
+    "file_viewer_secrets.yaml",
 })
 
 

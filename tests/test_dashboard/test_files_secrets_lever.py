@@ -494,12 +494,27 @@ def test_write_keeps_a_group_mode_without_a_path_chmod(client, root, monkeypatch
     assert secrets.read_text() == "API_KEY=changed\n"
 
 
+@pytest.mark.parametrize(
+    "content", ["", "   \n", "# only a comment\n", "no equals sign here\n", "A=b\x00\n"]
+)
+def test_invalid_content_is_refused_with_422(client, root, content):
+    _set_lever(root, 'mode: "on"\n')
+    resp = _write(client, root / "secrets.env", content)
+    assert resp.status_code == 422
+    error = resp.get_json()["error"]
+    assert "pretend" not in error and "API_KEY" not in error
+    assert (root / "secrets.env").read_text() == _CONTENT
+    assert sorted(p.name for p in root.iterdir()) == ["secrets.env"]
+
+
 def test_write_logs_its_outcome_with_the_remote_address(client, root, caplog):
     _set_lever(root, 'mode: "on"\n')
     with caplog.at_level(logging.WARNING, logger=files_mod.logger.name):
         assert _write(client, root / "secrets.env").status_code == 200
+        assert _write(client, root / "secrets.env", "").status_code == 422
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("secrets file written" in m and "remote 127.0.0.1" in m for m in messages)
+    assert any("write refused" in m and "remote 127.0.0.1" in m for m in messages)
     assert not any("changed" in m or "pretend" in m for m in messages)
 
 
@@ -518,3 +533,513 @@ def test_read_responses_carry_no_store(client, root):
     refused = _read(client, root / "secrets.env")
     assert refused.status_code == 403
     assert refused.headers["Cache-Control"] == "no-store"
+
+
+# ── Turning it on: owner-attended only, and announced ───────────────
+
+
+@pytest.fixture()
+def settings_dirs(tmp_path, monkeypatch):
+    """Settings reads/writes in tmp, attended by default, alerts recorded."""
+    from unittest.mock import AsyncMock
+
+    import genesis.mcp.health.settings as settings_mod
+
+    cfg = tmp_path / "settings_cfg"
+    cfg.mkdir()
+    monkeypatch.setattr(settings_mod, "_CONFIG_DIR", cfg)
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", cfg)
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
+    alert, resolve = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(settings_mod, "write_file_viewer_secrets_alert", alert)
+    monkeypatch.setattr(settings_mod, "resolve_file_viewer_secrets_alert", resolve)
+    return settings_mod, cfg, alert, resolve
+
+
+@pytest.mark.asyncio
+async def test_a_dispatched_session_cannot_turn_it_on(settings_dirs, monkeypatch):
+    settings_mod, cfg, alert, _ = settings_dirs
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    result = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    assert "owner-attended" in result.get("error", "")
+    assert not (cfg / "file_viewer_secrets.local.yaml").exists()
+    alert.assert_not_awaited()
+
+    # Turning it off is always allowed.
+    off = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "off"})
+    assert off.get("status") == "applied"
+
+
+@pytest.mark.asyncio
+async def test_a_dispatched_session_cannot_reenable_via_the_master_switch(settings_dirs, monkeypatch):
+    """mode is already "on" with enabled false: flipping enabled true turns it on."""
+    settings_mod, cfg, _, _ = settings_dirs
+    (cfg / "file_viewer_secrets.local.yaml").write_text('enabled: false\nmode: "on"\n')
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    result = await settings_mod._impl_settings_update("file_viewer_secrets", {"enabled": True})
+    assert "error" in result
+    off = await settings_mod._impl_settings_update("file_viewer_secrets", {"enabled": False})
+    assert off.get("status") == "applied"
+
+
+@pytest.mark.asyncio
+async def test_an_attended_enable_is_announced_and_off_resolves_it(settings_dirs, monkeypatch):
+    settings_mod, _, alert, resolve = settings_dirs
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.setenv("GENESIS_SESSION_SUPERVISED", "1")
+    on = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    assert on.get("status") == "applied" and "warning" in on
+    alert.assert_awaited_once()
+    # Re-asserting on is no new transition: no second alert.
+    await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    alert.assert_awaited_once()
+    await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "off"})
+    resolve.assert_awaited_once()
+
+
+@pytest.fixture()
+def put_client(tmp_path, monkeypatch):
+    """A client with sessions, a password set and a tmp internal bearer."""
+    import genesis.dashboard.auth as auth_mod
+
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw")
+    monkeypatch.delenv("GENESIS_DASHBOARD_API_AUTH", raising=False)
+    monkeypatch.setattr("genesis.env.internal_api_token_path", lambda: tmp_path / "internal_api_token")
+    monkeypatch.setattr(auth_mod, "_internal_token_cache", None)
+    app = Flask(__name__)
+    app.secret_key = "test-secret-key"
+    app.register_blueprint(blueprint)
+    app.config["TESTING"] = True
+    bearer = {"Authorization": f"Bearer {auth_mod.get_or_create_internal_api_token()}"}
+    return app.test_client(), bearer
+
+
+_PUT = "/api/genesis/settings/file_viewer_secrets"
+
+
+def test_the_dashboard_put_refuses_an_enable_by_bearer_alone(settings_dirs, put_client):
+    _, cfg, alert, _ = settings_dirs
+    client, bearer = put_client
+    resp = client.put(_PUT, json={"mode": "on"}, headers=bearer)
+    assert resp.status_code == 403
+    assert "signed-in" in resp.get_json()["error"]
+    assert not (cfg / "file_viewer_secrets.local.yaml").exists()
+    alert.assert_not_awaited()
+
+
+def test_the_dashboard_put_refuses_a_master_switch_reenable_by_bearer(settings_dirs, put_client):
+    _, cfg, alert, _ = settings_dirs
+    client, bearer = put_client
+    (cfg / "file_viewer_secrets.local.yaml").write_text('enabled: false\nmode: "on"\n')
+    assert client.put(_PUT, json={"enabled": True}, headers=bearer).status_code == 403
+    alert.assert_not_awaited()
+
+
+def test_the_dashboard_put_lets_a_verified_session_enable_and_announces_it(settings_dirs, put_client):
+    _, cfg, alert, _ = settings_dirs
+    client, _ = put_client
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    resp = client.put(_PUT, json={"mode": "on"})
+    assert resp.status_code == 200
+    assert resp.get_json()["config"]["mode"] == "on"
+    alert.assert_awaited_once()
+
+
+def test_the_dashboard_put_lets_a_bearer_disable(settings_dirs, put_client):
+    _, cfg, alert, resolve = settings_dirs
+    client, bearer = put_client
+    (cfg / "file_viewer_secrets.local.yaml").write_text('mode: "on"\n')
+    resp = client.put(_PUT, json={"mode": "off"}, headers=bearer)
+    assert resp.status_code == 200
+    assert resp.get_json()["config"]["mode"] == "off"
+    resolve.assert_awaited_once()
+    alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_enable_alert_is_a_critical_observation(tmp_path, monkeypatch):
+    """The real writer: a critical observation the critical-observations job pages."""
+    import aiosqlite
+
+    import genesis.mcp.health.settings as settings_mod
+
+    db_path = tmp_path / "genesis.db"
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: db_path)
+    created: list[dict] = []
+
+    async def fake_create(_db, **kwargs):
+        created.append(kwargs)
+
+    monkeypatch.setattr("genesis.db.crud.observations.create", fake_create)
+    async with aiosqlite.connect(str(db_path)):
+        pass
+    await settings_mod.write_file_viewer_secrets_alert("user via test")
+    assert len(created) == 1
+    assert created[0]["priority"] == "critical"
+    assert created[0]["source"] == "file_viewer_secrets_guard"
+
+
+# ── Extended attributes and ACLs survive the replace (N3) ───────────
+
+
+def test_a_user_xattr_survives_the_write(client, root):
+    import errno
+    import os
+
+    _set_lever(root, 'mode: "on"\n')
+    secrets = root / "secrets.env"
+    try:
+        os.setxattr(secrets, "user.genesis_test", b"kept")
+    except (AttributeError, OSError) as exc:
+        if isinstance(exc, AttributeError) or exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM):
+            pytest.skip(f"filesystem at {root} does not support user xattrs: {exc}")
+        raise
+    assert _write(client, secrets).status_code == 200
+    assert secrets.read_text() == "API_KEY=changed\n"
+    assert os.getxattr(secrets, "user.genesis_test") == b"kept"
+
+
+def test_an_acl_that_cannot_be_kept_refuses_the_write(client, root, monkeypatch):
+    """Dropping an ACL could widen access (its mask becomes plain group bits),
+    so a failed ACL copy refuses the write and leaves the original."""
+    import errno
+
+    _set_lever(root, 'mode: "on"\n')
+    monkeypatch.setattr(files_mod.os, "listxattr", lambda _p: [files_mod._ACL_XATTR], raising=False)
+    monkeypatch.setattr(files_mod.os, "getxattr", lambda _p, _n: b"acl-bytes", raising=False)
+
+    def refuse(_fd, _name, _value):
+        raise OSError(errno.EOPNOTSUPP, "not supported")
+
+    monkeypatch.setattr(files_mod.os, "setxattr", refuse, raising=False)
+    resp = _write(client, root / "secrets.env")
+    assert resp.status_code == 500
+    assert "ACL" in resp.get_json()["error"]
+    assert (root / "secrets.env").read_text() == _CONTENT
+    assert sorted(p.name for p in root.iterdir()) == ["secrets.env"]
+
+
+def test_an_attribute_the_filesystem_cannot_carry_is_skipped(client, root, monkeypatch):
+    import errno
+
+    _set_lever(root, 'mode: "on"\n')
+    monkeypatch.setattr(files_mod.os, "listxattr", lambda _p: ["security.selinux"], raising=False)
+    monkeypatch.setattr(files_mod.os, "getxattr", lambda _p, _n: b"ctx", raising=False)
+
+    def refuse(_fd, _name, _value):
+        raise OSError(errno.EPERM, "not permitted")
+
+    monkeypatch.setattr(files_mod.os, "setxattr", refuse, raising=False)
+    assert _write(client, root / "secrets.env").status_code == 200
+    assert (root / "secrets.env").read_text() == "API_KEY=changed\n"
+
+
+# ── Unencodable content is a clean 400 for every write (N8) ─────────
+
+
+_LONE_SURROGATE = "A=\ud800\n"
+
+
+def test_a_lone_surrogate_write_is_a_clean_400(client, root):
+    notes = root / "notes.md"
+    notes.write_text("hello")
+    resp = _write(client, notes, _LONE_SURROGATE)
+    assert resp.status_code == 400
+    assert "UTF-8" in resp.get_json()["error"]
+    assert notes.read_text() == "hello"
+
+
+def test_a_lone_surrogate_secrets_write_is_a_clean_400(client, root):
+    _set_lever(root, 'mode: "on"\n')
+    resp = _write(client, root / "secrets.env", _LONE_SURROGATE)
+    assert resp.status_code == 400
+    assert (root / "secrets.env").read_text() == _CONTENT
+
+
+def test_a_lone_surrogate_create_is_a_clean_400_and_creates_nothing(client, root):
+    new = root / "new.md"
+    resp = client.post(f"{_BASE}/create", json={"path": str(new), "content": _LONE_SURROGATE})
+    assert resp.status_code == 400
+    assert not new.exists()
+
+
+# ── Replace refusals: read-only file, hard link (review LOW L1, L2) ─
+
+
+def test_a_read_only_secrets_file_is_not_replaced(client, root):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file permission bits")
+    _set_lever(root, 'mode: "on"\n')
+    secrets = root / "secrets.env"
+    secrets.chmod(0o400)
+    read = _read(client, secrets)
+    assert read.status_code == 200 and read.get_json()["writable"] is False
+    resp = _write(client, secrets)
+    assert resp.status_code == 403
+    assert "read-only" in resp.get_json()["error"]
+    assert "pretend" not in resp.get_json()["error"]
+    assert secrets.read_text() == _CONTENT
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o400
+
+
+def test_a_hard_linked_secrets_file_is_not_replaced(client, root):
+    import os
+
+    _set_lever(root, 'mode: "on"\n')
+    secrets = root / "secrets.env"
+    other = root / "hardlink-copy"
+    os.link(secrets, other)
+    read = _read(client, secrets)
+    assert read.status_code == 200 and read.get_json()["writable"] is False
+    resp = _write(client, secrets)
+    assert resp.status_code == 409
+    assert "hard link" in resp.get_json()["error"]
+    assert secrets.read_text() == _CONTENT and other.read_text() == _CONTENT
+    assert os.stat(secrets).st_ino == os.stat(other).st_ino
+
+
+def test_a_normal_secrets_file_reads_as_writable(client, root):
+    _set_lever(root, 'mode: "on"\n')
+    assert _read(client, root / "secrets.env").get_json()["writable"] is True
+
+
+# ── Startup sweep, independent of the setting (review LOW L3) ───────
+
+
+def test_registering_the_routes_sweeps_stale_temps_with_the_setting_off(root):
+    import os
+    import time
+
+    assert lever.effective_mode() == "off"
+    old = time.time() - 3600
+    stale = root / "secrets.env.abcd1234.tmp"
+    fresh = root / "secrets.env.efgh5678.tmp"
+    foreign = root / "secrets.env.backup.tmp"
+    for p in (stale, fresh, foreign):
+        p.write_text("x")
+    for p in (stale, foreign):
+        os.utime(p, (old, old))
+    target = root / "elsewhere.txt"
+    target.write_text("x")
+    link = root / "secrets.env.zzzz9999.tmp"
+    link.symlink_to(target)
+    os.utime(link, (old, old), follow_symlinks=False)
+
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)  # record_once fires here, as at server start
+
+    assert not stale.exists()
+    assert fresh.exists() and foreign.exists()
+    assert link.is_symlink() and target.exists()
+    assert (root / "secrets.env").read_text() == _CONTENT
+
+
+# ── Exact, case-sensitive basename (review LOW L4) ──────────────────
+
+
+@pytest.mark.parametrize("name", ["SECRETS.ENV", "Secrets.env"])
+def test_a_case_variant_configured_name_is_refused(client, root, monkeypatch, name):
+    _set_lever(root, 'mode: "on"\n')
+    variant = root / "sub" / name
+    variant.parent.mkdir()
+    variant.write_text(_CONTENT)
+    monkeypatch.setattr("genesis.env.secrets_path", lambda: variant)
+    assert _read(client, variant).status_code == 403
+    assert _write(client, variant).status_code == 403
+    assert variant.read_text() == _CONTENT
+
+
+# ── Config editor cannot write the lever (review M1a) ──────────────
+
+
+def test_the_config_editor_refuses_the_lever_config(client, tmp_path, monkeypatch):
+    from genesis.dashboard.routes import config as config_routes
+
+    cfg = tmp_path / "cfgdir"
+    cfg.mkdir()
+    lever_cfg = cfg / "file_viewer_secrets.yaml"
+    lever_cfg.write_text('mode: "off"\n')
+    other = cfg / "other_setting.yaml"
+    other.write_text("a: 1\n")
+    monkeypatch.setattr(config_routes, "_CONFIG_DIR", cfg)
+
+    resp = client.put("/api/genesis/config-files/file_viewer_secrets.yaml", json={"content": 'mode: "on"\n'})
+    assert resp.status_code == 404
+    assert lever_cfg.read_text() == 'mode: "off"\n'
+    # Positive control: an ordinary config in the same directory is still editable.
+    ok = client.put("/api/genesis/config-files/other_setting.yaml", json={"content": "a: 2\n"})
+    assert ok.status_code == 200 and other.read_text() == "a: 2\n"
+
+
+# ── Alert follows the EFFECTIVE state (review M1b) ──────────────────
+
+
+async def _open_lever_alerts(db) -> list:
+    return await db.execute_fetchall(
+        "SELECT id FROM observations WHERE source='file_viewer_secrets_guard' AND resolved = 0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_tick_raises_one_alert_while_on_and_resolves_when_off(db, root):
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    # Turned on by a hand edit: no settings writer ran.
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    assert len(await _open_lever_alerts(db)) == 1
+    rows = await db.execute_fetchall(
+        "SELECT priority FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert [r["priority"] for r in rows] == ["critical"]
+
+    # Idempotent: further ticks add no rows.
+    for _ in range(3):
+        await _check_file_viewer_secrets_exposure(db)
+    total = await db.execute_fetchall(
+        "SELECT COUNT(*) AS n FROM observations WHERE source='file_viewer_secrets_guard'"
+    )
+    assert total[0]["n"] == 1
+
+    _set_lever(root, 'mode: "off"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    assert await _open_lever_alerts(db) == []
+
+
+@pytest.mark.asyncio
+async def test_the_tick_and_a_writer_share_one_alert(db, root):
+    """A writer-side alert and the tick dedupe against each other."""
+    import genesis.mcp.health.settings as settings_mod
+
+    _set_lever(root, 'mode: "on"\n')
+    await settings_mod.write_file_viewer_secrets_alert("user via test", db=db)
+    await settings_mod.reconcile_file_viewer_secrets_alert(db)
+    await settings_mod.write_file_viewer_secrets_alert("user via test", db=db)
+    assert len(await _open_lever_alerts(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_tick_respects_the_kill_switch(db, root, monkeypatch):
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    assert len(await _open_lever_alerts(db)) == 1
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", "1")
+    await _check_file_viewer_secrets_exposure(db)
+    assert await _open_lever_alerts(db) == []
+
+
+def test_the_awareness_tick_calls_the_exposure_check():
+    import inspect
+
+    from genesis.awareness.loop import AwarenessLoop
+
+    assert "_check_file_viewer_secrets_exposure(self._db)" in inspect.getsource(AwarenessLoop._on_tick)
+
+
+# ── L1: the dispatched refusal is judged under the write lock ───────
+
+
+@pytest.mark.asyncio
+async def test_the_dispatched_refusal_reads_state_under_the_lock(settings_dirs, monkeypatch):
+    """The overlay changes while the caller waits for the lock: the refusal
+    must judge the state read under it, not the one read before."""
+    import contextlib
+
+    settings_mod, cfg, _, _ = settings_dirs
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    overlay.write_text('enabled: true\nmode: "off"\n')
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    real_lock = settings_mod._settings_write_lock
+
+    @contextlib.asynccontextmanager
+    async def lock_after_concurrent_write():
+        # Another writer sets mode "on" (master off) before we get the lock.
+        overlay.write_text('enabled: false\nmode: "on"\n')
+        async with real_lock():
+            yield
+
+    monkeypatch.setattr(settings_mod, "_settings_write_lock", lock_after_concurrent_write)
+    result = await settings_mod._impl_settings_update("file_viewer_secrets", {"enabled": True})
+    assert "owner-attended" in result.get("error", "")
+    assert "enabled: false" in overlay.read_text()
+
+
+# ── L3: startup sweep covers the resolved file's directory ──────────
+
+
+def test_the_startup_sweep_covers_a_symlinked_files_directory(tmp_path, monkeypatch):
+    import os
+    import time
+
+    real_dir = tmp_path / "real"
+    link_dir = tmp_path / "link"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    real = real_dir / "secrets.env"
+    real.write_text(_CONTENT)
+    configured = link_dir / "secrets.env"
+    configured.symlink_to(real)
+    monkeypatch.setattr("genesis.env.secrets_path", lambda: configured)
+    old = time.time() - 3600
+    stale = real_dir / "secrets.env.abcd1234.tmp"
+    stale.write_text("x")
+    os.utime(stale, (old, old))
+
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)
+    assert not stale.exists()
+    assert real.read_text() == _CONTENT
+
+
+# ── L4: an unlistable file's ACL fails closed ───────────────────────
+
+
+@pytest.mark.parametrize(
+    ("probe_errno_name", "expect_ok"),
+    [("ENODATA", True), ("EOPNOTSUPP", True), ("EACCES", False), (None, False)],
+)
+def test_an_unlistable_file_is_written_only_when_it_has_no_acl(
+    client, root, monkeypatch, probe_errno_name, expect_ok
+):
+    import errno
+
+    _set_lever(root, 'mode: "on"\n')
+
+    def cannot_list(_p):
+        raise OSError(errno.EACCES, "denied")
+
+    def probe(_p, name):
+        assert name == files_mod._ACL_XATTR
+        if probe_errno_name is None:
+            return b"an-acl"  # an ACL is there, and we could not list to copy it
+        raise OSError(getattr(errno, probe_errno_name), "probe")
+
+    monkeypatch.setattr(files_mod.os, "listxattr", cannot_list, raising=False)
+    monkeypatch.setattr(files_mod.os, "getxattr", probe, raising=False)
+    resp = _write(client, root / "secrets.env")
+    if expect_ok:
+        assert resp.status_code == 200
+    else:
+        assert resp.status_code == 500 and "ACL" in resp.get_json()["error"]
+        assert (root / "secrets.env").read_text() == _CONTENT
+        assert sorted(p.name for p in root.iterdir()) == ["secrets.env"]
+
+
+# ── L7: a missing integrity target refuses, it does not crash ───────
+
+
+def test_a_missing_integrity_target_answers_422(client, root, monkeypatch):
+    import genesis.guardian.cred_integrity as ci
+
+    _set_lever(root, 'mode: "on"\n')
+    monkeypatch.setattr(ci, "DEFAULT_TARGETS", tuple(t for t in ci.DEFAULT_TARGETS if t.name != "secrets_env"))
+    resp = _write(client, root / "secrets.env")
+    assert resp.status_code == 422
+    assert "unavailable" in resp.get_json()["error"]
+    assert (root / "secrets.env").read_text() == _CONTENT

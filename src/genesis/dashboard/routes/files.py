@@ -7,6 +7,7 @@ dashboard.  Restricted to an allowlist of root directories for security.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -568,7 +569,8 @@ def _is_viewer_secrets_file(path: Path | str, resolved: Path) -> bool:
     for list, read and write (download, rename, delete and create never ask).
     Every condition must hold, and each check is cheap before the next:
 
-    * the resolved leaf is named ``secrets.env`` — any other credential name
+    * the resolved leaf AND the configured path are named exactly
+      ``secrets.env`` (case-sensitive) — any other credential name
       (``.env``, ``credentials.json``, ``*secret*``) never reaches the lever;
     * the ``file_viewer_secrets`` lever is ``on`` (read live, degrades to off);
     * the caller PROVED it is the operator (``has_verified_credential``), as
@@ -598,7 +600,9 @@ def _is_viewer_secrets_file(path: Path | str, resolved: Path) -> bool:
       effect at all and the file stays unreachable through the viewer;
     * it is a regular file.
     """
-    if resolved.name.lower() != _SECRETS_FILE_NAME:
+    # Exact and case-sensitive: the temp files a write leaves are git-ignored only
+    # by the case-sensitive ``secrets.env.*`` rule, so ``SECRETS.ENV`` never qualifies.
+    if resolved.name != _SECRETS_FILE_NAME:
         return False
     from genesis.dashboard.file_viewer_secrets_config import secrets_visible
 
@@ -615,6 +619,8 @@ def _is_viewer_secrets_file(path: Path | str, resolved: Path) -> bool:
         configured = Path(secrets_path())
     except Exception:
         logger.warning("file routes: secrets path unresolvable — secrets.env stays refused", exc_info=True)
+        return False
+    if configured.name != _SECRETS_FILE_NAME:
         return False
     configured_resolved = _resolve_or_none(configured)
     if configured_resolved is None or resolved != configured_resolved:
@@ -635,6 +641,78 @@ def _is_viewer_secrets_file(path: Path | str, resolved: Path) -> bool:
         return stat.S_ISREG(os.lstat(resolved).st_mode)
     except OSError:
         return False
+
+
+_NOT_UTF8 = "content is not valid UTF-8 text"
+
+
+def _utf8_or_none(content: str) -> bytes | None:
+    """*content* as UTF-8, or None when it cannot be encoded.
+
+    JSON can carry a lone surrogate (``"\\ud800"``), which Python decodes into
+    a ``str`` that has no UTF-8 form. Every write route checks this first and
+    answers 400, instead of letting the encode raise into an unhandled 500.
+    """
+    try:
+        return content.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _secrets_replace_refusal(target: Path) -> tuple[str, int] | None:
+    """Why the secrets file must not be REPLACED as it stands, or None.
+
+    The atomic write swaps in a new inode, which needs only the directory's
+    write permission. Two things a plain in-place write would have honoured
+    are lost that way, so the write is refused instead:
+
+    * a read-only file (the operator's "do not edit"): ``write_text`` would
+      fail on it, the replace would silently succeed — 403;
+    * a file with another hard link: the other name would keep the OLD
+      contents, e.g. a rotated-out key staying live — 409.
+    """
+    if not os.access(target, os.W_OK):
+        return "secrets.env is read-only; make it writable to edit it here. Not written.", 403
+    try:
+        links = os.stat(target).st_nlink
+    except OSError:
+        return None  # the write itself reports a vanished file
+    if links > 1:
+        return (
+            "secrets.env has another hard link; replacing it would leave the old "
+            "contents under that other name. Not written.",
+            409,
+        )
+    return None
+
+
+def _secrets_content_refusal(content: str) -> str | None:
+    """Why *content* must not replace the secrets file, or None when it may.
+
+    The credential self-heal's own definition of a corrupt ``secrets.env``
+    (``cred_integrity.validate_bytes`` with the ``secrets_env`` target's
+    ``required_keys``/``min_keys``): writing such a file would blank every
+    credential, and the self-heal would then restore a backup over it, reverting
+    legitimate edits too. The reason returned names the check only, never a
+    key or a value.
+    """
+    from genesis.guardian.cred_integrity import DEFAULT_TARGETS, validate_bytes
+
+    target = next((t for t in DEFAULT_TARGETS if t.name == "secrets_env"), None)
+    if target is None:
+        # Fail closed: without the self-heal's definition nothing vouches for it.
+        return "the credential integrity check is unavailable"
+    if (data := _utf8_or_none(content)) is None:
+        return "content is not valid UTF-8"
+    result = validate_bytes(target.kind, data, target.required_keys, target.min_keys)
+    if result.ok:
+        return None
+    return {
+        "empty": "the content is empty",
+        "nul_bytes": "the content contains NUL bytes",
+        "parse_error": "the content holds no KEY=value line",
+        "missing_keys": "a required key is missing",
+    }.get(result.status, "the content failed the credential integrity check")
 
 
 #: A leftover temp file older than this is from a write that died (SIGKILL, OOM,
@@ -692,14 +770,117 @@ def _sweep_stale_temps(target: Path) -> None:
             continue
 
 
+_ACL_XATTR = "system.posix_acl_access"
+
+#: Errors that mean "this filesystem or this caller cannot carry that
+#: attribute" rather than "something is broken".
+_XATTR_UNSUPPORTED = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        errno.EPERM,
+        errno.EACCES,
+        getattr(errno, "ENODATA", None),
+    ) if e is not None
+)
+
+
+#: A ``getxattr`` of the ACL failing with these means "no ACL here".
+_XATTR_ABSENT = frozenset(
+    e for e in (
+        getattr(errno, "ENODATA", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    ) if e is not None
+)
+
+
+def _copy_xattrs(source: Path, fd: int) -> None:
+    """Copy *source*'s extended attributes, POSIX ACL included, onto *fd*.
+
+    ``os.replace`` installs a NEW inode, which would otherwise drop the
+    original's ACL and xattrs. Without the ACL, the group bits of the
+    preserved mode (an ACL's MASK) would become plain owning-group access,
+    which can WIDEN who reads the file. So an ACL that exists but cannot be
+    copied raises, and the write is refused with the original untouched.
+    Any other attribute the filesystem or this uid cannot carry (``security.*``
+    without privilege, a filesystem without xattrs) is skipped: losing it
+    never grants access.
+    """
+    if not hasattr(os, "listxattr"):
+        return  # no xattr support on this platform: nothing to carry
+    try:
+        names = os.listxattr(os.fspath(source))
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EACCES):
+            # Cannot list, so cannot tell whether an ACL is there. Ask for the
+            # ACL directly and refuse unless the answer is "there is none".
+            try:
+                os.getxattr(os.fspath(source), _ACL_XATTR)
+            except OSError as probe:
+                if probe.errno in _XATTR_ABSENT:
+                    return
+                raise OSError(
+                    probe.errno, "cannot read the file's ACL to keep it; not written"
+                ) from probe
+            raise OSError(
+                exc.errno, "cannot list the file's attributes to keep its ACL; not written"
+            ) from exc
+        if exc.errno in _XATTR_UNSUPPORTED:
+            return
+        raise
+    for name in names:
+        try:
+            os.setxattr(fd, name, os.getxattr(os.fspath(source), name))
+        except OSError as exc:
+            if name == _ACL_XATTR:
+                raise OSError(
+                    exc.errno, "cannot keep the file's ACL on the new copy; not written"
+                ) from exc
+            if exc.errno not in _XATTR_UNSUPPORTED:
+                raise
+
+
+@blueprint.record_once
+def _sweep_secrets_temps_at_startup(_state) -> None:
+    """Once, when the dashboard routes are registered on the server's app:
+    remove the stale secrets temps a killed write left behind.
+
+    Independent of the ``file_viewer_secrets`` setting: a temp holding a full
+    credential copy must not outlive a write just because the setting was then
+    turned off. The configured file's directory is swept, and the resolved
+    file's too when a symlink puts it elsewhere. Same rules as the write-time sweep (:func:`_sweep_stale_temps`):
+    our exact name pattern, regular files only, symlinks never followed, older
+    than :data:`_STALE_TEMP_AGE_S`. Best-effort; never blocks startup.
+    """
+    try:
+        from genesis.env import secrets_path
+
+        configured = Path(secrets_path())
+        if configured.name == _SECRETS_FILE_NAME:
+            _sweep_stale_temps(configured)
+            # A write replaces the RESOLVED file, so its temps sit beside that
+            # file: sweep there too when a symlink puts it in another directory.
+            resolved = _resolve_or_none(configured)
+            if (
+                resolved is not None
+                and resolved.name == _SECRETS_FILE_NAME
+                and resolved.parent != configured.parent
+            ):
+                _sweep_stale_temps(resolved)
+    except Exception:
+        logger.warning("file routes: startup sweep of secrets temps failed", exc_info=True)
+
+
 def _write_preserving_mode(target: Path, content: str) -> None:
-    """Replace *target* atomically, keeping its permission bits and owner.
+    """Replace *target* atomically, keeping its permission bits, owner, ACL and xattrs.
 
     Used for the secrets file only: a torn write there loses every credential
     the services load at their next start. The temp file is created 0600 by
     ``mkstemp`` in the same directory, under a name ``.gitignore`` covers, and
-    given the original owner (best-effort) and mode through its open
-    descriptor before the rename, so the file is never wider than it was, not
+    given the original owner (best-effort), extended attributes and POSIX ACL
+    (:func:`_copy_xattrs`; an ACL that cannot be kept refuses the write) and
+    mode through its open descriptor before the rename, so the file is never wider than it was, not
     even for an instant, and no path-based chmod can be raced. The directory
     is fsynced after the rename so the new entry survives a power loss.
     """
@@ -715,6 +896,10 @@ def _write_preserving_mode(target: Path, content: str) -> None:
             # Not ours to give away when it fails; the server's own uid/gid stays.
             with contextlib.suppress(PermissionError):
                 os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            _copy_xattrs(target, fh.fileno())
+            # After the ACL copy: with an ACL the group bits ARE its mask, and
+            # the original mode carries the original mask, so this changes nothing
+            # an ACL granted and never widens it.
             os.fchmod(fh.fileno(), mode)
         os.replace(tmp, target)
     except BaseException:
@@ -1033,7 +1218,7 @@ def _file_read_response():
     target, err = _sanitize_path(request.args.get("path"), secrets_ok=True)
     if err:
         return jsonify(err[0]), err[1]
-    if target.name.lower() == _SECRETS_FILE_NAME:
+    if target.name == _SECRETS_FILE_NAME:
         # Only the lever's one file reaches here under this name; every other
         # secrets.env is refused by _BLOCKED_NAMES in _sanitize_path.
         logger.warning("file viewer: secrets file read: %s (remote %s)", target, request.remote_addr)
@@ -1082,8 +1267,11 @@ def _file_read_response():
             "content": content,
             "size": len(content),
             "mode": mode_map.get(suffix, "text"),
-            # A local layer is written only through its shipped file's name.
-            "writable": os.access(target, os.W_OK) and not identity_layer.is_local_layer(target),
+            # A local layer is written only through its shipped file's name; the
+            # secrets file is writable only when its write route would accept it.
+            "writable": os.access(target, os.W_OK)
+            and not identity_layer.is_local_layer(target)
+            and not (target.name == _SECRETS_FILE_NAME and _secrets_replace_refusal(target)),
         }
     )
 
@@ -1104,10 +1292,12 @@ def file_write():
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
-    is_secrets_file = target.name.lower() == _SECRETS_FILE_NAME
+    is_secrets_file = target.name == _SECRETS_FILE_NAME
     if identity_layer.is_local_layer(target):
         return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
-    if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
+    if (encoded := _utf8_or_none(content)) is None:
+        return jsonify({"error": _NOT_UTF8}), 400
+    if len(encoded) > _MAX_FILE_SIZE:
         return jsonify({"error": "Content too large"}), 413
     if (layer := identity_layer.layer_of(target)) is not None:
         # Before the existence check: the local layer can exist without the shipped file.
@@ -1119,6 +1309,20 @@ def file_write():
         return jsonify(body), status
     if not target.exists():
         return jsonify({"error": "File not found — use create endpoint"}), 404
+
+    if is_secrets_file and (blocked := _secrets_replace_refusal(target)) is not None:
+        logger.warning(
+            "file viewer: secrets file write refused (%s), file untouched: %s (remote %s)",
+            blocked[0], target, request.remote_addr,
+        )
+        return jsonify({"error": blocked[0]}), blocked[1]
+
+    if is_secrets_file and (refusal := _secrets_content_refusal(content)) is not None:
+        logger.warning(
+            "file viewer: secrets file write refused (%s), file untouched: %s (remote %s)",
+            refusal, target, request.remote_addr,
+        )
+        return jsonify({"error": f"secrets.env not written: {refusal}"}), 422
 
     try:
         if is_secrets_file:
@@ -1165,12 +1369,16 @@ def file_create():
     # Parent must exist and be allowed
     if not target.parent.is_dir():
         return jsonify({"error": "Parent directory does not exist"}), 400
+    content = data.get("content", "")
+    # Checked BEFORE the file is opened: a failed encode inside write_text
+    # would leave an empty file behind and surface as a 500.
+    if not is_dir and (not isinstance(content, str) or _utf8_or_none(content) is None):
+        return jsonify({"error": _NOT_UTF8}), 400
 
     try:
         if is_dir:
             target.mkdir(parents=False)
         else:
-            content = data.get("content", "")
             target.write_text(content, encoding="utf-8")
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500

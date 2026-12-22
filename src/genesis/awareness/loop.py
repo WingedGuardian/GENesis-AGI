@@ -3601,6 +3601,23 @@ async def _check_cc_login_expiry(db) -> None:
         logger.debug("cc login expiry check failed", exc_info=True)
 
 
+async def _check_file_viewer_secrets_exposure(db) -> None:
+    """Raise or resolve the file-viewer secrets alert from the lever's state.
+
+    Thin wrapper so the tick owns the call and its guard; the logic lives
+    beside the settings writers that raise the same alert
+    (``genesis.mcp.health.settings.reconcile_file_viewer_secrets_alert``).
+    """
+    if db is None:
+        return
+    try:
+        from genesis.mcp.health.settings import reconcile_file_viewer_secrets_alert
+
+        await reconcile_file_viewer_secrets_alert(db)
+    except Exception:
+        logger.debug("file viewer secrets exposure check failed", exc_info=True)
+
+
 async def _check_provider_outage_notify(db) -> None:
     """Notify once when a provider outage passes the hour floor (5-min band).
 
@@ -4702,6 +4719,12 @@ class AwarenessLoop:
             # Guarded on db internally; lever: provider_outage_notify domain +
             # GENESIS_PROVIDER_NOTIFY_DISABLED.
             await _check_provider_outage_notify(self._db)
+            # File-viewer secrets lever: the alert follows its EFFECTIVE state,
+            # whatever path turned it on (settings tool, dashboard, config
+            # editor, a hand or shell edit of the YAML). One cheap YAML read;
+            # deduped on a fixed hash, so an "on" lever keeps exactly one open
+            # critical alert and "off" resolves it. Never raises into the tick.
+            await _check_file_viewer_secrets_exposure(self._db)
             # Git-repository health (F.1) — cheap structural probe + rootfs-RO
             # write-probe. NOT gated on db_available: git health matters most
             # when the DB is broken (the observation write is guarded on db
