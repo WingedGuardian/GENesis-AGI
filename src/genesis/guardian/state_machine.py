@@ -114,6 +114,42 @@ class StateData:
     # An owner APPROVE of the frozen gate that its backoff held: kept for the
     # first tick after the backoff, never asked again (c4701689631).
     frozen_approved_at: str | None = None
+    # Approval gates sent and not yet closed, by label ("Gate 1 (investigate)",
+    # "Gate 2 (action)", "frozen-lock gate"): Telegram message id per gate
+    # (#5348). Recorded and persisted before the wait, so a run killed while
+    # waiting leaves its prompt on disk and the next run re-attaches to that
+    # same message instead of sending a fresh prompt the earlier replies
+    # would miss. Cleared when the gate flow concludes (clear_down_alert_sent)
+    # or the gate is retired/finished; deliberately NOT cleared by the
+    # auto-reset's _reset_to_healthy, which must keep a killed run's prompt.
+    open_gates: dict[str, int] = field(default_factory=dict)
+    # Expiry (ISO stamp) per open gate, where the gate has one: only the
+    # frozen-lock gate is windowed (~1 h, check.py _FROZEN_GATE_WAIT_S), and
+    # a later run re-attaching to its prompt must honour the ORIGINAL expiry,
+    # not start a fresh window and accept replies the prompt's own text
+    # already ruled late. Gate 1/2 waits are unbounded, so they record none.
+    open_gate_expires_at: dict[str, str] = field(default_factory=dict)
+    # Destination (bot/chat fingerprint, alert/telegram.py gate_destination)
+    # per open gate (#5348): message ids are unique only within a chat, so a
+    # prompt is re-attached to only when this still matches the channel's —
+    # a chat/bot change sends a fresh prompt instead of reusing the id where
+    # an unrelated message may carry it. None/absent (a record written before
+    # this was persisted) cannot prove the destination and never matches a
+    # real channel's fingerprint.
+    open_gate_destinations: dict[str, str] = field(default_factory=dict)
+    # Gate 1 was APPROVED and its prompt closed, but the between-gates
+    # diagnosis / Gate 2 prompt had not happened yet when the run ended
+    # (#5348): persisted BEFORE the Gate 1 record is removed, so the next run
+    # restarts the approval flow instead of sitting quiet behind
+    # down_alert_sent with no open prompt at all. Cleared with the gates when
+    # the flow concludes (clear_down_alert_sent) or a fresh Gate 1/Gate 2
+    # prompt supersedes it — deliberately NOT by _reset_to_healthy, like the
+    # open gates it must survive an auto-reset.
+    gate1_approved_pending: bool = False
+    # Gates of this episode already closed or retired, newest last, bounded:
+    # a typed reply to one during a later wait is answered "no longer active"
+    # instead of being silently ignored (check.py's gate wait).
+    stale_gate_ids: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -148,6 +184,11 @@ class StateData:
             "frozen_gate_sent": self.frozen_gate_sent,
             "gate_attempt_at": self.gate_attempt_at,
             "frozen_approved_at": self.frozen_approved_at,
+            "open_gates": dict(self.open_gates),
+            "open_gate_expires_at": dict(self.open_gate_expires_at),
+            "open_gate_destinations": dict(self.open_gate_destinations),
+            "gate1_approved_pending": self.gate1_approved_pending is True,
+            "stale_gate_ids": list(self.stale_gate_ids),
         }
 
     @classmethod
@@ -188,11 +229,75 @@ class StateData:
             frozen_gate_sent=data.get("frozen_gate_sent") is True,
             gate_attempt_at=_text(data.get("gate_attempt_at")),
             frozen_approved_at=_text(data.get("frozen_approved_at")),
+            open_gates=_open_gates(data.get("open_gates")),
+            open_gate_expires_at=_open_gate_expires_at(data.get("open_gate_expires_at")),
+            open_gate_destinations=_open_gate_destinations(
+                data.get("open_gate_destinations")
+            ),
+            gate1_approved_pending=data.get("gate1_approved_pending") is True,
+            stale_gate_ids=_stale_gate_ids(data.get("stale_gate_ids")),
         )
 
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+#: How many closed/retired gate prompts of one episode are remembered for the
+#: "no longer active" reply. Bounded so a long episode cannot grow it without
+#: limit; only the newest prompts are ones an owner can still plausibly answer.
+_MAX_STALE_GATE_IDS = 8
+
+
+def _gate_id(value: object) -> int | None:
+    """A persisted Telegram message id, or None (bool is an int subclass)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _open_gates(raw: object) -> dict[str, int]:
+    """Persisted open gates, label to message id; anything else is dropped
+    (a hand-edited or older state file must not resurrect a bogus prompt)."""
+    if not isinstance(raw, dict):
+        return {}
+    gates = {}
+    for label, msg_id in raw.items():
+        valid = _gate_id(msg_id)
+        if isinstance(label, str) and label and valid is not None:
+            gates[label] = valid
+    return gates
+
+
+def _open_gate_expires_at(raw: object) -> dict[str, str]:
+    """Persisted per-gate expiries, label to ISO stamp; anything else dropped,
+    like _open_gates (an unprovable expiry reads as no expiry, and the caller
+    for a windowed gate retires rather than re-waiting on it)."""
+    if not isinstance(raw, dict):
+        return {}
+    expires = {}
+    for label, stamp in raw.items():
+        if isinstance(label, str) and label and isinstance(stamp, str) and stamp:
+            expires[label] = stamp
+    return expires
+
+
+def _open_gate_destinations(raw: object) -> dict[str, str]:
+    """Persisted per-gate destinations, label to fingerprint; anything else
+    dropped, like _open_gates (an unprovable destination reads as none, and
+    the caller issues a fresh prompt rather than re-attaching)."""
+    if not isinstance(raw, dict):
+        return {}
+    destinations = {}
+    for label, destination in raw.items():
+        if isinstance(label, str) and label and isinstance(destination, str) and destination:
+            destinations[label] = destination
+    return destinations
+
+
+def _stale_gate_ids(raw: object) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    ids = [valid for valid in (_gate_id(v) for v in raw) if valid is not None]
+    return ids[-_MAX_STALE_GATE_IDS:]
 
 
 def _usable(raw: str | None, now: datetime) -> datetime | None:
@@ -917,9 +1022,14 @@ class ConfirmationStateMachine:
 
     def clear_down_alert_sent(self) -> None:
         """Clear the down-alert flag — called by check.py on genuine recovery only.
-        The episode's wait on update.lock ends with it."""
+        The episode's wait on update.lock ends with it, and so do its recorded
+        gate prompts: the flow they belonged to has concluded (answered,
+        denied, stood down, or superseded by a reopen), so no later run may
+        re-attach to them. check.py retires any still-open prompt (buttons
+        off, owner told) before the clears that can reach one mid-flow."""
         self._state.down_alert_sent = False
         self.end_wait()
+        self.clear_gates()
 
     # ── the wait on update.lock (B2, #4841) ─────────────────────────────────
 
@@ -975,6 +1085,115 @@ class ConfirmationStateMachine:
             or (start is not None and last < start)
             or (now - last).total_seconds() >= retry_s
         )
+
+    # ── approval gate prompts still open (#5348) ─────────────────────────────
+
+    def open_gate(self, label: str) -> int | None:
+        """The still-open gate prompt of ``label`` (e.g. a killed run's), or None."""
+        return self._state.open_gates.get(label)
+
+    def record_open_gate(
+        self, label: str, msg_id: int, expires_at: str | None = None,
+        destination: str | None = None,
+    ) -> None:
+        """A gate prompt just sent: recorded before its wait (and persisted by
+        the caller), so a kill during the wait leaves it for the next run.
+        ``expires_at`` (ISO stamp) bounds a windowed gate's replies to the
+        window its prompt stated, across a re-attach; ``destination`` (the
+        sending channel's bot/chat fingerprint) binds the id to its chat, so
+        a later run re-attaches only to a prompt sent to the same destination.
+        None for either records none (a replaced record drops any earlier
+        gate's expiry/destination with it)."""
+        self._state.open_gates[label] = msg_id
+        if expires_at:
+            self._state.open_gate_expires_at[label] = expires_at
+        else:
+            self._state.open_gate_expires_at.pop(label, None)
+        if destination:
+            self._state.open_gate_destinations[label] = destination
+        else:
+            self._state.open_gate_destinations.pop(label, None)
+        if msg_id in self._state.stale_gate_ids:
+            self._state.stale_gate_ids.remove(msg_id)
+
+    def open_gate_destination(self, label: str) -> str | None:
+        """The destination ``label``'s open prompt was sent to, or None when
+        none was recorded (a record written before destinations were
+        persisted): such a prompt cannot be proved to belong to the current
+        channel, so it is never re-attached to."""
+        return self._state.open_gate_destinations.get(label)
+
+    def mark_gate1_approved_pending(self) -> None:
+        """Gate 1 was approved; the between-gates continuation is owed (#5348).
+        The caller persists this BEFORE removing Gate 1's open record, so a
+        kill during the ensuing diagnosis leaves a resumable episode."""
+        self._state.gate1_approved_pending = True
+
+    def clear_gate1_approved_pending(self) -> None:
+        """The continuation is superseded (a fresh Gate 1/Gate 2 prompt is
+        open, or the flow concluded without one): no longer owed."""
+        self._state.gate1_approved_pending = False
+
+    def gate1_approval_pending(self) -> bool:
+        """A Gate 1 approval whose between-gates continuation never ran."""
+        return self._state.gate1_approved_pending is True
+
+    def open_gate_remaining_s(self, label: str, now: datetime | None = None) -> float | None:
+        """Seconds left in ``label``'s recorded expiry window, or None when
+        none is recorded (or it does not parse as an aware stamp). A negative
+        answer means the window already elapsed: the caller retires the
+        prompt instead of waiting on it."""
+        raw = self._state.open_gate_expires_at.get(label)
+        if not raw:
+            return None
+        try:
+            when = datetime.fromisoformat(raw)
+        except (ValueError, TypeError):
+            return None
+        if when.tzinfo is None:
+            return None
+        return (when - (now or datetime.now(UTC))).total_seconds()
+
+    def _remember_stale(self, msg_id: int) -> None:
+        stale = [mid for mid in self._state.stale_gate_ids if mid != msg_id]
+        stale.append(msg_id)
+        self._state.stale_gate_ids = stale[-_MAX_STALE_GATE_IDS:]
+
+    def finish_open_gate(self, label: str, msg_id: int) -> None:
+        """A gate's wait ended: its prompt is closed, remembered as stale so a
+        late typed reply to it is answered instead of ignored."""
+        if self._state.open_gates.get(label) == msg_id:
+            del self._state.open_gates[label]
+            self._state.open_gate_expires_at.pop(label, None)
+            self._state.open_gate_destinations.pop(label, None)
+        self._remember_stale(msg_id)
+
+    def retire_open_gate(self, label: str, remember_stale: bool = True) -> int | None:
+        """Take a still-open gate out of circulation (superseded by a newer
+        prompt or a concluded flow); returns its id, remembered as stale —
+        unless ``remember_stale`` is False, for a prompt being dropped
+        without ever being closed in its own chat (its destination changed,
+        #5348): its bare id must not read as stale in the new chat, where an
+        unrelated message may carry it."""
+        msg_id = self._state.open_gates.pop(label, None)
+        self._state.open_gate_expires_at.pop(label, None)
+        self._state.open_gate_destinations.pop(label, None)
+        if msg_id is not None and remember_stale:
+            self._remember_stale(msg_id)
+        return msg_id
+
+    def stale_gate_ids(self, excluding: object = ()) -> tuple[int, ...]:
+        """Closed/retired prompts of this episode, minus ``excluding`` (the ids
+        a wait is accepting), in record order."""
+        skip = set(excluding) if isinstance(excluding, (set, frozenset, list, tuple)) else {excluding}
+        return tuple(mid for mid in self._state.stale_gate_ids if mid not in skip)
+
+    def clear_gates(self) -> None:
+        self._state.open_gates = {}
+        self._state.open_gate_expires_at = {}
+        self._state.open_gate_destinations = {}
+        self._state.gate1_approved_pending = False
+        self._state.stale_gate_ids = []
 
     def keep_approval(self, since: str | None = None) -> None:
         """The owner approved the frozen gate and its backoff held the restart:
