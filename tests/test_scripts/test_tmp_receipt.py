@@ -58,7 +58,6 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setattr(_snap, "_SESSIONS_DIR", sessions)
     flag = genesis / "cc_context_enabled"
     flag.write_text("1")
-    monkeypatch.setattr(_snap, "_FLAG", flag)
     monkeypatch.setattr(_end, "_FLAG", flag)
     # A fresh bounded writer per test: the module-level one accumulates its
     # budget across emissions, and a shared instance would leak between tests.
@@ -218,6 +217,68 @@ def test_session_start_does_not_show_another_sessions_receipt(
     assert "big.bin" not in out
     # Not consumed either: it is still there for its own session to read.
     assert (sdir / "tmp_receipt.json").exists()
+
+
+def test_session_start_skips_an_undecodable_receipt(tmp_path, monkeypatch, capsys):
+    """A receipt that is not valid UTF-8 is skipped like an unparseable one:
+    the start still writes its snapshot, and the receipt is left in place."""
+    _tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    (sdir / "tmp_receipt.json").write_bytes(b'{"text": "\xff\xfe"}')
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+
+    _snap.main()
+
+    assert "tmp receipt" not in capsys.readouterr().out
+    assert (sdir / "tmp_snapshot.json").exists()
+    assert (sdir / "tmp_receipt.json").exists()
+
+
+def test_a_resume_with_context_off_does_not_reuse_the_last_runs_baseline(
+    tmp_path, monkeypatch
+):
+    """Run one's baseline is left behind when its end runs with context off.
+    The resume's start, also with context off, still takes a fresh snapshot,
+    so when context is turned on before the resumed run ends, growth from
+    between the runs is not reported as this run's."""
+    tmp, genesis, sdir, sid = _end_env(tmp_path, monkeypatch)
+    _snapshot(sdir, {})  # run one's start; its end ran with context off
+    _sparse(tmp / "between-runs.bin", 101 * _MB)
+
+    (genesis / "cc_context_enabled").unlink()  # the resume starts with context off
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+
+    (genesis / "cc_context_enabled").write_text("1")  # turned on mid-run
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"session_id": sid, "reason": "clear"}))
+    )
+    _end.main()  # the resumed run ends
+    assert json.loads((genesis / "last.json").read_text())["session_id"] == sid
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_a_start_whose_write_fails_leaves_no_stale_baseline(tmp_path, monkeypatch):
+    """The start retires the earlier run's snapshot before scanning, so a
+    failed write means no baseline, not the earlier run's."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _snapshot(sdir, {})  # the earlier run's start
+    _sparse(tmp / "between-runs.bin", 101 * _MB)
+
+    real_write = Path.write_text
+
+    def failing_write(self, *args, **kwargs):
+        if self.name == "tmp_snapshot.json":
+            raise OSError("disk full")
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
+    _snap.main()
+    monkeypatch.setattr(Path, "write_text", real_write)
+
+    assert not (sdir / "tmp_snapshot.json").exists()
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
 
 
 def test_total_tmp_walk_is_bounded_across_top_level_entries(tmp_path, monkeypatch):
@@ -467,12 +528,13 @@ def test_a_start_scan_past_the_listing_cap_is_incomplete(tmp_path, monkeypatch):
     assert entries == {} and complete is False
 
 
-def test_snapshot_is_not_written_when_session_context_is_off(tmp_path, monkeypatch):
+def test_snapshot_is_written_when_session_context_is_off(tmp_path, monkeypatch):
+    """Context can be switched on mid-run, so every start takes its baseline."""
     _tmp, genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
-    monkeypatch.setattr(_snap, "_FLAG", genesis / "absent-flag")
+    (genesis / "cc_context_enabled").unlink()
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
     _snap.main()
-    assert not (sdir / "tmp_snapshot.json").exists()
+    assert (sdir / "tmp_snapshot.json").exists()
 
 
 def test_a_closed_stderr_does_not_skip_the_session_end_writes(tmp_path, monkeypatch):
@@ -559,20 +621,16 @@ def test_a_broken_stderr_pipe_does_not_fail_the_hook_at_exit(tmp_path):
     assert p.returncode == 0
 
 
-def test_an_unreadable_flag_skips_both_hooks_quietly(tmp_path, monkeypatch):
-    _tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+def test_an_unreadable_flag_skips_the_session_end_quietly(tmp_path, monkeypatch):
+    _tmp, genesis, _sdir, _sid = _end_env(tmp_path, monkeypatch)
 
     class Raises:
         def exists(self):
             raise PermissionError("denied")
 
-    monkeypatch.setattr(_snap, "_FLAG", Raises())
     monkeypatch.setattr(_end, "_FLAG", Raises())
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
-    _snap.main()
-    assert not (sdir / "tmp_snapshot.json").exists()
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sid})))
     _end.main()
+    assert not (genesis / "last.json").exists()
 
 
 def test_a_tmp_dir_that_cannot_be_checked_reads_as_an_incomplete_scan(tmp_path, monkeypatch):

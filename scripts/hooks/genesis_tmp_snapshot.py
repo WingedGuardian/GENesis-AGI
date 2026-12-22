@@ -43,9 +43,6 @@ from tmp_usage import WalkBudget, list_top_level, measure_entry  # noqa: E402
 
 _TMP_DIR = Path.home() / "tmp"
 _SESSIONS_DIR = Path.home() / ".genesis" / "sessions"
-# The same switch genesis_session_end.py checks: with it off, SessionEnd never
-# diffs, so a snapshot written here would never be read.
-_FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 
 _OUT = BoundedStdout(label="tmp-receipt")
 
@@ -144,8 +141,8 @@ def _deliver_pending_receipts(sid: str = "") -> None:
     if receipt is None:
         return
     try:
-        data = json.loads(receipt.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return
     if not isinstance(data, dict):
         return
@@ -163,11 +160,9 @@ def _deliver_pending_receipts(sid: str = "") -> None:
 
 
 def main() -> None:
-    try:
-        if not _FLAG.exists():
-            return
-    except OSError:
-        return  # never block a session start over an unreadable flag
+    # Runs whether or not session context is on. Context can be switched on
+    # mid-run, and SessionEnd then diffs against this start's snapshot; a start
+    # that skipped it would leave an earlier run's snapshot as the baseline.
     payload = read_payload()
     sid = session_id(payload, default="")
 
@@ -178,11 +173,17 @@ def main() -> None:
     # its own state directory. Another session's receipt is left untouched.
     _deliver_pending_receipts(sid)
 
-    snapshot, scan_complete = _scan_tmp_dir()
-    serialized = _serialize_snapshot(snapshot, scan_complete=scan_complete)
-
     # Write to the per-session state directory
     session_dir = session_path(_SESSIONS_DIR, sid)
+
+    # Retire the earlier run's snapshot first: if this start is killed or its
+    # write fails, the end then finds no baseline instead of a stale one.
+    if session_dir is not None:
+        with contextlib.suppress(OSError):
+            (session_dir / "tmp_snapshot.json").unlink(missing_ok=True)
+
+    snapshot, scan_complete = _scan_tmp_dir()
+    serialized = _serialize_snapshot(snapshot, scan_complete=scan_complete)
 
     try:
         if session_dir is not None:

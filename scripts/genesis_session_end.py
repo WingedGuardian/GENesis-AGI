@@ -352,7 +352,7 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
         # No prior snapshot — nothing to diff against; exit silently.
         return
     try:
-        data = json.loads(snap_file.read_text())
+        data = json.loads(snap_file.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return  # corrupt/invalid snapshot — treat as no snapshot
     if not isinstance(data, dict):
