@@ -218,6 +218,122 @@ async def test_owner_session_writer_and_tick_dedupe_to_one_row(db, policy_dir, m
     assert rows[0]["origin_class"] == "first_party"
 
 
+# ── Pages once per off period (no reminders while the gate stays off) ────
+
+
+async def _backdate(db, row_id, *, days):
+    """Age a row as if written ``days`` ago with the type's 3-day TTL."""
+    from datetime import UTC, datetime, timedelta
+
+    created = datetime.now(UTC) - timedelta(days=days)
+    await db.execute(
+        "UPDATE observations SET created_at = ?, expires_at = ?, surfaced_at = ? WHERE id = ?",
+        (
+            created.isoformat(),
+            (created + timedelta(days=3)).isoformat(),
+            created.isoformat(),
+            row_id,
+        ),
+    )
+    await db.commit()
+
+
+async def test_open_alert_past_its_ttl_survives_the_sweep_and_is_not_redone(db, policy_dir):
+    """An off period longer than the 3-day TTL: the tick keeps the one open,
+    already-surfaced row alive, so the expiry sweep does not close it and no
+    second (unsurfaced, re-paging) row is opened."""
+    from genesis.db.crud import observations
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (row,) = await _rows(db, resolved=False)
+    await _backdate(db, row["id"], days=4)
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    await observations.resolve_expired(db)
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    all_rows = await _rows(db)
+    assert [r["id"] for r in all_rows] == [row["id"]]
+    assert all_rows[0]["resolved"] == 0
+    assert all_rows[0]["surfaced_at"] is not None  # no new page owed
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    assert unsurfaced == []
+
+
+async def test_new_off_period_after_resolve_opens_exactly_one_new_row(db, policy_dir):
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    await _backdate(db, first["id"], days=1)
+
+    cfg.write_text("manual_approval_required: true\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    cfg.write_text("manual_approval_required: false\n")
+    for _ in range(3):
+        await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    open_rows = await _rows(db, resolved=False)
+    assert len(open_rows) == 1
+    assert open_rows[0]["id"] != first["id"]
+    assert open_rows[0]["surfaced_at"] is None  # the new period pages once
+    assert len(await _rows(db)) == 2
+
+
+async def _legacy_row(db, monkeypatch):
+    """An open alert written by the pre-change writer: origin derived from an
+    owner session's env, the type's TTL, already paged."""
+    from genesis.db.crud import observations
+    from genesis.memory.provenance import SESSION_ORIGIN_ENV
+
+    monkeypatch.setenv(SESSION_ORIGIN_ENV, "owner")
+    await observations.create(
+        db,
+        id="legacy",
+        source=SOURCE,
+        type=TYPE,
+        content="Approval gate DISABLED via user via mcp settings_update (confirmed): ...",
+        priority="critical",
+        created_at="2026-12-20T00:00:00+00:00",
+        content_hash=settings_mod._GATE_DISABLE_ALERT_HASH,
+        skip_if_duplicate=True,
+    )
+    monkeypatch.delenv(SESSION_ORIGIN_ENV)
+    await db.execute(
+        "UPDATE observations SET surfaced_at = created_at WHERE id = 'legacy'",
+    )
+    await db.commit()
+    (row,) = await _rows(db, resolved=False)
+    assert row["origin_class"] == "owner"
+
+
+async def test_legacy_open_row_is_kept_not_doubled_while_off(db, policy_dir, monkeypatch):
+    await _legacy_row(db, monkeypatch)
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    assert [r["id"] for r in await _rows(db)] == ["legacy"]
+
+
+async def test_legacy_open_row_is_resolved_on_gate_on(db, policy_dir, monkeypatch):
+    await _legacy_row(db, monkeypatch)
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: true\n")
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    assert await _rows(db, resolved=False) == []
+    assert [r["id"] for r in await _rows(db, resolved=True)] == ["legacy"]
+
+
 _REMEDIATION = "Settings → autonomous_cli_policy, manual_approval_required: true"
 
 

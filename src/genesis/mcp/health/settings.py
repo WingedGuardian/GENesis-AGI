@@ -2852,12 +2852,18 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
     that cannot be loaded changes nothing (the gate's readers default it to
     on, so raising here would be a false alert) and is logged. Never raises.
 
-    Two consequences, both intended. A dashboard Settings disable still sends
-    its own direct Telegram notice, so the owner gets that notice plus this
-    alert. And while the gate stays off the alert re-pages about every 3 days:
-    ``infrastructure_alert`` rows expire after 3 days (the daily expiry sweep
-    resolves them), and the next tick opens a fresh, unsurfaced one. For a
-    mandatory gate that reminder is the point.
+    It pages ONCE per off period, with no reminders while the gate stays off
+    (owner ruling). ``infrastructure_alert`` rows carry a 3-day TTL, so every
+    tick that finds the gate still off restarts the open row's TTL
+    (``refresh_open_expiry``) instead of letting the daily expiry sweep close
+    it and a fresh, unsurfaced row page again. The row closes when the gate
+    is back on; the next off period opens, and pages, one new row. One
+    exception: if the server was down for longer than the TTL, the boot-time
+    expiry step closes the row before the first tick, which then opens and
+    pages one new row.
+
+    A dashboard Settings disable still sends its own direct Telegram notice,
+    so the owner gets that notice plus this alert.
     """
     if db is None:
         return
@@ -2893,6 +2899,18 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
                 resolution_notes="gate effectively on again (awareness tick)",
                 content_hashes=[_GATE_DISABLE_ALERT_HASH],
             )
+            return
+        # Page ONCE per off period (owner ruling): while a row is open, each
+        # tick re-confirms it and restarts its TTL, so the daily expiry sweep
+        # never closes it and no fresh, unsurfaced row is opened to page again.
+        # Matched on source + type + hash, any origin, so a row an older
+        # writer opened under another origin is kept rather than doubled.
+        if await _observations.refresh_open_expiry(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
             return
         written = await _observations.create(
             db,
