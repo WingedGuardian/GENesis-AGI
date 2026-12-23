@@ -650,3 +650,51 @@ class TestCCOAuthTokenSync:
             secrets_path=secrets,
         )
         assert out is None  # secrets_path is ignored for this leg
+
+
+class TestHostCredsReadIsBounded:
+    """The shared dir is container-writable: the host's read of the creds file
+    (now every tick, for the allowed-user list) must never hang on a FIFO,
+    follow a symlink, or read an unbounded file."""
+
+    def _creds(self, tmp_path: Path) -> Path:
+        path = tmp_path / "shared" / "guardian" / "telegram_creds.env"
+        path.parent.mkdir(parents=True)
+        return path
+
+    def _load_in_child(self, state_dir: Path) -> dict:
+        import json
+        import subprocess
+        import sys
+
+        src = str(Path(__file__).resolve().parents[2] / "src")
+        code = (
+            "import json, sys; sys.path.insert(0, sys.argv[1]);"
+            "from genesis.guardian.credential_bridge import load_telegram_credentials;"
+            "print(json.dumps(load_telegram_credentials(sys.argv[2])))"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code, src, str(state_dir)],
+            capture_output=True, text=True, timeout=20,
+        )
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_a_fifo_reads_as_unreadable_without_hanging(self, tmp_path: Path) -> None:
+        import os
+
+        os.mkfifo(self._creds(tmp_path))
+        assert self._load_in_child(tmp_path) == {}
+
+    def test_a_symlink_is_not_followed(self, tmp_path: Path) -> None:
+        target = tmp_path / "elsewhere.env"
+        target.write_text("TELEGRAM_BOT_TOKEN=leaked\n")
+        self._creds(tmp_path).symlink_to(target)
+        assert load_telegram_credentials(str(tmp_path)) == {}
+
+    def test_an_oversized_file_reads_as_unreadable(self, tmp_path: Path) -> None:
+        self._creds(tmp_path).write_text("TELEGRAM_BOT_TOKEN=x\n" + "#" * (70 * 1024) + "\n")
+        assert load_telegram_credentials(str(tmp_path)) == {}
+
+    def test_a_regular_file_still_reads(self, tmp_path: Path) -> None:
+        self._creds(tmp_path).write_text("TELEGRAM_BOT_TOKEN=t\nTELEGRAM_ALLOWED_USERS=42\n")
+        assert load_telegram_credentials(str(tmp_path))["TELEGRAM_ALLOWED_USERS"] == "42"
