@@ -168,14 +168,17 @@ and measured runs with helpers showed it at a half to three quarters of the
 total. A cancel that lands after the result event (during the child's cleanup)
 records the same figures.
 
-A run cut off before its result event takes its token columns from the session's
-transcript and its helpers' transcripts (latest usage per message id, metadata
+A run cut off before its result event, or one whose result event lacked a valid
+input and output pair, takes its token columns from the session's transcript and
+its helpers' transcripts, including Workflow workers' files under
+`subagents/workflows/` (latest usage per message id, metadata
 `transcript_usage`). A helper's own file can keep its last message's early
 usage, so that message takes the final usage the main transcript records on the
 helper's Agent tool result. On completed runs these totals matched Claude Code's
 own on all four counts when measured. On a cut-off run they are exact for every
 finished message and miss any message in flight, and a helper with no result yet
-(still running, or started in the background) keeps its file's figure, so
+(still running, or started in the background) keeps its file's figure, as does a
+Workflow worker's last message, which never gets a tool result there, so
 `transcript_usage` always carries `lower_bound: true`. Only regular files are
 read, and a count of 2^53 or more is not taken as a count, so no total can
 overflow the integer columns; only a UUID `init` session id is recorded, since it

@@ -56,7 +56,8 @@ def checked_cost(value) -> float | None:
 
 
 def is_session_id(value) -> bool:
-    return isinstance(value, str) and bool(_SESSION_ID.match(value))
+    # fullmatch: `$` with match() would also accept a trailing newline.
+    return isinstance(value, str) and bool(_SESSION_ID.fullmatch(value))
 
 
 def _model_usage_totals(model_usage) -> tuple[int, int] | None:
@@ -202,9 +203,30 @@ def _read_transcript(file: Path) -> tuple[dict[str, dict], str | None, dict[str,
     return by_message, last, finals
 
 
+def _helper_files(helpers: Path) -> list[Path]:
+    """The helper transcripts under ``helpers``: every ``*.jsonl`` directly in it,
+    then each ``agent-*.jsonl`` in the directories below it (Workflow workers sit
+    in ``workflows/<id>/`` beside a ``journal.jsonl``, which is not a transcript).
+    A linked directory is not entered."""
+    files = sorted(helpers.glob("*.jsonl"))
+    nested: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(helpers, followlinks=False):
+        dirnames.sort()
+        if Path(dirpath) == helpers:
+            continue
+        nested.extend(
+            Path(dirpath) / name
+            for name in sorted(filenames)
+            if name.startswith("agent-") and name.endswith(".jsonl")
+        )
+    return files + nested
+
+
 def transcript_usage(path: Path) -> dict[str, int] | None:
     """Token totals from a session's transcript and its helpers' transcripts
-    (``<session>/subagents/agent-<id>.jsonl`` beside it), latest usage per message id.
+    (``<session>/subagents/agent-<id>.jsonl`` beside it, and Workflow workers'
+    ``<session>/subagents/workflows/<id>/agent-<id>.jsonl``), latest usage per
+    message id.
 
     A helper's own file keeps its LAST message's early usage snapshot; the final
     usage is on the Agent tool result in the main transcript, so it replaces that
@@ -212,7 +234,9 @@ def transcript_usage(path: Path) -> dict[str, int] | None:
     equal to Claude Code's own totals on all four counts (the helper files alone
     gave 67-86% of the output tokens). A helper with no tool result yet (still
     running at the cut-off, or started in the background) keeps its file's figure,
-    so the totals are then a lower bound. None when the main transcript is
+    so the totals are then a lower bound. A Workflow worker never gets an Agent
+    tool result in the main transcript, so its last message always keeps its file's
+    early figure: with workers the totals are a lower bound even on a completed run. None when the main transcript is
     unreadable, so the caller falls back instead of recording zeros. Only regular
     files are read (a link or a pipe is skipped), and totals past the count bound
     make the result None.
@@ -221,7 +245,7 @@ def transcript_usage(path: Path) -> dict[str, int] | None:
     helpers = session_dir / "subagents"
     # A linked directory is not followed (O_NOFOLLOW guards only the file itself).
     linked = session_dir.is_symlink() or helpers.is_symlink()
-    files = [path, *([] if linked else sorted(helpers.glob("*.jsonl")))]
+    files = [path, *([] if linked else _helper_files(helpers))]
     by_message: dict[str, dict] = {}
     finals: dict[str, dict] = {}
     for index, file in enumerate(files):

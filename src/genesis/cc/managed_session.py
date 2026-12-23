@@ -517,8 +517,11 @@ def _reported(result, capture):
 
     # The run's own figures pass the same checks as the event's: an absurd count
     # would overflow SQLite's integer and leave finalize retrying its write.
+    # They are used only when the capture saw no result event: when it saw one,
+    # it checked that same event, and the run's figures fill a missing count
+    # with 0, which would be recorded as a reported figure.
     tokens = capture.result_tokens
-    if tokens is None and (result.input_tokens or result.output_tokens):
+    if tokens is None and not capture.result_seen and (result.input_tokens or result.output_tokens):
         tokens = checked_counts(result.input_tokens, result.output_tokens)
     cost = checked_cost(result.cost_usd) if result.cost_usd else None
     if cost is None:
@@ -571,8 +574,8 @@ async def _run_record(
         tokens = checked_counts(result.input_tokens, result.output_tokens) or (0, 0)
     if tokens is None:
         # D7.5: the transcript holds every finished message's final usage and
-        # misses one in flight at the cut-off (MEASURED), so its totals are a
-        # labelled lower bound; the stream holds only early snapshots (output
+        # misses one in flight at the cut-off (MEASURED); a Workflow worker's last
+        # message keeps its early figure. So its totals are a labelled lower bound; the stream holds only early snapshots (output
         # 5-40x low). A contained turn has no transcript and keeps the stream's.
         path = ""
         if read_transcript and capture.saw_init and is_session_id(result.cc_session_id):

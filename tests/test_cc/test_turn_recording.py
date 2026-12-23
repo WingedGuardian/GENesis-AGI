@@ -1027,3 +1027,69 @@ async def test_a_uuid_run_id_without_init_reaches_column_and_metadata(native_fil
     await _settled(runner, sid)
     row, meta = await _row(db, sid)
     assert row["cc_session_id"] == CC_ID == meta["cc_session_id"]
+
+
+def test_a_workflow_workers_transcript_counts_toward_the_totals(tmp_path):
+    """Claude Code keeps a Workflow worker's transcript one level deeper, in
+    `subagents/workflows/<id>/agent-<id>.jsonl` beside a `journal.jsonl`: a
+    finished worker's recorded tokens count (its last message at its file's
+    figure, a lower bound), and the journal is not a transcript."""
+    from genesis.cc.turn_capture import transcript_usage
+
+    main = tmp_path / f"{CC_ID}.jsonl"
+    _write_transcript(main, [_msg("m1", 1, 100)])
+    helpers = tmp_path / CC_ID / "subagents"
+    _write_transcript(helpers / "agent-b.jsonl", [_msg("h1", 2, 50)])
+    workflow = helpers / "workflows" / "wf_one"
+    _write_transcript(workflow / "agent-w.jsonl", [_msg("w1", 3, 400, cr=9)])
+    _write_transcript(workflow / "journal.jsonl", [_msg("j1", 70, 7000)])
+    elsewhere = tmp_path / "elsewhere"
+    _write_transcript(elsewhere / "agent-x.jsonl", [_msg("x1", 80, 8000)])
+    (helpers / "workflows" / "wf_linked").symlink_to(elsewhere)  # not entered
+    assert transcript_usage(main) == {
+        "input_tokens": 1 + 2 + 3,
+        "output_tokens": 100 + 50 + 400,
+        "cache_read_tokens": 9,
+        "cache_creation_tokens": 0,
+    }
+
+
+async def test_a_result_without_an_input_count_is_not_a_reported_zero(native_file):
+    """A result event with an output count but no input count (and no whole
+    `modelUsage`) reported no token pair. The run's own result fills the
+    missing input with 0; that 0 is not recorded as reported, and the columns
+    take the transcript's labelled lower bound instead."""
+    from genesis.cc.direct_session import _transcript_path_for
+
+    runner, db, invoker = native_file
+    req = request()
+    main = Path(_transcript_path_for(req, CC_ID))
+    _write_transcript(main, [_msg("m1", 13, 42)])
+    result_event = StreamEvent.from_raw(
+        {"type": "result", "result": "done", "usage": {"output_tokens": 42}}
+    )
+
+    async def run(invocation, on_event=None):
+        await on_event(init())
+        await on_event(result_event)
+        return output(session_id=CC_ID, input_tokens=0, output_tokens=42)
+
+    invoker.run_streaming.side_effect = run
+    sid = await prepare(db, req)
+    await runner.adopt(sid, req)
+    await _settled(runner, sid)
+    row, meta = await _row(db, sid)
+    assert (row["input_tokens"], row["output_tokens"]) == (13, 42)
+    assert meta["transcript_usage"]["lower_bound"] is True
+
+
+def test_a_session_id_with_a_trailing_newline_is_not_a_uuid():
+    """`$` with re.match also matches before a final newline; the id names the
+    transcript file, so it must be the UUID and nothing else."""
+    from genesis.cc.turn_capture import is_session_id
+
+    assert is_session_id(CC_ID) is True
+    assert is_session_id(CC_ID + "\n") is False
+    cap = TurnCapture()
+    assert cap.observe(init(session=CC_ID + "\n")) is False
+    assert (cap.saw_init, cap.cc_session_id) == (False, "")
