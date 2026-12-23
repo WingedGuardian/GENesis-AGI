@@ -58,11 +58,10 @@ def scope_command(snapshot, modules, ack_fd):
     if ack_fd < 3:
         raise ValueError('startup ACK must use a private descriptor')
     reserved, policy = value['reservation'], value['policy']
-    route = '--slice-inherit' if reserved['route'] == 'inherit' else '--slice=' + reserved['slice']
     literal_scope_args = modules['systemd'].literal_scope_args
     argv = ['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--no-ask-password',
             *literal_scope_args(executable='/usr/bin/systemd-run', env=modules['unit'].systemctl_env()),
-            route, '--unit=' + reserved['unit'],
+            '--slice=' + reserved['slice'], '--unit=' + reserved['unit'],
             '-p', 'MemoryMax=' + str(reserved['cap_bytes']), '-p', 'MemorySwapMax=0',
             '-p', 'IOWeight=' + policy['io_weight'], '-p', 'CPUQuota=' + policy['cpu_quota'],
             '-p', 'RuntimeMaxSec=' + str(policy['wall_seconds']),

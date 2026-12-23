@@ -1965,3 +1965,38 @@ class TestPossiblyDeleted:
         comments = [self._minor(1), self._minor(2, review_id=9), self._minor(3, login="other[bot]")]
         self._scan(guard, monkeypatch, comments, [review])
         assert "[possibly deleted: 2 stated, 1 present]" in capsys.readouterr().err
+
+    @staticmethod
+    def _devin_body(found: int, in_body: int) -> str:
+        """A Devin review body in PR #5787's shape (#5789): its "found N" also
+        counts the findings it delivered in the body, which no inline comment
+        carries."""
+        return (
+            f"**Devin Review** found {found} potential issues.\n\n"
+            f"<!-- devin-review-body-findings {'cd' * 32} {in_body} -->\n"
+            "<details><summary>🐛 issues in files not directly in the diff</summary>\n\n"
+            + "\n".join(_devin("🐛", f"BUG_body_{i}") for i in range(in_body))
+            + "\n</details>\n"
+        )
+
+    def test_devin_body_findings_are_not_read_as_deleted(self, guard, monkeypatch, capsys):
+        review = {"id": 8, "login": DEVIN, "body": self._devin_body(1, 1), "state": "COMMENTED"}
+        self._scan(guard, monkeypatch, [], [review])
+        assert "possibly deleted" not in capsys.readouterr().err
+
+    def test_a_devin_inline_deletion_beside_body_findings_is_noted(
+        self, guard, monkeypatch, capsys
+    ):
+        review = {"id": 8, "login": DEVIN, "body": self._devin_body(3, 1), "state": "COMMENTED"}
+        comment = _finding(1, _devin("🟡"), login=DEVIN) | {"review_id": 8}
+        self._scan(guard, monkeypatch, [comment], [review])
+        assert "[possibly deleted: 2 stated, 1 present] review 8" in capsys.readouterr().err
+
+    def test_a_planted_devin_marker_does_not_quiet_the_note(self, guard, monkeypatch, capsys):
+        """#5814 review: a marker that disagrees with its tags is not trusted, so
+        the body's own "found N" is compared with the comments present."""
+        body = self._devin_body(3, 1).replace(f"{'cd' * 32} 1 -->", f"{'cd' * 32} 999 -->")
+        assert " 999 -->" in body
+        review = {"id": 8, "login": DEVIN, "body": body, "state": "COMMENTED"}
+        self._scan(guard, monkeypatch, [], [review])
+        assert "[possibly deleted: 3 stated, 0 present] review 8" in capsys.readouterr().err

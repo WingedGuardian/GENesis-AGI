@@ -112,8 +112,12 @@ def wall_seconds(modules, mode, environment):
     return modules['native']._integer(value, 'wall cap', positive=True)
 
 
-def policy(modules, provider, mode, manager, environment):
-    """Bind existing complete controls before reserving an actual owner."""
+def policy(modules, provider, mode, environment, runner_slice):
+    """Bind existing complete controls before reserving an actual owner.
+
+    ``environment`` and ``runner_slice`` come from one runner_configuration()
+    read, so the switches and the inherited slice share a generation (#5497).
+    """
     if provider not in ('cbm', 'gitnexus') or mode not in ('fast', 'moderate', 'full'):
         raise ValueError('unsupported typed provider or mode')
     def select(key, default):
@@ -132,7 +136,7 @@ def policy(modules, provider, mode, manager, environment):
     number = modules['admission'].number
     route = 'workload' if workload == '1' else 'inherit' if provider == 'cbm' else 'capped'
     slice_name = ('genesis-workload.slice' if route == 'workload' else 'app-capped.slice'
-                  if route == 'capped' else manager.owner_slice(os.getpid()))
+                  if route == 'capped' else runner_slice)
     knobs = dict(interval=('INTERVAL', '15'), warmup_interval=('WARMUP_INTERVAL', '5'),
                  warmup_seconds=('WARMUP_S', '30'), load_max=('LOAD_MAX', '4'),
                  iowait_max=('IOWAIT_MAX', '25'), bad_samples=('BAD_SAMPLES', '2'),
@@ -155,8 +159,8 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
     sequence exists. The consumer retains the CBM lifecycle lease through CAS.
     ``runner`` is the runner-unit environment ``selected`` was computed from, so
     the policy and the native inputs come from one read (read once here when
-    omitted). An observer reads it once per observation and hands that same
-    read to ``observe_policy`` (#5497).
+    omitted). An observer reads the runner configuration once per observation
+    and hands that same environment and slice to ``observe_policy`` (#5497).
     """
     if (type(with_observer) is not bool or (with_observer and not callable(observe_policy))
             or (not with_observer and observe_policy is not None)
@@ -181,9 +185,12 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
         def observe():
             if not active:
                 raise RuntimeError('input observation lease is closed')
-            current_runner = modules['unit'].runner_environment() if with_observer else runner  # one read per observation (#5497)
+            if with_observer:  # one read per observation (#5497)
+                current_runner, current_slice = modules['unit'].runner_configuration()
+            else:
+                current_runner = runner
             current_policy = modules['queued'].effective_policy(
-                observe_policy(current_runner) if with_observer else selected, native, full=True)
+                observe_policy(current_runner, current_slice) if with_observer else selected, native, full=True)
             if with_observer and not snapshot.current_matches():
                 raise ValueError('captured acceptance source changed')
             current_inputs = dict(inputs, **{key: current_policy[key]
@@ -296,12 +303,12 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     try:
         context = queue._native.context(json.loads(raw_context, object_pairs_hook=modules['proof']._unique),
                                         queue._legs, queue.marker_hash)
-        environment = modules['unit'].runner_environment()  # never the caller's (#5497)
+        environment, runner_slice = modules['unit'].runner_configuration()  # never the caller's (#5497)
         with repository_lock(modules, context):
             manager = modules['scope'].ScopeManager(modules['unit'].bus_call, modules['unit'].typed_property,
                 deadline=time.monotonic() + wall_seconds(modules, run_mode, environment))
             actual_owner = queue._recovery.owner_identity()
-            selected = policy(modules, context['provider'], run_mode, manager, environment)
+            selected = policy(modules, context['provider'], run_mode, environment, runner_slice)
             if actual_owner != queue._recovery.owner_identity():
                 raise ValueError('actual owner changed during policy lookup')
             manager.require_no_batch(modules['unit'].cgroup_empty)

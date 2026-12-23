@@ -1176,6 +1176,37 @@ async def resolve_by_content_hash(
     return cursor.rowcount
 
 
+def resolve_by_content_hash_sync(
+    db_path: str,
+    *,
+    source: str,
+    content_hash: str,
+    resolution_notes: str,
+    timeout: float = 1.0,
+) -> int | None:
+    """``resolve_by_content_hash`` for a caller with no event loop (a data
+    migration's worker thread). Returns the rows resolved, or None when the
+    write failed. Never raises."""
+    try:
+        from genesis.db.connection import connect_sqlite_rw
+
+        conn = connect_sqlite_rw(db_path, timeout=timeout)
+        try:
+            cur = conn.execute(
+                "UPDATE observations SET resolved = 1, resolved_at = ?, "
+                "resolution_notes = ? "
+                "WHERE source = ? AND content_hash = ? AND resolved = 0",
+                (datetime.now(UTC).isoformat(), resolution_notes, source, content_hash),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - observability must never break its caller
+        logger.warning("resolving observations %s/%s failed", source, content_hash, exc_info=True)
+        return None
+
+
 async def latest_by_hash(
     db: aiosqlite.Connection,
     *,

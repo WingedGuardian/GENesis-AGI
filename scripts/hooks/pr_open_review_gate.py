@@ -67,9 +67,10 @@ WHY NOTHING IS STORED. Everything needed already exists when the question is ask
 this adds no marker, no receipt and nothing to retire. The threat model is autopilot,
 not an adversary: hooks run as the session's user, so a session could forge a file.
 
-SCOPE. Only where ``genesis.yaml`` declares a public repo and the create targets it (an
+SCOPE. Only where ``genesis.yaml`` declares a public repo, and the create targets it or a
+repository proven not Genesis's (below). The target is read from an
 explicit ``--repo`` or ``GH_REPO``, else what `gh repo set-default` stored, else any remote of
-the checkout). No declared repo
+the checkout. No declared repo
 means out of scope, as for ``_no_pr_block_applies`` and for its reason: a clone that
 declares nothing must not be refused. An unreadable ``genesis.yaml`` looks the same, so it
 turns this off too, and the session is told. The wiring ships to every clone; this
@@ -77,6 +78,10 @@ predicate is what confines it. OUT OF SCOPE IS A POSITIVE ANSWER: another repo n
 command this can read in full, the stored default or every remote naming another repo, or git
 saying this directory is no repository or has no
 remote. A target that could not be established is "could not verify", never out of scope.
+A target named another repo is IN scope when ``repo_scope.classify_slug`` proves it is not
+Genesis's (``other``: a profile README, a scratch repo), so a PR there also follows a
+review (spec AM-3). Genesis's own repositories (``own``), a same-named repository under
+another owner, and anything the classifier cannot prove (``unknown``) stay out of scope.
 
 FAIL DIRECTION. Evidence that cannot be read blocks and says "could not verify", since
 failing open would retire the gate silently on a Claude Code format change. The repair
@@ -93,7 +98,13 @@ substitution, ``find -exec``, ``flock``, ``watch``, ``script -c``, ``ssh``, ``gh
 config spellings of a repo beyond the plain ones (``source ./e.sh``, ``GIT_CONFIG_GLOBAL``).
 These need a deliberate spelling, which the threat model excludes. With no stored default
 and more than one remote, any remote naming the public repo puts a create in scope;
-`gh repo set-default` or ``--repo`` settles it. A command the parser cannot read at all (over its length bound, a
+`gh repo set-default` or ``--repo`` settles it. On the host side, the gate reads a hostless
+``owner/repo`` against ``GH_HOST`` only: a login to a single enterprise host in gh's own
+config (which gh would also use) reads as GitHub.com and is gated, a hostless selector naming
+the public repo is gated whatever ``GH_HOST`` says, only the ``GH_HOST`` the hook inherits is
+read (a command that sets or clears it before a hostless create is not), and a remote reached
+through an ssh host alias stays out of scope as unproven. A first-step ``cd`` that is piped or sent to
+the background runs in a subshell and is not caught. A command the parser cannot read at all (over its length bound, a
 subcommand built by expansion, ``eval``) is not judged here: the push guard's blind-spot
 net refuses it, and a test pins that.
 
@@ -1104,33 +1115,82 @@ def _stored_default(guard, listing: str, cwd) -> list[tuple[str, str]] | None:
     return found or None
 
 
-def _targets_public_repo(
+def _on_github(identity: tuple[str, str]) -> bool:
+    return identity[0] == "github.com" or identity[0].endswith(".github.com")
+
+
+def _other_scope(slugs: list[str]) -> str:
+    """``"other"`` when any of these GitHub repositories is proven not Genesis's, else
+    ``"out"``: an own or unclassifiable repository, or a same-named one under another owner
+    (``public`` here, which AM-4 keeps out), is out of scope as before (spec AM-3)."""
+    try:
+        import repo_scope  # noqa: PLC0415
+    except _BudgetSpent:  # the alarm landed during the import: "could not verify"
+        raise
+    except Exception:  # noqa: BLE001 — an unreadable classifier leaves today's scope
+        return "out"
+    found = False
+    for slug in slugs:
+        _time_left()  # the alarm is one-shot: never start another config read past it
+        if repo_scope.classify_slug(slug) == "other":
+            found = True
+            break
+    # The classifier swallows its own read errors as `unknown`, an alarm that fired
+    # during its config read included, so a spent budget is checked here rather
+    # than read as "out" (W3: a spent budget is "could not verify").
+    _time_left()
+    return "other" if found else "out"
+
+
+def _selector_scope(guard, value: str) -> str:
+    """The scope of a repo selector that does not name the public repo."""
+    identity = guard._repo_identity_from_url(value)
+    if identity is not None:
+        return _other_scope([identity[1]]) if _on_github(identity) else "out"
+    # A hostless `owner/repo` targets GH_HOST when it is set (`gh help environment`),
+    # and a host other than GitHub.com stays out of scope.
+    host = (os.environ.get("GH_HOST") or "").strip().casefold().removesuffix(":443")
+    host = host or "github.com"
+    if not _on_github((host, "")):
+        return "out"
+    normalized = guard._normalize_repo(value)
+    return _other_scope([normalized]) if normalized else "out"
+
+
+def _target_scope(
     guard, flags: _CreateFlags, cmd: str, cwd, canonical: str, *, retargeted: bool
-) -> bool:
+) -> str:
+    """``"public"``, ``"other"`` (both gated) or ``"out"``; raises ``_Unverifiable``."""
     if flags.repo is not None:
-        return _repo_is_public(guard, flags.repo, canonical)
+        if _repo_is_public(guard, flags.repo, canonical):
+            return "public"
+        return _selector_scope(guard, flags.repo)
     if _SETS_GH_REPO.search(_QUOTED.sub("", cmd)) or _QUOTED_GH_REPO.search(cmd):
         raise _Unverifiable("GH_REPO is changed in the command")
     if os.environ.get("GH_REPO"):
-        return _repo_is_public(guard, os.environ["GH_REPO"], canonical)
+        if _repo_is_public(guard, os.environ["GH_REPO"], canonical):
+            return "public"
+        return _selector_scope(guard, os.environ["GH_REPO"])
     if cwd is guard._CWD_UNKNOWN or cwd is None:
         raise _Unverifiable("the directory this command runs in could not be resolved")
     listing = _remotes(cwd)
     default = _stored_default(guard, listing, cwd)
     if default is not None and not retargeted:
-        return any(_identity_is_public(i, canonical) for i in default)
+        if any(_identity_is_public(i, canonical) for i in default):
+            return "public"
+        return _other_scope([repo for _, repo in default])  # every row is on GitHub
     # By URL: a remote configured with none (say in global config) lists its name alone.
     urls = [w[1] for w in _fetch_rows(listing)]
     identities = [i for i in map(guard._repo_identity_from_url, urls) if i is not None]
     if any(_identity_is_public(i, canonical) for i in identities):
-        return True
+        return "public"
     # gh follows an ssh alias from ~/.ssh/config to github.com (measured), so a remote with
     # this repo's name on a host it does not recognise is unproven either way.
     if any(repo == canonical.casefold() for _, repo in identities):
         raise _Unverifiable("a remote has this repository's name on a host that may be an alias")
     if retargeted:  # read before the step ran, so "another repo" may no longer hold
         raise _Unverifiable("an earlier step may change which repository this is")
-    return False
+    return _other_scope([repo for host, repo in identities if _on_github((host, repo))])
 
 
 def _git_step_only_reads(argv: list[str]) -> bool:
@@ -1165,16 +1225,40 @@ def _directory_untracked(guard, segs: list, seg) -> bool:
 
 
 def _cd_may_not_have_run(segs: list, seg) -> bool:
-    """A `cd` after any other step may be conditional, or text in a heredoc body."""
-    opening = True
-    for earlier in segs:
+    """A `cd` after the first step may not run: it can be conditional, follow a `cd`
+    that failed (`cd a && cd b`), or be text in a heredoc body. Only a first-step `cd`
+    is certain, and a missing target there fails the directory read itself. A `cd`
+    after the create does not count."""
+    for i, earlier in enumerate(segs):
         if earlier is seg:
             return False
-        if earlier.exe != "cd":
-            opening = False
-        elif not opening:
+        if i and earlier.exe == "cd":
             return True
     return False
+
+
+def _skipped_cd_dirs(guard, segs: list, seg, cmd: str, payload) -> list:
+    """The directory in effect just before each `cd` that may not run: where gh runs
+    if that `cd` is skipped. Unresolvable ones come back as ``_CWD_UNKNOWN``, and so do
+    two cases ``_effective_cwd`` cannot answer: a repeated `cd` (it looks a segment up by
+    its text, so the first occurrence wins), and a relative `cd` after a skippable one
+    (it resolves against a directory that depends on whether the earlier one ran)."""
+    skippable, dirs, seen = False, [], set()
+    for i, earlier in enumerate(segs):
+        if earlier is seg:
+            break
+        repeated = earlier.raw in seen
+        seen.add(earlier.raw)
+        if earlier.exe != "cd" or i == 0:  # a first-step `cd` always runs
+            continue
+        target = guard._cd_target(earlier.raw)
+        relative = isinstance(target, str) and not os.path.isabs(os.path.expanduser(target))
+        if repeated or (skippable and relative):
+            dirs.append(guard._CWD_UNKNOWN)
+        else:
+            dirs.append(guard._effective_cwd(cmd, payload, earlier))
+        skippable = True
+    return dirs
 
 
 def _retargeted_before(segs: list, seg) -> bool:
@@ -1625,6 +1709,7 @@ def _judge(
     head = (flags.head or "").rsplit(":", 1)[-1] or "this branch"
     note = ""
     try:
+        _time_left()  # a later create in the same command may start past the budget
         if flags.unknown:  # it may have taken the next word, so nothing read after it holds
             raise _Unverifiable("the command has a word or option this check does not know")
         cwd = guard._effective_cwd(cmd, payload, seg)
@@ -1633,11 +1718,35 @@ def _judge(
         if flags.repo is None and untracked:
             raise _Unverifiable("a step changes directory in a way this cannot follow")
         retargeted = _retargeted_before(segs, seg)
-        if not _targets_public_repo(guard, flags, cmd, cwd, canonical, retargeted=retargeted):
-            named = flags.repo is not None or os.environ.get("GH_REPO")
-            if not named and _cd_may_not_have_run(segs, seg):
-                raise _Unverifiable("a `cd` after another step may not have run; use --repo")
+        scope = _target_scope(guard, flags, cmd, cwd, canonical, retargeted=retargeted)
+        # A skipped `cd` leaves gh in the directory before it, while the scope and head
+        # above were read through the `cd`. So unless the repo is named, the create is
+        # unverifiable when either side of a `cd` that may not run is gated: the target
+        # (not public, since a public target's own head is judged below) or the
+        # directory in effect just before any such `cd`.
+        named = flags.repo is not None or os.environ.get("GH_REPO")
+        if (
+            not named
+            and _cd_may_not_have_run(segs, seg)
+            and (
+                scope != "public"
+                or any(
+                    _target_scope(guard, flags, cmd, d, canonical, retargeted=retargeted) != "out"
+                    for d in _skipped_cd_dirs(guard, segs, seg, cmd, payload)
+                )
+            )
+        ):
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name --repo and --head"
+            )
+        if scope == "out":
             return False, head, None, None, "", None
+        # A named repo pins the target, never the branch: the head is still read
+        # through a `cd` that may not run, and gh would open the branch it was left on.
+        if named and flags.head is None and _cd_may_not_have_run(segs, seg):
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name the branch with --head"
+            )
         if flags.head is None and (untracked or _moved_before(segs, seg)):
             raise _Unverifiable("an earlier step may change the branch; name it with --head")
         if sum(s.raw == seg.raw for s in segs) > 1:  # `_effective_cwd` stops at the first

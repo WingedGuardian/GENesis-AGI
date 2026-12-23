@@ -14,8 +14,19 @@ test evidence after exit; it is copied out before the container and volume are
 removed, then transported as `codex-evidence.tar.gz` to preserve hidden files and
 symbolic-link shape. Build logs remain available even when image collection
 fails. Model responses come from loopback fixtures, not a paid provider. The
-fixed CI resource limits and25-minute job ceiling bound this deterministic
+fixed CI resource limits and 25-minute job ceiling bound this deterministic
 Linux qualification; they are not production agent timeouts or install defaults.
+
+The suite includes the shipped project commit-review declaration on both
+native clients. A trusted primary checkout launches from a linked worktree
+and commits in another disposable worktree. The disabled control and a
+current review must advance only the selected branch. Missing or stale
+evidence, an approval request, a missing dependency, cleanup-helper drift
+and automatic staging after review must leave it unchanged. The isolated
+PATH includes the fixture interpreter for the budget-only shell launcher.
+The independent readback checks Git refs
+and marker presence. The source inventory includes the project configuration.
+The other shared shell hooks have separate regression tests.
 
 The suite reuses both native hook clients and the existing adapter controls,
 then adds app-server command approval accept/decline, interruption, late replies,
@@ -82,7 +93,7 @@ Pure driver tests cover these contracts without launching a native executable.
 `codex-elicitation.yml` adds a separate 17-case, app-server-only experiment on
 the same pinned package and containment. It extends the parent image rather than
 installing another native runtime. Its closed census, capture plugin, manifest
-and reader are independent of the inherited 111-case qualification; neither
+and reader are independent of the inherited 127-case qualification. Neither
 reader accepts the other's population. The shared deterministic provider gains
 an optional request-index action plan. Append and index selection share one lock,
 so concurrent requests receive the action for their own recorded index; existing one-action callers keep their

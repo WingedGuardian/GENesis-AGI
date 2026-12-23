@@ -933,27 +933,21 @@ class StandaloneAdapter:
                 default_effort=default_effort,
             )
 
-            # TTS
+            # TTS — ordered by config/tts.yaml provider:, with fallback
+            # (shared helper in channels/bridge.py; the returned loader also
+            # backs the adapter's hot-reloadable voice settings).
             import os
 
-            tts_provider = None
+            from genesis.channels.bridge import resolve_ordered_tts_providers
+
             tts_enabled = os.environ.get(
                 "TTS_ENABLED", "true",
             ).lower() not in ("false", "0", "no")
-            if tts_enabled and rt.provider_registry:
-                from genesis.providers.types import ProviderCategory
-
-                tts_providers = rt.provider_registry.list_by_category(
-                    ProviderCategory.TTS,
+            tts_ordered_providers, tts_config_loader = (
+                resolve_ordered_tts_providers(
+                    rt.provider_registry, enabled=tts_enabled, log=logger
                 )
-                if tts_providers:
-                    tts_provider = tts_providers[0]
-
-            tts_config_loader = None
-            if tts_provider:
-                from genesis.channels.tts_config import TTSConfigLoader
-
-                tts_config_loader = TTSConfigLoader()
+            )
 
             # Reply waiter
             from genesis.outreach.reply_waiter import ReplyWaiter
@@ -970,7 +964,7 @@ class StandaloneAdapter:
                 config=config,
                 conversation_loop=conversation_loop,
                 runtime=rt,
-                tts_provider=tts_provider,
+                tts_ordered_providers=tts_ordered_providers,
                 config_loader=tts_config_loader,
                 reply_waiter=reply_waiter,
             )

@@ -23,15 +23,17 @@ class VoiceDeliveryHelper:
 
     def __init__(
         self,
-        provider: TTSProvider,
+        provider: TTSProvider | list[TTSProvider] | tuple[TTSProvider, ...],
         config_loader: TTSConfigLoader | None = None,
     ) -> None:
-        self._provider = provider
+        self._provider = (
+            list(provider) if isinstance(provider, (list, tuple)) else [provider]
+        )
         self._config_loader = config_loader
 
     @property
     def available(self) -> bool:
-        return self._provider is not None
+        return any(p is not None for p in self._provider)
 
     async def synthesize_and_deliver(
         self,
@@ -54,16 +56,34 @@ class VoiceDeliveryHelper:
             text, config.sanitization if config else None
         )
 
-        # Step 1: synthesize
+        # Step 1: synthesize with fallback across providers. A provider that
+        # raises OR returns empty audio is a failed provider: an empty result is
+        # as undeliverable as an exception, so the next provider gets a turn.
         audio = None
-        try:
-            audio = await self._provider.synthesize(sanitized)
-        except Exception:
-            logger.error("TTS synthesis failed for %d chars", len(sanitized), exc_info=True)
-            return False
-
+        last_error: str | None = None
+        for provider in self._provider:
+            if provider is None:
+                continue
+            try:
+                audio = await provider.synthesize(sanitized)
+            except Exception as exc:
+                last_error = str(exc)
+                logger.error(
+                    "TTS synthesis failed with %s, trying next provider",
+                    provider.__class__.__name__,
+                    exc_info=True,
+                )
+                continue
+            if audio:
+                break
+            last_error = "empty audio"
+            logger.warning(
+                "TTS provider %s returned empty audio (%d chars input), trying next provider",
+                provider.__class__.__name__,
+                len(sanitized),
+            )
         if not audio:
-            logger.warning("TTS synthesis returned empty audio (%d chars input)", len(sanitized))
+            logger.error("TTS synthesis failed across all providers: %s", last_error)
             return False
 
         # Step 2: deliver (adapter handles channel-specific timeout semantics)
