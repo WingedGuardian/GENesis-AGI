@@ -214,3 +214,31 @@ class TestReflexBlock:
         await writer.write()
         data = json.loads(path.read_text())
         assert "reflex" not in data
+
+
+class TestStartupProgressRetired:
+    """#5988: the first successful status publish ends the boot's progress record."""
+
+    @pytest.fixture(autouse=True)
+    def _progress(self, tmp_path, monkeypatch):
+        from genesis.util import startup_progress
+
+        monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("INVOCATION_ID", "inv-w")
+        monkeypatch.setattr(startup_progress, "_retired", False)
+        return startup_progress
+
+    async def test_first_publish_clears_the_record(self, sm, tmp_path, _progress):
+        _progress.begin("post_check")
+        writer = StatusFileWriter(state_machine=sm, path=str(tmp_path / "status.json"))
+        await writer.write()
+        assert not _progress.path().exists()
+        assert _progress.write("post_check", 1) is False
+
+    async def test_a_failed_publish_leaves_the_record(self, sm, tmp_path, _progress):
+        _progress.begin("post_check")
+        blocker = tmp_path / "status.json"
+        blocker.mkdir()  # os.replace onto a directory fails; _publish logs it
+        writer = StatusFileWriter(state_machine=sm, path=str(blocker))
+        await writer.write()
+        assert _progress.read_live("inv-w") is not None

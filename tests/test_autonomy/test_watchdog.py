@@ -43,6 +43,17 @@ def _unit_not_starting():
         yield
 
 
+_REAL_STARTUP_PROGRESS = WatchdogChecker._startup_progress
+
+
+@pytest.fixture(autouse=True)
+def _no_startup_progress():
+    """No boot is reporting progress (the real record of a live server on a dev
+    box must never steer these tests); TestStartupProgress drives the real one."""
+    with patch.object(WatchdogChecker, "_startup_progress", return_value=None):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _no_deploy_in_progress():
     """Default every watchdog test to 'no deploy running' so the restart gate is
@@ -2122,3 +2133,129 @@ class TestWatchdogRunnerActivatingTimeout:
         assert action == WatchdogAction.RESTART
         state = checker._load_state()
         assert state["consecutive_failures"] == 1
+
+
+
+# ── #5988: a boot still advancing its integrity check is not restarted ────────
+class TestStartupProgress:
+    @staticmethod
+    def _record(started_ago_s: float = 60.0) -> dict:
+        return {
+            "invocation_id": "inv-now", "pid": 1, "phase": "db_integrity_check",
+            "started_at": time.time() - started_ago_s, "updated_at": time.time(),
+            "updated_mono": time.monotonic(), "steps": 900,
+        }
+
+    def _check(self, tmp_path, status, record, uptime=1200.0):
+        checker = _make_checker(tmp_path, status)
+        with (
+            patch.object(WatchdogChecker, "_startup_progress", return_value=record),
+            patch.object(WatchdogChecker, "_service_uptime_s", return_value=uptime),
+        ):
+            return checker, checker.check()
+
+    def test_a_progressing_boot_is_skipped_without_spending_grace(self, tmp_path, stale_status):
+        state_file = tmp_path / "watchdog_state.json"
+        state_file.write_text(json.dumps({"consecutive_failures": 2, "bootstrap_grace_skips": 1}))
+        _, action = self._check(tmp_path, stale_status, self._record())
+        assert action is WatchdogAction.SKIP
+        state = json.loads(state_file.read_text())
+        assert (state["consecutive_failures"], state["bootstrap_grace_skips"]) == (2, 1)
+
+    def test_no_record_restarts_as_today(self, tmp_path, stale_status):
+        _, action = self._check(tmp_path, stale_status, None)
+        assert action is WatchdogAction.RESTART
+
+    def test_a_young_boot_without_a_record_still_uses_the_grace(self, tmp_path, stale_status):
+        checker, action = self._check(tmp_path, stale_status, None, uptime=49.0)
+        assert action is WatchdogAction.SKIP
+        assert checker._load_state()["bootstrap_grace_skips"] == 1
+
+    def test_a_check_past_two_hours_alerts_once(self, tmp_path, stale_status):
+        with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
+            for _ in range(3):
+                _, action = self._check(tmp_path, stale_status, self._record(7300.0))
+                assert action is WatchdogAction.SKIP
+        assert alert.call_count == 1
+        assert "2 h" in alert.call_args.kwargs["title"]
+
+    def test_a_short_check_never_alerts(self, tmp_path, stale_status):
+        with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
+            self._check(tmp_path, stale_status, self._record(600.0))
+        alert.assert_not_called()
+
+    # The real reader: the unit's NRestarts and InvocationID decide.
+    @pytest.mark.parametrize(
+        ("restarts", "invocation", "age_s", "main_pid", "live"),
+        [
+            ("0", "inv-now", 5.0, "1", True),
+            ("1", "inv-now", 5.0, "1", False),   # systemd restarted it: a crash loop
+            ("0", "inv-old", 5.0, "1", False),   # another activation's record
+            ("0", "inv-now", 400.0, "1", False), # stalled: no progress within F
+            ("0", "inv-now", 5.0, "77", False),  # a child that inherited INVOCATION_ID
+            ("0", "inv-now", 5.0, "0", False),   # no main process: the server is gone
+            ("0", "inv-now", 5.0, "", False),    # unreadable
+        ],
+    )
+    def test_the_reader_binds_to_the_current_first_invocation(
+        self, tmp_path, monkeypatch, restarts, invocation, age_s, main_pid, live
+    ):
+        from genesis.autonomy import watchdog as wd
+
+        monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+        rec = self._record()
+        rec["updated_mono"] = time.monotonic() - age_s
+        (tmp_path / "startup_progress.json").write_text(json.dumps(rec))
+        unit = {
+            "ActiveState": "active", "NRestarts": restarts,
+            "InvocationID": invocation, "MainPID": main_pid,
+        }
+        monkeypatch.setattr(wd, "_unit_state", lambda _svc: unit)
+        checker = WatchdogChecker(state_file=str(tmp_path / "s.json"))
+        assert (_REAL_STARTUP_PROGRESS(checker) is not None) is live
+
+    def test_unit_state_reads_the_invocation_id(self, monkeypatch):
+        from genesis.autonomy import watchdog as wd
+
+        calls = []
+
+        def fake_run(argv, **_kw):
+            calls.append(argv)
+            return MagicMock(
+                returncode=0, stdout="NRestarts=0\nInvocationID=abc\nMainPID=42\n"
+            )
+
+        monkeypatch.setattr(wd.subprocess, "run", fake_run)
+        assert wd._unit_state("genesis-server")["InvocationID"] == "abc"
+        assert "InvocationID" in calls[0] and "MainPID" in calls[0]
+
+
+class TestStartupProgressZombieBranch:
+    """#5988 N2: a fresh status.json from the PREVIOUS process carries dead
+    scheduler heartbeats; a first boot still advancing its startup is not a
+    zombie, so the zombie branch applies the same progress rule."""
+
+    def test_a_live_record_skips_without_spending_grace(self, tmp_path):
+        state_file = tmp_path / "watchdog_state.json"
+        state_file.write_text(json.dumps({"bootstrap_grace_skips": 1}))
+        checker = _make_checker(tmp_path, _zombie_file(tmp_path))
+        record = TestStartupProgress._record()
+        with patch.object(WatchdogChecker, "_startup_progress", return_value=record):
+            assert checker.check() is WatchdogAction.SKIP
+        assert json.loads(state_file.read_text())["bootstrap_grace_skips"] == 1
+
+    def test_no_record_restarts_as_today(self, tmp_path):
+        checker = _make_checker(tmp_path, _zombie_file(tmp_path))
+        assert checker.check() is WatchdogAction.RESTART
+
+    def test_a_systemd_restarted_unit_restarts_as_today(self, tmp_path, monkeypatch):
+        from genesis.autonomy import watchdog as wd
+
+        monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+        rec = TestStartupProgress._record()
+        (tmp_path / "startup_progress.json").write_text(json.dumps(rec))
+        unit = {"NRestarts": "1", "InvocationID": "inv-now", "MainPID": "1"}
+        monkeypatch.setattr(wd, "_unit_state", lambda _svc: unit)
+        checker = _make_checker(tmp_path, _zombie_file(tmp_path))
+        with patch.object(WatchdogChecker, "_startup_progress", _REAL_STARTUP_PROGRESS):
+            assert checker.check() is WatchdogAction.RESTART

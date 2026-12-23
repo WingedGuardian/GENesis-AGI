@@ -10,6 +10,20 @@ import pytest
 from genesis.db.integrity import DatabaseIntegrityError
 from genesis.runtime import _capabilities
 from genesis.runtime.init import db as db_init
+from genesis.util import startup_progress
+
+
+@pytest.fixture(autouse=True)
+def _isolated_progress(tmp_path, monkeypatch):
+    """Every test here runs init(): keep its progress record in tmp_path."""
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    monkeypatch.setenv("INVOCATION_ID", "inv-test")
+    monkeypatch.setattr(startup_progress, "_retired", False)
+    yield
+    task = getattr(db_init, "_post_check_refresher", None)
+    if task is not None:
+        task.cancel()
+    db_init._post_check_refresher = None
 
 
 @pytest.mark.asyncio
@@ -61,7 +75,101 @@ async def test_startup_integrity_check_logs_how_long_it_took(outcome, caplog):
             await db_init.init(runtime)
 
     lines = [r.getMessage() for r in caplog.records if "integrity check" in r.getMessage()]
-    assert lines == ["Startup database integrity check took 272.5s"]
+    assert lines == [
+        f"Startup database integrity check took 272.5s (SQLite {sqlite3.sqlite_version})"
+    ]
+
+
+# ── startup progress (#5988) ──────────────────────────────────────────────────
+def _stop_after_check():
+    return patch(
+        "genesis.db.connection.init_db",
+        new_callable=AsyncMock,
+        side_effect=sqlite3.Error("stop after the check"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_passing_check_reports_progress_then_leaves_post_check():
+    seen = {}
+
+    def fake_check(path, *, source, progress, stop):
+        progress(5)
+        seen["during"] = startup_progress.read_live("inv-test")
+        seen["stop"] = stop
+        return MagicMock()
+
+    runner = MagicMock()
+    runner.return_value.run_pending = AsyncMock(return_value=[])
+    with (
+        patch("genesis.db.integrity.require_healthy_database", side_effect=fake_check),
+        patch("genesis.db.connection.init_db", new_callable=AsyncMock),
+        patch("genesis.db.migrations.runner.MigrationRunner", runner),
+    ):
+        await db_init.init(MagicMock())
+
+    assert (seen["during"]["phase"], seen["during"]["steps"]) == ("db_integrity_check", 5)
+    assert seen["stop"].is_set()
+    after = startup_progress.read_live("inv-test")
+    assert (after["phase"], after["steps"]) == ("post_check", 5)
+    assert db_init._post_check_refresher.get_name() == "startup-progress-post-check"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_check_clears_the_record_and_stops_writes():
+    seen = {}
+
+    def fake_check(path, *, source, progress, stop):
+        seen["stop"] = stop
+        raise DatabaseIntegrityError("malformed")
+
+    with (
+        patch("genesis.db.integrity.require_healthy_database", side_effect=fake_check),
+        pytest.raises(DatabaseIntegrityError),
+    ):
+        await db_init.init(MagicMock())
+
+    assert seen["stop"].is_set()
+    assert not startup_progress.path().exists()
+    assert startup_progress.write("db_integrity_check", 9) is False
+
+
+@pytest.mark.asyncio
+async def test_a_db_init_failure_after_the_check_clears_the_record():
+    with (
+        patch("genesis.db.integrity.require_healthy_database", return_value=MagicMock()),
+        _stop_after_check(),
+    ):
+        await db_init.init(MagicMock())
+    assert not startup_progress.path().exists()
+
+
+@pytest.mark.asyncio
+async def test_no_record_outside_a_systemd_service(monkeypatch):
+    monkeypatch.delenv("INVOCATION_ID")
+    with (
+        patch("genesis.db.integrity.require_healthy_database", return_value=MagicMock()),
+        _stop_after_check(),
+    ):
+        await db_init.init(MagicMock())
+    assert not startup_progress.path().exists()
+
+
+@pytest.mark.asyncio
+async def test_post_check_refresher_stops_once_cleared_and_at_its_bound(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(db_init, "_POST_CHECK_REFRESH_S", 0.01)
+    startup_progress.begin("post_check")
+    task = asyncio.create_task(db_init._refresh_post_check(3))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    startup_progress.clear()
+    await asyncio.wait_for(task, 1)
+
+    monkeypatch.setattr(db_init, "_POST_CHECK_MAX_S", 0.05)
+    startup_progress.begin("post_check")
+    await asyncio.wait_for(db_init._refresh_post_check(3), 1)  # returns at the bound
 
 
 def test_failed_bootstrap_manifest_records_not_bootstrapped(tmp_path, monkeypatch):

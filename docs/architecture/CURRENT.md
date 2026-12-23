@@ -3249,6 +3249,22 @@ verified: 204c69c1f 2026-11-22
   restarted, so a running start step (ExecStartPre) is never SIGTERMed; repeated restarts (flap) or max-restarts
   escalate to a durable owner/Telegram alert. This is why a wedged/dead surplus needs no
   `subsystem_stale` alert (§9): it is detected and self-healed here at 900s.
+  A boot still advancing is never restarted on a stale status file (#5988): the
+  server's startup integrity check reports SQLite progress to
+  `~/.genesis/startup_progress.json` (`util/startup_progress.py`, phase
+  `db_integrity_check`, then `post_check` until the first status.json publish clears
+  it, refreshed for at most 900 s). While that record belongs to the unit's current
+  InvocationID and MainPID, NRestarts is 0 and it was refreshed within 300 s, the stale
+  and zombie branches SKIP before the bootstrap grace, leaving its counter untouched, and queues one
+  advisory alert once the boot passes 2 h. A stalled check or a crash loop falls
+  through to the bounded grace as before. The post-restart health waits of
+  `deploy_code_only.sh` and `update.sh` read the same record: a live one does not
+  count the attempt and moves the deadline to a full window from now, capped at
+  `HEALTH_WINDOW_MAX`; such ticks have their own clock-independent bound, set so
+  counted attempts plus ticks stay inside the cap. A failure (update.sh: the
+  rollback reason) says how often progress extended the wait and names the last
+  phase. On `live` update.sh reads the reader from the reviewed base, never a
+  candidate.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
   logs, besides the pressure line, the top in-container processes by current
   I/O rate with their systemd units and, for a process under a Claude Code
