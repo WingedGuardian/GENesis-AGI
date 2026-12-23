@@ -6534,6 +6534,45 @@ logger or unrelated exceptions with copied text and no provenance.
   stays on what it launched with, as do `live` and `--post-merge`.
   `~/.genesis/last_rollback_source.json` says which rollback last ran and why
   (a diagnostic, overwritten each time; nothing reads it).
+- **`deploy_code_only.sh` on `live`** (#2978, #6003): never a fast-forward
+  from upstream. `restart` runs on `live` as it stands. `pull` and `deploy`
+  run the engine's rebuild in the pull's place (`deploy_candidates.py rebuild
+  --expect-branch live --expect-head <checked HEAD>`, run directly as
+  `update.sh` runs it, update.lock handed over by fd, the deploy marker already
+  held by the script, no `DEPLOY_CANDIDATES_OWN_STATE_PID`, so the engine
+  writes and clears its own hand-move row), and then require the new tip to be
+  `live-shaped`, as `update.sh` does. `deploy` stops the server first, as on
+  main (`_stop_for_deploy`: the Guardian pause, then the scan for
+  server-launched sessions, which refuses before anything changes, then the
+  stop), so readiness judges the checkout the next start runs (the engine's
+  server-down case); `pull` leaves it running, so readiness judges its boot
+  commit. On `live` `deploy` always restarts: there is no read-only engine
+  command that names the tip a rebuild would build, so whether the server's
+  files change is known only after the stop. Before the rebuild, a locally
+  edited `AGENTS.md` or `config/procedure_triggers.yaml` is backed up (under
+  `~/.genesis/premerge-backups/`, an edit made during the stop under its
+  `late/`) and reset to HEAD, whether or not the rebuild changes it (its range
+  is unknown until it runs); the edits are not put back, and the output says to
+  restore them by hand. The install-local files are never reset: a rebuild
+  that would overwrite one is the engine's refusal, and the script then names
+  `update.sh`. The script restates each candidate the rebuild retired or
+  excluded (from the engine's plan lines). `pull` then prints the pull's report
+  (what the running server has not loaded, and the next step) and never
+  restarts; `deploy` restarts with its usual checks and health window. A
+  non-zero rebuild is a refusal only when the checkout is where the script
+  checked it AND no `update_state.json` stands (the engine's move row, written
+  before its first write): the engine's reason on stderr, a server `deploy`
+  stopped started again on the unchanged tree, no alert, the excused files
+  still reset (backed up). Otherwise it began moving the checkout: it alerts,
+  naming `scripts/deploy_candidates repair-move`. The venv check against the
+  rebuilt `pyproject.toml` can only run after the move. On a mismatch both
+  modes queue one critical alert and exit 1, naming the remedy: `scripts/update.sh
+  --post-merge`, or, when the rebuilt `requires-python` excludes the venv's
+  Python, a venv on a Python that satisfies it (no reinstall fixes that). `pull`
+  prints its report with that remedy as the next step and says the engine's
+  "restart" advice does not apply; `deploy` starts the stopped server again on
+  the rebuilt tree, without the health window and without reinstalling the boot
+  repair kit from the new HEAD (accepted residuals).
 - **`update.sh` on `live`** (#2978, #3370): the merge's place, after the stop,
   is taken by the deploy-candidates engine's rebuild (`scripts/deploy_candidates.py
   rebuild`, the `live-engine` block). Everything else is main's path: one DB
