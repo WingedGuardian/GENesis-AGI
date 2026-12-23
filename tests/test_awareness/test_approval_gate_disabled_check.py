@@ -172,6 +172,59 @@ async def test_policy_load_failure_does_not_resolve_an_open_alert(db, policy_dir
     assert len(await _rows(db, resolved=False)) == 1
 
 
+async def test_a_malformed_policy_file_follows_what_the_gate_enforces(db, policy_dir, monkeypatch):
+    """A malformed file is not a load failure: the real loader returns its env
+    defaults, the gate enforces those, and the alert follows them."""
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    assert len(await _rows(db, resolved=False)) == 1
+
+    cfg.write_text("manual_approval_required: [unclosed\n")
+    assert cli_policy.load_autonomous_cli_policy(cfg).manual_approval_required is True
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    assert await _rows(db, resolved=False) == []
+
+    monkeypatch.setenv(_ENV, "false")  # the env default itself is off
+    assert cli_policy.load_autonomous_cli_policy(cfg).manual_approval_required is False
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    assert len(await _rows(db, resolved=False)) == 1
+
+
+def _record_order(monkeypatch, calls):
+    from genesis.db.crud import observations
+
+    async def _end(*_a, **_k):
+        calls.append("end_period")
+        return 0
+
+    async def _resolve(*_a, **_k):
+        calls.append("resolve")
+        return 0
+
+    monkeypatch.setattr(observations, "end_period", _end)
+    monkeypatch.setattr(observations, "resolve_by_source_and_type", _resolve)
+
+
+async def test_gate_on_marks_a_closed_row_ended_before_resolving(db, policy_dir, monkeypatch, tmp_path):
+    """Both gate-on paths mark an already-closed row (TTL or dismiss) ended
+    BEFORE the resolve, so a tick that reopens the row in between is closed by
+    the resolve."""
+    calls: list[str] = []
+    _record_order(monkeypatch, calls)
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: true\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    assert calls == ["end_period", "resolve"]
+
+    calls.clear()
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "order.db")
+    await settings_mod.resolve_gate_disable_alert("test settings_update")
+    assert calls == ["end_period", "resolve"]
+
+
 async def test_shares_identity_with_the_settings_tool_writer(db, policy_dir, monkeypatch):
     """The confirmed-disable writer and the tick dedupe to one open row."""
     from contextlib import asynccontextmanager
@@ -363,6 +416,147 @@ async def test_mcp_reenable_after_a_ttl_close_ends_that_off_period(tmp_path, pol
         assert [r["id"] for r in unsurfaced] == [new["id"]]
 
 
+# ── A manual dismiss silences the off period ("dismiss = quiet till change") ─
+
+
+async def _page_then_dismiss(db, cfg):
+    """Gate off -> one paged row -> the owner resolves it by hand (any notes).
+    Returns the dismissed row's id."""
+    from genesis.db.crud import observations
+
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    await _backdate(db, first["id"], days=1)  # paged
+    assert await observations.resolve(
+        db,
+        first["id"],
+        resolved_at="2026-12-23T00:00:00+00:00",
+        resolution_notes="seen",
+        owner_dismiss=True,
+    )
+    return first["id"]
+
+
+async def _assert_quiet(db, dismissed_id):
+    from genesis.db.crud import observations
+
+    assert await _rows(db, resolved=False) == []
+    assert [r["id"] for r in await _rows(db)] == [dismissed_id]
+    assert await observations.get_unsurfaced(db, priority_filter=("critical",)) == []
+
+
+async def test_an_alert_resolved_before_it_paged_still_pages(db, policy_dir):
+    """Any session can resolve an observation. One closed before the pager saw
+    it is not the owner's dismiss: the next tick reopens it and it still pages."""
+    from genesis.db.crud import observations
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    assert await observations.resolve(
+        db, first["id"], resolved_at="2026-12-23T00:00:00+00:00", resolution_notes="dedup"
+    )
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    assert [r["id"] for r in await _rows(db, resolved=False)] == [first["id"]]
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    assert [r["id"] for r in unsurfaced] == [first["id"]]
+
+
+async def test_a_paged_alert_another_actor_resolves_reopens_without_paging(db, policy_dir):
+    """A reflection dedup or a session's observation_resolve is not the owner:
+    the next tick reopens the already-paged row, and nothing pages again."""
+    from genesis.db.crud import observations
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (first,) = await _rows(db, resolved=False)
+    await _backdate(db, first["id"], days=1)  # paged
+    assert await observations.resolve(
+        db, first["id"], resolved_at="2026-12-23T00:00:00+00:00", resolution_notes="merged"
+    )
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    assert [r["id"] for r in await _rows(db, resolved=False)] == [first["id"]]
+    assert await observations.get_unsurfaced(db, priority_filter=("critical",)) == []
+
+
+async def test_a_dismissed_alert_stays_quiet_until_the_gate_is_seen_on(db, policy_dir):
+    """The owner dismisses the alert while the gate stays off: later ticks
+    create and page nothing. Once a tick sees the gate on, the next off period
+    pages exactly one new row."""
+    from genesis.db.crud import observations
+
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    dismissed = await _page_then_dismiss(db, cfg)
+
+    for _ in range(3):
+        await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    await _assert_quiet(db, dismissed)
+    (row,) = await _rows(db)
+    assert row["resolution_notes"] == "dismissed by the owner: seen"  # kept, not reopened
+
+    cfg.write_text("manual_approval_required: true\n")
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+    (ended,) = await _rows(db, resolved=True)
+    assert ended["resolution_notes"].startswith(settings_mod._GATE_DISABLE_ALERT_ENDED_PREFIX)
+
+    cfg.write_text("manual_approval_required: false\n")
+    for _ in range(2):
+        await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    (new,) = await _rows(db, resolved=False)
+    assert new["id"] != dismissed
+    assert len(await _rows(db)) == 2
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    assert [r["id"] for r in unsurfaced] == [new["id"]]
+
+
+async def test_a_dismiss_ended_by_a_settings_reenable_lets_the_next_off_period_page(
+    tmp_path, policy_dir, monkeypatch
+):
+    """Dismissed while off, then the settings tool re-enables the gate (no
+    tick saw it on): the writer ends that off period, so the next one pages
+    one new row."""
+    import aiosqlite
+
+    from genesis.db.crud import observations
+    from genesis.db.schema import create_all_tables
+
+    db_path = tmp_path / "genesis.db"
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: db_path)
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+
+    async with aiosqlite.connect(db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        await create_all_tables(conn)
+        await conn.commit()
+        dismissed = await _page_then_dismiss(conn, cfg)
+        await settings_mod.reconcile_gate_disable_alert(conn, policy_loader=_loader(cfg))
+        await _assert_quiet(conn, dismissed)
+
+    await settings_mod.resolve_gate_disable_alert("test settings_update")
+
+    async with aiosqlite.connect(db_path) as conn:
+        conn.row_factory = aiosqlite.Row
+        (ended,) = await _rows(conn, resolved=True)
+        assert ended["resolution_notes"].startswith("gate re-enabled via test settings_update")
+        await settings_mod.reconcile_gate_disable_alert(conn, policy_loader=_loader(cfg))
+        (new,) = await _rows(conn, resolved=False)
+        assert new["id"] != dismissed
+        unsurfaced = await observations.get_unsurfaced(conn, priority_filter=("critical",))
+        assert [r["id"] for r in unsurfaced] == [new["id"]]
+
+
 async def test_gate_on_then_off_again_after_a_paged_period_pages_one_new_row(db, policy_dir):
     """A row closed by the gate coming back on is NOT reopened by the next off
     period (that is a new period): one new, unsurfaced row pages once."""
@@ -426,7 +620,7 @@ async def _legacy_row(db, monkeypatch):
         content="Approval gate DISABLED via user via mcp settings_update (confirmed): ...",
         priority="critical",
         created_at="2026-12-20T00:00:00+00:00",
-        content_hash=settings_mod._GATE_DISABLE_ALERT_HASH,
+        content_hash=settings_mod._GATE_DISABLE_ALERT_LEGACY_HASH,
         skip_if_duplicate=True,
     )
     monkeypatch.delenv(SESSION_ORIGIN_ENV)
@@ -436,6 +630,38 @@ async def _legacy_row(db, monkeypatch):
     await db.commit()
     (row,) = await _rows(db, resolved=False)
     assert row["origin_class"] == "owner"
+
+
+@pytest.mark.parametrize("content", ["approval_gate_disabled_alert", "alert:approval-gate-off"])
+async def test_a_forged_low_priority_row_cannot_keep_the_alert_from_paging(db, policy_dir, content):
+    """A session's observation_write hashes its content: it cannot produce the
+    alert's identity, and a low-priority row with the legacy hash is not kept
+    as the alert, so the real critical alert still opens and pages."""
+    import hashlib
+
+    from genesis.db.crud import observations
+
+    await observations.create(
+        db,
+        id="forged",
+        source=SOURCE,
+        type=TYPE,
+        content=content,
+        priority="low",
+        created_at="2026-12-22T00:00:00+00:00",
+        content_hash=hashlib.sha256(content.encode()).hexdigest(),
+        skip_if_duplicate=True,
+        origin_class="first_party",
+    )
+    tmp, _ = policy_dir
+    cfg = tmp / "autonomous_cli_policy.yaml"
+    cfg.write_text("manual_approval_required: false\n")
+
+    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
+
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    hashes = [(await observations.get_by_id(db, r["id"]))["content_hash"] for r in unsurfaced]
+    assert hashes == [settings_mod._GATE_DISABLE_ALERT_HASH]
 
 
 async def test_legacy_open_row_is_kept_not_doubled_while_off(db, policy_dir, monkeypatch):

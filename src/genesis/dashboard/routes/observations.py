@@ -12,6 +12,21 @@ from genesis.dashboard._blueprint import _async_route, blueprint
 logger = logging.getLogger(__name__)
 
 
+def _owner_dismiss() -> bool:
+    """A signed-in owner's resolve is recorded as their dismiss, so an alert
+    that pages once per period stays quiet for the rest of it
+    (``observations.resume_period``). Any other caller (the internal bearer, a
+    passwordless install) resolves as an ordinary resolve, which such an alert
+    reopens."""
+    from genesis.dashboard.auth import has_verified_credential
+
+    return has_verified_credential()
+
+
+def _notes(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _observation_status(row: dict) -> str:
     """Derive an observation's lifecycle stage from its existing fields.
 
@@ -158,11 +173,12 @@ async def observations_resolve(obs_id: str):
         return jsonify({"ok": False, "error": "Not bootstrapped"}), 503
 
     data = request.get_json(silent=True) or {}
-    notes = data.get("notes", "")
+    notes = _notes(data.get("notes", ""))
     resolved_at = datetime.now(UTC).isoformat()
 
     success = await obs_crud.resolve(
-        rt.db, obs_id, resolved_at=resolved_at, resolution_notes=notes
+        rt.db, obs_id, resolved_at=resolved_at, resolution_notes=notes,
+        owner_dismiss=_owner_dismiss(),
     )
 
     if not success:
@@ -202,7 +218,7 @@ async def observations_batch():
     data = request.get_json(silent=True) or {}
     action = data.get("action")
     ids = data.get("ids", [])
-    notes = data.get("notes", "")
+    notes = _notes(data.get("notes", ""))
 
     if not ids or action not in ("resolve", "mark_read"):
         return jsonify({"ok": False, "error": "Invalid action or empty ids"}), 400
@@ -215,7 +231,8 @@ async def observations_batch():
         count = await obs_crud.mark_surfaced(rt.db, ids, now)
     else:
         count = await obs_crud.resolve_batch(
-            rt.db, ids, resolved_at=now, resolution_notes=notes
+            rt.db, ids, resolved_at=now, resolution_notes=notes,
+            owner_dismiss=_owner_dismiss(),
         )
 
     return jsonify({"ok": True, "count": count})
