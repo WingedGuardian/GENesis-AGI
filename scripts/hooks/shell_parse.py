@@ -1406,6 +1406,8 @@ _KNOWN_SIGILS = (
     # acknowledgement or `## Rework` section. Needs the owner's yes; logged.
     "rework-override",
     "delivery-override",
+    # git_push_guard: merge while main's CI has not settled (#5026). Owner's yes; logged.
+    "main-batch-override",
     "discard-override",
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
     # conversation. Refused when no owner is present (dispatched or builder); logged.
