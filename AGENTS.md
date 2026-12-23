@@ -24,14 +24,20 @@ deploys from. Do not mutate it in place.
 - **Never edit tracked files in the main checkout directly.** Make changes on a
   branch in a git worktree and open a PR; the checkout is advanced only by a
   deploy, never by hand.
-- **Deploy only through the scripts** — `scripts/update.sh` (full update) or
-  `scripts/deploy_code_only.sh` (locked code-only pull + restart). Do not run
+- **Deploy only through the scripts** — `scripts/update.sh` (full update),
+  `scripts/deploy_code_only.sh` (locked code-only pull + restart), or
+  `scripts/deploy_candidates` within the limits below. Do not run
   `git pull`, `git checkout <ref>`, `git reset`, or `pip install` against the
   checkout yourself: those bypass the deploy lock, the guardian pause, and the
   serving-commit record that the deploy path maintains.
-- **Never run `scripts/deploy_candidates`.** It is the operator tool for the
-  local `live` integration branch — running unmerged candidate branches on this
-  install before their PRs merge — not a development action.
+- **Run `scripts/deploy_candidates` only as the session router allows**
+  (`.claude/skills/genesis-development/SKILL.md`, "When a session is
+  finished"): a build, rebuilder or multi-purpose session may add its own
+  branch to the local `live` integration branch (`add`, then `rebuild`, then a
+  restart) when its next item needs that code running, and drops it afterwards.
+  A branch that changes a hook needs the owner's yes. A reviewer or validating
+  session may run `rebuild`, `status` and `list` to deploy while the install is
+  on `live`. Never build on `live` itself.
 
 ## Reading a merge record
 
