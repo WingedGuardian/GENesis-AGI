@@ -2538,6 +2538,14 @@ _SNAPSHOT_WARNING = (
 )
 
 
+#: The typed fallback, stated as far as it reaches: while Genesis's bot reads
+#: Telegram it takes a typed reply as chat (its relay passes on button taps only).
+_TYPED_FALLBACK = (
+    "If the buttons do not show, reply APPROVE or DENY to this message "
+    "(read only while Genesis's bot is down)."
+)
+
+
 def _gate2_text(diagnosis: object, snapshot: bool) -> str:
     """Gate 2, deliverable: the identity section (what the approval acts on,
     #2978) whole, and the diagnosis in what remains, marked when cut. Counted on
@@ -2547,7 +2555,7 @@ def _gate2_text(diagnosis: object, snapshot: bool) -> str:
     warning = f"{_SNAPSHOT_WARNING}\n\n" if snapshot else ""
     rest = (
         f" ({diagnosis.confidence_pct}%).\nProposed: {action}.\n\n{identity}{warning}"
-        "Tap Approve to execute, or Deny (or reply APPROVE or DENY)."
+        f"Tap Approve to execute, or Deny. {_TYPED_FALLBACK}"
     )
     room = _GATE2_LIMIT - _utf16_units("Diagnosed: " + rest + " … (cut)")
     cause = _cut(diagnosis.likely_cause, max(room, 0))
@@ -2555,21 +2563,20 @@ def _gate2_text(diagnosis: object, snapshot: bool) -> str:
         f"Diagnosed: {html_escape(cause)} ({diagnosis.confidence_pct}%).\n"
         f"Proposed: <b>{html_escape(action)}</b>.\n\n{html_escape(identity)}"
         + (f"<b>{_SNAPSHOT_WARNING}</b>\n\n" if snapshot else "")
-        + "<b>Tap Approve</b> to execute, or Deny (or reply APPROVE or DENY)."
+        + f"<b>Tap Approve</b> to execute, or Deny. {_TYPED_FALLBACK}"
     )
 
 
 def _gate1_text(failed_desc: str, likely_cause: str) -> str:
     """Gate 1, deliverable: the cause cut to what Telegram takes, as Gate 2."""
     head = f"\U0001f6a8 Genesis down — failed signals: {failed_desc}.\nLikely: "
-    rest = ".\n\nTap Approve to authorize recovery, or Deny (or reply APPROVE or DENY to this message)."
+    rest = f".\n\nTap Approve to authorize recovery, or Deny. {_TYPED_FALLBACK}"
     cause = _cut(likely_cause, max(_GATE2_LIMIT - _utf16_units(head + rest + " … (cut)"), 0))
     return (
         "\U0001f6a8 <b>Genesis down</b> — failed signals: "
         f"{html_escape(failed_desc)}.\n"
         f"Likely: {html_escape(cause)}.\n\n"
-        "<b>Tap Approve</b> to authorize recovery, or Deny "
-        "(or reply APPROVE or DENY to this message)."
+        f"<b>Tap Approve</b> to authorize recovery, or Deny. {_TYPED_FALLBACK}"
     )
 
 
@@ -2738,19 +2745,16 @@ async def _close_gate(
     return True
 
 
-async def _send_gate_record(
-    sm: ConfirmationStateMachine, channel, prefix: str = "", *, rotate: bool = False,
-) -> bool:
+async def _send_gate_record(sm: ConfirmationStateMachine, channel, prefix: str = "") -> bool:
     """Send the open question with its nonce's buttons; its message id and the
     numeric chat id Telegram answered with go on the record (the caller
     saves): relayed taps are matched against that chat, which an @name config
-    cannot name by number. ``rotate`` (a reminder): sent with a fresh nonce,
-    and the old nonce is retired only once the new message is delivered, so a
-    failed send leaves the delivered question answerable."""
+    cannot name by number. Every send of one question (a retry, a reminder)
+    carries the same nonce, so a tap on any of them counts, even on one whose
+    id never reached the record (a timeout after delivery, a kill)."""
     gate = sm.state.open_gate
     text = _with_line(prefix, gate["text"]) if prefix else gate["text"]
-    nonce = gate_record.new_nonce() if rotate else gate["nonce"]
-    mid = await channel.send_gate(text, nonce=nonce)
+    mid = await channel.send_gate(text, nonce=gate["nonce"])
     # Read before any await: it is the chat of this send.
     chat_id = getattr(channel, "last_gate_chat_id", None)
     if not isinstance(chat_id, int) or isinstance(chat_id, bool):
@@ -2760,9 +2764,6 @@ async def _send_gate_record(
             "Could not send the %s approval prompt; retrying at the next check", gate["stage"]
         )
         return False
-    if rotate:
-        stale = gate["stale_nonces"] + [gate["nonce"]]
-        gate.update(stale_nonces=stale[-gate_record.MAX_STALE_NONCES :], nonce=nonce)
     now = _now_iso()
     gate.update(
         message_id=mid, chat_id=chat_id, dest=channel.dest_fingerprint, last_sent_at=now,
@@ -2893,9 +2894,12 @@ async def _read_taps(config, sm, channel, gate: dict):
     )
     answered = [u for u in decision.handled if u not in decision.accepted]
     if answered:
+        handled = list(sm.state.handled_updates)
         _remember(sm, answered)
         if not _saved(sm):
-            return decision  # unanswered: these taps are read and answered next check
+            # Unspent, for the end-of-tick save too: read and answered next check.
+            sm.state.handled_updates = handled
+            return decision
     for query_id, text in decision.answers:
         await channel.answer_tap(query_id, text)
     return decision
@@ -2912,17 +2916,17 @@ def _reminder_due(sm: ConfirmationStateMachine, gate: dict) -> bool:
 
 
 async def _remind(sm: ConfirmationStateMachine, channel) -> None:
-    """A new message with a fresh nonce (the phone notifies again); the old
-    one loses its buttons and points below, and a tap on it is stale. A failed
-    send changes nothing: the old one stays answerable, and the reminder is
-    due again at the next check."""
+    """A new message with the same nonce (the phone notifies again); once it
+    is saved, the old one loses its buttons and points below. Until then a tap
+    on either counts: both show the open question. A failed send changes
+    nothing, and the reminder is due again at the next check."""
     gate = sm.state.open_gate
     old = dict(gate)
     first = _usable(gate.get("sent_at"), datetime.now(UTC))
     asked = f" (first asked at {_owner_clock(first)})" if first is not None else ""
     prefix = f"⏰ Reminder: still waiting for your answer{asked}."
-    # Delivered but unsaved: the end-of-tick save records the new nonce.
-    if await _send_gate_record(sm, channel, prefix, rotate=True) and _saved(sm):
+    # Delivered but unsaved: the end-of-tick save records the reminder's id.
+    if await _send_gate_record(sm, channel, prefix) and _saved(sm):
         await _edit_closed(channel, old, "A reminder was sent below; please answer there.")
 
 
@@ -3083,9 +3087,13 @@ async def _diagnose_and_ask(config, sm, dispatcher, recovery_engine, channel) ->
     except Exception:
         # Never a silent loop: closed, said, and the next check starts over.
         logger.error("The diagnosis after Gate 1 failed", exc_info=True)
+        before = {k: getattr(sm.state, k) for k in _LATCH_FIELDS}
         sm.state.open_gate = None
         sm.clear_down_alert_sent()
         if not _saved(sm):
+            # Put back, for the end-of-tick save too: the next check diagnoses again.
+            for k, v in before.items():
+                setattr(sm.state, k, v)
             return
         await dispatcher.send(
             Alert(
@@ -3168,6 +3176,12 @@ async def _gate2_approved(config, sm, dispatcher, recovery_engine, channel, deci
         sm.state.open_gate = None
         await _escalate_proposal(channel, recovery_engine, shaped)
         if not _saved(sm):
+            # Put back, for the end-of-tick save too: the unspent tap is read
+            # next check and escalates again, as after a kill. Not for a wait
+            # on update.lock: the wait now owns the episode and its alert
+            # promised a fresh diagnosis and question, so the old tap never runs.
+            if shaped.escalation not in live_drop.WAITS:
+                sm.state.open_gate = gate
             return
         await _edit_closed(channel, gate, line)
         await _consume(sm, channel, decision, "Received: nothing to run now.")
@@ -3343,7 +3357,8 @@ async def _service_gate(config, sm, dispatcher, recovery_engine, snapshot) -> bo
     if gate["stage"] == "diagnosing":
         await _diagnose_and_ask(config, sm, dispatcher, recovery_engine, channel)
         return True
-    if gate.get("message_id") is not None and gate.get("dest") != channel.dest_fingerprint:
+    if gate.get("dest") != channel.dest_fingerprint:
+        # Also when no id was saved: the send may have been delivered there.
         logger.warning(
             "The Telegram bot or chat changed since the question was sent: sending again"
         )
@@ -3351,7 +3366,7 @@ async def _service_gate(config, sm, dispatcher, recovery_engine, snapshot) -> bo
             -gate_record.MAX_STALE_NONCES :
         ]
         gate["nonce"] = gate_record.new_nonce()
-        gate["message_id"] = None
+        gate.update(message_id=None, chat_id=None, dest=channel.dest_fingerprint)
         if not _saved(sm):
             return True
         # The old message is NOT edited: Telegram message ids are per chat, so
