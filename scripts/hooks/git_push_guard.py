@@ -10564,6 +10564,8 @@ def _review_object_base_check(
     reviewed: str,
     submitted_at: _dt.datetime | None,
     repo: str | None = None,
+    *,
+    offer: str = "",
 ) -> tuple[str, str, _dt.datetime | None]:
     """May Codex's review of ``reviewed``, submitted at ``submitted_at``, be accepted,
     given the PR's base changes?
@@ -10580,7 +10582,9 @@ def _review_object_base_check(
       before ``ready_at`` or carries no time, so it may describe the old base
       (owner ruling 2026-12-13). The text is two whole lines stating when.
     - ``("unreadable", <message>, None)``: the base-change history could not be
-      read; the arm refuses (fail closed).
+      read; the arm refuses (fail closed). The message ends with ``offer``, the
+      caller's stale-override remedy line (:func:`_narrowed_stale_offer`), or nothing
+      where that override cannot stand or its own refusal follows.
 
     Every line of the text stays under ``_GATE_TEXT_MAX_CHARS``, so the report never
     cuts a time or a sha out of the middle of one.
@@ -10592,10 +10596,7 @@ def _review_object_base_check(
             (
                 f"PR #{pr_num}'s base-change history could not be read in full, so "
                 f"Codex's review of {reviewed[:12]} cannot be checked against a retarget.\n"
-                f"Retry.\n"
-                + _owner_decision_line(
-                    "stale-review-override", "To merge without a current Codex review"
-                )
+                f"Retry." + offer
             ),
             None,
         )
@@ -10625,11 +10626,14 @@ def _base_change_route(
     steps: str,
     then: str = "",
     also: str = "",
+    offer: str = "",
 ) -> str:
     """The remedy lines of a base-change refusal of a review object, worded for who
     can act (PR #5746 round 1). *steps* is what clears it ("push an empty commit,
     then comment '@codex review'"); *then* (what follows a request) and *also* (a
     second earliest-time line) print only where the reader can request a review.
+    *offer* is the caller's stale-override remedy line (:func:`_narrowed_stale_offer`),
+    or nothing where that override cannot stand or its own refusal follows.
     Read at call time, never frozen at import:
     - a session that cannot push (``_is_dispatched``: dispatched, and the
       owner-attended channel sessions too) hands the PR back;
@@ -10637,8 +10641,8 @@ def _base_change_route(
       request once the head moves, so it is the owner's call;
     - below terminal the agent can do it, from the earliest time that counts;
     - an unreadable budget cannot tell the two apart, so it says so.
-    Every line stays under ``_GATE_TEXT_MAX_CHARS``, each time on its own line. The
-    last line names the override as the owner's decision, never its syntax."""
+    Every line stays under ``_GATE_TEXT_MAX_CHARS``, each time on its own line. An
+    offer names the override as the owner's decision, never its syntax."""
     when = _utc_label(ready_at)
     if _is_dispatched():
         route = (
@@ -10667,9 +10671,26 @@ def _base_change_route(
                 f"Below the terminal round: {steps}, at or after {when}.\n"
                 "Past it, that is the owner's call.\n"
             )
-    return route + _owner_decision_line(
-        "stale-review-override", "To merge without a current Codex review"
-    )
+    return route.rstrip("\n") + offer
+
+
+def _narrowed_stale_offer(stale_typed: bool, *, base_changed: bool = False) -> str:
+    """The remedy line offering ``# stale-review-override`` (a leading newline, then
+    the owner's decision in words), or "" under the typed sigil, whose own refusal
+    follows and answers the question itself. The override stands only on Codex's
+    own clean verdict on an earlier commit (#5028b-2), so the offer says so; after
+    a base change (*base_changed*) that verdict also has to answer a request made
+    after the cool-down (:func:`_codex_clean_earlier`'s rule (e)), so it says that too.
+
+    A site where that verdict can never stand passes no offer at all: a Codex
+    review object at the head refuses the override by
+    :func:`_codex_clean_earlier`'s rule (d), whatever the verdict's commit."""
+    if stale_typed:
+        return ""
+    condition = "If Codex's newest word here is a clean verdict on an earlier commit"
+    if base_changed:
+        condition += ", answering a post-cool-down '@codex review'"
+    return "\n" + _owner_decision_line("stale-review-override", condition + ", to merge on it")
 
 
 def _check_codex_reviewed_head_core(
@@ -10768,6 +10789,8 @@ def _check_codex_reviewed_head_core(
     latest = _latest_codex_review(pr_num, repo=repo)
     reviewed, submitted_at = latest if latest else (None, None)
     if reviewed == head:
+        # No override offer on this arm's refusals: a Codex review object at the
+        # head refuses the narrowed override whatever its verdict names.
         verdict, why, ready_at = _review_object_base_check(
             pr_num, reviewed, submitted_at, repo=repo
         )
@@ -10846,18 +10869,8 @@ def _check_codex_reviewed_head_core(
             "\nEarliest '@codex review' that can count: "
             f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
         )
-    # The stale-review override stands only on Codex's own clean verdict on an
-    # earlier commit (#5028b-2), so the offer says so. Under the typed sigil its
-    # refusal follows this message, so the offer is left out there.
-    stale_offer = (
-        ""
-        if stale_typed
-        else "\n"
-        + _owner_decision_line(
-            "stale-review-override",
-            "If Codex's newest word here is a clean verdict on an earlier commit, to merge on it",
-        )
-    )
+    stale_offer = _narrowed_stale_offer(stale_typed)
+    base_offer = _narrowed_stale_offer(stale_typed, base_changed=True)
     if not reviewed:
         return (
             True,
@@ -10902,7 +10915,7 @@ def _check_codex_reviewed_head_core(
             # A stale review vouches for the delta since only if it describes the
             # current base: after a retarget it must have posted late enough.
             verdict, why, ready_at = _review_object_base_check(
-                pr_num, reviewed, submitted_at, repo=repo
+                pr_num, reviewed, submitted_at, repo=repo, offer=base_offer
             )
             if verdict == "unreadable":
                 return True, why + clean_note + clean_time, None
@@ -10924,6 +10937,7 @@ def _check_codex_reviewed_head_core(
                             ready_at,
                             steps="comment '@codex review' on the PR, then wait",
                             also=clean_time if refused.get("ready_at") != ready_at else "",
+                            offer=base_offer,
                         )
                         + clean_note
                     ),
@@ -11249,11 +11263,8 @@ def _codex_clean_earlier(
     for r in reviews:
         if r.get("reply_wrapper"):
             continue
+        # The record reader (_pr_review_records) gives a parsed time or None.
         submitted = r.get("submitted_at")
-        # The record reader parses GitHub's time already (main, #5746); a caller-
-        # supplied list may still carry the raw string.
-        if not isinstance(submitted, _dt.datetime):
-            submitted = _github_time(submitted)
         if submitted is None:
             return unread("Codex's reviews on this PR (including a review with no submission time)")
         cid = (r.get("commit_id") or "").lower()
