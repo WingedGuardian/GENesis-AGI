@@ -1375,6 +1375,9 @@ def _merge_target_repo(argv: list[str], cmd: str):
 # read, and, only when the read names an older head, the changed files, the base tip
 # (two reads) and two compares. Each read takes `_gh_timeout` at its own call, and a
 # spent deadline blocks it ("could not check"), never a kill that lets the merge run.
+# The `main-settled` gate (#5026) runs right after `ci`: main's run list and one
+# compare, plus an earlier attempt of a re-run met before main's answer (at most
+# three), and on a red main the PR body, its head and its CI runs.
 _MERGE_GATE_BUDGET_S = 45.0
 # Shared merge-path deadline (a monotonic() instant). main() sets it once before the
 # gh-pr-merge gates; every merge-path gh call reads it via _gh_timeout so the AGGREGATE
@@ -14632,9 +14635,12 @@ def _main_ci_red_note(pr_num: str, repo: str | None = None) -> str | None:
     the red, but each landed without a signal about itself, and a red base is when
     a cross-PR collision would go unnoticed.
 
-    GUARD AXIOMS (owner ruling 2026-10-28: advisory, never a block):
+    GUARD AXIOMS (the NOTE stays advisory; the block on a red main is the
+    ``main-settled`` row, #5026, owner ruling 6f7a8cbc, which replaced the 2026-10-28
+    ruling that a red base is advisory only):
       * VERDICT: advisory. Report-only; it never counts toward ``failures`` and the
-        merge arm does not call it.
+        merge arm does not call it. It adds what the row does not read: every other
+        required workflow, and the failing jobs of each.
       * AUDIENCE: the agent driving the merge. The NOTE names the run, its head and
         the failing jobs, and asks the agent to weigh them; it never says "do not
         merge" (most red bases in the measurement were flakes or infra, unrelated to
@@ -14780,6 +14786,416 @@ def _run_failed_jobs(run_id: str, repo: str | None = None) -> list[str] | None:
     if not isinstance(names, list):
         return None
     return [str(n) for n in names if isinstance(n, str)]
+
+
+# --- main-settled: merges paced by the default branch's own CI (#5026) ---
+
+#: Commits on main its CI has not concluded on, at which the row blocks (owner,
+#: 2026-12-16: batches of up to three merges, the same limit for every PR).
+_MAIN_SETTLED_LIMIT = 3
+#: The events whose runs test main itself. A fork PR from a branch named ``main``
+#: lists on main as a ``pull_request`` run, so the list is filtered client-side.
+_MAIN_SETTLED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
+#: The repository's own CI workflow (``.github/workflows/ci.yml``, ``name: CI``),
+#: never the install's ``required_ci_workflows`` overlay: this row reads main, which
+#: every install shares.
+_MAIN_SETTLED_WORKFLOW = "CI"
+#: A ``Main-fix: <run id>`` line, alone on its line in the PR body.
+_MAIN_FIX_RE = re.compile(r"(?m)^Main-fix:[ \t]*([0-9]{1,20})[ \t]*$")
+#: A squash subject's PR number, ``(#1234)`` at its end. Only the number is printed.
+_SUBJECT_PR_RE = re.compile(r"\(#([0-9]{1,7})\)\s*$")
+
+
+class _MainUnreadable(Exception):
+    """A read the row needs failed; the row reports "could not check" and blocks."""
+
+
+def _check_main_settled(pr_num: str, repo: str | None, head: str | None) -> tuple[str, bool]:
+    """The ``main-settled`` gate: ``(text, ok)``, one function for the ``--check-pr``
+    row and the merge arm, so the two cannot disagree (#5026; owner rulings 52ccb707,
+    6f7a8cbc and 2dae0c08). ``text``'s first line is the row; any further lines
+    are its detail.
+
+    WHY: main's CI runs serialized, one concurrency group per ref (``ci.yml``): one
+    run works, one waits, and each new push replaces the waiting run. So when several
+    PRs merge inside one run, a red that follows cannot be pinned to one of them, and
+    nothing stopped a merge onto a main already red. MEASURED 2026-12-16 over the 221
+    merges since 12-02: 50 landed at 3 or more unsettled commits, 2 onto a red main.
+
+    GUARD AXIOMS:
+      * VERDICT: block. It blocks when main has 3 or more commits its CI has not
+        concluded on, when main's tip has no run coming (cancelled, nothing queued),
+        and when main's newest concluded run is red, unless the PR's body carries a
+        ``Main-fix: <run id>`` line that passes (below). Anything it cannot read
+        blocks as "could not check". The owner's ``main-batch-override`` waives it;
+        the merge arm reads that sigil, never this function.
+      * AUDIENCE: the agent driving the merge. Each block names what to wait for or
+        run (``scripts/wait_main_ci.py``, ``gh run rerun``).
+      * BACKGROUND: same verdict for every session; a dispatched one waits, re-runs
+        or hands the PR back.
+
+    A run being re-run (``attempt`` > 1, no conclusion of its own yet, or a
+    cancelled re-run) is judged by its previous attempt, so re-running a red run
+    never opens the gate before it concludes green. ``Main-fix`` passes a red main
+    when the line names a red run since main's last green, main has no unsettled
+    commit, and this PR has a successful CI run at ``head`` created after main's red
+    run was created (plus ``_STALE_BASE_PAD_S``): proof the PR passed on top of the red main,
+    not that it fixes it. In CI (``GITHUB_ACTIONS``) the row is n/a: the merge-gate
+    workflow's token cannot read Actions runs. ``_TEST_MAIN_SETTLED`` short-circuits
+    it so report tests make no live call; it blocks exactly when it starts ``BLOCK``.
+    Residual: two sessions reading the same main at the same instant can both merge.
+    """
+    seam = os.environ.get("_TEST_MAIN_SETTLED")
+    if seam is not None:
+        return seam, not seam.startswith("BLOCK")
+    if os.environ.get("GITHUB_ACTIONS"):
+        return "n/a (local gate only)", True
+    if not _scheduled_gate_applies(repo):
+        return "n/a (scoped to the public repo only)", True
+    try:
+        text, ok = _main_settled_text(pr_num, repo, head)
+    except _MainUnreadable as exc:
+        text, ok = f"could not check ({exc})", False
+    except RuntimeError as exc:
+        # `_gh_timeout` raises this once the shared merge deadline is spent.
+        why = (
+            "the merge-path time budget ran out"
+            if "deadline expired" in str(exc)
+            else "lookup failed"
+        )
+        text, ok = f"could not check ({why})", False
+    except Exception:  # noqa: BLE001 - a failed read blocks, it never takes the gate down.
+        text, ok = "could not check (lookup failed)", False
+    first, *detail = text.split("\n")
+    first = "".join(" " if _gate_text_unsafe(ch) else ch for ch in first)
+    return "\n".join([f"ok ({first})" if ok else f"BLOCK — {first}", *detail]), ok
+
+
+def _main_settled_text(pr_num: str, repo: str | None, head: str | None) -> tuple[str, bool]:
+    default = _repo_default_branch(repo)
+    if not default:
+        raise _MainUnreadable("the default branch could not be read")
+    runs = _main_settled_runs(default, repo)
+    if runs is None:
+        raise _MainUnreadable(f"{default}'s CI runs could not be read")
+    rows = [r for r in runs if isinstance(r, dict) and r.get("event") in _MAIN_SETTLED_EVENTS]
+    # Judged lazily, newest first: an earlier attempt is read only for a re-run met
+    # before the answer, never for the whole list.
+    judged = ((r, *_main_run_conclusion(r, repo)) for r in rows)
+    concluded = next(((r, c, a) for r, c, a in judged if c), None)
+    if concluded is None:
+        raise _MainUnreadable(f"no concluded CI run in {default}'s newest {len(runs)} runs")
+    run, conclusion, from_attempt = concluded
+    run_id, run_sha = str(run.get("databaseId") or ""), str(run.get("headSha") or "")
+    if not run_id.isdigit() or not re.fullmatch(r"[0-9a-f]{40}", run_sha):
+        raise _MainUnreadable(f"{default}'s newest concluded run is malformed")
+    if conclusion != "success" and conclusion not in _MAIN_CI_RED:
+        shown = "".join(ch for ch in str(conclusion)[:20] if ch.isalnum() or ch == "_")
+        raise _MainUnreadable(f"run {run_id} concluded {shown!r}, which this row does not know")
+    count, unsettled = _main_unsettled(run_sha, default, repo)
+    rerun = " ".join(["gh run rerun", "<id>", *_repo_args(repo)])
+    stuck = None
+    if count and len(unsettled) == count:
+        tip = unsettled[-1][0]
+        for_tip = [r for r in rows if r.get("headSha") == tip]
+        if for_tip and all(r.get("status") == "completed" for r in for_tip):
+            stuck = (tip, str(for_tip[0].get("databaseId") or ""))
+            if not stuck[1].isdigit():
+                raise _MainUnreadable(f"the run for {default}'s tip is malformed")
+    if stuck:
+        stuck_head = (
+            f"{default}'s tip {stuck[0][:12]} has no CI run coming (its run {stuck[1]} "
+            "ended without a verdict, and nothing is queued)"
+        )
+        stuck_fix = f"Re-run it, then merge once it concludes: {rerun.replace('<id>', stuck[1])}"
+
+    if count >= _MAIN_SETTLED_LIMIT:
+        tip = unsettled[-1][0] if len(unsettled) == count else f"<{default}'s tip sha>"
+        lines = [
+            f"{default} has {count} commits its CI has not concluded on "
+            f"(its newest concluded run is {run_id}, head {run_sha[:12]}); "
+            f"merges wait at {_MAIN_SETTLED_LIMIT}",
+            *(f"  {sha[:12]} ({pr})" for sha, pr in unsettled[:10]),
+        ]
+        if count > 10:
+            lines.append(f"  and {count - 10} more")
+        lines += (
+            [stuck_head, stuck_fix]
+            if stuck
+            else [
+                f"Wait for {default}'s CI to conclude on its tip: "
+                + " ".join(["python3 scripts/wait_main_ci.py", tip, *_repo_args(repo)])
+            ]
+        )
+        lines.append(
+            "A red after a burst of merges cannot be pinned to one PR, so merges are "
+            "paced by main's CI."
+        )
+        return "\n".join(lines), False
+
+    if stuck:
+        return f"{stuck_head}\n{stuck_fix}", False
+
+    if conclusion in _MAIN_CI_RED:
+        streak = [run_id] + _main_red_streak(judged)
+        fix = _main_fix_verdict(pr_num, repo, head, run, streak, count, default)
+        if fix is not None and fix[1]:
+            return fix
+        if from_attempt is None:
+            jobs = _run_failed_jobs(run_id, repo)
+            listed = (
+                "(could not be read)"
+                if jobs is None
+                else ", ".join(jobs) if jobs else "none reported as failed or timed out"
+            )
+        else:
+            listed = f"(being re-run; see its attempt {from_attempt})"
+        lines = [
+            f"{default}'s newest concluded CI run {run_id} (head {run_sha[:12]}) is {conclusion}",
+            f"failing jobs: {_sanitize_gate_text(listed)}",
+        ]
+        if fix is not None:
+            lines.append(f"Main-fix does not pass: {fix[0]}")
+        lines += [
+            f"If it was a flake, re-run it (its earlier attempt counts until it concludes): "
+            f"{rerun.replace('<id>', run_id)}",
+            f"If this PR fixes {default}, add a line 'Main-fix: {run_id}' to its body; it "
+            "passes once main has no unsettled commit and this PR's CI passed in a run "
+            f"created after run {run_id} was.",
+        ]
+        return "\n".join(lines), False
+
+    since = f"; {count} commit(s) since" if count else ""
+    return f"{default} CI green at {run_sha[:12]}, run {run_id}{since}", True
+
+
+def _main_settled_runs(default: str, repo: str | None) -> list | None:
+    """Main's newest CI runs, every event, newest first; None when unreadable."""
+    raw = os.environ.get("_TEST_GH_MAIN_RUNS")
+    if raw is None:
+        result = subprocess.run(
+            [
+                "gh", "run", "list", *_repo_args(repo),
+                "--workflow", _MAIN_SETTLED_WORKFLOW, "--branch", default,
+                "--limit", str(_MAIN_CI_RUN_LIMIT),
+                "--json", "databaseId,status,conclusion,headSha,createdAt,event,attempt",
+            ],
+            capture_output=True, text=True, timeout=_gh_timeout(8),
+        )
+        if result.returncode != 0:
+            return None
+        raw = result.stdout
+    try:
+        runs = json.loads(raw or "[]")
+    except ValueError:
+        return None
+    return runs if isinstance(runs, list) else None
+
+
+#: How many earlier attempts a re-run is read back through to find a conclusion.
+_MAIN_ATTEMPT_WALK = 3
+
+
+def _main_run_conclusion(run: dict, repo: str | None) -> tuple[str | None, int | None]:
+    """``(conclusion, attempt it came from)`` for a run with a signal, else
+    ``(None, None)``. A re-run with no signal of its own (in progress, or cancelled) is
+    judged by its newest earlier attempt that has one, read back up to
+    ``_MAIN_ATTEMPT_WALK`` attempts, so a cancelled re-run of a red run never lets an
+    older green run decide. An earlier attempt that cannot be read is "could not check"."""
+    conclusion = run.get("conclusion") or ""
+    if run.get("status") == "completed" and conclusion not in _MAIN_CI_NO_SIGNAL:
+        return conclusion, None
+    attempt, run_id = run.get("attempt"), str(run.get("databaseId") or "")
+    if not isinstance(attempt, int) or (attempt >= 2 and not run_id.isdigit()):
+        # A row the re-run rule cannot judge is never skipped: an older run would decide.
+        raise _MainUnreadable("a run on main without a readable attempt or id")
+    if attempt < 2:
+        return None, None
+    for n in range(attempt - 1, max(0, attempt - 1 - _MAIN_ATTEMPT_WALK), -1):
+        earlier = _run_attempt(run_id, n, repo)
+        if earlier is None:
+            raise _MainUnreadable(f"the earlier attempt of re-run {run_id} could not be read")
+        conclusion = earlier.get("conclusion") or ""
+        if earlier.get("status") == "completed" and conclusion not in _MAIN_CI_NO_SIGNAL:
+            return conclusion, n
+    if attempt - 1 > _MAIN_ATTEMPT_WALK:
+        raise _MainUnreadable(f"re-run {run_id} has no concluded attempt in its last {_MAIN_ATTEMPT_WALK}")
+    return None, None
+
+
+def _api_repo(repo: str | None) -> str:
+    """``repos/<owner>/<name>``; gh fills the placeholders from the cwd's repo."""
+    return f"repos/{repo}" if repo else "repos/{owner}/{repo}"
+
+
+def _run_attempt(run_id: str, attempt: int, repo: str | None) -> dict | None:
+    """One attempt's ``{status, conclusion}``; None when unreadable."""
+    raw = os.environ.get("_TEST_GH_RUN_ATTEMPT")
+    if raw is not None:
+        try:
+            found = json.loads(raw).get(f"{run_id}/{attempt}")
+        except (ValueError, AttributeError):
+            return None
+        return found if isinstance(found, dict) else None
+    result = subprocess.run(
+        [
+            "gh", "api", f"{_api_repo(repo)}/actions/runs/{run_id}/attempts/{attempt}",
+            "--jq", "{status, conclusion}",
+        ],
+        capture_output=True, text=True, timeout=_gh_timeout(8),
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        found = json.loads(result.stdout or "null")
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _main_unsettled(since: str, default: str, repo: str | None) -> tuple[int, list[tuple[str, str]]]:
+    """How many commits main has after *since*, and those GitHub lists, oldest first,
+    as ``(sha, "#PR" or "no PR number")``."""
+    raw = os.environ.get("_TEST_GH_MAIN_COMPARE")
+    if raw is None:
+        result = subprocess.run(
+            [
+                "gh", "api", f"{_api_repo(repo)}/compare/{since}...{default}",
+                "--jq",
+                '{status, ahead_by, commits: [.commits[] | {sha, subject: (.commit.message | split("\\n")[0])}]}',
+            ],
+            capture_output=True, text=True, timeout=_gh_timeout(8),
+        )
+        raw = result.stdout if result.returncode == 0 else "__error__"
+    try:
+        got = json.loads(raw or "")
+    except ValueError:
+        got = None
+    if not isinstance(got, dict):
+        raise _MainUnreadable(f"{default}'s history since {since[:12]} could not be read")
+    status, ahead = got.get("status"), got.get("ahead_by")
+    if status not in ("ahead", "identical"):
+        raise _MainUnreadable(f"{default}'s history since {since[:12]} reads {status!s:.20}")
+    commits = got.get("commits")
+    if not isinstance(ahead, int) or ahead < 0 or not isinstance(commits, list):
+        raise _MainUnreadable(f"{default}'s history since {since[:12]} is malformed")
+    out = []
+    for c in commits:
+        sha = c.get("sha") if isinstance(c, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise _MainUnreadable(f"{default}'s history since {since[:12]} is malformed")
+        m = _SUBJECT_PR_RE.search(str(c.get("subject") or ""))
+        out.append((sha, f"#{m.group(1)}" if m else "no PR number"))
+    # The compare API lists at most 250 commits. Below the limit every one is needed
+    # (the tip's run is read); at or past it, the count alone decides.
+    if len(out) != ahead and ahead < _MAIN_SETTLED_LIMIT:
+        raise _MainUnreadable(f"{default}'s history since {since[:12]} lists {len(out)} of {ahead} commits")
+    return ahead, out
+
+
+def _main_red_streak(judged) -> list[str]:
+    """The ids of main's red runs OLDER than the newest concluded one (the caller
+    has consumed *judged* through it) and newer than its newest green one, newest first. *judged* yields ``(run, conclusion, attempt)``."""
+    streak = []
+    for run, conclusion, _attempt in judged:
+        if conclusion == "success":
+            break
+        if conclusion in _MAIN_CI_RED and str(run.get("databaseId") or "").isdigit():
+            streak.append(str(run["databaseId"]))
+    return streak
+
+
+def _main_fix_verdict(
+    pr_num: str,
+    repo: str | None,
+    head: str | None,
+    red: dict,
+    streak: list[str],
+    unsettled: int,
+    default: str,
+) -> tuple[str, bool] | None:
+    """None when the PR carries no ``Main-fix`` line; else ``(text, ok)``, where a
+    failing ``text`` names the condition that failed."""
+    body = _pr_body_text(pr_num, repo)
+    if body is None:
+        raise _MainUnreadable("the PR body, which may carry a Main-fix line, could not be read")
+    named = _MAIN_FIX_RE.findall(body.replace("\r\n", "\n"))
+    if not named:
+        return None
+    hit = next((n for n in named if n in streak), None)
+    if hit is None:
+        return (
+            f"it names run {', '.join(named[:3])}, which is not one of {default}'s red runs "
+            f"since its last green ({', '.join(streak[:5])})"
+        ), False
+    if unsettled:
+        return (
+            f"{default} has {unsettled} commit(s) its CI has not concluded on; a fix "
+            "merges onto a settled main only"
+        ), False
+    head = head or _pr_head_sha(pr_num, repo)
+    if not head:
+        raise _MainUnreadable("the PR's head could not be read")
+    red_id = str(red.get("databaseId") or "")
+    since = _parse_iso(str(red.get("createdAt") or ""))
+    if since is None:
+        raise _MainUnreadable(f"run {red_id}'s start time could not be read")
+    since += _dt.timedelta(seconds=_STALE_BASE_PAD_S)
+    runs = _pr_ci_runs_at(head, repo)
+    if runs is None:
+        raise _MainUnreadable("this PR's CI runs could not be read")
+    passed = next(
+        (
+            r for r in runs
+            if isinstance(r, dict)
+            and str(r.get("databaseId") or "").isdigit()
+            and r.get("status") == "completed"
+            and r.get("conclusion") == "success"
+            and (at := _parse_iso(str(r.get("createdAt") or ""))) is not None
+            and at > since
+        ),
+        None,
+    )
+    if passed is None:
+        return (
+            f"no successful CI run of this PR at {head[:12]} created after {default}'s red run "
+            f"{red_id}; push or re-run so its CI runs on top of {default}"
+        ), False
+    return (
+        f"Main-fix {hit}: {default} is red at run {red_id}, and this PR's CI passed on top of "
+        f"it (run {passed.get('databaseId')}); that shows it adds no failure, not that it fixes main"
+    ), True
+
+
+def _parse_iso(value: str) -> _dt.datetime | None:
+    try:
+        at = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
+def _pr_ci_runs_at(head: str, repo: str | None) -> list | None:
+    """The PR's ``pull_request`` CI runs at *head*, newest first; None when unreadable."""
+    raw = os.environ.get("_TEST_GH_PR_CI_RUNS")
+    if raw is None:
+        result = subprocess.run(
+            [
+                "gh", "run", "list", *_repo_args(repo),
+                "--commit", head, "--workflow", _MAIN_SETTLED_WORKFLOW,
+                "--event", "pull_request", "--limit", "10",
+                "--json", "databaseId,status,conclusion,createdAt",
+            ],
+            capture_output=True, text=True, timeout=_gh_timeout(8),
+        )
+        if result.returncode != 0:
+            return None
+        raw = result.stdout
+    try:
+        runs = json.loads(raw or "[]")
+    except ValueError:
+        return None
+    return runs if isinstance(runs, list) else None
 
 
 # --- rework: a rebuild of a sent-back PR carries its contract (owner decision) ---
@@ -16034,6 +16450,7 @@ def _recheck_squash_body_file(path: str, expected: str) -> str | None:
 _RECEIPT_ROWS = (
     "mergeable",
     "ci",
+    "main-settled",
     "base-branch",
     "pin-receipts",
     "codex-at-head",
@@ -16297,6 +16714,7 @@ _OWNER_ONLY_MERGE_SIGILS = (
     "cli-review",
     "rework-override",
     "delivery-override",
+    "main-batch-override",
     "floor-accept",
 )
 
@@ -16320,6 +16738,7 @@ _OWNER_DECISIONS = {
     "cli-review": "CLI-review approval",
     "rework-override": "rework override",
     "delivery-override": "delivery-read waiver",
+    "main-batch-override": "main-CI pacing waiver",
     "floor-accept": "floor-finding acceptance",
 }
 
@@ -20374,6 +20793,9 @@ def _run_merge_and_push_gates() -> int:
                 # The delivery-read waiver (the owner's yes, #5029): merges with no
                 # usable delivery read, a stale one, or a proposal the owner accepts.
                 delivery_override = has_trailing_override(merge_seg.raw, "delivery-override")
+                # The main-CI pacing waiver (the owner's yes, #5026): merges while main
+                # has unsettled commits, no run coming, or a red newest run.
+                main_batch_override = has_trailing_override(merge_seg.raw, "main-batch-override")
                 # The FINDINGS waiver, read off the parsed segment rather than via
                 # has_trailing_override — which is why enumerating that helper's
                 # call sites missed the one sigil SKILL.md documents as logged.
@@ -20402,6 +20824,7 @@ def _run_merge_and_push_gates() -> int:
                     ),
                     ("rework-override", rework_override, "rework-contract"),
                     ("delivery-override", delivery_override, "delivery-read"),
+                    ("main-batch-override", main_batch_override, "main-settled"),
                     ("floor-accept", floor_accept_present, "floor-findings"),
                     ("cli-review", cli_review_present, "codex-freshness"),
                 ):
@@ -20442,6 +20865,7 @@ def _run_merge_and_push_gates() -> int:
                     "cli-review": cli_review_present,
                     "rework-override": rework_override,
                     "delivery-override": delivery_override,
+                    "main-batch-override": main_batch_override,
                     "floor-accept": floor_accept_present,
                 }
                 # A sigil added to the constant with no presence read here fails
@@ -20723,6 +21147,25 @@ def _run_merge_and_push_gates() -> int:
                         "(consciously accepted).",
                         file=sys.stderr,
                     )
+
+                # Main settled (#5026): merges paced by main's own CI. The same function
+                # as the `main-settled` report row. "Could not check" BLOCKS. Waived ONLY
+                # by # main-batch-override (noted above), which skips its reads.
+                if main_batch_override:
+                    _receipt_skip("main-settled")
+                else:
+                    ms_text, ms_ok = _check_main_settled(pr_num, merge_repo, merge_head or None)
+                    if not ms_ok:
+                        print(
+                            f"BLOCKED: PR #{pr_num} — main's CI has not settled.\n"
+                            f"{_defang_gate_text(ms_text)}\n"
+                            + _owner_decision_line(
+                                "main-batch-override", "To merge before main's CI settles"
+                            ),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    _RECEIPT_OUTCOMES["main-settled"] = "n/a" if ms_text.startswith("n/a") else "ok"
 
                 # force_override / stale_override were detected and noted above,
                 # before any gate could return. The review-CONTEXT waiver
@@ -21757,6 +22200,16 @@ def check_pr_report(
             f"({', '.join(ci_bad[:6])}); the required suite never ran."
         )
         failures += 1
+    # BLOCKING (#5026): main's own CI paces merges; the same function the merge arm runs.
+    ms_text, ms_ok = _check_main_settled(pr_num, repo, None)
+    print(f"main-settled   : {ms_text.splitlines()[0]}")
+    _print_gate_detail(ms_text)
+    if not ms_ok:
+        print(
+            "                 "
+            + _owner_decision_line("main-batch-override", "To merge before main's CI settles")
+        )
+    failures += 0 if ms_ok else 1
     # Order mirrors the gate: base-invariant → freshness → finding scans, so a
     # review published mid-run can't pass freshness with its P1s unscanned.
     blocked, msg = _check_base_is_default(pr_num, repo=repo)

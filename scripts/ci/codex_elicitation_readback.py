@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from genesis.eval.qualification.evidence import canonical, digest, load_json
-from scripts.ci.codex_qualification_readback import SOURCE_PATHS, inventory
+from scripts.ci.codex_qualification_readback import REFERENCE_BINARIES, SOURCE_PATHS, inventory
 
 CASES = (
     "approval_accept_true", "approval_decline", "approval_cancel", "approval_false",
@@ -505,6 +505,7 @@ def readback(manifest, report, artifacts, *, head, base, run_id, attempt):
     require(manifest["schema"] == "codex-elicitation/v1" and manifest["head"] == head
             and manifest["base"] == base and manifest["run_id"] == run_id and manifest["attempt"] == attempt,
             "stale native qualification identity")
+    require(manifest.get("binaries") == REFERENCE_BINARIES, "native binary pin mismatch")
     require(report["manifest_digest"] == digest(manifest), "unbound qualification report")
     required = {f"{PREFIX}[{case}]" for case in CASES}
     require(set(manifest["cases"]) == required and len(manifest["cases"]) == len(required)

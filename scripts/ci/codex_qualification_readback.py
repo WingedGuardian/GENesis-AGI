@@ -3,9 +3,14 @@
 import argparse
 import hashlib
 import json
+import tomllib
 from pathlib import Path
 
 from genesis.eval.qualification.evidence import digest, load_json
+
+_PIN = tomllib.loads(Path(__file__).with_name("codex_qualification_pin.toml").read_text(encoding="utf-8"))
+REFERENCE_VERSION = f"codex-cli {_PIN['version']}"
+REFERENCE_BINARIES = _PIN["binaries"]
 
 APPROVAL_DECISIONS = ("accept", "decline", "interrupt", "stale", "disconnect", "steer")
 ASK_MODES = ("safe", "raw-ask", "adapted-ask")
@@ -47,6 +52,8 @@ def inventory(root, paths):
 def readback(manifest, report, artifacts, *, head, base):
     if manifest.get("schema") != "codex-compatibility/v1" or manifest.get("head") != head or manifest.get("base") != base:
         raise ValueError("stale qualification identity")
+    if manifest.get("binaries") != REFERENCE_BINARIES:
+        raise ValueError("native binary pin mismatch")
     if report.get("manifest_digest") != digest(manifest):
         raise ValueError("report does not bind the expected source/native manifest")
     cases = manifest["cases"]
@@ -82,7 +89,7 @@ def readback(manifest, report, artifacts, *, head, base):
                 check_native_receipt(nodeid, root, evidence)
             except (KeyError, TypeError, StopIteration) as exc:
                 raise ValueError("missing native witness") from exc
-        elif (evidence.get("versions") != {"cli": "codex-cli 0.177.4", "app": "codex-cli 0.177.4"}
+        elif (evidence.get("versions") != dict.fromkeys(CLIENTS, REFERENCE_VERSION)
               or len(evidence.get("requests", [])) != 2 or not completed_route(evidence.get("events", []), evidence.get("client"))):
             raise ValueError("missing inherited native transport witnesses")
         else:

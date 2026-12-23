@@ -94,9 +94,8 @@ These hold at every step of the work, not only while their section is in view. A
 - "Before fixing any finding: name the CLASS it belongs to, enumerate the full population of that class (programmatically — an AST walk or a grep that lists every member, not a mental scan), and fix the population." (see "Review-loop discipline")
 - "**A PR labelled `gate-surface`, or whose diff touches the enforcement-hook surface, runs the gate-fix lane.** Before writing any fix or requesting any review on it, read `.claude/skills/genesis-development/references/gate-fix-lane.md` (MANDATORY)." (see "3. Work the findings")
 - "**Reply in-thread to every finding, including the ones you reject.** An unanswered finding blocks the gate even when the code is already fixed — observed on PR #1541. Below the floor, a reasoned rejection is a valid resolution; silence is not." (see "3. Work the findings")
-- "**Between merges, read main's own push CI** for the merge you just made (`gh run list --workflow ci.yml --branch main --event push --limit 3`), not only the next PR's." (see "4. The merge gate")
-- "Wait for that run to conclude before the next merge: an in-progress run says nothing yet and a cancelled one says nothing at all, so merging in a burst skips this check." (see "4. The merge gate")
-- "**The one exception to waiting, a jammed main CI** (owner, 2026-11-13): when `wait_main_ci.py` exits 2 (no run containing your merge concluded within its 4-hour ceiling) AND at least two more PRs are ready, you may merge the ready, fully green PRs that share no files as one batch, then wait once with the script on the LAST merge commit (a run containing it contains them all)." (see "4. The merge gate")
+- "**Main's own CI paces merges: the `main-settled` row blocks a merge while main has 3 or more commits its CI has not concluded on, while main's tip has no run coming, and while main's newest concluded run is red.**" (see "4. The merge gate")
+- "If main turns red, classify it before anything else: name the merged PR whose files the failing tests import, then fix forward or revert in a PR whose body carries a line `Main-fix: <run id>`, or re-run the run if it was a flake or an infrastructure failure." (see "4. The merge gate")
 - "**Merged a PR that touches host-deployed paths?** The Host-Deploy Gate (`.claude/skills/validating-merges/SKILL.md`) binds the session that merged it: run its deploy step in that same session." (see "When to DRIVE a Merge")
 - "**It does not open new work.** If it finds an UNRELATED bug, it files it and moves on — **public by default, per CLAUDE.md's "Where deferred work goes"**." (see "Hard constraints")
 - "**It does not weaken a gate to get past it.** A gate that keeps blocking is evidence about the change, not an obstacle to route around. Approval gates and round caps are never downgrade candidates." (see "Hard constraints")
@@ -970,40 +969,29 @@ it** (owner ruling, 2026-10-19):
 
   Merge it with the exact
   command the report printed, one PR at a time, and report each merge as you
-  go. **Between merges, read main's own push CI** for the merge you just made
-  (`gh run list --workflow ci.yml --branch main --event push --limit 3`), not
-  only the next PR's. The gate reads each PR's CI against the base it ran on,
-  so two PRs that are each green can turn main red together. Seen 2026-11-12:
-  #3719 (per-run HOME in test ids) broke collected-floor, and its skip with
-  #4058/#4095's by-design collection skip together broke the skip ceiling,
-  though each had merged green. Wait for that run to conclude before the next
-  merge: an in-progress run says nothing yet and a cancelled one says nothing
-  at all, so merging in a burst skips this check. Wait with
-  `python3 scripts/wait_main_ci.py <merge-sha>`: main never cancels its run in
-  progress, but each new push replaces the run still pending, so your merge's
-  own run is often never run. The verdict is the newest run that CONTAINS your
-  merge and concluded as a pass or a fail; the script finds it, and it never
-  counts a cancelled run (exit 0 pass, 1 red, 2 main's CI was read and no
-  containing run concluded in time, 3 cannot check: the commit is unknown or
-  not on main, so pass the merge commit, not the PR head, or main's CI could
-  not be read, so rerun it; exit 3 never licenses the batching below). A replaced run is normal: the run
-  that replaces yours also contains your merge, so replacement alone never
-  justifies skipping the wait.
-  **The one exception to waiting, a jammed main CI** (owner, 2026-11-13): when
-  `wait_main_ci.py` exits 2 (no run containing your merge concluded within its
-  4-hour ceiling) AND at least two more PRs are ready, you may merge the ready,
-  fully green PRs that share no files as one batch, then wait once with the
-  script on the LAST merge commit (a run containing it contains them all). This
-  trades early detection for throughput: PRs with disjoint files can still break
-  main together through the whole tree. If that run is red on anything but a
-  classified flake, stop merging; read the failing jobs the script prints, and
-  when they do not point at one PR, run the failing test command locally at
-  each of the batch's merge commits in order to find the first one that fails.
-  Seen that day: four ready PRs, a main queue whose runs took up to 3-4 hours,
-  and three flaky reds in a row put strict pacing at 8-12 hours. If main turns red, classify it before the next merge, as for
-  the base-red NOTE in step 1: when the merge you just made caused it, or the
-  next PR touches what failed, fix main first; an unrelated flake or an
-  infrastructure failure does not hold the queue. GitHub records each such
+  go. **Main's own CI paces merges: the `main-settled` row blocks a merge while main
+  has 3 or more commits its CI has not concluded on, while main's tip has no run
+  coming, and while main's newest concluded run is red.** The gate reads each
+  PR's CI against the base it ran on, so two PRs that are each green can turn
+  main red together (seen 2026-11-12: #3719 and #4058/#4095 broke the skip
+  ceiling together, though each had merged green). Main's runs are serialized:
+  one runs, one waits, and each new push replaces the waiting run, so a red
+  after a burst of merges cannot be pinned to one PR. Below the limit, merge
+  without waiting (the owner's batches of up to three, 2026-12-16). When the row
+  blocks on unsettled commits, wait with `python3 scripts/wait_main_ci.py <tip>`
+  (the row names the tip); when main's tip has no run coming, re-run its
+  cancelled run (`gh run rerun <id>`, also named). A run being re-run is judged
+  by its earlier attempt until it concludes, so a re-run never opens the gate
+  early. If main turns red, classify it before anything else: name the merged PR
+  whose files the failing tests import, then fix forward or revert in a PR whose
+  body carries a line `Main-fix: <run id>`, or re-run the run if it was a flake
+  or an infrastructure failure. When the failing jobs do not point at one PR,
+  run the failing test command at each commit since main's last green, in
+  order, to find the first that fails. A `Main-fix` PR passes the red main only when
+  main has no unsettled commit and the PR's own CI passed in a run created
+  after the red run was, which shows it adds no failure, not that it fixes main. Two sessions
+  reading the same main at the same instant can both merge; that residual is
+  accepted. Merging past the row is the owner's `# main-batch-override`. GitHub records each such
   merge as an admin bypass of its approval rule; that is expected (CLAUDE.md,
   "Code review after code changes").
 - **Otherwise, a per-PR yes.** Present: what it does, what the review found, what
@@ -1031,6 +1019,9 @@ it** (owner ruling, 2026-10-19):
   is unmet;
   `# delivery-override` (delivery-read waiver): merge with no settled delivery
   read (none, a stale one, or a proposal the owner accepts);
+  `# main-batch-override` (main-CI pacing waiver): merge while main's CI has not
+  settled (3 or more unsettled commits, no run coming for its tip, or a red
+  newest run);
   `# floor-accept=<id>[,<id>]` (floor-finding acceptance): accept named floor
   findings;
 - `# depth-ack review-override` on a CONFLICTED merge of main into a PR branch:
@@ -1074,7 +1065,8 @@ owner present (a dispatched session that is not an owner-attended conversation,
 or a builder the slot door launched detached) it refuses every merge sigil that
 records the owner's yes: `# ci-override`, `# stale-review-override`,
 `# review-override`, `# scheduled-review-override`, `# substitute-review`,
-`# cli-review`, `# rework-override`, `# delivery-override` and `# floor-accept`.
+`# cli-review`, `# rework-override`, `# delivery-override`,
+`# main-batch-override` and `# floor-accept`.
 Commit-time sigils (`# review-override`, `# depth-ack` and `# other-repo-main` on a
 commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
 this text alone, and so is a session an orchestrator launched with no marker.
@@ -2478,7 +2470,7 @@ authority over any summary of them elsewhere in this skill.
 **Canonical pre-merge check:** run
 `python3 scripts/hooks/git_push_guard.py --check-pr <N> [--repo OWNER/REPO]`
 BEFORE proposing a merge. It runs the SAME check functions the enforcement gate uses, in this REPORT order
-(mergeable → CI → base-invariant → pin-receipts → e2e-plan *(advisory)* →
+(mergeable → CI → main-settled → base-invariant → pin-receipts → e2e-plan *(advisory)* →
 Codex-freshness → rounds *(advisory)* → delivery → scheduled-Claude-review →
 review-body → inline findings → main-reverts *(advisory)* → rework),
 so the two use the same checks. The merge arm checks review-body and inline
