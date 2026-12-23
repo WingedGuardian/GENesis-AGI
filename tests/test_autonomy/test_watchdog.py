@@ -2179,6 +2179,33 @@ class TestStartupProgress:
         assert alert.call_count == 1
         assert "2 h" in alert.call_args.kwargs["title"]
 
+    def test_a_lost_alert_is_retried_next_tick(self, tmp_path, stale_status):
+        """enqueue_alert reports a failed write as False, not an exception: the
+        invocation must not be marked alerted, or its only warning is lost."""
+        with (
+            patch("genesis.guardian.alert.queue.enqueue_alert", return_value=False) as alert,
+            patch("genesis.guardian.alert.queue.list_queued", return_value=[]),
+            patch("genesis.env.alert_queue_root", return_value=tmp_path / "queue"),
+        ):
+            checker, _ = self._check(tmp_path, stale_status, self._record(7300.0))
+            assert "startup_progress_alerted" not in checker._load_state()
+            self._check(tmp_path, stale_status, self._record(7300.0))
+        assert alert.call_count == 2
+
+    def test_an_alert_already_queued_counts_as_sent(self, tmp_path, stale_status):
+        """The whole queue is read, not the first 200 entries a dedupe scan
+        stops at: a long backlog must not hide the queued alert."""
+        backlog = [(Path(f"{i}.json"), {"dedupe_key": f"other:{i}"}) for i in range(250)]
+        queued = [*backlog, (Path("q.json"), {"dedupe_key": "watchdog:slow-startup"})]
+        with (
+            patch("genesis.guardian.alert.queue.enqueue_alert", return_value=False) as alert,
+            patch("genesis.guardian.alert.queue.list_queued", return_value=queued),
+            patch("genesis.env.alert_queue_root", return_value=tmp_path / "queue"),
+        ):
+            for _ in range(2):
+                self._check(tmp_path, stale_status, self._record(7300.0))
+        assert alert.call_count == 1
+
     def test_a_short_check_never_alerts(self, tmp_path, stale_status):
         with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
             self._check(tmp_path, stale_status, self._record(600.0))

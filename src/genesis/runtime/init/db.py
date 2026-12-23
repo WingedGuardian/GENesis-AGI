@@ -43,7 +43,9 @@ async def _refresh_post_check(steps: int) -> None:
     end = loop.time() + _POST_CHECK_MAX_S
     while loop.time() < end:
         await asyncio.sleep(_POST_CHECK_REFRESH_S)
-        if not _record("post_check", steps):
+        # Off the loop: a file write on the disk a slow boot is slow on. A
+        # clear() that lands first retires the record, so this cannot revive it.
+        if not await asyncio.to_thread(_record, "post_check", steps):
             return
 
 
@@ -68,9 +70,11 @@ async def init(rt: GenesisRuntime) -> None:
             steps[0] = n
             startup_progress.write("db_integrity_check", n)
 
+        # Every startup-progress file operation here runs in a worker thread;
+        # the check's own progress reports already run in the check's thread.
         if reporting:
             try:
-                startup_progress.begin("db_integrity_check")
+                await asyncio.to_thread(startup_progress.begin, "db_integrity_check")
             except Exception:
                 logger.warning("Could not write the startup progress record", exc_info=True)
         started = time.monotonic()
@@ -85,7 +89,7 @@ async def init(rt: GenesisRuntime) -> None:
         except BaseException:
             stop.set()
             if reporting:
-                startup_progress.clear()
+                await asyncio.to_thread(startup_progress.clear)
             raise
         finally:
             stop.set()
@@ -95,7 +99,7 @@ async def init(rt: GenesisRuntime) -> None:
                 sqlite3.sqlite_version,
             )
         if reporting:
-            _record("post_check", steps[0])
+            await asyncio.to_thread(_record, "post_check", steps[0])
             _post_check_refresher = tracked_task(
                 _refresh_post_check(steps[0]), name="startup-progress-post-check",
             )
@@ -109,12 +113,12 @@ async def init(rt: GenesisRuntime) -> None:
     except sqlite3.Error:
         logger.exception("DB error during initialization")
         if reporting:
-            startup_progress.clear()
+            await asyncio.to_thread(startup_progress.clear)
         return
     except Exception:
         logger.exception("Failed to initialize Genesis DB")
         if reporting:
-            startup_progress.clear()
+            await asyncio.to_thread(startup_progress.clear)
         return
 
     # Apply pending schema migrations before any other init step touches DB
@@ -147,7 +151,7 @@ async def init(rt: GenesisRuntime) -> None:
             )
     except Exception:
         if reporting:
-            startup_progress.clear()
+            await asyncio.to_thread(startup_progress.clear)
         try:
             await rt._db.close()
         except Exception:

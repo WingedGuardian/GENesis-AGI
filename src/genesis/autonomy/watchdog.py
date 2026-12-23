@@ -429,12 +429,14 @@ class WatchdogChecker:
         state = self._load_state()
         if state.get("startup_progress_alerted") == progress["invocation_id"]:
             return
+        key = "watchdog:slow-startup"
         try:
             from genesis.env import alert_queue_root
-            from genesis.guardian.alert.queue import enqueue_alert
+            from genesis.guardian.alert import queue as alert_queue
 
-            enqueue_alert(
-                alert_queue_root(),
+            root = alert_queue_root()
+            queued = alert_queue.enqueue_alert(
+                root,
                 severity="warning",
                 source="watchdog",
                 title="Startup integrity check still running after 2 h",
@@ -445,8 +447,15 @@ class WatchdogChecker:
                     "leaving it to finish. Check the disk it reads from: "
                     "journalctl --user -u genesis-server -n 50"
                 ),
-                dedupe_key="watchdog:slow-startup",
+                dedupe_key=key,
             )
+            # False is a failed write as well as a deduplicated one (the queue
+            # never raises): only an entry that is really queued marks this
+            # invocation, so a lost write is retried on the next tick.
+            if not queued and not any(
+                e.get("dedupe_key") == key for _p, e in alert_queue.list_queued(root)
+            ):
+                return
         except Exception:
             logger.debug("Failed to enqueue slow-startup alert", exc_info=True)
             return

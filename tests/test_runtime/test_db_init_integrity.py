@@ -184,3 +184,66 @@ def test_failed_bootstrap_manifest_records_not_bootstrapped(tmp_path, monkeypatc
     payload = json.loads((tmp_path / ".genesis" / "bootstrap_manifest.json").read_text())
     assert payload["bootstrapped"] is False
     assert payload["manifest"]["db"].startswith("failed:")
+
+
+@pytest.mark.asyncio
+async def test_progress_file_work_never_runs_on_the_event_loop(monkeypatch):
+    """#5988: begin, the post-check write, its refresh and the failure-path
+    clear touch a file on the slow disk this feature exists for; on the loop
+    they would stall every coroutine. A heartbeat on the loop keeps ticking."""
+    import asyncio
+    import time
+
+    def slow(fn):
+        def wrapped(*a, **k):
+            time.sleep(1.0)
+            return fn(*a, **k)
+
+        return wrapped
+
+    runner = MagicMock()
+    runner.return_value.run_pending = AsyncMock(return_value=[])
+
+    def booted():
+        return (
+            patch("genesis.db.integrity.require_healthy_database", return_value=MagicMock()),
+            patch("genesis.db.connection.init_db", new_callable=AsyncMock),
+            patch("genesis.db.migrations.runner.MigrationRunner", runner),
+        )
+
+    # Warm init()'s first-call imports, which are not under test.
+    a, b, c = booted()
+    with a, b, c:
+        await db_init.init(MagicMock())
+    db_init._post_check_refresher.cancel()
+    startup_progress.clear()
+    for name in ("begin", "write", "clear"):
+        monkeypatch.setattr(startup_progress, name, slow(getattr(startup_progress, name)))
+    monkeypatch.setattr(db_init, "_POST_CHECK_REFRESH_S", 0.05)
+    gaps: list[float] = []
+
+    async def heartbeat():
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.02)
+    a, b, c = booted()
+    with a, b, c:
+        await db_init.init(MagicMock())
+    await asyncio.sleep(1.2)  # at least one refresh write
+    with (
+        patch(
+            "genesis.db.integrity.require_healthy_database",
+            side_effect=DatabaseIntegrityError("malformed"),
+        ),
+        pytest.raises(DatabaseIntegrityError),
+    ):
+        await db_init.init(MagicMock())
+    beat.cancel()
+    assert max(gaps) < 0.5, max(gaps)
+    assert not startup_progress.path().exists()

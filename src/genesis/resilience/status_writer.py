@@ -57,7 +57,7 @@ class StatusFileWriter:
                 logger.error("Status file serialization FAILED at %s", self._path, exc_info=True)
                 return
             future = asyncio.get_running_loop().run_in_executor(
-                None, self._publish, self._path, payload,
+                None, self._publish_and_retire_progress, self._path, payload,
             )
             self._publication = future
             future.add_done_callback(self._publication_finished)
@@ -77,13 +77,6 @@ class StatusFileWriter:
                     "Status publication worker FAILED at %s", self._path,
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
-            elif future.result() is True and not self._startup_progress_cleared:
-                # The first status.json of this process ends its startup
-                # progress record (#5988): from here readers judge it by status.
-                from genesis.util import startup_progress
-
-                startup_progress.clear()
-                self._startup_progress_cleared = True
         finally:
             self._publication = None
             self._write_gate.release()
@@ -238,6 +231,18 @@ class StatusFileWriter:
             data.update(self._extra_data)
 
         return data
+
+    def _publish_and_retire_progress(self, path: Path, payload: bytes) -> None:
+        """Publish, then, after the FIRST successful publish only, end this
+        process's startup progress record (#5988): from here readers judge it by
+        status. Runs in the executor with the publish, since the clear is file
+        work on the disk a slow boot is slow on; the write gate admits one
+        publication at a time, so the flag needs no lock."""
+        if self._publish(path, payload) is True and not self._startup_progress_cleared:
+            from genesis.util import startup_progress
+
+            startup_progress.clear()
+            self._startup_progress_cleared = True
 
     @staticmethod
     def _publish(path: Path, payload: bytes) -> bool:

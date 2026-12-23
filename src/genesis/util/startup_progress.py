@@ -9,18 +9,17 @@ to the unit's current systemd invocation and main pid, and was refreshed within
 stale) reads as None, which means each reader's behaviour from before this file
 existed.
 
-Standard library only, with no genesis imports, so the shell callers can run it
-as ``python3 -I -S startup_progress.py read <invocation_id> <main_pid>``: that prints one
-line and exits 0 when a live record exists, 1 otherwise.
+Standard library only at import time, so the shell callers can run it as
+``python3 -I -S startup_progress.py read <invocation_id> <main_pid>``: that prints
+one line and exits 0 when a live record exists, 1 otherwise. Only ``write``, which
+runs in the server, imports genesis's shared atomic writer, and it does so lazily.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -69,17 +68,11 @@ def write(phase: str, steps: int) -> bool:
             "updated_mono": time.monotonic(),
             "steps": int(steps),
         }
-        target = path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".startup_progress.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(record, handle)
-            os.replace(tmp, target)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        # Lazy: the shell readers run this file with no genesis on sys.path,
+        # and never call write. Same-directory temp, then os.replace.
+        from genesis.util.atomic import atomic_write_text
+
+        atomic_write_text(path(), json.dumps(record))
     return True
 
 
