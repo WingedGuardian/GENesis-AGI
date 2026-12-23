@@ -609,7 +609,7 @@ def test_an_allowed_merge_leaves_its_receipt_in_the_body_file(monkeypatch, capsy
     assert receipt == {
         "Gate-verdict": "PASSED",
         # pin-receipts and rework are out of scope for this PR (n/a), not ok.
-        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
+        "Gate-rows": "mergeable=ok ci=ok main-settled=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
         "Gate-sigils": "none",
         "Gate-session": "abcdef12",
         "Gate-install": "1234abcd",
@@ -1196,6 +1196,7 @@ def test_the_override_merge_with_the_printed_command_gets_its_receipt(monkeypatc
 _GATE_ROW = {
     "_check_mergeable": "mergeable",
     "_pr_ci_status": "ci",
+    "_check_main_settled": "main-settled",
     "_check_base_is_default": "base-branch",
     "_check_pin_receipts": "pin-receipts",
     "_check_codex_reviewed_head": "codex-at-head",
