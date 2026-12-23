@@ -682,3 +682,63 @@ def test_the_flag_dispatches_and_keeps_the_exit_0_contract(tmp_path, monkeypatch
     )
     assert _w.main() is None
     assert seen["db"] == str(tmp_path / "x.db")
+
+
+# ── scan budget (#3839) ──────────────────────────────────────────────────
+
+
+def test_a_too_deep_scan_fails_closed_at_the_window_budget(tmp_path, repo, capsys):
+    """Rows merged long before the scan day force one sequential API call per
+    7-day window. The scan must stop at a global window budget and fail closed
+    — never rank a partial scan, never hang the worker."""
+    _, s = repo
+    # 20 weeks back, never deployable (absent merge commit) — without a budget
+    # the scan walks ~20 windows.
+    db = _db(tmp_path, [(1, "2026-06-01T00:00:00Z", None, None)])
+    prs = [_pr(1, "2026-06-01T00:00:00Z", ABSENT)]
+    run = _runner(prs)
+    out = _pick(db, repo, run, capsys)
+    assert _picked(out) is None, out
+    assert "nothing picked" in out, out
+    # The fail-closed reason must name the depth explicitly — a vague 'budget
+    # exceeded' would not tell the operator how deep the scan got.
+    assert "12-window budget" in out and "rows still unreached" in out, out
+    calls = sum(1 for c in run.calls if c[1] == "pr")
+    assert calls == 12, f"scan must stop at the 12-window budget, made {calls} calls"
+
+
+def test_a_decisive_pick_on_the_budget_windows_boundary_day_is_not_deferred_past_it(
+    tmp_path, repo, capsys
+):
+    """The 12th window's first day is shared with the 13th, so a row merged on it
+    is ordinarily deferred — but the budget means there IS no 13th window. When the
+    listing already holds the row, its data is certain in either window: judging it
+    must not wait for a window that never comes, or a scan whose decisive pick is in
+    hand fails closed instead (Devin Review BUG on #5977)."""
+    _, s = repo
+    # TODAY is 2026-10-20; the 12th window is 2026-07-28..2026-08-04. pr 1 sits on
+    # its first day — deployed, planned, in the best (untouched) tier, newer than
+    # every unreached row, so nothing still pending can outrank it.
+    db = _db(
+        tmp_path,
+        [(1, "2026-07-28T00:00:00Z", None, None), (2, "2026-07-01T00:00:00Z", None, None)],
+    )
+    prs = [_pr(1, "2026-07-28T00:00:00Z", s["c1"]), _pr(2, "2026-07-01T00:00:00Z", ABSENT)]
+    run = _runner(prs)
+    out = _pick(db, repo, run, capsys)
+    assert _picked(out) == 1, out
+    calls = sum(1 for c in run.calls if c[1] == "pr")
+    assert calls == 12, f"the pick is judged in the 12th window, made {calls} calls"
+
+
+def test_a_scan_inside_the_budget_still_completes(tmp_path, repo, capsys):
+    """Control: a deployed planned row 8 weeks deep is reached inside the
+    budget and picked — the budget does not distort ordinary scans."""
+    _, s = repo
+    db = _db(tmp_path, [(1, "2026-08-25T00:00:00Z", None, None)])
+    prs = [_pr(1, "2026-08-25T00:00:00Z", s["c1"])]
+    run = _runner(prs)
+    out = _pick(db, repo, run, capsys)
+    assert _picked(out) == 1, out
+    calls = sum(1 for c in run.calls if c[1] == "pr")
+    assert 8 <= calls <= 12, f"an 8-week-deep scan completes inside the budget, made {calls} calls"

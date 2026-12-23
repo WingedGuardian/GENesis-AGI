@@ -275,9 +275,10 @@ GRAPHQL_DOCUMENTS = {
         " parents(first: 100) { totalCount nodes { oid } } } } } } } }"
     ),
     "delivery_changes": (
-        "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!,$head:GitObjectID!)"
-        "{repository(owner:$o,name:$r){object(oid:$head){... on Commit{committedDate}}"
-        " pullRequest(number:$pr){lastEditedAt timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
+        "query($o:String!,$r:String!,$pr:Int!,$issue:Int!,$has:Boolean!)"
+        "{repository(owner:$o,name:$r){"
+        "pullRequest(number:$pr){lastEditedAt userContentEdits(first:100){totalCount"
+        " nodes{editedAt editor{__typename}}} timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT,"
         "RENAMED_TITLE_EVENT],last:100){filteredCount nodes{__typename"
         " ... on BaseRefChangedEvent{createdAt} ... on RenamedTitleEvent{createdAt}}}}"
         " issueOrPullRequest(number:$issue) @include(if:$has){__typename ... on Issue{"
@@ -318,7 +319,6 @@ _GRAPHQL_VARIABLES = {
         "pr": "-F",
         "issue": "-F",
         "has": "-F",
-        "head": "-f",
     },
 }
 
@@ -427,13 +427,10 @@ def _graphql(opts: dict[str, list[str]], state: dict) -> tuple[int, str, str]:
         raise _Unrouted(f"graphql for PR {number}, not {state['pr']}")
     if route == "base_ref" and fields.get("ref") != f"refs/heads/{state['pr_view']['baseRefName']}":
         raise _Unrouted(f"graphql ref {fields.get('ref')!r}")
-    if route == "delivery_changes":
-        # Only the at-head, non-issue read is recorded: the answer is for this head,
-        # and an issue basis would select an issue no fixture holds.
-        if fields.get("head") != state["pr_view"]["headRefOid"]:
-            raise _Unrouted(f"delivery_changes for head {fields.get('head')!r}")
-        if (fields.get("issue"), fields.get("has")) != ("0", "false"):
-            raise _Unrouted(f"delivery_changes for issue {fields.get('issue')!r}")
+    # Only the non-issue delivery read is recorded: an issue basis would select an
+    # issue no fixture holds.
+    if route == "delivery_changes" and (fields.get("issue"), fields.get("has")) != ("0", "false"):
+        raise _Unrouted(f"delivery_changes for issue {fields.get('issue')!r}")
     if route in REVIEW_BUDGET_READS:
         answer = _review_budget_answer(state, REVIEW_BUDGET_READS[route])
         return _answer(answer, _one(opts, "--jq"))
@@ -564,7 +561,10 @@ def _api(args: list[str], state: dict) -> tuple[int, str, str]:
         # ``pr view`` record states, so a fixture states each one once. Only that exact
         # read: any other selection of this path is a read no record answers.
         view = state["pr_view"]
-        state["api"][key] = {"head": {"sha": view["headRefOid"]}, "body": view["body"]}
+        state["api"][key] = {
+            "head": {"sha": view["headRefOid"]},
+            "body": view["body"],
+        }
     if (
         key not in state["api"]
         and _CHECK_RUNS_KEY.fullmatch(key)

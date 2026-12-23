@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import random
+import subprocess
 from pathlib import Path
 
 _MODULE_PATH = Path(__file__).resolve().parent.parent.parent / "scripts" / "pr_shape.py"
@@ -445,6 +446,98 @@ def test_rename_with_both_sides_counted_unchanged():
     assert result["counted"] == 2
     assert result["by_file"] == {"src/b.py": 2}
     assert result["excluded"] == {}
+
+
+def test_repeated_result_path_accumulates_by_file():
+    # Handwritten form of the git -M -B fixture below: the counted side of a
+    # code->test rename and both sides of another rename into the same path
+    # all contribute under src/old.py, and none may overwrite the others.
+    diff = (
+        "diff --git a/src/other.py b/src/old.py\n"
+        "similarity index 50%\n"
+        "rename from src/other.py\n"
+        "rename to src/old.py\n"
+        "--- a/src/other.py\n"
+        "+++ b/src/old.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-b0 = 0\n"
+        "+b0 = 999\n"
+        "diff --git a/src/old.py b/tests/test_old.py\n"
+        "similarity index 50%\n"
+        "rename from src/old.py\n"
+        "rename to tests/test_old.py\n"
+        "--- a/src/old.py\n"
+        "+++ b/tests/test_old.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-a0 = 0\n"
+        "+a0 = 999\n"
+    )
+    result = ps.count_diff(diff)
+    assert result["counted"] == 3
+    assert result["by_file"] == {"src/old.py": 3}
+    assert sum(result["by_file"].values()) == result["counted"]
+    assert result["excluded"] == {"tests/test_old.py": "test"}
+    assert result["moved"] == 0
+
+
+def test_duplicate_moved_lines_stay_multiset():
+    diff = _diff("a.py", _hunk(["-same = 1", "-same = 1", "-unique = 2"])) + _diff(
+        "b.py", _hunk(["+same = 1"])
+    )
+    result = ps.count_diff(diff)
+    # One duplicate pairs with the addition (a move); the other, and the
+    # unique removal, still count where they were removed.
+    assert result["counted"] == 3
+    assert result["moved"] == 1
+    assert result["by_file"] == {"a.py": 2, "b.py": 1}
+    assert sum(result["by_file"].values()) == result["counted"]
+
+
+def test_real_git_rename_reuse_accumulates_by_file(tmp_path):
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    old_lines = [f"a{i} = {i}" for i in range(100)]
+    other_lines = [f"b{i} = {i}" for i in range(100)]
+    (tmp_path / "src" / "old.py").write_text("\n".join(old_lines) + "\n")
+    (tmp_path / "src" / "other.py").write_text("\n".join(other_lines) + "\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    # Move old's contents to a test path (one line changed), then reuse
+    # src/old.py for other's contents (one line changed).
+    moved_old = list(old_lines)
+    moved_old[0] = "a0 = 999"
+    (tmp_path / "tests" / "test_old.py").write_text("\n".join(moved_old) + "\n")
+    moved_other = list(other_lines)
+    moved_other[0] = "b0 = 999"
+    (tmp_path / "src" / "old.py").write_text("\n".join(moved_other) + "\n")
+    (tmp_path / "src" / "other.py").unlink()
+    git("add", "-A")
+    git("commit", "-q", "-m", "work")
+
+    # -B breaks the rewrites apart so -M finds both renames: the excluded
+    # test destination's counted old side (1 line) and the other rename
+    # into src/old.py (2 lines) share one result path.
+    result_mb = ps.count_diff(git("diff", "-M", "-B", "HEAD^", "HEAD"))
+    assert result_mb["counted"] == 3
+    assert result_mb["by_file"] == {"src/old.py": 3}
+    assert sum(result_mb["by_file"].values()) == result_mb["counted"] == 3
+    assert result_mb["excluded"] == {"tests/test_old.py": "test"}
+    assert result_mb["moved"] == 0
+    assert result_mb["plain"] == 3
+
+    # Normal -M finds no renames here; its metric is its own (201), not the
+    # -B metric, but its per-file map must still reconcile with its total.
+    result_m = ps.count_diff(git("diff", "-M", "HEAD^", "HEAD"))
+    assert result_m["counted"] == 201
+    assert sum(result_m["by_file"].values()) == result_m["counted"] == 201
 
 
 def test_non_utf8_quoted_paths_stay_distinct():

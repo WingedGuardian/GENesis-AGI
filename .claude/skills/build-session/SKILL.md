@@ -97,14 +97,16 @@ session's type, and this skill is for a session the router made one.
   "Which session are you?") makes a closing session.
 - **A cloud coding agent (Devin) is a third kind of builder.** It works from the
   public repo in its own VM, with no access to an install: no running Genesis, no
-  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only
-  self-contained, spec-complete work whose tests run in CI, off the enforcement-hook
-  surface, as a public issue. The `devin-ready` label hands it over and starts a
+  `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only work
+  that passes premise-check.md's fit check ("Check the fit too"), as a public
+  issue. The `devin-ready` label hands it over and starts a
   paid session, so a session applies it only after the owner explicitly approves
   that issue in conversation. Once approved, the session applies the label itself;
   the owner does not apply it by hand. Run `python3 scripts/premise_gate.py check
   <issue>` first and apply the label only when it exits 0 (premise-check.md,
-  "Check before applying the label").
+  "Check before applying the label"). Make the fit check before proposing the
+  label and again before applying it: a complete premise form does not make
+  the work buildable without an install.
   Its PRs join the same queue (closing-session, "Devin-built PRs").
 
 The handoff between them is **the PR itself** (why the two are split, and the
@@ -212,6 +214,14 @@ semaphore) with no other recovery mechanism.
 
 ### Verify Outcomes, Not Just Tests
 
+When planning a change, check upstream impact with `mcp__gitnexus__impact`
+if its snapshot covers the target. Before choosing tests, ask
+`mcp__ripwire__situational_awareness` about the actual worktree diff.
+Discover deferred tools with `ToolSearch select:<exact name>`. Cross-check
+aliases, dynamic tests and uncommitted changes against source. Continue
+with local search on a miss, wrong checkout or delay. These are leads
+for test selection and never replace the functional and E2E runs below.
+
 `ruff check . && pytest -v` is the minimum bar, not the finish line.
 After tests pass, verify the actual end-to-end outcome the change
 delivers. Diff behavior between main and your changes when relevant.
@@ -287,6 +297,20 @@ next session reads a confident sentence as a measured one. Those surfaces are
 ENUMERABLE, which makes the check mechanical rather than a mood.
 `.claude/skills/genesis-development/references/high-stakes-verification.md` §11 carries the canonical surface list
 and the walk; do not keep a second copy of that list here.
+
+### Building from an issue: re-observe it first
+
+Before building an issue, see its problem happen on a fresh current main: the
+command, its output and the commit go in the plan's `Observed:` answer. An issue
+describes the tree on the day it was filed. One was already fixed while it sat
+open, and the line references in others drifted by 31 to about 230 lines within
+days. When the problem no longer reproduces, the build stops there: report that,
+with the command and the commit, and close or update the issue instead.
+
+A fix the issue names is a suggestion, not the scope. The plan's premise check
+derives the fix again from what you observed: of 24 sampled issues that were not
+worth building, 15 named a fix, so naming one says nothing about whether it is
+right. Issues and plans cite symbols (`module.function`), not line numbers.
 
 ### Building from a spec: the departure rules
 
@@ -2134,8 +2158,15 @@ axis 1 above; keep the two in step:
 
 ### Publishing: a PR opens only after an independent review
 
-**`gh pr create` on the configured public repo is refused until a reviewer has read
-the branch (`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** This
+**When Claude Code loads the PR-opening hook, `gh pr create` on the configured
+public repo is refused until a reviewer has read the branch
+(`scripts/hooks/pr_open_review_gate.py`, owner ruling 2026-11-02).** The same
+holds on a repository `repo_scope` proves is not Genesis's (`other`: a profile README, a
+scratch repo; owner, 2026-12-14); the private fork, the companion repositories and anything it cannot
+classify stay out of scope.
+In Codex, complete the independent review before opening the PR
+and retain its evidence. The Claude Code transcript check and waiver mechanics
+below are specific to that hook. Codex enforcement is tracked in #3864. This
 sits on top of the review table above, whose "None" rows govern a COMMIT: a docs or
 one-line PR still needs a reviewer, or the owner's yes, to open. It reads Claude Code's
 own records of this session's subagents, so writing an evidence file does not satisfy
@@ -2224,6 +2255,9 @@ A blocked call, `secrets.env` and ask keys:
   its PR in the same command — otherwise it is DENIED, whatever `push_publish`
   says.** The re-push no-open-PR block only catches a branch on its NEXT push,
   so a session that stopped after one push left the branch public with no PR.
+  On branch pushes, `ci.yml` triggers only for `main`. Open a PR to `main`
+  for automatic PR CI on a feature branch. The workflow also supports manual
+  dispatch. The separate branch leak scan is described below.
   The one accepted shape is
   `git push -u origin HEAD && gh pr create --title "..." --body-file <file>`:
   one plain `git push` of the current branch (no `cd`, `git -C`, prefix,
@@ -2257,9 +2291,12 @@ A blocked call, `secrets.env` and ask keys:
   leave a branch public with no PR until its next push, which the re-push block
   then refuses. Modelling git/gh semantics from shell text is the open-set
   trap described under "Never hand-roll `gh`/bash/CLI argv parsing" (and in
-  `scripts/hooks/pr_close_advisory.py`'s docstring). **The guarantee that no
-  branch reaches the public repo unchecked is the SERVER-SIDE leak scan that
-  runs on every branch push, not this hook.**
+  `scripts/hooks/pr_close_advisory.py`'s docstring). **What checks a branch
+  that reaches the public repo is the SERVER-SIDE leak scan
+  (`.github/workflows/branch-leak-scan.yml`), not this hook.** For pushes that
+  update a non-`main` branch, it uses the workflow at the pushed commit. A
+  branch can go unscanned if that commit lacks the workflow or changes it to
+  disable the scan. Where the scan runs, it catches accidental leaks.
 - **Only the main session publishes.** An Agent-tool worker (the hook input
   carries `agent_id`) may run git and gh only from an ALLOWLIST, whatever
   `push_publish` says (owner policy 2026-10-05; an allowlist since 2026-10-10,

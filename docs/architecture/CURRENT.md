@@ -280,6 +280,11 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
+  The post-boot backfill (#5482) migrates legacy credential references to held
+  storage. It preserves unit identity and authorized updates, publishes the
+  held row and retirement record in one transaction, and uses the standard
+  delete cascade after a retired point loses its final reference. Verification
+  stays pending while any conversion or retirement remains.
   `reference_ops` reads the secret row for disclosure. `compose_body` puts the
   value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and
@@ -400,6 +405,31 @@ Easy-to-forget mechanisms:
   the stored-text repair, dedup also checks the old rewritten form). Editing the
   alias file re-keys nothing: existing `norm_name`s keep the old key until a
   re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Stored-text repair** (data migration d20261215064530, planner
+  `memory/alias_repair.py`, rows and planning shared with the read-only
+  `scripts/alias_text_repair_dry_run.py` through `memory/alias_repair_rows.py`):
+  puts back each path or identifier token the old rule rewrote, only where one
+  original spelling is proven (linked knowledge unit, source transcript lines,
+  install reference set, repo source text, slot names) and only in rows written
+  before the fix reached disk (`fix_cutoff`, computed once and kept in
+  `~/.genesis/backups/alias-text-repair-state.json`). It waits (retrying at boot)
+  while a memory MCP server that started before the fix's arrival (the later of the
+  delivering update's completion and the HEAD reflog move, plus 1 s) is alive, while the
+  process table cannot be fully read, while a candidate memory still has a pending
+  embedding the recovery worker has not embedded, or while a read it needs fails
+  now (Qdrant, the embedder, a git or database read behind the cutoff), and
+  reports any wait past 7 days as a health observation. Each attempt first appends the old
+  text, payload content and vector of every copy it will change to its own 0600
+  backup (`alias-text-repair-<ts>-<attempt>.jsonl`), then updates existing Qdrant
+  points only (`update_vectors` + `set_payload`, never an upsert), then SQLite
+  guarded on the old text, then records the repaired memories' anchors, then
+  appends an `applied` marker for the chunk (verify judges only applied copies).
+  Each attempt first puts any backed-up point that is out of step with its text
+  back in step.
+  `scripts/revert_alias_text_repair.py` restores each copy's earliest recorded
+  state, and refuses until the migration has completed unless `--force`. The HEAD reflog it dates the fix from is read through
+  `observability/head_reflog.py`, the one seam onto `scripts/lib/serving_commit.py`
+  (also used by the graph census).
   **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
@@ -1180,7 +1210,9 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
     (or `-r` to resume), `--model opus` (Claude Code's alias for the latest Opus,
     so no version is pinned and a saved `/model` default cannot change it), the
     interactive slots' permission mode, and `config/builder_settings.json` for
-    its subagent caps. A missing or malformed caps file refuses the launch.
+    its subagent caps and its `Agent(fork)` permission deny (no fork subagents in a
+    session with no owner present). A missing or malformed caps file refuses the
+    launch.
   - **Attach:** builders share the slot numbers, so an operator's
     `ssh <host>-N` joins a running builder in `cc-N` (the intended attach path).
 
@@ -2257,7 +2289,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: d70924fb5 2026-11-15
+verified: db68d6165 2026-12-19
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
@@ -2351,8 +2383,17 @@ the shared banner is not an assertion about all concurrent sessions.
   `agent_send` is denied to observe/restricted mail profiles and available to
   permitted interact turns. Pending/deferred delivery preserves typed message
   identity. ACKs confer no owner engagement or approval. This is a pull channel,
-  not an HTTP sender or new listener; the separately operated peer client must
-  durably deduplicate before ACK/execution. See `docs/reference/agent-outbox.md`.
+  not a new listener; an external peer client must durably deduplicate before
+  ACK/execution. See `docs/reference/agent-outbox.md`.
+  `peers/collector.py` is Genesis's own client of that contract, for another
+  Genesis owned by the same person: the `peer_collect` job (learning scheduler,
+  every 2 min) polls each enabled `peer_remotes` entry over HTTPS (30 s, no
+  redirects), admits a turn in-process through `ConversationService.send` before
+  ACKing, and posts the disclosed full result back as the reply. `peer_collected`
+  holds each message's state and texts; `peer_collect` in outreach.yaml sets the
+  per-context and per-day loop brakes. A turn cut off by a restart after it started
+  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:
   it yields at startup, exit 200, when the genesis-server process lock is
@@ -2464,7 +2505,12 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Provider upgrades require a drained, disabled sharing window;
+  remain in place. Scoped verification at this stamp covers the optional
+  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  expiry errors, negotiated protocol headers and simultaneous clients on
+  disposable providers. It uses
+  the qualified provider SDK. Default clients continue through Terse.
+  Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.
   External Codebase has pinned configuration staging/diagnostics and bounded
@@ -2541,7 +2587,8 @@ the shared banner is not an assertion about all concurrent sessions.
   from the installed runner unit's environment, never the calling process, so a
   grant, its claim and its acceptance compute the same identity from different
   sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
-  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
+  policy source"). The Codebase `inherit` slice is the runner unit's `Slice=`,
+  read in the same service read as its environment.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -4265,9 +4312,12 @@ verified: 41c7343b3 2026-11-15
   startup/resume/compact window (NOT clear) — position within the window is not
   guaranteed, since CC concatenates parallel hook output in COMPLETION order.
   On compact/resume its header also names the session-type skills to reload,
-  read from the mission's `Spec:`/`Build:`/`Closing:`/`Validating:` first word
-  (a builder slot with none reads as build; none at all asks a development
-  session to record one) — a pointer, never skill text (#5635).
+  read from the mission's `Spec:`/`Build:`/`Closing:`/`Validating:` first word,
+  or the router's other names for them (`Rebuilder:` and `Revival:` read as
+  build and also name `revive-pr`, `Reviewer:` as closing; `Multi-purpose:`
+  names the core and the skill for the work in hand) (a builder slot with none
+  reads as build; none at all asks a development session to record one) — a
+  pointer, never skill text (#5635).
   A ledger read that hits its fetch cap is ANNOUNCED in the footer, never
   silently dropped. `genesis_urgent_alerts.py` emits a per-turn
   INVENTORY — `[Ledger open: N | mission: …]` plus one `- <full-32-hex-id>
@@ -4952,9 +5002,14 @@ verified: 242ea4a32 2026-11-30
   the global rules right after STEERING. Chat gets them in new conversations
   only: a resumed turn carries no system prompt (`cc/conversation.py`). Direct
   sessions without a prompt of their own read it through
-  `cc/session_config._load_identity_block`; the session-start hook does not
-  read them yet. Do not switch the lever to `live` before consolidation and
-  the undo page land (#5525).
+  `cc/session_config._load_identity_block`. At session start
+  `scripts/learned_rules_context.py`, its own SessionStart entry with its own
+  output budget (never the steering part's room), emits the global rules and
+  then the dev rules (sessions in a Genesis checkout); it prints nothing for a
+  dispatched session, outside `live`, or when nothing is rendered, and one
+  UNKNOWN line when a live file holds text the reader refused or could not
+  read. Do not switch the lever to `live` before consolidation and the undo
+  page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -7114,7 +7169,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 9665e4a35 2026-12-08
+verified: f4b0f62fa 2026-12-16
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7220,12 +7275,15 @@ verified: 9665e4a35 2026-12-08
   substitution-built scripts, variable-named programs). Guards that do not
   read the blind spot (`full_suite_guard`, `worktree_cwd_guard`,
   `pr_open_review_gate`, `issue_premise_gate`) are unchanged by it.
-  Codex's local CLI also has a budget-only shell action hook in
-  `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
-  existing commit/request budget decisions, denies approval-required or unknown
-  evidence, and returns control to the user without native approval or Genesis
-  lifecycle registration. It does not enforce the future reflection gates or
-  cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
+  The Codex review hook in `.codex/config.toml` checks commit and request
+  budgets by default. Owner-attended review and multipurpose sessions can
+  launch with `GENESIS_CODEX_COMMIT_REVIEW=1` to run the shared commit checker
+  with strict worktree markers, review depth and reflection. The primary
+  checkout's adapter verifies the target reflog and managed or owner-pinned
+  Git callback. The opt-in admits staged-only commit forms and requires
+  exclusive worktree use. The pre-execution check cannot lock the index through
+  Git execution. Approval requests stop for owner handoff. This covers recognized
+  shell actions and adds no lifecycle registration. See `docs/reference/codex-review-stop.md`.
   The shared budget accepts issue-comment churn between its two reads only when
   both complete policy projections are successful and identical. Counts,
   confirmation consumption, findings, reflection keys, marks and reviewer
@@ -7239,6 +7297,9 @@ verified: 9665e4a35 2026-12-08
   primary checkout and passes the native tool's working directory into the
   shared guards. Paired Bash events report tracked changes to the primary
   checkout using the same advisory as Claude Code.
+  Ordinary Codex sessions discover the canonical development, spec, build and
+  closing skills via repository symlinks. The external-client skill documents
+  the current review workflow and the limits of Codex enforcement.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator
@@ -7291,7 +7352,7 @@ verified: 9665e4a35 2026-12-08
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.173.0 reference binary.
+  Interactive native qualification records a Codex CLI 0.177.4 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
@@ -7345,7 +7406,14 @@ verified: 9665e4a35 2026-12-08
   `.agents/skills/validating-merges` links to the canonical skill with explicit
   Codex MCP mapping, no lifecycle enrollment and no deploy/fix/push/merge rules.
   Discovery alone does not qualify or activate the dedicated validator.
-  The same project configuration exposes 15 explicitly named GitNexus tools
+  Scoped verification at this stamp covers foreground discovery. The
+  code-intelligence skill gives explicit lookup routes. Claude's optional
+  `.claude/code-intelligence-pilot.json` adds question-specific guidance
+  for foreground work and supported exploration subagents. It can point to
+  calls in Python text already returned by Read and records private session
+  counters. It grants no tools and starts no provider. See
+  `.claude/docs/code-intelligence.md` for scope and fallback.
+  The Codex project configuration exposes 15 explicitly named GitNexus tools
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and

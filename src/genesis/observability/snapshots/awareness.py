@@ -11,6 +11,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The bound uses the stored ISO form ('T' separator); datetime()'s space
+# separator let every row from yesterday's date through. The unary + keeps
+# the planner off idx_ticks_depth, a full scan of the table, and on a range
+# scan of idx_ticks_created.
+_DEPTH_TALLY_SQL = (
+    "SELECT classified_depth, COUNT(*) as cnt "
+    "FROM awareness_ticks "
+    "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', ?) "
+    "GROUP BY +classified_depth"
+)
+
 
 async def awareness(db: aiosqlite.Connection | None) -> dict:
     if not db:
@@ -40,12 +51,7 @@ async def awareness(db: aiosqlite.Connection | None) -> dict:
 
         depth_dist = {}
         try:
-            cursor = await db.execute(
-                "SELECT classified_depth, COUNT(*) as cnt "
-                "FROM awareness_ticks "
-                "WHERE created_at >= datetime('now', '-1 day') "
-                "GROUP BY classified_depth"
-            )
+            cursor = await db.execute(_DEPTH_TALLY_SQL, ("-86400 seconds",))
             for row in await cursor.fetchall():
                 depth = row[0] or "none"
                 depth_dist[depth] = row[1]

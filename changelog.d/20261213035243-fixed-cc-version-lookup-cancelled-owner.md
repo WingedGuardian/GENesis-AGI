@@ -1,0 +1,1 @@
+- Concurrent version reads now share one lookup: a single subprocess handles all concurrent callers for one binary, with event-driven waiters that loop into cache / ownership re-acquisition on failure or cancellation.

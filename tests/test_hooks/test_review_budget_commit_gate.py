@@ -509,7 +509,9 @@ def test_git_dir_redirect_from_a_remote_less_cwd_keeps_unknown(
 ):
     """NEGATIVE CONTROL. The remote probe reads the commit's cwd, but these
     forms point git at a DIFFERENT repository. That repository may be the public
-    one, so a remote-less cwd proves nothing: keep ask / deny."""
+    one, so a remote-less cwd proves nothing. Since #5830 the gate cannot tell
+    which repository (or branch, or staged diff) it is judging, so it refuses
+    outright in both modes rather than asking about the wrong repository."""
     _unseamed(monkeypatch, tmp_path)
     pub = tmp_path / "pub"
     pub.mkdir()
@@ -517,7 +519,7 @@ def test_git_dir_redirect_from_a_remote_less_cwd_keeps_unknown(
     _git(pub, "remote", "add", "origin", "https://github.com/owner/repo.git")
     _mark(repo, home)
     command = form.format(pub=pub)
-    assert _decision(_run(command, repo, home)) == "ask"
+    assert _decision(_run(command, repo, home)) == "deny"
     assert _decision(_run(command, repo, home, dispatched=True)) == "deny"
 
 
@@ -600,7 +602,6 @@ def test_a_push_only_github_url_from_global_config_still_counts(monkeypatch, rep
 @pytest.mark.parametrize(
     "form",
     [
-        "git -C {cwd} -C {pub} commit -m fix",
         "pushd {pub} && git commit -m fix",
         "env -C {pub} git commit -m fix",
         "sudo git commit -m fix",
@@ -627,6 +628,24 @@ def test_other_retargeting_shapes_keep_unknown(monkeypatch, repo, home, tmp_path
     command = form.format(pub=pub, cwd=repo)
     assert _decision(_run(command, repo, home)) == "ask"
     assert _decision(_run(command, repo, home, dispatched=True)) == "deny"
+
+
+def test_two_dash_c_options_are_refused_before_any_budget_question(
+    monkeypatch, repo, home, tmp_path
+):
+    """#5830: git applies each `-C` in turn, so the commit lands in {pub}, not the
+    first directory. More than one `-C` makes the directory unknown, which Rule 1
+    refuses in every session, so it never reaches the budget's ask."""
+    _unseamed(monkeypatch, tmp_path)
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    _git(pub, "init", "-q", "-b", "feature/x")
+    _mark(repo, home)
+    command = f"git -C {repo} -C {pub} commit -m fix"
+    for dispatched in (False, True):
+        result = _run(command, repo, home, dispatched=dispatched)
+        assert _decision(result) == "deny"
+        assert "more than one `git -C`" in result.stderr
 
 
 @pytest.mark.parametrize(

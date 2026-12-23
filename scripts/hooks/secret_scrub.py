@@ -362,19 +362,68 @@ _PASSWORD_FLOOR_PATTERN = re.compile(
     _PASSWORD_LABEL + _LABEL_SEPARATOR + r"(?P<value>(?P<quoted>\"[^\"]*\"|'[^']*')|[^\s,;]{4})",
     re.IGNORECASE,
 )
+# A BARE ``secret`` or ``token`` label (issue #5395). Neither label group above
+# carries these two words alone, so "the secret is: hunter2here" and "token: ..."
+# kept their values. Adding them to either group would redact ordinary prose
+# ("the secret is consistency", "a token of thanks"), so this arm has its own
+# grammar. The explicit separator must end in ":" or "=" and the value must be 8
+# or more credential characters, the same boundary the outbound detector draws
+# for the same words (``credential_assignment`` in
+# ``genesis/security/output_scanner.py``). The bare "is " form the known labels
+# accept needs no colon, so it keeps their 16-character floor and leaves short
+# prose words alone. The left anchor rejects a preceding letter, digit or
+# underscore, so this is the BARE label only: ``GH_TOKEN: ...`` and
+# ``__TOKEN: ...`` are longer names whose colon form stays prose, as the label
+# fixtures pin.
+# The value floors are EXACT counts, like the two rules above, not "8 or more":
+# a greedy floor re-scans the whole remaining run at every label inside that
+# run, which is quadratic (measured 10.6 s on an 80 KB joined record, against
+# 0.03 s on main). ``_label_value_spans`` extends the matched floor to the end
+# of the run from its cached run scan, so the withheld text is the same.
+_BARE_LABEL = r"(?<![A-Za-z0-9_])(?:secret|token)"
+_BARE_LABEL_EXPLICIT_PATTERN = re.compile(
+    _BARE_LABEL + r"\s*(?:is[^\S\r\n]*[:=]|[:=])\s*(?P<value>[A-Za-z0-9_\-\./+=]{8})",
+    re.IGNORECASE,
+)
+_BARE_LABEL_IS_PATTERN = re.compile(
+    _BARE_LABEL + r"\s+is\s+(?P<value>[A-Za-z0-9_\-\./+=]{16})",
+    re.IGNORECASE,
+)
 _LABEL_VALUE_RULES = (
     (_TOKEN_FLOOR_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+]*")),
     (_PASSWORD_FLOOR_PATTERN, re.compile(r"[^\s,;]*")),
 )
+_BARE_LABEL_VALUE_RULES = (
+    (_BARE_LABEL_EXPLICIT_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
+    (_BARE_LABEL_IS_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
+)
+_ALL_LABEL_VALUE_RULES = _LABEL_VALUE_RULES + _BARE_LABEL_VALUE_RULES
+# Every bare arm needs one of these two words, so one cheap scan decides
+# whether the two sweeps can match at all. Without it the sweeps ran on every
+# text, including the large transcripts the exit capture filter scrubs on a
+# ten-second budget, where they are pure overhead: measured 8% of ``scrub`` on
+# a text that carries neither word.
+_BARE_LABEL_HINT = re.compile(r"secret|token", re.IGNORECASE)
 
 
 def _label_value_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    for pattern, run in _LABEL_VALUE_RULES:
+    if _BARE_LABEL_HINT.search(text) is not None:
+        rules = _ALL_LABEL_VALUE_RULES
+    else:
+        rules = _LABEL_VALUE_RULES
+    for pattern, run in rules:
         pos, run_start, run_end = 0, -1, -1
         while (m := pattern.search(text, pos)) is not None:
-            pos = m.start() + 1
             start, end = m.span("value")
+            # Resume at the VALUE, not one character after the label. A label
+            # starting inside this value is still seen, while the label and its
+            # separator are scanned once. Restarting at ``m.start() + 1``
+            # re-scanned them at every candidate, so a record of labels sharing
+            # one run was walked again from each start (the overlap Devin
+            # reported on #5417). The exact floor made that walk linear; this
+            # removes the wasted rescan as well.
+            pos = start
             if "quoted" in pattern.groupindex and m.group("quoted") is not None:
                 spans.append((start, end))
                 continue
@@ -607,6 +656,12 @@ def credential_label_kind(label: str) -> str | None:
     match = re.search(_ENV_LABEL + r"\s*\Z", label)
     if match and _SECRET_KEY_HINT.search(match.group("key")):
         return "env"
+    # A bare "secret" or "token" member (issue #5395). The plain-text quoted-key
+    # arm already treats both as credential labels and redacts their value
+    # whatever it holds; structured readers must agree, or a decoded JSON member
+    # named "secret" keeps a value the prose pass would have withheld.
+    if re.search(_BARE_LABEL + r"\s*\Z", label, re.IGNORECASE):
+        return "token"
     return None
 
 

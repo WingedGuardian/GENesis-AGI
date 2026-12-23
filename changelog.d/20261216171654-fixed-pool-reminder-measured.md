@@ -1,0 +1,1 @@
+- The Guardian's storage-pool warning no longer repeats every 6 hours while the pool reading is back under the warning line. The warning still holds its level until the reading falls 5 points below the line (so a pool sitting at the line pages once), but the periodic reminder now waits until the reading is over a line again. A rise or a recovery still pages.

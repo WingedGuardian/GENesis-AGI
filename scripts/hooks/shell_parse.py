@@ -1405,6 +1405,7 @@ _KNOWN_SIGILS = (
     # git_push_guard: merge a rebuild of a sent-back PR that lacks its rework
     # acknowledgement or `## Rework` section. Needs the owner's yes; logged.
     "rework-override",
+    "delivery-override",
     "discard-override",
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
     # conversation. Refused when no owner is present (dispatched or builder); logged.

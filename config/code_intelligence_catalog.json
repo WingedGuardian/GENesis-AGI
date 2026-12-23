@@ -1,0 +1,559 @@
+{
+  "version": 1,
+  "providers": {
+    "ripwire": {
+      "name": "Ripwire",
+      "version": "0.7.2",
+      "schema": {
+        "affected": ["files", "legend", "path", "paths"],
+        "analyze": ["legend", "path", "paths"],
+        "batch": ["legend", "path", "paths", "queries"],
+        "cochange": ["file", "limit", "offset", "path", "paths"],
+        "connect": ["legend", "path", "paths", "radius", "symbols"],
+        "doc_drift": ["kind", "legend", "limit", "offset", "path", "paths"],
+        "edit_check": ["legend", "limit", "new_body", "offset", "path", "paths", "symbol"],
+        "exemplar": ["kind", "legend", "path", "paths", "task"],
+        "explore": ["budget_tokens", "legend", "limit", "no_route", "offset", "partition", "path", "paths", "task"],
+        "fetch_body": ["end_line", "handle", "path", "paths", "start_line"],
+        "find_referencing_symbols": ["limit", "offset", "path", "paths", "symbol"],
+        "find_symbol": ["limit", "offset", "path", "paths", "symbol"],
+        "flags": ["kind", "legend", "limit", "offset", "path", "paths", "symbol"],
+        "for": ["budget_tokens", "limit", "no_route", "no_verb_route", "offset", "path", "paths", "rows", "sections", "task"],
+        "from_trace": ["budget_tokens", "legend", "path", "paths", "trace"],
+        "grep": ["in", "limit", "offset", "path", "paths", "pattern"],
+        "impact": ["legend", "limit", "offset", "path", "paths", "symbol"],
+        "insert_after_symbol": ["file", "path", "paths", "post_check", "symbol", "text"],
+        "insert_before_symbol": ["file", "path", "paths", "post_check", "symbol", "text"],
+        "lego": ["legend", "limit", "offset", "path", "paths", "type"],
+        "memory_recall": ["budget_tokens", "path", "paths", "task", "top_k"],
+        "mentions": ["limit", "offset", "path", "paths", "symbol"],
+        "owners": ["legend", "limit", "offset", "path", "paths", "symbol"],
+        "path_between": ["from", "legend", "path", "paths", "to"],
+        "quality_baseline": ["path", "paths"],
+        "quality_delta": ["path", "paths", "show_stale"],
+        "rank_by": ["legend", "path", "paths", "rank_by"],
+        "replace_symbol_body": ["file", "new_body", "path", "paths", "post_check", "symbol"],
+        "situational_awareness": ["diff", "files", "limit", "offset", "path", "paths"],
+        "slice": ["depth", "flow", "legend", "path", "paths", "symbol", "var"],
+        "stray_content": ["kind", "legend", "limit", "offset", "path", "paths"],
+        "uses": ["legend", "limit", "offset", "path", "paths", "symbol"],
+        "whereis": ["full_text", "kind", "legend", "limit", "listing", "offset", "path", "paths", "symbol"]
+      },
+      "surfaces": {
+        "ripwire/full": ["analyze", "rank_by", "find_symbol", "find_referencing_symbols", "grep", "cochange", "memory_recall", "situational_awareness", "mentions", "for", "lego", "owners", "replace_symbol_body", "insert_before_symbol", "insert_after_symbol", "fetch_body", "exemplar", "quality_delta", "quality_baseline", "impact", "uses", "affected", "path_between", "connect", "explore", "from_trace", "edit_check", "whereis", "stray_content", "flags", "doc_drift", "slice", "batch"],
+        "ripwire/no-edit": ["analyze", "rank_by", "find_symbol", "find_referencing_symbols", "grep", "cochange", "memory_recall", "situational_awareness", "mentions", "for", "lego", "owners", "fetch_body", "exemplar", "quality_delta", "quality_baseline", "impact", "uses", "affected", "path_between", "connect", "explore", "from_trace", "edit_check", "whereis", "stray_content", "flags", "doc_drift", "slice", "batch"],
+        "ripwire/codex-connected": ["analyze", "quality_delta", "flags", "doc_drift"],
+        "ripwire/archon": null
+      },
+      "notes": ["Native stdio capture against a scratch directory. The installed Claude registration requests the full profile. Confirm foreground and subagent exposure in each client.", "Choose the smallest relevant scope. Check memory-stop and unresolved-edge warnings. The no-edit profile includes quality_baseline. Review every child operation before using batch."],
+      "resources": ["`ripwire://legend-dict`", "`ripwire://legend-dict/full`"],
+      "cli": ["Use `ripwire <directory> --help` for forms or `--help=all` for the complete installed help.", "CLI-only families include architecture rules, lint, hotspots, clones, dead-code leads, test seams, branch reconciliation, profiles, cache administration and exports.", "`--abi`, `--ack-only`, `--adaptive`, `--affected`, `--agent`, `--allow-dirty`, `--allow-remote-edits`, `--and`, `--answer-grade`, `--arch`, `--around`, `--at`, `--auto-bodies`, `--batch`, `--biggest-first`, `--bodies`, `--cache`, `--callees`, `--callers`, `--clones`, `--cochange`, `--cochange-groups`, `--cochange-recur`, `--color-by`, `--comment-coherence`, `--communities`, `--community`, `--compress`, `--connect`, `--context-ratio`, `--dead-code`, `--deadline-ms`, `--def-sigs`, `--defs`, `--deps`, `--detail`, `--dmm`, `--doc-drift`, `--doctor`, `--dry-run`, `--dump-graph`, `--edit-check`, `--edit-payload`, `--edit-plan`, `--edit-target-file`, `--ensemble`, `--eval`, `--eval-mined`, `--eval-retrieval`, `--eval-skills`, `--eval-stray`, `--exclude`, `--exemplar`, `--exercises`, `--expand`, `--exploratory-stop`, `--export`, `--external-surface`, `--field-affinity`, `--flags`, `--flip`, `--for`, `--force`, `--format`, `--from-trace`, `--graph-query`, `--grep`, `--grep-context`, `--grep-in`, `--grep-scope`, `--handles`, `--handoff`, `--help-task`, `--hotspots`, `--html`, `--impact`, `--in`, `--include-bots`, `--index-out`, `--insert-after-symbol`, `--insert-before-symbol`, `--json`, `--layout`, `--legend`, `--legend-dict`, `--legend-have`, `--legend-seen`, `--lego`, `--limit`, `--lint`, `--lint-catalog`, `--lint-ignore`, `--lint-max-per-rule`, `--lint-rules`, `--lint-select`, `--listen`, `--lookup-stop`, `--lsp`, `--lsp-langmap`, `--map-diff`, `--match`, `--max-file-size`, `--max-memory`, `--max-tokens`, `--mcp`, `--mcp-legend`, `--mcp-token`, `--mcp-tools`, `--mentions`, `--merge-scout`, `--mermaid`, `--metrics`, `--naming-calibration`, `--naming-consistency`, `--naming-locals`, `--no-cache`, `--no-doc-mention`, `--no-ignore`, `--no-inventory`, `--no-mention-boost`, `--no-post-check`, `--no-redact`, `--no-route`, `--no-stable`, `--no-verb-route`, `--nonlocal-state`, `--not`, `--note-add`, `--notes`, `--order`, `--outline`, `--owners`, `--pack-signatures`, `--pack-task`, `--pack-top-n`, `--page-bytes`, `--partition`, `--path`, `--pattern`, `--pin-census`, `--plan`, `--plan-lanes`, `--plan-lint`, `--pr-context`, `--qsubject`, `--quality-ack`, `--quality-baseline`, `--quality-delta`, `--quality-kinds`, `--quality-off`, `--quality-panel`, `--query`, `--rank-by`, `--recall`, `--refetch`, `--replace-symbol-body`, `--report`, `--rows`, `--run-timeout`, `--run-trace`, `--safe-delete`, `--sarif`, `--scan-skill`, `--scan-skills`, `--scip`, `--scope`, `--seams`, `--sections`, `--show-stale`, `--signatures-only`, `--since`, `--situ`, `--skeleton`, `--skipped`, `--slice`, `--slice-depth`, `--slice-flow`, `--stray-content`, `--test-gate`, `--token-budget`, `--top-k`, `--tree`, `--uses`, `--verify`, `--whereis`, `--whereis-full-text`, `--whereis-listing`, `--with-graph`, `--with-history`, `--with-profile`, `--zoom`"],
+      "operations": {
+        "analyze": ["Map a directory with ranked symbols and edges", "Read or analysis"],
+        "rank_by": ["Rank symbols using the selected graph metric", "Read or analysis"],
+        "explore": ["Get a task-focused source map", "Read or analysis"],
+        "for": ["Retrieve code relevant to a task or exact symbol", "Read or analysis"],
+        "find_symbol": ["Find a definition and nearby call edges", "Read or analysis"],
+        "find_referencing_symbols": ["Find modeled callers of a definition", "Read or analysis"],
+        "fetch_body": ["Read a definition by its returned handle", "Read or analysis"],
+        "grep": ["Find text with the enclosing symbol", "Read or analysis"],
+        "cochange": ["Find files that change with a given file", "Read or analysis"],
+        "memory_recall": ["Find relevant documents within the selected directory", "Manual knowledge access"],
+        "situational_awareness": ["Summarize changed code, affected tests and related files", "Read or analysis"],
+        "mentions": ["Find documentation mentioning a symbol", "Read or analysis"],
+        "lego": ["Inspect an interface and its implementers", "Read or analysis"],
+        "owners": ["Estimate ownership from Git history", "Read or analysis"],
+        "exemplar": ["Find an existing implementation to reuse", "Read or analysis"],
+        "quality_delta": ["Inspect quality regressions against the chosen baseline", "Read or analysis"],
+        "quality_baseline": ["Pin the current quality baseline", "Writes a baseline"],
+        "impact": ["Find transitive impact in the scoped graph", "Read or analysis"],
+        "uses": ["Find call, read, write, import or inheritance usage", "Read or analysis"],
+        "affected": ["Find tests reaching specified source files or symbols", "Read or analysis"],
+        "path_between": ["Find a directed path between two symbols", "Read or analysis"],
+        "connect": ["Connect three or more symbols in one graph", "Read or analysis"],
+        "from_trace": ["Map an observed stack trace to code", "Read or analysis"],
+        "edit_check": ["Inspect the contract change and nearby callers", "Read or analysis"],
+        "whereis": ["Find branches containing a definition", "Read or analysis"],
+        "stray_content": ["Find branch changes absent from the reference line", "Read or analysis"],
+        "flags": ["Inspect conditionally activated code", "Read or analysis"],
+        "doc_drift": ["Find checkable documentation references that have drifted", "Read or analysis"],
+        "slice": ["Trace uses and definitions of a variable", "Read or analysis"],
+        "batch": ["Combine provider queries within an explicit scope", "Manual inspect every child operation"],
+        "replace_symbol_body": ["Replace a definition by source span", "Edits source"],
+        "insert_before_symbol": ["Insert text before a source span", "Edits source"],
+        "insert_after_symbol": ["Insert text after a source span", "Edits source"]
+      }
+    },
+    "serena": {
+      "name": "Serena",
+      "version": "2.1.0",
+      "schema": {
+        "delete_memory": ["memory_name"],
+        "edit_memory": ["allow_multiple_occurrences", "memory_name", "mode", "needle", "repl"],
+        "find_declaration": ["containing_symbol_name_path", "include_body", "include_info", "regex", "relative_path"],
+        "find_implementations": ["exclude_kinds", "include_info", "include_kinds", "max_answer_chars", "name_path", "relative_path"],
+        "find_referencing_symbols": ["exclude_kinds", "include_kinds", "max_answer_chars", "name_path", "relative_path"],
+        "find_symbol": ["depth", "exclude_kinds", "include_body", "include_info", "include_kinds", "max_answer_chars", "max_matches", "name_path_pattern", "relative_path", "substring_matching"],
+        "get_diagnostics_for_file": ["end_line", "max_answer_chars", "min_severity", "relative_path", "start_line"],
+        "get_symbols_overview": ["depth", "max_answer_chars", "relative_path"],
+        "initial_instructions": [],
+        "insert_after_symbol": ["body", "name_path", "relative_path"],
+        "insert_before_symbol": ["body", "name_path", "relative_path"],
+        "list_memories": ["topic"],
+        "onboarding": [],
+        "read_memory": ["memory_name"],
+        "rename_memory": ["new_name", "old_name"],
+        "rename_symbol": ["name_path", "new_name", "relative_path"],
+        "replace_content": ["allow_multiple_occurrences", "mode", "needle", "relative_path", "repl"],
+        "replace_in_files": ["dry_run", "expected_count", "max_answer_chars", "mode", "needle", "occurrence_ids", "paths_exclude_glob", "paths_include_glob", "relative_path", "repl"],
+        "replace_symbol_body": ["body", "name_path", "relative_path"],
+        "safe_delete_symbol": ["name_path_pattern", "relative_path"],
+        "search_for_pattern": ["context_lines_after", "context_lines_before", "max_answer_chars", "multiline", "paths_exclude_glob", "paths_include_glob", "relative_path", "restrict_search_to_code_files", "skip_ignored_files", "substring_pattern"],
+        "write_memory": ["content", "max_chars", "memory_name"]
+      },
+      "surfaces": {
+        "serena/claude-code": ["replace_content", "replace_in_files", "replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "get_symbols_overview", "find_symbol", "find_referencing_symbols", "find_implementations", "find_declaration", "get_diagnostics_for_file", "rename_symbol", "safe_delete_symbol", "write_memory", "read_memory", "list_memories", "delete_memory", "rename_memory", "edit_memory", "onboarding", "initial_instructions"],
+        "serena/codex": ["replace_in_files", "replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "search_for_pattern", "get_symbols_overview", "find_symbol", "find_referencing_symbols", "find_implementations", "find_declaration", "get_diagnostics_for_file", "rename_symbol", "safe_delete_symbol", "write_memory", "read_memory", "list_memories", "delete_memory", "rename_memory", "edit_memory", "onboarding", "initial_instructions"],
+        "serena/codex-connected": ["replace_in_files", "replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "search_for_pattern", "get_symbols_overview", "find_symbol", "find_referencing_symbols", "find_implementations", "find_declaration", "get_diagnostics_for_file", "rename_symbol", "safe_delete_symbol", "write_memory", "read_memory", "list_memories", "delete_memory", "rename_memory", "edit_memory", "onboarding", "initial_instructions"],
+        "serena/native-worktree": null,
+        "serena/archon": null
+      },
+      "notes": ["Captured using tools/list on both fixed-main HTTP contexts. Only Claude advertises replace_content and only Codex advertises search_for_pattern in these contexts.", "Genesis uses Serena for Python. Require the correct physical checkout. Source positions are zero-based. References may include non-call uses, and tests with dynamic loaders can require local search."],
+      "resources": [],
+      "cli": ["Use `.claude/mcp/run-serena --context claude-code` for the managed entry point. `serena --help` lists project and operator commands. The qualified shared profiles exclude project and mode switching and the REPL.", "Operator groups include config, context, mode, memories, project, prompts, setup, init, tools, download-ls-dependencies, print-system-prompt, dashboard-viewer, start-mcp-server and start-project-server. Each group has its own help. The installed serena-hooks groups are activate, auto-approve, cleanup, plan-context, plan-guard, remind and reset. auto-approve changes a permission decision and is an operator configuration choice."],
+      "operations": {
+        "get_symbols_overview": ["List symbols in a Python file", "Read or analysis"],
+        "find_symbol": ["Find a qualified definition and optionally read its body", "Read or analysis"],
+        "find_declaration": ["Resolve a declaration from its source usage", "Read or analysis"],
+        "find_referencing_symbols": ["Find Python references to a definition", "Read or analysis"],
+        "find_implementations": ["Find implementations or overrides when the language server supports textDocument/implementation", "Read or analysis"],
+        "get_diagnostics_for_file": ["Read language-server diagnostics", "Read or analysis"],
+        "search_for_pattern": ["Search project text with a pattern", "Read or analysis"],
+        "replace_content": ["Replace text within a file", "Edits source"],
+        "replace_in_files": ["Replace matching text across files", "Edits source"],
+        "replace_symbol_body": ["Replace a symbol definition", "Edits source"],
+        "insert_before_symbol": ["Insert text before a definition", "Edits source"],
+        "insert_after_symbol": ["Insert text after a definition", "Edits source"],
+        "rename_symbol": ["Rename a symbol and its resolved references", "Edits source"],
+        "safe_delete_symbol": ["Delete a symbol after checking references", "Edits source"],
+        "list_memories": ["List project memories", "Project memory access"],
+        "read_memory": ["Read a project memory", "Project memory access"],
+        "write_memory": ["Write a project memory", "Writes project state"],
+        "edit_memory": ["Edit a project memory", "Writes project state"],
+        "rename_memory": ["Rename a project memory", "Writes project state"],
+        "delete_memory": ["Delete a project memory", "Writes project state"],
+        "onboarding": ["Set up project knowledge", "Writes project state"],
+        "initial_instructions": ["Read the Serena instructions for the session", "Read or analysis"]
+      }
+    },
+    "codebase-memory-mcp": {
+      "name": "Codebase Memory",
+      "version": "0.12.1",
+      "schema": {
+        "check_index_coverage": ["diagnostics", "format", "path_limit", "path_offset", "paths", "project", "scope_limit", "scope_offset", "scopes"],
+        "compare_graphs": ["base_project", "limit", "scan_limit", "target_project"],
+        "detect_changes": ["base_branch", "changed_cursor", "changed_limit", "changed_offset", "config_path", "depth", "direction", "edge_types", "fixpoint", "format", "impact_cursor", "impact_offset", "limit", "max_output_tokens", "module_cursor", "module_limit", "module_offset", "project", "scope", "seed_cursor", "seed_filter", "seed_limit", "seed_offset", "seeds", "since", "via"],
+        "get_architecture": ["aspects", "entry_node_id", "expected_generation", "format", "include_behavior_evidence", "path", "project", "target_node_id"],
+        "get_code_snippet": ["format", "include_neighbors", "max_lines", "max_output_tokens", "member_limit", "member_offset", "project", "qualified_name", "source_mode", "start_line"],
+        "get_file_outline": ["file_path", "format", "labels", "limit", "offset", "project"],
+        "get_graph_schema": ["diagnostics", "format", "limit", "offset", "project"],
+        "index_status": ["diagnostics", "format", "project", "verbose"],
+        "list_projects": ["detail", "format", "include_details", "limit", "metadata_only", "offset"],
+        "query_graph": ["cursor", "format", "graph", "max_output_tokens", "max_rows", "offset", "project", "query"],
+        "search_code": ["context", "debug", "directory_limit", "directory_offset", "file_pattern", "format", "limit", "match_limit", "max_output_tokens", "mode", "path_filter", "pattern", "project", "raw_content_offset", "raw_limit", "raw_offset", "regex", "result_limit", "result_offset", "source_max_lines"],
+        "search_graph": ["detail", "exclude_entry_points", "fields", "file_pattern", "format", "include_connected", "kind", "label", "limit", "max_degree", "max_output_tokens", "min_degree", "name_pattern", "namespace", "offset", "project", "qn_pattern", "query", "relationship", "semantic_limit", "semantic_offset", "semantic_query"],
+        "trace_path": ["cursor", "depth", "direction", "edge_types", "format", "function_name", "include_evidence", "include_tests", "limit", "max_output_tokens", "mode", "parameter_name", "project", "risk_labels"]
+      },
+      "surfaces": {
+        "codebase-memory-mcp/analysis": ["search_graph", "query_graph", "trace_path", "get_code_snippet", "get_file_outline", "get_graph_schema", "compare_graphs", "get_architecture", "search_code", "list_projects", "index_status", "check_index_coverage", "detect_changes"],
+        "codebase-memory-mcp/codex-connected": [],
+        "codebase-memory-mcp/archon": null
+      },
+      "notes": ["Managed analysis capture from the provider qualification run. The local Codex registration is disabled. Claude has the managed launcher registered and must establish connection.", "Qualify ambiguous names. Check coverage, revision, direction, edge types and pagination. Index and administration commands have separate operator procedures."],
+      "resources": [],
+      "cli": [
+        "The Genesis wrapper exposes available and status for inspection, configure and enable/disable for provisioning, launch/client/serve/ready for managed entry, and remove/uninstall/verify-uninstall-locks for operator recovery.",
+        "`.claude/mcp/run-codebase-memory` enters the bounded analysis profile. See [Codebase Memory management](codebase-managed.md) for status, operator commands and indexing."
+      ],
+      "operations": {
+        "search_graph": ["Find qualified nodes by name, kind or degree", "Read or analysis"],
+        "query_graph": ["Query explicit graph relationships", "Manual graph query"],
+        "trace_path": ["Trace bounded incoming or outgoing dependency edges", "Read or analysis"],
+        "detect_changes": ["Map changed symbols and their graph impact", "Read or analysis"],
+        "compare_graphs": ["Compare two indexed project graphs", "Read or analysis"],
+        "get_code_snippet": ["Read source associated with a qualified graph node", "Read or analysis"],
+        "get_file_outline": ["List indexed definitions in a file", "Read or analysis"],
+        "get_graph_schema": ["Inspect node and edge types", "Read or analysis"],
+        "get_architecture": ["Inspect architecture or narrow to a package or path", "Read or analysis"],
+        "search_code": ["Search project source and return scoped context", "Read or analysis"],
+        "list_projects": ["List available projects", "Read or analysis"],
+        "index_status": ["Inspect index state and diagnostics", "Read or analysis"],
+        "check_index_coverage": ["Check whether paths or scopes were indexed", "Read or analysis"]
+      }
+    },
+    "gitnexus": {
+      "name": "GitNexus",
+      "version": "1.6.12",
+      "schema": {
+        "api_impact": ["branch", "file", "method", "repo", "route"],
+        "check": ["branch", "cycles", "repo"],
+        "context": ["branch", "file", "file_path", "include_content", "kind", "maxTokens", "name", "repo", "service", "uid"],
+        "cypher": ["branch", "params", "repo", "statement"],
+        "detect_changes": ["base_ref", "branch", "repo", "scope", "worktree"],
+        "explain": ["branch", "limit", "repo", "target"],
+        "group_list": ["name"],
+        "group_sync": ["exactOnly", "name"],
+        "impact": ["branch", "crossDepth", "depth", "direction", "file_path", "includeTests", "kind", "limit", "line", "maxDepth", "maxTokens", "minConfidence", "mode", "name", "offset", "relationTypes", "repo", "service", "subgroup", "summaryOnly", "symbol", "target", "target_uid", "timeout", "timeoutMs"],
+        "list_repos": ["limit", "offset"],
+        "pdg_query": ["branch", "limit", "mode", "repo", "target", "variable"],
+        "query": ["branch", "goal", "include_content", "limit", "maxTokens", "max_symbols", "repo", "search_query", "service", "task_context"],
+        "rename": ["branch", "dry_run", "file_path", "new_name", "repo", "symbol_name", "symbol_uid"],
+        "route_map": ["branch", "repo", "route"],
+        "shape_check": ["branch", "repo", "route"],
+        "tool_map": ["branch", "repo", "tool"],
+        "trace": ["branch", "crossDepth", "depth", "file", "from", "from_file", "from_uid", "includeTests", "limit", "maxDepth", "pdg", "repo", "to", "to_file", "to_uid"]
+      },
+      "surfaces": {
+        "gitnexus/installed": ["list_repos", "query", "cypher", "context", "detect_changes", "check", "rename", "impact", "explain", "pdg_query", "route_map", "tool_map", "shape_check", "api_impact", "group_list", "group_sync", "trace"],
+        "gitnexus/codex-connected": ["list_repos", "query", "cypher", "context", "detect_changes", "check", "impact", "explain", "pdg_query", "route_map", "tool_map", "shape_check", "api_impact", "group_list", "trace"],
+        "gitnexus/claude-effective": null,
+        "gitnexus/archon": null
+      },
+      "notes": ["Schema exported by the installed MCP module. Codex exposes 15 operations. Graph reads can have incidental cache or recovery effects.", "Verify the indexed revision and relevant local changes. Treat lower-bound or partial edges accordingly. Dependence queries need an index built with the corresponding data."],
+      "resources": [
+        "`gitnexus://repos`",
+        "`gitnexus://setup`",
+        "`gitnexus://repo/{name}/context`",
+        "`gitnexus://repo/{name}/clusters`",
+        "`gitnexus://repo/{name}/processes`",
+        "`gitnexus://repo/{name}/schema`",
+        "`gitnexus://repo/{name}/cluster/{clusterName}`",
+        "`gitnexus://repo/{name}/process/{processName}`",
+        "`gitnexus://group/{name}/contracts`",
+        "`gitnexus://group/{name}/status`"
+      ],
+      "cli": [
+        "Graph CLI commands include list, status, doctor, query, context, impact, trace, cypher, detect-changes and check. Additional operational commands include setup, uninstall, auto-sync, watch, analyze, index, serve, mcp, update, embeddings, install, sync, clean, remove, wiki, augment, group, eval-server and help. The hidden __update-check is an internal helper. Publish is an explicit external action.",
+        "Use `.claude/mcp/run-gitnexus --help` for commands and `.claude/mcp/run-gitnexus status` to check the installed index. Request refreshes only through the managed queue. See [Codex GitNexus](codex-gitnexus.md)."
+      ],
+      "operations": {
+        "list_repos": ["List known repositories and indexed revisions", "Read or analysis"],
+        "query": ["Find conceptually related execution flows", "Read or analysis"],
+        "context": ["Inspect incoming and outgoing edges for a symbol", "Read or analysis"],
+        "cypher": ["Run a direct graph query", "Manual graph query"],
+        "detect_changes": ["Map a Git diff to impacted symbols and execution flows", "Read or analysis"],
+        "check": ["Run structural checks against the graph", "Read or analysis"],
+        "rename": ["Rename across indexed source files", "Edits source"],
+        "impact": ["Find the transitive impact of changing a symbol", "Read or analysis"],
+        "explain": ["Inspect persisted analysis findings", "Requires appropriate analysis data"],
+        "pdg_query": ["Inspect persisted program dependence data", "Requires appropriate analysis data"],
+        "route_map": ["Find routes, handlers and consumers", "Read or analysis"],
+        "tool_map": ["Find tool definitions and handlers", "Read or analysis"],
+        "shape_check": ["Compare route response shapes to consumer property access", "Read or analysis"],
+        "api_impact": ["Find consumers of an API route", "Read or analysis"],
+        "group_list": ["List configured repository groups", "Read or analysis"],
+        "group_sync": ["Update group metadata", "Writes group state"],
+        "trace": ["Find a directed path between two symbols", "Read or analysis"]
+      }
+    }
+  },
+  "routes": [
+    {
+      "id": "orient",
+      "question": "Where should I start in this subsystem?",
+      "provider": "ripwire",
+      "operation": "explore",
+      "args": {
+        "path": "src/genesis/cc",
+        "task": "Map message dispatch and its entry points"
+      },
+      "verify": "Use the smallest useful directory. Verify the entry points in source.",
+      "fallback": "Use the Genesis subsystem map and local source."
+    },
+    {
+      "id": "reuse",
+      "question": "Which implementation fits a new handler?",
+      "provider": "ripwire",
+      "operation": "exemplar",
+      "args": {
+        "path": "src/genesis/cc",
+        "task": "Find a message handler to reuse"
+      },
+      "verify": "Compare contracts and existing tests.",
+      "fallback": "Search local definitions and tests."
+    },
+    {
+      "id": "definition",
+      "question": "Where is this Python symbol defined?",
+      "provider": "serena",
+      "operation": "find_symbol",
+      "args": {
+        "relative_path": "scripts/codebase_managed.py",
+        "name_path_pattern": "ready",
+        "include_body": false
+      },
+      "verify": "Verify the project attachment. Use include_body when needed.",
+      "fallback": "Use local definition search and Read."
+    },
+    {
+      "id": "outline",
+      "question": "What does this Python file define?",
+      "provider": "serena",
+      "operation": "get_symbols_overview",
+      "args": {
+        "relative_path": "scripts/codebase_managed.py",
+        "depth": 1
+      },
+      "verify": "Read the relevant definitions.",
+      "fallback": "Search the file for class and function declarations."
+    },
+    {
+      "id": "references",
+      "question": "Who calls this Python function?",
+      "provider": "serena",
+      "operation": "find_referencing_symbols",
+      "args": {
+        "relative_path": "scripts/codebase_managed.py",
+        "name_path": "ready"
+      },
+      "verify": "Distinguish calls, bindings, aliases and tests. Follow indirect invocations in local source.",
+      "fallback": "Trace inbound CBM edges for a verified snapshot and check the source."
+    },
+    {
+      "id": "implementation",
+      "question": "Where is this Python interface implemented?",
+      "provider": "serena",
+      "operation": "find_referencing_symbols",
+      "args": {
+        "relative_path": "src/example/interfaces.py",
+        "name_path": "Reader"
+      },
+      "verify": "Use the interface class and its definition file. Inspect references for explicit subclasses and confirm overrides in source. The tested Python server rejected textDocument/implementation even though Serena advertised find_implementations.",
+      "fallback": "Search for the method and registrations locally. Structural implementations can omit the interface name."
+    },
+    {
+      "id": "diagnostics",
+      "question": "What diagnostics exist for this Python file?",
+      "provider": "serena",
+      "operation": "get_diagnostics_for_file",
+      "args": {
+        "relative_path": "scripts/codebase_managed.py"
+      },
+      "verify": "Check the diagnostic source and severity.",
+      "fallback": "Run the repository’s type checker and lint checks."
+    },
+    {
+      "id": "dependencies",
+      "question": "What does this symbol call?",
+      "provider": "codebase-memory-mcp",
+      "operation": "trace_path",
+      "args": {
+        "project": "PROJECT",
+        "function_name": "launch",
+        "direction": "outbound",
+        "depth": 2,
+        "include_tests": true
+      },
+      "verify": "Substitute the project from list_projects. Qualify ambiguous names with search_graph and verify coverage.",
+      "fallback": "Use scoped Ripwire or inspect local callers and callees."
+    },
+    {
+      "id": "name",
+      "question": "Which non-Python symbols match this pattern?",
+      "provider": "codebase-memory-mcp",
+      "operation": "search_graph",
+      "args": {
+        "project": "PROJECT",
+        "name_pattern": "Handler",
+        "limit": 20
+      },
+      "verify": "Confirm the index covers the language and relevant files. Follow pagination.",
+      "fallback": "Use scoped Ripwire or local source search."
+    },
+    {
+      "id": "architecture",
+      "question": "What services or packages appear in the graph?",
+      "provider": "codebase-memory-mcp",
+      "operation": "get_architecture",
+      "args": {
+        "project": "PROJECT"
+      },
+      "verify": "Verify the index before relying on its edges. Consult the subsystem map for policy.",
+      "fallback": "Use Genesis codebase_navigate and the subsystem map."
+    },
+    {
+      "id": "path",
+      "question": "Does one symbol reach another?",
+      "provider": "ripwire",
+      "operation": "path_between",
+      "args": {
+        "path": "src/genesis/cc",
+        "from": "dispatch",
+        "to": "send_message"
+      },
+      "verify": "Substitute qualified names and scope that contains both endpoints. Verify each load-bearing edge.",
+      "fallback": "Use GitNexus trace on a qualified snapshot or inspect local intermediate calls."
+    },
+    {
+      "id": "usage",
+      "question": "Who imports, reads or writes this symbol?",
+      "provider": "ripwire",
+      "operation": "uses",
+      "args": {
+        "path": "scripts",
+        "symbol": "ready"
+      },
+      "verify": "Check the resolved receiver, use type and completeness.",
+      "fallback": "Use Serena references for Python and follow aliases locally."
+    },
+    {
+      "id": "impact",
+      "question": "What breaks if this symbol changes?",
+      "provider": "gitnexus",
+      "operation": "impact",
+      "args": {
+        "repo": "REPOSITORY",
+        "target": "ready",
+        "file_path": "scripts/codebase_managed.py",
+        "direction": "upstream",
+        "maxDepth": 2
+      },
+      "verify": "Substitute the repository name from list_repos. Check the indexed revision and local changes. Review the bound and warnings.",
+      "fallback": "Use scoped Ripwire impact and verify directly against source."
+    },
+    {
+      "id": "execution",
+      "question": "How does this feature run end to end?",
+      "provider": "gitnexus",
+      "operation": "query",
+      "args": {
+        "repo": "REPOSITORY",
+        "search_query": "message dispatch",
+        "limit": 3
+      },
+      "verify": "Check index revision and inspect the relevant flow through context and source.",
+      "fallback": "Use a CBM trace from a known entry point."
+    },
+    {
+      "id": "api",
+      "question": "Who depends on this endpoint?",
+      "provider": "gitnexus",
+      "operation": "api_impact",
+      "args": {
+        "repo": "REPOSITORY",
+        "route": "/api/example",
+        "method": "GET"
+      },
+      "verify": "Verify handler, consumers and contract tests.",
+      "fallback": "Search for the route and handler locally."
+    },
+    {
+      "id": "tool",
+      "question": "Where is an MCP tool defined and handled?",
+      "provider": "gitnexus",
+      "operation": "tool_map",
+      "args": {
+        "repo": "REPOSITORY",
+        "tool": "codebase_navigate"
+      },
+      "verify": "Compare with the effective client tool menu and registration.",
+      "fallback": "Use the Genesis capability catalog and local source."
+    },
+    {
+      "id": "diff",
+      "question": "Which execution flows does this diff affect?",
+      "provider": "gitnexus",
+      "operation": "detect_changes",
+      "args": {
+        "repo": "REPOSITORY",
+        "scope": "compare",
+        "base_ref": "main"
+      },
+      "verify": "Use the actual base. Check worktree identity and whether local changes are covered.",
+      "fallback": "Use Git diff and scoped Ripwire impact."
+    },
+    {
+      "id": "tests",
+      "question": "Which regression tests should I run?",
+      "provider": "ripwire",
+      "operation": "situational_awareness",
+      "args": {
+        "path": ".",
+        "files": "scripts/codebase_managed.py"
+      },
+      "verify": "Pass multiple paths as a comma-separated string. Supply the actual diff or changed-file list. Verify dynamic fixture loading and test coverage.",
+      "fallback": "Use local test discovery and required verification commands."
+    },
+    {
+      "id": "affected",
+      "question": "Which tests reach this source file?",
+      "provider": "ripwire",
+      "operation": "affected",
+      "args": {
+        "path": ".",
+        "files": "scripts/codebase_managed.py"
+      },
+      "verify": "Pass multiple paths as a comma-separated string. Check the test paths and runner. Review omissions from dynamic loading.",
+      "fallback": "Search local tests and run a focused selection."
+    },
+    {
+      "id": "trace",
+      "question": "Where should I start with this stack trace?",
+      "provider": "ripwire",
+      "operation": "from_trace",
+      "args": {
+        "path": ".",
+        "trace": "  File \"scripts/example.py\", line 10, in run"
+      },
+      "verify": "Supply actual relevant frames from the matching revision and confirm the triggering input.",
+      "fallback": "Read the indicated frames and reproduce the symptom."
+    },
+    {
+      "id": "quality",
+      "question": "What regressed in the working tree?",
+      "provider": "ripwire",
+      "operation": "quality_delta",
+      "args": {
+        "path": "."
+      },
+      "verify": "Check baseline freshness and confirm findings against the diff.",
+      "fallback": "Use lint, tests and code review."
+    },
+    {
+      "id": "flags",
+      "question": "Why does this feature appear inactive?",
+      "provider": "ripwire",
+      "operation": "flags",
+      "args": {
+        "path": "src/genesis/cc"
+      },
+      "verify": "Compare with current configuration and runtime state.",
+      "fallback": "Inspect effective config and read-only diagnostics."
+    },
+    {
+      "id": "docs",
+      "question": "What documentation mentions this symbol?",
+      "provider": "ripwire",
+      "operation": "mentions",
+      "args": {
+        "path": ".",
+        "symbol": "codebase_navigate"
+      },
+      "verify": "Verify the cited passage against current code.",
+      "fallback": "Use local text search."
+    },
+    {
+      "id": "branch",
+      "question": "Which branch contains this definition?",
+      "provider": "ripwire",
+      "operation": "whereis",
+      "args": {
+        "path": ".",
+        "symbol": "ready"
+      },
+      "verify": "Confirm the ref and identity with Git.",
+      "fallback": "Inspect candidate refs using Git and local source."
+    }
+  ],
+  "local_alternatives": ["Use Read, Grep, Glob or `rg` for known paths, literals, configuration, aliases and dynamic loading.", "Use Git for actual diffs, revisions and history. Use the subsystem map for ownership, design and operational constraints.", "Use Genesis `codebase_navigate` for progressive package discovery. Run the actual tests, linters or profilers to verify tool leads.", "Use Token Optimizer to assess context cost and redundant delivery."]
+}

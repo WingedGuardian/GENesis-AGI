@@ -206,8 +206,9 @@ rather than crash or stall. Six degradation levels, ordered by severity. Levels
 can coexist independently with Levels 0-3.
 
 > For the full operational design (notifications, queuing, self-troubleshooting,
-> infrastructure baseline detection), see
-> `docs/plans/2026-03-03-model-routing-operations-design.md`.
+> infrastructure baseline detection), see `docs/architecture/genesis-v3-resilience-architecture.md`
+> and `docs/architecture/routing-deep-dive.md` (the standalone
+> `2026-03-03-model-routing-operations-design.md` plan was removed in #499).
 
 **Level 0: Normal operation**
 All providers available. Full cognitive layer active.

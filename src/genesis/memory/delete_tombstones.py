@@ -76,6 +76,11 @@ async def record_completed_delete(db: aiosqlite.Connection, *, memory_id: str, r
     await _record_tombstone(db, memory_id, reason, completed=True, commit=False)
 
 
+async def record_delete_intent(db: aiosqlite.Connection, *, memory_id: str, reason: str) -> None:
+    """Make an unreferenced predecessor ineligible for dedup in the caller's commit."""
+    await _record_tombstone(db, memory_id, reason, commit=False)
+
+
 async def enqueue_tombstone(db: aiosqlite.Connection, *, memory_id: str, reason: str) -> bool:
     """Record a delete intent for *memory_id*.
 

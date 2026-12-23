@@ -954,7 +954,9 @@ it** (owner ruling, 2026-10-19):
     a critical-lane path; then the merge question says "self-attested". A DRIFT
     that adds a mechanism, or `intended=not-stated|unsupported`, is named in the
     merge question and needs the owner's per-PR yes (see the owner's-call
-    list). The gate does not enforce this yet: it is a rule you keep;
+    list). The delivery gate blocks unusable delivery reads and
+    `intended=not-stated|unsupported`. The separate owner decision for DRIFT
+    that adds a mechanism is a rule the session applies;
   - its shape is in order: from 500 to 1,000 counted lines the body carries a
     `Shape:` line, and the PR does not itself carry `needs-rework` or
     `needs-architecture-session` (the merge gate checks neither);
@@ -1027,6 +1029,8 @@ it** (owner ruling, 2026-10-19):
   at the exact head stands in for Codex (see the Pre-Merge Gate bullet);
   `# rework-override` (rework override): merge a rebuild whose rework contract
   is unmet;
+  `# delivery-override` (delivery-read waiver): merge with no settled delivery
+  read (none, a stale one, or a proposal the owner accepts);
   `# floor-accept=<id>[,<id>]` (floor-finding acceptance): accept named floor
   findings;
 - `# depth-ack review-override` on a CONFLICTED merge of main into a PR branch:
@@ -1070,8 +1074,9 @@ owner present (a dispatched session that is not an owner-attended conversation,
 or a builder the slot door launched detached) it refuses every merge sigil that
 records the owner's yes: `# ci-override`, `# stale-review-override`,
 `# review-override`, `# scheduled-review-override`, `# substitute-review`,
-`# cli-review`, `# rework-override` and `# floor-accept`. Commit-time sigils (`# review-override`,
-`# depth-ack` and `# other-repo-main` on a commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
+`# cli-review`, `# rework-override`, `# delivery-override` and `# floor-accept`.
+Commit-time sigils (`# review-override`, `# depth-ack` and `# other-repo-main` on a
+commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
 this text alone, and so is a session an orchestrator launched with no marker.
 This
 is the most important property this session type has, and the one most worth
@@ -1983,25 +1988,31 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   accepting a "fixed" claim on that push: the code does not show one. It steps
   back over a merge only when the merge touches none of the PR's files, and it
   prints nothing when anything it needs is unreadable.
-  The advisory `delivery` row after it reads the owner's delivery marker through
-  `scripts/delivery_marker.py`'s own parser and selection. It is `ok` only for a
-  DELIVERS read at head, or carried to head when the PR's own change is provably
-  unchanged, made by another reader (or by the builder on a prose-only PR, marked
-  `self-attested`), with nothing since that may void it. Otherwise it is
-  `advisory —` and names why: no read recorded, another verdict (with its `Asked:`
+  The `delivery` row after it BLOCKS (#5029; the merge arm runs the same check)
+  and reads the owner's delivery marker through `scripts/delivery_marker.py`'s own
+  parser and selection. It is `ok` only for a DELIVERS read at head, or carried to
+  head, made by another reader (or by the builder on a prose-only PR, marked
+  `self-attested`), with nothing since that may void it. A read carries when the
+  PR's own patch over the merge base with its base branch is identical at the read's
+  head and now, hunk headers aside (the comparison step 1a sub-step 5 runs by hand),
+  and never on a PR that touches the enforcement-hook surface. Otherwise it is
+  `BLOCK —` and names why: no read recorded, another verdict (with its `Asked:`
   line), a carry the PR's diff cannot confirm, the builder's own read, a changed or
   underivable basis, or a later owner block that does not parse. It also names what
-  changed after the read: a base retarget, or on an issue basis the issue edited,
-  retitled, closed or reopened, or a comment added or edited, judged against the
-  read's head commit time; on a claim basis the PR body or title edited after the
-  marker was last posted or edited (bots rewrite PR bodies after most pushes, so
-  re-recording the read is what clears it; post the composed marker promptly, since
-  an edit between `compose` and the post goes unseen). It names, without demoting, a
+  changed after the read: a base retarget; on an issue basis the issue edited,
+  retitled, closed or reopened, or a comment added or edited; on a claim basis the
+  PR title edited, or the PR body edited by a person (a bot's rewrite of the body
+  does not count). All of these are judged against when the read was POSTED, so a
+  fresh read clears them and editing an old marker does not; post the composed
+  marker promptly, since an edit between `compose` and the post goes unseen. A
+  basis issue that does not exist, or a pointer line naming a pull request, is
+  named with its exit: fix the PR's pointer line. It names, without demoting, a
   weak basis (a ledger row, a follow-up or the PR's own claim), a source it cannot
   check (a spec, plan, ledger row or follow-up), and issue comments past the newest
-  100. A failed or cut-short read is named (`... could not check`) and keeps the row
-  advisory; only an unreadable comment list makes the whole row `could not check`.
-  It never moves the verdict.
+  100. A failed or cut-short read is named (`... could not check`) and blocks; when
+  GitHub's rate limit refused a read, the row says when the GraphQL budget resets.
+  The remedy is the read itself (step 1a); merging without one is the owner's
+  `# delivery-override`.
 
 - **GATE-FIX LANE** (hook-surface PRs): `.claude/skills/genesis-development/references/gate-fix-lane.md`.
 
@@ -2285,6 +2296,50 @@ proposed for closing because none could be rebased. A per-guarantee check found
 all eight still delivering something main lacks, and the base PR's own closing
 comment said the stack "need[s] re-specifying"; all eight were sent back.
 
+**An outside contributor's PR** (owner rulings, 2026-12-21). Judge it by how
+well it solves its issue, one PR at a time, never by a rule applied to a batch.
+On work that is still wanted, flawed code is a send-back with a rework spec,
+whatever the round, never a close. Each PR comes out one of three ways:
+1. **It solves the issue the way the maintainers want.** Keep it in review and
+   drive it to merge, even when the issue is labelled `maintainers-only`: that
+   label stops new takers, it is not a verdict on a PR already open.
+2. **It waits on a decision only the owner can make** (an open design choice,
+   whether its approach is wanted). Ask the owner, with the options and what
+   each costs; leave the PR open meanwhile.
+3. **The owner does not want its approach and the work will be built
+   in-house.** Close it only on the owner's own decision: given in the
+   conversation, or in an owner comment no session wrote (every session posts
+   as the owner's account, so no session's comment is that decision; when you
+   cannot tell who wrote one, ask the owner, which is case 2). Quote the
+   decision and its reason in the closing comment. Without it, the PR is case 2.
+   This is an owner-ruled exception to the rule above that a PR closes only
+   when its problem is dead: the owner keeping the work in-house is that
+   decision for this PR.
+
+Three things are never a reason to close an outside PR:
+- **First-timer status.** A `first-timers-only` issue taken by someone who has
+  contributed before: review the PR on its merits and merge it if it holds up,
+  and tell them that later `first-timers-only` issues are for newcomers.
+- **A label alone.** `maintainers-only` from a default or a bulk relabel records
+  no decision about the PR.
+- **A check only a live install can run.** When what remains is acceptance on a
+  running Genesis that the contributor does not have, that run is maintainer
+  work. A contributor's fork code never runs on a maintainer's machine before
+  merge (standing owner rule), so the run comes after merge. Before merging,
+  write that acceptance into the PR body's `E2E:` line so the validating
+  session takes it up (a run that writes live data still needs the owner's
+  yes, per validating-merges). A failed run goes to the owner, and the change
+  is reverted, as the owner ruled, through a maintainer's revert PR;
+  validating-merges never reverts on its own.
+
+Instance (2026-12-13/14): 14 PRs from one contributor were closed (one has
+since been reopened). One was closed only because its issue was reserved for
+first-time contributors, though the closing comment said its tests covered the
+issue well. Several were wanted work with fixable code that should have been
+sent back. A bulk relabel within hours moved most of their issues, and the
+issues of many of the contributor's open PRs, to `maintainers-only` without a
+decision about any of them.
+
 If you believe any other PR should be retired and nobody is picking it up, that
 is a question for the user, not a judgment call for the review station.
 
@@ -2424,12 +2479,12 @@ authority over any summary of them elsewhere in this skill.
 `python3 scripts/hooks/git_push_guard.py --check-pr <N> [--repo OWNER/REPO]`
 BEFORE proposing a merge. It runs the SAME check functions the enforcement gate uses, in this REPORT order
 (mergeable → CI → base-invariant → pin-receipts → e2e-plan *(advisory)* →
-Codex-freshness → rounds *(advisory)* → delivery *(advisory)* → scheduled-Claude-review →
+Codex-freshness → rounds *(advisory)* → delivery → scheduled-Claude-review →
 review-body → inline findings → main-reverts *(advisory)* → rework),
 so the two use the same checks. The merge arm checks review-body and inline
-findings before scheduled review, runs `rework` last (waived only by the logged
-`# rework-override`, which needs the owner's yes), blocks on none of the four
-advisory rows (it prints no delivery row at all), and additionally applies the
+findings before scheduled review, runs `rework` and then `delivery` last (waived
+only by the logged `# rework-override` and `# delivery-override`, each needing the
+owner's yes), blocks on none of the three advisory rows, and additionally applies the
 `--match-head-commit` binding, which has no report row —
 this `--check-pr` read IS the mandatory pre-merge step: **always run it and read
 the PR's automated-review comments (Codex, leak/CI, the scheduled Claude review)
@@ -2712,7 +2767,16 @@ The review-findings gate specifically:
    interpreter's inline code and a carrier such as `eval` or `find -exec`, #5155;
    its residuals are listed in `_past_terminal_route_deny`). A review whose body states more inline
    comments than are present (CodeRabbit, Devin) is listed `[possibly deleted]`:
-   advisory, never a block, like every review-body finding.
+   advisory, never a block, like every review-body finding. Devin's stated count
+   also covers findings it delivered in the review body itself
+   (`devin-review-body-findings`, #5789). The marker's count is subtracted only
+   when it equals the body's `devin-review-comment` tag count (one tag per body
+   finding, read outside fenced code); tags are never subtracted. The round
+   counter counts the body findings as one body key (`r<review id>:<count>`),
+   the larger of marker and tags when they disagree. If no inline comment
+   survives and the remaining stated count is above zero, the body states more
+   than one count, or its marker disagrees with its tags, the round budget reads
+   `review_findings_deleted`; with an inline comment left it stays readable.
    It is a RULE because it used to be an ACCIDENT: before the lanes existed the
    single threshold was 1.0 and a P1 scores exactly 1.0, so the floor held by
    arithmetic, unnamed and untested — and raising any threshold would have

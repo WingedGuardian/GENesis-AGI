@@ -1,0 +1,1 @@
+- `claude purge` no longer occupies a session slot. The cc-slot wrapper now classifies it with the other print-and-exit maintenance subcommands, so running it over SSH no longer ties up a slot it never needed; like every destructive Claude Code operation, its confirmations remain Claude Code's own interface.

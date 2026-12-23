@@ -6,7 +6,7 @@ deploy Genesis, or copy credentials from another Codex home. Run it from the
 deployed main checkout after the launcher and its dependencies have merged,
 deployed and passed native qualification on its recorded reference binary.
 
-The native qualification reference is Codex CLI 0.173.0. Other recognizable
+The native qualification reference is Codex CLI 0.177.4. Other recognizable
 Codex versions warn and continue to the same startup checks; version inequality
 alone does not refuse admission. Missing, failed or unrecognizable clients
 still refuse. Native results apply to their recorded version and binary hash.
@@ -27,7 +27,8 @@ Adding the key changed the generated profile, so a validator home prepared
 before it fails admission with "Validator profile changed" (the profile must
 match byte for byte). To recover, move the old home aside with
 `python -m genesis.trash put ~/.codex-validator --reason ...`, then run
-`prepare` and `login` again; the login lives in that home, so it is redone.
+`prepare` and `login` again; the login lives in that home, so it is redone. The 0.177.4 version update preserves the generated profile.
+A home already prepared with the current profile can be reused.
 
 ## Prepare, log in, check and run
 
