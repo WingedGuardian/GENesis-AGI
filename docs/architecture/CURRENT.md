@@ -7208,7 +7208,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: f4b0f62fa 2026-12-16
+verified: dd9fda6e7 2026-12-21
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7241,13 +7241,11 @@ verified: f4b0f62fa 2026-12-16
   explicit foreground lookup and the inventory remain available. Usage retains
   them as not nudge-eligible. Activation requires explicit catalog regeneration
   and restarting cached consumers; see `docs/reference/manual-only-skills.md`.
-  Cross-tool export: `scripts/export_agents_md.py` writes a body-scope
-  inventory (skills + action tools, never memory/brain) into a managed
-  `<!-- genesis:skills -->` block in `AGENTS.md` for Cursor/Codex/other
-  runtimes — on-demand and committed (re-run when skills/MCP tools change;
-  `update.sh` restores AGENTS.md to HEAD before its merge — saving any local
-  edits under `~/.genesis/premerge-backups/` first — so the block must live in
-  the commit).
+  Run `python3 scripts/export_agents_md.py` in a worktree when skills or MCP
+  tools change. Commit the [portable inventory](../reference/capability-surface.md)
+  of skills and action tools and any update to its lookup link in `AGENTS.md`.
+  The exporter excludes memory and cognitive tools. A plain link keeps the
+  inventory outside the [client instruction budgets](../reference/harness-parity.md).
   The skill LISTING Claude Code sends every session has its own budget,
   `skillListingBudgetFraction` in `.claude/settings.json` (0.02; CC's default is
   0.01). The budget in characters is the model's context window × the model's
