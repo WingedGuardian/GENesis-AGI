@@ -1538,6 +1538,20 @@ neither blocks opening).
      origin/main, as step 0 requires, except while gate code is on `live`:
      then `--check-pr` runs from the `live` checkout, so the check and the
      merge judge alike, and every verdict reported says so.
+9. **A pass reports state changes, not narration** (owner, 2026-12-22). What
+   the owner reads at the end of a pass is what changed since the baseline:
+   the previous report this session sent, or the pass's own start if there is
+   none. A state change is a PR that was merged (its merge commit), pushed (its
+   new head), sent back (the comment's link), newly blocked (the gate row that
+   blocks), newly ready (the `verdict` row) or newly waiting (a review
+   requested, a send-back posted). The batched owner decisions (this list's
+   step 3) follow. The steps taken, the checks that passed as expected and
+   unchanged PRs stay out, except for what is always named: open ledger rows,
+   first and by name; each PR waiting on an outside event your own step
+   started, one line naming the event; any stop that leaves a handoff row; any
+   refused or failed step; and step 8's note when gate code is on `live`. A
+   pass in which nothing changed and nothing needs the owner says so in one
+   line, which still names those.
 
 ### Standing mode (Claude Code only)
 
