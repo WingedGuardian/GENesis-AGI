@@ -40,9 +40,14 @@ def test_pinned_shared_guard_sees_hash_free_escaped_word(tmp_path, monkeypatch, 
     helpers = private_module("quote_native_helpers", dependency / "tests/test_hooks/test_codex_validator_adapter_native.py")
     monkeypatch.setattr(helpers, "ROOT", ROOT)
     runtime = helpers.source_copy(tmp_path)
-    # Pending PR1 supplies only this inactive adapter. Shared guard/parser source
-    # always comes from the quote candidate, and every byte is retained below.
+    # Overlay the adapter and its wire protocol. The shell parser and guard
+    # policies still come from the quote candidate.
     overlays = ["scripts/hooks/codex-validator-adapter", "scripts/hooks/codex_validator_adapter.py"]
+    contract = "scripts/hooks/guard_contract.py"
+    if (dependency / contract).is_file():
+        overlays.append(contract)
+    else:
+        (runtime / contract).unlink(missing_ok=True)
     for relative in overlays:
         shutil.copy2(dependency / relative, runtime / relative)
     monkeypatch.syspath_prepend(str(runtime / "scripts/hooks"))
