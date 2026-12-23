@@ -21,6 +21,9 @@ visibility, a running process and a connected MCP are separate facts.
 From the target checkout launch a fresh session with
 `claude --settings .claude/code-intelligence-pilot.json`. Omit that option
 to roll back. No user settings, registrations or permissions are changed.
+If a linked checkout has newer pilot settings, the original discovery tip
+continues until the canonical launcher finds the pilot script and a Python
+interpreter. The readiness check does not execute the hook.
 The [shared Serena launcher](../../docs/reference/serena-shared-main.md)
 has its own configuration. This pilot leaves its transport unchanged.
 
