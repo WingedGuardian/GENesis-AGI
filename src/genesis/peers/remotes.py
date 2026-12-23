@@ -222,32 +222,56 @@ async def show(registry: PeerRegistry, peer_id: str, message_id: str) -> list[di
 
 
 async def mark(
-    registry: PeerRegistry, peer_id: str, action: str, message_id: str | None = None
+    registry: PeerRegistry,
+    peer_id: str,
+    action: str,
+    message_id: str | None = None,
+    epoch: str | None = None,
 ) -> int:
-    """Write ``owner_action`` on the rows the action accepts; the collector carries it out."""
+    """Write ``owner_action`` on the rows the action accepts; the collector carries it out.
+
+    A message id the remote reused across re-registrations can match one row per
+    epoch: ``--message`` then acts on one only when ``epoch`` names it.
+    """
     if action not in ("release", "drop"):
         raise Refusal("unknown collected action")
+    if epoch is not None and message_id is None:
+        raise Refusal("--epoch applies to --message only")
     accepted = RELEASABLE if action == "release" else DROPPABLE
     marks = ",".join("?" for _ in accepted)
     async with registry.transaction() as db:
         await _known_peer(db, peer_id)
         if message_id is not None:
-            states = [
-                row[0]
+            rows = [
+                (row[0], row[1])
                 for row in await (
                     await db.execute(
-                        "SELECT state FROM peer_collected WHERE peer_id=? AND remote_message_id=?",
+                        "SELECT state, epoch FROM peer_collected WHERE peer_id=? "
+                        "AND remote_message_id=?",
                         (peer_id, message_id),
                     )
                 ).fetchall()
+                if epoch is None or row[1] == epoch
             ]
-            if not states:
+            if not rows:
                 raise Refusal("unknown collected message")
-            if not any(state in accepted for state in states):
-                raise Refusal(f"{action} does not apply to a {states[0]} message")
+            if not any(state in accepted for state, _ in rows):
+                raise Refusal(f"{action} does not apply to a {rows[0][0]} message")
+            if len({row_epoch for state, row_epoch in rows if state in accepted}) > 1:
+                raise Refusal(
+                    "message id is collected under more than one epoch; pass --epoch "
+                    "(see `collected show`)"
+                )
         result = await db.execute(
             f"UPDATE peer_collected SET owner_action=? WHERE peer_id=? AND state IN ({marks})"  # noqa: S608 — placeholders only
-            + (" AND remote_message_id=?" if message_id is not None else ""),
-            (action, peer_id, *accepted, *((message_id,) if message_id is not None else ())),
+            + (" AND remote_message_id=?" if message_id is not None else "")
+            + (" AND epoch=?" if epoch is not None else ""),
+            (
+                action,
+                peer_id,
+                *accepted,
+                *((message_id,) if message_id is not None else ()),
+                *((epoch,) if epoch is not None else ()),
+            ),
         )
         return result.rowcount

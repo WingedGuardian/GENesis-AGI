@@ -325,6 +325,9 @@ class SshIPCAdapter:
             f"{effort_seg}"
             f" --max-turns {turns}"
             f" --dangerously-skip-permissions"
+            # No fork subagents in a dispatched session (genesis.cc.invoker.FORK_DENY).
+            # Last on the line: the flag is variadic, and the prompt goes in on stdin.
+            f" --disallowedTools {shlex.quote('Agent(fork)')}"
         )
         return " ".join(parts)
 

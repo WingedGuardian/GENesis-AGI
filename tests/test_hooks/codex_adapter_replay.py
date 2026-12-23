@@ -87,11 +87,13 @@ PUBLISHING_TEST_SHA256 = (
 #: command, so it also runs `_cd_target` on the target and every later segment,
 #: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
+    "_BaseHistoryUnreadable",
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
     "_InlineReportDetails",
+    "_MainUnreadable",
     "_ReworkUnreadable",
     "_WalkRaised",
     "_WithdrawalAdvisory",
@@ -175,6 +177,20 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
 # evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
 # merge segments, so the push allowances are unchanged.
+# Re-pinned for the review-object base-change check (#5746) over its merge with
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
+# `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
+# `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
+# so the six push allowances are unchanged.
+# Re-pinned again for #5029 (over its merge with main): the merge arm gains the blocking `delivery` gate and the
+# owner-only `# delivery-override` (on the owner-only list, with its delivery-read
+# waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
+# all run only on merge segments, so the push allowances are unchanged.
+# Re-pinned for #5026: the merge arm gains the blocking `main-settled` gate (main's
+# CI paces merges) and the owner-only `# main-batch-override` (on the owner-only
+# list, with its main-CI pacing waiver in _OWNER_DECISIONS), and the module-level
+# `_MainUnreadable` class body runs at import; all run only on merge segments, so the
+# push allowances are unchanged.
 # Re-pinned for #5028b-2: the stale-review override's freshness half is narrowed to
 # Codex's clean verdict on an earlier commit (a shared Codex-comment classifier, the
 # narrowing helpers, a per-merge commit-list cache) and every passing merge is bound;
@@ -184,7 +200,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # label; merge segments only, so the push allowances are unchanged. Re-pinned for the
 # build review: that NOTE's wording, and a trailing boundary on the Reviewed-commit
 # regex; neither touches the push path.
-PUBLISHING_GUARD_DIGEST = "0e8790f59c867767ad021975451261003f7ab75e906ab4af1f888f363852341a"
+# Re-pinned for #5028b-2 over its merge with main (#5746, #5029, #5026): both
+# sides' merge-arm changes are kept (the narrowing's commit-list cache and the
+# base-change memo are both cleared in `main`); merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "e66ac30eb7a146cdb8bf519dc67f9e26fcceb767a634b42c86dfe7b5ad7042d4"
 
 
 def direct_publishing_allowance(request, guard):

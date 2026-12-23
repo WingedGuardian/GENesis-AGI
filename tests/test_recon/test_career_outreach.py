@@ -2416,6 +2416,73 @@ async def test_bite_relay_recovers_marker_from_permanent_delivery_history(db, mo
 
 
 @pytest.mark.asyncio
+async def test_bite_relay_recovers_marker_from_atomically_recorded_delivery(db, monkeypatch):
+    # Issue #4144: the pipeline's success row now carries delivered_at in the
+    # same insert, so a 2020 row written that way is still recognized by the
+    # unwindowed recovery -- zero nudges, marker restored.
+    from genesis.db.crud import outreach as outreach_history
+    from genesis.recon.career_outreach import _bite_topic
+
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    h = _bite_hash(9, "offer")
+    await outreach_history.create(
+        db,
+        id="prior-atomic",
+        signal_type="career_bite",
+        topic=_bite_topic(h),
+        category="notification",
+        salience_score=0.85,
+        channel="telegram",
+        message_content="x",
+        created_at="2020-01-01T00:00:00",
+        delivery_id="prior-send",
+        delivered_at="2020-01-01T00:00:00",
+    )
+
+    data = _FakeDataModule(pipeline={"offer": [_entry(9, "Hooli")]})
+    mon, pipe = _mon_bite(db, data)
+    result = await mon.gather()
+
+    assert pipe.sent == []
+    assert result.bites == 0 and result.errors == 0
+    assert await _bite_count(db) == 1
+
+
+@pytest.mark.asyncio
+async def test_bite_relay_missing_timestamp_row_is_not_inferred_as_delivered(db, monkeypatch):
+    # Regression control for the old two-commit stop point (issue #4144): this
+    # row is exactly what a crash between the old create and record_delivery
+    # left behind -- same signal/topic and a delivery_id, but delivered_at
+    # NULL. Recovery must NOT infer delivery from it (no backfill without
+    # attributable evidence), so the relay attempts one nudge and then marks.
+    from genesis.db.crud import outreach as outreach_history
+    from genesis.recon.career_outreach import _bite_topic
+
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    h = _bite_hash(9, "offer")
+    await outreach_history.create(
+        db,
+        id="prior-ambiguous",
+        signal_type="career_bite",
+        topic=_bite_topic(h),
+        category="notification",
+        salience_score=0.85,
+        channel="telegram",
+        message_content="x",
+        created_at="2020-01-01T00:00:00",
+        delivery_id="prior-send",
+    )
+
+    data = _FakeDataModule(pipeline={"offer": [_entry(9, "Hooli")]})
+    mon, pipe = _mon_bite(db, data)
+    result = await mon.gather()
+
+    assert len(pipe.sent) == 1  # one inert attempt, as in the issue reproduction
+    assert result.bites == 1 and result.errors == 0
+    assert await _bite_count(db) == 1
+
+
+@pytest.mark.asyncio
 async def test_bite_relay_delivery_recovery_is_not_blocked_by_the_nudge_cap(db, monkeypatch):
     # Recovery sends nothing, so it must not consume a nudge-cap slot — otherwise a
     # backlog of already-delivered advances would starve the recovery indefinitely.

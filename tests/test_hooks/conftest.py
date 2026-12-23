@@ -193,6 +193,37 @@ def _hermetic_commit_lookup(monkeypatch):
     yield
 
 
+#: A readable base-change history with no base change: the GraphQL answer
+#: ``_base_change_ready_at`` parses as "the base never changed".
+NO_BASE_CHANGE = json.dumps(
+    {"data": {"repository": {"pullRequest": {"timelineItems": {"filteredCount": 0, "nodes": []}}}}}
+)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_base_changes(monkeypatch, request):
+    """Give EVERY hook test a PR whose base never changed, and a fresh memo.
+
+    The freshness gate and the substitute lookup read the PR's base-change history
+    before accepting a review (a retarget voids reviews posted before its
+    cool-down). Unpinned, each accepting test would make a live GraphQL call. A
+    VALID empty answer, not an empty string: an unreadable history refuses, which
+    would flip every passing freshness test. The memo is keyed by this seam's value
+    too, but is cleared on every guard copy the test module holds so a test that
+    drives the live path starts cold. Tests of the rule set the seam themselves."""
+    monkeypatch.setenv("_TEST_GH_BASE_CHANGES", NO_BASE_CHANGE)
+    guards = _push_guard_instances(getattr(request, "module", None))
+    for guard in guards:
+        cache = getattr(guard, "_BASE_CHANGE_CACHE", None)
+        if cache is not None:
+            cache.clear()
+    yield
+    for guard in guards:
+        cache = getattr(guard, "_BASE_CHANGE_CACHE", None)
+        if cache is not None:
+            cache.clear()
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_edit_history(monkeypatch):
     """Give EVERY hook test reviewer comments that nobody edited (#5001).
@@ -311,6 +342,15 @@ def _hermetic_delivery_row(monkeypatch):
     above: the row reads the PR's comments and a GraphQL timeline, and report tests
     run as subprocesses too. tests/test_hooks/test_delivery_row.py clears it per case."""
     monkeypatch.setenv("_TEST_DELIVERY_ROW", "hermetic (test pin)")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_main_settled(monkeypatch):
+    """Pin the ``main-settled`` row for EVERY hook test, for the reason above: the row
+    reads main's CI runs and history, and report tests run as subprocesses too.
+    tests/test_hooks/test_main_settled.py clears it per case."""
+    monkeypatch.setenv("_TEST_MAIN_SETTLED", "ok (hermetic test pin)")
     yield
 
 

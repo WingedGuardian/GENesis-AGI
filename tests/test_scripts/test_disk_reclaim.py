@@ -441,3 +441,28 @@ def test_logging_stays_in_test_directory(tmp_path, monkeypatch, entry):
         message = "Disk reclaim complete"
     assert message in (expected / "disk_reclaim.log").read_text()
     assert outside.read_text() == "sentinel\n"
+
+
+# ─── Surrogate-safe logging (#4239) ──────────────────────────────────────
+
+
+def test_log_survives_surrogate_escape_filenames(tmp_path):
+    """A raw-byte filename enters messages via os.fsdecode as surrogates;
+    _log must escape them losslessly rather than crash with
+    UnicodeEncodeError on either the print or the file-write path."""
+    raw_name = os.fsdecode(b"cache-\xff\xfe-junk")
+    assert any(0xDC80 <= ord(c) <= 0xDCFF for c in raw_name), "fixture must carry surrogates"
+    _mod._log(f"REFUSE {raw_name}: not a cache")
+    text = (tmp_path / "disk-reclaim-logs" / "disk_reclaim.log").read_text()
+    assert "REFUSE" in text
+    assert "\\udc" in text.lower(), "surrogates must be backslash-escaped, not crashed on"
+
+
+def test_log_plain_output_unchanged():
+    """Control: pure-ASCII messages pass through byte-identical."""
+    import io
+    buf = io.StringIO()
+    with patch("sys.stdout", buf):
+        _mod._log("plain message")
+    assert "plain message" in buf.getvalue()
+    assert "\\u" not in buf.getvalue()

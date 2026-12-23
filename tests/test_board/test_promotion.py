@@ -4,6 +4,8 @@ report, and the shape of a held board row. Nothing here touches GitHub."""
 from __future__ import annotations
 
 import json
+import subprocess
+from types import SimpleNamespace
 
 import aiosqlite
 import pytest
@@ -155,7 +157,7 @@ async def test_the_contributor_lane_refuses_a_follow_up_already_on_the_board(db,
         db,
         title="Other title",
         body="b",
-        labels=["area:runtime", "good first issue"],  # the tracker requires both kinds
+        labels=["area:runtime", "good first issue", "kind:defect"],  # the tracker requires both kinds
         repo="owner/repo",
         source="follow_up",
         source_follow_up_id=FOLLOW,
@@ -218,6 +220,66 @@ async def test_a_scanner_state_refusal_names_the_state_not_a_rewrite(db, monkeyp
     assert out["status"] == "blocked"
     assert out["environment"] == ["unreadable_fingerprint_file"]
     assert "rewrite" not in out["reason"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["timeout", "nonzero", "missing", "match", "sentinel", "clean", "mixed", "two_errors"],
+)
+async def test_required_scanner_outcomes(db, monkeypatch, tmp_path, outcome):
+    """Exercise the real prose scan, replacing only the external scanner."""
+    from genesis.contribution import sanitize
+
+    fingerprints = tmp_path / "fingerprints.txt"
+    fingerprints.write_text("unrelated-fixture-value\n")
+    monkeypatch.setenv("GENESIS_RELEASE_FINGERPRINTS", str(fingerprints))
+    binary = None if outcome == "missing" else "detect-secrets"
+    monkeypatch.setattr(sanitize, "_resolve_detect_secrets", lambda: binary)
+    body = "scan_error" if outcome == "sentinel" else "Owned fixture line"
+
+    if outcome in {"mixed", "two_errors"}:
+        body += "\nSecond fixture line"
+
+    def run(args, **kwargs):
+        if args[-1] == "--string=Second fixture line":
+            raise subprocess.TimeoutExpired(args, 5, stderr="private diagnostic")
+        if args[-1] == f"--string={body.splitlines()[0]}":
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(args, 5, stderr="private diagnostic")
+            if outcome in {"nonzero", "two_errors"}:
+                return subprocess.CompletedProcess(args, 2, "", "private diagnostic")
+            if outcome in {"match", "sentinel", "mixed"}:
+                return subprocess.CompletedProcess(args, 0, "PrivatePlugin : True", "")
+        return subprocess.CompletedProcess(args, 0, "PrivatePlugin : False", "")
+
+    monkeypatch.setattr(sanitize, "subprocess", SimpleNamespace(run=run))
+    out = await _propose(db, body=body)
+    if outcome == "clean":
+        assert out["status"] == "held"
+        assert len(await _holds(db)) == 1
+        return
+
+    assert out["status"] == "blocked"
+    assert await _holds(db) == []
+    line = None if outcome == "missing" else 3
+    lines = [3, 4] if outcome in {"mixed", "two_errors"} else [line]
+    assert out["findings"] == [{"line": n, "scanner": "detect-secrets"} for n in lines]
+    for private in (
+        *body.splitlines(),
+        "PrivatePlugin",
+        "private diagnostic",
+        "TimeoutExpired",
+        "exited 2",
+    ):
+        assert private not in json.dumps(out)
+    if outcome == "mixed":
+        assert "rewrite line 3, then retry" in out["reason"]
+    elif outcome in {"match", "sentinel"}:
+        assert "rewrite the flagged lines" in out["reason"]
+        return
+    else:
+        assert "rewrite" not in out["reason"]
+    assert "detect-secrets" in out["reason"] and "retry" in out["reason"]
 
 
 async def test_scan_refusal_reports_line_and_scanner_only(db, monkeypatch):
@@ -601,3 +663,28 @@ async def test_propose_and_the_drain_share_the_one_function(db, monkeypatch):
     assert row["status"] == "expired"
     refused = await board_crud.list_events(db, event="promotion_refused")
     assert "sentinel refusal" in refused["items"][0]["reason"]
+
+
+# ── invitations only on decided kinds (owner rulings 2026-12-12 / 2026-12-13) ──
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["help wanted"],
+        ["good first issue", "kind:gap"],
+        ["help wanted", "kind:defect", "design-decided"],
+    ],
+)
+async def test_an_invitation_without_an_invitable_kind_is_refused(db, labels):
+    out = await _propose(db, labels=labels)
+    assert out["status"] == "error"
+    assert "maintainers-only" in out["reason"] or "design-decided" in out["reason"]
+    assert await _holds(db) == []
+
+
+@pytest.mark.parametrize("labels", [["help wanted", "kind:defect"], ["maintainers-only"]])
+async def test_an_invitable_or_waiting_label_set_is_held(db, monkeypatch, labels):
+    # Positive control for the refusal above: a well-formed set reaches the hold.
+    _labels_on_repo(monkeypatch, set(labels))
+    assert (await _propose(db, labels=labels))["status"] == "held"

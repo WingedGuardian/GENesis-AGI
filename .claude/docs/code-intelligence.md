@@ -1,10 +1,10 @@
 # Code Intelligence — Decision Guide
 
-Four tools for code search and analysis, each with a lane. Pick by the
-question, not a fixed hierarchy. One freshness rule cuts across all of them:
-**Serena is always live** (LSP — parses current files per query, never stale),
-while **CBM and GitNexus are indexed** and drift after you pull merged PRs —
-reindex before trusting them for anything load-bearing.
+Choose one lookup for the question. When Claude defers the schema, use
+`ToolSearch` with the exact name, for example
+`select:mcp__serena__find_referencing_symbols`, then invoke the tool.
+Check the client's actual tools, permissions and served checkout. Skill
+visibility, a running process and a connected MCP are separate facts.
 
 ## Tool Layers
 
@@ -14,6 +14,46 @@ reindex before trusting them for anything load-bearing.
 | **2. Serena** | `mcp__serena__*` | Python only | Symbol definitions, references, type hierarchies, safe rename/refactor |
 | **3. codebase-memory-mcp** | `mcp__codebase-memory-mcp__*` | 66 languages | Code graph, architecture overview, call tracing, cross-language search |
 | **4. GitNexus** | `mcp__gitnexus__*` | Git + graph | Blast radius, impact analysis, execution flows, rename across codebase |
+| **5. Ripwire** | `mcp__ripwire__explore`, `mcp__ripwire__situational_awareness` | Target project | Orientation and affected tests |
+
+## Foreground Claude pilot
+
+From the target checkout launch a fresh session with
+`claude --settings .claude/code-intelligence-pilot.json`. Omit that option
+to roll back. No user settings, registrations or permissions are changed.
+If a linked checkout has newer pilot settings, the original discovery tip
+continues until the canonical launcher finds the pilot script and a Python
+interpreter. The readiness check does not execute the hook.
+The [shared Serena launcher](../../docs/reference/serena-shared-main.md)
+has its own configuration. This pilot leaves its transport unchanged.
+
+The prompt hook recommends one lookup before the first search. Explore
+and genesis-codebase-mapper subagents get an orientation route at startup. Plain
+symbol searches through Bash or Grep can also trigger a route for eligible
+agents. Claude's native Bash conditions select rg or grep before starting the
+advisory hook. The hook still checks the complete command and ignores compound
+commands. Bash and built-in Grep apply the same target rule for Python caller
+suggestions. Explicit files with a non-Python extension are skipped. A trailing
+slash denotes a directory. Prompt guidance and built-in Grep provide other ways to reach the
+same lookup. For a caller search, an already permitted Python Read can yield
+a local call-site lead, including an aliased import. This examines only
+parseable snippets up to 65,536 characters to bound hook work. Larger or
+partial snippets still reach the agent unchanged. The pilot never runs search
+commands, opens source files itself, starts providers or queues indexes.
+The agent makes the actual MCP call using its own allowed tools. Dispatches
+marked `GENESIS_CC_SESSION=1` and builder slots retain the usual behavior.
+
+Pilot state lives in the existing private session directory under
+`~/.genesis/sessions/<session>/code-intel-*.json`. Each working directory and
+agent gets its own counters. The file contains hashes for deduplication
+and pending calls, timestamps and counts. It stores no raw prompt, path,
+symbol, command, source or tool response. Equivalent suggestions cool down
+for five minutes. Inspect `counts` for candidate and suggested routes,
+local leads, provider attempts, returns, failures and elapsed-time buckets
+(up to 250 ms, up to two seconds, slower). These reflect hook events.
+A return can contain a tool-level error. A suggested route cannot establish
+that an agent followed it. A busy state file can drop observations.
+Use the session trace to verify which evidence informed the answer.
 
 ## Decision Matrix
 
@@ -24,12 +64,12 @@ reindex before trusting them for anything load-bearing.
 | "Read this specific file" | Read | `Read(file_path)` |
 | "Where is class X defined?" | Serena | `find_symbol(name_path="X", include_body=True)` |
 | "What methods does class X have?" | Serena | `find_symbol(name_path="X", depth=1)` |
-| "Who calls function Y?" | Serena | `find_referencing_symbols(name_path="Y")` |
+| "Who calls function Y?" | Serena | `find_referencing_symbols(name_path="Y", relative_path="src/module.py")` |
 | "What's the project architecture?" | CBM | `get_architecture(aspects=["overview"])` |
 | "Find all functions related to Z" | CBM | `search_graph(name_pattern="Z")` |
 | "Trace the call chain from A to B" | CBM | `trace_path(function_name="A")` |
-| "What would break if I change file F?" | GitNexus | `impact(path="F")` |
-| "Show execution flow through endpoint" | GitNexus | `route_map(path="src/...")` |
+| "What would break if I change Y?" | GitNexus | `impact(target="Y", direction="upstream")` |
+| "Show execution flow through endpoint" | GitNexus | `query(search_query="endpoint")` |
 | "Rename symbol across the codebase" | Serena (Python) / GitNexus (any) | `rename_symbol` / `rename` |
 
 ## When Tools Overlap
@@ -55,17 +95,22 @@ When exploring code for extraction, coupling analysis, or planning:
   CBM `get_architecture` or `trace_path`
 - **Reading specific known files** → Direct Read/Grep
 
-Rule: Direct reads answer "what does this code do?" but NOT "what depends
-on this code?" For dependency questions, specialized tools give
-higher-confidence answers faster and catch things manual reads miss.
+Use text search alongside a graph or language server for aliased imports,
+dynamic dispatch and tests that load scripts. Continue locally if a provider
+is slow or unavailable. A missing edge cannot prove a caller is absent.
 
 ## Per-Tool Notes
 
-**Serena** — **always live** (LSP via Pyright; parses current files per query,
-so it never goes stale — no index to rebuild). 1-2s init on first call per
-session, then fast. Config: `.serena/project.yml`. Python-only. Does not follow
-mock patterns in tests. Use Grep for non-Python files. Default for
-symbol/reference/impact questions.
+**Ripwire** can return a partial graph when parsing hits a memory limit.
+Use the smallest relevant directory for exploration. Check warnings and verify
+against source, including callers outside that directory. A successful MCP
+response can still omit a known symbol. For diff analysis confirm the root,
+base and changed files before relying on the suggested tests.
+
+**Serena** uses Pyright on its attached Python project. Initialization,
+file synchronization and reference processing can all take time. A main-rooted
+client editing a linked tree can still serve main. A fresh worktree does not
+inherit the ignored project `.mcp.json`. Verify the root or use local search.
 
 **codebase-memory-mcp** — Tree-sitter code graph, SQLite index (~48MB for
 Genesis). Supports 66 languages. Managed execution disables visualization,
@@ -96,13 +141,11 @@ Canonical repository-lock failure refuses managed work. These mechanisms do
 not establish production capacity or unattended resource-failure readiness.
 
 **GitNexus** — LadybugDB graph (v1.6.12). Snapshot-based: correct only when the
-index matches the working tree. Its reindex fires on local commit, **not** on
-`git pull` of merged PRs, so the index silently drifts after merges — a stale
-`impact` is confidently wrong exactly mid-change. **Reindex through
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`
-when you reach for it from the main checkout** for something load-bearing.
-Linked worktrees intentionally skip indexing; use Serena for live branch
-blast-radius. `query` (FTS) may be unavailable depending on the LadybugDB
+indexed files match the working tree. Local commits and code-only deployments
+that advance the checkout queue work for the idle runner. A queued request
+does not establish freshness. From main, request a refresh with
+`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when necessary.
+Use local verification while waiting. `query` (FTS) may be unavailable depending on the LadybugDB
 extension — it degrades gracefully (skips FTS, no crash).
 
 **Grep/Glob/Read** — Always available, zero overhead. Preferred for config
@@ -114,12 +157,13 @@ Linked git worktrees get NO CBM/GitNexus indexing — by design, not oversight.
 Each worktree index builds a full separate graph (gigabytes of RAM + heavy
 disk writes); three concurrent worktree indexers once saturated the
 container's disk-write throttle and wedged the whole container in a D-state
-I/O storm. In a worktree session, use **Serena** (live LSP, no index needed)
-plus the main repo's existing CBM/GitNexus graphs.
+I/O storm. In a worktree session, use Serena only when attached to that
+tree. Treat main graphs as leads.
 
 Indexing flows through a **request queue, not per-commit spawns** (fire-and-forget
 full indexes on every commit stormed the container twice in 2026-07). Triggers
-(post-commit hook, setup, the gitnexus surplus job, disk_reclaim) drop a marker
+(post-commit hook, setup, a code-only deploy or pull that moves HEAD, the gitnexus
+surplus job, disk_reclaim) drop a marker
 via `scripts/lib/index_marker.py`; the idle-gated runner
 (`genesis-code-intel.timer` → `scripts/code_intel_runner.sh`) is the ONLY thing
 that consumes a marker and invokes `scripts/lib/code_intel_index.sh` — the single
@@ -164,3 +208,23 @@ read-saturated the container. Queue a marker instead and let the idle runner do 
 
 For deep GitNexus reference (Cypher syntax, edge types, MCP resources,
 graph schema): `.claude/docs/code-intelligence-guide.md`
+
+See the [versioned capability catalog](../../docs/reference/code-intelligence-catalog.md)
+for exact operation names, task recipes, client exposure and source-scope
+checks. The catalog records the observed profile for each provider. A configured
+server and an operation exposed to the current agent are separate checks.
+
+After changing `config/code_intelligence_catalog.json`, run
+`python3 scripts/render_code_intelligence_catalog.py` and use `--check` to
+verify the checked-in reference. For a provider inventory comparison, collect
+all pages of `tools/list` and map each operation name to its
+`inputSchema.properties` keys. Save those maps keyed by the observed surface
+name, then run `python3 scripts/render_code_intelligence_catalog.py --compare capture.json`.
+For example, a capture of one surface has this shape:
+
+```json
+{"ripwire/full": {"analyze": ["legend", "path", "paths"]}}
+```
+
+That example contains one operation. A complete capture for a selected surface
+is needed to distinguish removed operations from omissions in collection.

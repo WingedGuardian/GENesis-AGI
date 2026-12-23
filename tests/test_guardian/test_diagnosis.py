@@ -604,6 +604,7 @@ class TestCCSubprocessTreeKill:
 
         async def fake_exec(*args, **kwargs):
             captured.update(kwargs)
+            captured["argv"] = list(args)
             return proc
 
         monkeypatch.setattr(_asyncio, "create_subprocess_exec", fake_exec)
@@ -617,6 +618,12 @@ class TestCCSubprocessTreeKill:
         # The recovery brain is a dispatched session: function hooks off whether
         # the env is inherited or carries the fallback token (genesis.cc.child_env).
         assert captured["env"]["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"] == "0"
+        # No fork subagents in the owner-absent recovery brain; the exact rule,
+        # never a bare "Agent" (that would remove every subagent).
+        argv = captured["argv"]
+        assert argv[argv.index("--disallowedTools") + 1] == "Agent(fork)"
+        # The flag is variadic: an option must follow it, never the prompt.
+        assert argv[argv.index("--disallowedTools") + 2].startswith("-")
         if resolved:
             assert captured["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
 

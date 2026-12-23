@@ -2109,19 +2109,24 @@ _ORIGIN_CAP = 1_200
 # Squeezed between two MEASURED constraints, both pinned by
 # test_charter_part_overhead_fits_the_budget:
 #
-#   FLOOR   the tier-4 degrade (bare ids for a full ledger) is 7,174 chars at
-#           _LEDGER_FETCH_MAX rows. Below that the chokepoint would cut ids —
+#   FLOOR   the tier-4 degrade (bare ids for a full ledger, the header carrying
+#           the longest post-compaction type line) is 7,211 chars at
+#           _LEDGER_FETCH_MAX rows (per test_charter_ceiling_stays_above_the_
+#           degrade_floor; MEASURED 2026-12-21, the multi-purpose line). Below that the chokepoint would cut ids —
 #           undoing the exact thing _shrink_charter_block exists to protect.
 #   CEILING the part's fixed overhead is 2,098 chars (session-config 660 worst
 #           case + onboarding pointer 607 + recovery header 200 + mis-wire
 #           alert 487 + dividers + audit reserve) against a 9,800 budget.
 #
-# 7,500 sits **81** chars above the tier-4 floor — MEASURED 2026-08-31 at
+# 7,500 sits **308** chars above the tier-4 floor — MEASURED 2026-12-13 at
 # production shape (36-char session id in both the note and the footer, the
-# overflow note set, since tier 4 is only reached with a full ledger). It is
-# NOT the ~326 an earlier version of this comment claimed: that number came
-# from a test fixture passing `footer="_footer_"` and `session_id="sid"`, which
-# understated the footer by 245 chars.
+# overflow note set, since tier 4 is only reached with a full ledger, and the
+# 171-char resume/validating type line in the header). It was 81 before #5635:
+# the type line (up to 171) was paid for by dropping tier 4's "- " bullet
+# (2 x 200 rows), not by raising the ceiling, which the part arithmetic has no
+# room for. An earlier version of this comment claimed ~326 from a test fixture
+# passing `footer="_footer_"` and `session_id="sid"`, which understated the
+# footer by 245 chars.
 #
 # So this comment has now been wrong TWICE in the same way — a number derived
 # from a convenient fixture and then written down as if measured from
@@ -2129,10 +2134,11 @@ _ORIGIN_CAP = 1_200
 # test_charter_ceiling_stays_above_the_degrade_floor, which reports the real
 # figure on failure. Do not re-derive it here; read it from the test.
 #
-# 81 chars is TIGHT. One more sentence in _LEDGER_OVERFLOW_NOTE or the footer
-# breaches it, and the failure mode is the chokepoint cutting into ledger row
-# ids — undoing the exact thing the tier-4 degrade exists for. Grow the ceiling
-# (and re-check the part arithmetic pin) before growing either string.
+# The margin is still finite. Growing _LEDGER_OVERFLOW_NOTE, the footer or a
+# type line eats it, and the failure mode is the chokepoint cutting into ledger
+# row ids — undoing the exact thing the tier-4 degrade exists for. The margin
+# test charges the longest type line from the shipped function, so it catches a
+# longer one; grow the ceiling only after re-checking the part arithmetic pin.
 _CHARTER_BLOCK_MAX = 7_500
 
 #: Cap on the session id where it is RENDERED (the footer and the tier-4 note).
@@ -2218,7 +2224,8 @@ def _shrink_charter_block(
     rendered strings. Re-cutting was the first version and it dropped every id,
     because the id trailed the text it was shortening; its own test caught it.
     The footer (carrying the charter.md path) survives every tier, so the full
-    text is always one Read away.
+    text is always one Read away, and so does ``header``, which carries the
+    post-compaction type line when there is one.
     """
     note = (
         "_Origin and mission omitted for length \u2014 full charter at"
@@ -2240,9 +2247,11 @@ def _shrink_charter_block(
 
     # Tier 4: ids only. Nothing else survives, but nothing is INVISIBLE — every
     # open row is still named and addressable by session_ledger_update.
+    # Bare ids, one per line, no "- " bullet: the 2 chars x 200 rows pay for the
+    # post-compaction type line the header now carries (#5635).
     ids = [str(item.get("id", "")) for item in ledger]
     return _assemble(
-        [f"- {i}" for i in ids],
+        ids,
         f"**Ledger (open) \u2014 {len(ids)} rows, ids only for length:**",
     )
 
@@ -2412,6 +2421,100 @@ def _load_charter_file(session_id: str, sessions_dir: Path | None) -> dict | Non
         return None
 
 
+#: Session type (the mission's first word, `Spec:` etc.) -> its type skill. The
+#: router in genesis-development defines the types; every type pairs with that
+#: core skill.
+_SESSION_TYPE_SKILLS = {
+    "spec": "spec-session",
+    "build": "build-session",
+    "closing": "closing-session",
+    "validating": "validating-merges",
+}
+#: Other names the router gives a type (owner, 2026-12-21), plus `multipurpose`,
+#: a spelling of `multi-purpose` the router does not use but a session may write.
+_SESSION_TYPE_ALIASES = {
+    "rebuilder": "build",
+    "revival": "build",
+    "reviewer": "closing",
+    "multipurpose": "multi-purpose",
+}
+#: A skill a name loads on top of its type's: the router has a rebuilder load
+#: `revive-pr` as well as `build-session`.
+_SESSION_TYPE_EXTRA_SKILLS = {
+    "rebuilder": "revive-pr",
+    "revival": "revive-pr",
+}
+#: A multi-purpose session has no type skill of its own: it loads the one for the
+#: work in hand, which this hook cannot know.
+_MULTI_PURPOSE = "multi-purpose"
+
+
+def _session_type_line(mission: str, source: str) -> str:
+    """The advisory line naming the skills a session reloads after a compaction or
+    resume (#5635), or "" when none is owed.
+
+    Claude Code re-attaches each invoked skill after a compaction cut to a head,
+    and the long type skills come back as a fraction of themselves; a session
+    does not reload them on its own (MEASURED on one install: 0 of 9 compacted
+    windows re-invoked a type skill before acting). This names the reload. It
+    pastes no skill text: the skills are far larger than a hook's output budget.
+
+    The type is the mission's first word with its colon (`Build:`), the form the
+    router tells a session to write. A bare verb ("Build the seam") is a task,
+    not a type. The router's other names map to their type (`Rebuilder:` is
+    build, `Reviewer:` is closing; a rebuilder is also told to reload
+    `revive-pr`), and a multi-purpose session, which has no type skill of its
+    own, is told to reload the core and the skill for the work in hand.
+
+    With no type word the router knows, a board builder slot reads as build (the
+    key test `scripts/hooks/builder_guard.py` uses); a known type word outranks
+    the slot. Otherwise the line says to record a type, conditionally: research
+    and inbox sessions hold charters too.
+    """
+    if source not in ("compact", "resume"):
+        return ""
+    words = mission.split()
+    head, colon, _ = words[0].partition(":") if words else ("", "", "")
+    name = head.lower() if colon else ""
+    type_word = _SESSION_TYPE_ALIASES.get(name, name)
+    extra = _SESSION_TYPE_EXTRA_SKILLS.get(name)
+    if type_word == _MULTI_PURPOSE:
+        if source == "compact":
+            return (
+                "_Session type: multi-purpose. Compaction cut long skills short: reload"
+                " `genesis-development` and the type skill for the work in hand with the"
+                " Skill tool before your next edit or decision._"
+            )
+        return (
+            "_Session type: multi-purpose. Unless `genesis-development` and the type"
+            " skill for the work in hand are whole in this window, load them with the"
+            " Skill tool before your next edit or decision._"
+        )
+    if type_word not in _SESSION_TYPE_SKILLS and os.environ.get("GENESIS_BUILDER_KEY", "").strip():
+        type_word = "build"
+    skill = _SESSION_TYPE_SKILLS.get(type_word)
+    if skill is None:
+        return (
+            "_Session type: not recorded. If this session develops Genesis, load"
+            " `genesis-development`, run its router, and start your mission with the"
+            " type (e.g. `Build:`)._"
+        )
+    skills = (
+        f"`genesis-development` and `{skill}`"
+        if extra is None
+        else f"`genesis-development`, `{skill}` and `{extra}`"
+    )
+    if source == "compact":
+        return (
+            f"_Session type: {type_word}. Compaction cut long skills short: reload"
+            f" {skills} with the Skill tool before your next edit or decision._"
+        )
+    return (
+        f"_Session type: {type_word}. Unless {skills} are whole in this window, load"
+        " them with the Skill tool before your next edit or decision._"
+    )
+
+
 def _charter_emission_block(
     session_id: str,
     source: str,
@@ -2427,6 +2530,14 @@ def _charter_emission_block(
     window — but NOT on clear: /clear is an explicit fresh start, and
     re-asserting the old origin would fight the user.
 
+    On compact and resume the header also carries `_session_type_line`: which
+    skills to reload, read from the mission's type word (#5635). It names the
+    skills rather than pasting them. Two limits: a stub charter (mission set
+    before the first compaction, origin still NULL) renders "" as before, which
+    only a resume of a never-compacted session meets, and that window still
+    holds its skills whole; and sessions Genesis launches never reach this part
+    (`GENESIS_CC_SESSION=1`), so terminal sessions and builder slots are covered.
+
     Returns "" when there is no charter or nothing is readable (fail-open —
     charter is advisory). An id that is unsafe as a PATH COMPONENT still gets its
     canonical DB-backed charter; only the legacy file fallback is skipped.
@@ -2437,10 +2548,12 @@ def _charter_emission_block(
     # (the harness supplies it) and it lands in two budget-critical places: the
     # footer, and the tier-4 note in `_shrink_charter_block` — the one tier with
     # no ceiling check, which returns unconditionally on the argument that bare
-    # ids always fit. MEASURED: with a 36-char UUID the tier-4 floor is 7,419
-    # against the 7,500 ceiling (margin 81); with a 200-char id it is 7,747 —
-    # 247 OVER, which then eats the charter part's own margin and lets the writer
-    # cut into the ledger ids that the tier ladder exists to protect. Reachability
+    # ids always fit. MEASURED 2026-08-31: with a 36-char UUID the tier-4 floor
+    # was 7,419 against the 7,500 ceiling (margin 81); with a 200-char id it was
+    # 7,747 — 247 OVER, which then eats the charter part's own margin and lets
+    # the writer cut into the ledger ids that the tier ladder exists to protect.
+    # (The floor is 7,211 with a 36-char id and 7,267 at this 64-char cap, both
+    # with the longest type line, the multi-purpose one; MEASURED 2026-12-21.) Reachability
     # is low (CC sends a UUID), but "un-cuttable by construction" cannot rest on
     # an unvalidated input. The clamp is applied AFTER the lookups below, so a
     # long id still resolves to its real charter — this bounds what is RENDERED,
@@ -2463,20 +2576,30 @@ def _charter_emission_block(
         origin = origin[:_ORIGIN_CAP] + " …[truncated — full text in charter.md]"
     origin_quoted = "\n".join(f"> {line}" for line in origin.splitlines())
 
+    mission = str(charter.get("mission") or "").strip()
+    # The type line rides the HEADER: `_shrink_charter_block` drops origin and
+    # mission under length pressure but builds every tier from the header and
+    # the footer, so it survives every tier.
+    header = "## Session Charter (persists across compaction)"
+    type_line = _session_type_line(mission, source)
+    if type_line:
+        header += f"\n\n{type_line}"
     lines = [
-        "## Session Charter (persists across compaction)",
+        header,
         "",
         f"**Origin — the prompt this session was born from"
         f" ({charter.get('origin_ts') or 'time unknown'}):**",
         origin_quoted,
     ]
-    mission = str(charter.get("mission") or "").strip()
     compactions = charter.get("compaction_count", 0) or 0
     if mission:
         # Cap mirrors MAX_MISSION_CHARS in db/crud/session_charters.py — the
         # store already bounds this, so re-cutting it at 200 only ever hid text
         # the writer deliberately kept. (Not imported: this hook is stdlib-only.)
-        lines += ["", f"**Mission:** {mission[:_MISSION_CAP]}"]
+        # One line, like a ledger row: any session may write a foreground
+        # session's mission, and with its newlines kept it could print a line
+        # identical to the type line above.
+        lines += ["", f"**Mission:** {_row_one_line(mission[:_MISSION_CAP])}"]
     elif compactions >= 1:
         # A charter whose mission was never set falls back to the raw origin
         # everywhere it is displayed, and a raw origin is often a half-formed
@@ -2491,7 +2614,10 @@ def _charter_emission_block(
     pointers = charter.get("pointers") or []
     if pointers:
         lines += ["", "**Pointers:**"]
-        lines += [f"- {str(p)[:100]}" for p in pointers[:6]]
+        # One line each, collapsed BEFORE the cut, for the same reason as the
+        # mission: any session may add a pointer, and a kept newline would
+        # start a line of its own inside this block.
+        lines += [f"- {_row_one_line(p)[:100]}" for p in pointers[:6]]
     escalations = charter.get("_escalations") or {}
     ledger_header = "**Ledger (open) — close via session_ledger_update:**"
     if ledger:
@@ -2507,9 +2633,11 @@ def _charter_emission_block(
             # The hint carries the PR as evidence so a user-confirmed absorb
             # reconciles to 'confirmed' (same-PR attribution guard) instead
             # of 'superseded' — confirmed proposals ARE the precision metric.
+            # Row text and PR title collapsed before the cut, like the ledger
+            # rows: either may carry a newline that would start its own line.
             lines.append(
-                f"- ~ '{str(p.get('item_text') or '')[:60]}' looks shipped by"
-                f" PR #{p.get('pr_number')} '{str(p.get('pr_title') or '')[:50]}'"
+                f"- ~ '{_row_one_line(p.get('item_text'))[:60]}' looks shipped by"
+                f" PR #{p.get('pr_number')} '{_row_one_line(p.get('pr_title'))[:50]}'"
                 f" — confirm: session_ledger_update('{p.get('item_id') or ''}',"
                 f" status='absorbed', evidence='PR #{p.get('pr_number')}')"
             )
@@ -2540,7 +2668,7 @@ def _charter_emission_block(
         # every id after it with no marker, so the block stops naming the
         # agreements it exists to name while still LOOKING complete.
         block = _shrink_charter_block(
-            lines[0], ledger_header, ledger, escalations, footer, session_id
+            header, ledger_header, ledger, escalations, footer, session_id
         )
     return block
 

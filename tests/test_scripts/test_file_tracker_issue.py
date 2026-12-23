@@ -197,7 +197,7 @@ def test_failed_duplicate_lookup_refuses_rather_than_assuming_none():
 # --- round 3: area:docs / area:infra do not exist and make `gh` fail ---------
 
 
-_AXES = ("kind:gap", "area:memory", "source:session", "priority:normal")
+_AXES = ("kind:defect", "area:memory", "source:session", "priority:normal")
 
 
 def test_plausible_but_nonexistent_area_labels_are_rejected():
@@ -205,7 +205,7 @@ def test_plausible_but_nonexistent_area_labels_are_rejected():
     (`area:tooling` was on this list until config/issue_labels.yaml added it.)"""
     for bogus in ("area:docs", "area:infra"):
         with pytest.raises(fti.Refused, match="area: not an allowed value"):
-            fti.validate_labels("kind:gap", bogus, "source:session", "priority:normal", "help wanted")
+            fti.validate_labels("kind:defect", bogus, "source:session", "priority:normal", "help wanted")
 
 
 def test_bad_difficulty_label_rejected_and_good_set_accepted():
@@ -223,20 +223,20 @@ def test_each_required_axis_is_refused_when_absent(missing):
 
 
 def test_labels_are_sent_in_the_files_spelling():
-    got = fti.validate_labels(" Kind:Gap", "AREA:memory", "source:Session", "priority:LOW",
+    got = fti.validate_labels(" Kind:Defect", "AREA:memory", "source:Session", "priority:LOW",
                               "help wanted")
-    assert got == ["kind:gap", "area:memory", "source:session", "priority:low", "help wanted"]
+    assert got == ["kind:defect", "area:memory", "source:session", "priority:low", "help wanted"]
 
 
 def test_two_labels_on_one_axis_are_refused():
     with pytest.raises(fti.Refused, match="kind: not an allowed value"):
-        fti.validate_labels("kind:gap,kind:docs", *_AXES[1:], "help wanted")
+        fti.validate_labels("kind:defect,kind:docs", *_AXES[1:], "help wanted")
 
 
 def test_a_validator_filing_is_source_validation():
-    got = fti.validate_labels("kind:gap", "area:memory", None, "priority:low", "help wanted",
+    got = fti.validate_labels("kind:defect", "area:memory", None, "priority:low", "help wanted",
                               validation=True)
-    assert got == ["kind:gap", "area:memory", "source:validation", "priority:low", "help wanted"]
+    assert got == ["kind:defect", "area:memory", "source:validation", "priority:low", "help wanted"]
     with pytest.raises(fti.Refused, match="a validator filing is source:validation"):
         fti.validate_labels(*_AXES, "help wanted", validation=True)
 
@@ -281,6 +281,205 @@ def test_label_sets_match_the_canonical_server_side_sets(monkeypatch):
 
     assert ns["_AREA_LABELS"] == set(issue_labels.load().values["area"])
     assert ns["_ENV_DIFFICULTY_LABELS"] == fti.DIFFICULTY_LABELS
+
+
+# -- waiting work is not invited (owner rulings 2026-12-12 and 2026-12-13) -------
+
+_GATED = ("kind:gap", "kind:hardening", "kind:tracking")
+
+
+@pytest.mark.parametrize("kind", _GATED)
+def test_a_gated_kind_defaults_to_maintainers_only(kind):
+    got = fti.validate_labels(kind, *_AXES[1:], None)
+    assert got == [kind, *_AXES[1:], "maintainers-only"]
+
+
+@pytest.mark.parametrize("kind", [*_GATED, "Kind:Gap"])
+@pytest.mark.parametrize("invite", sorted(fti.INVITATION_LABELS))
+def test_a_gated_kind_refuses_an_invitation(kind, invite):
+    with pytest.raises(fti.Refused, match="waits on a maintainer's design"):
+        fti.validate_labels(kind, *_AXES[1:], invite)
+
+
+def test_the_refusal_names_the_hold_that_outranks_design_decided():
+    """CodeRabbit on #5769: rule 5 strips an invitation beside `proposal`, which the
+    gate derives from answer 2, even when design-decided is set."""
+    with pytest.raises(fti.Refused) as err:
+        fti.validate_labels("kind:gap", *_AXES[1:], "help wanted")
+    assert "removes maintainers-only" in str(err.value)
+    assert "Stated: nowhere" in str(err.value)
+    assert "beside any hold label" in str(err.value)
+
+
+def test_a_gated_kind_accepts_maintainers_only_explicitly():
+    got = fti.validate_labels("kind:gap", *_AXES[1:], "maintainers-only")
+    assert got[-1] == "maintainers-only"
+
+
+@pytest.mark.parametrize("kind", ["kind:defect", "kind:docs"])
+def test_another_kind_keeps_its_invitation_and_must_name_a_difficulty(kind):
+    assert fti.validate_labels(kind, *_AXES[1:], "help wanted")[-1] == "help wanted"
+    with pytest.raises(fti.Refused, match="--difficulty is required"):
+        fti.validate_labels(kind, *_AXES[1:], None)
+
+
+def test_the_invitation_set_is_every_difficulty_but_maintainers_only():
+    assert {"maintainers-only"} == fti.DIFFICULTY_LABELS - fti.INVITATION_LABELS
+
+
+def test_the_gated_and_invitable_kinds_cover_the_kind_axis(monkeypatch):
+    """A new kind in config/issue_labels.yaml must be classed in both rules, or the
+    session filer would let it invite while the runtime lane refused it."""
+    from genesis import issue_invitations as inv  # noqa: PLC0415
+
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    import issue_labels  # noqa: PLC0415
+
+    kinds = set(issue_labels.load().values["kind"])
+    assert kinds == inv.DESIGN_KINDS | inv.INVITABLE_KINDS
+    assert not inv.DESIGN_KINDS & inv.INVITABLE_KINDS
+
+
+@pytest.mark.parametrize(
+    ("labels", "refused"),
+    [
+        (["help wanted", "kind:defect"], False),
+        (["Help Wanted", "Kind:Docs"], False),
+        (["maintainers-only", "kind:gap"], False),
+        (["area:memory"], False),
+        (["help wanted"], True),
+        (["help wanted", "kind:gap"], True),
+        (["help wanted", "kind:defect", "kind:tracking"], True),
+        (["maintainers-only", "design-decided"], True),
+        (["area:runtime", "maintainers-only", "kind:gap,help wanted"], True),
+        (["maintainers-only,design-decided"], True),
+        (["area:runtime", "kind:defect", "maintainers-only", "help wanted"], True),
+        (["kind:docs", "Blocked", "good first issue"], True),
+        (["kind:defect", "premises-missing", "needs-genesis-instance"], True),
+        (["kind:defect", "parked"], False),
+    ],
+)
+def test_invitation_refusal_unit(labels, refused):
+    from genesis.issue_invitations import invitation_refusal  # noqa: PLC0415
+
+    assert (invitation_refusal(labels) is not None) is refused
+
+
+def test_the_session_and_runtime_rules_name_the_same_labels():
+    """Drift-lock against the runtime lane's rule (genesis.issue_invitations)."""
+    from genesis import issue_invitations as inv  # noqa: PLC0415
+
+    assert inv.INVITATION_LABELS == fti.INVITATION_LABELS
+    assert inv.DESIGN_KINDS == fti.DESIGN_KINDS
+    assert inv.WAITING_LABEL == fti.WAITING_DIFFICULTY
+
+
+def test_the_runtime_rule_names_the_premise_gates_labels():
+    """Drift-lock against the server side (scripts/premise_gate.py rule 5): a label the
+    gate holds on or counts as an invitation, and the runtime lanes do not, would let a
+    proposal through that the gate then strips in public (PR #5769 round 3)."""
+    from genesis import issue_invitations as inv  # noqa: PLC0415
+
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import premise_gate as pg  # noqa: PLC0415
+
+    assert frozenset(pg.HOLD_LABELS) == inv.HOLD_LABELS
+    assert frozenset(pg.INVITE_LABELS) == inv.INVITATION_LABELS
+    assert frozenset(pg.DESIGN_KINDS) == inv.DESIGN_KINDS
+    assert inv.DESIGN_LABEL == pg.DESIGN_LABEL
+    assert inv.WAITING_LABEL == pg.MAINTAINERS_ONLY_LABEL
+
+
+def test_a_gap_filing_without_difficulty_dry_runs_with_maintainers_only(tmp_path, capsys):
+    calls: list = []
+    run = _runner(
+        {
+            "isFork": _proc(
+                json.dumps({"isFork": False, "nameWithOwner": "Org/Repo", "parent": None})
+            ),
+            "viewerPermission": _proc(json.dumps({"viewerPermission": "ADMIN"})),
+            "gh api": _proc(""),
+        },
+        calls,
+    )
+    t, b = _drafts(tmp_path)
+    rc = fti.main(
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory",
+         "--source", "source:session", "--priority", "priority:normal", "--dry-run"],
+        run,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0 and "DRY RUN ok" in out
+    assert "'maintainers-only'" in out and "help wanted" not in out
+    assert ["gh", "api", "repos/Org/Repo/labels/maintainers-only", "--silent"] in calls
+
+
+def _label_runner(missing: set[str], calls: list, *, fail: str = ""):
+    """gh api answers 404 for each label in *missing*; *fail* is another error."""
+
+    def run(argv):
+        calls.append(list(argv))
+        joined = " ".join(argv)
+        if "isFork" in joined:
+            return _proc(json.dumps({"isFork": False, "nameWithOwner": "Org/Repo", "parent": None}))
+        if "viewerPermission" in joined:
+            return _proc(json.dumps({"viewerPermission": "ADMIN"}))
+        if "/labels/" in joined:
+            if fail:
+                return _proc(returncode=1, stderr=fail)
+            name = argv[2].rsplit("/", 1)[1].replace("%20", " ")
+            if name in missing:
+                return _proc(returncode=1, stderr="gh: Not Found (HTTP 404)")
+            return _proc()
+        if "gh api" in joined:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {joined}")
+
+    return run
+
+
+def test_a_label_the_tracker_lacks_refuses_the_dry_run(tmp_path, capsys):
+    """Devin severe on #5769: a dry run passed and the real run failed on every retry."""
+    calls: list = []
+    t, b = _drafts(tmp_path)
+    rc = fti.main(
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory",
+         "--source", "source:session", "--priority", "priority:normal", "--dry-run"],
+        _label_runner({"maintainers-only"}, calls),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0 and "DRY RUN ok" not in captured.out
+    assert "maintainers-only" in captured.err and "sync_issue_labels.py" in captured.err
+    assert not any("issue create" in " ".join(c) for c in calls)
+
+
+def test_a_failed_label_lookup_refuses_rather_than_assuming_present(tmp_path, capsys):
+    calls: list = []
+    t, b = _drafts(tmp_path)
+    rc = fti.main(
+        ["--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:memory",
+         "--source", "source:session", "--priority", "priority:normal",
+         "--difficulty", "help wanted", "--dry-run"],
+        _label_runner(set(), calls, fail="gh: Server Error (HTTP 502)"),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0 and "DRY RUN ok" not in captured.out
+    assert "label check failed" in captured.err
+
+
+def test_every_label_is_looked_up_with_spaces_encoded(tmp_path, capsys):
+    calls: list = []
+    t, b = _drafts(tmp_path)
+    rc = fti.main(
+        ["--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:memory",
+         "--source", "source:session", "--priority", "priority:normal",
+         "--difficulty", "help wanted", "--dry-run"],
+        _label_runner(set(), calls),
+    )
+    assert rc == 0 and "DRY RUN ok" in capsys.readouterr().out
+    looked_up = {c[2] for c in calls if "/labels/" in " ".join(c)}
+    assert "repos/Org/Repo/labels/help%20wanted" in looked_up
+    assert "repos/Org/Repo/labels/kind%3Adefect" in looked_up
 
 
 # --- round 2: issue text was interpolated into a shell command line ----------
@@ -382,7 +581,7 @@ def test_main_dry_run_passes_every_check_without_posting(tmp_path, capsys):
             "--body-file",
             b,
             "--kind",
-            "kind:gap",
+            "kind:defect",
             "--area",
             "area:memory",
             "--source",
@@ -429,7 +628,7 @@ def test_main_refuses_on_a_fork_without_write_access(tmp_path, capsys):
             "--body-file",
             b,
             "--kind",
-            "kind:gap",
+            "kind:defect",
             "--area",
             "area:memory",
             "--source",
@@ -465,7 +664,7 @@ def test_main_reports_duplicate_and_files_nothing(tmp_path, capsys):
             "--body-file",
             b,
             "--kind",
-            "kind:gap",
+            "kind:defect",
             "--area",
             "area:other",
             "--source",
@@ -494,7 +693,7 @@ def test_main_refuses_an_empty_title(tmp_path, capsys):
             "--body-file",
             str(b),
             "--kind",
-            "kind:gap",
+            "kind:defect",
             "--area",
             "area:memory",
             "--source",
@@ -631,6 +830,8 @@ def test_main_reports_exit_4_for_an_indeterminate_post(tmp_path, capsys):
             )
         if "viewerPermission" in joined:
             return _proc(json.dumps({"viewerPermission": "ADMIN"}))
+        if "/labels/" in joined:
+            return _proc()  # the label check, not a lookup this test counts
         if "gh api" in joined:
             calls["api"] += 1
             # first call = the pre-flight dup check; second = the reconcile
@@ -641,7 +842,7 @@ def test_main_reports_exit_4_for_an_indeterminate_post(tmp_path, capsys):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -678,6 +879,8 @@ def test_lookup_and_create_run_inside_the_tracker_lock(tmp_path, monkeypatch):
             )
         if "viewerPermission" in joined:
             return _proc(json.dumps({"viewerPermission": "ADMIN"}))
+        if "/labels/" in joined:
+            return _proc()  # the label check runs before the lock, by design
         if "gh api" in joined:
             events.append("lookup")
             return _proc("")
@@ -688,7 +891,7 @@ def test_lookup_and_create_run_inside_the_tracker_lock(tmp_path, monkeypatch):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -844,7 +1047,7 @@ def test_a_reporting_failure_does_not_reclassify_a_posted_issue(tmp_path, capsys
     monkeypatch.setattr("builtins.print", flaky)
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -918,7 +1121,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
     b = tmp_path / "body.md"
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
-        ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         _runner({}),
     )
@@ -931,7 +1134,7 @@ def test_missing_title_file_is_exit_2(tmp_path, capsys):
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(tmp_path / "nope.txt"), "--body-file", str(b),
-         "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
+         "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
         _runner({}),
     )
     assert rc == 2
@@ -950,7 +1153,7 @@ def test_over_long_and_multiline_titles_refuse_before_any_network_call(tmp_path)
         t = tmp_path / "title.txt"
         t.write_text(bad, encoding="utf-8")
         rc = fti.main(
-            ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+            ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -991,7 +1194,7 @@ def test_confirmed_post_does_not_exit_120_when_stdout_is_full(tmp_path):
     with open("/dev/full", "w", encoding="utf-8") as full:
         proc = subprocess.run(
             [sys.executable, str(_SCRIPT), "--title-file", str(title), "--body-file",
-             str(body), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
+             str(body), "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
             stdout=full, stderr=subprocess.PIPE, text=True, timeout=60, check=False,
             env=env,
         )
@@ -1085,7 +1288,7 @@ def test_a_late_interrupt_after_creation_reports_the_post_not_a_refusal(tmp_path
     with unittest.mock.patch.object(fti, "tracker_lock", InterruptingLock):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1127,7 +1330,7 @@ def test_dry_run_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted", "--dry-run"],
         run,
     )
@@ -1150,7 +1353,7 @@ def test_duplicate_path_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -1201,7 +1404,7 @@ def test_interrupt_while_creating_is_indeterminate_not_refused(tmp_path, capsys)
     with unittest.mock.patch.object(fti, "create_issue", interrupting):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1241,7 +1444,7 @@ class TestSigtermHandlerIsScoped:
         return [
             "--title-file", t_,
             "--body-file", b_,
-            "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
+            "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
             "--difficulty", "help wanted",
             "--dry-run",
         ]
@@ -1336,7 +1539,7 @@ def _main(t, b, run, *extra):
             "--body-file",
             b,
             "--kind",
-            "kind:gap",
+            "kind:defect",
             "--area",
             "area:other",
             *source,
@@ -1397,7 +1600,7 @@ def test_validator_filing_marks_source_in_published_bytes_and_labels(tmp_path, n
         < posted.index(_SOURCE)
         < posted.index("## What happens")
     )
-    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
+    assert created["labels"] == ["kind:defect", "area:other", "source:validation", "priority:normal", "help wanted"]
     # The inserted separators follow the draft's newline style: no mixed endings.
     assert not re.search(r"\r|\n", posted.replace(newline, ""))
 
@@ -1444,7 +1647,7 @@ def test_validator_attribution_follows_the_whole_summary_the_gate_reads(tmp_path
     assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
     posted = created["body"]
     assert posted.index(_PART_B) < posted.index(_SOURCE) < posted.index("## What happens")
-    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
+    assert created["labels"] == ["kind:defect", "area:other", "source:validation", "priority:normal", "help wanted"]
 
 
 def test_validator_privacy_refusal_names_the_draft_line(tmp_path, capsys):
@@ -1639,6 +1842,8 @@ def test_the_snapshot_is_removed_when_the_post_fails(tmp_path, capsys):
             return _proc(json.dumps({"isFork": False, "nameWithOwner": "Org/Repo", "parent": None}))
         if "viewerPermission" in joined:
             return _proc(json.dumps({"viewerPermission": "WRITE"}))
+        if "/labels/" in joined:
+            return _proc()  # labels present, so the duplicate lookup is what fails
         if "gh api" in joined:
             # Fail the duplicate lookup: a Refused AFTER the snapshot exists.
             return _proc(returncode=1, stderr="network down")
@@ -1649,7 +1854,9 @@ def test_the_snapshot_is_removed_when_the_post_fails(tmp_path, capsys):
     before = {p.name for p in parent.glob("issue-body-*")} if parent.exists() else set()
     rc = _main(t, b, run)
     after = {p.name for p in parent.glob("issue-body-*")} if parent.exists() else set()
-    assert rc == 2, capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert "duplicate check failed" in err, "the refusal must come from the dup lookup"
     assert after == before, f"a refusal left snapshots behind: {after - before}"
     seen.clear()
 
@@ -2246,7 +2453,7 @@ def test_a_repeated_axis_flag_is_refused_not_last_one_wins(tmp_path, capsys):
     t, b = tmp_path / "t.txt", tmp_path / "b.md"
     t.write_text("x"), b.write_text("y")
     with pytest.raises(SystemExit):
-        fti.main(["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap",
+        fti.main(["--title-file", str(t), "--body-file", str(b), "--kind", "kind:defect",
                   "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session",
                   "--priority", "priority:low", "--difficulty", "help wanted"], lambda argv: None)
     assert "--kind given more than once" in capsys.readouterr().err

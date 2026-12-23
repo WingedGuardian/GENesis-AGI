@@ -638,6 +638,17 @@ _stop_for_deploy() {
     _PHASE="stopped"
 }
 
+# Flags for every git call here that could start git's auto-maintenance. It runs
+# in the FOREGROUND (gc.autoDetach=false) so nothing outlives the script or keeps
+# the lock fd, but then `git maintenance run --auto` runs inside the bounded fetch
+# and inside the fast-forward while the server is stopped: minutes on a checkout
+# with many unreachable objects, failing the fetch and stretching the outage
+# (#3737). So auto-maintenance is off for these calls; ordinary git use elsewhere
+# still runs it, detached. Measured on git 2.43: maintenance.auto=false stops the
+# maintenance process; gc.auto=0 alone already stops the gc and prune, and covers
+# a git that runs `gc --auto` directly. An older git ignores an unknown key.
+_GIT_NO_AUTO_MAINT=(-c gc.autoDetach=false -c maintenance.auto=false -c gc.auto=0)
+
 # ── Pull ──────────────────────────────────────────────────────────────
 # The pull for <branch>: a bounded fetch of that branch's configured upstream,
 # the dependency gate on the INCOMING pyproject.toml, then a fast-forward. The
@@ -654,14 +665,14 @@ _pull() {
         || die "GENESIS_DEPLOY_FETCH_TIMEOUT must be a positive number of seconds (got: $_fetch_timeout)"
     _fetch_timeout=$((10#$_fetch_timeout))
     echo "  Fetching (bounded, ${_fetch_timeout}s)…"
-    # Every git that can outlive this script (an auto-gc) runs in the foreground
-    # and without the lock fd.
+    # Every git that could outlive this script runs in the foreground and without
+    # the lock fd, with auto-maintenance off (_GIT_NO_AUTO_MAINT, above).
     # Only the branch's configured upstream: a bare `git fetch` pulls every branch on the
     # remote (dozens of PR branches), all of it while the exclusive lock is held.
     _remote="$(git -C "$GENESIS_ROOT" config --get "branch.$branch.remote" || true)"
     _merge_ref="$(git -C "$GENESIS_ROOT" config --get "branch.$branch.merge" || true)"
     [ -n "$_remote" ] && [ -n "$_merge_ref" ] || die "$branch has no upstream to pull from."
-    timeout -k 10 "$_fetch_timeout" git -c gc.autoDetach=false -C "$GENESIS_ROOT" fetch -q "$_remote" "$_merge_ref" {_UPDATE_LOCK_FD}>&- \
+    timeout -k 10 "$_fetch_timeout" git "${_GIT_NO_AUTO_MAINT[@]}" -C "$GENESIS_ROOT" fetch -q "$_remote" "$_merge_ref" {_UPDATE_LOCK_FD}>&- \
         || die "fetch failed or timed out — nothing changed."
     _upstream="$(git -C "$GENESIS_ROOT" rev-parse --verify -q "$branch@{u}" || true)"
     [ -n "$_upstream" ] || die "$branch has no upstream to pull from."
@@ -860,7 +871,7 @@ _pull() {
     # a file written between that scan and this merge (the server, another
     # session) would be lost; with the flag git refuses it too, at the merge
     # itself, leaving HEAD and the tree as they were (measured, git 2.43).
-    if ! genesis_without_checkout_lock git -c gc.autoDetach=false -C "$GENESIS_ROOT" merge --ff-only --no-overwrite-ignore -q "$_upstream" {_UPDATE_LOCK_FD}>&-; then
+    if ! genesis_without_checkout_lock git "${_GIT_NO_AUTO_MAINT[@]}" -C "$GENESIS_ROOT" merge --ff-only --no-overwrite-ignore -q "$_upstream" {_UPDATE_LOCK_FD}>&-; then
         _status_after="$(_status_outside_resets)" || _status_after="unreadable after"
         if [ "$(git -C "$GENESIS_ROOT" rev-parse HEAD 2>/dev/null)" = "$_head" ] \
             && [ "$_status_after" = "$_status_before" ]; then
@@ -899,6 +910,22 @@ _sync_git_hooks() {
     esac
 }
 
+# A pull that moved HEAD queues a code-intel reindex. The post-commit hook queues
+# one only for commits made in this checkout, so without this the indexes stay at
+# the last such commit across every code-only deploy. The idle-gated runner
+# consumes the request; nothing indexes here. Called beside each hook sync, so a
+# deploy never lengthens the outage for it. Foreground, without the lock, never fatal.
+_queue_code_intel_index() {
+    [ -n "${_PULL_FROM:-}" ] && [ "$_PULL_FROM" != "$SHA" ] || return 0
+    [ -f "$GENESIS_ROOT/scripts/lib/index_marker.py" ] || return 0
+    if python3 -I -S "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
+            --tools both --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
+        echo "  Code-intel reindex queued for the idle-gated runner."
+    else
+        echo "  NOTE: the code-intel reindex request was not queued; the indexes keep their last state."
+    fi
+}
+
 case "$MODE" in
     deploy|pull)
         _pull "$_branch"
@@ -925,6 +952,7 @@ python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME
     || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
 
 if [ "$MODE" = pull ]; then
+    _queue_code_intel_index
     _report_pending "$_PULL_FROM"
     echo "  Pulled — tree at $SHA (no restart)."
     exit 0
@@ -943,6 +971,7 @@ _read_baseline
 if [ "$MODE" = deploy ] && [ -z "$_STOPPED" ] && [ -n "$SERVING" ] && _runtime_held "$SHA"; then
     echo "  Nothing to deploy: the files the server loads are the ones it booted from ($SERVING), and have been since."
     _sync_git_hooks
+    _queue_code_intel_index
     echo "  Tree at $SHA; no restart."
     exit 0
 fi
@@ -967,6 +996,7 @@ systemctl --user restart genesis-server {_UPDATE_LOCK_FD}>&-
 _STOPPED=""
 _PHASE="restarted"
 [ "$MODE" = deploy ] && _sync_git_hooks
+[ "$MODE" = deploy ] && _queue_code_intel_index
 
 # Is the RESTARTED unit the one serving? A 200 from the port alone cannot say: a
 # server started outside systemd (update.sh's nohup fallback) can keep answering

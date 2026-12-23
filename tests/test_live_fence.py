@@ -288,7 +288,7 @@ def update_routes(tmp_path, monkeypatch):
 
     from genesis.dashboard.routes import updates
 
-    for name in ("_STATE_FILE", "_SUMMARY_FILE", "_ESCALATION_FILE", "_CONFLICT_FILE"):
+    for name in ("_STATE_FILE", "_SUMMARY_FILE", "_ESCALATION_FILE", "_CONFLICT_FILE", "_REFUSED_FILE"):
         monkeypatch.setattr(updates, name, tmp_path / name)
     # Keep the routes' own log files off the real home; the fence is about
     # processes, and these writes are not what this test is measuring.
@@ -302,6 +302,14 @@ def update_routes(tmp_path, monkeypatch):
     app = Flask(__name__)
     with app.app_context():
         yield updates
+
+
+def test_update_routes_fixture_redirects_the_refused_file(update_routes, tmp_path):
+    """#3660: the orchestrator child unlinks whatever `_REFUSED_FILE` names, and the
+    path is bound at import time, so redirecting `_GENESIS_DIR` afterwards cannot
+    move it. Unredirected, a local run of these tests deletes the real
+    `~/.genesis/update_refused.json`."""
+    assert tmp_path / "_REFUSED_FILE" == update_routes._REFUSED_FILE
 
 
 def test_replay_supervised_branch_reaches_only_the_stub(

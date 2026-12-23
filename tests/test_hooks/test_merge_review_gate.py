@@ -4717,7 +4717,7 @@ class TestReportRendersGateDetail:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(
@@ -4866,7 +4866,10 @@ class TestReportRendersGateDetail:
         # `_check_mergeable` returns a bare status string with no message to render;
         # it is the only gate legitimately exempt. Anything else added to this set
         # needs its justification written beside it.
-        no_detail_gates = {"_check_mergeable"}
+        # `_check_delivery_read` returns ONE line by construction (line breaks are
+        # stripped so a gh error cannot print a forged `merge-with` line of its own),
+        # and the report prints that line plus the owner-decision line itself.
+        no_detail_gates = {"_check_mergeable", "_check_delivery_read"}
 
         body = ast.parse(
             textwrap.dedent(inspect.getsource(guard_module.check_pr_report))
@@ -5767,7 +5770,7 @@ class TestPerLaneThreshold:
 
         monkeypatch.setattr(guard_module, "_pr_changed_files_uncached", _fake)
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda *a, **k: "b" * 40)
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda *a, **k: "b" * 40)
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda *a, **k: ("b" * 40, None))
 
         # The pin-receipt gate's read, before any head is known.
         assert guard_module._pr_changed_files("100") == ["src/old.py"]
@@ -5809,7 +5812,7 @@ class TestPerLaneThreshold:
         monkeypatch.setattr(guard_module, "_pr_changed_files_uncached", _fake)
         monkeypatch.setattr(guard_module, "_hook_surface_override_check", lambda *a, **k: (False, ""))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda *a, **k: "b" * 40)
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda *a, **k: "b" * 40)
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda *a, **k: ("b" * 40, None))
 
         # The pin-receipt gate's read, before the override arm runs.
         assert guard_module._pr_changed_files("100") == ["src/old.py"]
@@ -6427,7 +6430,7 @@ class TestUncountedFindingsReachTheRow:
             "_check_codex_reviewed_head",
             lambda n, force=False, repo=None: (False, "", "head0"),
         )
-        monkeypatch.setattr(guard_module, "_latest_codex_reviewed_sha", lambda n, repo=None: "head0")
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda n, repo=None: ("head0", None))
         monkeypatch.setattr(guard_module, "_pr_head_sha", lambda n, repo=None: "head0")
         monkeypatch.setattr(guard_module, "_scheduled_gate_applies", lambda repo: True)
         monkeypatch.setattr(

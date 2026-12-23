@@ -244,8 +244,9 @@ async def test_recall_fills_the_trace_sink_and_stamps_recall_fired(
 
     embed = MagicMock()
     embed.embed = AsyncMock(return_value=[0.1] * 1024)
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
     db.execute = AsyncMock()
+    db.execute_fetchall = AsyncMock(return_value=[])  # no held reference values
     db.commit = AsyncMock()
     retriever = HybridRetriever(embedding_provider=embed, qdrant_client=MagicMock(), db=db)
 
@@ -546,8 +547,9 @@ async def test_zero_hit_recall_still_fills_the_trace(mock_qdrant, mock_crud, moc
     mock_links.inter_candidate_links = AsyncMock(return_value=[])
     embed = MagicMock()
     embed.embed = AsyncMock(return_value=[0.1] * 1024)
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
     db.execute = AsyncMock()
+    db.execute_fetchall = AsyncMock(return_value=[])  # no held reference values
     db.commit = AsyncMock()
     retriever = HybridRetriever(embedding_provider=embed, qdrant_client=MagicMock(), db=db)
 
@@ -595,17 +597,35 @@ async def test_zero_budget_call_logs_timing_and_writes_a_skip_trace(caplog):
     assert resp["engine"]["trace_id"] == written[0]["trace_id"]
 
 
-def test_rerank_degradation_is_reported_alongside_no_embedding():
-    """PR #2455 round 2: no_embedding must not hide a rerank that was requested
-    and did not run — reranking does not depend on the query vector."""
-    reasons = P._degraded_reasons({}, None, True, {"embedding_available": False})
-    assert reasons == ["no_embedding", "rerank_not_executed"]
-    # A rerank-specific reason still replaces the generic one.
-    reasons = P._degraded_reasons(
-        {"rerank_timed_out": True}, None, True, {"embedding_available": False}
-    )
-    assert reasons == ["no_embedding", "rerank_timed_out"]
-    assert P._degraded_reasons({"rerank_executed": True}, [0.1], True, None) == []
+@pytest.mark.parametrize(
+    ("engine_stats", "rerank_requested", "trace", "expected"),
+    [
+        # zero-hit: rerank never runs, so rerank_not_executed is not a degradation
+        ({}, True, {"embedding_available": False, "zero_hit": True}, ["no_embedding"]),
+        # healthy zero-hit with embedding available must not be marked degraded
+        ({}, True, {"embedding_available": True, "zero_hit": True}, []),
+        # non-zero-hit: rerank requested but not executed is a degradation
+        ({}, True, {"embedding_available": False, "zero_hit": False}, ["no_embedding", "rerank_not_executed"]),
+        # rerank-specific reason replaces the generic not-executed reason
+        ({"rerank_timed_out": True}, True, {"embedding_available": False, "zero_hit": True}, ["no_embedding", "rerank_timed_out"]),
+        ({"rerank_timed_out": True}, True, {"embedding_available": False, "zero_hit": False}, ["no_embedding", "rerank_timed_out"]),
+        # breaker/rate-limit are rerank degradations even when embedding is available
+        ({"rerank_skipped_breaker_open": True}, True, {"embedding_available": True, "zero_hit": False}, ["rerank_breaker_open"]),
+        ({"rerank_skipped_ratelimited": True}, True, {"embedding_available": True, "zero_hit": False}, ["rerank_ratelimited"]),
+        # executed rerank is not degraded
+        ({"rerank_executed": True}, True, {"embedding_available": True, "zero_hit": False}, []),
+    ],
+)
+def test_degraded_reasons_classification_and_serialization(engine_stats, rerank_requested, trace, expected):
+    """Classifier result, serialized reasons, and degraded flag must agree."""
+    reasons = P._degraded_reasons(engine_stats, None, rerank_requested, trace)
+    assert reasons == expected
+
+    s = _sink()
+    s["degraded_reasons"] = list(reasons)
+    rec = RT.build_record(s)
+    assert rec["degraded_reasons"] == expected
+    assert rec["degraded"] is (expected != [])
 
 
 async def test_errored_recall_trace_carries_degraded_reasons():

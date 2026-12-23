@@ -1,0 +1,1 @@
+- The commit review gate accepts ordinary sourced files in case arms and separate shell commands. Defining an unrelated shell function before a commit preserves the normal review and branch checks.
