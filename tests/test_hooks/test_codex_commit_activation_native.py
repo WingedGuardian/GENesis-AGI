@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from scripts.ci.codex_qualification_readback import REFERENCE_VERSION
 from tests.test_hooks.native_codex import (
     configure,
     fixture_provider,
@@ -26,7 +27,7 @@ from tests.test_hooks.test_reflection_gate import _git, _head, home, repo  # noq
 ], ids=["disabled", "current", "missing", "stale", "approval", "dependency", "drift", "select"])
 def test_project_commit(tmp_path, repo, home, monkeypatch, native_binaries, client, case, reason):  # noqa: F811
     binaries, versions = native_binaries
-    assert versions[client] == "codex-cli 0.177.4"
+    assert versions[client] == REFERENCE_VERSION
     hook = install(repo)
     target = tmp_path / "selected"
     _git(repo, "worktree", "add", "-qb", "selected", str(target))
