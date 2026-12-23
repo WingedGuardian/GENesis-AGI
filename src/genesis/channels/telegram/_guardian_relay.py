@@ -65,11 +65,11 @@ _paused_for: dict[str, float] = {}
 # has ONE deadline covering the lock wait and the work, re-checked before the
 # open and again before the first byte, so a write reported failed never starts
 # late. A write or fsync already under way at the deadline can still land, and on
-# the shared mount a line is visible to the host before fsync returns. So the
-# host reader (a separate change) must let the tap with the HIGHEST update_id per
-# question nonce win, relayed or read directly, never the first one it sees, so
-# the owner's re-tap beats a late line the Guardian has not yet acted on. A line
-# made visible during an fsync stall can still be acted on before any re-tap.
+# the shared mount a line is visible to the host before fsync returns. The host
+# reader (guardian/gate_record.py) merges relayed and direct taps by update id,
+# and a DENY among one check's taps for the question's nonce wins (owner ruling
+# 2026-12-16). A line made visible during an fsync stall can still be acted on
+# before any re-tap.
 _write_lock = threading.Lock()
 
 
