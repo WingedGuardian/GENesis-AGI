@@ -7,6 +7,8 @@ routes a RESULT-mode outcome (success AND failure) back to its origin thread.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,7 +18,7 @@ from genesis.cc.direct_session import (
     DirectSessionResult,
     DirectSessionRunner,
 )
-from genesis.cc.types import CCOutput, DeliveryMode
+from genesis.cc.types import CCOutput, DeliveryMode, StreamEvent
 from genesis.db.crud import cc_sessions
 
 # ---------------------------------------------------------------------------
@@ -202,6 +204,58 @@ class TestDeliverResultToOrigin:
         assert "boom" in sent.context
         assert "✗" in sent.context
 
+    async def test_timeout_failure_notice_carries_partial_tail_and_paths(self, db):
+        # #3045: the delivered failure notice used to carry only the error
+        # string. It now carries a short tail of the partial output plus the
+        # paths to the full partial file and the transcript.
+        await _make_origin(db, session_id="o-part", channel="telegram", user_id="tg-1")
+        runner, pipeline = _runner_with_pipeline(db)
+        req = DirectSessionRequest(
+            prompt="x", delivery_mode=DeliveryMode.RESULT, origin_session_id="o-part"
+        )
+        res = DirectSessionResult(
+            session_id="s-part",
+            success=False,
+            error="CCTimeoutError: Timeout after 3600s (partial: 2014 chars)",
+            output_text="A" * 2000 + "final findings tail",
+            partial=True,
+            partial_output_path="/home/<user>/.genesis/output/bg-session-s-part-partial.md",
+            transcript_path="/home/<user>/.claude/projects/-x/cc-part.jsonl",
+        )
+        await runner._deliver_result_to_origin(req, res)
+
+        sent = pipeline.submit_urgent.call_args.args[0]
+        assert "CCTimeoutError" in sent.context
+        assert "final findings tail" in sent.context
+        assert "A" * 900 not in sent.context  # tail only, not the whole
+        assert "bg-session-s-part-partial.md" in sent.context
+        assert "cc-part.jsonl" in sent.context
+
+    async def test_timeout_failure_notice_carries_transcript_without_partial_text(self, db):
+        # A timeout during thinking or tool use emits no assistant text, so
+        # output_text is empty even though the transcript path (from the
+        # session id captured early) is known. The failure notice must still
+        # carry the transcript pointer, not only the error -- and must not
+        # invent a partial-output tail that does not exist.
+        await _make_origin(db, session_id="o-empty-part", channel="telegram", user_id="tg-1")
+        runner, pipeline = _runner_with_pipeline(db)
+        req = DirectSessionRequest(
+            prompt="x", delivery_mode=DeliveryMode.RESULT, origin_session_id="o-empty-part"
+        )
+        res = DirectSessionResult(
+            session_id="s-empty-part",
+            success=False,
+            error="CCTimeoutError: Timeout after 3600s",
+            output_text="",
+            transcript_path="/home/<user>/.claude/projects/-x/cc-empty-part.jsonl",
+        )
+        await runner._deliver_result_to_origin(req, res)
+
+        sent = pipeline.submit_urgent.call_args.args[0]
+        assert "CCTimeoutError" in sent.context
+        assert "cc-empty-part.jsonl" in sent.context
+        assert "Partial output before it stopped" not in sent.context
+
     async def test_oversized_output_writes_file_and_pointers(self, db, tmp_path, monkeypatch):
         # Redirect the artifact dir to a temp path.
         import genesis.cc.direct_session as ds
@@ -383,3 +437,121 @@ class TestPartialRunsAreDeliveredAsStops:
         text = await self._send(db, "p3", res)
         assert "✓ Background task complete" in text
         assert "stopped early" not in text
+
+
+# ---------------------------------------------------------------------------
+# Timeout failure preserves partial output, usage and transcript (#3045)
+# ---------------------------------------------------------------------------
+
+
+class TestTimeoutErrorEvidence:
+    def test_defaults_are_empty(self):
+        from genesis.cc.exceptions import CCTimeoutError
+
+        exc = CCTimeoutError("Timeout after 5s")
+        assert exc.partial_text == ""
+        assert exc.cc_session_id is None
+        assert (exc.input_tokens, exc.output_tokens, exc.cost_usd) == (0, 0, 0.0)
+
+    def test_replay_unsafe_wrapper_inherits_evidence(self):
+        from genesis.cc.exceptions import CCReplayUnsafeError, CCTimeoutError
+
+        cause = CCTimeoutError(
+            "t", partial_text="half", cc_session_id="cc-1", input_tokens=3, output_tokens=4,
+        )
+        wrapped = CCReplayUnsafeError("wrap", cause=cause)
+        assert wrapped.partial_text == "half"
+        assert wrapped.cc_session_id == "cc-1"
+        assert (wrapped.input_tokens, wrapped.output_tokens) == (3, 4)
+
+
+def _runner_with_real_session_manager(db, invoker):
+    from types import SimpleNamespace
+
+    from genesis.cc.session_manager import SessionManager
+
+    sm = SessionManager(db=db, invoker=invoker, day_boundary_hour=0)
+    runner = DirectSessionRunner(
+        invoker=invoker,
+        session_manager=sm,
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    return runner, sm
+
+
+async def _background_session(sm):
+    from genesis.cc.types import CCModel, EffortLevel, SessionType
+
+    session = await sm.create_background(
+        session_type=SessionType.BACKGROUND_TASK,
+        model=CCModel.SONNET,
+        effort=EffortLevel.MEDIUM,
+    )
+    return session["id"]
+
+
+class TestTimeoutFailurePreservesPartial:
+    async def test_timeout_records_partial_usage_and_transcript(self, db, tmp_path, monkeypatch):
+        import genesis.cc.direct_session as ds
+        from genesis.cc.exceptions import CCTimeoutError
+        from genesis.cc.types import CCInvocation
+
+        monkeypatch.setattr(ds.Path, "home", lambda: tmp_path)
+        invoker = AsyncMock()
+        invoker.run_streaming = AsyncMock(
+            side_effect=CCTimeoutError(
+                "Timeout after 3600s (partial: 22 chars)",
+                partial_text="partial findings tail",
+                cc_session_id="cc-timeout-9",
+                input_tokens=42000,
+                output_tokens=9000,
+                cost_usd=1.25,
+                model_used="claude-sonnet-4-5",
+            )
+        )
+        runner, sm = _runner_with_real_session_manager(db, invoker)
+        runner._build_invocation = lambda _req, _sid: CCInvocation(prompt="x")
+        sid = await _background_session(sm)
+
+        with pytest.raises(CCTimeoutError):
+            await runner._run_session(DirectSessionRequest(prompt="t"), sid)
+
+        row = await cc_sessions.get_by_id(db, sid)
+        assert row["status"] == "failed"
+        assert row["input_tokens"] == 42000
+        assert row["output_tokens"] == 9000
+        assert row["cost_usd"] == 1.25
+        meta = json.loads(row["metadata"])
+        assert meta["output_text"] == "partial findings tail"
+        assert meta["cc_session_id"] == "cc-timeout-9"
+        assert meta["transcript_path"].endswith("cc-timeout-9.jsonl")
+        assert meta["partial_output_path"].endswith("-partial.md")
+        assert Path(meta["partial_output_path"]).read_text() == "partial findings tail"
+
+    async def test_cc_identity_recorded_as_soon_as_known(self, db, tmp_path, monkeypatch):
+        # The init event names the CC session long before the run ends; that
+        # identity (and its transcript path) must survive a later failure
+        # whose error never learned it (#3045).
+        import genesis.cc.direct_session as ds
+        from genesis.cc.types import CCInvocation
+
+        monkeypatch.setattr(ds.Path, "home", lambda: tmp_path)
+        invoker = AsyncMock()
+
+        async def fake_run(invocation, on_event=None):
+            await on_event(StreamEvent(event_type="init", session_id="cc-early-1"))
+            raise RuntimeError("kaboom")
+
+        invoker.run_streaming = fake_run
+        runner, sm = _runner_with_real_session_manager(db, invoker)
+        runner._build_invocation = lambda _req, _sid: CCInvocation(prompt="x")
+        sid = await _background_session(sm)
+
+        with pytest.raises(RuntimeError):
+            await runner._run_session(DirectSessionRequest(prompt="t"), sid)
+
+        row = await cc_sessions.get_by_id(db, sid)
+        meta = json.loads(row["metadata"])
+        assert meta["cc_session_id"] == "cc-early-1"
+        assert meta["transcript_path"].endswith("cc-early-1.jsonl")

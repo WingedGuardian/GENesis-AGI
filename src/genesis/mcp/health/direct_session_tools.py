@@ -242,6 +242,9 @@ async def _lookup_session(db, session_id: str) -> dict | None:
         "profile": metadata.get("profile"),
         "output_preview": (metadata.get("output_text") or "")[:500],
         "transcript_path": metadata.get("transcript_path"),
+        # Full partial output of a timed-out session (#3045); output_preview
+        # above is only its first 500 chars.
+        "partial_output_path": metadata.get("partial_output_path"),
         "tools_summary": metadata.get("tools_summary", {}),
         # A run that dropped an over-limit stream line built `tools_summary`
         # from the events the reader PARSED, so it is a floor rather than an

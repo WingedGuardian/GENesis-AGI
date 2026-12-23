@@ -1655,6 +1655,105 @@ async def test_run_streaming_timeout_returns_partial(invoker, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_run_streaming_timeout_carries_partial_evidence(invoker, monkeypatch):
+    """A timeout carries the partial text, CC session id and summed usage.
+
+    Regression (#3045): the raise kept only the character count, so a
+    timed-out direct session recorded no output, no transcript path and
+    zero tokens. Usage is summed per assistant message by its latest
+    snapshot per message id: one message split across stream lines repeats
+    its usage snapshot, while a streaming fragment's snapshot can grow --
+    neither may be summed in full, and the grown value must not be dropped
+    in favour of the first fragment's.
+    """
+    monkeypatch.setattr("genesis.util.proc_kill.os.killpg", lambda *a: None)
+    events = [
+        {"type": "system", "subtype": "init", "session_id": "cc-timeout-1"},
+        {
+            "type": "assistant",
+            "session_id": "cc-timeout-1",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "hello "}],
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "cc-timeout-1",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "world"}],
+                "usage": {"input_tokens": 100, "output_tokens": 25},
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "cc-timeout-1",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "!"}],
+                "usage": {"input_tokens": 100, "output_tokens": 25},
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "cc-timeout-1",
+            "message": {
+                "id": "msg_2",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "tail"}],
+                "usage": {"input_tokens": 50, "output_tokens": 5},
+            },
+        },
+    ]
+    data = _make_stream_lines(*events)
+
+    mock_proc = AsyncMock()
+
+    class _SlowStdout:
+        def __init__(self, payload: bytes):
+            self._lines = payload.splitlines(keepends=True)
+            self._i = 0
+
+        async def readline(self) -> bytes:
+            if self._i < len(self._lines):
+                line = self._lines[self._i]
+                self._i += 1
+                return line
+            await asyncio.sleep(3600)  # hang, do not EOF
+            return b""
+
+    mock_proc.stdout = _SlowStdout(data)
+    mock_proc.stdin = _make_mock_stdin()
+    mock_proc.stderr = _make_mock_stderr()
+    mock_proc.pid = 99999
+    mock_proc.kill = MagicMock()
+    mock_proc.wait = AsyncMock()
+    mock_proc.returncode = -9
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=mock_proc),
+        pytest.raises(CCTimeoutError, match="Timeout") as raised,
+    ):
+        await invoker.run_streaming(
+            CCInvocation(prompt="hello", timeout_s=0),
+        )
+    exc = raised.value
+    assert exc.partial_text == "hello world!tail"
+    assert exc.cc_session_id == "cc-timeout-1"
+    # msg_1's latest snapshot (100 in / 25 out), counted once despite the
+    # identical repeat, plus msg_2 (50 in / 5 out) -- not the first
+    # fragment's 10 output tokens, and not every fragment summed (65).
+    assert exc.input_tokens == 150
+    assert exc.output_tokens == 30
+    assert exc.model_used == "claude-sonnet-4-5"
+
+
+@pytest.mark.asyncio
 async def test_run_streaming_no_callback(invoker):
     """run_streaming works fine with on_event=None."""
     events = [

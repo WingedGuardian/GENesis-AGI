@@ -126,6 +126,51 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
         return None
 
 
+def _partial_artifact_path(session_id: str) -> Path:
+    return Path.home() / ".genesis" / "output" / f"bg-session-{session_id}-partial.md"
+
+
+def _write_partial_artifact(session_id: str, raw: str) -> str | None:
+    """Persist a timed-out session's partial output (#3045).
+
+    A timeout used to keep only the character count in the error string, so
+    the work the session had already produced was recoverable only by
+    hunting its transcript by mtime. The partial text goes to
+    ``~/.genesis/output`` (distinct from the result artifact, whose
+    no-overwrite rule protects a full result file) so the failure notice and
+    ``direct_session_status`` can point at it. Returns the path, or None if
+    the write failed.
+    """
+    try:
+        path = _partial_artifact_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, raw, encoding="utf-8", overwrite=True)
+        return str(path)
+    except Exception:
+        logger.error(
+            "Failed to write partial artifact for %s",
+            session_id[:8],
+            exc_info=True,
+        )
+        return None
+
+
+def _transcript_path_for(request: DirectSessionRequest, cc_session_id: str) -> str:
+    """CC transcript path for a session id, "" when there is none to name.
+
+    Derived from the running session's id alone (``_store_result`` had the
+    only copy, reached only at the end of a run) so the path can be recorded
+    as soon as the id is known and reused on the failure path (#3045).
+    Contained peers run with no transcript on this surface.
+    """
+    if not cc_session_id or request.contained_peer:
+        return ""
+    project_key = cc_project_key(background_session_dir())
+    return str(
+        Path.home() / ".claude" / "projects" / project_key / f"{cc_session_id}.jsonl"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-session CC Bash-sandbox isolation (background dispatch sessions)
 # ---------------------------------------------------------------------------
@@ -1051,6 +1096,12 @@ class DirectSessionResult:
     roster_model: str = ""  # roster NAME the chokepoint selected (peer name or "claude")
     stream_lines_dropped: int = 0
     partial: bool = False
+    # Where the full record lives when the run did not finish (#3045): the CC
+    # transcript (derived from cc_session_id, recorded as soon as that id is
+    # known) and, on a timeout, the persisted partial output file. Empty when
+    # unavailable; the failure notice names whichever exist.
+    transcript_path: str = ""
+    partial_output_path: str = ""
     # How the run was recorded on its cc_sessions row (crud.cc_sessions.OUTCOMES).
     # A clean exit can still be a stop (partial, or self-reported blocked or
     # failed), so the messages below read this, not ``success``.
@@ -1496,8 +1547,17 @@ class DirectSessionRunner:
         # (a restart during delivery) must not rewrite that record.
         completed = False
 
+        # Set once the init event names the CC session: its transcript path is
+        # recorded then (#3045), not only when the run ends -- a timeout, a
+        # cancel or a crash between the two must not leave the record pointing
+        # nowhere while the transcript sits on disk.
+        cc_identity_recorded = False
+
         async def on_event(event: StreamEvent) -> None:
-            nonlocal inventory
+            nonlocal inventory, cc_identity_recorded
+            if not cc_identity_recorded and event.session_id:
+                cc_identity_recorded = True
+                await self._record_cc_identity(session_id, request, event.session_id)
             for name, tool_input in event.tool_uses():
                 inventory = rate_limit_park.merge_inventory(
                     inventory, rate_limit_park.ran_inventory([(name, tool_input)]),
@@ -1514,6 +1574,7 @@ class DirectSessionRunner:
 
             elapsed = time.monotonic() - start
             result = self._result(session_id, output, telemetry, elapsed)
+            result.transcript_path = _transcript_path_for(request, result.cc_session_id)
 
             # Persist result in session metadata (merge, don't overwrite).
             # A dropped over-limit stream line is recorded alongside the result:
@@ -1817,13 +1878,33 @@ class DirectSessionRunner:
         ``raise`` to preserve the original propagate-after-record contract.
         """
         elapsed = time.monotonic() - start
+        # A timeout/drop error carries what the run produced and spent before
+        # it was killed (#3045): keep the partial text (persisted below, and
+        # stored truncated in metadata so direct_session_status previews it),
+        # the CC session id behind the transcript path, and the usage. A
+        # plain failure carries none of it and records exactly what it did
+        # before -- getattr defaults keep this path identical for those.
+        partial_text = getattr(exc, "partial_text", "") or ""
+        cc_session_id = getattr(exc, "cc_session_id", None) or ""
         error_result = DirectSessionResult(
             session_id=session_id,
+            cc_session_id=cc_session_id,
             success=False,
+            output_text=partial_text,
             error=f"{type(exc).__name__}: {exc}",
+            cost_usd=float(getattr(exc, "cost_usd", 0.0) or 0.0),
+            input_tokens=int(getattr(exc, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(exc, "output_tokens", 0) or 0),
             duration_s=round(elapsed, 1),
             tools_called=telemetry,
+            model_used=getattr(exc, "model_used", "") or "",
+            partial=bool(partial_text),
+            transcript_path=_transcript_path_for(request, cc_session_id),
         )
+        if partial_text:
+            path = _write_partial_artifact(session_id, partial_text)
+            if path:
+                error_result.partial_output_path = path
 
         # Best-effort: persist failure and notify. Terminal status BEFORE the
         # outcome embed (same ordering as the cancel handler): _record_proposal_outcome
@@ -1834,6 +1915,9 @@ class DirectSessionRunner:
             await self._session_manager.fail(
                 session_id,
                 reason=str(exc)[:500],
+                cost_usd=error_result.cost_usd,
+                input_tokens=error_result.input_tokens,
+                output_tokens=error_result.output_tokens,
             )
             await self._record_proposal_outcome(request, error_result)
         except Exception:
@@ -2296,6 +2380,58 @@ class DirectSessionRunner:
             **routing,
         )
 
+    @staticmethod
+    async def _read_metadata(db: object, session_id: str) -> dict:
+        """The session row's metadata as a dict ({} when absent/malformed)."""
+        from genesis.db.crud import cc_sessions
+
+        row = await cc_sessions.get_by_id(db, session_id)
+        meta: dict = {}
+        if row and row.get("metadata"):
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                loaded = json.loads(row["metadata"])
+                # Guard non-dict JSON roots (array/str/number) so a caller's
+                # .update can't AttributeError on a malformed/foreign blob.
+                if isinstance(loaded, dict):
+                    meta = loaded
+        return meta
+
+    async def _record_cc_identity(
+        self, session_id: str, request: DirectSessionRequest, cc_session_id: str,
+    ) -> None:
+        """Record the CC session id and its transcript path mid-run (#3045).
+
+        Called from ``on_event`` when the init event first names the CC
+        session, so the record points at the transcript from that moment --
+        a timeout, cancel or host crash afterwards leaves ``_store_result``
+        nothing to rediscover. Best-effort: a failed write is logged, never
+        raised into the stream (which would kill the very run it describes).
+        """
+        db = getattr(self._rt, "_db", None)
+        if db is None or not cc_session_id:
+            return
+        try:
+            existing = await self._read_metadata(db, session_id)
+            if existing.get("cc_session_id") == cc_session_id:
+                return
+            existing.update(
+                {
+                    "cc_session_id": cc_session_id,
+                    "transcript_path": _transcript_path_for(request, cc_session_id),
+                }
+            )
+            await db.execute(
+                "UPDATE cc_sessions SET metadata = ? WHERE id = ?",
+                (json.dumps(existing), session_id),
+            )
+            await db.commit()
+        except Exception:
+            logger.debug(
+                "Failed to record CC identity for %s (non-fatal)",
+                session_id[:8],
+                exc_info=True,
+            )
+
     async def _store_result(
         self,
         session_id: str,
@@ -2310,36 +2446,23 @@ class DirectSessionRunner:
         ``{"park_id": ...}`` that lets campaign bookkeeping follow a parked
         session to its resumed delivery instead of recording a false error).
         """
-        from genesis.db.crud import cc_sessions
-
         db = getattr(self._rt, "_db", None)
         if db is None:
             return
 
-        row = await cc_sessions.get_by_id(db, session_id)
-        existing = {}
-        if row and row.get("metadata"):
-            with contextlib.suppress(json.JSONDecodeError, TypeError):
-                loaded = json.loads(row["metadata"])
-                # Guard non-dict JSON roots (array/str/number) so existing.update
-                # below can't AttributeError on a malformed/foreign metadata blob.
-                if isinstance(loaded, dict):
-                    existing = loaded
+        existing = await self._read_metadata(db, session_id)
 
         tool_counts = self._summarize_tools(result.tools_called)
 
-        # Derive transcript path from CC's project-key convention:
-        # working_dir ~/.genesis/background-sessions → project key
-        # -home-ubuntu--genesis-background-sessions → transcript .jsonl.
-        # NOTE: CC encodes EVERY non-alphanumeric char (incl. the leading
-        # dot of ~/.genesis) as '-', so use cc_project_key — a bare
-        # .replace("/", "-") leaves the dot and yields a wrong path.
-        transcript_path = ""
-        if result.cc_session_id and not request.contained_peer:
-            project_key = cc_project_key(background_session_dir())
-            transcript_path = str(
-                Path.home() / ".claude" / "projects" / project_key / f"{result.cc_session_id}.jsonl"
-            )
+        # Derive transcript path from CC's project-key convention (see
+        # _transcript_path_for). A result that never learned the CC session
+        # id -- the usual shape on a failure -- must not clobber the identity
+        # recorded when the init event named it (#3045): preserve whatever is
+        # already stored rather than writing "" over it.
+        transcript_path = _transcript_path_for(request, result.cc_session_id) or (
+            existing.get("transcript_path") or ""
+        )
+        cc_session_id = result.cc_session_id or (existing.get("cc_session_id") or "")
 
         existing.update(
             {
@@ -2348,13 +2471,15 @@ class DirectSessionRunner:
                 "origin_caller_context": request.origin_caller_context,
                 "output_text": result.output_text[:_STORED_OUTPUT_CAP],
                 "tools_summary": tool_counts,
-                "cc_session_id": result.cc_session_id,
+                "cc_session_id": cc_session_id,
                 "transcript_path": transcript_path,
                 "error": result.error,
                 "model_used": result.model_used,
                 "duration_s": result.duration_s,
             }
         )
+        if result.partial_output_path:
+            existing["partial_output_path"] = result.partial_output_path
 
         # Roster resume continuity: record the endpoint a routed session ran on,
         # keyed off the roster model NAME the chokepoint selected (ground truth),
@@ -2424,6 +2549,18 @@ class DirectSessionRunner:
             f"{'Error' if result.error else 'Reason'}: {html_mod.escape(why)}\n\n"
             f"Tools before it stopped: {tools_str}"
         )
+        # What the run spent and where its partial work lives (#3045) -- the
+        # broadcast alert used to carry the error alone, so a timed-out
+        # session read as free with its output unfindable.
+        if result.cost_usd or result.input_tokens or result.output_tokens:
+            body += (
+                f"\nCost before it stopped: ${result.cost_usd:.4f} | "
+                f"Tokens: {result.input_tokens:,} in / {result.output_tokens:,} out"
+            )
+        if result.partial_output_path:
+            body += f"\nPartial output: {html_mod.escape(result.partial_output_path)}"
+        if result.transcript_path:
+            body += f"\nTranscript: {html_mod.escape(result.transcript_path)}"
 
         try:
             from genesis.outreach.types import OutreachCategory, OutreachRequest
@@ -2558,6 +2695,10 @@ class DirectSessionRunner:
             partial=outcome == "partial",
             outcome=outcome,
             outcome_reason=row.get("outcome_reason"),
+            # A resent failure notice carries the same pointers the first send
+            # did (#3045), read back from what _store_result recorded.
+            transcript_path=meta.get("transcript_path") or "",
+            partial_output_path=meta.get("partial_output_path") or "",
         )
         await self._deliver_result_to_origin(request, result)
 
@@ -2615,6 +2756,26 @@ class DirectSessionRunner:
                 if result.success
                 else f"Task did not complete: {result.error or 'unknown error'}"
             )
+            if not result.success:
+                if result.output_text:
+                    # The requester is owed what the session produced before
+                    # it stopped, not only the error string (#3045): a short
+                    # tail inline, and the full partial text by path. The
+                    # oversized handling below still applies to the whole.
+                    tail = result.output_text[-800:]
+                    raw += f"\n\nPartial output before it stopped (tail):\n{tail}"
+                    if result.partial_output_path:
+                        raw += (
+                            "\n\nFull partial output saved to: "
+                            f"{result.partial_output_path}"
+                        )
+                # The transcript pointer is owed independently of any inline
+                # tail: a run that timed out during thinking or tool use may
+                # have emitted no assistant text at all, yet its transcript
+                # (keyed by the session id captured early) is exactly the
+                # recovery pointer the requester needs.
+                if result.transcript_path:
+                    raw += f"\n\nFull transcript: {result.transcript_path}"
             # A stop reads as a stop, never as a clean finish: this send is
             # stamped paged below, so the hourly page will not report it.
             if not result.success:
