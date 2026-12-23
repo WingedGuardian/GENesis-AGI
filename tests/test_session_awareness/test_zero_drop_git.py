@@ -960,3 +960,75 @@ async def test_a_branch_SHARING_A_NAME_WITH_A_TAG_is_emitted_unambiguously(repo)
     assert "heads/foo" not in names, (
         "a disambiguated short ref misses both the ls-remote and PR joins"
     )
+
+
+# ── Two-phase status (#4017): fast tracked-only first, slow untracked second ──
+
+
+def _phase_runner(*, fast_rc=0, fast_out="", slow_rc=0, slow_out="", calls=None):
+    async def _runner(argv, timeout):
+        mode = "all" if "--untracked-files=all" in argv else "no"
+        if calls is not None:
+            calls.append(mode)
+        assert "--no-optional-locks" in argv, f"phase argv lost the read-only flag: {argv}"
+        if mode == "no":
+            return fast_rc, fast_out, "fast failed" if fast_rc else ""
+        return slow_rc, slow_out, "git call timed out after 30.0s" if slow_rc else ""
+
+    return _runner
+
+
+async def test_a_dirty_tree_whose_SLOW_phase_times_out_falls_back_to_the_fast_entries():
+    """#4017: 136 of 191 sweeps held `worktrees` unreadable on the 30s status
+    timeout. A tree the fast phase already proved dirty must not be held for
+    want of its untracked walk — the tracked entries are a known-dirty answer,
+    marked incomplete, not an error."""
+    out = await worktree_status(
+        "/wt",
+        runner=_phase_runner(fast_out="M  tracked.py\0", slow_rc=124),
+    )
+    assert "error" not in out, out
+    assert out["entries"] == [("M ", "tracked.py")]
+    assert out["untracked_checked"] is False
+
+
+async def test_a_CLEAN_tree_whose_slow_phase_times_out_stays_an_error():
+    """The other direction, deliberately not softened: fast-clean plus a timed
+    out slow phase proves nothing about untracked work, so clean may not be
+    claimed. Held, exactly as the one-phase form held it."""
+    out = await worktree_status("/wt", runner=_phase_runner(fast_out="", slow_rc=124))
+    assert "error" in out and "124" in out["error"], out
+
+
+async def test_a_slow_FAST_scan_skips_the_slow_phase_for_a_dirty_tree():
+    """The per-tree cost measurement drives the skip: a tracked-only scan that
+    already took seconds marks a tree whose untracked walk is the timeout
+    risk. Threshold 0 makes every fast scan "slow" without sleeping, and the
+    runner proves the slow phase was never attempted."""
+    calls: list[str] = []
+    out = await worktree_status(
+        "/wt",
+        runner=_phase_runner(fast_out="M  tracked.py\0", slow_out="?? new.py\0", calls=calls),
+        slow_skip_after_fast_s=0.0,
+    )
+    assert calls == ["no"], f"the slow phase ran for a tree the fast phase already proved dirty: {calls}"
+    assert out["entries"] == [("M ", "tracked.py")]
+    assert out["untracked_checked"] is False
+
+
+async def test_a_failed_fast_phase_attempts_no_slow_phase():
+    """A failed read is a failed read: no second call rescues it, and the fast
+    phase goes first precisely so this is the only call a dead tree pays."""
+    calls: list[str] = []
+    out = await worktree_status("/wt", runner=_phase_runner(fast_rc=128, calls=calls))
+    assert "error" in out and "128" in out["error"], out
+    assert calls == ["no"]
+
+
+async def test_a_clean_fast_phase_still_requires_the_slow_phase(repo):
+    """Against real git: a worktree whose only work is untracked reads clean
+    in the fast phase and MUST come back from the slow phase, complete and
+    unmarked — the shape callers have always seen."""
+    (repo / "only-untracked.py").write_text("x\n")
+    out = await worktree_status(str(repo))
+    assert out == {"entries": [("??", "only-untracked.py")]}, out

@@ -86,6 +86,47 @@ def _freshness(last_run: dict, *, now: datetime) -> dict:
     }
 
 
+def _degraded_persistence(last_run: dict, *, now: datetime) -> dict:
+    """Per-key degradation age: ``{key: {since, consecutive_runs, age_seconds}}``.
+
+    The run record's ``degraded_since`` (#4017), validated on the way out: the
+    record is unvalidated JSON beyond its container, so an entry that is not a
+    dict with a string ``since`` and an int (not bool) run count is dropped
+    rather than rendered — a read-only status tool reports what it can date
+    and omits what it cannot, never raises on a hand-edited file. ``age_seconds``
+    is computed against *now* (naive read as UTC, as everywhere here) and is
+    None when ``since`` does not parse; a future ``since`` yields a negative
+    age, which is left visible rather than clamped, for the same reason
+    ``_freshness`` surfaces its future-dated verdict instead of hiding it.
+    """
+    raw = last_run.get("degraded_since")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        since = entry.get("since")
+        runs = entry.get("consecutive_runs")
+        if not isinstance(since, str) or not since:
+            continue
+        if not isinstance(runs, int) or isinstance(runs, bool):
+            continue
+        try:
+            parsed = datetime.fromisoformat(since)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            age_seconds = int((now - parsed).total_seconds())
+        except (ValueError, TypeError):
+            age_seconds = None
+        out[key] = {
+            "since": since,
+            "consecutive_runs": runs,
+            "age_seconds": age_seconds,
+        }
+    return out
+
+
 async def _impl_zero_drop_status(db, *, now: datetime, limit: int | None = None) -> dict:
     """Assemble the board. Untrusted repository text reaches a model here.
 
@@ -144,6 +185,10 @@ async def _impl_zero_drop_status(db, *, now: datetime, limit: int | None = None)
             "coverage": last_run.get("coverage"),
             "frozen_classes": last_run.get("frozen_classes") or [],
             "degraded": {k: _neutralise(str(v)) for k, v in degraded.items()},
+            # How long each degraded key has persisted (#4017): a chronic leg
+            # (136 of 191 sweeps) and a one-off are the same key set until
+            # this says otherwise. Validated and aged in `_degraded_persistence`.
+            "degraded_since": _degraded_persistence(last_run, now=now),
             "blind": bool(degraded),
             # The record has carried this from the start and no surface showed
             # it, so a failed blindness-alert write was invisible to the one

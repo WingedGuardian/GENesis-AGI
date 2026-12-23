@@ -29,8 +29,11 @@ later sweep until process death, with nothing attached to notice):
 - ref sweep 60s — MEASURED 84ms over 209 refs on this install (2026-09-05),
   so ~700x headroom; the failure mode is a locked/corrupt object store.
 - ls-remote 30s — one network round-trip, MEASURED 0.39s.
-- per-worktree status 30s — local, but a worktree under a dead network mount
-  would hang; 161 worktrees means one hang must not eat the whole sweep.
+- per-worktree status 30s per phase — local, but a worktree under a dead
+  network mount would hang; 161 worktrees means one hang must not eat the
+  whole sweep. ``worktree_status`` runs a tracked-only fast phase first and
+  only pays the untracked walk for trees the fast phase did not already prove
+  dirty (see ``FAST_ONLY_AFTER_S``).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
@@ -48,6 +52,16 @@ Runner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
 REF_SWEEP_TIMEOUT_S = 60.0
 LS_REMOTE_TIMEOUT_S = 30.0
 STATUS_TIMEOUT_S = 30.0
+# A tracked-only ("fast") status scan that already took this long marks a tree
+# large enough that its untracked scan is the timeout risk #4017 measured (136
+# of 191 sweeps held `worktrees` unreadable on the 30s status timeout). Past
+# this, a tree the fast form already proved DIRTY is reported from the fast
+# form alone rather than spending another timeout learning its untracked
+# detail; a tree the fast form proved CLEAN still gets the slow form, because
+# clean may not be claimed without looking for untracked work. A third of the
+# per-call timeout: well above any healthy small-tree scan, well below a scan
+# that would eat the whole timeout twice.
+FAST_ONLY_AFTER_S = STATUS_TIMEOUT_S / 3
 # Ancestry/rev-list are pure local object-store reads on two commits that are
 # already resolved — no walk of the whole history, no network. They run only
 # for branches whose tip differs from the evidence being tested (MEASURED
@@ -438,6 +452,39 @@ async def is_ancestor(
     return None
 
 
+async def is_shallow_repository(root: str, *, runner: Runner | None = None) -> bool | None:
+    """Is *root* a shallow clone? ``None`` when unanswerable.
+
+    The caller needs this before PERSISTING a negative ancestry verdict: in a
+    shallow history ``merge-base --is-ancestor`` answers ``False`` for a pair
+    whose connecting history is past the shallow cut even when both commits
+    are present, and fetching the missing history (``--unshallow``) can flip
+    the same pair to ``True`` without either SHA changing (Codex P2,
+    PR #5625). A negative verdict measured here is therefore not a proof —
+    it is the absence of a path through history this clone does not hold.
+    A POSITIVE verdict needs no such guard: a path found in the shallow
+    history is present in the full history too.
+
+    ``None`` (the probe failed, or git printed neither ``true`` nor
+    ``false``) is the caller's cue to treat the repository as shallow for
+    persistence purposes: keep positives, re-probe negatives next sweep.
+    """
+    run = runner or default_runner
+    rc, out, err = await run(
+        _git(root, "rev-parse", "--is-shallow-repository"), REF_SWEEP_TIMEOUT_S
+    )
+    if rc != 0:
+        logger.debug("zero_drop is-shallow unanswerable (rc=%s): %s", rc, err.strip()[:200])
+        return None
+    answer = out.strip()
+    if answer == "true":
+        return True
+    if answer == "false":
+        return False
+    logger.debug("zero_drop is-shallow unanswerable (output=%r)", answer[:80])
+    return None
+
+
 async def count_unique_work_commits(
     root: str, exclude: str, include: str, *, runner: Runner | None = None
 ) -> int | None:
@@ -730,7 +777,12 @@ def parse_status_z(payload: str) -> tuple[list[tuple[str, str]], int]:
     return entries, unparsed
 
 
-async def worktree_status(path: str, *, runner: Runner | None = None) -> dict:
+async def worktree_status(
+    path: str,
+    *,
+    runner: Runner | None = None,
+    slow_skip_after_fast_s: float = FAST_ONLY_AFTER_S,
+) -> dict:
     """Uncommitted state of one worktree as ``{"entries": [(xy, path), ...]}``.
 
     Untracked files count. An untracked source file IS stranded work — the
@@ -749,22 +801,94 @@ async def worktree_status(path: str, *, runner: Runner | None = None) -> dict:
     file; `-uall` listed each child and gained the new one.
     It also makes the sentence above true — under the default, "an untracked
     source file" inside a new directory was exactly what could NOT be seen.
-    Cost MEASURED across 14 real worktrees on this install: identical entry
-    counts either way (delta 0), because the build/temp output is gitignored. A
-    clone where it is not is bounded by ``STATUS_TIMEOUT_S``, and a timeout
-    degrades the class to HELD rather than clean.
+
+    **Two phases, because the one-phase form timed out into permanence.**
+    MEASURED #4017 over 191 consecutive sweeps on a live install: `worktrees`
+    (unreadable) in 136 runs, the recent ones being ``git status`` hitting the
+    30s timeout on large worktrees, freezing those findings forever. So the
+    status runs fast first — ``--untracked-files=no``, tracked changes only,
+    which skips the untracked walk entirely (``--no-optional-locks`` already
+    rides on every argv via ``_git()``) — and timed:
+
+    - fast DIRTY, fast scan slow (``>= slow_skip_after_fast_s``): report the
+      tracked entries with ``untracked_checked: False``. The tree is known
+      dirty; spending a second timeout on its untracked walk is what froze it.
+      Stated cost: the entry list (and so the dirty-state key and the
+      untracked count) omits untracked files for THIS sighting, so a new
+      untracked file inside an already tracked-dirty tree does not move the
+      key until a run does the slow form. That is a strictly smaller lie than
+      the previous answer — HELD forever, reporting nothing.
+    - fast DIRTY, fast scan quick: run the slow form for the complete list.
+      If it fails or times out, fall back to the fast entries (same
+      ``untracked_checked: False`` marker) instead of holding a tree already
+      proven dirty.
+    - fast CLEAN: the slow form is still mandatory — "clean" may not be
+      claimed without looking for untracked work — and a slow failure stays an
+      error (HELD), exactly as before.
+    - fast failure of any kind: an error, and the slow form is not attempted.
+      Garbled fast output is not rescued by a second call that would very
+      likely garble the same way, and a failed call is a failed read.
+
+    A complete read returns exactly ``{"entries": [...]}``; the extra keys
+    appear only on the two incomplete-dirty paths, so callers that never asked
+    about completeness see the shape they always saw.
     """
     run = runner or default_runner
-    rc, out, err = await run(
-        _git(path, "status", "--porcelain", "-z", "--untracked-files=all"),
-        STATUS_TIMEOUT_S,
-    )
-    if rc != 0:
+
+    async def _status(untracked: str) -> tuple[int, str, str]:
+        return await run(
+            _git(path, "status", "--porcelain", "-z", f"--untracked-files={untracked}"),
+            STATUS_TIMEOUT_S,
+        )
+
+    def _error(rc: int, err: str) -> dict:
         return {"error": f"status failed (rc={rc}): {err.strip()[:200]}"}
-    entries, unparsed = parse_status_z(out)
-    if unparsed:
-        # A successful CALL with unreadable OUTPUT is still a failed read. The
-        # rc check above only catches the former; without this, a garbled
-        # porcelain stream reported a CLEAN worktree.
-        return {"error": f"status: {unparsed} unparseable porcelain record(s)"}
+
+    def _parse(out: str) -> tuple[list[tuple[str, str]], dict | None]:
+        entries, unparsed = parse_status_z(out)
+        if unparsed:
+            # A successful CALL with unreadable OUTPUT is still a failed read.
+            # The rc check catches only the former; without this, a garbled
+            # porcelain stream reported a CLEAN worktree.
+            return entries, {
+                "error": f"status: {unparsed} unparseable porcelain record(s)"
+            }
+        return entries, None
+
+    fast_started = time.monotonic()
+    rc, out, err = await _status("no")
+    fast_s = time.monotonic() - fast_started
+    if rc != 0:
+        return _error(rc, err)
+    fast_entries, fast_error = _parse(out)
+    if fast_error is not None:
+        return fast_error
+
+    if fast_entries and fast_s >= slow_skip_after_fast_s:
+        return {
+            "entries": fast_entries,
+            "untracked_checked": False,
+            "fast_s": round(fast_s, 3),
+        }
+
+    rc, out, err = await _status("all")
+    if rc != 0:
+        if fast_entries:
+            return {
+                "entries": fast_entries,
+                "untracked_checked": False,
+                "fast_s": round(fast_s, 3),
+                "slow_error": f"status failed (rc={rc}): {err.strip()[:200]}",
+            }
+        return _error(rc, err)
+    entries, slow_error = _parse(out)
+    if slow_error is not None:
+        if fast_entries:
+            return {
+                "entries": fast_entries,
+                "untracked_checked": False,
+                "fast_s": round(fast_s, 3),
+                "slow_error": slow_error["error"],
+            }
+        return slow_error
     return {"entries": entries}

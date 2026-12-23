@@ -273,6 +273,21 @@ def test_untracked_files_count_as_stranded_work():
     assert out["stages"]["flagged_dirty"] == 1
     details = out["findings"][0]["details"]
     assert (details["tracked_changes"], details["untracked_files"]) == (0, 1)
+    assert "untracked_checked" not in details, "a complete read carries no incomplete marker"
+
+
+def test_an_unchecked_untracked_set_is_MARKED_in_the_persisted_finding():
+    """A tracked-only fallback read never enumerated untracked files, so the
+    finding's `untracked_files: 0` must not read as a measured zero: the
+    marker has to survive into the persisted details `zero_drop_status`
+    returns, not stop at the observation."""
+    obs = _wt(entries=[("M ", "f.py")])
+    obs["untracked_checked"] = False
+    out = classify_worktrees([obs], now=NOW, min_age_hours=6)
+    assert out["stages"]["flagged_dirty"] == 1
+    details = out["findings"][0]["details"]
+    assert details["untracked_checked"] is False
+    assert details["untracked_files"] == 0, "the count stays, the marker qualifies it"
 
 
 def test_clean_worktree_is_not_a_finding():

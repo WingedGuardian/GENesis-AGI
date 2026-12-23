@@ -99,6 +99,37 @@ async def test_status_surfaces_a_blind_leg(db, last_run):
     assert "FROZEN" in out["detector"]["coverage"]
 
 
+async def test_status_reports_how_long_each_degradation_HAS_PERSISTED(db, last_run):
+    """#4017: a chronic leg and a one-off are the same `degraded` key set until
+    the persistence clock separates them. Ages are computed against `now`;
+    malformed nested entries in the unvalidated record are dropped, never
+    raised on."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    since = (now - timedelta(hours=30)).isoformat()
+    last_run(
+        {
+            "computed_at": now.isoformat(),
+            "degraded": {"worktrees": "3 of 161 worktrees unreadable"},
+            "degraded_since": {
+                "worktrees": {"since": since, "consecutive_runs": 136},
+                "garbage_entry": "not-a-dict",
+                "bool_runs": {"since": since, "consecutive_runs": True},
+                "bad_since": {"since": "not-a-date", "consecutive_runs": 2},
+            },
+        }
+    )
+    out = await _impl_zero_drop_status(db, now=now)
+
+    persisted = out["detector"]["degraded_since"]
+    assert persisted["worktrees"]["since"] == since
+    assert persisted["worktrees"]["consecutive_runs"] == 136
+    assert 30 * 3600 <= persisted["worktrees"]["age_seconds"] < 30 * 3600 + 60
+    assert "garbage_entry" not in persisted and "bool_runs" not in persisted
+    assert persisted["bad_since"]["age_seconds"] is None
+
+
 async def test_ack_records_the_tip_it_was_granted_at(db, last_run):
     await zd.apply_sweep(db, class_=CLS, present=[_f(tip="aaa111")], run_id="r1")
 
