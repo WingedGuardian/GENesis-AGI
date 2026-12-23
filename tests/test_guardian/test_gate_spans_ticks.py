@@ -1216,3 +1216,248 @@ def test_an_owner_list_with_no_usable_id_warns_without_the_value(world: World, c
         assert _allowed_users(world.config) is None
     assert "no usable id" in caplog.text
     assert "²" not in caplog.text
+
+
+# ── round 4 ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["maintenance", "gateway"])
+async def test_c4954445787_a_stand_down_found_mid_check_ends_the_check(world: World, kind: str):
+    """A host stand-down seen while servicing the question ends the check: no
+    re-diagnosis and no second question in the same check."""
+    w = world
+    await w.tick()
+    if kind == "maintenance":
+        Path(w.config.maintenance_file).write_text("")
+    with patch("genesis.guardian.check._gateway_pause_active", return_value=kind == "gateway"):
+        await w.tick()
+    assert w.on_disk()["open_gate"] is None
+    assert w.diagnose.await_count == 1
+    assert len(w.channel.sends) == 1
+
+
+async def test_c4954445796_a_saved_lock_wait_wins_over_the_executing_reopen(world: World):
+    w = world
+    await _at_gate2(w)
+
+    async def lock_then_killed(*_a, **_kw):
+        w.sm.state.waiting_on_update_lock = True
+        w.sm.mark_down_alert_sent()
+        w.sm.persist()
+        raise _Killed
+
+    w.engine.execute.side_effect = lock_then_killed
+    w.load()
+    w.channel.tap("APPROVE")
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "executing"
+    wait = AsyncMock(return_value=False)
+    with patch("genesis.guardian.check._wait_tick", wait):
+        await w.tick()
+    wait.assert_awaited()
+    assert w.on_disk()["open_gate"] is None
+    assert len(w.channel.sends) == 2
+
+
+async def test_c4954445800_provisioning_waits_while_a_question_is_open(world: World):
+    w = world
+    stubs = await _run_check(w)
+    pool = stubs["_check_storage_pool_and_alert"]
+    assert pool.await_args.kwargs["genesis_down"] is False
+    w.load()
+    w.channel.tap("DENY")
+    stubs = await _run_check(w)  # the check that closes it
+    assert w.on_disk()["open_gate"] is None
+    assert stubs["_check_storage_pool_and_alert"].await_args.kwargs["genesis_down"] is False
+    stubs = await _run_check(w)  # the first check after it closed
+    assert stubs["_check_storage_pool_and_alert"].await_args.kwargs["genesis_down"] is True
+
+
+def _reminder_due_on_disk(w: World) -> dict:
+    disk = w.on_disk()
+    disk["open_gate"]["last_sent_at"] = _ago(4 * 3600 + 5)
+    w.path.write_text(json.dumps(disk))
+    return disk["open_gate"]
+
+
+async def test_c4954445827_a_failed_reminder_keeps_the_delivered_question_answerable(
+    tmp_path: Path,
+):
+    w = World(tmp_path)
+    w.channel = FakeGateChannel(fail_sends_at=(1,))
+    await w.tick()
+    old = _reminder_due_on_disk(w)
+    await w.tick()  # the reminder's send fails
+    gate = w.on_disk()["open_gate"]
+    assert (gate["nonce"], gate["message_id"]) == (old["nonce"], old["message_id"])
+    w.load()
+    w.channel.tap("DENY", nonce=old["nonce"], message_id=old["message_id"])
+    await w.tick()
+    assert w.on_disk()["denied_incident"] is not None
+
+
+async def test_c4954501046_a_reminder_delivered_on_a_retry_edits_the_original(tmp_path: Path):
+    w = World(tmp_path)
+    w.channel = FakeGateChannel(fail_sends_at=(1,))
+    await w.tick()
+    old = _reminder_due_on_disk(w)
+    await w.tick()  # fails
+    await w.tick()  # retried, delivered
+    assert len(w.channel.sends) == 3 and w.channel.sends[2][2] is not None
+    assert any(m == old["message_id"] and "reminder" in t.lower() for m, t in w.channel.edits)
+
+
+@pytest.mark.parametrize("cause", ["x" * 6000, "<" * 6000], ids=["plain", "escaped"])
+def test_c4954501007_gate_1_fits_telegram_with_a_long_cause(cause: str):
+    from genesis.guardian.check import _display_text, _gate1_text, _utf16_units
+
+    text = _gate1_text("container_exists, health_api", cause)
+    assert _utf16_units(_display_text(text)) <= 4096
+    assert "(cut)" in text
+
+
+async def test_c4954501018_a_failed_save_sends_no_deny_ack_and_no_closed_edit(world: World):
+    w = world
+    await w.tick()
+    w.load()
+    w.channel.tap("DENY")
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()
+    assert not any("denied" in t.lower() for _m, t in w.channel.edits)
+    assert not any("Denied" in t for _q, t in w.channel.answers)
+    assert w.on_disk()["open_gate"]["stage"] == "gate1"
+    await w.tick()
+    assert w.on_disk()["open_gate"] is None and w.on_disk()["denied_incident"] is not None
+
+
+async def test_c4954501029_a_failed_write_ahead_sends_no_prompt(world: World):
+    w = world
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()
+    assert w.channel.sends == []
+    assert any("could not send" in t for t in w.titles())
+
+
+def test_c4954501066_a_non_string_stage_is_no_question():
+    from genesis.guardian import gate_record
+
+    assert gate_record.clean_gate({"stage": []}) is None
+    data = StateData.from_dict(
+        {"open_gate": {"stage": []}, "recovery_attempts": 2, "denied_incident": "t"}
+    )
+    assert data.open_gate is None
+    assert data.recovery_attempts == 2 and data.denied_incident == "t"
+
+
+async def test_c4954501018_a_failed_save_of_gate_2_approve_runs_nothing_and_reads_it_again(
+    world: World,
+):
+    w = world
+    await _at_gate2(w)
+    w.load()
+    w.channel.tap("APPROVE")
+    real = ConfirmationStateMachine.persist
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()
+    w.engine.execute.assert_not_awaited()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+    with patch.object(ConfirmationStateMachine, "persist", real):
+        await w.tick()
+    w.engine.execute.assert_awaited_once()
+
+
+_WAIT = {
+    "waiting_on_update_lock": True, "waiting_since": "w", "frozen_gate_sent": True,
+    "gate_attempt_at": "g", "frozen_approved_at": "f", "down_alert_sent": True,
+}
+
+
+async def test_review_sf1_a_failed_close_save_keeps_the_lock_wait(world: World):
+    w = world
+    await w.tick()
+    sm = w.load()
+    for k, v in _WAIT.items():
+        setattr(sm.state, k, v)
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        assert await check._close_gate(sm, w.channel, "x", clear_latch=True) is False
+    assert {k: getattr(sm.state, k) for k in _WAIT} == _WAIT
+    assert sm.state.open_gate is not None
+
+
+async def test_review_sf1_a_stand_down_with_a_failed_save_writes_nothing_more(world: World):
+    w = world
+    await w.tick()
+    saves = MagicMock(return_value=True)
+    with ExitStack() as stack:
+        for p in w.patches():
+            stack.enter_context(p)
+        stack.enter_context(patch.object(ConfirmationStateMachine, "persist", return_value=False))
+        stack.enter_context(patch.object(ConfirmationStateMachine, "save_state", saves))
+        await check._stand_down_open_gate(w.config, "maintenance")
+    saves.assert_not_called()
+    assert w.on_disk()["open_gate"] is not None
+
+
+async def test_review_sf2_a_failed_save_after_a_failed_diagnosis_sends_no_alert(world: World):
+    w = world
+    await w.tick()
+    disk = w.on_disk()
+    disk["open_gate"]["stage"] = "diagnosing"
+    w.path.write_text(json.dumps(disk))
+    w.diagnose.side_effect = RuntimeError("diagnosis broke")
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick(save=False)
+    assert not [t for t in w.titles() if "diagnosis after your approval failed" in t]
+
+
+async def test_review_sf2_a_failed_save_after_a_gate_2_escalation_leaves_the_message(
+    world: World,
+):
+    from dataclasses import replace
+
+    from genesis.guardian import live_drop
+
+    w = world
+    calls = {"n": 0}
+
+    async def hold(_config, diagnosis):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return diagnosis
+        return replace(
+            diagnosis, recommended_action=RecoveryAction.ESCALATE,
+            escalation=live_drop.WAITING_ON_LOCK,
+        )
+
+    with patch("genesis.guardian.check.live_drop.hold_for_lock", hold):
+        await _at_gate2(w)
+        mid = w.on_disk()["open_gate"]["message_id"]
+        w.load()
+        w.channel.tap("APPROVE")
+        with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+            await w.tick(save=False)
+    assert not [t for m, t in w.channel.edits if m == mid]
+
+
+async def test_review_sf2_a_failed_save_of_answered_taps_answers_nothing(world: World):
+    w = world
+    _allow(w, "7")
+    await w.tick()
+    w.load()
+    w.channel.tap("APPROVE")  # from an unlisted user
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick(save=False)
+    assert w.channel.answers == []
+    await w.tick()
+    assert any("Not authorised" in t for _q, t in w.channel.answers)
+
+
+async def test_review_note1_a_failed_save_of_gate_1_approve_keeps_gate_1(world: World):
+    w = world
+    await w.tick()
+    w.load()
+    w.channel.tap("APPROVE")
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1"
+    assert w.diagnose.await_count == 1

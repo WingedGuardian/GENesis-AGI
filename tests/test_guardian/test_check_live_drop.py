@@ -1623,20 +1623,30 @@ async def test_a_gate_2_approve_with_a_healthy_fresh_snapshot_runs_nothing():
 
 
 async def test_a_gate_2_approve_during_a_stand_down_runs_nothing(tmp_path):
+    """Maintenance begins after Gate 2's APPROVE is consumed, before the
+    post-approval read: that read holds the action."""
     config = GuardianConfig()
-    config.maintenance_file = str(tmp_path / "maintenance")
-    (tmp_path / "maintenance").write_text("1")
-    _, texts, channel = await _run_gates_after_approve(None, config=config)
-    # The stand-down closes the question before any APPROVE is read (#5348).
-    assert any("stood down" in t.lower() for _m, t in channel.edits), channel.edits
+    marker = tmp_path / "maintenance"
+    config.maintenance_file = str(marker)
+    channel = FakeGateChannel()
+
+    async def signals(_c):
+        if (channel.sm.state.open_gate or {}).get("stage") == "executing":
+            marker.write_text("1")
+        return _snapshot(alive=False)
+
+    _, texts, _ = await _run_gates_after_approve(
+        AsyncMock(side_effect=signals), config=config, channel=channel
+    )
+    assert any("did not run" in t and "stood down" in t for t in texts), texts
 
 
-async def _run_gates_after_approve(signals, config=None):
+async def _run_gates_after_approve(signals, config=None, channel=None):
     """Both gates approve a restart; the engine must never be asked to run it."""
     config = config or GuardianConfig()
     engine = MagicMock()
     engine.execute = AsyncMock()
-    channel = FakeGateChannel()
+    channel = channel or FakeGateChannel()
     with (
         patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
         patch(

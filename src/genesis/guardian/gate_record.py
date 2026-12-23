@@ -128,7 +128,10 @@ def _int(value: object) -> bool:
 def clean_gate(raw: object) -> dict | None:
     """The persisted record, or None when it is not one (a hand edit, a
     newer or older writer): an unreadable question is treated as no question."""
-    if not isinstance(raw, dict) or raw.get("stage") not in STAGES:
+    if not isinstance(raw, dict):
+        return None
+    stage = raw.get("stage")
+    if not isinstance(stage, str) or stage not in STAGES:  # [] would raise in `in`
         return None
     nonce = raw.get("nonce")
     if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):

@@ -12,4 +12,6 @@
   your install lists its Telegram users (TELEGRAM_ALLOWED_USERS), only those
   users' taps and replies count; the
   "Cannot confirm main bot is down" warning no longer fires for these two
-  questions.
+  questions. While a recovery question is open, a storage-pool provisioning
+  proposal waits until it is answered or closed, so you get one question at a
+  time.

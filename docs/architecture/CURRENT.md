@@ -3120,8 +3120,11 @@ verified: 204c69c1f 2026-11-22
   decision already acted on (its nonce rotated or the question closed)
   stands; handled update ids are remembered so no tap acts twice; a tap on
   a re-sent question's older message is answered "stale". Unanswered, it is
-  re-sent every 4 h with a fresh nonce, the older message edited to point
-  below. Then the tick returns, so the heartbeat and post-cycle duties run.
+  re-sent every 4 h with a fresh nonce; the older nonce is retired and its
+  message edited to point below only once the new one is delivered (a failed
+  send leaves the older question answerable). Each state save before a send,
+  an edit or a tap's answer is checked: a failed one skips that step and the
+  next check repeats it. Then the tick returns, so the heartbeat and post-cycle duties run.
   Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
   (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
   Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
@@ -3130,7 +3133,8 @@ verified: 204c69c1f 2026-11-22
   escalates, the same one is saved as `executing` before anything runs, and
   the engine's pre-action checkpoint clears the record. A tick that wakes on
   `executing` (killed before that checkpoint) runs nothing and asks Gate 1
-  again. DENY holds for the outage (`denied_incident` + `denied_signals`, the
+  again, unless the engine saved a wait for update.lock first: then the
+  question closes and the lock wait continues. DENY holds for the outage (`denied_incident` + `denied_signals`, the
   signals recorded when Gate 1 opened, which Gate 2 carries, together with
   those failing at the Deny tick, S8): no new question until every signal is alive again, a signal that
   neither showed failing fails (a flapping signal the owner was told about
@@ -3142,7 +3146,9 @@ verified: 204c69c1f 2026-11-22
   clears it in the same state save as the close, before any Telegram call.
   The confirmed_dead auto-reset is skipped while a question is
   open or the outage was denied. A host reboot, maintenance or a gateway
-  pause closes an open question as stood down. Missing keys in an older
+  pause closes an open question as stood down; one seen mid-check ends that
+  check. While a question is open, the storage-pool provisioning proposal
+  waits for the first check after it closes (one owner question at a time). Missing keys in an older
   state file read as no question (today's behaviour). The frozen-lock gate
   keeps its in-tick wait for now.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
