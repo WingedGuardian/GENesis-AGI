@@ -134,8 +134,11 @@ def configure_project(root, env, case):
     elif case in {"guard-crash", "guard-crash-with-deny"}:
         (primary / "scripts/hooks/capped_read_advisory.py").write_text("raise SystemExit(1)\n")
     elif case == "guard-timeout":
-        dispatch = primary / "scripts/codex_shared_guards.py"
-        dispatch.write_text(dispatch.read_text().replace('"capped_read_advisory": 10', '"capped_read_advisory": 1'))
+        dispatch = primary / "scripts/hooks/guard_dispatch.py"
+        source = dispatch.read_text()
+        budget = '"capped_read_advisory": 10'
+        assert source.count(budget) == 1
+        dispatch.write_text(source.replace(budget, '"capped_read_advisory": 1'))
         (primary / "scripts/hooks/capped_read_advisory.py").write_text("import time\ntime.sleep(3)\n")
     elif case == "publish-ask":
         advisory = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -217,8 +220,8 @@ def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
 
 @pytest.mark.parametrize("pid", [1, 12345])
 def test_guard_cleanup_only_signals_a_valid_process_group(tmp_path, monkeypatch, pid):
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    guards = private_module("shared_guard_cleanup", ROOT / "scripts/codex_shared_guards.py")
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/hooks"))
+    guards = private_module("shared_guard_cleanup", ROOT / "scripts/hooks/guard_dispatch.py")
     child = SimpleNamespace(pid=pid, returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
     monkeypatch.setattr(guards.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
     kill_group = Mock()

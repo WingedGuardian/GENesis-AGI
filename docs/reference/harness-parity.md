@@ -10,6 +10,7 @@ the working directory can affect which tools and instructions a session gets.
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
+| Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | No shared commit-review adapter yet |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
@@ -50,3 +51,25 @@ The controls omitted the marker. A separate Antigravity read from the worktree
 root resolved the nested skill with permission to read the inventory. These
 checks cover fresh sessions with the project files in isolation. They leave
 interactive clients, existing sessions and other combinations of rules untested.
+
+## Genesis hook event v1
+
+The shared [guard dispatcher](../../scripts/hooks/guard_dispatch.py) accepts the
+Claude Code tool event shape. Client adapters validate native input, preserve
+the action's absolute working directory, and map tools into these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `hook_event_name` | `PreToolUse` for shell and file checks. `PostToolUse` for shell reporting. |
+| `tool_name` | `Bash` for shell, `Write` for a file target. |
+| `tool_input` | `command` for Bash or an absolute lexical `file_path` for Write. |
+| `cwd` | Absolute action working directory. A post-shell event can name a directory the command moved. |
+| `session_id`, `tool_use_id` | Native identifiers when present. An adapter can supply a separate, client-qualified identifier to pair checkout snapshots and reports. |
+
+The Codex adapter passes through Bash events and produces one Write event for
+each possible patch target. It keeps Codex's native replies and exit codes.
+Ordinary guard child failures produce warnings. A hard denial or an unfinished
+dispatcher deadline blocks a pre-tool action. Post-tool checks report failures
+as advisories. Active commit review uses the existing checker directly and
+requires its explicit allow. It does not fall back to the budget-only check
+when the active checker is unavailable.
