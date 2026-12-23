@@ -6473,6 +6473,27 @@ logger or unrelated exceptions with copied text and no provenance.
   stays on what it launched with, as do `live` and `--post-merge`.
   `~/.genesis/last_rollback_source.json` says which rollback last ran and why
   (a diagnostic, overwritten each time; nothing reads it).
+- **`update.sh` waits for the server's sessions before it stops it** (#2867):
+  while genesis-server is active, after the deploy target is fetched and pinned
+  and before anything is stopped, it polls `scripts/lib/server_session_refusal.sh`
+  (the check `deploy_code_only.sh` refuses on) every 30 s for up to 10 minutes
+  of wall-clock time. When none remain it goes on at once; at the bound it goes
+  on anyway. A merge that lands during the wait is not part of this update.
+  Right before the stop it lists what the restart ends and queues one `warning`
+  alert naming those sessions. A server that cannot be asked falls back to a
+  scan of its process tree, and when that cannot be read either it does not
+  wait. `--no-wait` skips the wait (also via `deploy_detached.sh update
+  --no-wait`). Run from inside a session the server launched it refuses with
+  exit 6 right after taking the update lock, before the backup, the rollback tag
+  or the fetch, unless the session is one of the dashboard's supervised update
+  tiers (`GENESIS_UPDATE_TIER=1`). Those tier sessions start with
+  `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS` at 7200000
+  (`UPDATE_BASH_MAX_TIMEOUT_MS` in `dashboard/routes/updates.py`), because the
+  Bash tool otherwise moves a foreground command to the background at its
+  2-minute default (measured with `claude -p`) and caps any requested timeout at
+  its 10-minute maximum; their prompts also ask for that timeout and tell them
+  never to detach the run. The wait does not stop new sessions from starting
+  meanwhile.
 - **`update.sh` on `live`** (#2978, #3370): the merge's place, after the stop,
   is taken by the deploy-candidates engine's rebuild (`scripts/deploy_candidates.py
   rebuild`, the `live-engine` block). Everything else is main's path: one DB

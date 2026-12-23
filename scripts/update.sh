@@ -12,9 +12,13 @@
 #   - update_history table written on success + failure
 #   - Writes failure context for CC-assisted recovery
 #
-# Usage: ./scripts/update.sh [--post-merge] [--take-template <unit>]... [--take-templates]
+# Usage: ./scripts/update.sh [--post-merge] [--no-wait] [--take-template <unit>]... [--take-templates]
 #   --post-merge  Skip fetch/merge (code already merged by CC conflict resolution);
 #                 run only bootstrap, migrations, health check, and service restart.
+#   --no-wait     Do not wait for the Claude Code sessions genesis-server launched
+#                 before stopping it. By default the update waits up to 10 minutes
+#                 for them to finish, then stops the server anyway and names the
+#                 sessions it ended (#2867).
 #   --take-template <unit>  A systemd unit edited by hand makes the update REFUSE,
 #                 before anything stops (exit 4). This replaces that one unit with
 #                 its template instead, after saving the old file under
@@ -57,7 +61,10 @@
 # resolved and committed conflict reads too), and exits 5 on every other answer,
 # printing the rule's remedy: a conflict not yet resolved (3), a half-written
 # checkout (4), a state finishing forward would get wrong (6), nothing to finish
-# (10), or a rule that could not run.
+# (10), or a rule that could not run. 6 refused, nothing changed: run from inside
+# a Claude Code session genesis-server launched, whose stop would end that
+# session and this update with it (#2867; the dashboard's supervised tiers,
+# GENESIS_UPDATE_TIER=1, are exempt).
 
 set -Eeuo pipefail  # -E: the ERR trap is inherited by functions AND subshells
                     # (see _on_err's BASH_SUBSHELL guard for the subshell case)
@@ -170,6 +177,7 @@ export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNT
 
 # ── Flag parsing ─────────────────────────────────────────
 POST_MERGE=false
+NO_SESSION_WAIT=false
 # Only the flags below name units to take; a value inherited from the
 # environment is ignored, so a take is always visible on the command line.
 GENESIS_TAKE_TEMPLATES=""
@@ -178,6 +186,7 @@ _i=0
 while [ "$_i" -lt "${#_args[@]}" ]; do
     case "${_args[$_i]}" in
         --post-merge) POST_MERGE=true ;;
+        --no-wait) NO_SESSION_WAIT=true ;;
         --take-templates|--take-template)
             # A supervised update session (the dashboard's tiers carry
             # GENESIS_UPDATE_TIER=1) may never take a template: whether a hand
@@ -197,7 +206,7 @@ while [ "$_i" -lt "${#_args[@]}" ]; do
             GENESIS_TAKE_TEMPLATES="${GENESIS_TAKE_TEMPLATES:+$GENESIS_TAKE_TEMPLATES }${_args[$_i]}"
             ;;
         *)
-            echo "ERROR: unknown argument '${_args[$_i]}'. Usage: scripts/update.sh [--post-merge] [--take-template <unit>]... [--take-templates]" >&2
+            echo "ERROR: unknown argument '${_args[$_i]}'. Usage: scripts/update.sh [--post-merge] [--no-wait] [--take-template <unit>]... [--take-templates]" >&2
             exit 1
             ;;
     esac
@@ -251,6 +260,16 @@ _PEER_RESTORE_PY="$(cat "$GENESIS_ROOT/src/genesis/db/crud/peer_restore.py")"
 . "$SCRIPT_DIR/lib/venv_setup.sh"
 # shellcheck source=lib/update_rollback.sh
 . "$SCRIPT_DIR/lib/update_rollback.sh"
+# What genesis-server is running that a restart would end (#2867), shared with
+# deploy_code_only.sh. Read now, as the library requires: a merge may replace
+# files on disk while this runs. It needs _positive_int and _PORT_PROBE_PY from
+# its caller; `die` is supplied per call (see session-wait below).
+_positive_int() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -gt 0 ]; }
+_PORT_PROBE_PY="$(cat "${GENESIS_DEPLOY_PORT_PROBE:-$SCRIPT_DIR/lib/port_owned_by.py}")"
+# shellcheck source=lib/server_session_refusal.sh
+. "$SCRIPT_DIR/lib/server_session_refusal.sh"
+# shellcheck source=lib/alert_queue.sh
+. "$SCRIPT_DIR/lib/alert_queue.sh"
 
 # BEGIN merged-rollback (extracted by tests/test_scripts/test_update_merged_rollback.py)
 # ── The merged rollback (#3844) ──────────────────────────
@@ -597,6 +616,31 @@ if [ "${ON_LIVE:-0}" = 1 ]; then
     fi
 fi
 # END live-lock-recheck
+
+# BEGIN own-session-refusal (extracted by tests/test_scripts/test_update_session_wait.py)
+# A session genesis-server launched that runs this would end itself, and this
+# update midway, at the stop (#2867). Refused here, before the backup, the tag
+# or the fetch, so it costs nothing. The dashboard's supervised tiers
+# (GENESIS_UPDATE_TIER=1) are exempt: they are expected to run it. The item
+# found is kept for the session-wait below, which does not wait for it.
+_own_session_item() {  # <pid>@<start> of the server-launched session running this, or empty
+    local main found
+    main="$(systemctl --user show genesis-server -p MainPID --value 2>/dev/null)" || return 0
+    _positive_int "${main:-0}" || return 0
+    found="$(python3 -I -S -c "$_SERVER_SESSIONS_PY" "$main" "${GENESIS_DEPLOY_PROC_ROOT:-/proc}" "$$" 2>/dev/null)" || return 0
+    printf '%s\n' "$found" | awk -F'\t' '$4 == "self" { print $1 "@" $5; exit }'
+}
+_OWN_SESSION_ITEM=""
+if systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+    _OWN_SESSION_ITEM="$(_own_session_item || true)"
+    if [ -n "$_OWN_SESSION_ITEM" ] && [ "${GENESIS_UPDATE_TIER:-}" != "1" ]; then
+        echo "REFUSED: this update runs inside a session genesis-server launched, and stopping the"
+        echo "         server would end that session and this update with it. Hand the update to a"
+        echo "         session the server did not launch. Nothing was changed."
+        exit 6
+    fi
+fi
+# END own-session-refusal
 
 # BEGIN prior-state-guard (extracted by tests/test_scripts/test_update_prior_state_guard.py)
 # An earlier run that merged code it never activated (a crash, an interrupted or
@@ -1336,6 +1380,7 @@ fi
 
 # ── Rollback tag ─────────────────────────────────────────
 ROLLBACK_TAG="pre-update-$(date +%Y%m%d-%H%M%S)"
+_ROLLBACK_TAG_CREATED=false  # set once this run makes it; the session-wait interrupt removes only that
 if [[ "$POST_MERGE" == "true" ]] && [ -f "$STATE_FILE" ]; then
     # In post-merge mode, reuse the rollback tag from the initial update.sh run
     # so rollback goes to pre-merge code, not the merged code.
@@ -1351,6 +1396,7 @@ if [[ "$POST_MERGE" == "true" ]] && [ -f "$STATE_FILE" ]; then
     else
         git -C "$GENESIS_ROOT" tag "$ROLLBACK_TAG"
         echo "  Post-merge mode: created fallback rollback tag $ROLLBACK_TAG"
+        _ROLLBACK_TAG_CREATED=true
     fi
     # Recover OLD_TAG/OLD_COMMIT from state file for correct update_history.
     _saved_old_tag=$(
@@ -1369,6 +1415,7 @@ if [[ "$POST_MERGE" == "true" ]] && [ -f "$STATE_FILE" ]; then
     [ -n "${_saved_old_commit:-}" ] && OLD_COMMIT="$_saved_old_commit"
 else
     git -C "$GENESIS_ROOT" tag "$ROLLBACK_TAG"
+    _ROLLBACK_TAG_CREATED=true
     echo "  Rollback tag: $ROLLBACK_TAG"
 fi
 echo ""
@@ -1676,6 +1723,142 @@ if [[ "$POST_MERGE" == "false" ]]; then
 fi
 # END ephemeral-prestop-backup
 
+# BEGIN session-wait (extracted by tests/test_scripts/test_update_session_wait.py)
+# ── Wait for the sessions genesis-server launched (#2867) ────────────────────
+# Stopping the server ends every Claude Code session it launched (dispatched
+# work, Telegram turns, reflections, peer requests): on stop it cancels them.
+# So before anything stops, wait up to GENESIS_UPDATE_SESSION_WAIT_S (owner:
+# 10 minutes, wall clock) for them to finish, then stop anyway and name what the
+# stop ends. A wait, never a refusal: this script also runs unattended. Here,
+# not just before the stop: the DB snapshot and the staged-path guard below must
+# stay the last long steps before it (only the Guardian pause and the one read
+# that names what the stop ends sit between). The deploy target was fetched and pinned above,
+# so a merge that lands during the wait is not part of this update.
+# The check is lib/server_session_refusal.sh's, run in a subshell per poll: it
+# exits 1 when something runs, and its `die` (exit 3 here) when it cannot ask.
+_session_wait_s="${GENESIS_UPDATE_SESSION_WAIT_S:-600}"
+_session_poll_s="${GENESIS_UPDATE_SESSION_POLL_S:-30}"
+[[ "$_session_wait_s" =~ ^[0-9]+$ ]] || _session_wait_s=600
+_positive_int "$_session_poll_s" || _session_poll_s=30
+# Base 10 always: a leading zero ("08") is otherwise octal, or an error under -e.
+_session_wait_s=$((10#$_session_wait_s))
+_session_poll_s=$((10#$_session_poll_s))
+
+_now_ms() {  # wall clock in milliseconds (EPOCHREALTIME's separator follows the locale)
+    local t="${EPOCHREALTIME:-}"
+    if [ -n "$t" ]; then
+        t="${t//[!0-9]/}"
+        echo "$((10#$t / 1000))"
+    else  # bash before 5.0
+        echo "$(($(date +%s) * 1000))"
+    fi
+}
+
+# One poll: prints the library's output; returns 0 nothing to wait for,
+# 1 sessions running, 3 the server could not be asked.
+_session_poll() {  # $1 = items not waited for (this update's own session)
+    ( ALLOW_KILLING="$1"; die() { echo "  (could not ask: $*)"; exit 3; }; _refuse_if_sessions ) 2>&1
+}
+
+# When the server cannot be asked, its process tree still can: 0 no session of
+# its below it but this update's own, 1 some, 2 not even that can be read.
+_session_scan() {
+    local main found
+    main="$(systemctl --user show genesis-server -p MainPID --value 2>/dev/null)" || return 2
+    _positive_int "${main:-0}" || return 0
+    found="$(python3 -I -S -c "$_SERVER_SESSIONS_PY" "$main" "${GENESIS_DEPLOY_PROC_ROOT:-/proc}" "$$" 2>/dev/null)" || return 2
+    printf '%s\n' "$found" | awk -F'\t' '$1 != "" && $4 != "self" { hit = 1 } END { exit hit ? 1 : 0 }'
+}
+
+_wait_for_server_sessions() {
+    local own="${_OWN_SESSION_ITEM:-}" start deadline now nap waited=0 rc out listing shown last=""
+    if [ "$NO_SESSION_WAIT" = true ]; then
+        echo "  --no-wait: not waiting for the sessions genesis-server launched."
+        return 0
+    fi
+    start="$(_now_ms)"
+    deadline=$((start + _session_wait_s * 1000))
+    while :; do
+        rc=0
+        out="$(_session_poll "$own")" || rc=$?
+        now="$(_now_ms)"
+        waited=$(((now - start) / 1000))
+        case "$rc" in
+            0)
+                [ "$waited" -eq 0 ] || echo "  genesis-server's sessions finished after ${waited}s."
+                return 0
+                ;;
+            1) listing="$(printf '%s\n' "$out" | grep '^    ' || true)" ;;
+            3)
+                rc=0
+                _session_scan || rc=$?
+                case "$rc" in
+                    0) return 0 ;;
+                    1) listing="    (genesis-server could not be asked; Claude processes it launched are still running)" ;;
+                    *)
+                        echo "  Could not ask genesis-server or read its processes; not waiting:"
+                        printf '%s\n' "$out" | grep '(could not ask' || true
+                        return 0
+                        ;;
+                esac
+                ;;
+            *)
+                echo "  Unexpected result ($rc) asking what genesis-server runs; not waiting."
+                return 0
+                ;;
+        esac
+        # Printed again only when the set of sessions changes: each line's
+        # "running Nm" ticks every minute and is not a change.
+        shown="$(printf '%s\n' "$listing" | sed -E 's/, running [0-9]+m//')"
+        if [ "$shown" != "$last" ]; then
+            echo "  Waiting up to ${_session_wait_s}s for sessions genesis-server launched (the restart would end them):"
+            printf '%s\n' "$listing"
+            last="$shown"
+        fi
+        if [ "$now" -ge "$deadline" ]; then
+            echo "  Waited ${waited}s; stopping genesis-server anyway. The sessions above end with it."
+            return 0
+        fi
+        # Never past the deadline, so the bound holds whatever each poll costs.
+        nap=$(((deadline - now + 999) / 1000))
+        [ "$nap" -le "$_session_poll_s" ] || nap="$_session_poll_s"
+        # Backgrounded so an INT/TERM runs its trap now, not after the sleep.
+        sleep "$nap" &
+        wait $! || true
+    done
+}
+
+# What this restart ends, read at the stop itself (sessions may have started or
+# ended since the wait), printed and sent as one alert. Never fails the update.
+_announce_ended_sessions() {
+    local out listing n
+    out="$( ( ALLOW_KILLING=all; die() { exit 3; }; _refuse_if_sessions ) 2>&1 )" || return 0
+    listing="$(printf '%s\n' "$out" | grep '^    ' | grep -v '<- the session running this command' || true)"
+    [ -n "$listing" ] || return 0
+    n="$(printf '%s\n' "$listing" | grep -c .)"
+    echo "  This restart ends $n session(s) genesis-server launched:"
+    printf '%s\n' "$listing"
+    queue_alert warning update "update: the restart ended $n server session(s)" \
+        "update.sh restarted genesis-server, ending:"$'\n'"$listing" \
+        "$(alert_stable_key update-ended-sessions "$listing")"
+}
+
+_session_wait_interrupted() {
+    echo "  Interrupted while waiting for genesis-server's sessions — nothing was stopped or changed."
+    # Only a tag this run made: --post-merge normally reuses the first run's tag.
+    if [ "${_ROLLBACK_TAG_CREATED:-false}" = true ]; then
+        git -C "$GENESIS_ROOT" tag -d "$ROLLBACK_TAG" 2>/dev/null || true
+    fi
+    _clear_deploy_state
+    exit 1
+}
+if systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+    trap '_session_wait_interrupted' INT TERM
+    _wait_for_server_sessions
+    trap - INT TERM
+fi
+# END session-wait
+
 _write_state "fetching"
 
 # Catch an interrupt during the pre-stop window (fetch done, services still up).
@@ -1931,6 +2114,11 @@ if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
     # accepted pause and its resume; _guardian_resume no-ops until a pause is
     # accepted.
     trap '_guardian_resume; rm -f "$_SELF_COPY" 2>/dev/null; _drop_own_prestop_state; [ -z "${_STAGED_ROLLBACK:-}" ] || rm -rf -- "$_STAGED_ROLLBACK" 2>/dev/null; _flush_deploy_summary' EXIT
+    # One read of what the stop ends (#2867), in the same gap as the Guardian
+    # pause: milliseconds normally, at most the library's 15 s curl on a hung
+    # server. Taken here, not before the DB snapshot, so it names what the stop
+    # actually ends.
+    _announce_ended_sessions
     _guardian_pause
     _stop_genesis_server
     # Disarm systemd's on-failure auto-restart so a stale-code instance can't come

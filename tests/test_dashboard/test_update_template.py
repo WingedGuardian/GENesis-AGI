@@ -29,6 +29,7 @@ def test_orchestrator_template_compiles():
         tier1_prompt="test tier 1 prompt",
         tier2_prompt="test tier 2 prompt",
         gh_credential_env=("GH_TOKEN",),
+        bash_max_timeout_ms="7200000",
     )
     # compile() raises SyntaxError on invalid Python
     compile(code, "<orchestrator-template>", "exec")
@@ -73,6 +74,20 @@ def test_orchestrator_sessions_carry_the_update_tier_stamp():
     src = _rendered_spawn_cc_source()
     assert "'GENESIS_UPDATE_TIER': '1'" in src, src
     assert "env=env" in src, src
+
+
+@pytest.mark.parametrize("prompt", ["_TIER1_PROMPT", "_TIER2_PROMPT", "_TIER3_PROMPT"])
+def test_every_update_run_asks_for_the_raised_bash_timeout(prompt):
+    """Each tier's update.sh run asks for the timeout the session's ceiling
+    allows: the tool's 2-minute default would stop a run that first waits up to
+    10 minutes for running sessions."""
+    from genesis.dashboard.routes import updates
+
+    text = getattr(updates, prompt)
+    runs = [line for line in text.splitlines() if "bash {update_script}" in line]
+    assert runs, prompt
+    for line in runs:
+        assert f"timeout set to {updates.UPDATE_BASH_MAX_TIMEOUT_MS}" in line, line
 
 
 def test_orchestrator_sessions_deny_fork_subagents():
@@ -127,7 +142,13 @@ def test_the_tier3_session_carries_the_update_tier_stamp(monkeypatch, tmp_path):
 # generated orchestrator script (spawn_cc). Both reuse the invoker's credential
 # set, and Tier 3 passes the invoker's own launch gate.
 
-_SESSION_PINS = {"GENESIS_UPDATE_TIER": "1", "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "0"}
+_SESSION_PINS = {
+    "GENESIS_UPDATE_TIER": "1",
+    "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "0",
+    # The Bash tool's 2-minute default and 10-minute ceiling would lose update.sh mid-run.
+    "BASH_DEFAULT_TIMEOUT_MS": "7200000",
+    "BASH_MAX_TIMEOUT_MS": "7200000",
+}
 
 
 def _credential_names() -> tuple[str, ...]:
