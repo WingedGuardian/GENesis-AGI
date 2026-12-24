@@ -116,7 +116,7 @@ class TestSynthesizeCartesiaLowLevel:
             payload = mock_post.call_args[1]["json"]
             assert payload["transcript"] == "hello"
             assert payload["voice"] == {"mode": "id", "id": "voice-uuid"}
-            assert payload["model_id"] == "sonic-2"
+            assert payload["model_id"] == "sonic-3.6"
             assert payload["output_format"]["container"] == "wav"
 
     @pytest.mark.asyncio
@@ -132,7 +132,7 @@ class TestSynthesizeCartesiaLowLevel:
         with patch("genesis.channels.tts.httpx.post", return_value=fake_resp) as mock_post:
             await synthesize_cartesia("hi")
             headers = mock_post.call_args[1]["headers"]
-            assert "Cartesia-Version" in headers
+            assert headers["Cartesia-Version"] == "2026-08-14"
             assert headers["X-API-Key"] == "test-key"
 
 

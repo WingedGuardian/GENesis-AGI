@@ -18,13 +18,6 @@ set -u
 
 # ── Parse stdin to determine the target file ───────────────────────────
 INPUT=$(cat)
-# Keep the existing reminder when a subagent's eligibility is unknown.
-if [[ ${GENESIS_CODE_INTEL_PILOT:-} == 1 && ${GENESIS_CC_SESSION:-} != 1 && -z ${GENESIS_BUILDER_KEY:-} ]] &&
-    jq -e '((.agent_id == null) and (.agent_type == null)) or
-           (.agent_type == "Explore" or .agent_type == "genesis-codebase-mapper")' \
-        >/dev/null 2>&1 <<<"$INPUT"; then
-    exit 0
-fi
 TOOL_NAME=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)
 FILE_PATH=""
 
@@ -52,6 +45,16 @@ if [[ -n "$FILE_PATH" ]]; then
             exit 0  # known config/meta paths, pass through silently
             ;;
     esac
+fi
+
+# Linked checkouts can have the settings before the canonical launcher can
+# run the pilot. Keep the ordinary reminder until that launcher is ready.
+if [[ ${GENESIS_CODE_INTEL_PILOT:-} == 1 && ${GENESIS_CC_SESSION:-} != 1 && -z ${GENESIS_BUILDER_KEY:-} ]] &&
+    jq -e '((.agent_id == null) and (.agent_type == null)) or
+           (.agent_type == "Explore" or .agent_type == "genesis-codebase-mapper")' \
+        >/dev/null 2>&1 <<<"$INPUT" &&
+    "${BASH_SOURCE[0]%/*}/genesis-hook" --check-code-intel-pilot </dev/null >/dev/null 2>&1; then
+    exit 0
 fi
 
 # Emit soft tip via hookSpecificOutput.additionalContext (never blocks).

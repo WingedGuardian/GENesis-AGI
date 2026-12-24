@@ -123,6 +123,15 @@ def reply_hint(message_id, sent, shown):
     )
 
 
+def message_digest(incoming):
+    """What a receipt records of its request: an exact retry must match it.
+
+    The peer collector recomputes it to adopt only a receipt that holds the
+    message it collected, so both use this one function.
+    """
+    return hashlib.sha256(incoming.canonical.encode()).hexdigest()
+
+
 def receipt_id(identity, incoming):
     peer = identity.peer
     if peer is None:
@@ -236,7 +245,7 @@ class ConversationService:
         if peer is None:
             raise ConversationRefusal("unauthorized", 403)
         sid = receipt_id(identity, incoming)
-        digest = hashlib.sha256(incoming.canonical.encode()).hexdigest()
+        digest = message_digest(incoming)
         claimed = False
 
         def release():

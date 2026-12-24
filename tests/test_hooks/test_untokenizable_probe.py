@@ -367,7 +367,8 @@ class TestCommitGuardFailsClosedOnCrash:
         r = _run(_COMMIT_GUARD, f"git {COMMIT} -m x", cwd=str(tmp_path))
         assert r.returncode == 0, r.stdout + r.stderr
 
-    def test_a_broken_review_state_does_not_wall_off_every_commit(self, tmp_path):
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_a_broken_review_state_does_not_wall_off_every_commit(self, tmp_path, strict):
         """The fail-closed wrap must not make the gate block its own repair.
 
         `main()` imports `review_state` inside a try/except. While that caught
@@ -400,6 +401,11 @@ class TestCommitGuardFailsClosedOnCrash:
         # Not an ImportError: the module is present and imports cleanly as a
         # FILE, but fails to compile. That is the case the narrow handler missed.
         (scripts / "review_state.py").write_text("def broken(:\n")
+        env = _child_env()
+        if strict:
+            env["GENESIS_REQUIRE_REVIEW_EPOCH"] = "1"
+        else:
+            env.pop("GENESIS_REQUIRE_REVIEW_EPOCH", None)
         r = subprocess.run(
             [_PY, str(scripts / _COMMIT_GUARD.name)],
             input=json.dumps(
@@ -408,9 +414,12 @@ class TestCommitGuardFailsClosedOnCrash:
             capture_output=True,
             text=True,
             timeout=30,
-            env=_child_env(),
+            env=env,
             cwd=str(tmp_path),
         )
+        if strict:
+            assert r.returncode == 2 and "could not load review_state" in r.stderr
+            return
         assert r.returncode == 0, (
             "a broken review_state hard-blocks every commit, including the one "
             f"that would fix it.\n{r.stdout}{r.stderr}"

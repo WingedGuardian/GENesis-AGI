@@ -16,6 +16,7 @@ from scripts.ci.codex_qualification_readback import (
     APPROVAL_DECISIONS,
     ASK_MODES,
     CLIENTS,
+    REFERENCE_VERSION,
     REJECTED_STEER,
 )
 from tests.test_hooks.native_codex import (
@@ -36,7 +37,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def pinned(native_binaries):
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.177.4"}, versions
+    assert set(versions.values()) == {REFERENCE_VERSION}, versions
     companion = Path(binaries["app"]).with_name("codex-code-mode-host")
     assert companion.is_file(), "retain the companion from the same verified package"
     return binaries

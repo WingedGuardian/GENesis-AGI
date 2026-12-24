@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from live_move_restore_write import _renameat2
 from transcript_archive import (
     _CAPTURE_NAME,
     _POOL_GENERATION,
@@ -95,9 +96,17 @@ def export_capture(source, target, row, scratch, key):
             if os.fstat(destination.fileno()).st_mtime_ns != timestamp:
                 raise ValueError("export filesystem cannot preserve capture time")
             os.fsync(destination.fileno())
-        # The export directory was created for this attempt. Link the complete
-        # bytes into view without replacing an existing name on a collision.
-        os.link(stage, target)
+        # Both publication primitives preserve an existing destination.
+        try:
+            os.link(stage, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                _renameat2(parent, Path(stage).name, parent, target.name, str(target))
+            finally:
+                os.close(parent)
     finally:
         Path(stage).unlink(missing_ok=True)
     _fsync_directory(target.parent)

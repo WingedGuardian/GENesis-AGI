@@ -1,5 +1,6 @@
 """Exercise verified-generation commissioning through the operator command."""
 
+import errno
 import fcntl
 import hashlib
 import importlib
@@ -11,6 +12,7 @@ import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +67,106 @@ def _kill_session(session_id):
             fields = stat_path.read_text().rsplit(")", 1)[1].split()
             if int(fields[3]) == session_id:
                 os.kill(int(stat_path.parent.name), signal.SIGKILL)
+
+
+def test_signal_group_rejects_unusable_worker_ids(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent / "lib"))
+    supervisor = importlib.import_module("transcript_seed_deadline")
+    calls = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    for pid in (None, -1, 0, 1):
+        assert not supervisor.signal_group(SimpleNamespace(pid=pid), signal.SIGTERM)
+    assert supervisor.signal_group(SimpleNamespace(pid=42), signal.SIGTERM)
+    assert calls == [(42, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("backend,action", [("local", "seed"), ("smb", "export")])
+def test_batch_limits_backend_operations_from_first_probe(migration, tmp_path, backend, action):
+    command, _, _, _ = migration
+    log = tmp_path / "timeout-log"
+    # Forward the supervisor timer. Record the first real backend operation,
+    # then refuse it before touching the destination.
+    gnu = shutil.which("gnutimeout") or shutil.which("timeout")
+    for name in ("gnutimeout", "timeout"):
+        wrapper = tmp_path / name
+        wrapper.write_text(
+            '#!/bin/bash\n'
+            'if [[ "$1" == -k ]]; then echo "$3 $4 $5" >> "$LOG"; exit 1; fi\n'
+            'exec "$GNU_TIMEOUT" "$@"\n'
+        )
+        wrapper.chmod(0o700)
+    (tmp_path / "smbclient").symlink_to("/bin/false")
+    result = command(
+        action, "a" * 32, tmp_path, 20, PATH=f"{tmp_path}:{os.environ['PATH']}",
+        GENESIS_BACKUP_TIER2_BACKEND=backend, GENESIS_BACKUP_NAS="//fixture/share",
+        GNU_TIMEOUT=gnu, LOG=str(log),
+    )
+    assert result.returncode == 1
+    option, duration, program = log.read_text().splitlines()[0].split()
+    assert option == "--foreground"
+    assert program == ("realpath" if backend == "local" else "smbclient")
+    assert 0 < float(duration) < 20
+
+
+def test_batch_deadline_includes_timeout_detection(migration, tmp_path):
+    command, _, state, _ = migration
+    for name in ("gnutimeout", "timeout"):
+        probe = tmp_path / name
+        probe.write_text("#!/bin/bash\nexec sleep 30\n")
+        probe.chmod(0o700)
+    result = command("seed", "new", tmp_path, 1, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert result.returncode == 124, result.stderr
+    assert "batch deadline expired" in result.stderr
+    assert not (state / "locks/backup-restore.lock").exists()
+
+
+def test_worker_failure_observed_at_deadline_is_an_expiry(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent / "lib"))
+    supervisor = importlib.import_module("transcript_seed_deadline")
+    now = 0
+
+    def wait(timeout):
+        nonlocal now
+        now = 1
+        return 1
+
+    worker = SimpleNamespace(wait=wait)
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(supervisor, "group_timeout", lambda *_: "timeout")
+    monkeypatch.setattr(supervisor, "signal", SimpleNamespace(SIGTERM=15, SIGINT=2, signal=lambda *_: None))
+    monkeypatch.setattr(supervisor, "subprocess", SimpleNamespace(Popen=lambda *a, **kw: worker))
+    monkeypatch.setattr(supervisor, "stop_worker", lambda _: None)
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(
+        argv=["supervisor", str(SCRIPT), "seed", "new", str(tmp_path), "1"], stderr=None,
+    ))
+    assert supervisor.main() == 124
+
+
+def test_backend_limits_shrink_without_extending_shorter_timeouts():
+    result = subprocess.run(
+        ["bash", "-ec", """
+        source "$1"
+        timeout() { echo "$3"; }
+        _t_ctl true
+        _BACKEND_DEADLINE=$2
+        _t_ctl true
+        sleep 0.1
+        _BACKEND_XFER_TIMEOUT=0
+        _t_xfer true
+        _BACKEND_DEL_TIMEOUT=0.01m
+        _t_del true
+        _SMB_OP_TIMEOUT=2s _smb_run -c ls
+        _BACKEND_DEADLINE=1
+        _t_xfer true && exit 9
+        test "$?" = 124
+        """, "backend-test", str(SCRIPT.parent / "lib/backup_backends.sh"), str(time.monotonic() + 30)],
+        capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]},
+    )
+    assert result.returncode == 0, result
+    normal, first, second, short, smb = map(float, result.stdout.splitlines())
+    assert normal == 60
+    assert 0 < second < first - 0.09 < 30
+    assert (short, smb) == (0.6, 2)
 
 
 def test_commission_is_idempotent_and_bound_to_its_backend(migration, tmp_path):
@@ -673,4 +775,34 @@ def test_export_refuses_success_after_directory_sync_failure(tmp_path, monkeypat
     with pytest.raises(OSError, match="fixture directory sync failure"):
         seed.export_capture(source, target, row, tmp_path, b"synthetic")
     assert target.read_bytes() == payload
+    assert not list(tmp_path.glob(".seed-export-*"))
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_export_on_filesystem_without_hard_links(tmp_path, monkeypatch, target_exists):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent / "lib"))
+    seed = importlib.import_module("transcript_seed")
+    source = tmp_path / "download"
+    payload = b"synthetic fixture ciphertext"
+    source.write_bytes(payload)
+    name = "fixture.jsonl.gpg"
+    timestamp = time.time_ns()
+    row = [name, f"{timestamp}-{hashlib.sha256(payload).hexdigest()}.gpg", len(payload)]
+    target = tmp_path / name
+
+    def refuse_link(*_):
+        raise OSError(errno.EOPNOTSUPP, "fixture filesystem refuses hard links")
+
+    monkeypatch.setattr(seed, "verify_capture", lambda *_: None)
+    monkeypatch.setattr(seed.os, "link", refuse_link)
+    if target_exists:
+        existing = b"existing bytes must survive"
+        target.write_bytes(existing)
+        with pytest.raises(FileExistsError):
+            seed.export_capture(source, target, row, tmp_path, b"synthetic")
+        assert target.read_bytes() == existing
+    else:
+        seed.export_capture(source, target, row, tmp_path, b"synthetic")
+        assert target.read_bytes() == payload
+        assert target.stat().st_mtime_ns == timestamp
     assert not list(tmp_path.glob(".seed-export-*"))

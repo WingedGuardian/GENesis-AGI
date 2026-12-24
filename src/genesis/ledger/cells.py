@@ -249,11 +249,11 @@ def _build_prediction_cells(rows: list[dict], *, now: datetime) -> list[dict]:
 
 
 async def _build_tool_cells(db: Any, *, now: datetime) -> list[dict]:
-    """Per-tool success base rates (design §4.4, strict: n + base_rate only)."""
+    """Per-tool success base rates from keyed calls only, including for all time."""
     cells: list[dict] = []
     for window in WINDOWS:
         since = None if window == 0 else canonical_iso((now - timedelta(days=window)).isoformat())
-        rows = await tco_crud.aggregate_success_rates(db, since=since)
+        rows = await tco_crud.aggregate_success_rates(db, since=since, keyed_only=True)
         for row in rows:
             n = int(row["n"])
             if n < _OK_N:

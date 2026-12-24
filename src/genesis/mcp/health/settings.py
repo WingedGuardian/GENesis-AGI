@@ -9,6 +9,7 @@ registry, not by filesystem permissions.
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import tempfile
 from contextlib import nullcontext
@@ -586,6 +587,23 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         config_filename="voice_recency_resume.yaml",
         readonly=False,
         needs_restart=False,  # re-read at every voice session start
+    ),
+    "file_viewer_secrets": SettingsDomain(
+        name="file_viewer_secrets",
+        description=(
+            "Dashboard file viewer and the install's secrets.env — master `enabled` "
+            "+ `mode` off/on. off (default) refuses it like every credential file. "
+            "on lists, reads and edits the ONE file genesis.env.secrets_path() names "
+            "(after resolving symlinks): every credential in it becomes visible and "
+            "editable to anyone with dashboard access. Other credential files and "
+            "download/rename/delete stay refused. Invalid values degrade to off. "
+            "Env kill switch GENESIS_FILE_VIEWER_SECRETS_DISABLED (any value but "
+            "empty/0/false/no/off); an unreadable config layer also means off. Read live per "
+            "request — no restart."
+        ),
+        config_filename="file_viewer_secrets.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read on every file-viewer request
     ),
     "resilience": SettingsDomain(
         name="resilience",
@@ -2213,6 +2231,25 @@ def _validate_voice_act(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_file_viewer_secrets(changes: dict) -> list[str]:
+    """Validate the file-viewer secrets lever (see
+    genesis.dashboard.file_viewer_secrets_config). Rejects bad WRITES so
+    settings_update reports the error instead of persisting e.g.
+    `enabled: "false"` (truthy) or `mode: true`."""
+    from genesis.dashboard.file_viewer_secrets_config import MODES
+
+    errors: list[str] = []
+    valid_keys = ("enabled", "mode")
+    for key, value in changes.items():
+        if key not in valid_keys:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
+        elif key == "enabled" and not isinstance(value, bool):
+            errors.append("'enabled' must be a boolean")
+        elif key == "mode" and value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_voice_recency_resume(changes: dict) -> list[str]:
     """Validate voice recency-resume lever changes (see
     genesis.channels.voice.voice_recency_resume_config). Rejects bad WRITES so
@@ -2444,6 +2481,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "main_checkout_guard": _validate_main_checkout_guard,
     "voice_act": _validate_voice_act,
     "voice_recency_resume": _validate_voice_recency_resume,
+    "file_viewer_secrets": _validate_file_viewer_secrets,
     "tts": _validate_tts,
     "ws3_immunity": _validate_ws3_immunity,
     "memory_recall": _validate_memory_recall,
@@ -2624,6 +2662,7 @@ async def _impl_settings_update(
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
+    secrets_turned_on = False
     try:
         async with (nullcontext() if dry_run else _settings_write_lock()):
             ego_base = ego_overlay = None
@@ -2638,6 +2677,25 @@ async def _impl_settings_update(
                     "error": "validation failed",
                     "validation_errors": errors,
                 }
+
+            # Judged under the write lock, against the state read under it, so a
+            # concurrent write cannot change what "turns it on" means in between.
+            # Best-effort: a session with a shell can still edit the YAML itself;
+            # the effective-state alert (awareness tick) is the backstop.
+            if domain == "file_viewer_secrets" and not dry_run:
+                from genesis.caller_context import caller_context
+
+                if (
+                    file_viewer_secrets_turns_on(_load_yaml_merged(entry.config_filename), changes)
+                    and caller_context().unsupervised_dispatched
+                ):
+                    return {
+                        "domain": domain,
+                        "error": (
+                            "Turning file_viewer_secrets on requires an owner-attended session "
+                            "(turning it off is always allowed)"
+                        ),
+                    }
 
             # Protected key: disabling the mandatory approval gate needs explicit
             # confirmation (see gate_disable_error).
@@ -2681,10 +2739,21 @@ async def _impl_settings_update(
                 )
                 is False
             )
+            secrets_lever_was_on = domain == "file_viewer_secrets" and file_viewer_secrets_on(
+                _load_yaml_merged(entry.config_filename),
+            )
 
             # Atomic write to .local.yaml (provenance-stamped: user-set config must
             # never read as an anomaly to a future session).
             local_file = _local_filename(entry.config_filename)
+            if domain == "file_viewer_secrets":
+                await end_file_viewer_secrets_period_before_enable(
+                    actor,
+                    was_on=secrets_lever_was_on,
+                    will_be_on=file_viewer_secrets_on(
+                        _deep_merge(_load_yaml(entry.config_filename), new_local)
+                    ),
+                )
             try:
                 _atomic_yaml_write(local_file, new_local, provenance=actor)
             except Exception:
@@ -2694,6 +2763,13 @@ async def _impl_settings_update(
                     exc_info=True,
                 )
                 return {"domain": domain, "error": "Failed to write local config file"}
+            if domain == "file_viewer_secrets":
+                secrets_turned_on = await apply_file_viewer_secrets_transition(
+                    actor,
+                    was_on=secrets_lever_was_on,
+                    now_on=file_viewer_secrets_on(_load_yaml_merged(entry.config_filename)),
+                    now_effective=file_viewer_secrets_visible(),
+                )
 
     except ConfigWriteLockError:
         logger.warning("Could not lock local configuration for %s", domain, exc_info=True)
@@ -2733,14 +2809,316 @@ async def _impl_settings_update(
         # Gate restored: resolve the standing alert immediately so a stale
         # "running without approval" critical cannot page after re-enable.
         await resolve_gate_disable_alert(actor)
+    if secrets_turned_on:
+        result["warning"] = FILE_VIEWER_SECRETS_ON_WARNING
 
     return result
+
+
+FILE_VIEWER_SECRETS_ON_WARNING = (
+    "file_viewer_secrets is now ON: every credential in the install's secrets.env "
+    "is visible and editable to a signed-in dashboard operator until it is set back "
+    "to off (Settings -> file_viewer_secrets)."
+)
+
+_FILE_VIEWER_SECRETS_ALERT_SOURCE = "file_viewer_secrets_guard"  # pragma: allowlist secret — an observation source name
+
+
+def file_viewer_secrets_on(cfg: dict) -> bool:
+    """Is the file-viewer secrets lever on in this merged config?
+
+    The config half of ``file_viewer_secrets_config.effective_mode`` (the env
+    kill switch is a separate lever and not consulted): ``enabled`` exactly
+    True (absent means True) and ``mode`` exactly the string ``"on"``.
+    """
+    if not isinstance(cfg, dict):
+        return False
+    enabled = cfg.get("enabled", True)
+    return isinstance(enabled, bool) and enabled and cfg.get("mode") == "on"
+
+
+def file_viewer_secrets_turns_on(current: dict, changes: dict) -> bool:
+    """Would applying *changes* over *current* leave the lever on?
+
+    Used to refuse an unsupervised dispatched caller: a change that leaves it
+    on (including re-asserting ``on`` while it already is) is refused; any
+    change that leaves it off is allowed.
+    """
+    merged = dict(current) if isinstance(current, dict) else {}
+    merged.update(changes)
+    return file_viewer_secrets_on(merged)
+
+
+def file_viewer_secrets_visible() -> bool:
+    """Is the viewer showing secrets right now? The runtime's own answer,
+    ``file_viewer_secrets_config.secrets_visible``: its strict loader (off on
+    an unreadable, empty or dangling layer) plus the env kill switch.
+
+    A settings writer raises its alert only when this holds, and asks it
+    rather than rebuilding the answer from its own, more lenient config read,
+    so a write the runtime will not honour pages nothing. The
+    dispatched-session refusal stays on the config alone.
+    """
+    from genesis.dashboard.file_viewer_secrets_config import secrets_visible
+
+    return secrets_visible()
+
+
+async def end_file_viewer_secrets_period_before_enable(
+    actor: str, *, was_on: bool, will_be_on: bool
+) -> None:
+    """The settings writers' first alert step: run inside the config write
+    lock, BEFORE the overlay is published.
+
+    A write that turns the CONFIG from off to on (:func:`file_viewer_secrets_on`
+    before, and of the overlay about to be written) ends the previous period
+    here: a writer that saw the config off has seen that period end, so its
+    old row must not absorb the new alert. Doing it before publication means a
+    tick that sees the new config first opens the NEW period's row, and no
+    later step of this writer can mistake that row for the old period's.
+    """
+    if will_be_on and not was_on:
+        await resolve_file_viewer_secrets_alert(actor)
+
+
+async def apply_file_viewer_secrets_transition(
+    actor: str, *, was_on: bool, now_on: bool, now_effective: bool
+) -> bool:
+    """The settings writers' second alert step: run inside the config write
+    lock, AFTER the overlay is published (the previous period was already
+    ended by :func:`end_file_viewer_secrets_period_before_enable`).
+
+    *was_on* and *now_on* are the CONFIG before and after the write
+    (:func:`file_viewer_secrets_on`); *now_effective* is the runtime's own
+    answer (:func:`file_viewer_secrets_visible`: strict loader plus kill
+    switch). A period ends only on a config off: the runtime answer is read in
+    the writer's process, whose environment can differ from the server's, so
+    it never ends a period here; the tick, in the server, owns that.
+
+    Config off -> resolve and end the period, as the tick does. Config off ->
+    on -> raise if effectively on; a row the tick already opened for the new
+    period absorbs it (one open row per identity), so its surfacing survives.
+    Config on -> on -> nothing; the tick keeps the open row. Returns True when
+    this write turned the viewer on.
+    """
+    if not now_on:
+        await resolve_file_viewer_secrets_alert(actor)
+        return False
+    if was_on or not now_effective:
+        return False
+    await write_file_viewer_secrets_alert(actor)
+    return True
+
+
+#: One fixed identity for "the secrets lever is on". Every raiser (the two
+#: settings writers and the awareness tick's effective-state check) writes this
+#: same hash with ``skip_if_duplicate``, so while one alert is open no second
+#: row is created, whoever notices first.
+#: Not a hex digest on purpose: an observation written through
+#: ``observation_write`` gets the sha256 of its content as its hash, so no such
+#: row can share this identity, refresh it and keep the real alert from paging.
+#: It holds the rows of the CURRENT on period only.
+_FILE_VIEWER_SECRETS_ALERT_HASH = "alert:file-viewer-secrets-on"  # pragma: allowlist secret — an alert identity, not a value
+#: Where an on period's rows move once the lever is seen off
+#: (``observations.rekey``): history only, never read to decide a page.
+_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH = "alert:file-viewer-secrets-on:ended"  # pragma: allowlist secret — an alert identity, not a value
+
+
+async def write_file_viewer_secrets_alert(actor: str, db=None) -> None:
+    """Best-effort critical observation: the secrets lever is on.
+
+    Same channel as :func:`write_gate_disable_alert`: the server's
+    critical-observations job pages it to Telegram. Its own source, so a
+    gate re-enable never resolves it (and vice versa). Idempotent: deduped on
+    a fixed hash and a fixed origin against any OPEN alert, so the writers and
+    the periodic effective-state check never stack rows, and while the lever
+    stays on the tick keeps that one row open (:func:`reconcile_file_viewer_secrets_alert`):
+    one page per on period, no reminders. Pass *db* to reuse a connection.
+    """
+    try:
+        import uuid as _uuid
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from genesis.db.crud import observations as _observations
+
+        async def _write(conn) -> str | None:
+            return await _observations.create(
+                conn,
+                id=str(_uuid.uuid4()),
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                content=(
+                    f"Dashboard file viewer can show and edit secrets.env (seen on via "
+                    f"{actor}): every credential in it is visible to a signed-in dashboard "
+                    "operator until file_viewer_secrets is set back to off."
+                ),
+                priority="critical",
+                created_at=_datetime.now(_UTC).isoformat(),
+                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                skip_if_duplicate=True,
+                # Explicit, so the caller's session env cannot stamp a different
+                # origin: the dedup matches on origin_class, and a writer in a
+                # dispatched or shared-service session plus the server tick would
+                # otherwise open two alerts for one enable.
+                origin_class="first_party",
+            )
+
+        if db is not None:
+            written = await _write(db)
+        else:
+            from genesis.db.connection import get_raw_db
+            from genesis.env import genesis_db_path
+
+            async with get_raw_db(genesis_db_path()) as conn:
+                written = await _write(conn)
+        if written:
+            logger.warning("file_viewer_secrets is ON (alert raised via %s)", actor)
+    except Exception:
+        logger.warning("file_viewer_secrets enable alert write failed", exc_info=True)
+
+
+async def resolve_file_viewer_secrets_alert(actor: str, db=None) -> None:
+    """Best-effort resolve of the secrets-lever alert once it is off again.
+    Idempotent: resolving with nothing open changes nothing."""
+    try:
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from genesis.db.crud import observations as _observations
+
+        async def _resolve(conn) -> None:
+            await _observations.resolve_by_source_and_type(
+                conn,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                resolved_at=_datetime.now(_UTC).isoformat(),
+                resolution_notes=f"file_viewer_secrets off (seen via {actor})",
+            )
+            # Then end the on period: its rows move to the ended identity, so
+            # the next on period starts with nothing under the live one and
+            # pages once. After the resolve, so no open row is left behind.
+            await _observations.rekey(
+                conn,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                from_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                to_hash=_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH,
+            )
+
+        if db is not None:
+            await _resolve(db)
+        else:
+            from genesis.db.connection import get_raw_db
+            from genesis.env import genesis_db_path
+
+            async with get_raw_db(genesis_db_path()) as conn:
+                await _resolve(conn)
+    except Exception:
+        logger.warning("file_viewer_secrets alert resolve failed", exc_info=True)
+
+
+async def reconcile_file_viewer_secrets_alert(db) -> None:
+    """Make the open alert match the lever's EFFECTIVE state.
+
+    Called every awareness tick, so the alert does not depend on which path
+    turned the lever on: the settings tool, the dashboard, the config editor,
+    a hand edit of the YAML or a session with a shell all end up here.
+
+    It pages ONCE per on period and never re-pages while the lever stays on,
+    outages included: a setting the owner chose must not nag. The period lives
+    in the rows' identity, not their notes: the current on period's rows sit
+    under ``_FILE_VIEWER_SECRETS_ALERT_HASH``. On -> first restart the open
+    row's TTL (``infrastructure_alert`` expires after 3 days, and an expired row
+    would make the next tick open, and page, a fresh one). With no open row,
+    ``resume_period`` decides: a row closed only by a TTL sweep (the server was
+    down past the TTL; the boot-time sweep closed it) is reopened with its
+    ``surfaced_at`` kept, so it does not page again; a row closed before it was
+    ever surfaced is reopened and still pages; a row closed after it paged, by
+    anyone (the owner's dismiss, a reflection dedup, a session's
+    ``observation_resolve``), silences the rest of the on period (owner ruling,
+    non-owner closes included). Only a new on period raises one. Off -> resolve
+    the open row, then move every row of the period to
+    ``_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH``, so the next on period pages once
+    again. Never raises.
+
+    The inherent limit is what gets observed: an off-then-on cycle that no tick
+    and no settings writer sees (made while the runtime is down, or between two
+    ticks by a route that is not a settings writer) reads as one continuous on
+    period, so it neither pages again nor undoes a close.
+    """
+    if db is None:
+        return
+    # Under the settings writers' lock: the tick's read of the state and its
+    # alert writes cannot interleave with a writer's (end the old period,
+    # publish, raise), in this process or the MCP one. A busy lock (it timed
+    # out) skips this tick; the next one decides. A lock that cannot be used
+    # at all (cannot be opened, not a regular file) must not silence the one
+    # alarm a hand edit of the YAML has, so the tick then runs without it.
+    try:
+        async with _settings_write_lock():
+            await _reconcile_file_viewer_secrets_alert_locked(db)
+        return
+    except ConfigWriteLockError as exc:
+        if isinstance(exc.__cause__, TimeoutError):
+            logger.debug("file_viewer_secrets reconcile skipped: config lock busy", exc_info=True)
+            return
+        logger.warning(
+            "file_viewer_secrets reconcile: config lock unusable, reconciling without it",
+            exc_info=True,
+        )
+    await _reconcile_file_viewer_secrets_alert_locked(db)
+
+
+async def _reconcile_file_viewer_secrets_alert_locked(db) -> None:
+    """:func:`reconcile_file_viewer_secrets_alert`'s body, run under the lock."""
+    try:
+        from genesis.dashboard.file_viewer_secrets_config import secrets_visible
+
+        on = secrets_visible()
+    except Exception:
+        logger.debug("file_viewer_secrets state unreadable this tick", exc_info=True)
+        return
+    if on:
+        try:
+            from genesis.db.crud import observations as _observations
+
+            refreshed = await _observations.refresh_open_expiry(
+                db,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+            )
+        except Exception:
+            logger.debug("file_viewer_secrets alert refresh failed", exc_info=True)
+            refreshed = 0
+        if not refreshed:
+            # No open row. A row still under the live identity is this on
+            # period's: resume_period reopens it when a TTL sweep closed it
+            # (an outage longer than the TTL; no new page) or when it closed
+            # before it paged (still pages), and keeps quiet when it closed
+            # after it paged. Only a new on period raises.
+            try:
+                from genesis.db.crud import observations as _observations
+
+                resumed = await _observations.resume_period(
+                    db,
+                    source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                    type="infrastructure_alert",
+                    content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                )
+            except Exception:
+                logger.debug("file_viewer_secrets alert resume failed", exc_info=True)
+                resumed = False
+            if not resumed:
+                await write_file_viewer_secrets_alert("its effective state", db=db)
+    else:
+        await resolve_file_viewer_secrets_alert("its effective state", db=db)
 
 
 async def write_gate_disable_alert(actor: str) -> None:
     """Best-effort critical observation for a confirmed gate disable."""
     try:
-        import hashlib as _hashlib
         import uuid as _uuid
         from datetime import UTC as _UTC
         from datetime import datetime as _datetime
@@ -2753,21 +3131,14 @@ async def write_gate_disable_alert(actor: str) -> None:
             await _observations.create(
                 db,
                 id=str(_uuid.uuid4()),
-                source="settings_guard",
-                type="infrastructure_alert",
-                content=(
-                    f"Approval gate DISABLED via {actor} (confirmed): "
-                    "manual_approval_required is now false — autonomous "
-                    "Claude Code sessions dispatch WITHOUT per-run "
-                    "approval until it is set back to true "
-                    "(Settings → autonomous_cli_policy)."
-                ),
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                content=_gate_off_alert_text(f"{actor} (confirmed)"),
                 priority="critical",
                 created_at=_datetime.now(_UTC).isoformat(),
-                content_hash=_hashlib.sha256(
-                    b"approval_gate_disabled_alert",
-                ).hexdigest(),
+                content_hash=_GATE_DISABLE_ALERT_HASH,
                 skip_if_duplicate=True,
+                origin_class=_GATE_DISABLE_ALERT_ORIGIN,
             )
     except Exception:
         logger.warning(
@@ -2789,13 +3160,225 @@ async def resolve_gate_disable_alert(actor: str) -> None:
         async with get_raw_db(genesis_db_path()) as db:
             await _observations.resolve_by_source_and_type(
                 db,
-                source="settings_guard",
-                type="infrastructure_alert",
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"gate re-enabled via {actor}",
             )
+            # Then end the off period: its rows move to the ended identity, so
+            # the next off period starts with nothing under the live one and
+            # pages once. After the resolve, so no open row is left behind.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+            )
     except Exception:
         logger.warning("Gate-disable alert resolve failed", exc_info=True)
+
+
+#: One fixed identity for "the approval gate is off". The settings tool's
+#: confirmed-disable writer above and the awareness tick's effective-state
+#: check below write this same source + hash with ``skip_if_duplicate``, so
+#: while one alert is open no second row is created, whoever notices first.
+_GATE_DISABLE_ALERT_SOURCE = "settings_guard"
+_GATE_DISABLE_ALERT_TYPE = "infrastructure_alert"
+#: Not a hex digest on purpose: an observation written through
+#: ``observation_write`` gets the sha256 of its content as its hash, so no such
+#: row can share this identity, refresh it and keep the real alert from paging.
+#: It holds the rows of the CURRENT off period only.
+_GATE_DISABLE_ALERT_HASH = "alert:approval-gate-off"
+#: Where an off period's rows move once the gate is seen on
+#: (``observations.rekey``): history only, never read to decide a page.
+_GATE_DISABLE_ALERT_ENDED_HASH = "alert:approval-gate-off:ended"
+#: The identity rows written before this change carry. Each tick moves the
+#: OPEN critical ones to the current identity (``observations.rekey``), keeping
+#: their state, so an upgrade neither doubles nor re-pages an open alert; a
+#: forged critical row would page by itself, so moving only critical rows
+#: silences nothing. A closed legacy row stays where it is: it may belong to an
+#: off period that ended long ago, and under the current identity it would read
+#: as this period's closed row and silence it.
+_GATE_DISABLE_ALERT_LEGACY_HASH = hashlib.sha256(b"approval_gate_disabled_alert").hexdigest()
+#: A system alert, whoever triggers it. Explicit because ``observations.create``
+#: otherwise derives the origin from the calling session's env first, and its
+#: dedupe matches on origin: an owner-session MCP writer (``owner``) and the
+#: server tick (``first_party``) would each open a row and page twice.
+_GATE_DISABLE_ALERT_ORIGIN = "first_party"
+
+#: The critical-observations job sends only the first 200 characters of an
+#: alert to Telegram, so the remediation comes first and the whole text is
+#: kept within this budget.
+_GATE_ALERT_MAX_CHARS = 200
+_GATE_ALERT_PREFIX = (
+    "Approval gate OFF: autonomous CC sessions run with no per-run approval. "
+    "Fix: Settings → autonomous_cli_policy, manual_approval_required: true. Via "
+)
+
+
+def _gate_off_alert_text(via: str) -> str:
+    """The gate-off alert text: remediation first, then where it came from,
+    the whole kept within ``_GATE_ALERT_MAX_CHARS`` (``via`` is shortened)."""
+    room = _GATE_ALERT_MAX_CHARS - len(_GATE_ALERT_PREFIX) - 1  # trailing "."
+    via = via or "unknown"
+    if len(via) > room:
+        via = via[: room - 1] + "…"
+    return f"{_GATE_ALERT_PREFIX}{via}."
+
+
+def _gate_off_source_hint(policy_source: str) -> str:
+    """Name where an effectively-off gate comes from, for the alert text.
+
+    ``AutonomousCliPolicy.source`` is ``env_defaults`` when no readable policy
+    file was used (the env var decides), or ``config:<file>`` when the YAML and
+    its ``.local.yaml`` overlay were merged. The merge does not record which of
+    the two set the key, so both are named.
+    """
+    if policy_source == "env_defaults":
+        return "env GENESIS_AUTONOMOUS_CLI_APPROVAL_ENABLED"
+    if policy_source.startswith("config:"):
+        name = policy_source.split(":", 1)[1]
+        return f"{name} or its .local.yaml"
+    return policy_source or "unknown"
+
+
+async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
+    """Make the open gate-off alert match the gate's EFFECTIVE state.
+
+    Called every awareness tick, so the alert does not depend on which route
+    turned the gate off: a direct edit of the YAML or its overlay, the env
+    var, a settings writer, or a route added later all end up here. It is the
+    backstop behind the per-route confirmations, not a replacement for them.
+    Off -> one critical observation (deduped on a fixed hash and a fixed
+    ``first_party`` origin against the open one); on -> resolve it. A loader
+    that RAISES changes nothing (the gate's readers default it to on, so
+    raising here would be a false alert) and is logged. A policy file that is
+    malformed is not that case: the loader logs it and returns its env
+    defaults, which is exactly what the gate enforces (``approval_gate.py``
+    reads the same loader), so the alert follows those defaults. Never raises.
+
+    It pages ONCE per off period, with no reminders while the gate stays off
+    (owner ruling). The period lives in the rows' identity, not their notes:
+    the current off period's rows sit under ``_GATE_DISABLE_ALERT_HASH``.
+    ``infrastructure_alert`` rows carry a 3-day TTL, so every tick that finds
+    the gate still off restarts the open row's TTL (``refresh_open_expiry``)
+    instead of letting the daily expiry sweep close it and a fresh, unsurfaced
+    row page again. With no row open, ``resume_period`` decides: a row the TTL
+    closed anyway (the boot-time migration sweep after an outage longer than
+    the TTL) is reopened without paging again; a row closed before it was ever
+    surfaced is reopened and still pages; a row closed after it paged, by
+    anyone (the owner's dismiss, a reflection dedup, a session's
+    ``observation_resolve``), silences the rest of the off period (owner
+    ruling, non-owner closes included). Seeing the gate on (here or in
+    :func:`resolve_gate_disable_alert`) resolves the open row, then moves every
+    row of the period to ``_GATE_DISABLE_ALERT_ENDED_HASH``; the next off
+    period opens, and pages, one new row.
+
+    A dashboard Settings disable still sends its own direct Telegram notice,
+    so the owner gets that notice plus this alert.
+
+    The inherent limit is what gets observed: an on-then-off cycle that no
+    tick and no settings writer sees (made entirely while the runtime is down,
+    or between two ticks by a route that is not a settings writer) reads as
+    one continuous off period, so it neither pages again nor undoes a close.
+    """
+    if db is None:
+        return
+    try:
+        if policy_loader is None:
+            from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+            policy_loader = load_autonomous_cli_policy
+        policy = policy_loader()
+        gate_on = bool(policy.manual_approval_required)
+        policy_source = str(getattr(policy, "source", "") or "")
+    except Exception:
+        logger.warning(
+            "Approval-gate state unreadable this tick; treating the gate as on "
+            "(no alert raised or resolved)",
+            exc_info=True,
+        )
+        return
+    try:
+        import uuid as _uuid
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from genesis.db.crud import observations as _observations
+
+        await _observations.rekey(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            from_hash=_GATE_DISABLE_ALERT_LEGACY_HASH,
+            to_hash=_GATE_DISABLE_ALERT_HASH,
+            priority="critical",
+            open_only=True,
+        )
+        now = _datetime.now(_UTC).isoformat()
+        if gate_on:
+            await _observations.resolve_by_source_and_type(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                resolved_at=now,
+                resolution_notes="gate re-enabled (seen via its effective state)",
+                content_hashes=[_GATE_DISABLE_ALERT_HASH],
+            )
+            # Then end the off period, as in resolve_gate_disable_alert: its
+            # rows move to the ended identity, so the next off period pages once.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+            )
+            return
+        # Page ONCE per off period (owner ruling): while a row is open, each
+        # tick re-confirms it and restarts its TTL, so the daily expiry sweep
+        # never closes it and no fresh, unsurfaced row is opened to page again.
+        # Matched on source + type + hash, any origin, so a row an older
+        # writer opened under another origin is kept rather than doubled.
+        if await _observations.refresh_open_expiry(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
+            return
+        # Nothing open. A row still under the live identity is this off
+        # period's: resume_period reopens it when the TTL closed it (no new
+        # page) or when it closed before it paged (still pages), and keeps
+        # quiet when it closed after it paged. Only a new off period opens,
+        # and pages, one new row.
+        if await _observations.resume_period(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
+            return
+        written = await _observations.create(
+            db,
+            id=str(_uuid.uuid4()),
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content=_gate_off_alert_text(_gate_off_source_hint(policy_source)),
+            priority="critical",
+            created_at=now,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+            skip_if_duplicate=True,
+            origin_class=_GATE_DISABLE_ALERT_ORIGIN,
+        )
+        if written:
+            logger.warning(
+                "Approval gate effectively OFF (source=%s); critical alert raised",
+                policy_source or "unknown",
+            )
+    except Exception:
+        logger.warning("Approval-gate effective-state alert failed", exc_info=True)
 
 
 # ── MCP tool wrappers ──────────────────────────────────────────────────

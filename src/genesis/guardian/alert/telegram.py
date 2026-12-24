@@ -7,6 +7,7 @@ dependency. The Guardian must run with minimal dependencies (stdlib + pyyaml).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -98,6 +99,18 @@ _GATE_KEYBOARD: dict[str, Any] = {
 }
 
 
+def _nonce_keyboard(nonce: str) -> dict[str, Any]:
+    """Gates 1 and 2 (#5348): each button names its question's nonce, so a tap
+    on an older message never answers a newer one. Genesis's own bot relays a
+    tap it reads to the Guardian in this form (gate_record.read_relay)."""
+    return {
+        "inline_keyboard": [[
+            {"text": "Approve", "callback_data": f"{_GATE_CALLBACK_PREFIX}APPROVE:{nonce}"},
+            {"text": "Deny", "callback_data": f"{_GATE_CALLBACK_PREFIX}DENY:{nonce}"},
+        ]],
+    }
+
+
 class TelegramAlertChannel(AlertChannel):
     """Send alerts via Telegram Bot API using stdlib urllib."""
 
@@ -127,6 +140,10 @@ class TelegramAlertChannel(AlertChannel):
         else:
             self._chat_numeric = None
             self._chat_username = str(chat_id).lstrip("@").lower()
+        # The numeric chat id Telegram named in the last send_gate's response
+        # (None after a failed send): an @name config has no other numeric id,
+        # and the gate record keeps it to match relayed taps (check.py).
+        self.last_gate_chat_id: int | None = None
 
     async def send(self, alert: Alert) -> bool:
         """Format and send alert as HTML message to Telegram.
@@ -192,16 +209,56 @@ class TelegramAlertChannel(AlertChannel):
             None, self._send_message, text, "HTML",
         )
 
-    async def send_gate(self, text: str) -> int | None:
+    async def send_gate(self, text: str, nonce: str | None = None) -> int | None:
         """Send an approval prompt with Approve/Deny buttons; return its message_id.
 
-        A tap is read by `poll_for_keyword`, as is a typed APPROVE/DENY reply
-        to the message (kept as a backup route).
+        Without ``nonce`` (the frozen-lock gate, provisioning) a tap is read by
+        `poll_for_keyword`, as is a typed APPROVE/DENY reply to the message
+        (kept as a backup route). With one (Gates 1 and 2) each button carries
+        it and `read_gate_updates` reads the taps. The chat the message landed
+        in is left in `last_gate_chat_id`.
         """
+        keyboard = _nonce_keyboard(nonce) if nonce else _GATE_KEYBOARD
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._send_message, text, "HTML", _GATE_KEYBOARD,
+        msg_id, self.last_gate_chat_id = await loop.run_in_executor(
+            None, self._send_message_and_chat, text, "HTML", keyboard,
         )
+        return msg_id
+
+    async def edit_gate(self, gate_message_id: int, text: str) -> bool:
+        """Replace a gate's text and drop its buttons (a closed or re-sent
+        question). True once Telegram took it; never raises."""
+        payload = {
+            "chat_id": self._chat_id, "message_id": gate_message_id, "text": text,
+            "parse_mode": "HTML", "disable_web_page_preview": True,
+            "reply_markup": {"inline_keyboard": []},
+        }
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._api_call, "editMessageText", payload)
+
+    async def answer_tap(self, query_id: str, text: str) -> None:
+        """Answer a tap (the spinner on the owner's button stops, a short note
+        shows) off the tick's path: a stale query's answer often fails, and
+        that must neither delay nor decide anything."""
+        threading.Thread(
+            target=self._api_call,
+            args=("answerCallbackQuery", {"callback_query_id": query_id, "text": text}),
+            daemon=True,
+        ).start()
+
+    @property
+    def dest_fingerprint(self) -> str:
+        """Which bot and chat a gate's message id belongs to (ids are per chat):
+        a saved message id is used again only where it was sent."""
+        bot_id = self._bot_token.split(":", 1)[0]
+        raw = f"{bot_id}|{self._chat_id}|{self._thread_id or ''}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def chat_matches_id(self, chat_id: object) -> bool:
+        """A relayed tap's numeric chat id is this channel's chat, judged from
+        the config alone (an @name config matches none). The fallback for a
+        gate record saved without the chat id its send returned."""
+        return self._chat_numeric is not None and chat_id == self._chat_numeric
 
     async def close_gate(self, gate_message_id: int) -> None:
         """Remove a gate's buttons once its wait is over, whatever ended it, so
@@ -269,6 +326,95 @@ class TelegramAlertChannel(AlertChannel):
             None, self._poll_for_keyword_sync, gate_message_id, keywords, timeout_s,
         )
 
+    async def read_gate_updates(self, timeout_s: int = 2) -> tuple[bool, list[dict]]:
+        """One short getUpdates read for Gates 1 and 2: (409 conflict seen,
+        every gate tap and typed reply in the configured chat). The caller
+        matches them to its saved question; nothing here waits for an answer."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._read_gate_updates_sync, timeout_s)
+
+    def _read_gate_updates_sync(self, timeout_s: int) -> tuple[bool, list[dict]]:
+        result = self._get_updates(timeout_s)
+        if result is CONFLICT_SENTINEL:
+            return True, []
+        taps: list[dict] = []
+        for update in result or []:
+            if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
+                continue
+            uid = update["update_id"]
+            query = update.get("callback_query")
+            if isinstance(query, dict):
+                message = query.get("message")
+                data = query.get("data")
+                if (
+                    isinstance(message, dict)
+                    and self._chat_matches(message.get("chat"))
+                    and isinstance(data, str)
+                    and data.startswith(_GATE_CALLBACK_PREFIX)
+                ):
+                    sender = query.get("from")
+                    taps.append({
+                        "update_id": uid, "kind": "callback", "data": data,
+                        "message_id": message.get("message_id"), "query_id": query.get("id"),
+                        "from_id": sender.get("id") if isinstance(sender, dict) else None,
+                    })
+                continue
+            message = update.get("message")
+            if not isinstance(message, dict) or not self._chat_matches(message.get("chat")):
+                continue
+            reply_to = message.get("reply_to_message")
+            text = message.get("text")
+            if not isinstance(reply_to, dict) or not isinstance(text, str):
+                continue
+            sender = message.get("from")
+            taps.append({
+                "update_id": uid, "kind": "reply", "data": text.strip().upper(),
+                "message_id": reply_to.get("message_id"), "query_id": None,
+                "from_id": sender.get("id") if isinstance(sender, dict) else None,
+            })
+        if result and len(result) >= 100:
+            logger.warning(
+                "getUpdates returned its 100-update maximum: a gate tap may be past it "
+                "(a typed reply still reaches the Guardian)",
+            )
+        return False, taps
+
+    def _get_updates(self, timeout_s: int) -> list | str | None:
+        """getUpdates with no offset and the default update set (see
+        _poll_for_keyword_sync for why both): the updates, CONFLICT_SENTINEL on
+        a 409, or None on any other failure."""
+        payload: dict[str, Any] = {
+            "timeout": timeout_s,
+            # Empty list = Telegram's default update set (includes message AND
+            # callback_query). Do NOT narrow this to ["message"]: allowed_updates
+            # is sticky + bot-global and this token is shared with the main bot,
+            # so narrowing it disables the main bot's inline-button callbacks (#666).
+            "allowed_updates": [],
+        }
+        req = urllib.request.Request(  # noqa: S310 - stdlib-only guardian; https endpoint from config
+            f"{self._api_base}/getUpdates", data=json.dumps(payload).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=max(self._timeout, timeout_s + 10)) as resp:  # noqa: S310 - stdlib-only guardian; https endpoint from config
+                result = json.loads(resp.read())
+            if not result.get("ok"):
+                logger.warning("Telegram getUpdates returned not ok: %s", result)
+                return None
+            updates = result.get("result", [])
+            return updates if isinstance(updates, list) else None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                # Genesis's own bot is reading this token; its relay carries the
+                # taps it reads (gate_record.read_relay), so this is normal.
+                logger.info("Telegram getUpdates 409 Conflict (Genesis's bot is polling)")
+                return CONFLICT_SENTINEL
+            logger.error("Telegram getUpdates failed: HTTP %d", exc.code)
+            return None
+        except Exception as exc:
+            logger.error("Telegram getUpdates failed: %s", exc)
+            return None
+
     async def test_connectivity(self) -> bool:
         """Test Telegram API connectivity via getMe."""
         loop = asyncio.get_running_loop()
@@ -326,6 +472,14 @@ class TelegramAlertChannel(AlertChannel):
         Returns the sent message_id on success, or None on failure. The
         message_id is what the approval gate polls taps and replies for.
         """
+        return self._send_message_and_chat(text, parse_mode, reply_markup)[0]
+
+    def _send_message_and_chat(
+        self, text: str, parse_mode: str = "HTML",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> tuple[int | None, int | None]:
+        """`_send_message`, plus the numeric chat id from the response
+        (Message.chat.id), or None where it is missing or the send failed."""
         url = f"{self._api_base}/sendMessage"
         payload: dict[str, Any] = {
             "chat_id": self._chat_id,
@@ -348,10 +502,15 @@ class TelegramAlertChannel(AlertChannel):
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310 - stdlib-only guardian; https endpoint from config
                 result = json.loads(resp.read())
                 if result.get("ok"):
-                    msg_id = result.get("result", {}).get("message_id")
-                    return int(msg_id) if msg_id is not None else None
+                    sent = result.get("result") or {}
+                    msg_id = sent.get("message_id")
+                    chat = sent.get("chat")
+                    chat_id = chat.get("id") if isinstance(chat, dict) else None
+                    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+                        chat_id = None
+                    return (int(msg_id) if msg_id is not None else None), chat_id
                 logger.warning("Telegram API returned not ok: %s", result)
-                return None
+                return None, None
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             logger.error(
@@ -361,15 +520,15 @@ class TelegramAlertChannel(AlertChannel):
             # Retry without HTML on parse error
             if exc.code == 400 and "can't parse" in body.lower() and parse_mode == "HTML":
                 logger.info("Retrying as plain text")
-                return self._send_message(
+                return self._send_message_and_chat(
                     _display_text(text),
                     parse_mode="",
                     reply_markup=reply_markup,
                 )
-            return None
+            return None, None
         except Exception as exc:
             logger.error("Telegram sendMessage failed: %s", exc, exc_info=True)
-            return None
+            return None, None
 
     def _poll_for_keyword_sync(
         self,
