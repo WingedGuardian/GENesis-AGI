@@ -51,6 +51,8 @@ import shlex
 import sys
 from pathlib import Path
 
+import yaml
+
 TAG = "LITELLM-PROXY-FREE"
 
 OK, VIOLATION, REFUSED = 0, 1, 2
@@ -195,11 +197,45 @@ def check_sources(root: Path) -> list[str]:
 
 _IGNORE_FLAG = "--ignore-vuln"
 _ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-#: ``name:`` and ``run-name:`` are labels; the runner never executes them.
-_YAML_LABEL = re.compile(r"\s*(?:-\s+)?(?:run-)?name:\s")
+_TRAILING_COMMENT = re.compile(r"[ \t]+#.*")
 #: Escapes and quoted text (kept), or a comment: ``#`` where a word would start.
 #: ``shlex`` is not left to do this, because it also cuts a word at an inner ``#``.
 _QUOTED_OR_COMMENT = re.compile(r"""\\.#?|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|()<>])#.*""")
+
+
+def _values(node: yaml.Node | None, *keys: str) -> list[yaml.Node]:
+    """The values under ``keys`` in a YAML mapping, or all of them without ``keys``."""
+    if not isinstance(node, yaml.MappingNode):
+        return []
+    return [value for key, value in node.value if not keys or key.value in keys]
+
+
+def _without_labels(ci_text: str) -> str:
+    """The workflow without the names of itself, its jobs and its steps.
+
+    They are labels the runner never executes. YAML decides where each one ends, so
+    a name written over several lines is removed whole. A name with an anchor or tag stays,
+    because a ``run:`` can reuse an anchored one.
+    """
+    try:
+        root = yaml.compose(ci_text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise Refusal(f"cannot parse ci.yml: {exc}") from exc
+    labels = _values(root, "name", "run-name")
+    for jobs in _values(root, "jobs"):
+        for job in _values(jobs):
+            labels += _values(job, "name")
+            for steps in _values(job, "steps"):
+                if isinstance(steps, yaml.SequenceNode):
+                    for step in steps.value:
+                        labels += _values(step, "name")
+    spans = {(label.start_mark.index, label.end_mark.index) for label in labels}
+    for start, end in sorted(spans, reverse=True):
+        if ci_text.startswith(("&", "!"), start):
+            continue
+        comment = _TRAILING_COMMENT.match(ci_text, end)
+        ci_text = f"{ci_text[:start]}\n{ci_text[comment.end() if comment else end :]}"
+    return ci_text
 
 
 def _split_comment(line: str) -> tuple[str, str]:
@@ -210,7 +246,7 @@ def _split_comment(line: str) -> tuple[str, str]:
 
 
 def _shell_lines(ci_text: str) -> tuple[list[str], list[str]]:
-    """Lines without comments or step names, joined where a trailing ``\\`` continues them.
+    """Lines without comments or labels, joined where a trailing ``\\`` continues them.
 
     Also the comments cut from the end of a line. Quotes nested in ``$(...)`` are not
     parsed, so such a "comment" can be live code.
@@ -218,8 +254,8 @@ def _shell_lines(ci_text: str) -> tuple[list[str], list[str]]:
     lines: list[str] = []
     comments: list[str] = []
     pending = ""
-    for line in ci_text.splitlines():
-        if line.lstrip().startswith("#") or _YAML_LABEL.match(line):
+    for line in _without_labels(ci_text).splitlines():
+        if line.lstrip().startswith("#"):
             continue
         line, comment = _split_comment(line)
         if comment:

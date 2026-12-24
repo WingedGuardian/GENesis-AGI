@@ -257,10 +257,47 @@ def test_a_quoted_hash_in_a_substitution_does_not_hide_an_ignore(flag: str) -> N
     assert len(problems) == 1 and "cannot read" in problems[0], problems
 
 
-def test_a_step_name_that_mentions_the_flag_is_not_an_exemption() -> None:
+AUDIT_NAME = "- name: Audit dependencies for known CVEs\n"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Explain --ignore-vuln 'CVE-2099-0001'",
+        "Audit # explains --ignore-vuln",
+        ">-\n          Audit dependencies\n\n          (--ignore-vuln)",
+        "|\n          Audit dependencies\n          (--ignore-vuln)",
+        "Audit dependencies\n          (--ignore-vuln)",
+        '"Audit dependencies\n          (--ignore-vuln)"',
+    ],
+)
+def test_a_step_name_that_mentions_the_flag_is_not_an_exemption(name: str) -> None:
     ci_text = CI.read_text(encoding="utf-8")
-    ci_text += "\n      - name: Explain --ignore-vuln 'CVE-2099-0001'\n"
-    assert _script_module().check_exemptions(ci_text) == []
+    assert AUDIT_NAME in ci_text
+    changed = ci_text.replace(AUDIT_NAME, f"- name: {name}\n")
+    assert _script_module().check_exemptions(changed) == []
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "- name: >-\n          Audit\n        run: pip-audit --ignore-vuln CVE-2099-0001\n",
+        "- run: |\n          name: x ||\n            pip-audit --ignore-vuln CVE-2099-0001\n",
+        "- name: &audit pip-audit --ignore-vuln CVE-2099-0001\n        run: *audit\n",
+    ],
+)
+def test_a_name_does_not_hide_a_command(step: str) -> None:
+    """Only the name itself is skipped, and not when a ``run:`` can reuse it."""
+    ci_text = CI.read_text(encoding="utf-8")
+    assert AUDIT_NAME in ci_text
+    changed = ci_text.replace(AUDIT_NAME, f"{step}      {AUDIT_NAME}")
+    problems = _script_module().check_exemptions(changed)
+    assert len(problems) == 1 and "CVE-2099-0001" in problems[0], problems
+
+
+def test_a_workflow_that_is_not_yaml_is_refused(tmp_path: Path) -> None:
+    result = run(make_root(tmp_path, ci_text="jobs: ["))
+    assert result.returncode == 2, result.stdout + result.stderr
 
 
 def test_a_registered_ignore_missing_from_ci_is_a_violation(tmp_path: Path) -> None:
