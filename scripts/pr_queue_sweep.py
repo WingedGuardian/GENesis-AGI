@@ -486,22 +486,14 @@ def _read_state_comments(pr: dict, result: dict, now: datetime) -> None:
 # (MEASURED over 3,122 PRs: completed, failed, running). Its limit and error
 # replies are plain comments. Events are ordered by time, newest wins: a review can
 # be picked up (eyes) and still never report back, e.g. on a limit mid-review.
-_CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", re.DOTALL)
-# A clean review also posts a receipt comment naming the commit, and the state line
-# can stay behind it (READ live: a receipt for the head while the state line still
-# said running for the previous commit), so a receipt counts as completed there.
-_CODEX_RECEIPT_RE = re.compile(
-    r"<!--\s*codex-review-receipt:v1\s*-->.*?Reviewed commit:\**\s*`([0-9a-fA-F]{7,40})`",
-    re.DOTALL,
-)
-_CODEX_BOUNCES = (
-    ("usage limits", re.compile(r"reached your Codex usage limits", re.IGNORECASE)),
-    ("error", re.compile(r"Codex Review:\s*Something went wrong", re.IGNORECASE)),
-)
-# Codex's answer to a mention it read as a TASK, not a review request (READ live on
-# one PR: a status comment quoting "@codex review" drew it 12 s later). It cancels
-# the request it answered; the review state before it still stands.
-_CODEX_TASK_REPLY = re.compile(r"To use Codex here,\s*\[?create an environment", re.IGNORECASE)
+# Each Codex comment is classified by the merge gate's own classifier
+# (`guard.codex_comment_event`, timed by `guard.codex_event_time`), so the two
+# readers cannot drift. A clean review also posts a receipt comment naming the
+# commit, and the state line can stay behind it (READ live: a receipt for the head
+# while the state line still said running for the previous commit), so a receipt
+# counts as completed there. A task reply cancels the request it answered; the
+# review state before it still stands.
+_CODEX_BOUNCE_LABELS = {"bounce:usage-limit": "usage limits", "bounce:error": "error"}
 _CODEX_STATUSES = {"running", "completed", "failed"}
 
 
@@ -521,31 +513,18 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
         body = comment.get("body") if isinstance(comment.get("body"), str) else ""
         created = _parse_time(comment.get("createdAt"))
         if login == CODEX_LOGIN:
-            match = _CODEX_STATE_RE.search(body)
-            if match:
-                updated = _parse_time(comment.get("updatedAt")) or created
-                try:
-                    review = json.loads(match.group(1))["code_review"]
-                    sha, status = review["commit_sha"], review["status"]
-                except (ValueError, KeyError, TypeError):
-                    sha = status = None
-                if not isinstance(sha, str) or not isinstance(status, str):
-                    unparsed = True
-                    continue
-                if updated and (state is None or updated > state[0]):
-                    state = (updated, sha, status)
-                continue
-            receipt = _CODEX_RECEIPT_RE.search(body)
-            if receipt:
-                if created and (state is None or created > state[0]):
-                    state = (created, receipt.group(1), "completed")
-                continue
-            if created and _CODEX_TASK_REPLY.search(body):
+            event = guard.codex_comment_event(body)
+            kind = event["kind"]
+            when = guard.codex_event_time(event, created, _parse_time(comment.get("lastEditedAt")))
+            if kind == "state-unparsed":
+                unparsed = True
+            elif kind in ("state", "receipt"):
+                if when and (state is None or when > state[0]):
+                    state = (when, event["sha"], event["status"])
+            elif kind == "task-reply" and created:
                 task_replies.append(created)
-                continue
-            for label, pattern in _CODEX_BOUNCES:
-                if created and pattern.search(body) and (bounce is None or created > bounce[0]):
-                    bounce = (created, label)
+            elif kind in _CODEX_BOUNCE_LABELS and created and (bounce is None or created > bounce[0]):
+                bounce = (created, _CODEX_BOUNCE_LABELS[kind])
             continue
         # A bot's own receipt quotes "@codex review", so only a person's comment asks.
         if kind == "Bot" or created is None or anchor is None or created <= anchor:

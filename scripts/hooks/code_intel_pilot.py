@@ -49,7 +49,7 @@ NAME = r"[a-zA-Z_]\w*"
 # expand or interpret shell code, flags with arguments, or compound commands.
 SEARCH = re.compile(
     rf"""(?:rg|grep)(?:\s+-[nwilFr]+)*\s+(['"]?)({NAME})\1"""
-    r"(?:\s+(?:src|tests|scripts)(?:/[\w./-]*)?)?\s*"
+    r"(?:\s+((?:src|tests|scripts)(?:/[\w./-]*)?))?\s*"
 )
 PROVIDERS = ("serena", "gitnexus", "codebase-memory-mcp", "ripwire")
 ROLES = {"Explore", "genesis-codebase-mapper"}
@@ -72,12 +72,15 @@ def choose(data: dict) -> tuple[str, str] | None:
     if event == "PreToolUse":
         if data.get("tool_name") == "Bash":
             match = SEARCH.fullmatch(field(data, "command").strip())
-            symbol = match[2] if match else ""
-        elif data.get("tool_name") == "Grep":
-            if Path(field(data, "path")).suffix not in ("", ".py", ".pyi"):
+            if not match:
                 return None
+            symbol, path = match[2], match[3] or ""
+        elif data.get("tool_name") == "Grep":
             symbol = field(data, "pattern")
+            path = field(data, "path")
         else:
+            return None
+        if not path.endswith("/") and Path(path).suffix not in ("", ".py", ".pyi"):
             return None
         if re.fullmatch(NAME, symbol) and ("_" in symbol or re.search("[a-z][A-Z]", symbol)):
             return "references", symbol

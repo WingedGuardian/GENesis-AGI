@@ -245,11 +245,12 @@ async def test_one_ended_sse_request_does_not_cancel_pending_neighbor(monkeypatc
     assert posts == ["pending", "ended"]
 
 
+@pytest.mark.parametrize("version", ["2025-06-18", "2025-11-25"])
 @pytest.mark.parametrize("canonical", [False, True])
 @pytest.mark.parametrize("cancel_first", [False, True])
 @pytest.mark.parametrize("failure", ["sse", "http"])
-async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonical, cancel_first, failure):
-    posts, checks, started = [], [], []
+async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version, canonical, cancel_first, failure):
+    posts, checks, started, deletions = [], [], [], []
     probe_entered = anyio.Event()
 
     async def backend(request):
@@ -266,13 +267,14 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonic
                 "error": {"code": -32600, "message": "Session not found"},
             })
         if request.method == "DELETE":
+            deletions.append((session, request.headers.get("mcp-protocol-version")))
             return httpx2.Response(204)
         body = json.loads(request.content)
         request_id = body["id"]
         if body["method"] == "initialize":
             started.append(f"fixture-{len(started)}")
             return httpx2.Response(200, headers={"mcp-session-id": started[-1]}, json={
-                "jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": "2025-06-18"},
+                "jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": version},
             })
         posts.append((request_id, session))
         if request_id == "ended":
@@ -283,7 +285,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonic
 
     with anyio.fail_after(5):
         async with mock_peer(monkeypatch, backend) as peer:
-            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": "2025-06-18"})
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": version})
             with pytest.raises(MCPError, match="Outcome unknown; not resent"):
                 await peer.request(SimpleNamespace(request_id="ended"), "tools/call", None)
             if cancel_first:
@@ -297,5 +299,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonic
                         await peer.request(SimpleNamespace(request_id="cancelled"), "tools/call", None)
                 assert scope.cancelled_caught
             assert await peer.request(SimpleNamespace(request_id="later"), "tools/call", None) == {"fixture": 7}
+            assert deletions == ([("fixture-0", version)] if canonical else [])
     assert checks == ["fixture-0"] * (2 if cancel_first else 1)
     assert posts == [("ended", "fixture-0"), ("later", "fixture-1" if canonical else "fixture-0")]
+    assert deletions == [(session, version) for session in started]
