@@ -219,6 +219,57 @@ class TestWorkerPromptContext:
                         "research": "Research retry", "exit": "Exit retry"}[route]
             assert expected in prompts[1]
 
+    @pytest.mark.parametrize("route", ["workaround", "diligence", "research", "exit", "fixup"])
+    async def test_retry_reporting_failed_blocks_on_every_route(
+        self, route, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A retry that reports failed reaches the owner, never the next recovery layer."""
+        from genesis.autonomy.executor.types import ResearchResult
+
+        reported_failed = FakeCCOutput(text='{"status": "failed", "result": "retry still fails"}')
+        await _seed_task(db, plan_path=plan_file)
+        workaround = AsyncMock()
+        workaround.search.return_value = WorkaroundResult(found=False)
+        research = AsyncMock()
+        research.inline_due_diligence.return_value = None
+        research.research.return_value = ResearchResult(found=False)
+        if route == "workaround":
+            workaround.search.return_value = WorkaroundResult(found=True, approach="Procedural retry")
+        elif route == "diligence":
+            research.inline_due_diligence.return_value = "Diligence retry"
+        elif route == "research":
+            research.research.return_value = ResearchResult(found=True, approach="Research retry")
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround, research_searcher=research,
+        )
+        if route == "fixup":
+            mock_invoker.run.side_effect = [
+                FakeCCOutput(), FakeCCOutput(), FakeCCOutput(), reported_failed,
+            ]
+            mock_reviewer.verify_deliverable.side_effect = [
+                VerifyResult(passed=False, fresh_eyes_feedback="Fix the bug"),
+                VerifyResult(passed=True),
+            ]
+            expected_calls = 4
+        else:
+            mock_invoker.run.side_effect = [
+                FakeCCOutput(is_error=True, error_message="Transport failed"),
+                reported_failed, FakeCCOutput(), FakeCCOutput(), FakeCCOutput(),
+            ]
+            expected_calls = 2
+        if route == "exit":
+            engine._challenge_failure = AsyncMock(return_value={
+                "verdict": "reject", "suggested_approach": "Exit retry",
+            })
+
+        assert await engine.execute("t-001") is False
+        assert mock_invoker.run.await_count == expected_calls
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        assert "Step reported failed" in json.loads(task["blockers"])["description"]
+
     async def test_task_context_does_not_leak_between_executions(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
         mock_subprocess,
@@ -753,6 +804,40 @@ class TestStepExecution:
         assert task["current_phase"] == "blocked"
         blocker = json.loads(task["blockers"])
         assert "Need API key" in blocker["description"]
+
+    async def test_json_failed_step_blocks_without_workaround(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A model-reported failed step reaches the owner, not automatic recovery."""
+        mock_invoker.run = AsyncMock(
+            return_value=FakeCCOutput(
+                text='{"status": "failed", "result": "tests still fail"}',
+            ),
+        )
+        mock_decomposer.decompose = AsyncMock(return_value=[
+            {"idx": 0, "type": "research", "description": "Run checks", "complexity": "low", "dependencies": []},
+        ])
+        workaround = AsyncMock()
+        workaround.search = AsyncMock(
+            return_value=WorkaroundResult(found=True, approach="Try different approach"),
+        )
+
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround,
+        )
+
+        result = await engine.execute("t-001")
+
+        assert result is False
+        assert mock_invoker.run.await_count == 1
+        workaround.search.assert_not_awaited()
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert "Step reported failed" in blocker["description"]
 
 
 # ---------------------------------------------------------------------------

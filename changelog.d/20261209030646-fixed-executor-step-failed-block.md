@@ -1,0 +1,1 @@
+- **A task step that reports `failed` in its own JSON now blocks for the owner instead of entering automatic recovery.** Mechanical session errors still use the executor's recovery chain, but a step's model-authored failure report no longer triggers workaround or research retries that could repeat work the step already did.
