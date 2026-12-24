@@ -152,3 +152,50 @@ async def test_contained_finalization_faults_do_not_release_early_or_repeat_work
     assert row["status"] == ("failed" if failure == "artifact" else "completed")
     assert meta["result_committed"] is (failure != "artifact")
     assert meta["transcript_path"] == ""
+
+
+@pytest.mark.parametrize("contained", [False, True])
+async def test_a_turn_cut_off_at_its_deadline_commits_what_it_had(managed, contained):
+    """#5933 D6 on both launch paths: a spawned turn the deadline cuts off commits
+    the main agent's text as a marked partial. A contained turn has no tools, so
+    its partial is that text alone."""
+    from dataclasses import replace as changed
+    from pathlib import Path
+
+    from genesis.cc.types import StreamEvent
+
+    b = managed
+    fallback_state.clear()
+    sids = []
+
+    async def execute(invocation, on_event=None):
+        assert contained_provider() is contained
+        if invocation.caller_tag == PROBE_CALLER_TAG:
+            return await readiness(on_event)
+        assert invocation.disable_tools is contained
+        # What the invoker's spawn callback records first; no process id is involved.
+        b.runner._spawned_sessions.add(sids[0])
+        await on_event(
+            StreamEvent.from_raw(
+                {
+                    "type": "assistant",
+                    "parent_tool_use_id": None,
+                    "message": {"content": [{"type": "text", "text": "THE ANSWER SO FAR"}]},
+                }
+            )
+        )
+        await asyncio.Event().wait()
+
+    b.invoker.run_streaming.side_effect = execute
+    req = changed(request(contained), timeout_s=3)
+    sids.append(await prepare(b, req))
+    await b.runner.adopt(sids[0], req)
+    await asyncio.wait_for(asyncio.shield(b.runner._active[sids[0]]), 20)
+    row = await cc_sessions.get_by_id(b.db, sids[0])
+    meta = json.loads(row["metadata"])
+    assert row["status"] == "failed" and meta["error"] == "deadline_exceeded"
+    assert meta["deadline_partial"] is True and meta["result_partial"] is True
+    assert Path(meta["result_path"]).read_text(encoding="utf-8") == (
+        "Stopped at the deadline after 0 minutes; this is the partial answer.\n\nTHE ANSWER SO FAR"
+    )
+    assert not b.runner._managed_slots and not contained_provider()

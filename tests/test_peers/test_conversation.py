@@ -882,6 +882,47 @@ async def test_a_rewritten_result_file_is_not_served(bridge):
         full_result(row)
 
 
+async def test_only_a_deadline_partial_is_served_and_marked(bridge):
+    """#5933 D6: a partial committed at a turn's deadline is served, with the same
+    file, digest and disclosure checks, and marked replyIsPartial; any other
+    partial result stays unavailable and unmarked."""
+    row = await settle(bridge, await bridge.service.send(bridge.identities["alpha"], incoming()))
+    meta = json.loads(row["metadata"])
+    meta["result_partial"] = True
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["deadline_partial"] = True
+    row["metadata"] = json.dumps(meta)
+    assert full_result(row) == "A considered reply"
+    assert project(row)["metadata"]["replyIsPartial"] is True
+    # The flag alone, without a partial result, marks nothing.
+    meta["result_partial"] = False
+    row["metadata"] = json.dumps(meta)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["result_partial"] = True
+    # A deadline partial that was never committed is neither served nor marked.
+    meta["result_committed"] = False
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["result_committed"] = True
+    # A deadline partial the disclosure check refuses is withheld like any reply.
+    path = bridge.home / ".genesis/output" / f"bg-session-{row['id']}.md"
+    escaped = "".join(f"\\u{ord(c):04x}" for c in "password")
+    path.write_text('partial so far\n{"' + escaped + '": "syntheticcredential"}')
+    meta["result_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="disclosure_refused"):
+        full_result(row)
+    # A rewritten file is still refused.
+    path.write_text("A later session's replacement")
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+
+
 @pytest.mark.parametrize("second_service", [False, True])
 async def test_a_retry_in_admission_shares_its_claim(bridge, monkeypatch, second_service):
     entered, release, prepared = [], asyncio.Event(), asyncio.Event()

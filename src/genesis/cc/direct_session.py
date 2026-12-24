@@ -1118,6 +1118,11 @@ class DirectSessionResult:
     roster_model: str = ""  # roster NAME the chokepoint selected (peer name or "claude")
     stream_lines_dropped: int = 0
     partial: bool = False
+    # #5933 D6: set only by the managed runner. `interrupted` marks the result
+    # a cancel produced (not the worker's own); `deadline_partial` marks a
+    # partial answer committed for a turn cut off at its deadline.
+    interrupted: bool = False
+    deadline_partial: bool = False
     # How the run was recorded on its cc_sessions row (crud.cc_sessions.OUTCOMES).
     # A clean exit can still be a stop (partial, or self-reported blocked or
     # failed), so the messages below read this, not ``success``.

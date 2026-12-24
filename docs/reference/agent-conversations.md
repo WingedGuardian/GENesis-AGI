@@ -262,6 +262,10 @@ acted, so it is never retried by itself: it is kept as `limited` (detail
 `interrupted`) with one alert, its conversation pauses behind it, and
 `peers collected release` runs it again (`drop` discards it). A turn the restart
 caught before it started (no child process ran) gets the ordinary retry. A
+turn cut off at its deadline after its child started is not retried either: its
+partial answer is the reply, and when that partial cannot be served the asker
+gets the "could not process" reply and the owner one alert. One cut off at its
+deadline before its child started gets the ordinary retry. A
 canceled turn is not retried and gets no reply. Each state change and its owner
 alert are written together, so a held message always comes with its alert.
 
@@ -512,8 +516,12 @@ messages are always summaries of native metadata, never labeled full results.
 
 Full result fetch checks the derived UUID artifact, file type, symlinks, UTF-8,
 a 2 MiB disclosure limit and the SHA-256 committed at finalization.
-Missing/partial/uncommitted/oversized or rewritten artifacts are explicitly
-unavailable; a truncated metadata head is never returned as full.
+Missing, uncommitted, oversized or rewritten artifacts are explicitly
+unavailable, and so is a partial one, with one exception: the partial answer a
+turn cut off at its deadline commits (metadata `deadline_partial`) is served
+under the same checks and marked `replyIsPartial` in the task metadata, which
+the client returns as `reply_is_partial`. A truncated metadata head is never
+returned as full.
 Whole result and summary disclosure use bounded credential/path scanning,
 including decoded and embedded JSON. Malformed plausible JSON and compound JSON
 mapping keys may be refused. This is the existing deterministic pattern policy,

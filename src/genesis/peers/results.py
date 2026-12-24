@@ -40,7 +40,10 @@ def full_result(row):
     meta = metadata(row)
     if row["status"] == "active":
         raise ConversationRefusal("result_not_ready", 409)
-    if not meta.get("result_committed") or meta.get("result_partial"):
+    # A partial is served only when it is a turn's answer at its deadline (#5933,
+    # D6); any other partial result stays unavailable.
+    partial = meta.get("result_partial") and not meta.get("deadline_partial")
+    if not meta.get("result_committed") or partial:
         raise ConversationRefusal("result_unavailable", 409)
     sid = uuid_id(row["id"])
     path = Path.home() / ".genesis" / "output" / f"bg-session-{sid}.md"
@@ -88,6 +91,10 @@ def project(row):
         "resultCommitted": bool(meta.get("result_committed")),
         "resultPartial": bool(meta.get("result_partial")),
     }
+    if all(meta.get(key) for key in ("result_partial", "deadline_partial", "result_committed")):
+        # D6: the committed answer so far of a turn cut off at its deadline, which
+        # the result route serves. Not set when that partial was never committed.
+        view["replyIsPartial"] = True
     if row["status"] != "active":
         text, redacted = disclosable_reply(meta.get("output_text") or "")
         if text is not None:

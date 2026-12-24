@@ -572,8 +572,6 @@ class Collector:
     async def _settle(self, row: dict) -> None:
         """A local turn that ended becomes a reply, a retry, or a hold."""
         from genesis.cc.managed_session import metadata
-        from genesis.peers.conversation import ConversationRefusal
-        from genesis.peers.results import full_result
 
         session = await self._session(row["local_session_id"])
         if session is None and row["owner_action"] == "drop":
@@ -588,30 +586,13 @@ class Collector:
             return
         state = session.get("a2a_state")
         if state == "completed":
-            try:
-                text = full_result(session)
-            except ConversationRefusal as exc:
-                if exc.code == "disclosure_refused":
-                    await self._finish(
-                        row,
-                        "failed",
-                        "disclosure_refused",
-                        alert=(
-                            f"disclosure:{row['peer_id']}:{row['remote_message_id']}",
-                            f"Peer {row['peer_id']}: the answer to message "
-                            f"{row['remote_message_id']} was withheld by the disclosure check "
-                            "and not sent.",
-                        ),
-                    )
-                    return
-                await self._failed(row)
-                return
-            if not text.strip():
-                await self._finish(row, "no_reply", None)
-            else:
-                await self._update(row, state="reply_pending", detail=None, out_text=text)
+            await self._reply(row, session, unavailable=self._failed)
         elif state == "canceled":
             await self._finish(row, "failed", "canceled")
+        elif state == "failed" and metadata(session).get("deadline_partial"):
+            # D9: a turn cut off at its deadline replies with its partial answer and
+            # is never retried; a partial that cannot be served gets could-not-process.
+            await self._reply(row, session, unavailable=self._partial_unavailable)
         elif (
             session.get("outcome_reason") == "outcome_unknown"
             or metadata(session).get("error") == "outcome_unknown"
@@ -636,18 +617,56 @@ class Collector:
         else:
             await self._failed(row)
 
+    async def _reply(self, row: dict, session: dict, *, unavailable) -> None:
+        """Post a finished turn's served result as the reply."""
+        from genesis.peers.conversation import ConversationRefusal
+        from genesis.peers.results import full_result
+
+        try:
+            text = full_result(session)
+        except ConversationRefusal as exc:
+            if exc.code == "disclosure_refused":
+                await self._finish(
+                    row,
+                    "failed",
+                    "disclosure_refused",
+                    alert=(
+                        f"disclosure:{row['peer_id']}:{row['remote_message_id']}",
+                        f"Peer {row['peer_id']}: the answer to message "
+                        f"{row['remote_message_id']} was withheld by the disclosure check "
+                        "and not sent.",
+                    ),
+                )
+                return
+            await unavailable(row)
+            return
+        if not text.strip():
+            await self._finish(row, "no_reply", None)
+        else:
+            await self._update(row, state="reply_pending", detail=None, out_text=text)
+
     async def _failed(self, row: dict) -> None:
         if row["attempt"] == 1:
             await self._retry(row)
             return
+        await self._could_not(row, "failed_twice", "failed twice here")
+
+    async def _partial_unavailable(self, row: dict) -> None:
+        await self._could_not(
+            row,
+            "partial_unavailable",
+            "was cut off at its deadline and its partial answer could not be served",
+        )
+
+    async def _could_not(self, row: dict, key: str, why: str) -> None:
         await self._update(
             row,
             state="reply_pending",
             detail=None,
             out_text=COULD_NOT.format(mid=row["remote_message_id"]),
             alert=(
-                f"failed_twice:{row['peer_id']}:{row['remote_message_id']}",
-                f"Peer {row['peer_id']}: message {row['remote_message_id']} failed twice here; "
+                f"{key}:{row['peer_id']}:{row['remote_message_id']}",
+                f"Peer {row['peer_id']}: message {row['remote_message_id']} {why}; "
                 "the peer is told it could not be processed.",
             ),
         )

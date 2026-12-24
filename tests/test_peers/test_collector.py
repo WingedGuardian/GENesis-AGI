@@ -1,6 +1,7 @@
 """The peer collector against a fake remote speaking the real wire shapes, over a real local runner."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -465,6 +466,112 @@ async def test_an_unavailable_result_takes_the_retry_path(a, tmp_path):
     (tmp_path / ".genesis/output" / f"bg-session-{row['local_session_id']}.md").write_text(
         "changed"
     )
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["state"] == "admitted" and row["attempt"] == 2
+
+
+async def _cut_off(install, *, partial=True):
+    """The turn's receipt as the managed runner leaves a deadline cut-off (#5933
+    D6): failed with deadline_exceeded, and a served partial when it had spawned."""
+    install.remote.queue()
+    await tick(install)
+    (row,) = await rows(install)
+    marks = "'$.result_partial',json('true'),'$.deadline_partial',json('true')," if partial else ""
+    async with install.registry.transaction() as db:
+        await db.execute(
+            "UPDATE cc_sessions SET status='failed', outcome='failed', "
+            "outcome_reason='deadline_exceeded', metadata=json_set(metadata,"
+            f"{marks}'$.native_state','failed','$.error','deadline_exceeded') WHERE id=?",
+            (row["local_session_id"],),
+        )
+    return row
+
+
+async def test_a_deadline_partial_is_posted_without_a_retry(a):
+    """D9: the partial answer is the reply; the turn is never re-run."""
+    a.invoker.run_streaming.return_value = _output("Stopped at the deadline; the answer so far")
+    await _cut_off(a)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["attempt"]) == ("replied", 1)
+    assert a.remote.posts[-1]["message"]["parts"] == [
+        {"text": "Stopped at the deadline; the answer so far"}
+    ]
+    assert a.invoker.run_streaming.await_count == runs
+    assert await alerts(a) == []
+
+
+@pytest.mark.parametrize("shape", ["rewritten", "oversize", "uncommitted"])
+async def test_an_unservable_deadline_partial_gets_could_not_process_without_a_retry(
+    a, tmp_path, shape
+):
+    """D9: a deadline partial that cannot be served is answered, never re-run:
+    a rewritten artifact, one past the 2 MiB result limit, or one never committed
+    (the write, or building the partial, failed)."""
+    row = await _cut_off(a)
+    sid = row["local_session_id"]
+    artifact = tmp_path / ".genesis/output" / f"bg-session-{sid}.md"
+    if shape == "rewritten":
+        artifact.write_text("changed")
+    elif shape == "oversize":
+        from genesis.peers.results import MAX_RESULT
+
+        body = b"x" * (MAX_RESULT + 1)
+        artifact.write_bytes(body)
+        async with a.registry.transaction() as db:  # the digest matches: only the size refuses
+            await db.execute(
+                "UPDATE cc_sessions SET metadata=json_set(metadata,'$.result_sha256',?) WHERE id=?",
+                (hashlib.sha256(body).hexdigest(), sid),
+            )
+    else:
+        async with a.registry.transaction() as db:
+            await db.execute(
+                "UPDATE cc_sessions SET metadata=json_set(metadata,'$.result_committed',"
+                "json('false'),'$.error','result_unavailable') WHERE id=?",
+                (sid,),
+            )
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["attempt"]) == ("replied", 1)
+    assert a.remote.posts[-1]["message"]["parts"] == [
+        {"text": collector.COULD_NOT.format(mid=row["remote_message_id"])}
+    ]
+    assert a.invoker.run_streaming.await_count == runs
+    (alert,) = await alerts(a)
+    assert "cut off at its deadline" in alert["message"] and "twice" not in alert["message"]
+
+
+@pytest.mark.parametrize("cut_off", [False, True])
+async def test_an_answer_the_disclosure_check_refuses_is_withheld_with_one_alert(a, cut_off):
+    """A finished answer and a deadline partial take the same path: nothing is
+    posted, nothing is re-run, and the owner gets the disclosure alert."""
+    hidden = "".join(f"\\u{ord(c):04x}" for c in "password")
+    a.invoker.run_streaming.return_value = _output(
+        'so far\n{"' + hidden + '": "syntheticcredential"}'
+    )
+    if cut_off:
+        await _cut_off(a)
+    else:
+        a.remote.queue()
+        await tick(a)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"], row["attempt"]) == ("failed", "disclosure_refused", 1)
+    assert a.remote.posts == [] and a.invoker.run_streaming.await_count == runs
+    (alert,) = await alerts(a)
+    assert "withheld by the disclosure check" in alert["message"]
+
+
+async def test_a_deadline_turn_that_never_spawned_is_retried(a):
+    """A-5: no partial was committed, so the failure takes the one retry."""
+    await _cut_off(a, partial=False)
     await tick(a)
     (row,) = await rows(a)
     assert row["state"] == "admitted" and row["attempt"] == 2
