@@ -102,6 +102,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
 - "Only the owner starts or restarts this loop, by explicit instruction at that moment. A session never starts one on its own: not from an earlier yes, a plan step or a ledger row, and not after the loop stops." (see "Standing mode")
 - "If the live labels include `parked`, do not act, even if the cached worklist or fresh gate says `ready`. Continue only after a maintainer explicitly resumes it by removing `parked`; then re-read the live labels and rerun the gate before acting." (see "Working the queue")
+- "**A turn does not end while an agent step is open**, except to wait for the owner's answer or at a stop the zero-drop rule allows; a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
 - "**A clean result is not enough on its own.** Before any marker is posted, a SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify agent output")." (see "2. Branch on the verdict")
 - "**On any leaks-review finding,** fix it and re-run. Never post a passing marker over one." (see "2. Branch on the verdict")
 - "**Who posts:** only a session authenticated as the repo owner posts the marker; otherwise give the owner the result, and do not post it." (see "2. Branch on the verdict")
@@ -1459,6 +1460,98 @@ neither blocks opening).
 
    Check the triage by how few bucket-3 decisions the owner reverses: a reversal
    means that kind of call belongs in bucket 4.
+6. **Every pass does every step it may take without asking, across the queue**
+   (owner, 2026-12-22). From the pass's worklist (step 1), list for each PR
+   what is open on it. A PR can have items of more than one kind:
+   - **Agent steps:** what this session may do now under its own rules, for
+     example a missing delivery read or leaks review, an answer to a finding,
+     a review request after a push, a branch update where step 1 allows one
+     (a base change that may interact, or a missing required check), posting a send-back the owner decided, or a merge the
+     owner authorized within "4. The merge gate"'s pacing. Each step keeps
+     every rule that already binds it: the delivery read comes before any push,
+     request, reply, fix or merge (step 1a), and the Devin premise audit before
+     that on a Devin-built PR; the round budget and the terminal-round head;
+     the owner's yes for a fix to a prompt surface and for a review request
+     past round 2 in the gate-fix lane; and `(aside)` and the one-writer rule
+     on a Devin-built PR.
+   - **Waiting outside:** CI running, a reviewer not yet posted, a builder or
+     Devin working a send-back.
+   - **Owner decisions:** step 5's bucket 4.
+
+   Run the gate (step 1) for each PR you are about to act on, do every agent
+   step in the same turn, and fan out independent reads (delivery, leaks) in
+   parallel; they are a common bottleneck (MEASURED 2026-12-22: a full
+   `--check-pr` sweep of the 106 open non-draft PRs found 9 blocked on nothing
+   but a missing delivery read). Put every owner decision in one batched
+   question (step 3). Then wait on the outside events your own steps started
+   ("When to DRIVE a Merge" says which waits a closing session may arm). **A
+   turn does not end while an agent step is open**, except to wait for the
+   owner's answer or at a stop the zero-drop rule allows; a session that stops
+   with items still waiting outside leaves the stopping handoff row "When to
+   DRIVE a Merge" describes. In Standing mode, a PR with an agent step still
+   open counts as changed for the next pass, so an open step is never dropped
+   because the PR went quiet.
+7. **A PR that reaches its terminal round is put to the owner in that pass**
+   (owner, 2026-12-22). The terminal round is round 4, or round 2 in the
+   gate-fix lane, where the merge head is the confirmed head. In the pass it
+   arrives, run the checks that round owes (the premise check, the gate at the
+   terminal head) and ask the owner the one question that decides it: merge at
+   that head with any outstanding findings accepted and filed, or send it back
+   with a decision-complete spec ("5. Sending a PR back"), with your
+   recommendation. It is never left for a later pass to notice. A dispatched
+   session has no owner to ask: it reports the question and the evidence.
+8. **An approved change to how sessions work runs here before it merges**
+   (owner, 2026-12-22, decisions 0132b3e2 and 4eb27e5d; this narrows the
+   2026-12-21 never-`add` rule in genesis-development for this purpose only).
+   Who and when: a foreground closing session, after the owner says in this
+   conversation that a skill, prompt or hook change is approved as a change to
+   how sessions work, and once its own-repo branch's CI is green on current
+   main. A dispatched session never adds. The steps: fetch the branch so a
+   local branch exists at the PR head, then `scripts/deploy_candidates add
+   <branch> --owner <who> --pr <N>` (with `--approve-hooks <who>` after the
+   owner's yes in chat when it changes a hook), then `scripts/deploy_candidates
+   rebuild`; these changes are read by sessions, not by the server, so no restart is owed.
+   If `add` refuses (for example the install is not ready), report the refusal
+   and stop; never work around it. The limits:
+   - never a fork's branch: fork code never runs here before it merges;
+   - **gate and merge-guard code** (the push and merge gates and the modules
+     they load) goes ahead only as an emergency override: the owner's explicit
+     emergency yes for that head, only once the PR is clean at that head
+     (Codex clean, delivery DELIVERS, CI green on current main), every gate
+     check run from the `live` checkout while it is there, the branch dropped
+     before its own merge so main's gate judges it, and dropped at once on any
+     gate crash or false block. The adding session drops a gate candidate before
+     it stops, and ANY session may drop a gate candidate that crashes the gate or
+     blocks falsely (the one exception to never dropping another session's
+     branch: removing it only restores main's gate); Nothing on build-session's never-run list goes ahead,
+     including a change that lets through what a gate blocks today (a fix for a
+     measured false block is the emergency case above, not a loosening);
+   - `add` pins one head: after a fix push, add the branch again, and a hook
+     or gate change needs the owner's yes again for the new head;
+   - this session drops the branch (`scripts/deploy_candidates drop <branch>`)
+     when the PR is sent back or closed, since a rebuild keeps any open PR at
+     its pinned head; a rebuild retires it once it merges. A session that
+     stops with a branch still on `live` leaves a `ready` follow-up naming it;
+   - while the checkout is on `live`, `deploy_code_only.sh pull` and `deploy`
+     refuse: update with `scripts/deploy_candidates rebuild`, and run repo
+     tooling (`--check-pr`, the sweep) from a separate tree at freshly fetched
+     origin/main, as step 0 requires, except while gate code is on `live`:
+     then `--check-pr` runs from the `live` checkout, so the check and the
+     merge judge alike, and every verdict reported says so.
+9. **A pass reports state changes, not narration** (owner, 2026-12-22). What
+   the owner reads at the end of a pass is what changed since the baseline:
+   the previous report this session sent, or the pass's own start if there is
+   none. A state change is a PR that was merged (its merge commit), pushed (its
+   new head), sent back (the comment's link), newly blocked (the gate row that
+   blocks), newly ready (the `verdict` row) or newly waiting (a review
+   requested, a send-back posted). The batched owner decisions (this list's
+   step 3) follow. The steps taken, the checks that passed as expected and
+   unchanged PRs stay out, except for what is always named: open ledger rows,
+   first and by name; each PR waiting on an outside event your own step
+   started, one line naming the event; any stop that leaves a handoff row; any
+   refused or failed step; and step 8's note when gate code is on `live`. A
+   pass in which nothing changed and nothing needs the owner says so in one
+   line, which still names those.
 
 ### Standing mode (Claude Code only)
 
@@ -1478,7 +1571,8 @@ Each pass reads the queue with ONE listing (`gh pr list --state open --json
 number,isDraft,updatedAt,headRefOid,statusCheckRollup`, with a limit above the
 queue size, reconciled against an independent count as step 1 says; drafts stay
 out of the closing set) and acts only on PRs that changed since the previous
-wake: `updatedAt` later than it (a new head or review), or a check that finished
+wake (a PR with an agent step still open counts as changed: "Working the
+queue", step 6): `updatedAt` later than it (a new head or review), or a check that finished
 after it (a check run's `completedAt`, a commit status's `startedAt` in
 `statusCheckRollup`). Finished checks do not move `updatedAt`: MEASURED
 2026-11-08, a check completed at 01:30:58Z on a PR whose `updatedAt` stayed
@@ -2158,7 +2252,23 @@ builder's debt.
 Scope against CLAUDE.md's ≈51/49 close-before-open lean: unchanged for
 closing-shaped work (answering, merging green PRs, the handoff row). What
 this rule removes is only the WATCHING — unprompted gate-polling and
-review-soliciting between a push and the next external event. When you do
+review-soliciting between a push and the next external event. For a closing
+session, the agent steps of "Working the queue", step 6, are closing work, not
+driving: the queue is the work it owns (owner, 2026-12-22).
+
+**Event waits (closing session only; owner, 2026-12-22, decision 4eb27e5d).**
+A closing session may arm a background wait on an outside event that one of
+its own steps started: the main CI run of a merge it made
+(`wait_main_ci.py`), the CI or review of a push or review request it made, or
+the answer to a send-back it posted. When the wait fires, it continues the
+queue from step 6. A wait costs no model tokens until it fires; what this rule
+still forbids is a wait on a PR the session did nothing to, or one re-armed on
+a quiet PR, which is the watching above under another name. A wait dies with
+the session, so whenever a turn ends with items waiting outside, the stopping
+handoff row is written then, not only at a planned stop. A dispatched session
+arms no waits. A
+timed wake with nothing to wait for is Standing mode, which only the owner
+starts. When you do
 merge, the Pre-Merge Gate below governs unchanged.
 
 **Merged a PR that touches host-deployed paths?** The Host-Deploy Gate
