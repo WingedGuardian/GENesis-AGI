@@ -192,6 +192,13 @@ subdirectory there. Allow room on that filesystem for transfer and
 verification scratch. The default `flat` setting remains available for
 rollback. Both modes refuse to reuse an existing snapshot date.
 
+Check the host label before the first backup. Flat publication now requires
+the same label that explicit dated restore accepts. Use ASCII letters, digits,
+periods, underscores or hyphens, excluding `.` and `..`. Verified mode also
+requires a leading letter or digit. Each label names a separate snapshot
+history. To switch hosts on a pinned restore, set the original host label
+and use `--refresh-snapshot` with the requested date.
+
 When enabled, the writer checks all project captures, verifies fresh database
 backups, and completes the private Git backup attempt before the off-site
 transfer. An unverified capture, mismatched retained flat copy, unavailable

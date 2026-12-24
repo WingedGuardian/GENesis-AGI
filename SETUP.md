@@ -257,7 +257,9 @@ use separate host directories:
 ```
 GENESIS_BACKUP_NAS_HOST=this-machine-label
 ```
-(`restore.sh` reads the same variable to find the source snapshot dir.)
+`restore.sh` uses the same label to find the source snapshot directory.
+Use ASCII letters, digits, periods, underscores or hyphens. The labels `.` and
+`..` are invalid. For verified publication, start with a letter or digit.
 
 The default transcript writer uses flat dated snapshots. For opt-in verified
 all-project capture, first qualify the storage backend, commission its
