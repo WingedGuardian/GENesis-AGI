@@ -1774,7 +1774,7 @@ _session_scan() {
 }
 
 _wait_for_server_sessions() {
-    local own="${_OWN_SESSION_ITEM:-}" start deadline now nap waited=0 rc out listing shown last=""
+    local own="${_OWN_SESSION_ITEM:-}" start deadline now nap waited=0 rc out listing shown last="" noted=""
     if [ "$NO_SESSION_WAIT" = true ]; then
         echo "  --no-wait: not waiting for the sessions genesis-server launched."
         return 0
@@ -1784,6 +1784,12 @@ _wait_for_server_sessions() {
     while :; do
         rc=0
         out="$(_session_poll "$own")" || rc=$?
+        # The library's own notes (a server too old for its in-flight report, so
+        # only the process tree was checked), printed once: the log is their record.
+        if [ -z "$noted" ] && printf '%s\n' "$out" | grep -q '^  NOTE: '; then
+            printf '%s\n' "$out" | grep '^  NOTE: '
+            noted=1
+        fi
         now="$(_now_ms)"
         waited=$(((now - start) / 1000))
         case "$rc" in

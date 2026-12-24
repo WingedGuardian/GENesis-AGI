@@ -61,6 +61,11 @@ _refuse_if_sessions() {
              echo "  Nothing changed. Wait for them to finish, or pass --allow-killing"; } >&2
            exit 1 ;;
         3) die "could not read the internal API token" ;;
+        4) echo "  NOTE: genesis-server predates its in-flight report (HTTP 404), so only the Claude processes below it are checked." ;;
+        5) { echo "  NOTE: genesis-server predates its in-flight report (HTTP 404), so only the Claude processes below it are checked."
+             echo "ERROR: genesis-server is running Claude Code sessions it launched, and a restart ends them:"
+             echo "    process 123@456, running 1m"; } >&2
+           exit 1 ;;
     esac
 }
 """
@@ -352,6 +357,20 @@ def test_a_bound_with_a_leading_zero_is_read_in_base_ten(tmp_path):
         r = run.go()
         assert r.returncode == 0, (value, r.stderr)
         assert f"Waiting up to {int(value)}s" in r.stdout, value
+
+
+@pytest.mark.parametrize(
+    ("seq", "waits"), [([4], False), ([5, 5, 4], True)], ids=["nothing-running", "while-waiting"]
+)
+def test_an_old_servers_404_note_is_logged_once(tmp_path, seq, waits):
+    # A server too old for its in-flight report: the log records, once, that
+    # only the process tree was checked, whether or not the update waits.
+    run = Run(tmp_path, seq=seq, env={"GENESIS_UPDATE_SESSION_WAIT_S": "10"})
+    r = run.go()
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("predates its in-flight report (HTTP 404)") == 1
+    assert ("Waiting up to" in r.stdout) == waits
+    assert "PROCEEDED" in r.stdout
 
 
 def test_an_unaskable_server_with_nothing_below_it_proceeds_and_says_so(tmp_path):
