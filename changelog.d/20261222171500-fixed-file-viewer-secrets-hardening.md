@@ -5,7 +5,8 @@
   on period with no reminders while it stays on, server outages included: the server checks the setting's
   effective state every few minutes and keeps that one alert open, so the alert
   follows a change made by any route, including a direct edit of the YAML, and
-  resolves once it is off again. Turning it on is also refused for an unsupervised background
+  resolves once it is off again. Closing the alert once it has paged silences it
+  until the setting is seen off; a close before it pages does not. Turning it on is also refused for an unsupervised background
   session and, on the dashboard, for any caller without a signed-in session; that
   refusal is best-effort (a session that can edit files can still change the YAML),
   and the effective-state alert is the backstop. Turning it off is always allowed.

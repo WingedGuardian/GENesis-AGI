@@ -9,7 +9,6 @@ registry, not by filesystem permissions.
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
 import tempfile
 from contextlib import nullcontext
@@ -2842,7 +2841,14 @@ def file_viewer_secrets_turns_on(current: dict, changes: dict) -> bool:
 #: settings writers and the awareness tick's effective-state check) writes this
 #: same hash with ``skip_if_duplicate``, so while one alert is open no second
 #: row is created, whoever notices first.
-_FILE_VIEWER_SECRETS_ALERT_HASH = hashlib.sha256(b"file_viewer_secrets_on").hexdigest()
+#: Not a hex digest on purpose: an observation written through
+#: ``observation_write`` gets the sha256 of its content as its hash, so no such
+#: row can share this identity, refresh it and keep the real alert from paging.
+#: It holds the rows of the CURRENT on period only.
+_FILE_VIEWER_SECRETS_ALERT_HASH = "alert:file-viewer-secrets-on"  # pragma: allowlist secret — an alert identity, not a value
+#: Where an on period's rows move once the lever is seen off
+#: (``observations.rekey``): history only, never read to decide a page.
+_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH = "alert:file-viewer-secrets-on:ended"  # pragma: allowlist secret — an alert identity, not a value
 
 
 async def write_file_viewer_secrets_alert(actor: str, db=None) -> None:
@@ -2916,15 +2922,15 @@ async def resolve_file_viewer_secrets_alert(actor: str, db=None) -> None:
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"file_viewer_secrets off (seen via {actor})",
             )
-            # A row an expiry sweep closed while the runtime was down, during
-            # which the lever was turned off: mark that on period ended, so the
-            # next one opens and pages a new row instead of reopening this one.
-            await _observations.end_ttl_expired(
+            # Then end the on period: its rows move to the ended identity, so
+            # the next on period starts with nothing under the live one and
+            # pages once. After the resolve, so no open row is left behind.
+            await _observations.rekey(
                 conn,
                 source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
                 type="infrastructure_alert",
-                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
-                resolution_notes=f"file_viewer_secrets off (seen via {actor}, after TTL expiry)",
+                from_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                to_hash=_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH,
             )
 
         if db is not None:
@@ -2947,14 +2953,26 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
     a hand edit of the YAML or a session with a shell all end up here.
 
     It pages ONCE per on period and never re-pages while the lever stays on,
-    outages included: a setting the owner chose must not nag. On -> first
-    restart the open row's TTL (``infrastructure_alert`` expires after 3 days,
-    and an expired row would make the next tick open, and page, a fresh one).
-    With no open row, a newest row closed only by a TTL sweep (the server was
+    outages included: a setting the owner chose must not nag. The period lives
+    in the rows' identity, not their notes: the current on period's rows sit
+    under ``_FILE_VIEWER_SECRETS_ALERT_HASH``. On -> first restart the open
+    row's TTL (``infrastructure_alert`` expires after 3 days, and an expired row
+    would make the next tick open, and page, a fresh one). With no open row,
+    ``resume_period`` decides: a row closed only by a TTL sweep (the server was
     down past the TTL; the boot-time sweep closed it) is reopened with its
-    ``surfaced_at`` kept, so it does not page again. Only otherwise is one
-    raised. Off -> resolve with a note that never starts ``auto-expired``, so
-    the next on period pages once again. Never raises.
+    ``surfaced_at`` kept, so it does not page again; a row closed before it was
+    ever surfaced is reopened and still pages; a row closed after it paged, by
+    anyone (the owner's dismiss, a reflection dedup, a session's
+    ``observation_resolve``), silences the rest of the on period (owner ruling,
+    non-owner closes included). Only a new on period raises one. Off -> resolve
+    the open row, then move every row of the period to
+    ``_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH``, so the next on period pages once
+    again. Never raises.
+
+    The inherent limit is what gets observed: an off-then-on cycle that no tick
+    and no settings writer sees (made while the runtime is down, or between two
+    ticks by a route that is not a settings writer) reads as one continuous on
+    period, so it neither pages again nor undoes a close.
     """
     if db is None:
         return
@@ -2979,23 +2997,24 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
             logger.debug("file_viewer_secrets alert refresh failed", exc_info=True)
             refreshed = 0
         if not refreshed:
-            # No open row. If only a TTL sweep closed the last one (an outage
-            # longer than the TTL, swept at boot), the lever has been on all
-            # along: reopen that row, which keeps its surfaced_at and so does
-            # not page again. Otherwise this is a new on period: raise.
+            # No open row. A row still under the live identity is this on
+            # period's: resume_period reopens it when a TTL sweep closed it
+            # (an outage longer than the TTL; no new page) or when it closed
+            # before it paged (still pages), and keeps quiet when it closed
+            # after it paged. Only a new on period raises.
             try:
                 from genesis.db.crud import observations as _observations
 
-                reopened = await _observations.reopen_ttl_expired(
+                resumed = await _observations.resume_period(
                     db,
                     source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
                     type="infrastructure_alert",
                     content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
                 )
             except Exception:
-                logger.debug("file_viewer_secrets alert reopen failed", exc_info=True)
-                reopened = 0
-            if not reopened:
+                logger.debug("file_viewer_secrets alert resume failed", exc_info=True)
+                resumed = False
+            if not resumed:
                 await write_file_viewer_secrets_alert("its effective state", db=db)
     else:
         await resolve_file_viewer_secrets_alert("its effective state", db=db)

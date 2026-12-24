@@ -21,7 +21,8 @@ The owner accepted the exposure (2026-12-22): while the lever is ``on``, every
 credential in the file is visible and editable to anyone with dashboard access.
 
 A missing base config degrades to DEFAULTS; a base or overlay that exists but
-cannot be read or parsed (a dangling overlay symlink included) forces ``off``,
+cannot be read or parsed (a dangling symlink included), and a base that is
+empty, null or not a mapping, forces ``off``,
 never the last layer that did read. An invalid ``mode`` (including
 an unquoted YAML ``on``, which parses as the boolean True) or a non-boolean
 ``enabled`` degrades to ``off``. The env kill switch
@@ -88,15 +89,19 @@ def load_config() -> dict[str, Any]:
     try:
         loaded = yaml.safe_load(base_path.read_text())
     except FileNotFoundError:
-        loaded = None
+        if os.path.lexists(base_path):
+            # A dangling symlink: the entry exists but its target cannot be read.
+            logger.warning("file_viewer_secrets base config is a dangling link at %s — lever off", base_path)
+            return dict(_UNVERIFIABLE)
+        loaded = {}
     except Exception:
         logger.warning("file_viewer_secrets base config unreadable at %s — lever off", base_path)
         return dict(_UNVERIFIABLE)
-    if loaded is not None:
-        if not isinstance(loaded, dict):
-            logger.warning("file_viewer_secrets base config at %s is not a mapping — lever off", base_path)
-            return dict(_UNVERIFIABLE)
-        base = loaded
+    if not isinstance(loaded, dict):
+        # An existing base that is empty, null or any non-mapping value.
+        logger.warning("file_viewer_secrets base config at %s is not a mapping — lever off", base_path)
+        return dict(_UNVERIFIABLE)
+    base = loaded
     try:
         base = merge_local_overlay(base, base_path, strict=True)
     except Exception:

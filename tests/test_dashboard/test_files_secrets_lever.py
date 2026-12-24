@@ -1249,6 +1249,19 @@ def test_a_non_mapping_base_under_an_enabled_overlay_is_off(layers):
     assert lever.effective_mode() == "off"
 
 
+def test_a_dangling_base_under_an_enabled_overlay_is_off(layers, tmp_path):
+    layers["base"].symlink_to(tmp_path / "moved" / "file_viewer_secrets.yaml")
+    layers["sibling"].write_text('mode: "on"\n')
+    assert lever.effective_mode() == "off"
+
+
+@pytest.mark.parametrize("text", ["", "null\n", "# only a comment\n"])
+def test_an_empty_or_null_base_under_an_enabled_overlay_is_off(layers, text):
+    layers["base"].write_text(text)
+    layers["sibling"].write_text('mode: "on"\n')
+    assert lever.effective_mode() == "off"
+
+
 def test_readable_overlays_keep_their_precedence(layers):
     layers["base"].write_text('mode: "off"\n')
     assert lever.effective_mode() == "off"
@@ -1481,12 +1494,44 @@ async def test_a_row_swept_during_an_outage_is_reopened_not_repaged(db, root):
     assert unsurfaced == []
 
 
+_LIVE_HASH = "alert:file-viewer-secrets-on"
+_ENDED_HASH = "alert:file-viewer-secrets-on:ended"
+
+
+async def _unsurfaced_lever_alerts(db) -> list:
+    return await db.execute_fetchall(
+        "SELECT id FROM observations WHERE source='file_viewer_secrets_guard' "
+        "AND surfaced_at IS NULL AND resolved = 0"
+    )
+
+
+async def _lever_rows(db) -> list:
+    return await db.execute_fetchall(
+        "SELECT id, resolved, resolution_notes, content_hash, surfaced_at FROM observations "
+        "WHERE source='file_viewer_secrets_guard' ORDER BY created_at, rowid"
+    )
+
+
+async def _mark_surfaced(db, row_id) -> None:
+    await db.execute(
+        "UPDATE observations SET surfaced_at = datetime('now') WHERE id = ?", (row_id,)
+    )
+    await db.commit()
+
+
+def test_the_test_identities_match_the_module():
+    import genesis.mcp.health.settings as settings_mod
+
+    assert settings_mod._FILE_VIEWER_SECRETS_ALERT_HASH == _LIVE_HASH
+    assert settings_mod._FILE_VIEWER_SECRETS_ALERT_ENDED_HASH == _ENDED_HASH
+
+
 @pytest.mark.asyncio
 async def test_off_seen_after_an_outage_then_on_pages_one_new_row(db, root):
     """The lever was turned off while the server was down past the TTL: the boot
-    sweep closed the row as auto-expired, and the off tick marks that on period
-    ended. A later on period (a hand edit) opens and pages a NEW row instead of
-    reopening the old, already-paged one."""
+    sweep closed the row as auto-expired, and the off tick moves that on
+    period's rows to the ended identity. A later on period (a hand edit) opens
+    and pages a NEW row instead of reopening the old, already-paged one."""
     from genesis.awareness.loop import _check_file_viewer_secrets_exposure
 
     _set_lever(root, 'mode: "on"\n')
@@ -1502,13 +1547,12 @@ async def test_off_seen_after_an_outage_then_on_pages_one_new_row(db, root):
 
     _set_lever(root, 'mode: "off"\n')  # turned off during the outage
     await _check_file_viewer_secrets_exposure(db)
+    (ended,) = await _lever_rows(db)
+    assert ended["content_hash"] == _ENDED_HASH
     _set_lever(root, 'mode: "on"\n')  # turned on again later, by hand
     await _check_file_viewer_secrets_exposure(db)
 
-    unsurfaced = await db.execute_fetchall(
-        "SELECT id FROM observations WHERE source='file_viewer_secrets_guard' "
-        "AND surfaced_at IS NULL AND resolved = 0"
-    )
+    unsurfaced = await _unsurfaced_lever_alerts(db)
     assert len(unsurfaced) == 1 and unsurfaced[0]["id"] != first["id"]
 
 
@@ -1521,48 +1565,199 @@ async def test_off_then_on_opens_exactly_one_new_row(db, root):
     _set_lever(root, 'mode: "on"\n')
     await _check_file_viewer_secrets_exposure(db)
     (first,) = await _open_lever_alerts(db)
-    await db.execute("UPDATE observations SET surfaced_at = datetime('now') WHERE id = ?", (first["id"],))
-    await db.commit()
+    await _mark_surfaced(db, first["id"])
     _set_lever(root, 'mode: "off"\n')
     await _check_file_viewer_secrets_exposure(db)
-    notes = await db.execute_fetchall(
-        "SELECT resolution_notes FROM observations WHERE id = ?", (first["id"],)
-    )
-    assert not notes[0]["resolution_notes"].startswith("auto-expired")
+    (closed,) = await _lever_rows(db)
+    assert closed["resolved"] == 1 and closed["content_hash"] == _ENDED_HASH
 
     _set_lever(root, 'mode: "on"\n')
     await _check_file_viewer_secrets_exposure(db)
     await _check_file_viewer_secrets_exposure(db)
-    rows = await db.execute_fetchall(
-        "SELECT id, resolved, surfaced_at FROM observations "
-        "WHERE source='file_viewer_secrets_guard' ORDER BY created_at"
-    )
+    rows = await _lever_rows(db)
     assert len(rows) == 2
     assert (rows[0]["id"], rows[0]["resolved"]) == (first["id"], 1)
     assert rows[1]["resolved"] == 0 and rows[1]["surfaced_at"] is None  # pages once
+    assert rows[1]["content_hash"] == _LIVE_HASH
 
 
 @pytest.mark.asyncio
-async def test_reopen_ttl_expired_reopens_only_a_ttl_closed_newest_row(db):
+async def test_resume_period_follows_the_newest_rows_surfacing(db):
     from genesis.db.crud import observations
 
-    async def add(row_id, created, resolved, notes):
+    async def add(row_id, created, notes, surfaced):
         await db.execute(
             "INSERT INTO observations (id, source, type, content, priority, created_at, "
             "content_hash, resolved, resolved_at, resolution_notes, surfaced_at) "
-            "VALUES (?, 's', 'infrastructure_alert', 'c', 'critical', ?, 'h', ?, ?, ?, ?)",
-            (row_id, created, resolved, created if resolved else None, notes, created),
+            "VALUES (?, 's', 'infrastructure_alert', 'c', 'critical', ?, 'h', 1, ?, ?, ?)",
+            (row_id, created, created, notes, created if surfaced else None),
         )
         await db.commit()
 
+    async def row(row_id):
+        return dict(
+            (await db.execute_fetchall("SELECT * FROM observations WHERE id = ?", (row_id,)))[0]
+        )
+
     kw = {"source": "s", "type": "infrastructure_alert", "content_hash": "h"}
-    assert await observations.reopen_ttl_expired(db, **kw) == 0  # no row
-    await add("a", "2026-01-01T00:00:00+00:00", 1, "auto-expired (TTL)")
-    await add("b", "2026-01-02T00:00:00+00:00", 1, "turned off")
-    assert await observations.reopen_ttl_expired(db, **kw) == 0  # newest closed by "off"
-    await add("c", "2026-01-03T00:00:00+00:00", 1, "auto-expired (TTL, migration sweep)")
-    assert await observations.reopen_ttl_expired(db, **kw) == 1
-    row = dict((await db.execute_fetchall("SELECT * FROM observations WHERE id='c'"))[0])
-    assert row["resolved"] == 0 and row["resolved_at"] is None and row["resolution_notes"] is None
-    assert row["surfaced_at"] == "2026-01-03T00:00:00+00:00" and row["expires_at"]
-    assert await observations.reopen_ttl_expired(db, **kw) == 0  # newest is open now
+    assert await observations.resume_period(db, **kw) is False  # no row: a new period
+    await add("a", "2026-01-01T00:00:00+00:00", "auto-expired (TTL, migration sweep)", True)
+    assert await observations.resume_period(db, **kw) is True  # TTL-closed: reopened
+    a = await row("a")
+    assert a["resolved"] == 0 and a["resolved_at"] is None and a["resolution_notes"] is None
+    assert a["surfaced_at"] == "2026-01-01T00:00:00+00:00" and a["expires_at"]
+    assert await observations.resume_period(db, **kw) is True  # newest is open now
+
+    await add("b", "2026-01-02T00:00:00+00:00", "seen", False)
+    assert await observations.resume_period(db, **kw) is True  # closed before the page
+    b = await row("b")
+    assert b["resolved"] == 0 and b["surfaced_at"] is None  # reopened: still pages
+
+    await add("c", "2026-01-03T00:00:00+00:00", "seen", True)
+    assert await observations.resume_period(db, **kw) is True  # closed after the page
+    assert (await row("c"))["resolved"] == 1  # stays quiet
+
+
+# ── Any close after the page silences the on period until the lever is seen off ─
+
+
+@pytest.mark.asyncio
+async def test_a_forged_low_priority_row_cannot_keep_the_alert_from_paging(db, root):
+    """A session's observation_write hashes its content, so it cannot produce
+    the alert's identity: the real critical alert still opens and pages."""
+    import hashlib
+
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+    from genesis.db.crud import observations
+
+    for content in ("file_viewer_secrets_on", _LIVE_HASH):
+        await observations.create(
+            db,
+            id=f"forged-{content}",
+            source="file_viewer_secrets_guard",
+            type="infrastructure_alert",
+            content=content,
+            priority="low",
+            created_at="2026-12-22T00:00:00+00:00",
+            content_hash=hashlib.sha256(content.encode()).hexdigest(),
+            skip_if_duplicate=True,
+            origin_class="first_party",
+        )
+    _set_lever(root, 'mode: "on"\n')
+
+    await _check_file_viewer_secrets_exposure(db)
+
+    unsurfaced = await observations.get_unsurfaced(db, priority_filter=("critical",))
+    hashes = [(await observations.get_by_id(db, r["id"]))["content_hash"] for r in unsurfaced]
+    assert hashes == [_LIVE_HASH]
+
+
+async def _page_then_close(db, root, notes) -> str:
+    """Lever on -> one paged row -> something resolves it (the owner's
+    dashboard resolve or any other writer). Returns the closed row's id."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+    from genesis.db.crud import observations
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    await _mark_surfaced(db, first["id"])
+    assert await observations.resolve(
+        db, first["id"], resolved_at="2026-12-23T00:00:00+00:00", resolution_notes=notes
+    )
+    return first["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notes", ["seen", "merged", ""])
+async def test_a_close_after_the_page_stays_quiet_until_the_lever_is_seen_off(db, root, notes):
+    """The owner's dismiss ("seen"), a reflection dedup ("merged"), a session's
+    observation_resolve: whoever closes the paged row, later ticks create,
+    reopen and page nothing while the lever stays on (owner ruling). Once a
+    tick sees the lever off, the next on period pages exactly one new row."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    closed = await _page_then_close(db, root, notes)
+
+    for _ in range(3):
+        await _check_file_viewer_secrets_exposure(db)
+    assert await _open_lever_alerts(db) == []
+    assert await _unsurfaced_lever_alerts(db) == []
+    (row,) = await _lever_rows(db)
+    assert (row["id"], row["resolution_notes"], row["content_hash"]) == (closed, notes, _LIVE_HASH)
+
+    _set_lever(root, 'mode: "off"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (ended,) = await _lever_rows(db)
+    assert ended["content_hash"] == _ENDED_HASH
+
+    _set_lever(root, 'mode: "on"\n')
+    for _ in range(2):
+        await _check_file_viewer_secrets_exposure(db)
+    unsurfaced = await _unsurfaced_lever_alerts(db)
+    assert len(unsurfaced) == 1 and unsurfaced[0]["id"] != closed
+    assert len(await _lever_rows(db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_close_before_the_page_still_pages(db, root):
+    """A row closed before the pager ever saw it does not silence the period:
+    the next tick reopens it, still unsurfaced, so it pages."""
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+    from genesis.db.crud import observations
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    assert await observations.resolve(
+        db, first["id"], resolved_at="2026-12-23T00:00:00+00:00", resolution_notes="seen"
+    )
+
+    await _check_file_viewer_secrets_exposure(db)
+
+    assert [r["id"] for r in await _open_lever_alerts(db)] == [first["id"]]
+    assert [r["id"] for r in await _unsurfaced_lever_alerts(db)] == [first["id"]]
+
+
+@pytest.mark.asyncio
+async def test_a_settings_writer_seeing_off_ends_a_closed_period(db, root):
+    """Closed after the page, then a settings writer sees the lever off (no
+    tick did): the writer ends that on period, so the next one pages once."""
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    closed = await _page_then_close(db, root, "seen")
+    await _check_file_viewer_secrets_exposure(db)
+    assert await _unsurfaced_lever_alerts(db) == []
+
+    await settings_mod.resolve_file_viewer_secrets_alert("user via test", db=db)
+    (ended,) = await _lever_rows(db)
+    assert ended["content_hash"] == _ENDED_HASH
+
+    await _check_file_viewer_secrets_exposure(db)  # still on: a new period
+    unsurfaced = await _unsurfaced_lever_alerts(db)
+    assert len(unsurfaced) == 1 and unsurfaced[0]["id"] != closed
+
+
+@pytest.mark.asyncio
+async def test_the_off_resolve_resolves_before_it_ends_the_period(db, monkeypatch):
+    """The off path resolves the open row FIRST and only then moves the
+    period's rows to the ended identity, so nothing open is left under the
+    live identity and the next on period starts clean."""
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.db.crud import observations
+
+    calls: list[str] = []
+
+    async def _rekey(*_a, from_hash, to_hash, **_k):
+        calls.append(f"rekey {from_hash} -> {to_hash}")
+        return 0
+
+    async def _resolve(*_a, **_k):
+        calls.append("resolve")
+        return 0
+
+    monkeypatch.setattr(observations, "rekey", _rekey)
+    monkeypatch.setattr(observations, "resolve_by_source_and_type", _resolve)
+    await settings_mod.resolve_file_viewer_secrets_alert("test", db=db)
+    assert calls == ["resolve", f"rekey {_LIVE_HASH} -> {_ENDED_HASH}"]

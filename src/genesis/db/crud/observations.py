@@ -1532,6 +1532,7 @@ async def refresh_open_expiry(
     type: str,
     content_hash: str,
     content: str | None = None,
+    priority: str | None = None,
 ) -> int:
     """Restart the type's TTL on the open row for this exact state.
 
@@ -1541,6 +1542,7 @@ async def refresh_open_expiry(
     TTL after it was first written. ``content``, when given, replaces the row's
     text too, for a writer whose hash deliberately ignores part of the text (a
     count): the row then shows current numbers instead of its first ones.
+    ``priority``, when given, matches only rows of that priority.
     Returns the number of rows changed (0 for a type without a TTL).
     """
     ttl = _compute_ttl(type)
@@ -1548,8 +1550,62 @@ async def refresh_open_expiry(
         return 0
     cursor = await db.execute(
         "UPDATE observations SET expires_at = ?, content = COALESCE(?, content) "
-        "WHERE source = ? AND type = ? AND content_hash = ? AND resolved = 0",
-        ((datetime.now(UTC) + ttl).isoformat(), content, source, type, content_hash),
+        "WHERE source = ? AND type = ? AND content_hash = ? AND resolved = 0 "
+        "AND (? IS NULL OR priority = ?)",
+        (
+            (datetime.now(UTC) + ttl).isoformat(),
+            content,
+            source,
+            type,
+            content_hash,
+            priority,
+            priority,
+        ),
+    )
+    await db.commit()
+    return cursor.rowcount
+
+
+# Writers that page ONCE per period of a condition (an alert that must not
+# nag) keep the period in the rows' IDENTITY, never in their notes: any of the
+# generic resolvers (a reflection dedup, a session's observation_resolve, the
+# dashboard, a TTL sweep) may rewrite a row's resolution, but none of them
+# changes its ``content_hash``. Such a writer gives the condition a fixed
+# identity that ``observation_write``'s sha256 hashes cannot produce (not a hex
+# digest), and a second one for history:
+#
+# - while the condition holds, every row of the current period sits under the
+#   live identity, and :func:`resume_period` decides from its newest row
+#   whether the period has already paged;
+# - when the writer sees the condition clear, it resolves the open row and
+#   then moves every row under the live identity to the ended one
+#   (:func:`rekey`), so the next period starts with nothing under the live
+#   identity and pages once.
+
+
+async def rekey(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    from_hash: str,
+    to_hash: str,
+    priority: str | None = None,
+    open_only: bool = False,
+) -> int:
+    """Move the ``source`` + ``type`` rows from one ``content_hash`` to another.
+
+    For a writer whose fixed identity changed, or whose period ended (see the
+    identity scheme above). Every moved row keeps the rest of its state:
+    resolution, surfacing and expiry. ``priority``, when given, moves only rows
+    of that priority; ``open_only`` moves only unresolved rows. Returns the
+    number of rows moved.
+    """
+    cursor = await db.execute(
+        "UPDATE observations SET content_hash = ? "
+        "WHERE source = ? AND type = ? AND content_hash = ? "
+        "AND (? IS NULL OR priority = ?) AND (? = 0 OR resolved = 0)",
+        (to_hash, source, type, from_hash, priority, priority, int(open_only)),
     )
     await db.commit()
     return cursor.rowcount
@@ -1558,92 +1614,76 @@ async def refresh_open_expiry(
 _TTL_EXPIRED_PREFIX = "auto-expired"
 
 
-async def reopen_ttl_expired(
+async def resume_period(
     db: aiosqlite.Connection,
     *,
     source: str,
     type: str,
     content_hash: str,
-) -> int:
-    """Reopen the newest row for this exact state if only its TTL closed it.
+) -> bool:
+    """Is a re-confirmed condition still in the period its newest row covers?
 
-    For a writer that keeps one row per condition and has just re-confirmed
-    the condition with no row open (:func:`refresh_open_expiry` changed
-    nothing). If the newest row of ``source`` + ``type`` + ``content_hash`` is
-    resolved and its ``resolution_notes`` start with ``auto-expired`` — the
-    daily :func:`resolve_expired` job or the boot-time migration sweep closed
-    it, typically after an outage longer than the TTL — the condition never
-    actually ended, so that row is reopened: ``resolved`` 0, resolution
-    cleared, ``expires_at`` one TTL from now (NULL for a type without one).
-    ``surfaced_at`` and ``surfaced_count`` are untouched, so a row that already
-    paged does not page again. A newest row closed for any other reason (the
-    condition cleared), or no row at all, is left alone: the caller creates a
-    new row. Returns the number of rows reopened (0 or 1).
+    For a writer that keeps one row per period under a fixed identity (see the
+    identity scheme above) and has just re-confirmed the condition with no row
+    open (:func:`refresh_open_expiry` changed nothing). The newest row of
+    ``source`` + ``type`` + ``content_hash`` decides:
+
+    - none: a new period. Returns False: the caller creates a row, which pages.
+    - still open (another writer raced this one): nothing to do.
+    - resolved with notes starting ``auto-expired``: only a TTL sweep closed it
+      (the daily :func:`resolve_expired` job or the boot-time migration sweep,
+      typically after an outage longer than the TTL), so the condition never
+      ended. The row is reopened: ``resolved`` 0, resolution cleared,
+      ``expires_at`` one TTL from now (NULL for a type without one).
+      ``surfaced_at`` and ``surfaced_count`` are untouched, so a row that
+      already paged does not page again.
+    - resolved before it was ever surfaced, by anything: reopened the same way,
+      so it still pages.
+    - resolved after it was surfaced, by anything else (the owner's dismiss, a
+      reflection dedup, a session's ``observation_resolve``): the period has
+      paged and was closed, so it stays quiet until the writer sees the
+      condition clear and moves its rows away.
+
+    Returns True whenever the caller must not create a row.
     """
-    ttl = _compute_ttl(type)
-    expires_at = (datetime.now(UTC) + ttl).isoformat() if ttl else None
     cursor = await db.execute(
-        "UPDATE observations SET resolved = 0, resolved_at = NULL, "
-        "resolution_notes = NULL, expires_at = ? "
-        "WHERE id = (SELECT id FROM observations "
-        "            WHERE source = ? AND type = ? AND content_hash = ? "
-        "            ORDER BY created_at DESC, rowid DESC LIMIT 1) "
-        "AND resolved = 1 AND substr(resolution_notes, 1, ?) = ?",
-        (
-            expires_at,
-            source,
-            type,
-            content_hash,
-            len(_TTL_EXPIRED_PREFIX),
-            _TTL_EXPIRED_PREFIX,
-        ),
+        "SELECT id, resolved, COALESCE(resolution_notes, ''), surfaced_at FROM observations "
+        "WHERE source = ? AND type = ? AND content_hash = ? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (source, type, content_hash),
     )
-    await db.commit()
-    if cursor.rowcount:
-        logger.info(
-            "Reopened a TTL-closed observation (source=%s type=%s): its condition never ended",
-            source,
-            type,
+    row = await cursor.fetchone()
+    if row is None:
+        return False
+    row_id, resolved, notes, surfaced_at = row[0], row[1], row[2], row[3]
+    if not resolved:
+        return True
+    ttl_closed = notes.startswith(_TTL_EXPIRED_PREFIX)
+    if ttl_closed or surfaced_at is None:
+        ttl = _compute_ttl(type)
+        expires_at = (datetime.now(UTC) + ttl).isoformat() if ttl else None
+        cursor = await db.execute(
+            "UPDATE observations SET resolved = 0, resolved_at = NULL, "
+            "resolution_notes = NULL, expires_at = ? WHERE id = ? AND resolved = 1",
+            (expires_at, row_id),
         )
-    return cursor.rowcount
-
-
-async def end_ttl_expired(
-    db: aiosqlite.Connection,
-    *,
-    source: str,
-    type: str,
-    content_hash: str,
-    resolution_notes: str,
-) -> int:
-    """Record that a TTL-closed state really ended, so it is never reopened.
-
-    The companion of :func:`reopen_ttl_expired`, for the caller that has just
-    seen the condition clear with no row open: when the newest row of
-    ``source`` + ``type`` + ``content_hash`` was closed only by its TTL (an
-    expiry sweep, typically while the runtime was down), its
-    ``resolution_notes`` are rewritten to *resolution_notes*. Without this, a
-    condition that cleared and later returned would reopen that old,
-    already-surfaced row and never page. Returns the number of rows changed
-    (0 or 1).
-    """
-    cursor = await db.execute(
-        "UPDATE observations SET resolution_notes = ? "
-        "WHERE id = (SELECT id FROM observations "
-        "            WHERE source = ? AND type = ? AND content_hash = ? "
-        "            ORDER BY created_at DESC, rowid DESC LIMIT 1) "
-        "AND resolved = 1 AND substr(resolution_notes, 1, ?) = ?",
-        (
-            resolution_notes,
-            source,
-            type,
-            content_hash,
-            len(_TTL_EXPIRED_PREFIX),
-            _TTL_EXPIRED_PREFIX,
-        ),
+        await db.commit()
+        if cursor.rowcount:
+            logger.info(
+                "Reopened a closed observation (source=%s type=%s): its condition never "
+                "ended and %s",
+                source,
+                type,
+                "its TTL closed it" if ttl_closed else "it was closed before it was surfaced",
+            )
+        return True
+    logger.debug(
+        "Observation closed after it was surfaced (source=%s type=%s): its condition "
+        "persists, staying quiet until it is seen to clear",
+        source,
+        type,
     )
-    await db.commit()
-    return cursor.rowcount
+    return True
 
 
 async def open_surfaced_ids(
