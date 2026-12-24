@@ -6,6 +6,8 @@ documentation.
 
 For verified transcript generation commissioning, bounded seeding and
 recovery of a seed batch, see [snapshot-bound transcript restore](transcript-restore.md#seed-and-verify-a-batch).
+Keep each seed input directory frozen until all its batches are verified.
+Use a separate writable directory for subsequent captures.
 
 ## Before Changing Runtime Code
 

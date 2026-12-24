@@ -6,7 +6,8 @@ umask 077
 usage() {
     local command="${0##*/}"
     echo "Usage: $command {commission|status}"
-    echo "       $command seed {new|BATCH} CAPTURE_DIR SECONDS [CAPTURE_NAME ...]"
+    echo "       $command seed {new|BATCH} FROZEN_CAPTURE_DIR SECONDS [CAPTURE_NAME ...]"
+    echo "       Keep the seed directory and captures read-only until verified export."
     echo "       $command export BATCH OUTPUT_PARENT SECONDS"
 }
 

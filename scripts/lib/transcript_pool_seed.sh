@@ -80,7 +80,10 @@ _run_seed_batch() {
                 _seed_verify_object "$downloaded" "$object" "$size" &&
                     backend_fence_file "$remote" || rc=1
             fi
-        elif [ "$rc" -eq 3 ] && [ "$action" = seed ]; then
+        # A retry needs frozen inputs only for confirmed missing objects.
+        # The writer also calls _seed_install_object with live captures.
+        elif [ "$rc" -eq 3 ] && [ "$action" = seed ] &&
+            { $fresh || python3 "$_SCRIPT_DIR/lib/transcript_seed.py" check-frozen "$input/$name" "$_work"; }; then
             if ! $checked_objects; then
                 backend_check_atomic_new "$directory/objects" "$_work" \
                     || fail "object publication cannot prove create-only support"
