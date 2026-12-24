@@ -61,6 +61,10 @@ class InboxConfig:
     # ``dropbox:Apps/vault-sync/Inbox``. Empty = the sync is off on this
     # install: its timer runs and exits, and no staleness alert is raised.
     sync_remote: str = ""
+    # A second model's recommendation beside each evaluation that passes its
+    # URL checks (#2802), written into the response file only. Off = the file
+    # is exactly the evaluation, as before.
+    second_opinion_enabled: bool = True
 
 
 @dataclass(frozen=True)

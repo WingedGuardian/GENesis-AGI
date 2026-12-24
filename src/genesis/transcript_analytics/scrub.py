@@ -78,6 +78,62 @@ def load_json(raw):
     return json.loads(raw, object_pairs_hook=pairs), duplicates[0]
 
 
+def scrub_prose(text: str | None) -> tuple[str | None, bool]:
+    """The shared plain-text credential policy alone, with no JSON decoding.
+
+    ``scrub_text`` decodes every bracket or quote it meets as possible JSON and
+    withholds the whole text after 64 of them, which ordinary markdown and web
+    pages exceed (the inbox second opinion, #2802). This applies the same
+    redaction to the text as written. Missing or failing policy withholds.
+    """
+    if not text:
+        return text, False
+    if _scrub is None or _label_kind is None:
+        return None, True
+    try:
+        out = _scrub(text)
+        if out is None or out == _PLACEHOLDER:
+            return None, True
+        # scrub_json redacts a member by its key's name; without JSON decoding,
+        # do the same to quoted members as written (escaped ones included).
+        out = _PROSE_MEMBER_RE.sub(_redact_member, out)
+        # Signed and token-bearing URL query values (a presigned link pasted
+        # into a note): the address stays, the signature goes.
+        out = _SIGNED_QUERY_RE.sub(r"\g<name>[REDACTED]", out)
+        # JSON decoding turns an escaped line break into a real one, and a
+        # label right after it is then a label. Read as written, it is glued to
+        # the escape's letter and the policy cannot see it: withhold the text
+        # when decoding the escapes would let the policy find something.
+        decoded = out
+        for escape, char in (("\\n", "\n"), ("\\t", "\t"), ("\\r", "\r"),
+                             ("\\f", "\f"), ("\\b", "\b"), ("\\v", "\v")):
+            decoded = decoded.replace(escape, char)
+        if decoded != out and _scrub(decoded) != decoded:
+            return None, True
+    except Exception:  # noqa: BLE001 - any failure means: do not send text
+        return None, True
+    return out, False
+
+
+_SIGNED_QUERY_RE = re.compile(
+    r"(?P<name>[?&](?:x-amz-signature|x-amz-credential|x-amz-security-token|"
+    r"x-goog-signature|x-goog-credential|sig|signature|token|access_token|"
+    r"id_token|refresh_token|auth|apikey|api_key|key|code|session|sid)=)"
+    r"[^&\s#\"'<>)]+",
+    re.IGNORECASE,
+)
+_PROSE_MEMBER_RE = re.compile(
+    r"(?P<q>\\?[\"'])(?P<key>[^\"'\\\r\n]{1,512})(?P=q)[ \t]*:[ \t]*"
+    r"(?P<value>\\?[\"'][^\"'\r\n]*?\\?[\"']|[^\s,}\]]+)"
+)
+
+
+def _redact_member(match) -> str:
+    if _label_kind(match.group("key")) is None:
+        return match.group(0)
+    return match.group(0)[: match.start("value") - match.start()] + "[REDACTED]"
+
+
 def scrub_text(text: str | None) -> tuple[str | None, bool]:
     """Scoped JSON/credential scrubbing; unrecognized malformed encodings remain.
 

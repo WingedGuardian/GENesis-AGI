@@ -1046,6 +1046,10 @@ def _validate_inbox_monitor(changes: dict) -> list[str]:
 
     if "enabled" in section and not isinstance(section["enabled"], bool):
         errors.append("inbox_monitor.enabled must be a boolean")
+    if "second_opinion_enabled" in section and not isinstance(
+        section["second_opinion_enabled"], bool,
+    ):
+        errors.append("inbox_monitor.second_opinion_enabled must be a boolean")
 
     _validate_positive_int(section, "check_interval_seconds", errors)
     _validate_positive_int(section, "timeout_s", errors)
