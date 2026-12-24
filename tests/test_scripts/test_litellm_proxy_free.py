@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.conftest import private_module
 
 REPO = Path(__file__).resolve().parents[2]
@@ -185,6 +187,46 @@ def test_an_unregistered_inline_ignore_on_pip_audit_line_is_a_violation() -> Non
         "CVE-2099-0011" in problem and "CI_EXEMPTIONS" in problem
         for problem in problems_eq
     ), problems_eq
+
+
+def _pip_audit_with(argument: str) -> str:
+    base_ci = CI.read_text(encoding="utf-8")
+    assert "pip-audit \\" in base_ci
+    return base_ci.replace("pip-audit \\", f"pip-audit {argument} \\", 1)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--ignore-vuln 'CVE-2099-0001'",
+        '--ignore-vuln "CVE-2099-0001"',
+        "--ignore-vuln='CVE-2099-0001'",
+        '--ignore-vuln="CVE-2099-0001"',
+        "'--ignore-vuln=CVE-2099-0001'",
+        "--ignore-vuln \\\n            CVE-2099-0001",
+    ],
+)
+def test_quoting_does_not_hide_an_unregistered_ignore(argument: str) -> None:
+    """The shell passes the same ID however it is written, so each form fails."""
+    problems = _script_module().check_exemptions(_pip_audit_with(argument))
+    assert len(problems) == 1, problems
+    assert "CVE-2099-0001" in problems[0] and "CI_EXEMPTIONS" in problems[0]
+
+
+def test_a_quoted_registered_ignore_still_passes() -> None:
+    ci_text = CI.read_text(encoding="utf-8").replace(
+        "--ignore-vuln CVE-2025-69872 ", "--ignore-vuln 'CVE-2025-69872' "
+    )
+    assert "'CVE-2025-69872'" in ci_text
+    assert _script_module().check_exemptions(ci_text) == []
+
+
+@pytest.mark.parametrize(
+    "argument", ['--ignore-vuln "$ADVISORY"', "--ignore-vuln=", "--ignore-vuln 'CVE-2099"]
+)
+def test_an_ignore_that_cannot_be_read_is_a_violation(argument: str) -> None:
+    problems = _script_module().check_exemptions(_pip_audit_with(argument))
+    assert any("cannot read" in problem for problem in problems), problems
 
 
 def test_a_registered_ignore_missing_from_ci_is_a_violation(tmp_path: Path) -> None:

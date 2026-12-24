@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -192,22 +193,64 @@ def check_sources(root: Path) -> list[str]:
     return problems
 
 
-# Collect every `--ignore-vuln <ID>` and `--ignore-vuln=<ID>` on non-comment
-# lines (including inline on the `pip-audit` command line), while keeping
-# `#`-prefixed comments and prose out of the set.
-_IGNORE_VULN = re.compile(
-    r"--ignore-vuln(?:=|\s+)([A-Za-z0-9][A-Za-z0-9._-]*)"
-)
+_IGNORE_FLAG = "--ignore-vuln"
+_ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _shell_lines(ci_text: str) -> list[str]:
+    """Non-comment lines, each joined with the lines a trailing ``\\`` continues it on."""
+    lines: list[str] = []
+    pending = ""
+    for line in ci_text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1]
+            continue
+        lines.append(pending + line)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines
+
+
+def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
+    """The IDs passed as ``--ignore-vuln``, and a problem for each use not readable.
+
+    Words are split the way the shell splits them, so quoting an ID does not hide
+    it. A use whose ID is still not literal (a variable, a command quoted as one
+    YAML string) is a problem rather than a silent pass.
+    """
+    found: set[str] = set()
+    problems: list[str] = []
+    for line in _shell_lines(ci_text):
+        if _IGNORE_FLAG not in line:
+            continue
+        try:
+            words = shlex.split(line)
+        except ValueError as exc:
+            problems.append(f"cannot read the {_IGNORE_FLAG} line {line.strip()!r}: {exc}")
+            continue
+        for index, word in enumerate(words):
+            if _IGNORE_FLAG not in word:
+                continue
+            if word == _IGNORE_FLAG:
+                value = words[index + 1] if index + 1 < len(words) else ""
+            else:
+                value = word.removeprefix(f"{_IGNORE_FLAG}=")
+            if _ADVISORY_ID.fullmatch(value):
+                found.add(value)
+            else:
+                problems.append(
+                    f"cannot read the advisory ID of {_IGNORE_FLAG} in ci.yml from "
+                    f"{value!r}; write it as a literal ID"
+                )
+    return found, problems
 
 
 def check_exemptions(ci_text: str) -> list[str]:
     """ci.yml's ignore list and the registry here must name the same IDs."""
-    found: set[str] = set()
-    for line in ci_text.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        found.update(_IGNORE_VULN.findall(line))
-    problems: list[str] = []
+    found, problems = _ignored_advisories(ci_text)
     for advisory in sorted(found - CI_EXEMPTIONS.keys()):
         problems.append(
             f"ci.yml exempts {advisory} with --ignore-vuln but CI_EXEMPTIONS here "
