@@ -185,11 +185,16 @@ exported batch can recover its verified captures after local staging is lost.
 
 ## Enable verified publication
 
-The guarded writer uses the normal backup entry. Set
+If you plan to enable the guarded writer, use a writable directory such as
+`$HOME/transcript-captures` in place of `/private/captures` in the seed
+example above. Keep each frozen copy separate and read-only.
+
+After commissioning and seeding, use the normal backup entry. Set
 `GENESIS_BACKUP_TRANSCRIPT_POOL=verified` and set
-`GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the absolute, private directory used
-for seeding. Commission the generation first. Use a dedicated directory under
-the home directory, outside the backup clone, the off-site root, and the
+`GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the absolute path of the writable
+working directory from which you prepared the frozen seed inputs. Use a
+dedicated directory under the home directory, outside the backup clone,
+the off-site root, and the
 directories included by backup producers such as `.claude` and `.genesis`.
 The directory must be owned by the backup account and use mode 0700.
 Transient writer files, including decrypted work, stay in a private
