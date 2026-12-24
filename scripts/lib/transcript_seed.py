@@ -29,7 +29,15 @@ from transcript_archive import (
 )
 
 
+def require_frozen(path):
+    # Read-only files alone do not protect a name from os.replace. Check
+    # the containing directory too, even when running as a privileged user.
+    if path.is_symlink() or path.stat().st_mode & 0o222:
+        sys.exit("transcript seed: use a read-only capture directory and read-only files")
+
+
 def inventory_rows(directory, names, scratch, key):
+    require_frozen(directory)
     index, _ = capture_index(directory, scratch, key)
     retained = index["captures"]
     selected = names or sorted(path.name for path in directory.iterdir() if path.suffix == ".gpg")
@@ -44,6 +52,7 @@ def inventory_rows(directory, names, scratch, key):
         source = directory / name
         if source.is_symlink() or not source.is_file():
             raise ValueError("seed capture is missing or not regular")
+        require_frozen(source)
         before = fingerprint(source.stat())
         timestamp = _capture_timestamp(str(before[3]))
         digest = checksum(source)
@@ -117,7 +126,7 @@ def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda number, _frame: sys.exit(128 + number))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("write", "read", "export"))
+    parser.add_argument("operation", choices=("write", "read", "export", "check-frozen"))
     parser.add_argument("source", type=Path)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--target", type=Path)
@@ -128,6 +137,10 @@ def main():
     parser.add_argument("--object-id")
     parser.add_argument("--size", type=int)
     args = parser.parse_args()
+    if args.operation == "check-frozen":
+        require_frozen(args.source.parent)
+        require_frozen(args.source)
+        return
     key = sys.stdin.buffer.read()
     if args.operation == "export":
         seed_row = [args.target.name, args.object_id, args.size]

@@ -395,6 +395,9 @@ def attest_captures(directory, scratch, password, document, checkpoint=None):
 
 def backup(root, destination, scratch, password, project=None):
     _durable_directory(destination)
+    # Respect a frozen seed input even for accounts that can bypass mode bits.
+    if not destination.stat().st_mode & 0o222:
+        raise ValueError("capture destination is read-only")
     failures, count = [], 0
     document, authenticated = capture_index(destination, scratch, password)
     index = document["sources"]

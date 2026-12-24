@@ -516,16 +516,88 @@ def _seed_captures(tmp_path, *, multiple=False):
     if multiple:
         source.with_name("agent-two.jsonl").write_bytes(b'{"type":"user","message":"second"}\n')
     captures = tmp_path / "captures"
+    _archive_projects(tmp_path, captures).check_returncode()
+    return captures, next(captures.glob("*.gpg"))
+
+
+def _archive_projects(tmp_path, captures):
+    home = tmp_path / "home"
+    sources = home / ".claude/projects"
     archive = SCRIPT.parent / "lib/transcript_archive.py"
-    subprocess.run(
+    return subprocess.run(
         [
             "python3", str(archive), "backup", str(sources), "--destination",
             str(captures), "--scratch", str(tmp_path),
         ],
         env=os.environ | {"HOME": str(home), "GNUPGHOME": str(home / ".gnupg")},
-        input=b"synthetic-fixture-key", check=True, capture_output=True, timeout=15,
+        input=b"synthetic-fixture-key", capture_output=True, timeout=20,
     )
-    return captures, next(captures.glob("*.gpg"))
+
+
+def _freeze(directory):
+    for entry in directory.iterdir():
+        entry.chmod(0o400)
+    directory.chmod(0o500)
+
+
+@pytest.mark.parametrize("writable", ["directory", "capture"])
+def test_seed_refuses_mutable_inventory_before_publication(migration, tmp_path, writable):
+    command, target, _, _ = migration
+    generation = command("commission").stdout.strip()
+    captures, capture = _seed_captures(tmp_path)
+    _freeze(captures)
+    if writable == "directory":
+        captures.chmod(0o700)
+    else:
+        capture.chmod(0o600)
+    result = command("seed", "new", captures, 30, capture.name)
+    assert result.returncode == 1, result
+    assert "read-only" in result.stderr
+    remote = target / "Genesis/unit-host/transcript-verified" / generation
+    assert not (remote / "seeds").exists()
+    assert not list((remote / "objects").iterdir())
+
+
+def test_frozen_batch_survives_recapture_before_retry(migration, tmp_path):
+    command, target, _, _ = migration
+    generation = command("commission").stdout.strip()
+    working, current = _seed_captures(tmp_path)
+    frozen = shutil.copytree(working, tmp_path / "frozen")
+    _freeze(frozen)
+    original = current.read_bytes()
+    mtime = current.stat().st_mtime_ns
+    cp = tmp_path / "cp"
+    cp.write_text(
+        '#!/bin/bash\n'
+        'if [[ "$*" == *"/seed-source "* ]]; then exit 1; fi\n'
+        'exec /usr/bin/cp "$@"\n'
+    )
+    cp.chmod(0o700)
+    failed = command("seed", "new", frozen, 30, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert failed.returncode == 1 and "unresolved" in failed.stderr
+    batch = failed.stdout.strip()
+    remote = target / "Genesis/unit-host/transcript-verified" / generation
+    assert (remote / "seeds" / f"{batch}.json.gpg").is_file()
+    assert not list((remote / "objects").glob("*.gpg"))
+
+    mutable = command("seed", batch, working, 30)
+    assert mutable.returncode == 1 and "read-only" in mutable.stderr
+    assert not list((remote / "objects").glob("*.gpg"))
+    source = next((tmp_path / "home/.claude/projects").rglob("*.jsonl"))
+    source.write_bytes(b'{"type":"user","message":"changed"}\n')
+    refused = _archive_projects(tmp_path, frozen)
+    assert refused.returncode == 1 and b"read-only" in refused.stderr
+    _archive_projects(tmp_path, working).check_returncode()
+    replacement = current.read_bytes()
+    assert replacement != original
+    retry = command("seed", batch, frozen, 30)
+    assert retry.returncode == 0, retry.stderr
+    export = command("export", batch, tmp_path, 30)
+    assert export.returncode == 0, export.stderr
+    recovered = Path(export.stdout.strip()) / current.name
+    assert recovered.read_bytes() == original
+    assert recovered.stat().st_mtime_ns == mtime
+    assert current.read_bytes() == replacement
 
 
 def test_seed_reuses_exact_bytes_and_exports_after_staging_loss(migration, tmp_path):
@@ -534,6 +606,7 @@ def test_seed_reuses_exact_bytes_and_exports_after_staging_loss(migration, tmp_p
     captures, capture = _seed_captures(tmp_path)
     original = capture.read_bytes()
     original_mtime = capture.stat().st_mtime_ns
+    _freeze(captures)
     seeded = command("seed", "new", captures, 20)
     assert seeded.returncode == 0, seeded.stderr
     batch = seeded.stdout.strip()
@@ -545,6 +618,7 @@ def test_seed_reuses_exact_bytes_and_exports_after_staging_loss(migration, tmp_p
     before = obj.stat()
     assert obj.read_bytes() == original
 
+    captures.chmod(0o700)
     shutil.rmtree(captures)
     repeated = command("seed", batch, captures, 20)
     assert repeated.returncode == 0, repeated.stderr
@@ -564,6 +638,7 @@ def test_seed_preserves_corrupt_final_and_reports_missing_source(migration, tmp_
     command, target, _, _ = migration
     generation = command("commission").stdout.strip()
     captures, capture = _seed_captures(tmp_path)
+    _freeze(captures)
     seeded = command("seed", "new", captures, 20)
     assert seeded.returncode == 0, seeded.stderr
     batch = seeded.stdout.strip()
@@ -583,7 +658,9 @@ def test_seed_preserves_corrupt_final_and_reports_missing_source(migration, tmp_
     assert not (Path(exported.stdout.strip()) / capture.name).exists()
 
     obj.unlink()
+    captures.chmod(0o700)
     capture.unlink()
+    captures.chmod(0o500)
     missing = command("seed", batch, captures, 20)
     assert missing.returncode == 1
     assert "unresolved" in missing.stderr
@@ -595,6 +672,7 @@ def test_seed_interruption_keeps_batch_and_releases_lock(migration, tmp_path, ex
     command, target, state, _ = migration
     generation = command("commission").stdout.strip()
     captures, capture = _seed_captures(tmp_path)
+    _freeze(captures)
     started = tmp_path / "seed-started"
     completed = tmp_path / "seed-completed"
     cp = tmp_path / "cp"
@@ -644,6 +722,7 @@ def test_seed_reconciles_indexed_history_and_validates_explicit_subset(migration
     captures, _ = _seed_captures(tmp_path, multiple=True)
     missing, remaining = sorted(captures.glob("*.gpg"))
     missing.unlink()
+    _freeze(captures)
     result = command("seed", "new", captures, 30)
     assert result.returncode == 1
     remote = target / "Genesis/unit-host/transcript-verified" / generation
@@ -653,7 +732,10 @@ def test_seed_reconciles_indexed_history_and_validates_explicit_subset(migration
     subset = command("seed", "new", captures, 30, remaining.name)
     assert subset.returncode == 0, subset.stderr
     assert len(list((remote / "objects").glob("*.gpg"))) == 1
-    (captures / ".capture-index.enc").write_bytes(b"unreadable retained authority")
+    index = captures / ".capture-index.enc"
+    index.chmod(0o600)
+    index.write_bytes(b"unreadable retained authority")
+    index.chmod(0o400)
     invalid = command("seed", "new", captures, 30, remaining.name)
     assert invalid.returncode == 1
     assert len(list((remote / "seeds").glob("*.json.gpg"))) == 1
@@ -702,6 +784,7 @@ def test_seed_and_export_refuse_truncated_row_stream(migration, tmp_path):
     command, _, _, _ = migration
     assert command("commission").returncode == 0
     captures, _ = _seed_captures(tmp_path)
+    _freeze(captures)
     python = tmp_path / "python3"
     python.write_text(
         '#!/usr/bin/env bash\n'
@@ -727,6 +810,7 @@ def test_local_seed_fences_inventory_and_objects_even_on_retry(migration, tmp_pa
     command, target, _, _ = migration
     generation = command("commission").stdout.strip()
     captures, capture = _seed_captures(tmp_path)
+    _freeze(captures)
     sync = tmp_path / "sync"
     log = tmp_path / "sync.log"
     sync.write_text(
