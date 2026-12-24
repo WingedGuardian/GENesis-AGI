@@ -244,6 +244,19 @@ def test_what_follows_the_last_id_is_not_part_of_it(ending: str) -> None:
     assert _script_module().check_exemptions(changed) == []
 
 
+@pytest.mark.parametrize("flag", ["--ignore-vuln", '--ignore-""vuln'])
+def test_a_quoted_hash_in_a_substitution_does_not_hide_an_ignore(flag: str) -> None:
+    """The ``#`` is not a comment to the shell, so the ID after it is live."""
+    base_ci = CI.read_text(encoding="utf-8")
+    assert "pip-audit \\" in base_ci
+    prefix = 'echo "$(printf " # audit started")"; '
+    changed = base_ci.replace(
+        "pip-audit \\", f"{prefix}pip-audit {flag} CVE-2099-0001 \\", 1
+    )
+    problems = _script_module().check_exemptions(changed)
+    assert len(problems) == 1 and "cannot read" in problems[0], problems
+
+
 def test_a_step_name_that_mentions_the_flag_is_not_an_exemption() -> None:
     ci_text = CI.read_text(encoding="utf-8")
     ci_text += "\n      - name: Explain --ignore-vuln 'CVE-2099-0001'\n"

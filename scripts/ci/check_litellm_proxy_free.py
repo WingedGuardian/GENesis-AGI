@@ -202,18 +202,28 @@ _YAML_LABEL = re.compile(r"\s*(?:-\s+)?(?:run-)?name:\s")
 _QUOTED_OR_COMMENT = re.compile(r"""\\.#?|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|()<>])#.*""")
 
 
-def _strip_comment(line: str) -> str:
-    return _QUOTED_OR_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], line)
+def _split_comment(line: str) -> tuple[str, str]:
+    for match in _QUOTED_OR_COMMENT.finditer(line):
+        if match[0].startswith("#"):
+            return line[: match.start()], match[0]
+    return line, ""
 
 
-def _shell_lines(ci_text: str) -> list[str]:
-    """Lines without comments or step names, joined where a trailing ``\\`` continues them."""
+def _shell_lines(ci_text: str) -> tuple[list[str], list[str]]:
+    """Lines without comments or step names, joined where a trailing ``\\`` continues them.
+
+    Also the comments cut from the end of a line. Quotes nested in ``$(...)`` are not
+    parsed, so such a "comment" can be live code.
+    """
     lines: list[str] = []
+    comments: list[str] = []
     pending = ""
     for line in ci_text.splitlines():
         if line.lstrip().startswith("#") or _YAML_LABEL.match(line):
             continue
-        line = _strip_comment(line)
+        line, comment = _split_comment(line)
+        if comment:
+            comments.append(comment)
         if line.endswith("\\"):
             pending += line[:-1]
             continue
@@ -221,7 +231,7 @@ def _shell_lines(ci_text: str) -> list[str]:
         pending = ""
     if pending:
         lines.append(pending)
-    return lines
+    return lines, comments
 
 
 def _shell_words(line: str) -> list[str]:
@@ -241,7 +251,14 @@ def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
     """
     found: set[str] = set()
     problems: list[str] = []
-    for line in _shell_lines(ci_text):
+    lines, comments = _shell_lines(ci_text)
+    for comment in comments:
+        if _IGNORE_FLAG in re.sub(r"[\"'\\]", "", comment):
+            problems.append(
+                f"cannot read {_IGNORE_FLAG} after a # in ci.yml: {comment!r}; put a "
+                "comment that names the flag on its own line"
+            )
+    for line in lines:
         try:
             words = _shell_words(line)
         except ValueError as exc:
