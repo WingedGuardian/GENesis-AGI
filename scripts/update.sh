@@ -61,9 +61,10 @@
 # resolved and committed conflict reads too), and exits 5 on every other answer,
 # printing the rule's remedy: a conflict not yet resolved (3), a half-written
 # checkout (4), a state finishing forward would get wrong (6), nothing to finish
-# (10), or a rule that could not run. 6 refused, nothing changed: run from inside
-# a Claude Code session genesis-server launched, whose stop would end that
-# session and this update with it (#2867; the dashboard's supervised tiers,
+# (10), or a rule that could not run.
+# Exit 6 (update.sh's own, not the rule's 6 above): refused, nothing changed: run
+# from inside a Claude Code session genesis-server launched, whose stop would end
+# that session and this update with it (#2867; the dashboard's supervised tiers,
 # GENESIS_UPDATE_TIER=1, are exempt).
 
 set -Eeuo pipefail  # -E: the ERR trap is inherited by functions AND subshells
@@ -1732,8 +1733,10 @@ fi
 # stop ends. A wait, never a refusal: this script also runs unattended. Here,
 # not just before the stop: the DB snapshot and the staged-path guard below must
 # stay the last long steps before it (only the Guardian pause and the one read
-# that names what the stop ends sit between). The deploy target was fetched and pinned above,
-# so a merge that lands during the wait is not part of this update.
+# that names what the stop ends sit between). On a plain run the deploy target
+# was fetched and pinned above, so a merge that lands during the wait is not part
+# of this update; on `live` the rebuild fetches after the stop, so it is, and
+# --post-merge fetches nothing.
 # The check is lib/server_session_refusal.sh's, run in a subshell per poll: it
 # exits 1 when something runs, and its `die` (exit 3 here) when it cannot ask.
 _session_wait_s="${GENESIS_UPDATE_SESSION_WAIT_S:-600}"
@@ -1793,7 +1796,12 @@ _wait_for_server_sessions() {
                 rc=0
                 _session_scan || rc=$?
                 case "$rc" in
-                    0) return 0 ;;
+                    0)
+                        # Say so: the log is the only record that the report was unreadable.
+                        echo "  genesis-server could not be asked, and no Claude process it launched is running:"
+                        printf '%s\n' "$out" | grep '(could not ask' || true
+                        return 0
+                        ;;
                     1) listing="    (genesis-server could not be asked; Claude processes it launched are still running)" ;;
                     *)
                         echo "  Could not ask genesis-server or read its processes; not waiting:"

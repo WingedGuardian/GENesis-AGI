@@ -6539,7 +6539,8 @@ logger or unrelated exceptions with copied text and no provenance.
   and before anything is stopped, it polls `scripts/lib/server_session_refusal.sh`
   (the check `deploy_code_only.sh` refuses on) every 30 s for up to 10 minutes
   of wall-clock time. When none remain it goes on at once; at the bound it goes
-  on anyway. A merge that lands during the wait is not part of this update.
+  on anyway. On a plain run a merge that lands during the wait is not part of
+  this update; on `live` the rebuild fetches after the stop, so it is.
   Right before the stop it lists what the restart ends and queues one `warning`
   alert naming those sessions. A server that cannot be asked falls back to a
   scan of its process tree, and when that cannot be read either it does not

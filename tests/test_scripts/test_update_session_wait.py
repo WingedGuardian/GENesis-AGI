@@ -352,3 +352,14 @@ def test_a_bound_with_a_leading_zero_is_read_in_base_ten(tmp_path):
         r = run.go()
         assert r.returncode == 0, (value, r.stderr)
         assert f"Waiting up to {int(value)}s" in r.stdout, value
+
+
+def test_an_unaskable_server_with_nothing_below_it_proceeds_and_says_so(tmp_path):
+    # The process tree is readable and empty: nothing to wait for, but the log
+    # must still record that the server's own report could not be read.
+    run = Run(tmp_path, seq=[3], rows="")
+    r = run.go()
+    assert r.returncode == 0, r.stderr
+    assert "could not be asked, and no Claude process it launched is running" in r.stdout
+    assert "could not ask: could not read the internal API token" in r.stdout
+    assert "PROCEEDED" in r.stdout and "Waiting" not in r.stdout
