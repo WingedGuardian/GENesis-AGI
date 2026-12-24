@@ -195,15 +195,25 @@ def check_sources(root: Path) -> list[str]:
 
 _IGNORE_FLAG = "--ignore-vuln"
 _ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: ``name:`` and ``run-name:`` are labels; the runner never executes them.
+_YAML_LABEL = re.compile(r"\s*(?:-\s+)?(?:run-)?name:\s")
+#: Escapes and quoted text (kept), or a comment: ``#`` where a word would start.
+#: ``shlex`` is not left to do this, because it also cuts a word at an inner ``#``.
+_QUOTED_OR_COMMENT = re.compile(r"""\\.#?|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|()<>])#.*""")
+
+
+def _strip_comment(line: str) -> str:
+    return _QUOTED_OR_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], line)
 
 
 def _shell_lines(ci_text: str) -> list[str]:
-    """Non-comment lines, each joined with the lines a trailing ``\\`` continues it on."""
+    """Lines without comments or step names, joined where a trailing ``\\`` continues them."""
     lines: list[str] = []
     pending = ""
     for line in ci_text.splitlines():
-        if line.lstrip().startswith("#"):
+        if line.lstrip().startswith("#") or _YAML_LABEL.match(line):
             continue
+        line = _strip_comment(line)
         if line.endswith("\\"):
             pending += line[:-1]
             continue
@@ -212,6 +222,14 @@ def _shell_lines(ci_text: str) -> list[str]:
     if pending:
         lines.append(pending)
     return lines
+
+
+def _shell_words(line: str) -> list[str]:
+    """Split as the shell does, with operators such as ``;`` as words of their own."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
 
 
 def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
@@ -224,12 +242,12 @@ def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
     found: set[str] = set()
     problems: list[str] = []
     for line in _shell_lines(ci_text):
-        if _IGNORE_FLAG not in line:
-            continue
         try:
-            words = shlex.split(line)
+            words = _shell_words(line)
         except ValueError as exc:
-            problems.append(f"cannot read the {_IGNORE_FLAG} line {line.strip()!r}: {exc}")
+            # Most of the file is not shell, so only a line that names the flag matters.
+            if _IGNORE_FLAG in line:
+                problems.append(f"cannot read the {_IGNORE_FLAG} line {line.strip()!r}: {exc}")
             continue
         for index, word in enumerate(words):
             if _IGNORE_FLAG not in word:
@@ -251,18 +269,20 @@ def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
 def check_exemptions(ci_text: str) -> list[str]:
     """ci.yml's ignore list and the registry here must name the same IDs."""
     found, problems = _ignored_advisories(ci_text)
+    # An unreadable use may hold a registered ID, so nothing can be called missing.
+    all_read = not problems
     for advisory in sorted(found - CI_EXEMPTIONS.keys()):
         problems.append(
             f"ci.yml exempts {advisory} with --ignore-vuln but CI_EXEMPTIONS here "
             "does not register it; add it with its unreachability argument (and to "
             "LITELLM_PROXY_EXEMPTIONS if that argument is the proxy-free invariant)"
         )
-    for advisory in sorted(CI_EXEMPTIONS.keys() - found):
+    for advisory in sorted(CI_EXEMPTIONS.keys() - found if all_read else ()):
         problems.append(
             f"CI_EXEMPTIONS here registers {advisory} but ci.yml no longer exempts "
             "it; remove the stale registration (or restore the exemption)"
         )
-    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - found):
+    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - found if all_read else ()):
         problems.append(
             f"{advisory} rests on the litellm proxy-free invariant but is not "
             "exempted in ci.yml; the registry and the workflow have drifted"

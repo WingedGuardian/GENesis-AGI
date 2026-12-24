@@ -204,6 +204,9 @@ def _pip_audit_with(argument: str) -> str:
         '--ignore-vuln="CVE-2099-0001"',
         "'--ignore-vuln=CVE-2099-0001'",
         "--ignore-vuln \\\n            CVE-2099-0001",
+        '--ignore-""vuln CVE-2099-0001',
+        "--ignore\\-vuln CVE-2099-0001",
+        "--desc=a#b --ignore-vuln CVE-2099-0001",
     ],
 )
 def test_quoting_does_not_hide_an_unregistered_ignore(argument: str) -> None:
@@ -226,7 +229,25 @@ def test_a_quoted_registered_ignore_still_passes() -> None:
 )
 def test_an_ignore_that_cannot_be_read_is_a_violation(argument: str) -> None:
     problems = _script_module().check_exemptions(_pip_audit_with(argument))
-    assert any("cannot read" in problem for problem in problems), problems
+    assert problems and all("cannot read" in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize(
+    "ending", ["; true", " # don't change these IDs", " # note \\", " && echo done", " > audit.txt"]
+)
+def test_what_follows_the_last_id_is_not_part_of_it(ending: str) -> None:
+    """Shell operators and comments end the ID, as they do for pip-audit."""
+    ci_text = CI.read_text(encoding="utf-8")
+    last = "--ignore-vuln PYSEC-2026-2476"
+    assert f"{last}\n" in ci_text
+    changed = ci_text.replace(f"{last}\n", f"{last}{ending}\n")
+    assert _script_module().check_exemptions(changed) == []
+
+
+def test_a_step_name_that_mentions_the_flag_is_not_an_exemption() -> None:
+    ci_text = CI.read_text(encoding="utf-8")
+    ci_text += "\n      - name: Explain --ignore-vuln 'CVE-2099-0001'\n"
+    assert _script_module().check_exemptions(ci_text) == []
 
 
 def test_a_registered_ignore_missing_from_ci_is_a_violation(tmp_path: Path) -> None:
