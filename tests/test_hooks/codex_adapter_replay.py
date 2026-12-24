@@ -191,7 +191,20 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # list, with its main-CI pacing waiver in _OWNER_DECISIONS), and the module-level
 # `_MainUnreadable` class body runs at import; all run only on merge segments, so the
 # push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "e4fd05badc3936e8527bdab06cfef0bf2a7079be8cc79217729e7ebf5c367474"
+# Re-pinned for #5028b-2: the stale-review override's freshness half is narrowed to
+# Codex's clean verdict on an earlier commit (a shared Codex-comment classifier, the
+# narrowing helpers, a per-merge commit-list cache) and every passing merge is bound;
+# all of it runs on merge segments only, so the push allowances are unchanged.
+# Re-pinned again for #5028b-2's owner ruling (2026-12-14): the narrowing also
+# accepts a clean verdict naming the head by its full id, with its own NOTE and log
+# label; merge segments only, so the push allowances are unchanged. Re-pinned for the
+# build review: that NOTE's wording, and a trailing boundary on the Reviewed-commit
+# regex; neither touches the push path.
+# Re-pinned for #5028b-2 over its merge with main (#5746, #5029, #5026): both
+# sides' merge-arm changes are kept (the narrowing's commit-list cache and the
+# base-change memo are both cleared in `main`); merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "e66ac30eb7a146cdb8bf519dc67f9e26fcceb767a634b42c86dfe7b5ad7042d4"
 
 
 def direct_publishing_allowance(request, guard):
