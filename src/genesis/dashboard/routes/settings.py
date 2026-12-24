@@ -20,6 +20,7 @@ from genesis.mcp.health.settings import (
     _local_filename,
     _prepare_ego_settings_write,
     _settings_write_lock,
+    file_viewer_secrets_effective,
     file_viewer_secrets_on,
     file_viewer_secrets_turns_on,
     gate_disable_error,
@@ -263,16 +264,14 @@ async def settings_update(domain_name: str):
         if domain_name == "file_viewer_secrets":
             # Announced through the same critical-observation page the MCP path
             # uses (paged to Telegram by the server's critical-observations job).
-            from genesis.mcp.health.settings import (
-                resolve_file_viewer_secrets_alert,
-                write_file_viewer_secrets_alert,
-            )
+            from genesis.mcp.health.settings import apply_file_viewer_secrets_transition
 
-            now_on = file_viewer_secrets_on(merged)
-            if now_on and not secrets_lever_was_on:
-                await write_file_viewer_secrets_alert("user via dashboard PUT")
-            elif secrets_lever_was_on and not now_on:
-                await resolve_file_viewer_secrets_alert("user via dashboard PUT")
+            await apply_file_viewer_secrets_transition(
+                "user via dashboard PUT",
+                was_on=secrets_lever_was_on,
+                now_on=file_viewer_secrets_on(merged),
+                now_effective=file_viewer_secrets_effective(merged),
+            )
         _strip_hidden(domain, merged)
         return jsonify({
             "domain": domain_name,

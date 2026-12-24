@@ -392,8 +392,13 @@ _READONLY_OVERLAYS = frozenset({"file_viewer_secrets.local.yaml"})
 
 
 def _readonly_config_name(basename: str) -> bool:
-    """Is *basename* a read-only config, or one of the refused overlays?"""
-    return basename in _READONLY_CONFIGS or basename in _READONLY_OVERLAYS
+    """Is *basename* a read-only config, or one of the refused overlays?
+
+    Case-folded: on a case-insensitive filesystem ``FILE_VIEWER_SECRETS.yaml``
+    opens the protected file, and ``resolve()`` can keep the caller's casing.
+    """
+    folded = basename.casefold()
+    return folded in _READONLY_CONFIGS or folded in _READONLY_OVERLAYS
 
 
 def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:

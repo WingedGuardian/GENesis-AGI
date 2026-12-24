@@ -2794,12 +2794,15 @@ async def _impl_settings_update(
         # "running without approval" critical cannot page after re-enable.
         await resolve_gate_disable_alert(actor)
     if domain == "file_viewer_secrets":
-        now_on = file_viewer_secrets_on(_load_yaml_merged(entry.config_filename))
-        if now_on and not secrets_lever_was_on:
+        after = _load_yaml_merged(entry.config_filename)
+        turned_on = await apply_file_viewer_secrets_transition(
+            actor,
+            was_on=secrets_lever_was_on,
+            now_on=file_viewer_secrets_on(after),
+            now_effective=file_viewer_secrets_effective(after),
+        )
+        if turned_on:
             result["warning"] = FILE_VIEWER_SECRETS_ON_WARNING
-            await write_file_viewer_secrets_alert(actor)
-        elif secrets_lever_was_on and not now_on:
-            await resolve_file_viewer_secrets_alert(actor)
 
     return result
 
@@ -2836,6 +2839,50 @@ def file_viewer_secrets_turns_on(current: dict, changes: dict) -> bool:
     merged = dict(current) if isinstance(current, dict) else {}
     merged.update(changes)
     return file_viewer_secrets_on(merged)
+
+
+def file_viewer_secrets_effective(cfg: dict) -> bool:
+    """Is the lever EFFECTIVELY on under this merged config?
+
+    :func:`file_viewer_secrets_on` plus the env kill switch, the rule
+    ``file_viewer_secrets_config.effective_mode`` applies. A settings writer
+    raises its alert only when this holds, so a kill-switched enable pages
+    nothing; the dispatched-session refusal stays on the config alone.
+    """
+    from genesis.dashboard.file_viewer_secrets_config import kill_switch_set
+
+    return file_viewer_secrets_on(cfg) and not kill_switch_set()
+
+
+async def apply_file_viewer_secrets_transition(
+    actor: str, *, was_on: bool, now_on: bool, now_effective: bool
+) -> bool:
+    """The settings writers' alert step after a write.
+
+    *was_on* and *now_on* are the CONFIG before and after the write
+    (:func:`file_viewer_secrets_on`); *now_effective* adds the kill switch
+    (:func:`file_viewer_secrets_effective`). A period ends only on a config
+    off: the kill switch is read from the writer's own environment, which can
+    differ from the server's, so it never ends a period here; the tick, in the
+    server, owns that.
+
+    Config off -> resolve and end the period, as the tick does. Config off ->
+    on -> end the previous period FIRST, then raise if effectively on: a writer
+    that saw the config off has seen that period end, so the new one must page
+    even when no tick saw the off (its old row would otherwise absorb the new
+    alert). Config on -> on -> nothing; the tick keeps the open row. Returns
+    True when this write raised the alert.
+    """
+    if not now_on:
+        await resolve_file_viewer_secrets_alert(actor)
+        return False
+    if was_on:
+        return False
+    await resolve_file_viewer_secrets_alert(actor)
+    if not now_effective:
+        return False
+    await write_file_viewer_secrets_alert(actor)
+    return True
 
 
 #: One fixed identity for "the secrets lever is on". Every raiser (the two

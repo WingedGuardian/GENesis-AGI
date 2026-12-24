@@ -593,11 +593,14 @@ async def test_an_attended_enable_is_announced_and_off_resolves_it(settings_dirs
     on = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
     assert on.get("status") == "applied" and "warning" in on
     alert.assert_awaited_once()
-    # Re-asserting on is no new transition: no second alert.
+    # Off -> on ends the previous period before raising the new one.
+    assert resolve.await_count == 1
+    # Re-asserting on is no new transition: no second alert, nothing ended.
     await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
     alert.assert_awaited_once()
+    assert resolve.await_count == 1
     await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "off"})
-    resolve.assert_awaited_once()
+    assert resolve.await_count == 2
 
 
 @pytest.fixture()
@@ -1761,3 +1764,120 @@ async def test_the_off_resolve_resolves_before_it_ends_the_period(db, monkeypatc
     monkeypatch.setattr(observations, "resolve_by_source_and_type", _resolve)
     await settings_mod.resolve_file_viewer_secrets_alert("test", db=db)
     assert calls == ["resolve", f"rekey {_LIVE_HASH} -> {_ENDED_HASH}"]
+
+
+# ── Writers judge by the effective state and end a period they saw end ──
+
+
+@pytest.mark.asyncio
+async def test_a_kill_switched_enable_through_settings_raises_nothing(settings_dirs, monkeypatch):
+    """The viewer stays off under the env kill switch, so an enable written
+    through the settings tool must not page that credentials are visible."""
+    settings_mod, _, alert, _ = settings_dirs
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", "1")
+    on = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    assert on.get("status") == "applied"
+    assert "warning" not in on
+    alert.assert_not_awaited()
+
+
+def test_a_kill_switched_enable_through_the_dashboard_raises_nothing(settings_dirs, put_client, monkeypatch):
+    _, _, alert, _ = settings_dirs
+    client, _ = put_client
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", "1")
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    resp = client.put(_PUT, json={"mode": "on"})
+    assert resp.status_code == 200
+    alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_writer_seeing_off_then_on_pages_a_new_period(db, root, monkeypatch):
+    """A paged alert is still open; the YAML is turned off by hand and a
+    settings writer turns it back on before any tick sees the off. The writer
+    saw the old period end, so the new one pages: the old row moves to the
+    ended identity and a fresh, unsurfaced row opens."""
+    import functools
+
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (first,) = await _open_lever_alerts(db)
+    await _mark_surfaced(db, first["id"])
+
+    monkeypatch.setattr(
+        settings_mod,
+        "write_file_viewer_secrets_alert",
+        functools.partial(settings_mod.write_file_viewer_secrets_alert, db=db),
+    )
+    monkeypatch.setattr(
+        settings_mod,
+        "resolve_file_viewer_secrets_alert",
+        functools.partial(settings_mod.resolve_file_viewer_secrets_alert, db=db),
+    )
+    assert await settings_mod.apply_file_viewer_secrets_transition(
+        "user via test", was_on=False, now_on=True, now_effective=True
+    )
+
+    rows = {r["id"]: r for r in await _lever_rows(db)}
+    assert rows[first["id"]]["content_hash"] == _ENDED_HASH
+    (fresh,) = await _unsurfaced_lever_alerts(db)
+    assert fresh["id"] != first["id"]
+    # The next tick keeps the new period's row rather than opening another.
+    await _check_file_viewer_secrets_exposure(db)
+    assert [r["id"] for r in await _open_lever_alerts(db)] == [fresh["id"]]
+
+
+@pytest.mark.asyncio
+async def test_a_kill_switched_writer_never_ends_a_live_period(settings_dirs, monkeypatch):
+    """The kill switch is read from the writer's own environment, which can be
+    stale against the server's. A re-asserted on from such a writer must leave
+    the period alone (no resolve, no new alert), or a dismissed period would
+    end and the next tick would page again while the viewer never went off."""
+    settings_mod, cfg, alert, resolve = settings_dirs
+    (cfg / "file_viewer_secrets.local.yaml").write_text('mode: "on"\n')
+    monkeypatch.setenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", "1")
+    again = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    assert again.get("status") == "applied"
+    resolve.assert_not_awaited()
+    alert.assert_not_awaited()
+
+
+def test_the_config_editor_refuses_case_variant_names(client, tmp_path, monkeypatch):
+    """On a case-insensitive volume a case variant opens the protected file
+    itself. Here each variant is its own file (this filesystem is case
+    sensitive), so a 404 shows the NAME check refused it before any write."""
+    from genesis.dashboard.routes import config as config_routes
+
+    cfg = tmp_path / "cfgdir"
+    cfg.mkdir()
+    monkeypatch.setattr(config_routes, "_CONFIG_DIR", cfg)
+    names = ("FILE_VIEWER_SECRETS.yaml", "File_Viewer_Secrets.local.yaml", "Autonomy_Rules.yaml")
+    for name in names:
+        (cfg / name).write_text('mode: "off"\n')
+        resp = client.put(f"/api/genesis/config-files/{name}", json={"content": 'mode: "on"\n'})
+        assert resp.status_code == 404, name
+        assert (cfg / name).read_text() == 'mode: "off"\n'
+    assert config_routes._readonly_config_name("FILE_VIEWER_SECRETS.LOCAL.YAML")
+    assert not config_routes._readonly_config_name("Other_Setting.yaml")
+
+
+def test_the_kill_switch_reaches_the_mcp_settings_tool():
+    """The MCP launcher copies only allow-listed secrets.env keys into its
+    environment. The settings tool decides from the kill switch whether an
+    enable pages, so a switch set in secrets.env must be on that list."""
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "scripts" / "genesis_mcp_server.py"
+    allowed: set[str] = set()
+    for node in ast.walk(ast.parse(src.read_text())):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_MCP_VARS" for t in node.targets
+        ):
+            allowed |= {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+    assert allowed, "no _MCP_VARS set literal found"
+    assert "GENESIS_FILE_VIEWER_SECRETS_DISABLED" in allowed
