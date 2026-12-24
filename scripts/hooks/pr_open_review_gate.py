@@ -3,9 +3,11 @@
 
 The commit gate's marker proves a session wrote an evidence file, not that anyone
 else read the change (``review_state.py``: "NOT tamper-proof"). This reads what Claude
-Code itself records instead: the session's subagent transcripts. A PR opens when a
-reviewer subagent of this session finished a run tied to this branch, or when the
-owner said yes in chat and the session added ``# pr-review-waived``.
+Code itself records instead: the session's subagent transcripts, and for a run whose
+final line carries no stop reason, the completion notice Claude Code writes into the
+session's own transcript (#4921, ``_run_ended``). A PR opens when a reviewer subagent of
+this session finished a run tied to this branch, or when the owner said yes in chat and
+the session added ``# pr-review-waived``.
 
 GUARD AXIOMS
   VERDICT: block, with a logged override. An owner ruling, not a measured harm: the
@@ -65,9 +67,10 @@ WHY NOTHING IS STORED. Everything needed already exists when the question is ask
 this adds no marker, no receipt and nothing to retire. The threat model is autopilot,
 not an adversary: hooks run as the session's user, so a session could forge a file.
 
-SCOPE. Only where ``genesis.yaml`` declares a public repo and the create targets it (an
+SCOPE. Only where ``genesis.yaml`` declares a public repo, and the create targets it or a
+repository proven not Genesis's (below). The target is read from an
 explicit ``--repo`` or ``GH_REPO``, else what `gh repo set-default` stored, else any remote of
-the checkout). No declared repo
+the checkout. No declared repo
 means out of scope, as for ``_no_pr_block_applies`` and for its reason: a clone that
 declares nothing must not be refused. An unreadable ``genesis.yaml`` looks the same, so it
 turns this off too, and the session is told. The wiring ships to every clone; this
@@ -75,6 +78,10 @@ predicate is what confines it. OUT OF SCOPE IS A POSITIVE ANSWER: another repo n
 command this can read in full, the stored default or every remote naming another repo, or git
 saying this directory is no repository or has no
 remote. A target that could not be established is "could not verify", never out of scope.
+A target named another repo is IN scope when ``repo_scope.classify_slug`` proves it is not
+Genesis's (``other``: a profile README, a scratch repo), so a PR there also follows a
+review (spec AM-3). Genesis's own repositories (``own``), a same-named repository under
+another owner, and anything the classifier cannot prove (``unknown``) stay out of scope.
 
 FAIL DIRECTION. Evidence that cannot be read blocks and says "could not verify", since
 failing open would retire the gate silently on a Claude Code format change. The repair
@@ -91,7 +98,13 @@ substitution, ``find -exec``, ``flock``, ``watch``, ``script -c``, ``ssh``, ``gh
 config spellings of a repo beyond the plain ones (``source ./e.sh``, ``GIT_CONFIG_GLOBAL``).
 These need a deliberate spelling, which the threat model excludes. With no stored default
 and more than one remote, any remote naming the public repo puts a create in scope;
-`gh repo set-default` or ``--repo`` settles it. A command the parser cannot read at all (over its length bound, a
+`gh repo set-default` or ``--repo`` settles it. On the host side, the gate reads a hostless
+``owner/repo`` against ``GH_HOST`` only: a login to a single enterprise host in gh's own
+config (which gh would also use) reads as GitHub.com and is gated, a hostless selector naming
+the public repo is gated whatever ``GH_HOST`` says, only the ``GH_HOST`` the hook inherits is
+read (a command that sets or clears it before a hostless create is not), and a remote reached
+through an ssh host alias stays out of scope as unproven. A first-step ``cd`` that is piped or sent to
+the background runs in a subshell and is not caught. A command the parser cannot read at all (over its length bound, a
 subcommand built by expansion, ``eval``) is not judged here: the push guard's blind-spot
 net refuses it, and a test pins that.
 
@@ -136,6 +149,7 @@ the other-branch half off, so only a worktree path unties. Another worktree's ba
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -434,11 +448,198 @@ def _finished(message: dict | None) -> bool:
 
     Not "the last line is text": a running reviewer's lines are often text-only, and one
     stopped by a usage limit ends in text on a synthetic model line (both measured over
-    1,183 reviewer transcripts).
+    1,183 reviewer transcripts). A finished run's final line can also carry
+    ``stop_reason: null`` (82 of 1,330 runs, 12 sessions, CC 2.1.299, 2026-12-15, #4921);
+    `_run_ended` settles those from the parent's completion notice.
     """
     if message is None:
         return False
     return message.get("stop_reason") == "end_turn" and message.get("model") != "<synthetic>"
+
+
+#: How far back through the parent transcript a completion notice is looked for. A
+#: finished run's notice is written seconds after its last record (measured 0.05 to 11 s,
+#: one install, 2026-12-15), so a recent reviewer's sits in the tail; parents reach
+#: hundreds of MB, and 64 MB of the largest measured covered days of session. Past this
+#: the run reads as unfinished: one more review, never a wrong pass.
+_NOTICE_SCAN_MAX = 64 * 1024 * 1024
+_NOTICE_CHUNK = 4 * 1024 * 1024
+#: Records within a file are not written in time order: an ``attachment`` or ``user`` record
+#: can land up to about 20 minutes after newer ones (85 of 18,449 stamped lines more than
+#: 60 s out of order, the worst 19.5 min, one 46 MB transcript, 2026-12-16). So the scan
+#: stops only once it is this far before the oldest cutoff asked; an early stop would
+#: refuse a finished run again.
+_NOTICE_SLACK_S = 3600.0
+_NOTICE_HEAD = re.compile(r"<task-notification>\n<task-id>([A-Za-z0-9_-]+)</task-id>\n")
+_NOTICE_STATUS = re.compile(r"<status>([a-z_]+)</status>")
+#: A record's own ``timestamp`` key, read without parsing the line. Claude Code writes
+#: compact JSON; the optional spaces are for hand-written records. A string value holding
+#: the same text is escaped (``\"timestamp\"``), so it does not match; a nested key may,
+#: and at worst ends the scan early: unfinished, never a wrong pass.
+_STAMP = re.compile(rb'"timestamp"\s*:\s*"([0-9T:.\-]+Z)"')
+
+
+def _when(value: object) -> datetime.datetime | None:
+    """A record's ``timestamp`` as an aware datetime, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None  # naive and aware never compare
+
+
+class _NoticeScan:
+    """The parent transcript's completion notices, read backwards on demand (#4921).
+
+    Only a record the harness writes counts: ``type == "queue-operation"`` with
+    ``operation == "enqueue"``, its ``content`` starting with the notice header. The same
+    text quoted in an assistant record, a tool result or another run's ``<result>`` is
+    none of these. ``remove`` records repeat the text up to hours later and never count.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.found: dict[str, tuple[datetime.datetime, str]] = {}  # newest per id
+        self.oldest: datetime.datetime | None = None
+        self.done = False
+        self.end: int | None = None  # bytes not yet read lie before this offset
+        self.scanned = 0
+        self.carry = b""
+
+    def notice(
+        self, agent_id: str, cutoff: datetime.datetime
+    ) -> tuple[datetime.datetime, str] | None:
+        """The newest notice for ``agent_id`` if the scan reaches it before ``cutoff``."""
+        slack = datetime.timedelta(seconds=_NOTICE_SLACK_S)
+        while agent_id not in self.found and not self.done:
+            if self.oldest is not None and self.oldest < cutoff - slack:
+                break  # everything newer than the cutoff has been read
+            self._step()
+        return self.found.get(agent_id)
+
+    def _step(self) -> None:
+        _time_left()
+        _require_regular(self.path)
+        if self.end is None:
+            self.end = self.path.stat().st_size
+        if self.end <= 0 or self.scanned >= _NOTICE_SCAN_MAX:
+            self.done = True
+            return
+        start = max(0, self.end - _NOTICE_CHUNK)
+        self.scanned += self.end - start
+        with open(self.path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(self.end - start) + self.carry
+        lines = chunk.split(b"\n")
+        self.carry = lines.pop(0) if start > 0 else b""  # the cut landed mid-line
+        self.end = start
+        if start == 0:
+            self.done = True
+        for raw in reversed(lines):
+            stamp = _STAMP.search(raw)
+            when = _when(stamp.group(1).decode()) if stamp else None
+            if when is not None and (self.oldest is None or when < self.oldest):
+                self.oldest = when
+            if b"task-notification" not in raw or b'"queue-operation"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(line, dict):
+                continue
+            if line.get("type") != "queue-operation" or line.get("operation") != "enqueue":
+                continue
+            content = line.get("content")
+            head = _NOTICE_HEAD.match(content) if isinstance(content, str) else None
+            at = _when(line.get("timestamp"))
+            if head is None or at is None:
+                continue
+            before = re.split(r"<summary>|<result>", content, maxsplit=1)[0]
+            status = _NOTICE_STATUS.search(before)
+            known = self.found.get(head.group(1))
+            if status and (known is None or at > known[0]):
+                self.found[head.group(1)] = (at, status.group(1))
+
+
+_NOTICE_SCANS: dict[str, _NoticeScan] = {}
+
+
+#: The one record type Claude Code writes with no ``timestamp`` key: the first line of a
+#: forked run, pointing at its parent's context (MEASURED 2026-12-16: 30 of 1,028,207
+#: subagent record lines had none, all this type, each at line 0; none was unreadable,
+#: naive or unparseable).
+_UNTIMED_TYPE = "fork-context-ref"
+
+
+def _newest_record(path: Path) -> datetime.datetime | None:
+    """The latest ``timestamp`` among the run's tail records, of any type: a resume writes
+    a user record before any new assistant record, and it must count.
+
+    None when any tail record's time cannot be read: a line that does not parse (one
+    still being written belongs to a run that has not finished), or a missing, unreadable
+    or naive stamp on any record but an untimed ``fork-context-ref``. Skipping such a
+    record could leave the cutoff before it, and let an older notice count."""
+    _require_regular(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        f.seek(max(0, size - _TAIL_MAX))
+        chunk = f.read()
+    lines = chunk.split(b"\n")
+    if size > _TAIL_MAX:
+        lines = lines[1:]
+    newest = None
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(record, dict):
+            return None
+        when = _when(record.get("timestamp"))
+        if when is None:
+            if record.get("type") == _UNTIMED_TYPE and "timestamp" not in record:
+                continue
+            return None
+        if newest is None or when > newest:
+            newest = when
+    return newest
+
+
+def _run_ended(transcript: Path, message: dict | None, parent: str | None) -> bool:
+    """Whether the run at ``transcript`` finished (#4921).
+
+    `_finished` first. A final line whose ``stop_reason`` KEY is present with value null
+    and whose model is real then counts only when the parent transcript holds the
+    harness's completion notice for this run with status ``completed``, written at or
+    after the run's newest record. No notice, failed/killed/stopped, an older notice (a
+    resumed run, running again), a missing timestamp, or a scan that ran out reads as
+    unfinished, as before. A renamed key is left to the format tripwire.
+    """
+    if _finished(message):
+        return True
+    if not isinstance(message, dict) or "stop_reason" not in message:
+        return False
+    if message["stop_reason"] is not None or message.get("model") in (None, "<synthetic>"):
+        return False
+    if not parent or not transcript.name.startswith("agent-"):
+        return False
+    agent_id = transcript.name[len("agent-") : -len(".jsonl")]
+    cutoff = _newest_record(transcript)
+    if cutoff is None:
+        return False
+    scan = _NOTICE_SCANS.get(parent)
+    if scan is None:
+        scan = _NOTICE_SCANS[parent] = _NoticeScan(Path(parent))
+    try:
+        notice = scan.notice(agent_id, cutoff)
+    except (OSError, ArithmeticError):  # an out-of-range stamp: unread, not finished
+        return False
+    return notice is not None and notice[1] == "completed" and notice[0] >= cutoff
 
 
 def _is_reviewer(agent_type: str, prompt: str) -> bool:
@@ -514,7 +715,7 @@ def has_reviewer_evidence(
             if message is not None:
                 ended += 1
                 keyed += "stop_reason" in message
-            if _finished(message):
+            if _run_ended(transcript, message, transcript_path):
                 return True
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # one unreadable record is not evidence either way; the rest still count
@@ -671,7 +872,7 @@ def spec_check_state(
                 continue
             clears = clears or not tied_only  # the fallback reads every run, unchanged
             message = _final_message(transcript)
-            if not _finished(message):
+            if not _run_ended(transcript, message, transcript_path):
                 continue
             words = _prompt_words(prompt)
             try:
@@ -914,33 +1115,82 @@ def _stored_default(guard, listing: str, cwd) -> list[tuple[str, str]] | None:
     return found or None
 
 
-def _targets_public_repo(
+def _on_github(identity: tuple[str, str]) -> bool:
+    return identity[0] == "github.com" or identity[0].endswith(".github.com")
+
+
+def _other_scope(slugs: list[str]) -> str:
+    """``"other"`` when any of these GitHub repositories is proven not Genesis's, else
+    ``"out"``: an own or unclassifiable repository, or a same-named one under another owner
+    (``public`` here, which AM-4 keeps out), is out of scope as before (spec AM-3)."""
+    try:
+        import repo_scope  # noqa: PLC0415
+    except _BudgetSpent:  # the alarm landed during the import: "could not verify"
+        raise
+    except Exception:  # noqa: BLE001 — an unreadable classifier leaves today's scope
+        return "out"
+    found = False
+    for slug in slugs:
+        _time_left()  # the alarm is one-shot: never start another config read past it
+        if repo_scope.classify_slug(slug) == "other":
+            found = True
+            break
+    # The classifier swallows its own read errors as `unknown`, an alarm that fired
+    # during its config read included, so a spent budget is checked here rather
+    # than read as "out" (W3: a spent budget is "could not verify").
+    _time_left()
+    return "other" if found else "out"
+
+
+def _selector_scope(guard, value: str) -> str:
+    """The scope of a repo selector that does not name the public repo."""
+    identity = guard._repo_identity_from_url(value)
+    if identity is not None:
+        return _other_scope([identity[1]]) if _on_github(identity) else "out"
+    # A hostless `owner/repo` targets GH_HOST when it is set (`gh help environment`),
+    # and a host other than GitHub.com stays out of scope.
+    host = (os.environ.get("GH_HOST") or "").strip().casefold().removesuffix(":443")
+    host = host or "github.com"
+    if not _on_github((host, "")):
+        return "out"
+    normalized = guard._normalize_repo(value)
+    return _other_scope([normalized]) if normalized else "out"
+
+
+def _target_scope(
     guard, flags: _CreateFlags, cmd: str, cwd, canonical: str, *, retargeted: bool
-) -> bool:
+) -> str:
+    """``"public"``, ``"other"`` (both gated) or ``"out"``; raises ``_Unverifiable``."""
     if flags.repo is not None:
-        return _repo_is_public(guard, flags.repo, canonical)
+        if _repo_is_public(guard, flags.repo, canonical):
+            return "public"
+        return _selector_scope(guard, flags.repo)
     if _SETS_GH_REPO.search(_QUOTED.sub("", cmd)) or _QUOTED_GH_REPO.search(cmd):
         raise _Unverifiable("GH_REPO is changed in the command")
     if os.environ.get("GH_REPO"):
-        return _repo_is_public(guard, os.environ["GH_REPO"], canonical)
+        if _repo_is_public(guard, os.environ["GH_REPO"], canonical):
+            return "public"
+        return _selector_scope(guard, os.environ["GH_REPO"])
     if cwd is guard._CWD_UNKNOWN or cwd is None:
         raise _Unverifiable("the directory this command runs in could not be resolved")
     listing = _remotes(cwd)
     default = _stored_default(guard, listing, cwd)
     if default is not None and not retargeted:
-        return any(_identity_is_public(i, canonical) for i in default)
+        if any(_identity_is_public(i, canonical) for i in default):
+            return "public"
+        return _other_scope([repo for _, repo in default])  # every row is on GitHub
     # By URL: a remote configured with none (say in global config) lists its name alone.
     urls = [w[1] for w in _fetch_rows(listing)]
     identities = [i for i in map(guard._repo_identity_from_url, urls) if i is not None]
     if any(_identity_is_public(i, canonical) for i in identities):
-        return True
+        return "public"
     # gh follows an ssh alias from ~/.ssh/config to github.com (measured), so a remote with
     # this repo's name on a host it does not recognise is unproven either way.
     if any(repo == canonical.casefold() for _, repo in identities):
         raise _Unverifiable("a remote has this repository's name on a host that may be an alias")
     if retargeted:  # read before the step ran, so "another repo" may no longer hold
         raise _Unverifiable("an earlier step may change which repository this is")
-    return False
+    return _other_scope([repo for host, repo in identities if _on_github((host, repo))])
 
 
 def _git_step_only_reads(argv: list[str]) -> bool:
@@ -975,16 +1225,40 @@ def _directory_untracked(guard, segs: list, seg) -> bool:
 
 
 def _cd_may_not_have_run(segs: list, seg) -> bool:
-    """A `cd` after any other step may be conditional, or text in a heredoc body."""
-    opening = True
-    for earlier in segs:
+    """A `cd` after the first step may not run: it can be conditional, follow a `cd`
+    that failed (`cd a && cd b`), or be text in a heredoc body. Only a first-step `cd`
+    is certain, and a missing target there fails the directory read itself. A `cd`
+    after the create does not count."""
+    for i, earlier in enumerate(segs):
         if earlier is seg:
             return False
-        if earlier.exe != "cd":
-            opening = False
-        elif not opening:
+        if i and earlier.exe == "cd":
             return True
     return False
+
+
+def _skipped_cd_dirs(guard, segs: list, seg, cmd: str, payload) -> list:
+    """The directory in effect just before each `cd` that may not run: where gh runs
+    if that `cd` is skipped. Unresolvable ones come back as ``_CWD_UNKNOWN``, and so do
+    two cases ``_effective_cwd`` cannot answer: a repeated `cd` (it looks a segment up by
+    its text, so the first occurrence wins), and a relative `cd` after a skippable one
+    (it resolves against a directory that depends on whether the earlier one ran)."""
+    skippable, dirs, seen = False, [], set()
+    for i, earlier in enumerate(segs):
+        if earlier is seg:
+            break
+        repeated = earlier.raw in seen
+        seen.add(earlier.raw)
+        if earlier.exe != "cd" or i == 0:  # a first-step `cd` always runs
+            continue
+        target = guard._cd_target(earlier.raw)
+        relative = isinstance(target, str) and not os.path.isabs(os.path.expanduser(target))
+        if repeated or (skippable and relative):
+            dirs.append(guard._CWD_UNKNOWN)
+        else:
+            dirs.append(guard._effective_cwd(cmd, payload, earlier))
+        skippable = True
+    return dirs
 
 
 def _retargeted_before(segs: list, seg) -> bool:
@@ -1435,6 +1709,7 @@ def _judge(
     head = (flags.head or "").rsplit(":", 1)[-1] or "this branch"
     note = ""
     try:
+        _time_left()  # a later create in the same command may start past the budget
         if flags.unknown:  # it may have taken the next word, so nothing read after it holds
             raise _Unverifiable("the command has a word or option this check does not know")
         cwd = guard._effective_cwd(cmd, payload, seg)
@@ -1443,11 +1718,35 @@ def _judge(
         if flags.repo is None and untracked:
             raise _Unverifiable("a step changes directory in a way this cannot follow")
         retargeted = _retargeted_before(segs, seg)
-        if not _targets_public_repo(guard, flags, cmd, cwd, canonical, retargeted=retargeted):
-            named = flags.repo is not None or os.environ.get("GH_REPO")
-            if not named and _cd_may_not_have_run(segs, seg):
-                raise _Unverifiable("a `cd` after another step may not have run; use --repo")
+        scope = _target_scope(guard, flags, cmd, cwd, canonical, retargeted=retargeted)
+        # A skipped `cd` leaves gh in the directory before it, while the scope and head
+        # above were read through the `cd`. So unless the repo is named, the create is
+        # unverifiable when either side of a `cd` that may not run is gated: the target
+        # (not public, since a public target's own head is judged below) or the
+        # directory in effect just before any such `cd`.
+        named = flags.repo is not None or os.environ.get("GH_REPO")
+        if (
+            not named
+            and _cd_may_not_have_run(segs, seg)
+            and (
+                scope != "public"
+                or any(
+                    _target_scope(guard, flags, cmd, d, canonical, retargeted=retargeted) != "out"
+                    for d in _skipped_cd_dirs(guard, segs, seg, cmd, payload)
+                )
+            )
+        ):
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name --repo and --head"
+            )
+        if scope == "out":
             return False, head, None, None, "", None
+        # A named repo pins the target, never the branch: the head is still read
+        # through a `cd` that may not run, and gh would open the branch it was left on.
+        if named and flags.head is None and _cd_may_not_have_run(segs, seg):
+            raise _Unverifiable(
+                "a `cd` after another step may not have run; name the branch with --head"
+            )
         if flags.head is None and (untracked or _moved_before(segs, seg)):
             raise _Unverifiable("an earlier step may change the branch; name it with --head")
         if sum(s.raw == seg.raw for s in segs) > 1:  # `_effective_cwd` stops at the first
@@ -1569,6 +1868,7 @@ def main() -> int:
     global _deadline
     _deadline = time.monotonic() + _BUDGET_S
     _lists.clear()
+    _NOTICE_SCANS.clear()
     payload = read_payload()
     cmd = field(payload, "command")
     if discarded_write is not None:

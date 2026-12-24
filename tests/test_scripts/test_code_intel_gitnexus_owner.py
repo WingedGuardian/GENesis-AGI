@@ -27,7 +27,7 @@ def initial(selection, monkeypatch):
         raise AssertionError('GN reservation must not read managed CBM settings or take its lifecycle lock')
     monkeypatch.setattr(modules['managed'], 'lifecycle_lock', forbidden)
     monkeypatch.setattr(modules['managed'], 'runtime_config', forbidden)
-    selected = namespace['policy'](modules, 'gitnexus', 'fast', SimpleNamespace(), {})
+    selected = namespace['policy'](modules, 'gitnexus', 'fast', {}, 'app.slice')
     return snapshot, modules, activity, context, namespace, selected
 
 

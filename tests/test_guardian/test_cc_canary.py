@@ -260,6 +260,8 @@ async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeyp
     no_mcp = tmp_path / "work" / "config" / "no_mcp.json"
     assert json.loads(no_mcp.read_text()) == {"mcpServers": {}}
     assert f"--mcp-config {no_mcp} --strict-mcp-config" in calls.read_text()
+    # No fork subagents, and the variadic flag is followed by an option.
+    assert "--disallowedTools Agent(fork) --mcp-config" in calls.read_text()
 
 
 @pytest.mark.asyncio

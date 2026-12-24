@@ -193,6 +193,13 @@ def _backups_enabled() -> bool:
 # How long an alert must have been continuously open before its message carries a
 # duration. Most alerts flap briefly; decorating those is noise. An hour is well
 # above the 5-minute awareness tick and well below any outage worth naming.
+# A provider failure-rate alert (embedding, Qdrant search) needs at least this
+# many failed calls in the tracker's window as well as the rate. One slow call
+# right after a restart is otherwise 1/1 = 100%: it raised a CRITICAL that
+# requested the Sentinel and stayed up for the whole window, since nothing
+# else called. A real outage fails its next call too.
+_MIN_RATE_ALERT_ERRORS = 2
+
 _ONGOING_FLOOR_S = 3600.0
 
 # `_compute_alerts` recomputes the whole set every tick, so a message must never
@@ -677,6 +684,32 @@ async def _compute_alerts(
     except Exception:
         logger.debug("arbitration alert check failed", exc_info=True)
 
+    # Session observer: a batch that fails on every run is retried forever and
+    # only the server log shows it. One alert per stuck session, with a stable
+    # id, so it resolves when the session makes progress or stops waiting.
+    # _FAILED_RUNS is a per-process counter in the runtime; the standalone
+    # health process sees none, and the awareness tick persists this alert.
+    try:
+        from genesis.memory.session_observer import STUCK_AFTER_FAILED_RUNS, stuck_sessions
+
+        for name, runs in sorted(stuck_sessions().items()):
+            alert_id = f"session_observer:stuck:{name}"
+            alerts.append(
+                {
+                    "id": alert_id,
+                    "severity": "WARNING",
+                    "message": (
+                        f"Session observer batch for session {name} has not succeeded "
+                        f"for {runs} runs in a row; it is retried every "
+                        f"{STUCK_AFTER_FAILED_RUNS}th run and that session's later "
+                        "observations wait behind it"
+                    ),
+                }
+            )
+            current_ids.add(alert_id)
+    except Exception:
+        logger.debug("session observer stuck-batch alert check failed", exc_info=True)
+
     if _service is None:
         if not _health_data_step_pending():
             alerts.append(
@@ -1090,7 +1123,7 @@ async def _compute_alerts(
         emb_summary = _activity_tracker.summary("episodic_memory_embedding")
         if (
             isinstance(emb_summary, dict)
-            and emb_summary.get("calls", 0) > 0
+            and emb_summary.get("errors", 0) >= _MIN_RATE_ALERT_ERRORS
             and emb_summary.get("error_rate", 0) > 0.5
         ):
             alert_id = "provider:embedding_failing"
@@ -1109,7 +1142,7 @@ async def _compute_alerts(
         qdrant_summary = _activity_tracker.summary("qdrant.search")
         if (
             isinstance(qdrant_summary, dict)
-            and qdrant_summary.get("calls", 0) > 0
+            and qdrant_summary.get("errors", 0) >= _MIN_RATE_ALERT_ERRORS
             and qdrant_summary.get("error_rate", 0) >= 0.5
         ):
             # Fire at >=50% failure (lowered from ==100% on 2026-06-13) to

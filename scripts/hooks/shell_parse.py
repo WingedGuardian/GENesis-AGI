@@ -1399,12 +1399,15 @@ _KNOWN_SIGILS = (
     "stale-review-override",
     "scheduled-review-override",
     # git_push_guard: accept a Devin/CodeRabbit review AT HEAD in Codex's place,
-    # with the owner's approval given in conversation (2026-09-24). Loses to
-    # stale-review-override when both are present.
+    # with the owner's approval given in conversation (2026-09-24). Tried when
+    # stale-review-override's freshness half does not stand (2026-12-14).
     "substitute-review",
     # git_push_guard: merge a rebuild of a sent-back PR that lacks its rework
     # acknowledgement or `## Rework` section. Needs the owner's yes; logged.
     "rework-override",
+    "delivery-override",
+    # git_push_guard: merge while main's CI has not settled (#5026). Owner's yes; logged.
+    "main-batch-override",
     "discard-override",
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
     # conversation. Refused when no owner is present (dispatched or builder); logged.
@@ -1437,6 +1440,9 @@ _KNOWN_SIGILS = (
     # exact head stands in for Codex on the owner's yes in conversation. Read
     # through trailing_sigil_value; refused when dispatched; logged.
     "cli-review",
+    # review_enforcement_commit: commit on main in a repository repo_scope proves is
+    # NOT Genesis's (class `other`). Clears Rule 1 only, only there; logged.
+    "other-repo-main",
 )
 
 

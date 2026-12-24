@@ -278,6 +278,9 @@ class SentinelResult:
     # trust its self-reported resolution — including the no-action-phrase
     # heuristic in _finalize_dispatch.
     degraded: bool = False
+    # True when the request was accepted and parked awaiting the owner's
+    # approval: not dispatched yet, but a caller must not ask again for it.
+    parked: bool = False
 
 
 def _record_execution(
@@ -809,6 +812,7 @@ class SentinelDispatcher:
                     )
                     return SentinelResult(
                         dispatched=False,
+                        parked=True,
                         reason=f"Dispatch approval pending: {reason}",
                         duration_s=time.monotonic() - start,
                     )

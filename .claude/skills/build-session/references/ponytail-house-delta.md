@@ -50,6 +50,38 @@ sets. Each item below names the upstream line it overrides.
   logging, events and records a later reader needs), and the loud marker on
   any bound ("Select, don't amputate"). A shorter diff that drops one of these
   is unfinished, not smaller.
+- **Self-check your own diff before each commit.** Upstream's "Lazy code
+  without its check is unfinished" covers tests; in this repo the check also
+  covers the diff itself. Each hit is something to fix before the commit, not a
+  style note:
+  - what the commit REMOVED (a guard, a check, a type, a narrower signature),
+    not only what it adds;
+  - an input from outside the process (user, network, file, subprocess) used
+    with no validation at the boundary;
+  - a guard, branch or `else` for a value neither the type, the caller, the
+    disk nor another process can produce (validation at a trust boundary, the
+    "Never cut" list and a guard's fail-open-loud path are never phantom);
+  - a helper that duplicates one already in the codebase (search before you
+    write one);
+  - an interface, base class or wrapper with one implementation that is not a
+    seam the plan, the spec or `CLAUDE.md` asks for (see "A named seam" above);
+  - an `except` that logs and returns `None` or passes while the caller goes on
+    as if the value were there: the docstring or log message says what `None`
+    means and every caller handles it, or the error propagates (log levels per
+    `.claude/skills/genesis-development/references/observability.md`);
+  - a listener, timer, task or subscription with no teardown, or a background
+    task started without `tracked_task()` (an awaited call already raises to
+    its caller: do not wrap it just to swallow it);
+  - tests that assert the happy path several ways and never try an empty
+    collection, `None` or zero;
+  - an error that exposes a stack trace, path or schema to a user or channel,
+    or one generic message for every failure;
+  - a feature appended to a growing file or function where the existing
+    structure should have absorbed it (within this item's scope; a restructure
+    beyond it is filed, not done).
+
+  Full taxonomy and audit passes:
+  `.claude/skills/genesis-development/references/ai-code-audit.md`.
 - **ADOPT before ADAPT before build.** Rungs 2 to 4 (this codebase, the
   standard library, an installed dependency) come first, as upstream says.
   Before rung 6, when the capability is more than a few lines and touches the

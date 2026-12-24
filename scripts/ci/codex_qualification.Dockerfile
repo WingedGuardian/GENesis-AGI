@@ -5,12 +5,23 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
 COPY .github/test-tools/requirements.txt /opt/test-tools.txt
 RUN pip install --no-cache-dir -c /opt/test-tools.txt pytest pytest-asyncio pytest-timeout fastmcp==4.1.5 aiosqlite==0.22.1 pyyaml==6.0.3 python-dotenv==1.2.2 regex==2026.3.32 aiohttp==3.14.5 litellm==1.100.4 apscheduler==3.11.2
 # Public reference package. Verify before extraction; preserve native companion layout.
+COPY scripts/ci/codex_qualification_pin.toml /opt/codex-qualification-pin.toml
 RUN python - <<'PY'
-import base64, hashlib, io, tarfile, urllib.request
-data = urllib.request.urlopen('https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-linux-x64.tgz', timeout=120).read()
-assert base64.b64encode(hashlib.sha512(data).digest()).decode() == '1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg=='  # pragma: allowlist secret (public npm package SHA-512 integrity)
+import hashlib, io, tarfile, tomllib, urllib.request
+from pathlib import Path
+pin = tomllib.loads(Path('/opt/codex-qualification-pin.toml').read_text())
+url = f"https://registry.npmjs.org/@openai/codex/-/codex-{pin['version']}-linux-x64.tgz"
+with urllib.request.urlopen(url, timeout=120) as response:
+    data = response.read()
+if hashlib.sha512(data).hexdigest() != pin['archive_sha512']:
+    raise SystemExit('Codex qualification archive digest mismatch')
 with tarfile.open(fileobj=io.BytesIO(data)) as archive:
     archive.extractall('/opt/codex', filter='data')
+bin_dir = Path('/opt/codex/package/vendor/x86_64-unknown-linux-musl/bin')
+for name in ('codex', 'codex-code-mode-host'):
+    with (bin_dir / name).open('rb') as executable:
+        if hashlib.file_digest(executable, 'sha256').hexdigest() != pin['binaries'][name]:
+            raise SystemExit(f'Codex qualification executable digest mismatch: {name}')
 PY
 COPY . /fixture/
 WORKDIR /fixture
@@ -27,7 +38,7 @@ RUN mkdir -p /work/home && python -m pytest -q tests/test_hooks/test_codex_fixtu
 # Freeze native collection and source/binary hashes before any native test runs.
 RUN python -m pytest --collect-only -q -p tests.test_hooks.codex_qualification \
     tests/test_hooks/test_codex_native.py tests/test_hooks/test_codex_validator_adapter_native.py \
-    tests/test_hooks/test_codex_compatibility_native.py
+    tests/test_hooks/test_codex_compatibility_native.py tests/test_hooks/test_codex_commit_activation_native.py
 RUN pip freeze > /fixture/python-packages.txt && dpkg-query -W > /fixture/os-packages.txt
 RUN mkdir /evidence && chown 65532:65532 /evidence
 USER 65532:65532

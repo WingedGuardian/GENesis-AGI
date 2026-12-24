@@ -122,6 +122,15 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             created_session_id TEXT                        -- source session at insert, never rewritten (the lesson cap counts it; #4717)
         )
     """,
+    "lesson_cap_reservations": """
+        CREATE TABLE IF NOT EXISTS lesson_cap_reservations (
+            token         TEXT PRIMARY KEY,     -- one builder call's reservation (#4965)
+            cc_session_id TEXT NOT NULL,        -- source session whose cap slots are held
+            slots         INTEGER NOT NULL CHECK (slots > 0),
+            created_at    TEXT NOT NULL,
+            expires_at    TEXT NOT NULL          -- a crashed holder's slots free themselves here
+        )
+    """,
     "attention_events": """
         CREATE TABLE IF NOT EXISTS attention_events (
             id                TEXT PRIMARY KEY,

@@ -564,3 +564,54 @@ def test_a_marker_that_cannot_exist_is_absent(tmp_path, isolated_genesis_home, l
     if layout == "home is a file":
         isolated_genesis_home.write_text("not a directory")
     assert integrity.database_is_quarantined(db) is False
+
+
+# ── startup progress callback (#5988) ────────────────────────────────────────
+def _busy_db(path) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.execute("CREATE INDEX tv ON t(v)")
+        conn.executemany("INSERT INTO t(v) VALUES (?)", ((f"row-{i}",) for i in range(5000)))
+
+
+def test_progress_callback_is_called_with_a_step_count(tmp_path):
+    db = tmp_path / "busy.db"
+    _busy_db(db)
+    seen: list[int] = []
+    result = integrity.quick_check(db, progress=seen.append)
+    assert result.healthy
+    # Throttled to one report per 10 s, so a quick check reports exactly once.
+    assert len(seen) == 1 and seen[0] >= 1
+
+
+def test_a_raising_progress_writer_never_fails_the_check(tmp_path):
+    db = tmp_path / "busy.db"
+    _busy_db(db)
+
+    def boom(_steps):
+        raise OSError("disk full")
+
+    result = integrity.require_healthy_database(db, source="test", progress=boom)
+    assert result.healthy
+
+
+def test_a_set_stop_flag_stops_progress_writes(tmp_path):
+    import threading
+
+    db = tmp_path / "busy.db"
+    _busy_db(db)
+    stop = threading.Event()
+    stop.set()
+    seen: list[int] = []
+    assert integrity.quick_check(db, progress=seen.append, stop=stop).healthy
+    assert seen == []
+
+
+def test_the_cli_path_writes_no_startup_progress(tmp_path, monkeypatch, capsys):
+    from genesis.util import startup_progress
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
+    db = tmp_path / "busy.db"
+    _busy_db(db)
+    assert integrity._main(["check", str(db)]) == 0
+    assert not startup_progress.path().exists()

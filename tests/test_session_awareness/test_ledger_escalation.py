@@ -673,6 +673,52 @@ async def test_no_report_bucket_renders_an_escalation(db, sessions_dir, status):
     assert "TOKEN-CANARY" not in (await gen._get_follow_ups_summary() or "")
 
 
+async def test_completed_bucket_drops_a_reclassified_escalation_and_keeps_an_ordinary_row(
+    db, sessions_dir
+):
+    """#4127: the completed reader dropped `source`, so the egress filter was blind.
+
+    `get_recently_completed` projected only content/resolution_notes, and
+    `_drop_unredacted_sources` decides on `row.get("source")` — absent means
+    "safe", so a completed escalation rendered its verbatim ledger text into
+    Telegram's Completed (24h) bucket.
+
+    The ordinary positive is load-bearing, not decoration: an absence-only
+    assertion also passes when the bucket is empty (a broken completed_at
+    window, a kind/time filter regression), which would hide the leak again.
+    Both rows go through the REAL reader and the REAL report.
+    """
+    from genesis.outreach.morning_report import MorningReportGenerator
+
+    await _mk_row(db, session_id="s1", text="TOKEN-CANARY-xyz", created_days_ago=30)
+    _mk_liveness(sessions_dir, "s1", days_ago=30)
+    await _sweep(db, sessions_dir)
+    fid = (await _escalations(db))[0]["id"]
+    # The user does what the follow-up asks: classify it, then complete it.
+    await db.execute("UPDATE follow_ups SET domain='user_world' WHERE id=?", (fid,))
+    await db.commit()
+    await fu_crud.update_status(db, fid, "completed")
+
+    ordinary = await fu_crud.create(
+        db,
+        source="foreground_session",
+        content="OWNED_ORDINARY_POSITIVE",
+        strategy="user_input_needed",
+        domain="user_world",
+    )
+    await fu_crud.update_status(db, ordinary, "completed")
+
+    gen = MorningReportGenerator.__new__(MorningReportGenerator)
+    gen._db = db
+    rendered = await gen._get_follow_ups_summary() or ""
+
+    assert "Completed (24h)" in rendered
+    assert "TOKEN-CANARY" not in rendered, "verbatim ledger text reached the Completed (24h) bucket"
+    assert "OWNED_ORDINARY_POSITIVE" in rendered, (
+        "the completed bucket rendered nothing, so the exclusion assertion proves nothing"
+    )
+
+
 async def test_reconcile_does_not_starve_older_rows_behind_completed_ones(
     db, sessions_dir, monkeypatch
 ):

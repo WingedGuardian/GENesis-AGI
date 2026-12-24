@@ -31,6 +31,11 @@ CLAUDE.md: Generated from `config/guardian-claude.md` (NOT the repo root CLAUDE.
 - `approval.py` — HTTP approval server for recovery confirmation
 - `dialogue.py` — Guardian↔Genesis dialogue protocol (sentinel_state aware)
 - `alert/` — alert channels (Telegram, journal)
+- `gate_record.py` — the saved owner-approval question of Gates 1 and 2 (it spans
+  checks: written before its message is sent, serviced each tick by `check.py`),
+  its nonce and proposal digest, how one tick's taps decide it, and the
+  read-only reader of the tap relay Genesis's own bot writes to
+  `shared/guardian/taps.jsonl`
 
 ## CONTAINER-SIDE (runs inside Genesis container via awareness loop)
 
@@ -59,5 +64,8 @@ The Incus shared mount bridges the two sides:
 Subdirectories:
 - `briefing/` — Genesis→Guardian (service baselines, metric norms, recent activity)
 - `findings/` — Guardian→Genesis (diagnosis results for post-recovery learning)
-- `guardian/` — Genesis→Guardian (Telegram credentials)
+- `guardian/` — Genesis→Guardian (Telegram credentials; `taps.jsonl`, the owner's taps on a
+  Guardian question that Genesis's bot caught and passed on: the host reads it every check
+  and never writes it. A relayed tap counts only from the chat the question was sent to, by
+  the numeric chat id Telegram returned for that send, so an `@name` chat works too)
 - `sentinel/` — Sentinel→Guardian (state, last run, logs)

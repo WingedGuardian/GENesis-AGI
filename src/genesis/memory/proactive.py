@@ -233,7 +233,9 @@ def _degraded_reasons(
     # Reranking runs on query TEXT + candidate content, not the vector, so a
     # missing embedding never explains a rerank that did not run — only a
     # rerank-specific reason replaces the generic one.
-    if rerank_requested and not engine_stats.get("rerank_executed") and not rerank_specific:
+    # Do not flag rerank_not_executed when there were no candidates (zero-hit
+    # recall returns early before reranking can execute).
+    if rerank_requested and not engine_stats.get("rerank_executed") and not rerank_specific and not (trace or {}).get("zero_hit"):
         reasons.append("rerank_not_executed")
     return reasons
 

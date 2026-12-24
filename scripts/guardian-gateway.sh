@@ -719,7 +719,9 @@ PYEOF
         mkdir -p "$STATE_DIR"
         SPOOL="$(mktemp "${STATE_DIR}/redeploy.XXXXXX.tar")"
         _TIMER_STOPPED=0
-        trap 'rm -f "$SPOOL" 2>/dev/null || true; [ "$_TIMER_STOPPED" = 1 ] && systemctl --user start genesis-guardian.timer 2>/dev/null; true' EXIT
+        # The restart is an if, not `[ ] && cmd`: under set -e a failing last
+        # command of an && list inside an EXIT trap replaces the exit status.
+        trap 'rm -f "$SPOOL" 2>/dev/null || true; if [ "$_TIMER_STOPPED" = 1 ]; then systemctl --user start genesis-guardian.timer 2>/dev/null || echo "redeploy: could not restart genesis-guardian.timer" >&2; fi' EXIT
         if ! cat > "$SPOOL"; then
             echo '{"ok": false, "action": "redeploy", "error": "failed to receive archive"}' >&2
             exit 1

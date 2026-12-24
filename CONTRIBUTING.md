@@ -264,7 +264,9 @@ Build only issues that invite you:
 
 - [`good first issue`](https://github.com/WingedGuardian/GENesis-AGI/labels/good%20first%20issue)
   and `first-timers-only` are scoped for new contributors. A `first-timers-only`
-  issue is reserved for someone making their first contribution here.
+  issue is reserved for someone making their first contribution here. If you
+  have contributed before, please leave those for newcomers; a PR you have
+  already opened on one is still reviewed on its merits, not closed for it.
 - [`help wanted`](https://github.com/WingedGuardian/GENesis-AGI/labels/help%20wanted)
   is open for community contribution.
 - `needs-genesis-instance` is open to contributors running Genesis: install it
