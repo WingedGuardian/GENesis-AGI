@@ -197,6 +197,8 @@ def check_sources(root: Path) -> list[str]:
 
 _IGNORE_FLAG = "--ignore-vuln"
 _ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: The anchor at the start of a YAML value, after its tag if it has one.
+_ANCHOR = re.compile(r"(?:!\S*\s+)?&([\w-]+)")
 _TRAILING_COMMENT = re.compile(r"[ \t]+#.*")
 #: Escapes and quoted text (kept), or a comment: ``#`` where a word would start.
 #: ``shlex`` is not left to do this, because it also cuts a word at an inner ``#``.
@@ -214,13 +216,15 @@ def _without_labels(ci_text: str) -> str:
     """The workflow without the names of itself, its jobs and its steps.
 
     They are labels the runner never executes. YAML decides where each one ends, so
-    a name written over several lines is removed whole. A name with an anchor or tag stays,
-    because a ``run:`` can reuse an anchored one.
+    a name written over several lines is removed whole. A name whose anchor is reused
+    stays, because a ``run:`` can be what reuses it.
     """
     try:
         root = yaml.compose(ci_text, Loader=yaml.SafeLoader)
+        events = list(yaml.parse(ci_text, Loader=yaml.SafeLoader))
     except yaml.YAMLError as exc:
         raise Refusal(f"cannot parse ci.yml: {exc}") from exc
+    reused = {event.anchor for event in events if isinstance(event, yaml.AliasEvent)}
     labels = _values(root, "name", "run-name")
     for jobs in _values(root, "jobs"):
         for job in _values(jobs):
@@ -231,7 +235,8 @@ def _without_labels(ci_text: str) -> str:
                         labels += _values(step, "name")
     spans = {(label.start_mark.index, label.end_mark.index) for label in labels}
     for start, end in sorted(spans, reverse=True):
-        if ci_text.startswith(("&", "!"), start):
+        anchor = _ANCHOR.match(ci_text, start)
+        if anchor and anchor[1] in reused:
             continue
         comment = _TRAILING_COMMENT.match(ci_text, end)
         ci_text = f"{ci_text[:start]}\n{ci_text[comment.end() if comment else end :]}"
@@ -278,6 +283,11 @@ def _shell_words(line: str) -> list[str]:
     return list(lexer)
 
 
+def _names_flag(text: str) -> bool:
+    """Whether ``text`` spells the flag once quotes, ``\\`` and ``$`` are dropped."""
+    return _IGNORE_FLAG in re.sub(r"[\"'\\$]", "", text)
+
+
 def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
     """The IDs passed as ``--ignore-vuln``, and a problem for each use not readable.
 
@@ -289,7 +299,7 @@ def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
     problems: list[str] = []
     lines, comments = _shell_lines(ci_text)
     for comment in comments:
-        if _IGNORE_FLAG in re.sub(r"[\"'\\]", "", comment):
+        if _names_flag(comment):
             problems.append(
                 f"cannot read {_IGNORE_FLAG} after a # in ci.yml: {comment!r}; put a "
                 "comment that names the flag on its own line"
@@ -299,11 +309,16 @@ def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
             words = _shell_words(line)
         except ValueError as exc:
             # Most of the file is not shell, so only a line that names the flag matters.
-            if _IGNORE_FLAG in line:
+            if _names_flag(line):
                 problems.append(f"cannot read the {_IGNORE_FLAG} line {line.strip()!r}: {exc}")
             continue
         for index, word in enumerate(words):
             if _IGNORE_FLAG not in word:
+                if _names_flag(word):
+                    problems.append(
+                        f"cannot read {_IGNORE_FLAG} in ci.yml from {word!r}; write "
+                        "the flag without quotes or $"
+                    )
                 continue
             if word == _IGNORE_FLAG:
                 value = words[index + 1] if index + 1 < len(words) else ""
