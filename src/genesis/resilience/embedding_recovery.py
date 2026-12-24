@@ -53,6 +53,8 @@ class EmbeddingRecoveryWorker:
         for i, item in enumerate(items):
             cancellations = task.cancelling()
             try:
+                if not await crud.ready_for_provider(self._db, id=item["id"], memory_id=item["memory_id"]):
+                    continue
                 # Embed
                 vector = await self._embedder.embed(item["content"])
 

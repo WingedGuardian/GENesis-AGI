@@ -3,14 +3,19 @@
 import argparse
 import hashlib
 import json
+import tomllib
 from pathlib import Path
 
 from genesis.eval.qualification.evidence import digest, load_json
 
+_PIN = tomllib.loads(Path(__file__).with_name("codex_qualification_pin.toml").read_text(encoding="utf-8"))
+REFERENCE_VERSION = f"codex-cli {_PIN['version']}"
+REFERENCE_BINARIES = _PIN["binaries"]
+
 APPROVAL_DECISIONS = ("accept", "decline", "interrupt", "stale", "disconnect", "steer")
 ASK_MODES = ("safe", "raw-ask", "adapted-ask")
 CLIENTS = ("cli", "app")
-SOURCE_PATHS = ("src", "scripts", "tests", ".claude/hooks", ".github", "pyproject.toml")
+SOURCE_PATHS = ("src", "scripts", "tests", ".claude/hooks", ".codex/config.toml", ".github", "pyproject.toml")
 ACCEPTED_STEER = "fixture-accepted-steer"
 REJECTED_STEER = "fixture-rejected-steer"
 ADAPTER_ALLOW_CASES = ("shell", "patch", "code_shell", "code_patch", "mcp", "mcp_direct", "advisory", "allow-reason", "patch-relative", "outer-timeout")
@@ -26,7 +31,10 @@ def required_cases():
              for decision in ("allow", "deny") for action in ("shell", "patch", "mcp", "code_shell", "code_patch") for client in CLIENTS}
     adapters = {f"tests/test_hooks/test_codex_validator_adapter_native.py::test_native_adapter_controls_sink[{case}-{instrument}-{client}]"
                 for instrument, cases in (("adapter", allow + deny), ("noop", deny)) for case in cases for client in CLIENTS}
-    return (hooks | adapters | {f"{prefix}test_native_approval[{decision}]" for decision in APPROVAL_DECISIONS}
+    commits = {f"tests/test_hooks/test_codex_commit_activation_native.py::test_project_commit[{case}-{client}]"
+               for case in ("disabled", "current", "missing", "stale", "approval", "dependency", "drift", "select")
+               for client in CLIENTS}
+    return (hooks | adapters | commits | {f"{prefix}test_native_approval[{decision}]" for decision in APPROVAL_DECISIONS}
             | {f"{prefix}test_canonical_ask_route[{mode}-{client}]" for mode in ASK_MODES for client in CLIENTS}
             | {f"{prefix}test_native_resume", f"{prefix}test_required_mcp_and_owned_cleanup[provenance-cleanup]",
                f"{prefix}test_required_mcp_and_owned_cleanup[required-failure]"})
@@ -44,6 +52,8 @@ def inventory(root, paths):
 def readback(manifest, report, artifacts, *, head, base):
     if manifest.get("schema") != "codex-compatibility/v1" or manifest.get("head") != head or manifest.get("base") != base:
         raise ValueError("stale qualification identity")
+    if manifest.get("binaries") != REFERENCE_BINARIES:
+        raise ValueError("native binary pin mismatch")
     if report.get("manifest_digest") != digest(manifest):
         raise ValueError("report does not bind the expected source/native manifest")
     cases = manifest["cases"]
@@ -79,7 +89,7 @@ def readback(manifest, report, artifacts, *, head, base):
                 check_native_receipt(nodeid, root, evidence)
             except (KeyError, TypeError, StopIteration) as exc:
                 raise ValueError("missing native witness") from exc
-        elif (evidence.get("versions") != {"cli": "codex-cli 0.173.0", "app": "codex-cli 0.173.0"}
+        elif (evidence.get("versions") != dict.fromkeys(CLIENTS, REFERENCE_VERSION)
               or len(evidence.get("requests", [])) != 2 or not completed_route(evidence.get("events", []), evidence.get("client"))):
             raise ValueError("missing inherited native transport witnesses")
         else:
@@ -93,6 +103,20 @@ def readback(manifest, report, artifacts, *, head, base):
 
 def check_inherited_receipt(nodeid, root, evidence):
     params = nodeid.rsplit("[", 1)[1][:-1]
+    if "::test_project_commit[" in nodeid:
+        case, _ = params.rsplit("-", 1)
+        refs = root / "repo/.git/refs/heads"
+        before, after = evidence.get("before"), evidence.get("after")
+        allowed = case in {"disabled", "current"}
+        markers = list((root / "home/.genesis/review_markers").glob("*.json"))
+        if (evidence.get("case") != case or not before or not after
+                or (before != after) != allowed or evidence.get("primary") != before
+                or (refs / "selected").read_text().strip() != after
+                or (refs / "launcher").read_text().strip() != before
+                or (refs / "feature/reflection").read_text().strip() != before
+                or bool(markers) != (case in {"stale", "approval", "drift", "dependency", "select"})):
+            raise ValueError("native commit effect contradicts its case")
+        return
     if "test_codex_native.py::" in nodeid:
         decision, action, _ = params.split("-")
         if evidence.get("decision") != decision or evidence.get("action") != action:

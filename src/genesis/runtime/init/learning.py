@@ -706,6 +706,11 @@ async def init(rt: GenesisRuntime) -> None:
             misfire_grace_time=300,
         )
 
+        # Peer collection: answer what another Genesis queued for this install.
+        from genesis.peers import collector as peer_collector
+
+        peer_collector.register(rt._learning_scheduler, rt)
+
         # Contributor Work-Log poster — the resolution watcher for held public
         # GitHub-issue drafts. Drains pending_issue_posts: approved + live → post
         # via `gh issue create`; approved + propose_only → dry-run terminal;

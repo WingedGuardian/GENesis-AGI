@@ -923,13 +923,13 @@ async def test_signal_callbacks_preserve_retirement_and_restore_handlers(
     ("codex-cli 0.163.0", True, True),
     ("codex-cli 0.164.0", True, True),
     ("codex-cli 0.165.0", True, True),
-    ("codex-cli 0.166.0", True, True),
-    ("codex-cli 0.173.0", True, False),
-    ("codex-cli 0.173.0\n", True, False),
+    ("codex-cli 0.173.0", True, True),
+    ("codex-cli 0.177.4", True, False),
+    ("codex-cli 0.177.4\n", True, False),
     ("codex-cli 1.0.0", True, True),
-    ("codex-cli 0.173.0-alpha.1", True, True),
-    ("codex-cli 0.173.0+build.1", True, True),
-    ("codex-cli 0.173.0-alpha.1+build.1", True, True),
+    ("codex-cli 0.177.4-alpha.1", True, True),
+    ("codex-cli 0.177.4+build.1", True, True),
+    ("codex-cli 0.177.4-alpha.1+build.1", True, True),
     ("codex-cli 0.165", False, False),
     ("codex-cli 0.165.0\nextra output", False, False),
     ("other-cli 0.165.0", False, False),
@@ -954,7 +954,7 @@ def test_binary_preflight_warns_on_unqualified_versions(launcher, monkeypatch, c
     assert not captured.out
     if warning:
         assert reported.strip() in captured.err
-        assert "codex-cli 0.173.0" in captured.err
+        assert "codex-cli 0.177.4" in captured.err
         assert "unqualified" in captured.err
     else:
         assert not captured.err

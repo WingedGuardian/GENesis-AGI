@@ -65,6 +65,18 @@ TimeoutStartSec=20
 # LATENCY catches a stalled main thread, which SLOWLOG cannot see. The default
 # 128 entries held about 2.5 h, nearly all hourly projection batches (MEASURED
 # 2026-10-20: about 47 entries an hour), so 4096 keeps about three days.
+#
+# THREAD_COUNT and OMP_THREAD_COUNT are load-time module arguments (FalkorDB
+# docs, configuration: neither can be changed with GRAPH.CONFIG SET). Both
+# default to the host's logical cores, and every pool thread counts against the
+# user's task budget: on a 22-core host the defaults gave this one process 180
+# threads, more than a whole Claude Code session. THREAD_COUNT is the number of
+# queries run at once; this graph's load is the hourly projection's batches and
+# occasional recall lookups (MEASURED: 11,421 queries in 6.2 days, about one
+# every 46 s), so 4 is ample. OMP_THREAD_COUNT is the cores one query may use;
+# the projection spends about 15 s of CPU in a 200 s run, so it is not CPU-bound.
+# The engine's own SLOWLOG (below) times each query including its wait for a
+# worker thread, which is where too few threads would show.
 # `+` runs this one command outside the sandbox below: ReadWritePaths names
 # the data dir itself, a missing ReadWritePaths entry fails namespace setup,
 # and under ProtectHome=read-only a sandboxed mkdir could not create it.
@@ -92,7 +104,7 @@ ExecStart="__REDIS_SERVER__" \
     --unixsocket "%h/.genesis/falkordb/falkordb.sock" \
     --unixsocketperm 700 \
     --dir "%h/.genesis/falkordb" \
-    --loadmodule "__FALKORDB_MODULE__" \
+    --loadmodule "__FALKORDB_MODULE__" THREAD_COUNT 4 OMP_THREAD_COUNT 2 \
     --save "" \
     --appendonly no \
     --maxmemory 512mb \

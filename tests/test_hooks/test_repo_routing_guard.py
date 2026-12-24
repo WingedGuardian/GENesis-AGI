@@ -139,6 +139,29 @@ def test_content_marker_new_file_blocks(agi_repo, topology):
     assert r.returncode == 2
 
 
+def test_content_marker_added_from_a_subdirectory_blocks(agi_repo, topology):
+    """git reports staged and untracked paths from the repository root, so the
+    content is read from the root: joining them onto a subdirectory named no
+    file and the marker check was silently skipped (#5858)."""
+    _write(agi_repo, "src/genesis/hardware/driver.py", "# ESP32 pin config\n")
+    cmd = f"cd {agi_repo}/src/genesis && git add hardware/driver.py"
+    r = _run(cmd, agi_repo, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
+def test_content_marker_committed_from_a_subdirectory_with_diff_relative_blocks(agi_repo, topology):
+    """`diff.relative=true` makes `git diff` print subdirectory-relative paths
+    (measured, git 2.43); the hook asks for root-relative ones (`--no-relative`)
+    so the content is still read from the root (#5858)."""
+    _write(agi_repo, "src/genesis/hardware/driver.py", "# ESP32 pin config\n")
+    subprocess.run(["git", "-C", str(agi_repo), "config", "diff.relative", "true"], check=True)
+    subprocess.run(
+        ["git", "-C", str(agi_repo), "add", "src/genesis/hardware/driver.py"], check=True
+    )
+    r = _run(f"cd {agi_repo}/src/genesis && git commit -m x", agi_repo, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
 def test_worktree_dash_C_blocks(agi_repo, topology, tmp_path):
     # Run the guard from an unrelated cwd; target the repo via `git -C`.
     _write(agi_repo, "omi/connector.py")
@@ -146,6 +169,46 @@ def test_worktree_dash_C_blocks(agi_repo, topology, tmp_path):
     elsewhere.mkdir()
     r = _run(f"git -C {agi_repo} add omi/connector.py", elsewhere, topology)
     assert r.returncode == 2
+
+
+def test_a_relative_second_dash_C_joins_the_first(agi_repo, topology, tmp_path):
+    """git joins a relative `-C` onto the previous one, so `git -C <parent> -C agi`
+    runs in <parent>/agi; reading it against the shell cwd named a directory
+    that does not exist and the guard failed open (#5850)."""
+    _write(agi_repo, "firmware/boot.py")
+    elsewhere = tmp_path / "elsewhere3"
+    elsewhere.mkdir()
+    cmd = f"git -C {agi_repo.parent} -C {agi_repo.name} add firmware/boot.py"
+    r = _run(cmd, elsewhere, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_a_dash_C_dotdot_climbs_from_where_a_symlink_points(agi_repo, topology, tmp_path, split):
+    """git chdir()s into each -C, so `..` after a symlink climbs from the link's
+    target: with link -> agi/sub, `git -C link -C ..` (or `-C link/..`) runs in
+    agi. A lexical normpath climbed to the link's own parent, a directory with no
+    origin, and the wrong-repo add went unchecked (#5853 round 1)."""
+    _write(agi_repo, "firmware/boot.py")
+    (agi_repo / "sub").mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "link").symlink_to(agi_repo / "sub")
+    link = work / "link"
+    dash_c = f"-C {link} -C .." if split else f"-C {link}/.."
+    r = _run(f"git {dash_c} add firmware/boot.py", tmp_path, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
+def test_a_relative_dash_C_with_no_known_base_stays_unscoped():
+    """`cd $W && git -C rel add x`: the relative -C has no base to join, so the
+    invocation is unscoped (None), not a crash that fails the whole command open."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_rrg", _guard_script())
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._parse_git_invocations("cd $W && git -C rel add x") == [("add", ["x"], None)]
 
 
 def test_cd_prefix_blocks(agi_repo, topology, tmp_path):

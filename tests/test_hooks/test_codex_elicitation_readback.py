@@ -18,7 +18,7 @@ from scripts.ci.codex_elicitation_readback import (
     check_case,
     readback,
 )
-from scripts.ci.codex_qualification_readback import inventory
+from scripts.ci.codex_qualification_readback import REFERENCE_BINARIES, inventory
 
 
 def test_contained_reader_entry_works_with_the_images_python_path(tmp_path):
@@ -320,9 +320,22 @@ def population(root):
         golden(root / case, case)
         cases[f"{PREFIX}[{case}]"] = {"phases": [[phase, "passed"] for phase in ("setup", "call", "teardown")],
                                     "receipt": f"{case}/elicitation-evidence.json"}
-    manifest = {"schema": "codex-elicitation/v1", "head": "head", "base": "base", "run_id": "123", "attempt": "1", "cases": list(cases)}
+    manifest = {"schema": "codex-elicitation/v1", "head": "head", "base": "base", "run_id": "123",
+                "attempt": "1", "cases": list(cases), "binaries": dict(REFERENCE_BINARIES)}
     report = {"cases": cases, "exitstatus": 0, "artifacts": inventory(root, (".",)), "manifest_digest": digest(manifest)}
     return manifest, report
+
+
+@pytest.mark.parametrize("binary", [None, "codex", "codex-code-mode-host"])
+def test_wrong_native_binary_manifest_is_rejected(tmp_path, binary):
+    manifest, report = population(tmp_path)
+    if binary is None:
+        manifest.pop("binaries", None)
+    else:
+        manifest.setdefault("binaries", {})[binary] = "0" * 64
+    report["manifest_digest"] = digest(manifest)
+    with pytest.raises(ValueError, match="native binary pin"):
+        readback(manifest, report, tmp_path, head="head", base="base", run_id="123", attempt="1")
 
 
 @pytest.mark.parametrize("damage", ["early_removed", "late_sink_and_log", "late_log", "early_pending", "erased_duplicate_baseline"])

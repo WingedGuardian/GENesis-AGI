@@ -102,6 +102,16 @@ def _check_demotion(row: dict) -> bool:
     return row["failure_count"] >= row["success_count"] + 3 and total_hits >= 3
 
 
+# Every column the pass below and the tier helpers read. Never the embedding:
+# this pass reads every active row each hour, and on a slow disk the full rows
+# held the server's database connection for up to two minutes.
+_PROMOTION_COLUMNS = (
+    "id", "task_type", "success_count", "failure_count", "failure_modes",
+    "confidence", "draft", "invocation_count", "activation_tier", "tool_trigger",
+    "promotion_history", "lesson",
+)
+
+
 async def promote_and_demote(db: aiosqlite.Connection) -> dict:
     """Evaluate all active procedures for tier promotion/demotion.
 
@@ -110,7 +120,9 @@ async def promote_and_demote(db: aiosqlite.Connection) -> dict:
     # Earned rows and lessons are listed apart, so lessons (all at the same
     # authored confidence) never push earned rows out of the earned window.
     # Every lesson is checked for quarantine; none is ever promoted.
-    rows = await procedural.list_active(db, lessons=False, limit=None) + await procedural.list_lessons(db)
+    rows = await procedural.list_active(
+        db, lessons=False, limit=None, columns=_PROMOTION_COLUMNS,
+    ) + await procedural.list_lessons(db, columns=_PROMOTION_COLUMNS)
     promotions = 0
     demotions = 0
     quarantined = 0

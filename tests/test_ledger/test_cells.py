@@ -18,6 +18,7 @@ import pytest
 
 from genesis.calibration.metrics import compute_ece
 from genesis.db.crud import calibration_cells as cc_crud
+from genesis.db.crud import tool_call_outcomes as tco_crud
 from genesis.ledger.cells import (
     CellReport,
     compute_cell_stats,
@@ -75,11 +76,11 @@ async def _graded(
     await db.commit()
 
 
-async def _tool_row(db, *, tool: str, success: int, days_ago: int = 10):
+async def _tool_row(db, *, tool: str, success: int, days_ago: int = 10, legacy: bool = False):
     await db.execute(
-        "INSERT INTO tool_call_outcomes (session_id, tool_name, success, timestamp)"
-        " VALUES ('s', ?, ?, ?)",
-        (tool, success, _ago(days_ago)),
+        "INSERT INTO tool_call_outcomes (session_id, tool_name, success, timestamp, tool_use_id)"
+        " VALUES ('s', ?, ?, ?, ?)",
+        (tool, success, _ago(days_ago), None if legacy else f"call-{next(_SEQ)}"),
     )
     await db.commit()
 
@@ -284,6 +285,41 @@ async def test_shrinkage_toward_parent_toward_global(db):
 
 
 # ── tool lane (strict §4.4) ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("legacy", "keyed", "days_ago", "windows"),
+    [
+        (0, 0, 0, set()),
+        (30, 0, 0, set()),
+        (2, 1, 0, set()),
+        (2, 28, 0, set()),  # legacy successes cannot lift the tool over the minimum
+        (0, 30, 30, {30, 90, 0}),
+        (2, 30, 31, {90, 0}),
+        (2, 30, 90, {90, 0}),
+        (2, 30, 91, {0}),
+    ],
+)
+async def test_tool_calibration_excludes_legacy_successes(db, legacy, keyed, days_ago, windows):
+    for _ in range(legacy):
+        await _tool_row(db, tool="Edit", success=1, legacy=True)
+    for _ in range(keyed):
+        await _tool_row(db, tool="Edit", success=0, days_ago=days_ago)
+
+    # The default reader still exposes the full history, including unkeyed rows.
+    raw = await tco_crud.aggregate_success_rates(db)
+    total = legacy + keyed
+    assert [(r["n"], r["base_rate"]) for r in raw] == ([(total, legacy / total)] if total else [])
+
+    await recompute_calibration_cells(db, now=NOW)
+    cells = await _cells(db, domain="tool")
+    assert {c["window_days"] for c in cells} == windows
+    for cell in cells:
+        assert cell["n"] == cell["n_mechanical"] == keyed
+        assert cell["base_rate"] == 0.0
+
+    observed = await tco_crud.aggregate_success_rates(db, keyed_only=True)
+    assert [(r["n"], r["base_rate"]) for r in observed] == ([(keyed, 0.0)] if keyed else [])
 
 
 async def test_tool_lane_strict_base_rate_only(db):

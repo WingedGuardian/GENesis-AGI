@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from genesis.board import config as board_config
+from genesis.issue_invitations import invitation_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -321,9 +322,8 @@ async def log_refusal(db, now: str | None, reason: str, detail: dict) -> None:
 def _scan_refusal(scan) -> dict:
     """Line + scanner only — never the matched text or the scanner's message.
 
-    A refusal caused by the scanner's own state (a fingerprint file that is
-    missing or unreadable) names that state, since no rewrite of the draft can
-    clear it; those details are fixed sentinels, never scanned content.
+    A broken fingerprint file or a failed secret scan needs operator action,
+    not a rewrite of the draft. Never echo the finding detail as a diagnosis.
     """
     from genesis.contribution.findings import Severity
 
@@ -347,7 +347,28 @@ def _scan_refusal(scan) -> dict:
             "repair or regenerate the release fingerprint file, then retry"
         )
         refusal["environment"] = environment
+    elif any(_secret_scan_failed(f) for f in blocking):
+        # A failed line does not invalidate confirmed matches on other lines.
+        matched = sorted(
+            {f.line for f in blocking if f.line is not None and not _secret_scan_failed(f)}
+        )
+        recovery = "check that detect-secrets is installed and working"
+        if matched:
+            label = "line" if len(matched) == 1 else "lines"
+            recovery += f", rewrite {label} {', '.join(map(str, matched))}"
+        refusal["reason"] = (
+            f"privacy scan incomplete: detect-secrets failed; {recovery}, then retry"
+        )
     return refusal
+
+
+def _secret_scan_failed(finding) -> bool:
+    # A positive match stores the line in detail, even a literal sentinel.
+    return (
+        finding.scanner == "detect-secrets"
+        and finding.detail in {"missing_binary", "scan_error", "nonzero_exit"}
+        and not finding.message.startswith("Potential secret (")
+    )
 
 
 #: Findings whose ``detail`` describes the scanner's own state, not the draft.
@@ -414,6 +435,11 @@ async def propose(
             "status": "error",
             "reason": "the draft contains a board marker (<!-- genesis-board:... -->); remove it",
         }
+    # An invitation only beside kind:defect/docs; never design-decided (owner rulings
+    # 2026-12-12/13). Refused at propose, so an approved hold never strands on it.
+    refusal = invitation_refusal(label_list)
+    if refusal:
+        return {"status": "error", "reason": refusal}
 
     resolved, error = await _resolve_source(db, source)
     if error:

@@ -1643,8 +1643,8 @@ class TestSubcommandBypass:
     # Ephemeral: prints and exits. These bypass.
     EPHEMERAL = [
         "auth", "auto-mode", "doctor", "import", "install", "kill", "logs",
-        "mcp", "plugin", "plugins", "project", "respawn", "rm", "setup-token",
-        "stop", "update", "upgrade",
+        "mcp", "plugin", "plugins", "project", "purge", "respawn", "rm",
+        "setup-token", "stop", "update", "upgrade",
     ]
     # Long-lived: a daemon, the interactive agent view, and a minutes-long
     # cloud review. These KEEP the slot, as a recorded decision.

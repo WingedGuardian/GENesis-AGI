@@ -73,6 +73,24 @@ class RunnerEnvironmentUnsupported(ValueError):
 
 
 def runner_environment() -> dict[str, str]:
+    """The runner environment alone, for consumers that select no slice."""
+    return _runner_service()[0]
+
+
+def runner_configuration() -> tuple[dict[str, str], str]:
+    """The runner environment and Slice= from one Service read (#5497).
+
+    A policy decision takes its switches and its inherited slice from the
+    same read, so a daemon-reload between reads cannot mix generations.
+    """
+    environment, service = _runner_service()
+    result = typed_property(service, "Slice", "s")
+    if result == "-.slice" or re.fullmatch(r"[A-Za-z0-9_.\\-]+\.slice", result) is None:
+        raise ValueError("runner slice unavailable")
+    return environment, result
+
+
+def _runner_service() -> tuple[dict[str, str], dict]:
     """What the user manager gives the installed runner unit, whoever asks (#5497).
 
     The manager environment overlaid by the unit's merged Environment= (unit
@@ -118,7 +136,7 @@ def runner_environment() -> dict[str, str]:
             environment.pop(name, None)
     if not environment.get("PATH"):
         raise ValueError("runner unit environment has no PATH")
-    return environment
+    return environment, service
 
 
 def bus_call(path: str, interface: str, method: str, *args: str, timeout: float = 30) -> dict:

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci.codex_qualification_readback import REFERENCE_VERSION
 from tests.conftest import private_module
 from tests.test_hooks.native_codex import (
     configure,
@@ -48,7 +49,7 @@ def test_native_adapter_controls_sink(tmp_path, monkeypatch, native_binaries, cl
     monkeypatch.syspath_prepend(str(ROOT / "scripts/hooks"))
     definition = private_module("native_adapter_definition", ROOT / "scripts/hooks/codex_validator_adapter.py")
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.173.0"}
+    assert set(versions.values()) == {REFERENCE_VERSION}
     binary, app = binaries[client], binaries["app"]
     version = versions[client]
     runtime = source_copy(tmp_path)

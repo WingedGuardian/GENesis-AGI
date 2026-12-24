@@ -94,18 +94,27 @@ async def _judge_from_marker(
         triggered = score >= STRUGGLE_THRESHOLD or candidates
         stored = 0
         if triggered:
-            cap_left = await ej._lesson_cap_left(db, cc_session_id, max_procedures_per_session)
+            # Reserve atomically (#4965): the marker compare-and-set below only
+            # settles after the builder stores, so a concurrent worker judging
+            # the same part from the same marker used to pass its own count and
+            # store a second lesson over a cap of one. Held only for this call.
+            reservation_token, cap_left = await ej._reserve_lesson_cap(
+                db, cc_session_id, max_procedures_per_session,
+            )
             if cap_left == 0:
                 return "held:cap"
-            ids = await asyncio.wait_for(
-                judge_multi_procedure(
-                    db, part.new, haystack, score, router,
-                    source_session_id=cc_session_id, max_new=cap_left,
-                    context_text=format_spine_for_judge(part.context),
-                    origin_class=origin,
-                ),
-                timeout=JUDGE_TIMEOUT_SECS,
-            )
+            try:
+                ids = await asyncio.wait_for(
+                    judge_multi_procedure(
+                        db, part.new, haystack, score, router,
+                        source_session_id=cc_session_id, max_new=cap_left,
+                        context_text=format_spine_for_judge(part.context),
+                        origin_class=origin,
+                    ),
+                    timeout=JUDGE_TIMEOUT_SECS,
+                )
+            finally:
+                await ej._release_lesson_cap(db, reservation_token)
             builds += 1
             stored = len(ids)
             if stored:

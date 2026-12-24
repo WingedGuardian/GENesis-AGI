@@ -110,7 +110,13 @@ fi
 # and its interpreter/site-packages come from the SAME tree. A worktree rarely
 # has its own .venv (worktrees never pip-install), so fall back to the other
 # known roots rather than fail.
-SCRIPT_NAME="${1:?Usage: genesis-hook <script_name.py|script_name.sh> [args...]}"
+PILOT_PROBE=0
+if [[ $# == 1 && "$1" == "--check-code-intel-pilot" ]]; then
+    PILOT_PROBE=1
+    SCRIPT_NAME="hooks/code_intel_pilot.py"
+else
+    SCRIPT_NAME="${1:?Usage: genesis-hook <script_name.py|script_name.sh> [args...]}"
+fi
 SCRIPT_PATH="$HOOK_ROOT/scripts/$SCRIPT_NAME"
 
 # Choose the interpreter by the script's language. Every hook wired today is
@@ -176,6 +182,13 @@ fi
 if [[ ! -f "$SCRIPT_PATH" ]]; then
     echo "ERROR: Hook script not found: $SCRIPT_PATH" >&2
     _cannot_run
+fi
+
+# The legacy reminder only needs structural availability. Share the normal
+# resolver without starting Python or validating imports on every search.
+if [[ "$PILOT_PROBE" == 1 ]]; then
+    [[ -f "$PYTHON" && -r "$SCRIPT_PATH" ]]
+    exit "$?"
 fi
 
 shift
