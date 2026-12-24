@@ -624,7 +624,7 @@ call_sites:
     - groq-free
     - gemini-free
     - openrouter-free
-    retry_profile: background
+    retry_profile: session_observer
   # V4 placeholder: entity extraction / metadata tagging for the knowledge graph.
   # No live consumers today; chain is prep for future memory-consolidation pipeline.
   22_tagging:
@@ -1241,6 +1241,29 @@ retry:
     base_delay_ms: 300
     max_delay_ms: 5000
     max_total_s: 100
+  # The session observer runs inside a 240s run budget
+  # (memory/session_observer.py MAX_PROCESSING_TIME_S) and wraps each
+  # route_call in what is left of it. The router records a provider's
+  # breaker failure only AFTER _try_with_retry returns, so a call the
+  # run budget cuts off mid-retry records nothing and the chain never
+  # advances: the next run starts at the same slow provider again.
+  # `background` allows five attempts, so a provider failing slowly
+  # without timing out (a 503 at ~60s) spends the whole run retrying
+  # itself before the walk can reach a fallback. This profile buys
+  # fallback instead of retry, like desk_interactive: one attempt per
+  # provider, with the 30s per-attempt timeout the observer passes
+  # (_PER_ATTEMPT_TIMEOUT_SECONDS in session_observer.py), so the
+  # 5-provider chain is 5 x 30s = 150s of attempts inside the 240s run,
+  # leaving headroom for rate-gate waits. max_total_s is the router's
+  # between-attempts gate; a provider admitted just inside it still
+  # finishes its 30s attempt (150 + 30 < 240), so route_call returns —
+  # recording every attempted provider's failure — instead of the run
+  # budget cancelling it mid-call.
+  session_observer:
+    max_retries: 0
+    base_delay_ms: 300
+    max_delay_ms: 5000
+    max_total_s: 150
   background:
     max_retries: 4
     base_delay_ms: 1000

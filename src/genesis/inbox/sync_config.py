@@ -116,8 +116,9 @@ def apply_secret_overrides() -> None:
 def load_sync_settings() -> tuple[str, Path]:
     """Return ``(sync_remote, watch_path)`` from the inbox config and overlay.
 
-    Strict: a malformed overlay raises rather than reading as "off", because
-    the remote usually lives only in the overlay.
+    Strict: a malformed base or overlay raises rather than reading as "off"
+    or as the fallback watch_path, because the remote usually lives only in
+    the overlay and the base carries ``watch_path``.
     """
     from genesis.inbox.config import load_inbox_config
 

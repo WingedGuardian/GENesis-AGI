@@ -114,7 +114,11 @@ _CACHE_TARGETS: list[CacheTarget] = [
 
 def _log(msg: str) -> None:
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
-    line = f"{ts} {msg}"
+    # Raw-byte filenames arrive via os.fsdecode as lone surrogates, which
+    # neither a strict UTF-8 stdout nor the log file can encode. Escape them
+    # losslessly (backslashreplace) so a single odd name can never crash the
+    # logging path mid-reclaim; the escape is greppable and reversible (#4239).
+    line = f"{ts} {msg}".encode("utf-8", errors="backslashreplace").decode("utf-8")
     print(line, flush=True)
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)

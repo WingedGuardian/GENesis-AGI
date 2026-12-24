@@ -1,7 +1,8 @@
 <!-- SUPERSEDED: 2026-03-07 -->
 > **Note (2026-03-07):** The three-engine model described in this document (AZ as brain +
 > Claude SDK as power tool + OpenCode as backup) has been superseded by the dual-runtime
-> architecture in `docs/plans/2026-03-07-agentic-runtime-design.md`. Claude Code (Max
+> architecture (originally specified in `2026-03-07-agentic-runtime-design.md`, removed
+> in #499; see `docs/architecture/CURRENT.md` and `docs/architecture/genesis-agent-zero-integration.md`). Claude Code (Max
 > subscription) is now the primary intelligence layer; Agent Zero serves as infrastructure
 > (dashboard, relay, health monitoring). This document is retained as decision history.
 

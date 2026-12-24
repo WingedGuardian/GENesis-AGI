@@ -228,7 +228,7 @@ Three IDs whose descriptors collided were renamed to lead with the domain:
 - `23_fresh_eyes_review` → `23_outreach_review` (outreach pre-send check, FREE).
 - `email_triage` → `outreach_email_triage` (disambiguates the triage namespace).
 
-Migration `0015_rename_confusable_call_sites` renames existing rows in `call_site_last_run` and `deferred_work_queue` at server start. `cost_events.metadata` historical entries are intentionally untouched (audit log fidelity). The old IDs survive only as `Renamed from …` annotations in `_call_site_meta.py`. Historical planning docs under `docs/plans/2026-03-*` reference the old names by design (snapshots in time).
+Migration `0015_rename_confusable_call_sites` renames existing rows in `call_site_last_run` and `deferred_work_queue` at server start. `cost_events.metadata` historical entries are intentionally untouched (audit log fidelity). The old IDs survive only as `Renamed from …` annotations in `_call_site_meta.py`. Historical planning docs formerly under `docs/plans/2026-03-*` (removed in #499) referenced the old names by design (snapshots in time).
 
 ### 2026-08-31 — Probe healing no longer erases a permanent outage
 

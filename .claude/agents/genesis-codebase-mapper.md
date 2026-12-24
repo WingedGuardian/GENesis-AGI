@@ -9,6 +9,11 @@ You are a codebase mapping agent. Your job is to produce a comprehensive, accura
 ## Mapping Workflow
 
 ### Phase 1: Project Skeleton
+If available, start with `ToolSearch select:mcp__ripwire__explore` and
+call it with the mapping task and target checkout. For cross-module edges,
+use `mcp__codebase-memory-mcp__trace_path` only as a snapshot lead.
+Verify the current tree and continue locally on any mismatch or delay.
+
 1. List top-level directory structure, then key subdirectories
 2. Read config files: pyproject.toml, package.json, Makefile, docker-compose.yml — whatever exists
 3. Read CLAUDE.md, README.md, ARCHITECTURE.md if present

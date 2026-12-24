@@ -218,6 +218,59 @@ which is not a pass. On a `bug` issue filed before the epoch it also lists missi
 those do not change the exit code, because only the premise answers decide the
 label.
 
+**Check the fit too, before proposing the label or applying it.** A passing
+`premise_gate.py check` says the form is complete, not that Devin can build the
+work. Devin works from the public repo in its own VM. It has no install, so only
+CI's checks count before merge. Make these five checks before you propose
+`devin-ready` to the owner and again before you apply it, including on an
+issue someone else drafted. When you propose it, give one line of evidence for
+each check. Work that fails any check is not proposed for Devin: fix what can
+be fixed (put the contract in the issue, split out an install step) and check
+again, or leave the work with a session on an install and tell the owner which
+check failed. A kick-back of a Devin-built PR (closing-session, "Devin-built
+PRs") applies no label and follows that section instead.
+1. **The contract is public.** The governing contract is an approved spec
+   file, read with every amendment (for each item, the newest one), and for a
+   rework the PR's `## Rework spec` comment as well, since it records the later
+   decisions. With neither, it is the issue's own nine premise answers.
+   Finding none of these fails. A spec file is normally private, which
+   is fine: the issue must carry its whole contract (decisions, ruled-out
+   paths, acceptance), scrubbed for privacy. If that contract cannot be stated
+   publicly, the work fails here.
+2. **Acceptance runs in CI.** Read the contract's acceptance, the checks a
+   reviewer runs before merge, and search `.github/workflows/` for what each
+   one needs. A pre-merge check that needs something CI lacks fails here: a
+   real network share or other outside service, or a running install. Examples
+   are a test that kills a process or collides on a lock against a real network
+   share, and a replay through a live install. Do not fail the work over its
+   `Definition of Verified`, which runs after merge. Write those steps in the
+   issue as the `E2E:` line Devin must copy into its PR body, because the
+   validator reads only the PR body's line (validating-merges, "Devin's
+   install-scoped PRs").
+3. **No builder already holds it.** Look for an open or merged PR naming the
+   work (`Replaces: #N`, or the issue number), `## Rework acknowledgement`
+   comments on an old PR, `devin-ready` already on the issue, an open `devin/`
+   branch, and a session record, plan or worktree on each install you can
+   reach. If a builder holds it, ask on the old PR (on a Devin-built PR, put
+   `(aside)` on the first line: closing-session, "Devin-built PRs") or message
+   that session (`.claude/docs/concurrent-sessions.md`). Report what you
+   searched: "not found in <places>", never "nobody is building this".
+4. **Off the hook surface.** Run `is_hook_surface_path` from
+   `scripts/review_budget.py` on every file the change will touch. Any match
+   fails. An issue that names no files names them first (in answer 6 or 9): a
+   check over zero paths is not a pass.
+5. **No step only the owner may start.** A production data migration, a
+   cutover, or activation on a live install stays on the install. The code can
+   still go to Devin when that step is split out and named as an install-side
+   follow-up after merge.
+
+Draft the issue from the contract. A question an approved spec, or an
+amendment carrying the owner's words, already answers is not the owner's to
+answer again. (Origin 2026-12-20: Devin was proposed for the last slices of a
+rework. Its acceptance needed a real file-share server that CI lacks, a builder
+with six merged slices already held it, and all five questions drafted for the
+owner were answered in its approved private spec.)
+
 ## Why it exists
 
 Review rounds accumulate for two reasons that the round COUNT cannot tell apart.

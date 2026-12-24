@@ -498,6 +498,29 @@ def test_a_type_check_failure_is_reported_as_unchecked_not_as_missing(linear_rep
     assert "names a missing object, not a commit" in reason, reason
 
 
+@pytest.mark.parametrize("step", ["rev-parse", "cat-file"])
+def test_strict_resolve_treats_a_failed_git_exit_as_unchecked(linear_repo, monkeypatch, step):
+    """A non-zero exit (128 on a corrupt object, for one) is a check that did not
+    complete: strict callers get CommitUnchecked, never a definitive None. Non-strict
+    callers are unchanged, and an empty successful lookup stays "missing"."""
+    dh = importlib.import_module("genesis.observability.snapshots.deploy_health")
+    repo, _first, _middle, tip = linear_repo
+    real_run_git = dh._run_git
+
+    def fake(r, *args, **k):
+        if args[:1] == (step,):
+            return 128, "", "error: object file is empty"
+        return real_run_git(r, *args, **k)
+
+    monkeypatch.setattr(dh, "_run_git", fake)
+    with pytest.raises(dh.CommitUnchecked, match="exited 128"):
+        dh.resolve_commit(repo, tip[:8], strict=True)
+    assert dh.resolve_commit(repo, tip[:8])[0] is None
+    monkeypatch.setattr(dh, "_run_git", real_run_git)
+    resolved, reason = dh.resolve_commit(repo, "0" * 40, strict=True)
+    assert resolved is None and "no object in this clone" in reason
+
+
 def test_a_non_sha_from_disambiguate_is_refused(linear_repo, monkeypatch):
     """Guard on the value git hands back, not just on what we sent it.
 

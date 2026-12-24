@@ -38,6 +38,10 @@ PACKAGE_DIGESTS = {
         "codex": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8",
         "codex-code-mode-host": "657f4e902726e05867c937b583049d5997e057f8cd0ab40450633c9c9ef8d630",
     },
+    "codex-cli 0.177.4": {
+        "codex": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+        "codex-code-mode-host": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+    },
     "codex-cli 0.173.0": {
         "codex": "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63",
         "codex-code-mode-host": "ce6427e9edfadc3bf1fbc0c60b4724eff534e4dabd1193185897c87ce5838da8",

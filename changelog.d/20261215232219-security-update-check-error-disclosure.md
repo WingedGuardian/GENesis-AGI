@@ -1,0 +1,1 @@
+- Hardened the dashboard update check so a failure to choose the update remote no longer returns local exception details to the browser; the client now sees a fixed error while the full diagnostic stays in the server log. (#3404)

@@ -448,6 +448,26 @@ def test_a_present_peers_value_that_is_not_a_mapping_is_named_not_read_as_none(
     assert "no peers configured" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("root_text", ["[]\n", "0\n", "just text\n"])
+def test_a_base_file_whose_root_is_not_a_mapping_is_named_not_read_as_none(
+    peer, monkeypatch, capsys, root_text
+):
+    """The base file's root is checked as strictly as the `peers` key: only an
+    empty file means no settings."""
+    (peer["cfg"] / "peers.local.yaml").unlink(missing_ok=True)
+    root = peer["tmp"] / "fake-repo"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "peers.yaml").write_text(root_text)
+    monkeypatch.setattr(S, "repo_root", lambda: root)
+    with pytest.raises(S.PeerError, match="must be a mapping"):
+        S.load_peers()
+    assert cli("peers") == 2
+    assert "write `peers: {}` for none" in capsys.readouterr().err
+
+    (root / "config" / "peers.yaml").write_text("")
+    assert S.load_peers() == {}
+
+
 def _shim(peer, monkeypatch, code: str) -> None:
     shim = peer["tmp"] / "shim"
     shim.mkdir(exist_ok=True)

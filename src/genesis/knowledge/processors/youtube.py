@@ -106,6 +106,26 @@ _CERT_ERROR = re.compile(
 )
 
 
+# A leading URL scheme: "scheme://". Matched at the START of the source only.
+_LEADING_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def with_https_scheme(url: str) -> str:
+    """``url`` stripped, with ``https://`` added when it has no leading scheme.
+
+    Scheme-less sources are supported (the ingestion registry pattern allows no
+    scheme), but the scheme is decided from the START of the source, never from
+    a ``://`` inside it: in ``youtube.com/watch?next=https://example.com/&v=abc``
+    the ``https://`` is a query value, so the source is still scheme-less and
+    gets the prefix. An explicit scheme is left alone, so an unsupported one
+    (``ftp://``) is still rejected by ``is_youtube_video_url``.
+    """
+    url = url.strip()
+    if _LEADING_SCHEME.match(url):
+        return url
+    return "https://" + url
+
+
 def is_youtube_video_url(url: str) -> bool:
     """True for a single-video URL on a YouTube host (not a playlist or channel)."""
     try:
@@ -266,10 +286,9 @@ class YouTubeProcessor:
     is_video_url = staticmethod(is_youtube_video_url)
 
     def can_handle(self, source: str) -> bool:
-        source = source.strip()
-        if "://" not in source:
-            source = "https://" + source  # the ingestion registry pattern allows no scheme
-        return is_youtube_video_url(source)
+        # The ingestion registry pattern allows no scheme; add one only when it
+        # is missing from the START, not from a query value (see with_https_scheme).
+        return is_youtube_video_url(with_https_scheme(source))
 
     async def process(self, source: str, **kwargs: object) -> ProcessedContent:
         result = await self.fetch(source)
@@ -287,9 +306,9 @@ class YouTubeProcessor:
     async def fetch(self, url: str, *, audio_fallback: bool = True) -> YouTubeFetch:
         """Metadata plus the best caption track; audio transcription when the
         video has no captions and ``audio_fallback`` is set."""
-        url = url.strip()
-        if "://" not in url:
-            url = "https://" + url  # the ingestion registry pattern allows no scheme
+        # Normalized the same way as can_handle, so routing eligibility and the
+        # fetched argument always agree on a scheme-less source.
+        url = with_https_scheme(url)
         result = YouTubeFetch(url=url, metadata={"url": url})
         if not self.is_video_url(url):
             result.errors.append(f"not a {self.site} video URL")

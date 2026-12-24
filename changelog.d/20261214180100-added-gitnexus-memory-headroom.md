@@ -1,0 +1,1 @@
+- Log a warning when a successful GitNexus index uses at least 85% of its worker scope's memory cap.

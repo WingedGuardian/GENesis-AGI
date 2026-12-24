@@ -75,6 +75,32 @@ def test_orchestrator_sessions_carry_the_update_tier_stamp():
     assert "env=env" in src, src
 
 
+def test_orchestrator_sessions_deny_fork_subagents():
+    """Tier 1/2 sessions run unattended with permissions skipped: no forks, and
+    the flag comes after the positional prompt so it swallows nothing."""
+    src = _rendered_spawn_cc_source()
+    assert "cmd += ['--disallowedTools', 'Agent(fork)']" in src, src
+
+
+def test_the_tier3_session_denies_fork_subagents_last(monkeypatch, tmp_path):
+    from genesis.dashboard.routes import updates
+
+    captured = {}
+
+    class _Proc:
+        pid = 1
+
+    def fake_popen(cmd, **kw):
+        captured["cmd"] = cmd
+        return _Proc()
+
+    monkeypatch.setattr(updates, "_HOME", tmp_path)
+    monkeypatch.setattr(updates.subprocess, "Popen", fake_popen)
+    updates._spawn_detached_cc("the prompt", "opus", "max")
+    assert captured["cmd"][-2:] == ["--disallowedTools", "Agent(fork)"]
+    assert captured["cmd"][2] == "the prompt"
+
+
 def test_the_tier3_session_carries_the_update_tier_stamp(monkeypatch, tmp_path):
     from genesis.dashboard.routes import updates
 
