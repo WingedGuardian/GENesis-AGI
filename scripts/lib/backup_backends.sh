@@ -84,11 +84,39 @@ _BACKEND_DEL_TIMEOUT="${GENESIS_BACKUP_DEL_TIMEOUT:-600}"
 # until the kernel IO returns — no userland timeout can escape that; the -k
 # just bounds the SIGTERM-ignoring case.)
 _BACKEND_TIMEOUT_OPTIONS=()
-# Keep `-k 10` first: tests/test_scripts/test_gnu_timeout.py finds kill-after
-# callers by `timeout -k`, and an expansion before it hides this file from that guard.
-_t_ctl()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_CTL_TIMEOUT"  "$@"; }
-_t_xfer() { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_XFER_TIMEOUT" "$@"; }
-_t_del()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_DEL_TIMEOUT"  "$@"; }
+_BACKEND_DEADLINE=""
+
+# Seed/export supplies the supervisor's absolute monotonic deadline. Recompute
+# even for retries and probes. A zero duration disables GNU timeout, so never
+# pass it for an expired batch. Other callers keep their original arguments.
+_backend_timeout() {
+    local duration="$1"
+    shift
+    if [ -n "$_BACKEND_DEADLINE" ]; then
+        duration=$(python3 -IS -c '
+import math, sys, time
+deadline, value = sys.argv[1:]
+units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+suffix = value[-1:]
+try:
+    limit = float(value[:-1] if suffix in units else value) * units.get(suffix, 1)
+except ValueError:
+    sys.exit(125)
+if not math.isfinite(limit) or limit < 0 or "_" in value:
+    sys.exit(125)
+remaining = float(deadline) - time.monotonic()
+if remaining <= 0:
+    sys.exit(124)
+print(min(limit, remaining) if limit else remaining)
+' "$_BACKEND_DEADLINE" "$duration") || return "$?"
+    fi
+    # Keep -k first so the GNU timeout guard finds this call.
+    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$duration" "$@"
+}
+
+_t_ctl()  { _backend_timeout "$_BACKEND_CTL_TIMEOUT" "$@"; }
+_t_xfer() { _backend_timeout "$_BACKEND_XFER_TIMEOUT" "$@"; }
+_t_del()  { _backend_timeout "$_BACKEND_DEL_TIMEOUT" "$@"; }
 
 _backend_resolve() {
     local b="${GENESIS_BACKUP_TIER2_BACKEND:-}"
@@ -140,7 +168,7 @@ backend_available() {
 # _SMB_OP_TIMEOUT is dynamically scoped: put/get/delete override it per-call
 # (bash `local` in the caller is visible here); everything else gets ctl.
 _smb_run() {
-    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
+    _backend_timeout "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
         smbclient "$_BACKEND_NAS" -A "$_BACKEND_CREDS" "$@"
 }
 

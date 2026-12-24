@@ -136,6 +136,10 @@ migrate() {
     # launcher can stop its whole job before the shared lock is released.
     set +m
     _BACKEND_TIMEOUT_OPTIONS=(--foreground)
+    local _BACKEND_DEADLINE=""
+    if [ "$0" = transcript-pool-worker ]; then
+        _BACKEND_DEADLINE="${_SEED_DEADLINE:?missing batch deadline}"
+    fi
     local action="$1" generation directory kind backend_identity _backend_id
     case "$(backend_name)" in
         smb) backend_identity="smb:$_BACKEND_NAS" ;;

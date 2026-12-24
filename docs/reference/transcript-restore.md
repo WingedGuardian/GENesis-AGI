@@ -169,7 +169,11 @@ capture modification times. Publishing a capture requires a hard link or
 a filesystem that supports Linux's atomic no-replace rename. Success requires
 flushing the files and directory entries. A partial export leaves its verified
 files available and reports unresolved rows. A batch exits 1 for incomplete work,
-73 for contention, or 124 when its deadline expires. On cancellation or
+73 for contention, or 124 when its deadline expires. Each Local or SMB
+operation, including the first probe and each retry, gets at most the time
+left in the batch. A shorter configured operation timeout still applies.
+Disabling an operation timeout with zero leaves the batch limit in force.
+On cancellation or
 deadline the supervisor terminates the worker group, with two seconds for
 orderly shutdown. A GNU timeout also fences the worker group if the supervisor
 is forcibly stopped. An abrupt stop can leave private scratch or remote
