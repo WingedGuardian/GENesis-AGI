@@ -227,6 +227,9 @@ _MANIFEST_DELTA_PY="$(cat "$_SELF_DIR/lib/manifest_delta.py")"
 _SERVING_COMMIT_PY="$(cat "$_SELF_DIR/lib/serving_commit.py")"
 # Read for genesis_live_checkout (deploy_checkout.sh), which runs this copy.
 _LIVE_CHECKOUT_PY="$(cat "$_SELF_DIR/lib/live_checkout.py")"
+# The startup-progress reader (#5988), stdlib only. Missing, it reads as "no
+# record", which is the health wait as it was before the module existed.
+_STARTUP_PROGRESS_PY="$(cat "$_SELF_DIR/../src/genesis/util/startup_progress.py" 2>/dev/null || true)"
 
 # Kept whole for the status hand-over below (the parse consumes "$@").
 _ORIG_ARGS=("$@")
@@ -1061,6 +1064,56 @@ _now() {
 }
 _start="$(_now)"
 if [ "$_start" -eq 0 ]; then _clock=wall; _start="$(_now)"; fi
+
+# A server still advancing its startup (the integrity check reads the whole
+# database, minutes on a cold disk) is slow, not failed (#5988). The record is
+# trusted only when the unit's current invocation and main process wrote it,
+# while systemd has not restarted the unit, and while it was refreshed within the
+# module's freshness bound. Prints "<phase> <steps>".
+_startup_progress() {
+    local props restarts inv pid
+    [ -n "$_STARTUP_PROGRESS_PY" ] || return 1
+    # One read, so the three describe one moment of the unit.
+    props="$(systemctl --user show genesis-server -p NRestarts -p InvocationID -p MainPID 2>/dev/null || true)"
+    restarts="$(printf '%s\n' "$props" | sed -n 's/^NRestarts=//p')"
+    inv="$(printf '%s\n' "$props" | sed -n 's/^InvocationID=//p')"
+    pid="$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')"
+    [ "$restarts" = 0 ] || return 1
+    [ -n "$inv" ] && [ -n "$pid" ] || return 1
+    python3 -I -S -c "$_STARTUP_PROGRESS_PY" read "$inv" "$pid" 2>/dev/null
+}
+# On live progress the attempt is not counted, and the deadline moves to a full
+# window from now, never past _start + HEALTH_WINDOW_MAX (the Guardian's cover).
+# Progressing ticks have their own bound, which does not trust the clock: a
+# clock that stopped advancing would otherwise hold the wait as long as the
+# record stays fresh. Counted attempts plus these ticks stay inside
+# HEALTH_WINDOW_MAX, since on a stopped clock every poll is one or the other.
+_last_progress=""
+_progress_ticks=0
+_progress_max_ticks=$(( (HEALTH_WINDOW_MAX - HEALTH_WINDOW_SECS) / _poll + 2 ))
+_progress_extends_deadline() {
+    local progress now waited
+    [ "$_progress_ticks" -lt "$_progress_max_ticks" ] || return 1
+    progress="$(_startup_progress)" || return 1
+    _progress_ticks=$(( _progress_ticks + 1 ))
+    now="$(_now)"
+    [ $(( now + HEALTH_WINDOW_SECS )) -gt "$_deadline" ] && _deadline=$(( now + HEALTH_WINDOW_SECS ))
+    [ "$_deadline" -gt $(( _start + HEALTH_WINDOW_MAX )) ] && _deadline=$(( _start + HEALTH_WINDOW_MAX ))
+    _last_progress="${progress% *}"
+    waited=$(( now - _start )); [ "$waited" -ge 0 ] || waited=0
+    echo "  still starting (${progress% *}, ${progress##* } steps), waited ${waited}s…"
+    _attempt=$(( _attempt - 1 ))
+    return 0
+}
+# What the failure says about an extended wait, so it never reads as a plain
+# window: how long, how many extensions, the cap, and the last phase seen.
+_progress_note() {
+    local waited
+    [ -n "$_last_progress" ] || return 0
+    waited=$(( $(_now) - _start )); [ "$waited" -ge 0 ] || waited=0
+    printf " (waited %ss, extended %s times on startup progress up to the %ss cap; last reported startup phase: '%s')" \
+        "$waited" "$_progress_ticks" "$HEALTH_WINDOW_MAX" "$_last_progress"
+}
 _deadline=$(( _start + HEALTH_WINDOW_SECS ))
 _max_attempts=$(( HEALTH_WINDOW_SECS / _poll + 2 ))
 _healthy=false
@@ -1090,7 +1143,9 @@ while [ "$_attempt" -lt "$_max_attempts" ] && [ "$(_now)" -lt "$_deadline" ]; do
     # An empty state (systemd/D-Bus busy) is unreadable, not dead: keep waiting.
     _state="$(systemctl --user is-active genesis-server 2>/dev/null || true)"
     case "$_state" in
-        active|activating|reloading|'') echo "  Attempt $_attempt: $_seen (unit: ${_state:-unreadable})…" ;;
+        active|activating|reloading|'')
+            _progress_extends_deadline \
+                || echo "  Attempt $_attempt: $_seen (unit: ${_state:-unreadable})…" ;;
         *) echo "  Attempt $_attempt: unit is '$_state' — it will not come up on its own."; break ;;
     esac
 done
@@ -1149,6 +1204,7 @@ if [ "$_answered_by_other" = true ]; then
 else
     _why="genesis-server did not pass its health check"
 fi
+_why="$_why$(_progress_note)"
 queue_alert critical deploy-code-only \
     "code-only deploy unhealthy at $SHA" \
     "After a code-only deploy to $SHA, $_why.$_UNVERIFIED The tree was NOT reverted (by design). Check: journalctl --user -u genesis-server -n 50"

@@ -3601,6 +3601,23 @@ async def _check_cc_login_expiry(db) -> None:
         logger.debug("cc login expiry check failed", exc_info=True)
 
 
+async def _check_approval_gate_disabled(db) -> None:
+    """Raise or resolve the approval-gate-off alert from the gate's state.
+
+    Thin wrapper so the tick owns the call and its guard; the logic lives
+    beside the settings writer that raises the same alert
+    (``genesis.mcp.health.settings.reconcile_gate_disable_alert``).
+    """
+    if db is None:
+        return
+    try:
+        from genesis.mcp.health.settings import reconcile_gate_disable_alert
+
+        await reconcile_gate_disable_alert(db)
+    except Exception:
+        logger.warning("approval gate effective-state check failed", exc_info=True)
+
+
 async def _check_provider_outage_notify(db) -> None:
     """Notify once when a provider outage passes the hour floor (5-min band).
 
@@ -4702,6 +4719,13 @@ class AwarenessLoop:
             # Guarded on db internally; lever: provider_outage_notify domain +
             # GENESIS_PROVIDER_NOTIFY_DISABLED.
             await _check_provider_outage_notify(self._db)
+            # Mandatory approval gate: the alert follows its EFFECTIVE state,
+            # whatever route turned it off (a direct edit of the YAML or its
+            # overlay, the env var, a settings writer, or a future route). The
+            # backstop behind the per-route confirmations. One cheap YAML read;
+            # deduped on a fixed hash, so an "off" gate keeps exactly one open
+            # critical alert and "on" resolves it. Never raises into the tick.
+            await _check_approval_gate_disabled(self._db)
             # Git-repository health (F.1) — cheap structural probe + rootfs-RO
             # write-probe. NOT gated on db_available: git health matters most
             # when the DB is broken (the observation write is guarded on db

@@ -3,10 +3,13 @@
 ## Contained compatibility qualification
 
 The `Native Codex compatibility qualification` workflow builds the exact PR head
-with its recorded base and the reference Codex CLI 0.177.4 Linux x64 package. The package is
-SHA-512 checked before extraction; the executable and bundled code-mode host
-retain their package layout and have separate SHA-256 records. No installed
-native binary on the developer's host is required or launched by this workflow.
+with its recorded base and the Linux x64 package named in the
+[qualification pin](../../scripts/ci/codex_qualification_pin.toml). The image
+checks the archive SHA-512 before extraction and checks the SHA-256 of the
+executables in their package layout. Both contained workflows use this image
+and their independent readers require both pinned executable hashes. The
+qualification pin selects a test binary. The validator launcher has a separate
+runtime reference until candidate qualification and installer alignment finish.
 
 Execution is inside a read-only, unprivileged container with no network, host
 bind mounts, credentials or capabilities. A unique owned Docker volume retains
@@ -229,7 +232,7 @@ The app-server path drives initialization, an ephemeral thread, and a turn over 
 
 The separate opt-in `tests/test_hooks/test_codex_validator_adapter_native.py`
 provides the qualification harness for the inactive interactive adapter on
-Codex 0.177.4. It copies the guard
+the contained reference version. It copies the guard
 source and records its hashes, reuses the installed Python interpreter without
 changing it, and exercises actual scratch receipts on both clients. It adds
 child ask, crash, missing-script, malformed-output and timeout cases, advisory
@@ -245,16 +248,14 @@ child failures caught by the adapter, not evidence that a failed outer native
 hook is safe. Keep the unique base directory and retention options above when
 running this file too. No production validator profile is activated.
 
-This file refuses a binary reporting a different version. If the default Codex
-has moved on, use both binary overrides above to select the reference 0.177.4
-runtime; do not relax the assertion to turn version drift into a passing run.
-Earlier 0.163.0, 0.165.0, 0.166.0 and 0.173.0 receipts remain historical evidence; a version change requires
-fresh qualification. The launcher-discovery, role, constructor and shared-quote
-tests use this same reference. Both selected client versions are checked; the
-shared-quote test also binds both binary SHA-256 values explicitly. This is a
-reproducibility requirement for qualification, not the launcher's admission
-policy: recognizable non-reference versions warn and face the same startup
-inspection. Those inspections do not prove actual tool denial on future clients.
+This file refuses a binary reporting a different version. Use both binary
+overrides above to select the contained reference. Earlier receipts remain
+historical evidence, and each version change requires fresh qualification.
+The standalone launcher-discovery, role, constructor and shared-quote probes
+still use their 0.177.4 reference. The shared-quote test also binds both binary
+SHA-256 values explicitly. The launcher warns on recognizable versions outside
+its reference and runs startup inspection. Inspection alone cannot establish
+actual tool denial on another version.
 
 An owned copy of the reference executable also needs the bundled
 `codex-code-mode-host` beside it for `functions.exec` dispatch. Preserve that
