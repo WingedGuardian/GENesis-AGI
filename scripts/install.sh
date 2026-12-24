@@ -1247,8 +1247,11 @@ echo "  [10/$TOTAL_STEPS] Checking infrastructure..."
 # Qdrant (required)
 QDRANT_URL="${QDRANT_URL:-http://localhost:6333}"
 QDRANT_VERSION="${QDRANT_VERSION:-1.14.0}"
-if curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
-    qdrant_ver=$(curl -sf "$QDRANT_URL" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','unknown'))" 2>/dev/null || echo "unknown")
+# Bounded probes (--connect-timeout/--max-time, matching the readiness check
+# below) so a socket that accepts the connection but never answers can't hang
+# the installer here, before the readiness loop even runs.
+if curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
+    qdrant_ver=$(curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','unknown'))" 2>/dev/null || echo "unknown")
     if [ "$qdrant_ver" = "unknown" ]; then
         echo "    WARNING: Port 6333 responds but doesn't look like Qdrant"
         echo "    Another service may be using this port."
