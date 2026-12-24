@@ -366,6 +366,9 @@ async def _impl_task_control(task_id: str, action: str) -> dict:
     success = method(task_id)
     if success:
         return {"task_id": task_id, "status": success_status}
+    # A BLOCKED task has no run to signal: cancel it directly.
+    if action == "cancel" and await _executor.cancel_blocked(task_id):
+        return {"task_id": task_id, "status": "cancelled"}
     return {"error": f"Task {task_id} {fail_msg}"}
 
 
