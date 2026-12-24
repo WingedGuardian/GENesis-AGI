@@ -265,7 +265,10 @@ def test_no_unisolated_local_yaml_resolver():
     # messages, including one inside the constant program it runs on a peer.
     # inbox/sync_health.py: reads the overlay through genesis.inbox.config, which
     # routes via merge_local_overlay; the path appears only in its alert text.
+    # dashboard/routes/config.py: names file_viewer_secrets.local.yaml only to
+    # REFUSE writes to it in the config editor; it never reads an overlay.
     prose_mentions = {
+        "dashboard/routes/config.py",
         "inbox/sync_health.py",
         "mcp/health/reflex_status.py",
         "cc/conversation.py",

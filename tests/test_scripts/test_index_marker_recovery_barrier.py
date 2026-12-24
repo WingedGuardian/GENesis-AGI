@@ -1,8 +1,9 @@
 """Final recovery drain sees callback publications without reopening SQLite."""
 
 import json
+import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 
 import pytest
@@ -121,9 +122,36 @@ def test_new_invalid_or_unbound_body_cannot_be_hidden_by_initial_drain(queue, tm
 
 
 def test_rollback_retains_represented_artifacts_for_the_next_decision(queue, tmp_path):
-    _, _, original = retained(queue, tmp_path)
+    # #4605: the fixture this test used before spooled its conflict ONLY to
+    # disk — never imported — so it could not prove rollback preserves an
+    # artifact whose facts WERE represented in SQL. A fresh execution's first
+    # terminal is exactly the represented case.
+    claimed = _started(queue, tmp_path)
+    original = queue._spool_native_event(conflict(queue, claimed, 0))
     before = original.read_bytes()
-    with pytest.raises(OSError, match="injected"), decision(queue) as (_, finalize):
-        assert finalize()
+    seq = claimed["context"]["execution_seq"]
+    with pytest.raises(OSError, match="injected"), decision(queue) as (db, finalize):
+        assert finalize() == ()  # the first terminal imports without residual
+        represented = db.execute(
+            "SELECT terminal FROM executions WHERE execution_seq=?", (seq,)
+        ).fetchone()[0]
+        assert represented is not None, "facts are visible on the same connection inside the transaction"
+        assert original.exists()
         raise OSError("injected decision failure")
     assert original.read_bytes() == before
+    # A direct scratch connection proves the SQL representation rolled back;
+    # it must not be another decision, which would drain the spool again.
+    with closing(sqlite3.connect(queue.database_path())) as scratch:
+        rolled = scratch.execute(
+            "SELECT terminal FROM executions WHERE execution_seq=?", (seq,)
+        ).fetchone()[0]
+    assert rolled is None, "the imported terminal facts rolled back with the transaction"
+    # The next successful decision re-imports the surviving artifact and
+    # retires it only once its facts commit.
+    with decision(queue) as (db, finalize):
+        assert finalize() == ()
+        assert db.execute(
+            "SELECT terminal FROM executions WHERE execution_seq=?", (seq,)
+        ).fetchone()[0] is not None
+        assert original.exists()
+    assert not original.exists()

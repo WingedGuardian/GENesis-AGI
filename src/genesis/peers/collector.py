@@ -51,6 +51,10 @@ MAX_RESPONSE = 8 * 1024 * 1024
 MAX_OPEN_ROWS = 200
 MAX_BODY = 256 * 1024  # the remote refuses a larger request (protocol.py)
 RETENTION = timedelta(days=30)
+# A conversation's context mapping outlives its other rows until the conversation
+# has been idle this long (owner ruling 2026-12-20); the local history it points
+# at is never deleted, so this only bounds the mapping rows themselves.
+MAPPING_IDLE = timedelta(days=365)
 REPLY_ALERT_AFTER = timedelta(hours=24)
 COULD_NOT = "I could not process your message {mid}; it failed twice on my side."
 TOO_LARGE = "My reply to {mid} is {kib} KiB, over your 256 KiB limit; it is held on my side."
@@ -112,12 +116,27 @@ def _task(data) -> bool:
     return isinstance(task, dict) and bool(task.get("id"))
 
 
+def _not_found(data) -> bool:
+    """The peer API's own not-found answer: its handled refusal names TASK_NOT_FOUND.
+
+    A bare 404, or the API's unrouted-path 404 (which also says NOT_FOUND but
+    carries no such reason), may come from a proxy or a path the remote does not
+    serve, so it proves nothing about the message.
+    """
+    error = data.get("error") if isinstance(data, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, list) and any(
+        isinstance(item, dict) and item.get("reason") == "TASK_NOT_FOUND" for item in details
+    )
+
+
 def _outcome(status: int | None, data, expected) -> str:
     """One reading of a remote's answer, for the poll, the ACK and the reply alike.
 
     A 2xx counts only with the body the peer API returns for that call
-    (``expected``): a proxy's page or an empty body may come from something
-    that never reached the API, so it is retried like a 5xx, never taken as done.
+    (``expected``), and a 404 only with its not-found body (``_not_found``): a
+    proxy's page or an empty body may come from something that never reached
+    the API, so it is retried like a 5xx, never taken as done.
     """
     if status is None:
         return "silent"
@@ -128,8 +147,30 @@ def _outcome(status: int | None, data, expected) -> str:
     if status == 429:
         return "pause"
     if status == 404:
-        return "gone"
+        return "gone" if _not_found(data) else "retry"
     return "retry" if status >= 500 else "refused"
+
+
+def _send_body(message_id: str, text: str, context: str | None) -> dict:
+    """The one request body a collected message is admitted with, on every path."""
+    message = {"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": text}]}
+    if context:
+        message["contextId"] = context
+    return {"message": message, "configuration": {"returnImmediately": True}}
+
+
+def _digest(message_id: str, text: str, context: str | None) -> str | None:
+    """The digest the conversation service stores for that body (conversation.py)."""
+    from a2a.utils.errors import A2AError
+
+    from genesis.peers.conversation import message_digest
+    from genesis.peers.protocol import parse_send
+
+    try:
+        incoming = parse_send(json.dumps(_send_body(message_id, text, context)).encode())
+    except A2AError:
+        return None  # a body admission would refuse: no receipt can hold it
+    return message_digest(incoming)
 
 
 def _uuid(value) -> str | None:
@@ -147,6 +188,10 @@ class _Refused(Exception):
     def __init__(self, status: int, code: str, reason: str | None = None):
         super().__init__(code)
         self.status, self.code, self.reason = status, code, reason
+
+
+class _ReceiptConflict(Exception):
+    """A session under this message's receipt id holds a different message."""
 
 
 class Collector:
@@ -225,6 +270,27 @@ class Collector:
             **fields,
         )
 
+    async def _changed(self, row: dict) -> bool:
+        """Whether the row's state or owner action moved since this tick read it.
+
+        Local work and the reply loop read their rows once, and the owner's CLI
+        writes owner_action at any time; so right before an action that cannot be
+        taken back (a new turn, a reply post) the row is read again, and a drop,
+        release or state change written meanwhile wins: the action is skipped and
+        the next tick acts on the new state. A drop that lands after a turn's
+        admission has begun (a few seconds) no longer stops that turn; it stops
+        the turn's reply (``_settle`` finishes the row as dropped).
+        """
+        current = await self._one(
+            "SELECT state, owner_action FROM peer_collected WHERE peer_id=? AND epoch=? "
+            "AND remote_message_id=?",
+            (row["peer_id"], row["epoch"], row["remote_message_id"]),
+        )
+        return current is None or (current["state"], current["owner_action"]) != (
+            row["state"],
+            row["owner_action"],
+        )
+
     async def _session(self, sid: str | None) -> dict | None:
         if not sid:
             return None
@@ -242,7 +308,8 @@ class Collector:
     async def _mapping(self, peer: dict, remote_context: str) -> str | None:
         """The local context a remote context maps to: the oldest row that has one.
 
-        Oldest by rowid, the same row retention keeps for it.
+        Oldest by rowid, the same row retention keeps for it while the
+        conversation is active (``_retention``).
         """
         row = await self._one(
             "SELECT local_context_id FROM peer_collected WHERE peer_id=? AND epoch=? "
@@ -333,33 +400,71 @@ class Collector:
         if not mode or mode["mode"] == "disabled" or remote is None:
             raise _Refused(503, "not_ready")
 
-        message = {"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": text}]}
-        if context:
-            message["contextId"] = context
-        body = {"message": message, "configuration": {"returnImmediately": True}}
         try:
-            incoming = parse_send(json.dumps(body).encode())
+            incoming = parse_send(json.dumps(_send_body(message_id, text, context)).encode())
             return await self.service.send(PeerIdentity(peer["token_name"] or "", peer), incoming)
         except ConversationRefusal as exc:
             raise _Refused(exc.status, exc.code, exc.reason) from None
         except A2AError:
             raise _Refused(400, "invalid_message") from None
 
-    async def _receipt_session(self, peer: dict, message_id: str) -> dict | None:
+    async def _receipt_session(self, peer: dict, message_id: str, text: str) -> dict | None:
         """The session an earlier admission of this message id created, if any.
 
         One exists after a crash between admission and the row's write. It is
         adopted as it stands and never re-sent: the receipt's digest covers the
         context chosen then, which the current mapping may no longer give.
-        The receipt id depends only on peer, epoch and message id.
+        The receipt id depends only on peer, epoch and message id, so a session
+        under it may be another message's (the remote reused an id between a
+        direct send and its outbox): it is adopted only when it is this peer's,
+        under the same trust mode the service checks, and its stored digest is
+        this text's sent with no context or with the context the session ran in.
+        The collector sends one of those two; a direct send with an identical
+        body (the digest covers the whole request) into the same peer's own
+        context matches too, and is adopted as the same message (the mapping may
+        have changed since the crash, so it is not compared). Otherwise
+        ``_ReceiptConflict``.
         """
+        from genesis.cc.managed_session import metadata
         from genesis.peers.auth import PeerIdentity
-        from genesis.peers.conversation import receipt_id
+        from genesis.peers.conversation import conversation_trust, receipt_id
 
         receipt = receipt_id(
             PeerIdentity("", peer), SimpleNamespace(message={"messageId": message_id})
         )
-        return await self._session(receipt)
+        session = await self._session(receipt)
+        if session is None:
+            return None
+        meta = metadata(session)
+        stored = meta.get("message_digest")
+        if (
+            session.get("source_tag") == "agent_api"
+            and meta.get("peer_id") == peer["peer_id"]
+            and meta.get("peer_epoch") == peer["epoch"]
+            and meta.get("conversation_trust", "same_owner") == conversation_trust(peer)
+            and stored
+            and stored
+            in (_digest(message_id, text, None), _digest(message_id, text, meta.get("context_id")))
+        ):
+            return session
+        raise _ReceiptConflict
+
+    async def _receipt_conflict(self, peer: dict, row: dict, *, insert: bool) -> None:
+        """A receipt that is another message's: this one ends here, its text kept."""
+        alert = (
+            f"receipt_conflict:{peer['peer_id']}:{row['remote_message_id']}",
+            f"Peer {peer['peer_id']}: message {row['remote_message_id']} was not run: this "
+            "install already holds a receipt under the same id that this message does not "
+            "match. Read it with "
+            f"`python -m genesis peers collected show {peer['peer_id']} --message "
+            f"{row['remote_message_id']}`.",
+        )
+        if insert:
+            await self._insert(row, "failed", "receipt_conflict", finished=True, alert=alert)
+        else:
+            await self._finish(
+                row, "failed", "receipt_conflict", in_text=row["in_text"], alert=alert
+            )
 
     async def _over_limit(self, peer: dict, row_context: str, message_id: str) -> str | None:
         if await self._context_count(peer, row_context, message_id) >= self.max_context:
@@ -447,6 +552,10 @@ class Collector:
             )
         elif state == "admitted":
             await self._settle(row)
+        elif state == "limited" and action is None and await self._old_epoch(row):
+            # A hold from before a re-registration would otherwise wait for an owner
+            # action forever (a context or interrupted hold has no automatic path).
+            await self._epoch_closed(row)
         elif state == "limited" and (action == "release" or row["detail"] == "daily"):
             await self._readmit(row, released=action == "release")
         elif state not in ("limited", "reply_pending", "reply_held") and _once(
@@ -555,7 +664,11 @@ class Collector:
             await self._failed(row)
             return
         message_id = _id("retry", row["peer_id"], row["remote_message_id"])
-        session = await self._receipt_session(peer, message_id)
+        try:
+            session = await self._receipt_session(peer, message_id, row["in_text"])
+        except _ReceiptConflict:
+            await self._receipt_conflict(peer, row, insert=False)
+            return
         if session is None:
             if await self._daily_full(peer):
                 if row["detail"] != "retry_waiting":
@@ -569,6 +682,10 @@ class Collector:
                         ),
                     )
                 return
+            # No owner command targets an admitted row today (drop applies to held
+            # rows); this guards any writer that changes the row mid-tick.
+            if await self._changed(row):
+                return  # changed since this tick read it
             try:
                 session = await self._admit(
                     peer, message_id, row["in_text"], row["local_context_id"]
@@ -615,12 +732,18 @@ class Collector:
             # The original receipt names the cut-off session; a re-run needs a fresh id.
             message_id = _id("release", row["peer_id"], f"{message_id}:{row['local_session_id']}")
             attempt = 2
-        session = await self._receipt_session(peer, message_id)
+        try:
+            session = await self._receipt_session(peer, message_id, row["in_text"])
+        except _ReceiptConflict:
+            await self._receipt_conflict(peer, row, insert=False)
+            return
         if session is None:
             if not released and await self._older_held(row):
                 return  # an older message in this conversation is still held: it runs first
             if not released and await self._daily_full(peer, row["collected_at"]):
                 return
+            if await self._changed(row):
+                return  # dropped (or moved on) since this tick read it
             context = await self._mapping(peer, row["remote_context_id"])
             try:
                 session = await self._admit(peer, message_id, row["in_text"], context)
@@ -682,20 +805,40 @@ class Collector:
         if _retention_day[0] == day:
             return
         cutoff = (self.now - RETENTION).isoformat()
+        idle = (self.now - MAPPING_IDLE).isoformat()
         async with self.registry.transaction() as db:
             # A finished row of the peer's current epoch is also the record that its
             # message was taken, and the oldest row of a conversation holds its
             # context mapping (_mapping). Such a row goes only once the remote has
             # the ACK (else the remote lists the message again and it would be taken
-            # as new) and when it holds no mapping; until then it loses its texts
-            # only. Older epochs have no reader of either, so their rows just go.
+            # as new) and when it holds no live mapping; until then it loses its
+            # texts only. A mapping is live while its conversation has a row
+            # unfinished, or finished within MAPPING_IDLE; while it is live the
+            # conversation's latest finished row is kept too, so that "finished
+            # within" still sees the last activity after the 30-day delete. After
+            # that idle time both go: the conversation's next message opens a new
+            # local context (and its per-context count starts again). Older epochs
+            # have no reader of either, so their rows just go.
+            # The CTE sits inside the subquery: a statement that starts with WITH
+            # reports rowcount -1 through sqlite3, and the count is logged below.
             result = await db.execute(
                 "DELETE FROM peer_collected WHERE state IN ('replied','no_reply','failed') "
                 "AND finished_at<? AND (epoch IS NOT (SELECT p.epoch FROM peers p "
                 "WHERE p.peer_id=peer_collected.peer_id) OR (acked_at IS NOT NULL "
-                "AND rowid NOT IN (SELECT min(rowid) FROM peer_collected "
-                "WHERE local_context_id IS NOT NULL GROUP BY peer_id, epoch, remote_context_id)))",
-                (cutoff,),
+                "AND rowid NOT IN ("
+                "WITH conv AS (SELECT peer_id, epoch, remote_context_id, "
+                "min(CASE WHEN local_context_id IS NOT NULL THEN rowid END) AS mapped, "
+                "max(coalesce(finished_at, '9999')) AS last FROM peer_collected "
+                "GROUP BY peer_id, epoch, remote_context_id), "
+                # SQLite gives a bare column the row holding max(): the latest finish.
+                "latest AS (SELECT rowid AS rid, peer_id, epoch, remote_context_id, "
+                "max(finished_at) FROM peer_collected "
+                "GROUP BY peer_id, epoch, remote_context_id), "
+                "keep AS (SELECT mapped AS rid FROM conv WHERE mapped IS NOT NULL AND last>=? "
+                "UNION SELECT latest.rid FROM latest JOIN conv USING(peer_id, epoch, "
+                "remote_context_id) WHERE conv.mapped IS NOT NULL AND conv.last>=?) "
+                "SELECT rid FROM keep WHERE rid IS NOT NULL)))",
+                (cutoff, idle, idle),
             )
             deleted = result.rowcount
             await db.execute(
@@ -734,7 +877,12 @@ class Collector:
             return "token_not_distinct"
         return httpx.AsyncClient(
             base_url=remote["url"],
-            headers={"Authorization": f"Bearer {token}", "A2A-Version": "1.0"},
+            # identity: _call never decompresses, so the byte cap bounds memory.
+            headers={
+                "Authorization": f"Bearer {token}",
+                "A2A-Version": "1.0",
+                "Accept-Encoding": "identity",
+            },
             timeout=TIMEOUT_S,
             # The bearer goes only to the configured origin: never follow a redirect.
             follow_redirects=False,
@@ -747,8 +895,11 @@ class Collector:
     ) -> tuple[int | None, dict | None]:
         """(status, JSON object) with a total timeout and a byte cap on the body.
 
-        Status None: no answer. Object None: a body that is too large, not JSON,
-        or not an object; it is never parsed past MAX_RESPONSE bytes.
+        Status None: no answer. Object None: a body that is too large, compressed,
+        not JSON, or not an object; it is never parsed past MAX_RESPONSE bytes.
+        A compressed body (sent despite ``Accept-Encoding: identity``) is
+        unreadable here and never read, so httpx decompresses nothing and the
+        cap bounds the memory a reply can take.
         """
         chunks, size = [], 0
         try:
@@ -759,7 +910,11 @@ class Collector:
                     method, path, content=content, headers=headers, params=params
                 ) as response:
                     status = response.status_code
-                    async for chunk in response.aiter_bytes():
+                    encoding = response.headers.get("content-encoding", "identity")
+                    if encoding.strip().lower() not in ("", "identity"):
+                        logger.info("Peer remote response with a content encoding ignored")
+                        return status, None
+                    async for chunk in response.aiter_bytes():  # identity: nothing decoded
                         size += len(chunk)
                         if size > MAX_RESPONSE:
                             break
@@ -867,7 +1022,13 @@ class Collector:
         )
 
     def _poll_failed(self, peer: dict, problem: str) -> None:
-        """A blip is not a failure: the tick reports it from the third in a row."""
+        """A blip is not a failure: the tick reports it from the third failed tick in a row.
+
+        One tick counts once, however many of its calls failed (a poll and several
+        ACKs in one tick are one failed tick).
+        """
+        if peer["peer_id"] in self._failed_peers:
+            return
         self._failed_peers.add(peer["peer_id"])
         count = _poll_failures.get(peer["peer_id"], 0) + 1
         _poll_failures[peer["peer_id"]] = count
@@ -902,9 +1063,9 @@ class Collector:
         if rctx in busy:
             return True  # keep this context's order: nothing after a refused message
         open_rows = await self._one(
-            "SELECT count(*) AS n FROM peer_collected WHERE peer_id=? "
+            "SELECT count(*) AS n FROM peer_collected WHERE peer_id=? AND epoch=? "
             "AND state NOT IN ('replied','no_reply','failed')",
-            (peer["peer_id"],),
+            (peer["peer_id"], peer["epoch"]),
         )
         if open_rows["n"] >= MAX_OPEN_ROWS:
             await self._alert(
@@ -924,7 +1085,11 @@ class Collector:
             "in_text": text,
             "attempt": 1,
         }
-        session = await self._receipt_session(peer, mid)
+        try:
+            session = await self._receipt_session(peer, mid, text)
+        except _ReceiptConflict:
+            await self._receipt_conflict(peer, row, insert=True)
+            return await self._ack(client, peer, mid)
         if session is None:
             if await self._one(
                 "SELECT 1 FROM peer_collected WHERE peer_id=? AND epoch=? AND remote_context_id=? "
@@ -1010,8 +1175,9 @@ class Collector:
     async def _ack(self, client, peer: dict, mid: str) -> bool:
         """False when this tick should stop calling the remote.
 
-        Only a real ACK, or a 404 (already gone there, which is done too), sets
-        ``acked_at``; any other answer leaves the message listed for the next tick.
+        Only a real ACK, or the peer API's not-found answer (already gone there,
+        which is done too), sets ``acked_at``; any other answer, a bare 404
+        included, leaves the message listed for the next tick.
         """
         status, data = await self._call(client, "POST", f"/outbox/{mid}:ack", {})
         outcome = _outcome(status, data, _acked)
@@ -1125,6 +1291,9 @@ class Collector:
             )
         elif not held and not row["reply_first_attempt_at"]:
             await self._update(row, reply_first_attempt_at=self.now.isoformat())
+        # Neither write above touches state or owner_action.
+        if await self._changed(row):
+            return "next"  # local work acts on the new state
         status, data = await self._call(client, "POST", "/message:send", body)
         reason = (data or {}).get("reason")
         outcome = _outcome(status, data, _task)

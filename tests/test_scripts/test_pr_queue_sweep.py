@@ -1385,10 +1385,13 @@ HUMAN = {"login": "maintainer", "__typename": "User"}
 
 def _summary(status, sha=HEAD, updated="2026-11-13T10:30:00Z", state=None):
     state = state or json.dumps({"code_review": {"commit_sha": sha, "status": status}})
+    # Codex edits its summary in place: `lastEditedAt` is the edit's time (the gate's
+    # shared classifier reads it, not `updatedAt`); GitHub reports them equal there.
     return {
         "author": CODEX_BOT,
         "createdAt": "2026-11-13T10:01:00Z",
         "updatedAt": updated,
+        "lastEditedAt": updated,
         "body": f"<!-- codex-pull-request-review-summary -->\n"
         f"<!-- codex-review-state:v1 {state} -->\nCodex Review Summary",
     }
@@ -1453,8 +1456,27 @@ CODEX_CASES = {
         "codex completed at head 2026-11-13T10:50:00Z (1h 10m)"),
     "receipt-for-an-older-commit": (
         [_bounce("2026-11-13T10:50:00Z", "<!-- codex-review-receipt:v1 -->\n"
+                 "Codex Review: Didn't find any major issues.\n\n"
                  "**Reviewed commit:** `cccccccccc`")],
         "codex: no comment request at head; last: completed at ccccccc"),
+    # Only the clean wording says clean (#5028b-2, the gate's classifier): a receipt
+    # marker without it is no completed state.
+    # The summary is timed by its last body edit, not by `updatedAt`, which other
+    # updates to the object can move.
+    "summary-timed-by-its-last-edit": (
+        [{**_summary("completed"), "updatedAt": "2026-11-13T10:45:00Z"}],
+        "codex completed at head 2026-11-13T10:30:00Z (1h 30m)"),
+    # #5787: a completed state whose summary carries its own Code Review row is
+    # timed by that row's datetime, not by an edit that may belong to another row.
+    "state-timed-by-its-own-row": (
+        [{**_summary("completed"), "body": _summary("completed")["body"]
+          + '\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="'
+          '2026-11-13T10:20:00Z">x</relative-time> | `bbbbbbb` | PR opened |\n'}],
+        "codex completed at head 2026-11-13T10:20:00Z (1h 40m)"),
+    "receipt-marker-without-clean-wording": (
+        [_bounce("2026-11-13T10:50:00Z", "<!-- codex-review-receipt:v1 -->\n"
+                 "**Reviewed commit:** `cccccccccc`")],
+        "codex: no comment request at head"),
     "null-state-fields-are-unparsed": (
         [_summary("x", state='{"code_review": {"commit_sha": null, "status": null}}')],
         "codex state unparsed; codex: no comment request at head"),
@@ -1570,6 +1592,7 @@ async def test_the_codex_clause_reaches_the_worklist_and_drafts_are_not_read(tmp
                 "author": CODEX_BOT,
                 "createdAt": "2026-11-13T10:00:00Z",
                 "updatedAt": "2026-11-13T11:00:00Z",
+                "lastEditedAt": "2026-11-13T11:00:00Z",
                 "body": f"<!-- codex-review-state:v1 {state} -->",
             }
         ]

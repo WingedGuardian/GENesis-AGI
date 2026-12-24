@@ -8,6 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard.auth import has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -19,6 +20,9 @@ from genesis.mcp.health.settings import (
     _local_filename,
     _prepare_ego_settings_write,
     _settings_write_lock,
+    file_viewer_secrets_on,
+    file_viewer_secrets_turns_on,
+    file_viewer_secrets_visible,
     gate_disable_error,
 )
 
@@ -196,6 +200,18 @@ async def settings_update(domain_name: str):
             if errors:
                 return jsonify({"error": "Validation failed", "details": errors}), 422
 
+            # Turning the file-viewer secrets lever ON needs a caller that PROVED it is
+            # the operator (a signed-in session). The internal bearer a background
+            # session can hold does not; turning it OFF stays open to any caller.
+            if (
+                domain_name == "file_viewer_secrets"
+                and file_viewer_secrets_turns_on(_load_yaml_merged(domain.config_filename), changes)
+                and not has_verified_credential()
+            ):
+                return jsonify({
+                    "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
+                }), 403
+
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
             # silently), and a confirmed disable is announced via Telegram below.
@@ -216,18 +232,45 @@ async def settings_update(domain_name: str):
                     "manual_approval_required", True,
                 ) is False
             )
+            secrets_lever_was_on = domain_name == "file_viewer_secrets" and file_viewer_secrets_on(
+                _load_yaml_merged(domain.config_filename),
+            )
 
             # Write changes to the local overlay (not the base file)
             new_local = ego_overlay if ego_overlay is not None else _deep_merge(
                 _load_yaml_local(domain.config_filename), changes,
             )
             local_file = _local_filename(domain.config_filename)
+            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
+            # The full merged view, returned below.
+            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # The secrets lever's alert steps run in the lock, around the
+                # publish (mcp/health/settings.py): the previous period ends
+                # before it, the new one is raised after it.
+                from genesis.mcp.health.settings import (
+                    apply_file_viewer_secrets_transition,
+                    end_file_viewer_secrets_period_before_enable,
+                )
+
+                await end_file_viewer_secrets_period_before_enable(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    will_be_on=file_viewer_secrets_on(merged),
+                )
             _atomic_yaml_write(
                 local_file, new_local, provenance="user via dashboard PUT",
             )
-            # Return the full merged view
-            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
-            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # Announced through the same critical-observation page the MCP
+                # path uses (paged to Telegram by the server's
+                # critical-observations job).
+                await apply_file_viewer_secrets_transition(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    now_on=file_viewer_secrets_on(merged),
+                    now_effective=file_viewer_secrets_visible(),
+                )
         logger.info("Settings domain '%s' updated via dashboard (local overlay)", domain_name)
         if (
             domain_name == "autonomous_cli_policy"

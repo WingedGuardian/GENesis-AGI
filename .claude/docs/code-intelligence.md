@@ -21,6 +21,9 @@ visibility, a running process and a connected MCP are separate facts.
 From the target checkout launch a fresh session with
 `claude --settings .claude/code-intelligence-pilot.json`. Omit that option
 to roll back. No user settings, registrations or permissions are changed.
+If a linked checkout has newer pilot settings, the original discovery tip
+continues until the canonical launcher finds the pilot script and a Python
+interpreter. The readiness check does not execute the hook.
 The [shared Serena launcher](../../docs/reference/serena-shared-main.md)
 has its own configuration. This pilot leaves its transport unchanged.
 
@@ -29,7 +32,9 @@ and genesis-codebase-mapper subagents get an orientation route at startup. Plain
 symbol searches through Bash or Grep can also trigger a route for eligible
 agents. Claude's native Bash conditions select rg or grep before starting the
 advisory hook. The hook still checks the complete command and ignores compound
-commands. Prompt guidance and built-in Grep provide other ways to reach the
+commands. Bash and built-in Grep apply the same target rule for Python caller
+suggestions. Explicit files with a non-Python extension are skipped. A trailing
+slash denotes a directory. Prompt guidance and built-in Grep provide other ways to reach the
 same lookup. For a caller search, an already permitted Python Read can yield
 a local call-site lead, including an aliased import. This examines only
 parseable snippets up to 65,536 characters to bound hook work. Larger or

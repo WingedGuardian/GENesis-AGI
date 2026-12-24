@@ -178,6 +178,187 @@ def test_moving_head_during_mark_leaves_previous_evidence_untouched(review_repo,
     assert not state.has_valid_review_marker(str(repo))
 
 
+@pytest.fixture
+def managed_repo(review_repo, monkeypatch):
+    import shutil
+
+    state, repo, evidence = review_repo
+    home = repo.parent / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GENESIS_HOME", str(home / ".genesis"))
+    monkeypatch.setattr(state, "_MARKER_DIR", home / ".genesis/review_markers")
+    monkeypatch.setattr(state, "_LEGACY_STATE_FILE", home / ".genesis/review_state.json")
+    for name in ("post-commit", "review_marker_storage.py"):
+        shutil.copy2(ROOT / "scripts/hooks" / name, repo / ".git/hooks" / name)
+    return state, repo, evidence
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_managed_cleanup_cancels_pending_publication(managed_repo, monkeypatch, legacy):
+    state, repo, evidence = managed_repo
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    if legacy:
+        state._LEGACY_STATE_FILE.write_bytes(marker.read_bytes())
+    replace = Path.replace
+    commits = []
+
+    def retire_before_replace(path, target):
+        if target == marker:
+            git(repo, "commit", "--allow-empty", "-qm", "fixture between check and replace")
+            commits.append(git(repo, "rev-parse", "HEAD"))
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", retire_before_replace)
+        assert not state.mark_reviewed(str(evidence), cwd=cwd)
+    assert len(commits) == 1
+    assert not state.has_valid_review_marker(cwd)
+    monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    assert not state.has_valid_review_marker(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    assert state.has_valid_review_marker(cwd)
+
+
+@pytest.mark.parametrize("mode", ["strict", "legacy", "no-epoch"])
+@pytest.mark.parametrize("pause", ["evidence", "publication"])
+def test_superseded_writer_cannot_restore_retired_review(managed_repo, monkeypatch, mode, pause):
+    """Run a commit and a second publisher while the first mark is in flight."""
+    state, repo, evidence = managed_repo
+    if mode != "strict":
+        monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    if mode == "no-epoch":
+        monkeypatch.setattr(state, "_commit_epoch", lambda cwd: None)
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    competing = []
+    module, name = (state, "_verify_agent_output") if pause == "evidence" else (state.json, "dumps")
+    original = getattr(module, name)
+
+    def overlap(*args, **kwargs):
+        if pause == "publication" and not (isinstance(args[0], dict) and "diff_hash" in args[0]):
+            return original(*args, **kwargs)
+        monkeypatch.setattr(module, name, original)
+        git(repo, "commit", "--allow-empty", "-qm", "fixture transition")
+        assert not marker.exists()
+        competing.append(state.mark_reviewed(str(evidence), cwd=cwd, source="external", clean=True))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, overlap)
+    assert not state.mark_reviewed(str(evidence), cwd=cwd)
+    assert competing == [False]
+    assert not state.has_valid_review_marker(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd, source="external", clean=True)
+    assert state.has_valid_review_marker(cwd)
+    git(repo, "commit", "--allow-empty", "-qm", "fixture recovery")
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("phase", ["interrupted", "retired", "commit", "busy"])
+def test_marker_publication_failure_and_recovery(review_repo, monkeypatch, phase):
+    import fcntl
+
+    state, repo, evidence = review_repo
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    previous = marker.read_bytes()
+    replace = Path.replace
+
+    def during_replace(path, target):
+        assert target == marker and path.parent == marker.parent
+        assert marker.read_bytes() == previous
+        if phase == "interrupted":
+            raise OSError("fixture publication error")
+        result = replace(path, target)
+        if phase == "retired":
+            target.unlink()
+        elif phase == "commit":
+            git(repo, "commit", "--allow-empty", "-qm", "fixture without cleanup")
+        return result
+
+    with monkeypatch.context() as patch, marker.with_suffix(".lock").open("a") as lock:
+        patch.setattr(Path, "replace", during_replace)
+        if phase == "busy":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not state.mark_reviewed(str(evidence), cwd=cwd)
+    if phase in {"interrupted", "busy"}:
+        assert marker.read_bytes() == previous
+    else:
+        assert not state.has_valid_review_marker(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    assert state.has_valid_review_marker(cwd)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("failure", ["commit", "transient", "error", "recovered", "successor"])
+def test_failed_confirmation_cannot_grant_review_credit(review_repo, monkeypatch, failure, legacy):
+    state, repo, evidence = review_repo
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    if legacy:
+        state._LEGACY_STATE_FILE.write_bytes(marker.read_bytes())
+    newer = dict(json.loads(marker.read_text()), newer=True)
+    epoch = state._commit_epoch
+    samples = 0
+
+    def sample(worktree):
+        nonlocal samples
+        samples += 1
+        if failure == "recovered" and samples < 3:
+            return None
+        if samples == 3:
+            if failure == "commit":
+                git(repo, "commit", "--allow-empty", "-qm", "after publication")
+            elif failure == "error":
+                raise OSError("fixture confirmation failure")
+            elif failure != "recovered":
+                if failure == "successor":
+                    replacement = marker.with_suffix(".new")
+                    replacement.write_text(json.dumps(newer))
+                    replacement.replace(marker)
+                return None
+        return epoch(worktree)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "_commit_epoch", sample)
+        if failure in {"commit", "recovered"}:
+            patch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+        assert not state.mark_reviewed(str(evidence), cwd=cwd)
+    assert samples == 3
+    assert json.loads(marker.read_text()) == (newer if failure == "successor" else {})
+    assert state.has_valid_review_marker(cwd) == (failure == "successor")
+    monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    assert state.has_valid_review_marker(cwd) == (failure == "successor")
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+
+
+def test_pending_file_from_interrupted_writer_is_never_review_credit(review_repo):
+    state, repo, evidence = review_repo
+    cwd = str(repo)
+    marker = state._state_file(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    pending = marker.with_suffix(".pending")
+    marker.replace(pending)
+    assert not state.has_valid_review_marker(cwd)
+    assert state.mark_reviewed(str(evidence), cwd=cwd)
+    assert not pending.exists()
+    assert state.has_valid_review_marker(cwd)
+
+
+@pytest.mark.parametrize("epochs", [(None, "known"), ("known", None)])
+def test_legacy_writer_refuses_mixed_epoch_availability(review_repo, monkeypatch, epochs):
+    state, repo, evidence = review_repo
+    monkeypatch.delenv("GENESIS_REQUIRE_REVIEW_EPOCH")
+    samples = iter(epochs)
+    monkeypatch.setattr(state, "_commit_epoch", lambda cwd: next(samples))
+    assert not state.mark_reviewed(str(evidence), cwd=str(repo))
+    assert not state._state_file(str(repo)).exists()
+
+
 def test_strict_reader_treats_parser_recursion_failure_as_invalid(review_repo, monkeypatch):
     state, repo, evidence = review_repo
     assert state.mark_reviewed(str(evidence), cwd=str(repo))

@@ -1285,33 +1285,29 @@ async def test_a_launch_failure_frees_the_slot_and_fails_the_receipt(db, native)
     assert runner._semaphore._value == free
 
 
-async def test_usage_is_written_with_the_terminal_state(db, native, monkeypatch):
-    """The usage totals ride in the terminal metadata, before set_turn_totals."""
+async def test_usage_and_totals_land_in_one_statement(db, native, monkeypatch):
+    """#5933 AM-1: the totals columns are written in the same statement as the
+    terminal metadata (they used to follow it as a second write, which a crash in
+    between could lose), so no separate totals write runs on this path. A FAILED
+    run, so the check does not lean on the success path's status write."""
     runner, _, invoker = native
-    invoker.run_streaming.return_value = output(cost_usd=0.3, input_tokens=5, output_tokens=9)
-    failed, release = asyncio.Event(), asyncio.Event()
-    original = cc_sessions.set_turn_totals
-    calls = 0
+    invoker.run_streaming.return_value = output(
+        cost_usd=0.3, input_tokens=5, output_tokens=9, is_error=True, error_message="synthetic"
+    )
 
-    async def flaky_totals(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            failed.set()
-            await release.wait()
-            raise RuntimeError("synthetic: died before totals")
-        return await original(*args, **kwargs)
+    async def separate_write(*_a, **_k):
+        raise AssertionError("totals must ride in the terminal metadata statement")
 
-    monkeypatch.setattr(cc_sessions, "set_turn_totals", flaky_totals)
+    monkeypatch.setattr(cc_sessions, "set_turn_totals", separate_write)
     req = request()
     sid = await prepare(db, req)
     await runner.adopt(sid, req)
-    await reached(failed)
-    meta = json.loads((await cc_sessions.get_by_id(db, sid))["metadata"])
-    assert meta["native_state"] == "succeeded"
-    assert meta["usage"] == {"cost_usd": 0.3, "input_tokens": 5, "output_tokens": 9}
-    release.set()
     await settled(runner, sid)
+    row = await cc_sessions.get_by_id(db, sid)
+    meta = json.loads(row["metadata"])
+    assert meta["native_state"] == "failed"
+    assert meta["usage"] == {"cost_usd": 0.3, "input_tokens": 5, "output_tokens": 9}
+    assert (row["cost_usd"], row["input_tokens"], row["output_tokens"]) == (0.3, 5, 9)
 
 
 async def _relay_run(db, native, tool_names, *, report=None, **changes):

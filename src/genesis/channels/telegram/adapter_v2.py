@@ -78,12 +78,25 @@ class TelegramAdapterV2(ChannelAdapter):
         autonomous_cli_gate: object | None = None,
         proposal_workflow: object | None = None,
         owner_id: int | None = None,
+        # Ordered providers (config-first, then fallback) go last so every
+        # pre-existing positional argument keeps its original slot.
+        tts_ordered_providers: list[TTSProvider] | tuple[TTSProvider, ...] | None = None,
     ):
         self.token = token
         self.owner_id = owner_id
         self.conversation_loop = conversation_loop
         self.allowed_users = allowed_users or set()
         self.whisper_model = whisper_model
+        # Legacy single-provider callers (tts_provider=) keep working: the
+        # provider joins the ordered list as fallback after any explicitly
+        # ordered providers, so passing only tts_provider= still builds the
+        # voice helper instead of silently losing voice.
+        effective_tts_providers: list = list(tts_ordered_providers or [])
+        if tts_provider is not None and not any(
+            p is tts_provider for p in effective_tts_providers
+        ):
+            effective_tts_providers.append(tts_provider)
+        self.tts_ordered_providers = effective_tts_providers or None
         self.tts_provider = tts_provider
         self._reply_waiter = reply_waiter
         self._engagement_tracker = engagement_tracker
@@ -114,10 +127,10 @@ class TelegramAdapterV2(ChannelAdapter):
         # the litellm_delegate._should_log_failure fix (commit cf71db2).
         self._last_offset_write: float | None = None
 
-        if tts_provider:
+        if effective_tts_providers:
             from genesis.channels.voice import VoiceDeliveryHelper
 
-            self._voice_helper = VoiceDeliveryHelper(tts_provider, config_loader)
+            self._voice_helper = VoiceDeliveryHelper(effective_tts_providers, config_loader)
         else:
             self._voice_helper = None
 

@@ -129,6 +129,90 @@ probe files, renames one onto the other, reads both back and deletes them. It
 stops with an error naming the backend when the server replaced the file, and
 also when the refusal could not be confirmed.
 
+## Seed and verify a batch
+
+Use the commissioned generation and the same backend, host and backup
+passphrase as `status`. Choose a window clear of scheduled backup and update
+work. Prepare a private directory of encrypted captures outside the backup
+clone. Use the archive tool's `backup` operation for all-project captures and
+copy retained flat `.jsonl.gpg` files into that private directory, preserving
+their bytes and modification times. The archive command reads the backup
+passphrase on standard input. Keep it out of command history and process
+arguments.
+
+**Freeze the seed inputs before publishing an inventory.** A later capture
+of the same transcript can replace its encrypted file at the same name.
+The inventory identifies the original bytes but cannot reconstruct an object
+that never uploaded. Stop writes while preparing a private, read-only copy.
+Include the hidden capture index. Keep the copy outside the working tree,
+backup clone and recursive capture sources. Allow space for a full copy
+if the filesystem cannot share unchanged blocks.
+
+For example, with private directories under `/private`, run these steps in
+the same Bash shell. Save the printed directory path with each batch ID.
+Use a new destination each time you refresh the working captures.
+
+```bash
+set -eu
+frozen=$(mktemp -d /private/seed-input.XXXXXXXX)
+cp -a --reflink=auto -- /private/captures/. "$frozen/"
+find "$frozen" -maxdepth 1 -type f -exec chmod 400 -- {} +
+chmod 500 -- "$frozen"
+printf '%s\n' "$frozen"
+bash scripts/transcript_pool_migration.sh seed new "$frozen" 900
+```
+
+For a retry, set `frozen` and `batch_id` to the saved values. Use a separate
+private output parent for verification.
+
+```bash
+bash scripts/transcript_pool_migration.sh seed "$batch_id" "$frozen" 900
+bash scripts/transcript_pool_migration.sh export "$batch_id" /private/exports 900
+```
+
+Supply a positive time budget in seconds. To start with a subset, append the
+exact capture filenames after the budget on `seed new`. With no names it
+selects every `.gpg` capture in the directory. Save the printed batch ID. Seed
+authenticates the captures and publishes a bound, immutable inventory before
+transferring objects. Once that inventory exists, retry by ID. Each retry
+reads and checks final ciphertext, stages only missing objects with matching
+local bytes, and leaves conflicting final bytes in place. If the inventory
+never reached the share, start a new batch from the same frozen inputs.
+
+Keep the directory and selected files read-only through successful seed and
+verified export of every batch that uses them. A timeout, interruption, or
+unresolved row means the copy is still needed. Never point a capture producer
+or a scheduled writer at it. Refresh only the writable working directory.
+For changed captures, freeze a new copy and give the new bytes a separate
+batch. If the original copy is lost before upload, recover the exact original
+ciphertext from another copy or leave the row unresolved. Preserve all seed
+data through cutover.
+
+With the Local backend, seed flushes staged files before promotion and flushes
+the inventory, objects and their directory entries before reporting success.
+An unsuccessful flush leaves the batch unconfirmed. Retry the same ID to check
+the existing bytes and finish the flush without replacing them.
+
+Export authenticates the selected inventory and verifies both the ciphertext
+and its decoded capture before installing the encrypted copy. It prints the
+path of a new private directory under the supplied output parent and preserves
+capture modification times. Publishing a capture requires a hard link or
+a filesystem that supports Linux's atomic no-replace rename. Success requires
+flushing the files and directory entries. A partial export leaves its verified
+files available and reports unresolved rows. A batch exits 1 for incomplete work,
+73 for contention, or 124 when its deadline expires. Each Local or SMB
+operation, including the first probe and each retry, gets at most the time
+left in the batch. A shorter configured operation timeout still applies.
+Disabling an operation timeout with zero leaves the batch limit in force.
+On cancellation or deadline the supervisor terminates the worker group,
+with two seconds for orderly shutdown. A GNU timeout also fences the worker group if the supervisor
+is forcibly stopped. An abrupt stop can leave private scratch or remote
+staging. Retry the published batch to verify the final objects.
+
+Seed batches are separate from dated backups. Continue ordinary backups during
+the migration and leave previously recoverable dates available. A successfully
+exported batch can recover its verified captures after local staging is lost.
+
 ## Historical snapshot retention
 
 Backup retains existing dated off-site snapshots while historical transcript

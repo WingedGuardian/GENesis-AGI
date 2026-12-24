@@ -1,0 +1,52 @@
+# Genesis harness parity
+
+This table describes the repository configuration for attended development.
+Update it as each client gains support. Local settings, client permissions and
+the working directory can affect which tools and instructions a session gets.
+
+| Capability | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
+| Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
+| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
+| Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
+| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
+
+Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
+for approval behavior and the restricted unattended tool set. Neither external
+client has Claude Code's full transcript processing, compaction and end-of-session
+hooks, cross-session visibility, PR updates or code graph reminders.
+
+## Project instruction delivery
+
+AGENTS.md now links to the [Genesis Capability Surface](capability-surface.md)
+instead of embedding it. Read that file on demand and resolve each skill path
+from the repository root. It lists tracked skills and action tools. It excludes
+local skill libraries, memory and cognitive tools. In a development worktree,
+run `python3 scripts/export_agents_md.py` after changing skills or MCP tools.
+Commit the generated file and any change to the managed link together.
+
+The [exporter tests](../../tests/test_scripts/test_export_agents_md.py) cap
+AGENTS.md at 24,000 UTF-8 bytes and GEMINI.md at 8,000. These are repository
+budgets. Antigravity 1.6.1 applies its 24,000-byte file limit after expanding
+includes and also has a combined rules budget of 20,000 tokens. Keep the link
+as ordinary Markdown. [Codex project instructions](https://developers.openai.com/codex/guides/agents-md/)
+share a default 32 KiB budget across the project hierarchy. No increase is
+required for this repository's root file.
+
+## How to check a client version
+
+In a disposable linked worktree, copy the two instruction files and the linked
+inventory. Append a fresh random value to the final line of AGENTS.md. Start
+fresh sessions from the root and a nested directory. Inspect the first model
+input or request the value without revealing it in the prompt or allowing
+file reads. Repeat without the marker as a negative control. Then permit a
+separate read of the inventory and verify a nested skill's exact path. In
+headless mode check the returned value and denied actions even on exit zero.
+
+On 2026-12-21 the final marker reached Codex 0.177.4 (CLI and app-server with
+a local test provider) and Antigravity 1.6.1 (headless) in both directories.
+The controls omitted the marker. A separate Antigravity read from the worktree
+root resolved the nested skill with permission to read the inventory. These
+checks cover fresh sessions with the project files in isolation. They leave
+interactive clients, existing sessions and other combinations of rules untested.

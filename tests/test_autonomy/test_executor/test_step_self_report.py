@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from genesis.autonomy.executor.step_dispatcher import StepDispatcher, _step_status
+from genesis.autonomy.executor.step_dispatcher import StepDispatcher, _block_kind, _step_status
 from genesis.cc.final_status import FinalStatus
 from genesis.cc.types import CCOutput
 
@@ -87,3 +87,31 @@ async def test_a_step_asks_for_a_report_and_a_reported_block_surfaces():
         "secrets.env denied",
         "partial",
     )
+
+
+@pytest.mark.parametrize(
+    ("parsed", "report", "kind"),
+    [
+        # A reported failure that decided the block: Cancel only (owner ruling).
+        ({}, FinalStatus("failed", "tests fail"), "step_failed"),
+        ({"status": "completed"}, FinalStatus("failed"), "step_failed"),
+        # A reported block is a question (Retry + Cancel).
+        ({}, DENIED, None),
+        # The step's own JSON status decided it: not a reported failure.
+        ({"status": "blocked"}, FinalStatus("failed", "x"), None),
+        ({"status": "failed"}, FinalStatus("failed"), None),
+        ({}, None, None),
+        ({}, FinalStatus("malformed"), None),
+        ({}, FinalStatus("completed", "done"), None),
+    ],
+)
+def test_the_block_kind_table(parsed, report, kind):
+    assert _block_kind(parsed, _out(report=report)) == kind
+
+
+async def test_a_reported_failure_blocks_with_the_step_failed_kind():
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(return_value=_out(report=FinalStatus("failed", "tests fail")))
+    sd = StepDispatcher(db=AsyncMock(), invoker=invoker, autonomous_dispatcher=None)
+    result = await sd.dispatch_step("t-1", {"idx": 0, "type": "code", "description": "s"}, [])
+    assert (result.status, result.block_kind) == ("blocked", "step_failed")
