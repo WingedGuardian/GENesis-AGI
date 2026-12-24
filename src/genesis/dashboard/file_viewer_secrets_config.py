@@ -112,7 +112,7 @@ def load_config() -> dict[str, Any]:
     return merged
 
 
-def kill_switch_set() -> bool:
+def _kill_switch_set() -> bool:
     """Is the env kill switch set? Any value except empty, ``0``, ``false``,
     ``no`` or ``off`` counts: an operator who writes ``=true`` or ``=yes``
     meant "off", and a switch that ignored them would leave the lever on."""
@@ -126,7 +126,7 @@ def effective_mode() -> str:
     Env kill switch -> ``off``. Master ``enabled`` not exactly True -> ``off``.
     Any ``mode`` other than the string ``"on"`` -> ``off``.
     """
-    if kill_switch_set():
+    if _kill_switch_set():
         return "off"
     try:
         cfg = load_config()

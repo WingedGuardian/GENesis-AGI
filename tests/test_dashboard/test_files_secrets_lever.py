@@ -551,6 +551,11 @@ def settings_dirs(tmp_path, monkeypatch):
     cfg.mkdir()
     monkeypatch.setattr(settings_mod, "_CONFIG_DIR", cfg)
     monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", cfg)
+    # The runtime's strict loader reads the same files the writers write, as
+    # it does on an install (base in config/, overlay in the user config dir).
+    monkeypatch.setattr(lever, "_base_path", lambda: cfg / "file_viewer_secrets.yaml")
+    monkeypatch.setattr("genesis._config_overlay._user_config_dir", lambda: cfg)
+    monkeypatch.delenv("GENESIS_FILE_VIEWER_SECRETS_DISABLED", raising=False)
     monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
     monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
     alert, resolve = AsyncMock(), AsyncMock()
@@ -1818,6 +1823,9 @@ async def test_a_writer_seeing_off_then_on_pages_a_new_period(db, root, monkeypa
         "resolve_file_viewer_secrets_alert",
         functools.partial(settings_mod.resolve_file_viewer_secrets_alert, db=db),
     )
+    await settings_mod.end_file_viewer_secrets_period_before_enable(
+        "user via test", was_on=False, will_be_on=True
+    )
     assert await settings_mod.apply_file_viewer_secrets_transition(
         "user via test", was_on=False, now_on=True, now_effective=True
     )
@@ -1881,3 +1889,111 @@ def test_the_kill_switch_reaches_the_mcp_settings_tool():
             allowed |= {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
     assert allowed, "no _MCP_VARS set literal found"
     assert "GENESIS_FILE_VIEWER_SECRETS_DISABLED" in allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", ["", "null\n", "dangling"])
+async def test_an_enable_the_runtime_will_not_honour_pages_nothing(settings_dirs, base):
+    """An empty, null or dangling base keeps the viewer off (the strict
+    loader), although the settings module's lenient read sees the overlay on.
+    The writer asks the runtime, so it raises nothing and warns nothing."""
+    settings_mod, cfg, alert, _ = settings_dirs
+    base_file = cfg / "file_viewer_secrets.yaml"
+    if base == "dangling":
+        base_file.symlink_to(cfg / "missing.yaml")
+    else:
+        base_file.write_text(base)
+    on = await settings_mod._impl_settings_update("file_viewer_secrets", {"mode": "on"})
+    assert on.get("status") == "applied"
+    assert "warning" not in on
+    alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_tick_between_publish_and_raise_keeps_the_new_periods_row(db, root, monkeypatch):
+    """A writer ends the old period before it publishes the enable; a tick
+    that sees the new config first opens (and may page) the new period's row.
+    The writer's raise after the publish must fold into that row: it stays the
+    one open row, keeps its surfacing, and nothing pages again."""
+    import functools
+
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    # An old period: paged, still open, then the config goes off by hand.
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (old,) = await _open_lever_alerts(db)
+    await _mark_surfaced(db, old["id"])
+    _set_lever(root, 'mode: "off"\n')
+
+    monkeypatch.setattr(
+        settings_mod,
+        "write_file_viewer_secrets_alert",
+        functools.partial(settings_mod.write_file_viewer_secrets_alert, db=db),
+    )
+    monkeypatch.setattr(
+        settings_mod,
+        "resolve_file_viewer_secrets_alert",
+        functools.partial(settings_mod.resolve_file_viewer_secrets_alert, db=db),
+    )
+    # The writer, before publishing: the old period ends.
+    await settings_mod.end_file_viewer_secrets_period_before_enable(
+        "user via test", was_on=False, will_be_on=True
+    )
+    # Published; a tick sees it first and opens the new period's row, which pages.
+    _set_lever(root, 'mode: "on"\n')
+    await _check_file_viewer_secrets_exposure(db)
+    (new,) = await _open_lever_alerts(db)
+    assert new["id"] != old["id"]
+    await _mark_surfaced(db, new["id"])
+
+    # The writer's raise after the publish.
+    await settings_mod.apply_file_viewer_secrets_transition(
+        "user via test", was_on=False, now_on=True, now_effective=True
+    )
+
+    assert [r["id"] for r in await _open_lever_alerts(db)] == [new["id"]]
+    assert await _unsurfaced_lever_alerts(db) == []
+    rows = {r["id"]: r for r in await _lever_rows(db)}
+    assert rows[old["id"]]["content_hash"] == _ENDED_HASH
+    assert rows[new["id"]]["content_hash"] == _LIVE_HASH
+
+
+@pytest.mark.asyncio
+async def test_the_tick_waits_out_a_writer_holding_the_config_lock(db, root, tmp_path, monkeypatch):
+    """The tick reconciles under the settings writers' lock, so its read and
+    its alert writes cannot interleave with a writer's. While a writer holds
+    the lock the tick skips (no row written); the next tick decides."""
+    import genesis._config_overlay as overlay
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", tmp_path / "lockcfg")
+    monkeypatch.setattr(overlay, "_CONFIG_LOCK_TIMEOUT", 0.2)
+    _set_lever(root, 'mode: "on"\n')
+
+    async with settings_mod._settings_write_lock():
+        await _check_file_viewer_secrets_exposure(db)
+        assert await _lever_rows(db) == []
+
+    await _check_file_viewer_secrets_exposure(db)
+    assert len(await _open_lever_alerts(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_config_lock_does_not_silence_the_tick(db, root, tmp_path, monkeypatch):
+    """Only a busy lock skips a tick. A lock that cannot be used at all (here
+    the lock path is a directory) must not leave a hand-edited enable without
+    its alarm: the tick reconciles without the lock."""
+    import genesis.mcp.health.settings as settings_mod
+    from genesis.awareness.loop import _check_file_viewer_secrets_exposure
+
+    cfg = tmp_path / "lockcfg"
+    cfg.mkdir()
+    (tmp_path / ".lockcfg-write.lock").mkdir()
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", cfg)
+    _set_lever(root, 'mode: "on"\n')
+
+    await _check_file_viewer_secrets_exposure(db)
+    assert len(await _open_lever_alerts(db)) == 1

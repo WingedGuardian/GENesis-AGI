@@ -2662,6 +2662,7 @@ async def _impl_settings_update(
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
+    secrets_turned_on = False
     try:
         async with (nullcontext() if dry_run else _settings_write_lock()):
             ego_base = ego_overlay = None
@@ -2745,6 +2746,14 @@ async def _impl_settings_update(
             # Atomic write to .local.yaml (provenance-stamped: user-set config must
             # never read as an anomaly to a future session).
             local_file = _local_filename(entry.config_filename)
+            if domain == "file_viewer_secrets":
+                await end_file_viewer_secrets_period_before_enable(
+                    actor,
+                    was_on=secrets_lever_was_on,
+                    will_be_on=file_viewer_secrets_on(
+                        _deep_merge(_load_yaml(entry.config_filename), new_local)
+                    ),
+                )
             try:
                 _atomic_yaml_write(local_file, new_local, provenance=actor)
             except Exception:
@@ -2754,6 +2763,13 @@ async def _impl_settings_update(
                     exc_info=True,
                 )
                 return {"domain": domain, "error": "Failed to write local config file"}
+            if domain == "file_viewer_secrets":
+                secrets_turned_on = await apply_file_viewer_secrets_transition(
+                    actor,
+                    was_on=secrets_lever_was_on,
+                    now_on=file_viewer_secrets_on(_load_yaml_merged(entry.config_filename)),
+                    now_effective=file_viewer_secrets_visible(),
+                )
 
     except ConfigWriteLockError:
         logger.warning("Could not lock local configuration for %s", domain, exc_info=True)
@@ -2793,16 +2809,8 @@ async def _impl_settings_update(
         # Gate restored: resolve the standing alert immediately so a stale
         # "running without approval" critical cannot page after re-enable.
         await resolve_gate_disable_alert(actor)
-    if domain == "file_viewer_secrets":
-        after = _load_yaml_merged(entry.config_filename)
-        turned_on = await apply_file_viewer_secrets_transition(
-            actor,
-            was_on=secrets_lever_was_on,
-            now_on=file_viewer_secrets_on(after),
-            now_effective=file_viewer_secrets_effective(after),
-        )
-        if turned_on:
-            result["warning"] = FILE_VIEWER_SECRETS_ON_WARNING
+    if secrets_turned_on:
+        result["warning"] = FILE_VIEWER_SECRETS_ON_WARNING
 
     return result
 
@@ -2841,45 +2849,62 @@ def file_viewer_secrets_turns_on(current: dict, changes: dict) -> bool:
     return file_viewer_secrets_on(merged)
 
 
-def file_viewer_secrets_effective(cfg: dict) -> bool:
-    """Is the lever EFFECTIVELY on under this merged config?
+def file_viewer_secrets_visible() -> bool:
+    """Is the viewer showing secrets right now? The runtime's own answer,
+    ``file_viewer_secrets_config.secrets_visible``: its strict loader (off on
+    an unreadable, empty or dangling layer) plus the env kill switch.
 
-    :func:`file_viewer_secrets_on` plus the env kill switch, the rule
-    ``file_viewer_secrets_config.effective_mode`` applies. A settings writer
-    raises its alert only when this holds, so a kill-switched enable pages
-    nothing; the dispatched-session refusal stays on the config alone.
+    A settings writer raises its alert only when this holds, and asks it
+    rather than rebuilding the answer from its own, more lenient config read,
+    so a write the runtime will not honour pages nothing. The
+    dispatched-session refusal stays on the config alone.
     """
-    from genesis.dashboard.file_viewer_secrets_config import kill_switch_set
+    from genesis.dashboard.file_viewer_secrets_config import secrets_visible
 
-    return file_viewer_secrets_on(cfg) and not kill_switch_set()
+    return secrets_visible()
+
+
+async def end_file_viewer_secrets_period_before_enable(
+    actor: str, *, was_on: bool, will_be_on: bool
+) -> None:
+    """The settings writers' first alert step: run inside the config write
+    lock, BEFORE the overlay is published.
+
+    A write that turns the CONFIG from off to on (:func:`file_viewer_secrets_on`
+    before, and of the overlay about to be written) ends the previous period
+    here: a writer that saw the config off has seen that period end, so its
+    old row must not absorb the new alert. Doing it before publication means a
+    tick that sees the new config first opens the NEW period's row, and no
+    later step of this writer can mistake that row for the old period's.
+    """
+    if will_be_on and not was_on:
+        await resolve_file_viewer_secrets_alert(actor)
 
 
 async def apply_file_viewer_secrets_transition(
     actor: str, *, was_on: bool, now_on: bool, now_effective: bool
 ) -> bool:
-    """The settings writers' alert step after a write.
+    """The settings writers' second alert step: run inside the config write
+    lock, AFTER the overlay is published (the previous period was already
+    ended by :func:`end_file_viewer_secrets_period_before_enable`).
 
     *was_on* and *now_on* are the CONFIG before and after the write
-    (:func:`file_viewer_secrets_on`); *now_effective* adds the kill switch
-    (:func:`file_viewer_secrets_effective`). A period ends only on a config
-    off: the kill switch is read from the writer's own environment, which can
-    differ from the server's, so it never ends a period here; the tick, in the
-    server, owns that.
+    (:func:`file_viewer_secrets_on`); *now_effective* is the runtime's own
+    answer (:func:`file_viewer_secrets_visible`: strict loader plus kill
+    switch). A period ends only on a config off: the runtime answer is read in
+    the writer's process, whose environment can differ from the server's, so
+    it never ends a period here; the tick, in the server, owns that.
 
     Config off -> resolve and end the period, as the tick does. Config off ->
-    on -> end the previous period FIRST, then raise if effectively on: a writer
-    that saw the config off has seen that period end, so the new one must page
-    even when no tick saw the off (its old row would otherwise absorb the new
-    alert). Config on -> on -> nothing; the tick keeps the open row. Returns
-    True when this write raised the alert.
+    on -> raise if effectively on; a row the tick already opened for the new
+    period absorbs it (one open row per identity), so its surfacing survives.
+    Config on -> on -> nothing; the tick keeps the open row. Returns True when
+    this write turned the viewer on.
     """
     if not now_on:
         await resolve_file_viewer_secrets_alert(actor)
         return False
-    if was_on:
-        return False
-    await resolve_file_viewer_secrets_alert(actor)
-    if not now_effective:
+    if was_on or not now_effective:
         return False
     await write_file_viewer_secrets_alert(actor)
     return True
@@ -3024,6 +3049,29 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
     """
     if db is None:
         return
+    # Under the settings writers' lock: the tick's read of the state and its
+    # alert writes cannot interleave with a writer's (end the old period,
+    # publish, raise), in this process or the MCP one. A busy lock (it timed
+    # out) skips this tick; the next one decides. A lock that cannot be used
+    # at all (cannot be opened, not a regular file) must not silence the one
+    # alarm a hand edit of the YAML has, so the tick then runs without it.
+    try:
+        async with _settings_write_lock():
+            await _reconcile_file_viewer_secrets_alert_locked(db)
+        return
+    except ConfigWriteLockError as exc:
+        if isinstance(exc.__cause__, TimeoutError):
+            logger.debug("file_viewer_secrets reconcile skipped: config lock busy", exc_info=True)
+            return
+        logger.warning(
+            "file_viewer_secrets reconcile: config lock unusable, reconciling without it",
+            exc_info=True,
+        )
+    await _reconcile_file_viewer_secrets_alert_locked(db)
+
+
+async def _reconcile_file_viewer_secrets_alert_locked(db) -> None:
+    """:func:`reconcile_file_viewer_secrets_alert`'s body, run under the lock."""
     try:
         from genesis.dashboard.file_viewer_secrets_config import secrets_visible
 

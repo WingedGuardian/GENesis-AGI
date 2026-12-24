@@ -20,9 +20,9 @@ from genesis.mcp.health.settings import (
     _local_filename,
     _prepare_ego_settings_write,
     _settings_write_lock,
-    file_viewer_secrets_effective,
     file_viewer_secrets_on,
     file_viewer_secrets_turns_on,
+    file_viewer_secrets_visible,
     gate_disable_error,
 )
 
@@ -241,12 +241,36 @@ async def settings_update(domain_name: str):
                 _load_yaml_local(domain.config_filename), changes,
             )
             local_file = _local_filename(domain.config_filename)
+            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
+            # The full merged view, returned below.
+            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # The secrets lever's alert steps run in the lock, around the
+                # publish (mcp/health/settings.py): the previous period ends
+                # before it, the new one is raised after it.
+                from genesis.mcp.health.settings import (
+                    apply_file_viewer_secrets_transition,
+                    end_file_viewer_secrets_period_before_enable,
+                )
+
+                await end_file_viewer_secrets_period_before_enable(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    will_be_on=file_viewer_secrets_on(merged),
+                )
             _atomic_yaml_write(
                 local_file, new_local, provenance="user via dashboard PUT",
             )
-            # Return the full merged view
-            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
-            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # Announced through the same critical-observation page the MCP
+                # path uses (paged to Telegram by the server's
+                # critical-observations job).
+                await apply_file_viewer_secrets_transition(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    now_on=file_viewer_secrets_on(merged),
+                    now_effective=file_viewer_secrets_visible(),
+                )
         logger.info("Settings domain '%s' updated via dashboard (local overlay)", domain_name)
         if (
             domain_name == "autonomous_cli_policy"
@@ -261,17 +285,6 @@ async def settings_update(domain_name: str):
             from genesis.mcp.health.settings import resolve_gate_disable_alert
 
             await resolve_gate_disable_alert("user via dashboard PUT")
-        if domain_name == "file_viewer_secrets":
-            # Announced through the same critical-observation page the MCP path
-            # uses (paged to Telegram by the server's critical-observations job).
-            from genesis.mcp.health.settings import apply_file_viewer_secrets_transition
-
-            await apply_file_viewer_secrets_transition(
-                "user via dashboard PUT",
-                was_on=secrets_lever_was_on,
-                now_on=file_viewer_secrets_on(merged),
-                now_effective=file_viewer_secrets_effective(merged),
-            )
         _strip_hidden(domain, merged)
         return jsonify({
             "domain": domain_name,
