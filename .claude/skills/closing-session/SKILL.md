@@ -681,6 +681,7 @@ GitHub failure by retargeting a PR that was fine.
 | `ci` | `red` | Classify `introduced \| inherited \| environment` WITH evidence. Do §0 first — an inherited red is very often already fixed on main. |
 | `ci` | `pending` | Still running. Wait and re-read; never propose a merge on pending. |
 | `ci` | `absent` / `incomplete` | The suite never ran, or a required workflow is missing from the rollup. Usually a conflicting branch or a dropped trigger — check `mergeable` before anything else. **Counts as a failure ONLY in the canonical public repo** (`check_pr_report` increments on these two states only where `_scheduled_gate_applies(repo)` holds): a private fork, the voice repo and the backups repo run no such workflow, so `absent` there is the normal state and not a block. Read the repo before treating it as one. |
+| `ci` | any state, with *"this fork PR changes N file(s) that define CI"* | A fork PR's run uses the PR's own copy of the workflows and of what their steps run. When the PR changes a listed CI-defining file (anything under `.github/`, a check script, a scanner's config or an ignore file: `_CI_DEFINITION_PREFIXES`, `_CI_DEFINITION_FILES`, `_CI_DEFINITION_BASENAMES`), on the canonical repo this row blocks in every state and the `scheduled-claude` row grants no outside-contribution exemption (`_fork_ci_edit`). The list is a floor: it adds a block, and a path missing from it leaves the PR judged as before, so it is no proof that the run was untouched. Read what the PR changed in the named files. Merging on that CI is the owner's CI override; a `leaks` marker at the head still satisfies the other row. *"could not check"* means the file list or the fork flag was unreadable: re-read. |
 | `base-branch` | `BLOCK` — *"targets base 'X', not the default branch 'Y'"* | The base really is wrong. Retarget — or, for a deliberate stacked PR and on the owner's yes, append `# stale-review-override`. |
 | `base-branch` | `BLOCK` — *"could not confirm … (base=?, default=?)"* | **Not a base problem: the query failed.** Fail-closed, so it wears the same label. RETRY the read. Retargeting here changes a base that was never shown to be wrong. |
 | `pin-receipts` | `BLOCK` | Moves the CC pin without its receipts. The detail lines name what is missing. |
@@ -1004,7 +1005,8 @@ it** (owner ruling, 2026-10-19):
 - any override sigil. The gate's messages name the decision in words ("get the
   owner's CI override", or with no owner present "leave the PR for the owner; it
   needs their CI override") and never print the syntax; this list gives it:
-  `# ci-override` (CI override): merge on red, pending or missing CI;
+  `# ci-override` (CI override): merge on red, pending or missing CI, or on the
+  CI of a fork PR that changes CI-defining files;
   `# stale-review-override` (stale-review override): merge on Codex's own clean
   verdict on an earlier commit of the PR when that is Codex's newest word there
   (bound to the head), or onto a non-default base;
@@ -2688,7 +2690,10 @@ findings below, a gated `gh pr merge`:
   puts the requirement back, a leaks review that ran and objected is never overruled,
   `--check-pr` shows `leaks not required: outside contribution by <login>`, and a fork
   PR the exemption could not clear says why in its block message
-  (`_outside_contribution`). Text written into the squash commit at merge time
+  (`_outside_contribution`). A fork PR that changes a listed CI-defining file (anything
+  under `.github/`, a check script, a scanner's config or an ignore file) does not get
+  this exemption, because it rests on that PR's own `leak-detector` run
+  (`_fork_ci_edit`; the list is a floor, not a proof). Text written into the squash commit at merge time
   (`gh pr merge --body`) is not covered, as before. The block message is an **inventory**, not a diagnosis: under each missing
   kind it lists EVERY marker block the scan found that names that kind, with its
   status, and hides nothing. Run `python3 scripts/hooks/git_push_guard.py --check-pr <N>`
@@ -2729,7 +2734,11 @@ findings below, a gated `gh pr merge`:
   to that (name, workflow) pair; `_MECHANICAL_RESCAN_BY_KIND`), and NEVER when any
   refused `leaks` marker — or any blocking finding the scan could not credit to a head
   or kind (a tie, a malformed marker) — exists anywhere in the PR (the head axis is not
-  a time axis — a later acceptance at an older head must not outrank a refusal). `--check-pr` renders a
+  a time axis — a later acceptance at an older head must not outrank a refusal). It is
+  never carried forward on a FORK PR, whatever that PR touches: there the `leak-detector`
+  run is the PR's own copy of the scan, without the private-pattern step, so a fork PR
+  whose head moved past its `leaks` review needs a fresh one (or the owner's
+  scheduled-review override), and its block message says so. `--check-pr` renders a
   carried marker as `ok (leaks carried from <sha>, leak-detector green at head)`, never
   as `ok (at head)`. Measured motive: 6 of 10 sampled multi-push PRs were blocked purely
   because the routine does not re-stamp after a push, and the override had become
@@ -2763,8 +2772,10 @@ findings below, a gated `gh pr merge`:
   it is a relaxation, and it prints a NOTE when the key is present in `genesis.yaml` (#1903). An UNREADABLE CI read
   (`unknown`) fails OPEN, unlike mergeable `UNKNOWN`. Off the canonical repo
   `absent`/`incomplete` fail open too (another repo may legitimately have no CI,
-  or a differently-named suite). Waive with `# ci-override`
-  (never `--admin`).
+  or a differently-named suite). On the canonical repo a fork PR that changes
+  CI-defining files blocks here in EVERY state, green included, and one block names
+  it together with any red, pending or missing CI (`_fork_ci_edit`). Waive with
+  `# ci-override` (never `--admin`).
 - **Override sigils are split by boundary** — `# review-override` waives ONLY the
   finding scans (the review-body verdict, an unreadable inline scan and the P2
   score), and **never an inline floor finding it can read** (#4933; whether the
