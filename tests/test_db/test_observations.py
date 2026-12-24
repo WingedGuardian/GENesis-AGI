@@ -859,6 +859,176 @@ async def test_reopen_clears_the_resolution_and_keeps_surfaced_at(db):
     assert await observations.reopen(db, "missing") is False
 
 
+async def _resume(db, content_hash="hash-a"):
+    return await observations.resume_period(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash=content_hash,
+    )
+
+
+async def _set_notes(db, row_id, notes):
+    """Resolve *row_id* with exactly *notes* (NULL included, which
+    :func:`observations.resolve` cannot write)."""
+    await db.execute(
+        "UPDATE observations SET resolved = 1, resolved_at = '2026-01-04T00:00:00', "
+        "resolution_notes = ? WHERE id = ?",
+        (notes, row_id),
+    )
+    await db.commit()
+
+
+async def _rekey(db, **kw):
+    return await observations.rekey(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        from_hash="old-id",
+        to_hash="new-id",
+        **kw,
+    )
+
+
+async def _hash_of(db, row_id):
+    return (await observations.get_by_id(db, row_id))["content_hash"]
+
+
+async def test_resume_period_with_no_row_is_a_new_period(db):
+    assert await _resume(db, "hash-none") is False
+
+
+async def test_resume_period_with_the_newest_row_open_creates_nothing(db):
+    await _hashed(db, "r1", "hash-a")
+    assert await _resume(db) is True
+    assert await _open(db, "r1")
+
+
+@pytest.mark.parametrize("notes", ["auto-expired (TTL)", "auto-expired (TTL, migration sweep)"])
+async def test_resume_period_reopens_a_ttl_closed_row_keeping_its_surfacing(db, notes):
+    await _hashed(db, "r1", "hash-a")
+    await observations.mark_surfaced(db, ["r1"], "2026-01-01T01:00:00")
+    surfaced = (await observations.get_by_id(db, "r1"))["surfaced_at"]
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 0
+    assert row["resolved_at"] is None and row["resolution_notes"] is None
+    assert row["expires_at"] > "2026-01-04"  # one TTL from now
+    assert row["surfaced_at"] == surfaced  # already paged: does not page again
+    assert row["surfaced_count"] == 1
+
+
+@pytest.mark.parametrize("notes", ["", None, "seen", "merged", "gate re-enabled via a tick"])
+async def test_resume_period_reopens_a_row_closed_before_it_was_surfaced(db, notes):
+    """Whatever closed it, a row that never paged is reopened unsurfaced, so
+    it still pages."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 0 and row["resolution_notes"] is None
+    assert row["surfaced_at"] is None
+
+
+@pytest.mark.parametrize("notes", ["", None, "seen", "merged", "gate re-enabled via a tick"])
+async def test_resume_period_keeps_a_row_closed_after_it_was_surfaced_quiet(db, notes):
+    """Any close after the page silences the rest of the period, whoever
+    closed it and whatever its notes say (owner ruling)."""
+    await _hashed(db, "r1", "hash-a")
+    await observations.mark_surfaced(db, ["r1"], "2026-01-01T01:00:00")
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True  # same period: the caller creates nothing
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 1
+    assert row["resolution_notes"] == notes
+
+
+async def test_resume_period_looks_only_at_the_newest_row(db):
+    await _hashed(db, "old", "hash-a", created_at="2026-01-01T00:00:00")
+    await _hashed(db, "new", "hash-a", created_at="2026-01-03T00:00:00")
+    await observations.mark_surfaced(db, ["old", "new"], "2026-01-03T01:00:00")
+    await _set_notes(db, "old", "auto-expired (TTL)")
+    await _set_notes(db, "new", "seen")
+    assert await _resume(db) is True
+    assert not await _open(db, "old")  # an older TTL-closed row is not reopened
+    assert not await _open(db, "new")
+
+    # The other way round: a TTL-closed newest row is reopened over an older
+    # closed one.
+    await _hashed(db, "newest", "hash-a", created_at="2026-01-05T00:00:00")
+    await _set_notes(db, "newest", "auto-expired (TTL)")
+    assert await _resume(db) is True
+    assert await _open(db, "newest")
+    assert not await _open(db, "new")
+
+
+async def test_rekey_moves_only_rows_of_the_priority(db):
+    await _hashed(db, "crit", "old-id")
+    await _hashed(db, "low", "old-id", priority="low")
+    await _set_notes(db, "crit", "seen")
+
+    assert await _rekey(db, priority="critical") == 1
+
+    crit = await observations.get_by_id(db, "crit")
+    assert crit["content_hash"] == "new-id" and crit["resolution_notes"] == "seen"
+    assert await _hash_of(db, "low") == "old-id"
+
+
+async def test_rekey_open_only_leaves_closed_rows(db):
+    await _hashed(db, "open", "old-id")
+    await _hashed(db, "closed", "old-id")
+    await _set_notes(db, "closed", "auto-expired (TTL)")
+
+    assert await _rekey(db, open_only=True) == 1
+
+    assert await _hash_of(db, "open") == "new-id"
+    assert await _hash_of(db, "closed") == "old-id"
+
+
+async def test_rekey_unfiltered_moves_every_row_keeping_its_state(db):
+    await _hashed(db, "open", "old-id")
+    await _hashed(db, "closed", "old-id", priority="low")
+    await observations.mark_surfaced(db, ["closed"], "2026-01-01T01:00:00")
+    await _set_notes(db, "closed", "seen")
+    await _hashed(db, "other", "other-id")
+
+    assert await _rekey(db) == 2
+
+    assert await _hash_of(db, "open") == "new-id" and await _open(db, "open")
+    closed = await observations.get_by_id(db, "closed")
+    assert closed["content_hash"] == "new-id"
+    assert closed["resolution_notes"] == "seen" and closed["surfaced_at"] is not None
+    assert await _hash_of(db, "other") == "other-id"
+    # Nothing is left under the old identity: the next period starts clean.
+    assert await _resume(db, "old-id") is False
+
+
+async def test_refresh_open_expiry_priority_filter(db):
+    await _hashed(db, "crit", "hash-a", expires_at="2026-01-02T00:00:00")
+    await _hashed(db, "low", "hash-a", priority="low", expires_at="2026-01-02T00:00:00")
+
+    assert (
+        await observations.refresh_open_expiry(
+            db,
+            source="tunnel_monitor",
+            type="infrastructure_alert",
+            content_hash="hash-a",
+            priority="critical",
+        )
+        == 1
+    )
+
+    assert (await observations.get_by_id(db, "crit"))["expires_at"] > "2026-01-04"
+    assert (await observations.get_by_id(db, "low"))["expires_at"] == "2026-01-02T00:00:00"
+
+
 async def test_set_expires_at_moves_only_an_open_row(db):
     await _hashed(db, "e1", "hash-a")
     assert await observations.set_expires_at(db, "e1", "2026-01-09T00:00:00") is True
