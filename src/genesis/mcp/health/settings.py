@@ -2780,25 +2780,22 @@ async def resolve_gate_disable_alert(actor: str) -> None:
         from genesis.env import genesis_db_path
 
         async with get_raw_db(genesis_db_path()) as db:
-            # A row already closed (by the TTL, or dismissed by hand): mark
-            # its off period ended, so a later off period pages a new row
-            # instead of resuming this one. This runs BEFORE the resolve: a
-            # tick that reopens the row in between is then closed by the
-            # resolve, never left open.
-            await _observations.end_period(
-                db,
-                source=_GATE_DISABLE_ALERT_SOURCE,
-                type=_GATE_DISABLE_ALERT_TYPE,
-                content_hash=_GATE_DISABLE_ALERT_HASH,
-                ended_prefix=_GATE_DISABLE_ALERT_ENDED_PREFIX,
-                resolution_notes=f"gate re-enabled via {actor} (after its row was closed)",
-            )
             await _observations.resolve_by_source_and_type(
                 db,
                 source=_GATE_DISABLE_ALERT_SOURCE,
                 type=_GATE_DISABLE_ALERT_TYPE,
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"gate re-enabled via {actor}",
+            )
+            # Then end the off period: its rows move to the ended identity, so
+            # the next off period starts with nothing under the live one and
+            # pages once. After the resolve, so no open row is left behind.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
             )
     except Exception:
         logger.warning("Gate-disable alert resolve failed", exc_info=True)
@@ -2813,20 +2810,24 @@ _GATE_DISABLE_ALERT_TYPE = "infrastructure_alert"
 #: Not a hex digest on purpose: an observation written through
 #: ``observation_write`` gets the sha256 of its content as its hash, so no such
 #: row can share this identity, refresh it and keep the real alert from paging.
+#: It holds the rows of the CURRENT off period only.
 _GATE_DISABLE_ALERT_HASH = "alert:approval-gate-off"
-#: The identity rows written before this change carry. An open CRITICAL one is
-#: kept as the current alert rather than doubled; a forged critical row would
-#: page by itself, so matching only critical rows silences nothing.
+#: Where an off period's rows move once the gate is seen on
+#: (``observations.rekey``): history only, never read to decide a page.
+_GATE_DISABLE_ALERT_ENDED_HASH = "alert:approval-gate-off:ended"
+#: The identity rows written before this change carry. Each tick moves the
+#: OPEN critical ones to the current identity (``observations.rekey``), keeping
+#: their state, so an upgrade neither doubles nor re-pages an open alert; a
+#: forged critical row would page by itself, so moving only critical rows
+#: silences nothing. A closed legacy row stays where it is: it may belong to an
+#: off period that ended long ago, and under the current identity it would read
+#: as this period's closed row and silence it.
 _GATE_DISABLE_ALERT_LEGACY_HASH = hashlib.sha256(b"approval_gate_disabled_alert").hexdigest()
 #: A system alert, whoever triggers it. Explicit because ``observations.create``
 #: otherwise derives the origin from the calling session's env first, and its
 #: dedupe matches on origin: an owner-session MCP writer (``owner``) and the
 #: server tick (``first_party``) would each open a row and page twice.
 _GATE_DISABLE_ALERT_ORIGIN = "first_party"
-#: Every note written when the gate is seen back on starts with this, so the
-#: off period's end is recognisable (``observations.resume_period``) whether
-#: a tick or a settings writer saw it, and whatever closed the row before.
-_GATE_DISABLE_ALERT_ENDED_PREFIX = "gate re-enabled"
 
 #: The critical-observations job sends only the first 200 characters of an
 #: alert to Telegram, so the remediation comes first and the whole text is
@@ -2880,30 +2881,29 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
     reads the same loader), so the alert follows those defaults. Never raises.
 
     It pages ONCE per off period, with no reminders while the gate stays off
-    (owner ruling). ``infrastructure_alert`` rows carry a 3-day TTL, so every
-    tick that finds the gate still off restarts the open row's TTL
-    (``refresh_open_expiry``) instead of letting the daily expiry sweep close
-    it and a fresh, unsurfaced row page again. If the TTL closed it anyway
-    (the boot-time migration sweep after an outage longer than the TTL), the
-    first tick reopens that already-paged row (``resume_period``), so it
-    stays one alert per off period, outages included. The owner's dismiss (a
-    signed-in dashboard resolve, which marks it ``owner_dismiss_notes``)
-    silences the current off period: no new row and no page until the gate is
-    seen on. A row anything else resolved (a session's
-    ``observation_resolve``, a reflection dedup) is reopened, keeping its
-    surfacing, so it stays visible without paging again. Seeing the gate
-    on (here or in :func:`resolve_gate_disable_alert`) closes the row, or
-    marks an already-closed one, with notes starting
-    ``_GATE_DISABLE_ALERT_ENDED_PREFIX`` (``end_period``); the next off
+    (owner ruling). The period lives in the rows' identity, not their notes:
+    the current off period's rows sit under ``_GATE_DISABLE_ALERT_HASH``.
+    ``infrastructure_alert`` rows carry a 3-day TTL, so every tick that finds
+    the gate still off restarts the open row's TTL (``refresh_open_expiry``)
+    instead of letting the daily expiry sweep close it and a fresh, unsurfaced
+    row page again. With no row open, ``resume_period`` decides: a row the TTL
+    closed anyway (the boot-time migration sweep after an outage longer than
+    the TTL) is reopened without paging again; a row closed before it was ever
+    surfaced is reopened and still pages; a row closed after it paged, by
+    anyone (the owner's dismiss, a reflection dedup, a session's
+    ``observation_resolve``), silences the rest of the off period (owner
+    ruling, non-owner closes included). Seeing the gate on (here or in
+    :func:`resolve_gate_disable_alert`) resolves the open row, then moves every
+    row of the period to ``_GATE_DISABLE_ALERT_ENDED_HASH``; the next off
     period opens, and pages, one new row.
 
     A dashboard Settings disable still sends its own direct Telegram notice,
     so the owner gets that notice plus this alert.
 
-    The limit is what gets observed: an on-then-off cycle that no tick and no
-    settings writer sees (made entirely while the runtime is down, or between
-    two ticks by a route that is not a settings writer) reads as one
-    continuous off period, so it neither pages again nor undoes a dismiss.
+    The inherent limit is what gets observed: an on-then-off cycle that no
+    tick and no settings writer sees (made entirely while the runtime is down,
+    or between two ticks by a route that is not a settings writer) reads as
+    one continuous off period, so it neither pages again nor undoes a close.
     """
     if db is None:
         return
@@ -2929,28 +2929,33 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
 
         from genesis.db.crud import observations as _observations
 
+        await _observations.rekey(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            from_hash=_GATE_DISABLE_ALERT_LEGACY_HASH,
+            to_hash=_GATE_DISABLE_ALERT_HASH,
+            priority="critical",
+            open_only=True,
+        )
         now = _datetime.now(_UTC).isoformat()
         if gate_on:
-            # A row already closed (by a TTL sweep while the runtime was down,
-            # or dismissed by hand) during an off period that has now ended:
-            # mark it ended, so the next off period opens and pages a new row
-            # instead of resuming this one. Before the resolve, as in
-            # resolve_gate_disable_alert.
-            await _observations.end_period(
-                db,
-                source=_GATE_DISABLE_ALERT_SOURCE,
-                type=_GATE_DISABLE_ALERT_TYPE,
-                content_hash=_GATE_DISABLE_ALERT_HASH,
-                ended_prefix=_GATE_DISABLE_ALERT_ENDED_PREFIX,
-                resolution_notes="gate re-enabled (seen via its effective state, after its row was closed)",
-            )
             await _observations.resolve_by_source_and_type(
                 db,
                 source=_GATE_DISABLE_ALERT_SOURCE,
                 type=_GATE_DISABLE_ALERT_TYPE,
                 resolved_at=now,
                 resolution_notes="gate re-enabled (seen via its effective state)",
-                content_hashes=[_GATE_DISABLE_ALERT_HASH, _GATE_DISABLE_ALERT_LEGACY_HASH],
+                content_hashes=[_GATE_DISABLE_ALERT_HASH],
+            )
+            # Then end the off period, as in resolve_gate_disable_alert: its
+            # rows move to the ended identity, so the next off period pages once.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
             )
             return
         # Page ONCE per off period (owner ruling): while a row is open, each
@@ -2963,25 +2968,18 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
             source=_GATE_DISABLE_ALERT_SOURCE,
             type=_GATE_DISABLE_ALERT_TYPE,
             content_hash=_GATE_DISABLE_ALERT_HASH,
-        ) or await _observations.refresh_open_expiry(
-            db,
-            source=_GATE_DISABLE_ALERT_SOURCE,
-            type=_GATE_DISABLE_ALERT_TYPE,
-            content_hash=_GATE_DISABLE_ALERT_LEGACY_HASH,
-            priority="critical",
         ):
             return
-        # Nothing open. Unless the newest row's off period has ended (notes
-        # starting the ended prefix), this is the same off period: a row only
-        # the TTL closed is reopened (already paged, so it does not page
-        # again), and a row the owner dismissed by hand stays dismissed. Only
-        # a new off period opens, and pages, one new row.
+        # Nothing open. A row still under the live identity is this off
+        # period's: resume_period reopens it when the TTL closed it (no new
+        # page) or when it closed before it paged (still pages), and keeps
+        # quiet when it closed after it paged. Only a new off period opens,
+        # and pages, one new row.
         if await _observations.resume_period(
             db,
             source=_GATE_DISABLE_ALERT_SOURCE,
             type=_GATE_DISABLE_ALERT_TYPE,
             content_hash=_GATE_DISABLE_ALERT_HASH,
-            ended_prefix=_GATE_DISABLE_ALERT_ENDED_PREFIX,
         ):
             return
         written = await _observations.create(

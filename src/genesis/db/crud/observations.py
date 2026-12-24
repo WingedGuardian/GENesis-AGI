@@ -904,20 +904,11 @@ async def distinct_unresolved_sources(
 
 
 async def resolve(
-    db: aiosqlite.Connection,
-    id: str,
-    *,
-    resolved_at: str,
-    resolution_notes: str,
-    owner_dismiss: bool = False,
+    db: aiosqlite.Connection, id: str, *, resolved_at: str, resolution_notes: str
 ) -> bool:
-    """Resolve one observation. ``owner_dismiss`` records the resolve as the
-    owner's dismiss (:func:`owner_dismiss_notes`); only the dashboard's
-    resolve route passes it, for a signed-in session. Otherwise notes that
-    would read as one are quoted (:func:`_not_an_owner_dismiss`)."""
     cursor = await db.execute(
         "UPDATE observations SET resolved = 1, resolved_at = ?, resolution_notes = ? WHERE id = ?",
-        (resolved_at, _resolve_notes(resolution_notes, owner_dismiss), id),
+        (resolved_at, resolution_notes, id),
     )
     await db.commit()
     return cursor.rowcount > 0
@@ -929,17 +920,15 @@ async def resolve_batch(
     *,
     resolved_at: str,
     resolution_notes: str,
-    owner_dismiss: bool = False,
 ) -> int:
-    """Resolve multiple observations in one statement. Returns count resolved.
-    ``owner_dismiss`` as in :func:`resolve`."""
+    """Resolve multiple observations in one statement. Returns count resolved."""
     if not ids:
         return 0
     placeholders = ",".join("?" for _ in ids)
     cursor = await db.execute(
         f"UPDATE observations SET resolved = 1, resolved_at = ?, resolution_notes = ? "
         f"WHERE id IN ({placeholders}) AND resolved = 0",
-        [resolved_at, _resolve_notes(resolution_notes, owner_dismiss), *ids],
+        [resolved_at, resolution_notes, *ids],
     )
     await db.commit()
     return cursor.rowcount
@@ -1577,32 +1566,52 @@ async def refresh_open_expiry(
     return cursor.rowcount
 
 
+# Writers that page ONCE per period of a condition (an alert that must not
+# nag) keep the period in the rows' IDENTITY, never in their notes: any of the
+# generic resolvers (a reflection dedup, a session's observation_resolve, the
+# dashboard, a TTL sweep) may rewrite a row's resolution, but none of them
+# changes its ``content_hash``. Such a writer gives the condition a fixed
+# identity that ``observation_write``'s sha256 hashes cannot produce (not a hex
+# digest), and a second one for history:
+#
+# - while the condition holds, every row of the current period sits under the
+#   live identity, and :func:`resume_period` decides from its newest row
+#   whether the period has already paged;
+# - when the writer sees the condition clear, it resolves the open row and
+#   then moves every row under the live identity to the ended one
+#   (:func:`rekey`), so the next period starts with nothing under the live
+#   identity and pages once.
+
+
+async def rekey(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    from_hash: str,
+    to_hash: str,
+    priority: str | None = None,
+    open_only: bool = False,
+) -> int:
+    """Move the ``source`` + ``type`` rows from one ``content_hash`` to another.
+
+    For a writer whose fixed identity changed, or whose period ended (see the
+    identity scheme above). Every moved row keeps the rest of its state:
+    resolution, surfacing and expiry. ``priority``, when given, moves only rows
+    of that priority; ``open_only`` moves only unresolved rows. Returns the
+    number of rows moved.
+    """
+    cursor = await db.execute(
+        "UPDATE observations SET content_hash = ? "
+        "WHERE source = ? AND type = ? AND content_hash = ? "
+        "AND (? IS NULL OR priority = ?) AND (? = 0 OR resolved = 0)",
+        (to_hash, source, type, from_hash, priority, priority, int(open_only)),
+    )
+    await db.commit()
+    return cursor.rowcount
+
+
 _TTL_EXPIRED_PREFIX = "auto-expired"
-
-#: Notes that mark a resolve as the OWNER's dismiss. Only :func:`resolve` and
-#: :func:`resolve_batch` with ``owner_dismiss=True`` write it (the dashboard's
-#: resolve routes, for a signed-in session); any other notes starting with it
-#: are quoted, so free text from a session, a reflection job or a bearer
-#: caller cannot pass as one. :func:`resume_period` honours no other resolve.
-OWNER_DISMISS_PREFIX = "dismissed by the owner"
-
-
-def owner_dismiss_notes(notes: str | None) -> str:
-    """Resolution notes recording an owner's dismiss, keeping their own text."""
-    notes = (notes or "").strip()
-    return f"{OWNER_DISMISS_PREFIX}: {notes}" if notes else OWNER_DISMISS_PREFIX
-
-
-def _not_an_owner_dismiss(notes: str | None) -> str | None:
-    """*notes* as given, unless they would read as an owner's dismiss
-    (whatever the case or leading space): then quoted, so they no longer do."""
-    if notes and notes.lstrip().casefold().startswith(OWNER_DISMISS_PREFIX.casefold()):
-        return f"quoted: {notes}"
-    return notes
-
-
-def _resolve_notes(notes: str | None, owner_dismiss: bool) -> str | None:
-    return owner_dismiss_notes(notes) if owner_dismiss else _not_an_owner_dismiss(notes)
 
 
 async def resume_period(
@@ -1611,41 +1620,34 @@ async def resume_period(
     source: str,
     type: str,
     content_hash: str,
-    ended_prefix: str,
 ) -> bool:
     """Is a re-confirmed condition still in the period its newest row covers?
 
-    For a writer that keeps one row per period of a condition and has just
-    re-confirmed the condition with no row open (:func:`refresh_open_expiry`
-    changed nothing). The writer marks each period's end with notes starting
-    ``ended_prefix`` (:func:`end_period`). The newest row of ``source`` +
-    ``type`` + ``content_hash`` decides:
+    For a writer that keeps one row per period under a fixed identity (see the
+    identity scheme above) and has just re-confirmed the condition with no row
+    open (:func:`refresh_open_expiry` changed nothing). The newest row of
+    ``source`` + ``type`` + ``content_hash`` decides:
 
-    - none, or resolved with notes starting ``ended_prefix``: the last period
-      ended, so this is a new one. Returns False: the caller creates a row,
-      which pages.
-    - resolved with notes starting ``auto-expired``: only a TTL sweep closed
-      it (the daily :func:`resolve_expired` job or the boot-time migration
-      sweep, typically after an outage longer than the TTL), so the condition
-      never ended. The row is reopened: ``resolved`` 0, resolution cleared,
+    - none: a new period. Returns False: the caller creates a row, which pages.
+    - still open (another writer raced this one): nothing to do.
+    - resolved with notes starting ``auto-expired``: only a TTL sweep closed it
+      (the daily :func:`resolve_expired` job or the boot-time migration sweep,
+      typically after an outage longer than the TTL), so the condition never
+      ended. The row is reopened: ``resolved`` 0, resolution cleared,
       ``expires_at`` one TTL from now (NULL for a type without one).
       ``surfaced_at`` and ``surfaced_count`` are untouched, so a row that
       already paged does not page again.
-    - resolved with notes starting ``OWNER_DISMISS_PREFIX``
-      (:func:`owner_dismiss_notes`): the owner dismissed it. A dismiss
-      silences the period, so the row stays resolved and nothing is created
-      until the condition is seen to clear.
-    - resolved by anything else (a reflection dedup, a session's
-      ``observation_resolve``, a dispatcher): not the owner's dismiss, since
-      any of them can resolve any observation. The row is reopened like a
-      TTL-closed one, so it stays visible; one that already paged does not
-      page again, and one that never paged still pages.
-    - still open (another writer raced this one): nothing to do.
+    - resolved before it was ever surfaced, by anything: reopened the same way,
+      so it still pages.
+    - resolved after it was surfaced, by anything else (the owner's dismiss, a
+      reflection dedup, a session's ``observation_resolve``): the period has
+      paged and was closed, so it stays quiet until the writer sees the
+      condition clear and moves its rows away.
 
     Returns True whenever the caller must not create a row.
     """
     cursor = await db.execute(
-        "SELECT id, resolved, COALESCE(resolution_notes, '') FROM observations "
+        "SELECT id, resolved, COALESCE(resolution_notes, ''), surfaced_at FROM observations "
         "WHERE source = ? AND type = ? AND content_hash = ? "
         "ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (source, type, content_hash),
@@ -1653,85 +1655,35 @@ async def resume_period(
     row = await cursor.fetchone()
     if row is None:
         return False
-    row_id, resolved, notes = row[0], row[1], row[2]
+    row_id, resolved, notes, surfaced_at = row[0], row[1], row[2], row[3]
     if not resolved:
         return True
-    if notes.startswith(ended_prefix):
-        return False
-    if not notes.startswith(OWNER_DISMISS_PREFIX):
+    ttl_closed = notes.startswith(_TTL_EXPIRED_PREFIX)
+    if ttl_closed or surfaced_at is None:
         ttl = _compute_ttl(type)
         expires_at = (datetime.now(UTC) + ttl).isoformat() if ttl else None
         cursor = await db.execute(
             "UPDATE observations SET resolved = 0, resolved_at = NULL, "
-            "resolution_notes = NULL, expires_at = ? "
-            "WHERE id = ? AND resolved = 1 AND COALESCE(resolution_notes, '') = ?",
-            (expires_at, row_id, notes),
+            "resolution_notes = NULL, expires_at = ? WHERE id = ? AND resolved = 1",
+            (expires_at, row_id),
         )
         await db.commit()
         if cursor.rowcount:
             logger.info(
                 "Reopened a closed observation (source=%s type=%s): its condition never "
-                "ended and %s closed it",
+                "ended and %s",
                 source,
                 type,
-                "its TTL" if notes.startswith(_TTL_EXPIRED_PREFIX) else "something other than the owner",
+                "its TTL closed it" if ttl_closed else "it was closed before it was surfaced",
             )
         return True
     logger.debug(
-        "Observation dismissed by the owner (source=%s type=%s): its condition persists, "
-        "staying quiet until it is seen to clear",
+        "Observation closed after it was surfaced (source=%s type=%s): its condition "
+        "persists, staying quiet until it is seen to clear",
         source,
         type,
     )
     return True
-
-
-async def end_period(
-    db: aiosqlite.Connection,
-    *,
-    source: str,
-    type: str,
-    content_hash: str,
-    ended_prefix: str,
-    resolution_notes: str,
-) -> int:
-    """Record that a condition's period really ended, so it is never resumed.
-
-    The companion of :func:`resume_period`, for the caller that has just seen
-    the condition clear: when the newest row of ``source`` + ``type`` +
-    ``content_hash`` is resolved and its notes do not already start with
-    ``ended_prefix`` (a TTL sweep closed it, or the owner dismissed it by
-    hand), *resolution_notes* is written in front of its notes, which are kept
-    after it as ``(earlier: ...)``.
-    Without this, a condition that cleared and later returned would resume
-    that old, already-surfaced period and never page. A row already marked
-    ended keeps its notes, so a caller that runs every tick does not
-    overwrite who ended it; an open row is left to the caller's own resolve,
-    which runs after this one. *resolution_notes* must start with
-    ``ended_prefix`` (ValueError otherwise). Returns the number of rows
-    changed (0 or 1).
-    """
-    if not resolution_notes.startswith(ended_prefix):
-        raise ValueError(f"resolution_notes must start with {ended_prefix!r}")
-    cursor = await db.execute(
-        "UPDATE observations SET resolution_notes = ? || CASE "
-        "WHEN COALESCE(resolution_notes, '') = '' THEN '' "
-        "ELSE ' (earlier: ' || resolution_notes || ')' END "
-        "WHERE id = (SELECT id FROM observations "
-        "            WHERE source = ? AND type = ? AND content_hash = ? "
-        "            ORDER BY created_at DESC, rowid DESC LIMIT 1) "
-        "AND resolved = 1 AND substr(COALESCE(resolution_notes, ''), 1, ?) != ?",
-        (
-            resolution_notes,
-            source,
-            type,
-            content_hash,
-            len(ended_prefix),
-            ended_prefix,
-        ),
-    )
-    await db.commit()
-    return cursor.rowcount
 
 
 async def open_surfaced_ids(
