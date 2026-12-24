@@ -73,7 +73,7 @@ _MAX_FRONTMATTER_CHARS = 65_536
 # Module-level so consumers can IMPORT it instead of restating it: a second
 # hand-written copy is how a future fourth spelling gets handled in one place
 # and silently missed in the other (export_agents_md.py publishes these names
-# into AGENTS.md, where a wrong one is a path an external client cannot open).
+# in the portable inventory, where a wrong path fails for an external client).
 SKILL_MARKERS = ("SKILL.md", "skill.md", "README.md")
 
 
@@ -168,7 +168,7 @@ def _parse_frontmatter(content: str, fallback_name: str = "") -> dict:
     previous regex truncated at the first ``'``/``"``/newline; a hand-rolled
     string parser cannot match YAML's scalar semantics (blank-line folding,
     comment stripping, the full escape set), so we defer to yaml itself — the
-    same choice ``export_agents_md.py`` already makes for AGENTS.md.
+    same choice ``export_agents_md.py`` already makes for the portable inventory.
 
     A real parser builds an object graph, so the DoS surface is closed two ways
     instead of "no graph": aliases are refused at the composer

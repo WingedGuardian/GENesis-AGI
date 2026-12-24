@@ -42,6 +42,44 @@ logger = logging.getLogger(__name__)
 MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
 MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
+# Per-attempt timeout for one provider try of an observer call, passed to
+# route_call, where the delegate applies it as its hard timeout (the desk
+# lane passes one the same way). Sized with the `session_observer` retry
+# profile in model_routing.yaml (max_retries: 0, max_total_s: 150): the
+# 5-provider chain at one 30s attempt each is 150s, inside the 240s run
+# budget, so a cut-off provider returns as a timeout failure — the router
+# records its breaker failure and advances to the next provider — instead
+# of the run budget's outer timeout cancelling route_call mid-retry, which
+# records nothing and restarts at the same provider on the next run. The
+# outer timeout in _send_batch still bounds the whole call by what is left
+# of the run.
+#
+# That sizing only holds at the START of a run, though: a later batch may
+# begin with only seconds left, and a fixed 30s attempt would be cancelled
+# by the outer timeout before the delegate could return its timeout
+# result. _attempt_timeout_seconds therefore allocates each attempt from
+# what is actually left (see there); the outer timeout remains the
+# backstop that keeps the whole call inside the run.
+_PER_ATTEMPT_TIMEOUT_SECONDS = 30.0
+
+
+def _attempt_timeout_seconds(remaining_s: float | None) -> float:
+    """One provider attempt's timeout, allocated from the remaining budget.
+
+    At most ``_PER_ATTEMPT_TIMEOUT_SECONDS``, and at most half of what is
+    left of the run: the other half is reserved for the fallback attempt
+    (and for the router to record the cut-off provider's breaker failure
+    on its way there). A batch starting near the end of the run thus gets
+    a shorter attempt that still times out *inside* route_call — recorded,
+    chain advanced — instead of being cancelled from outside it, which
+    records nothing and retries the same slow provider first next run.
+    Unbounded (None) keeps the plain per-attempt cap.
+    """
+    if remaining_s is None:
+        return _PER_ATTEMPT_TIMEOUT_SECONDS
+    return max(0.0, min(_PER_ATTEMPT_TIMEOUT_SECONDS, remaining_s / 2))
+
+
 # Files older than this are cleaned up (stale sessions)
 STALE_FILE_AGE_S = 7 * 24 * 3600  # 7 days
 BACKLOG_WARN_LINES = 300  # kept lines in one session file worth a warning
@@ -102,11 +140,29 @@ Here is the tool activity to analyze:
 """
 
 
-# Session directory name -> runs in a row whose batch failed. A session that
-# failed goes after the others on later runs, so two failing sessions cannot
-# take the run's attempts (it stops after two failures) every time and starve
-# healthy ones. In-process only; pruned to the sessions still waiting.
+# A session whose batch has failed this many runs in a row is stuck: its later
+# lines wait behind the same batch and every run costs it a model call. It is
+# retried only every STUCK_AFTER_FAILED_RUNS-th run afterwards, and the health
+# alerts report it (stuck_sessions) so it is visible outside the server log.
+STUCK_AFTER_FAILED_RUNS = 12
+
+# Session directory name -> runs in a row without a successful batch. A
+# failed (or, once stuck, deferred) session goes after the others on later
+# runs, so two failing sessions cannot take the run's attempts (it stops after
+# two failures) every time and starve healthy ones. The streak advances on a
+# deferred run too, so it is what makes the every-Nth retry cadence move.
+# In-process only; pruned to the sessions still waiting, cleared on success.
 _FAILED_RUNS: dict[str, int] = {}
+
+
+def stuck_sessions() -> dict[str, int]:
+    """Sessions whose batch has not succeeded for STUCK_AFTER_FAILED_RUNS runs
+    in a row, with the streak length. Read by the health alerts; empty once a
+    session makes progress (its streak is cleared) or stops waiting (pruned)."""
+    return {
+        name: runs for name, runs in _FAILED_RUNS.items()
+        if runs >= STUCK_AFTER_FAILED_RUNS
+    }
 
 
 @dataclass
@@ -232,6 +288,10 @@ def _parse_notes(response_text: str) -> list[SessionNote]:
             files=[str(f) for f in _as_list(item.get("files")) if f],
             concepts=[str(c) for c in _as_list(item.get("concepts")) if c],
         ))
+    if notes_data and not notes:
+        # A non-empty notes list with nothing usable in it is not "no notes":
+        # settling it as sent would drop the batch behind it, so keep it.
+        raise ValueError("session observer reply carried no usable note")
     return notes
 
 
@@ -275,6 +335,10 @@ async def process_pending_observations(
 
     obs_files = await asyncio.to_thread(_find_observation_files)
     if not obs_files:
+        # No session is waiting any more (e.g. an operator removed the last
+        # stuck session's files): prune their streaks now, not only on the
+        # path below, or stuck_sessions() reports them indefinitely.
+        _FAILED_RUNS.clear()
         return result
 
     # Atomic rename: move each JSONL to .processing so the hook creates
@@ -297,11 +361,13 @@ async def process_pending_observations(
         if obs_file in blocked:
             continue
         try:
-            age[processing_path] = obs_file.stat().st_mtime
-            os.rename(obs_file, processing_path)
+            mtime = obs_file.stat().st_mtime
         except OSError:
             # File may have been removed or renamed by another process
             continue
+        if not _rename_no_replace(obs_file, processing_path):
+            continue
+        age[processing_path] = mtime
         # rename preserves the source mtime, so an hour-old backlog file
         # would look "stale" to _recover_stale_processing_files the moment
         # it's renamed. Stamp processing start so the guard measures
@@ -332,6 +398,18 @@ async def process_pending_observations(
         present = {proc.parent.name for proc, _age in candidates}
         for name in [n for n in _FAILED_RUNS if n not in present]:
             del _FAILED_RUNS[name]
+        # Advance deferred sessions' streaks for THIS run up front, whether
+        # or not the budget-limited loop below ever reaches them: the retry
+        # cadence counts runs, not visits. (A session due its retry this
+        # run keeps its streak, so a busy run that never reaches it leaves
+        # the retry due rather than pushing it a whole cycle out.)
+        deferred_this_run = {
+            name for name in present
+            if (streak := _FAILED_RUNS.get(name, 0)) >= STUCK_AFTER_FAILED_RUNS
+            and streak % STUCK_AFTER_FAILED_RUNS
+        }
+        for name in deferred_this_run:
+            _FAILED_RUNS[name] += 1
         ordered = [
             proc for proc, _age in
             sorted(candidates, key=lambda c: (_FAILED_RUNS.get(c[0].parent.name, 0), c[1]))
@@ -341,10 +419,19 @@ async def process_pending_observations(
         result.observations_read = sum(len(s.lines) for s in sessions)
 
         for session in sessions:
+            name = session.processing_path.parent.name
+            if name in deferred_this_run:
+                # A stuck batch is retried every STUCK_AFTER_FAILED_RUNS-th run,
+                # not every run: each retry costs a model call and its later
+                # lines wait behind it either way. Settling below keeps them.
+                # Its streak already advanced at run start (above), so the
+                # cadence moves even on runs this loop never reaches it.
+                continue
             lines = session.lines
             position = 0
             while position < len(lines):
-                if time.monotonic() - start > MAX_PROCESSING_TIME_S:
+                elapsed = time.monotonic() - start
+                if elapsed > MAX_PROCESSING_TIME_S:
                     logger.info("Session observer hit time budget, stopping")
                     break
                 room = MAX_OBS_PER_TICK - result.observations_sent
@@ -352,6 +439,7 @@ async def process_pending_observations(
                     break
                 chunk = lines[position:position + min(MAX_OBS_PER_LLM_CALL, room)]
                 observations = []
+                invalid = 0
                 for raw in chunk:
                     try:
                         obs = json.loads(raw)
@@ -360,20 +448,25 @@ async def process_pending_observations(
                     if isinstance(obs, dict):
                         observations.append(obs)
                     else:  # unreadable, or JSON that is not an observation
-                        result.invalid_lines += 1
+                        invalid += 1
                 if observations and not await _send_batch(
-                    observations, session.session_id, store=store, router=router, result=result
+                    observations, session.session_id, store=store, router=router,
+                    result=result, timeout_s=MAX_PROCESSING_TIME_S - elapsed,
                 ):
                     # Keep this session's batch for a later run and move on: one
                     # batch that keeps failing must not hold up other sessions.
+                    # Its invalid lines are counted when the chunk is settled,
+                    # not here, so a kept chunk is not counted twice.
                     failed_sessions += 1
-                    name = session.processing_path.parent.name
                     _FAILED_RUNS[name] = _FAILED_RUNS.get(name, 0) + 1
                     break
+                # The chunk is settled: sent, or dropped whole when nothing in
+                # it was an observation. Count its invalid lines once, now.
+                result.invalid_lines += invalid
                 position += len(chunk)
                 result.observations_sent += len(observations)
                 sent_upto[session.processing_path] = position
-                _FAILED_RUNS.pop(session.processing_path.parent.name, None)
+                _FAILED_RUNS.pop(name, None)
             if (
                 failed_sessions >= 2
                 or time.monotonic() - start > MAX_PROCESSING_TIME_S
@@ -441,14 +534,52 @@ def _settle_all(
 
 
 def _fold_all_stranded(obs_files: list[Path]) -> set[Path]:
-    """Fold every stranded ``.processing`` file that sits beside a live hook
-    file; return the hook files whose fold failed (they are not renamed)."""
+    """Fold every stranded ``.processing`` file; return the hook files whose
+    fold failed (they are not renamed).
+
+    The fold runs whether or not the hook's live file exists: a fresh leftover
+    from a crashed run holds lines nothing else has, and a later rename must
+    never replace them.
+    """
     blocked: set[Path] = set()
     for obs_file in obs_files:
         processing_path = obs_file.with_suffix(".jsonl.processing")
-        if obs_file.exists() and processing_path.exists() and not _fold_stranded(processing_path):
+        if processing_path.exists() and not _fold_stranded(processing_path):
             blocked.add(obs_file)
     return blocked
+
+
+def _rename_no_replace(src: Path, dst: Path) -> bool:
+    """Move ``src`` to ``dst`` without ever replacing an existing ``dst``.
+
+    ``os.rename`` replaces its target, so a snapshot that appeared after the
+    fold would lose the lines only it holds. A hard link refuses an existing
+    target atomically (the same reservation idiom as ``atomic_write_text``);
+    the source name is dropped afterwards.
+    """
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        return False  # the snapshot is there: leave both alone
+    except OSError:
+        # A filesystem without hard links: fall back to a guarded rename.
+        if dst.exists():
+            return False
+        try:
+            os.rename(src, dst)
+        except OSError:
+            return False
+        return True
+    try:
+        os.unlink(src)
+    except OSError:
+        # Leave neither name claimed: the next run folds the snapshot back
+        # into the backlog (deduplicated) and retries the rename.
+        logger.warning("Failed to remove %s after linking %s", src, dst, exc_info=True)
+        with contextlib.suppress(OSError):
+            os.unlink(dst)
+        return False
+    return True
 
 
 def _fold_stranded(processing_path: Path) -> bool:
@@ -536,11 +667,19 @@ async def _send_batch(
     store: MemoryStore,
     router: Router,
     result: ProcessingResult,
+    timeout_s: float | None = None,
 ) -> bool:
     """One model call over one session's observations; store its notes.
 
-    False when the call did not succeed or its reply was not the asked-for
-    JSON, so the caller keeps the batch.
+    ``timeout_s`` bounds the call by the run's remaining budget, so one slow
+    call cannot outlive the run and make the next dispatch skip. Inside it,
+    each provider attempt is cut off after the timeout allocated from that
+    remaining budget by the delegate itself, so the router still records
+    that provider's breaker failure and advances the chain to a fallback
+    within the run (see the constant, ``_attempt_timeout_seconds`` and the
+    ``session_observer`` retry profile).
+    False when the call did not succeed, ran out of time, or its reply was not
+    the asked-for JSON, so the caller keeps the batch.
     A note that fails to store is counted and skipped: the call itself
     succeeded, so re-sending the batch would repeat the notes that did store.
     """
@@ -548,11 +687,18 @@ async def _send_batch(
         "{observations_text}", _format_observations_for_prompt(observations)
     )
     try:
-        # 21_session_observer — session-observer-driven memory writes.
-        response = await router.route_call(
-            call_site_id="21_session_observer",
-            messages=[{"role": "user", "content": prompt}],
-        )
+        async with asyncio.timeout(timeout_s):
+            # 21_session_observer — session-observer-driven memory writes.
+            response = await router.route_call(
+                call_site_id="21_session_observer",
+                messages=[{"role": "user", "content": prompt}],
+                timeout=_attempt_timeout_seconds(timeout_s),
+            )
+    except TimeoutError:
+        # Cut off by the run's budget, not by the provider: keep the batch.
+        logger.warning("Session observer LLM call hit the run's time budget")
+        result.errors += 1
+        return False
     except Exception:
         logger.warning("Session observer LLM call raised", exc_info=True)
         result.errors += 1
@@ -652,22 +798,51 @@ def _restore_processing_files(processing_files: list[tuple[Path, Path]]) -> None
     `tool_observations.jsonl.jsonl` — a name `_find_observation_files` never
     scans, silently orphaning every restored file (108 orphans found on
     disk, 2026-07-13).
+
+    A snapshot that is not UTF-8 is never merged into the hook's file: it is
+    kept beside it under a quarantine name, with its location logged, so one
+    bad leftover cannot make the session's file unreadable on every later run.
     """
     for original, processing_path in processing_files:
-        if processing_path.exists():
+        if not processing_path.exists():
+            continue
+        try:
+            # A crash between _rename_no_replace's link and its unlink of
+            # the source leaves both names on the SAME inode: the snapshot
+            # name is redundant, not a second copy. Appending it to the
+            # original would append the file to itself and double every
+            # line — drop only the snapshot name.
+            if original.exists() and os.path.samefile(original, processing_path):
+                processing_path.unlink(missing_ok=True)
+                continue
+            data = processing_path.read_bytes()
             try:
-                if original.exists():
-                    # Original was recreated by hook — append our unprocessed
-                    # data to the new file.
-                    # Bytes, not text: an undecodable file is moved whole and
-                    # can never abort the run for every other session.
-                    with open(original, "ab") as dst, open(processing_path, "rb") as src:
-                        dst.write(src.read())
-                    processing_path.unlink(missing_ok=True)
-                else:
-                    os.rename(processing_path, original)
-            except (OSError, ValueError):
-                logger.warning("Failed to restore %s", processing_path, exc_info=True)
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                quarantine = processing_path.with_name(processing_path.name + ".undecodable")
+                suffix = 0
+                while quarantine.exists():
+                    suffix += 1
+                    quarantine = processing_path.with_name(
+                        f"{processing_path.name}.undecodable.{suffix}"
+                    )
+                os.replace(processing_path, quarantine)
+                logger.warning(
+                    "Unreadable observations snapshot kept at %s; session %s continues",
+                    quarantine, original.parent.name,
+                )
+                continue
+            if original.exists():
+                # Original was recreated by hook — append our unprocessed
+                # data to the new file. Bytes, not text: the exact content is
+                # moved and can never abort the run for every other session.
+                with open(original, "ab") as dst:
+                    dst.write(data)
+                processing_path.unlink(missing_ok=True)
+            else:
+                os.rename(processing_path, original)
+        except (OSError, ValueError):
+            logger.warning("Failed to restore %s", processing_path, exc_info=True)
 
 
 def _cleanup_stale_files(files: list[Path]) -> None:

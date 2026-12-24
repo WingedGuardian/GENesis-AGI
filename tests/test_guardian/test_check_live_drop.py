@@ -23,7 +23,7 @@ import pytest
 from genesis.guardian import live_drop
 from genesis.guardian.alert.base import AlertSeverity
 from genesis.guardian.alert.telegram import _utf16_units
-from genesis.guardian.check import _check_cycle, _execute_recovery_with_approval
+from genesis.guardian.check import _check_cycle
 from genesis.guardian.collector import DiagnosticSnapshot, collect_diagnostics
 from genesis.guardian.config import GuardianConfig, RecoveryConfig, load_config
 from genesis.guardian.diagnosis import (
@@ -35,6 +35,7 @@ from genesis.guardian.diagnosis import (
 from genesis.guardian.health_signals import HealthSnapshot, PauseState, SignalResult
 from genesis.guardian.recovery import RecoveryEngine
 from genesis.guardian.state_machine import ConfirmationStateMachine, GuardianState, StateData
+from tests.test_guardian._gate_driver import FakeGateChannel, drive_gates
 
 TIP = "a" * 40
 NEW_TIP = "c" * 40
@@ -393,7 +394,8 @@ def _dead_sm(config: GuardianConfig) -> ConfirmationStateMachine:
 async def _run_gates(
     config, box, sm=None, diagnosis=None, engine=None, signals=None, initial=None
 ):
-    channel = _gate_channel()
+    """Both gates approved, each on its own later tick (the gates span checks)."""
+    channel = FakeGateChannel()
     if engine is None:
         engine = MagicMock()
         engine.execute = AsyncMock()
@@ -418,12 +420,11 @@ async def _run_gates(
         patch("genesis.guardian.recovery._run_subprocess", box),
         patch("genesis.guardian.live_drop._run_subprocess", box),
     ):
-        await _execute_recovery_with_approval(
+        await drive_gates(
             config, sm or _dead_sm(config), MagicMock(send=AsyncMock()), engine,
-            initial or _diagnosis(),
+            initial or _diagnosis(), channel, ["APPROVE", "APPROVE"],
         )
-    texts = [c.args[0] for c in channel.send_text.await_args_list]
-    return engine.execute.await_args.args[0], texts, collect
+    return engine.execute.await_args.args[0], channel.texts, collect
 
 
 async def test_flag_off_on_live_is_main_restart_container_and_reads_no_candidates():
@@ -1213,8 +1214,10 @@ async def test_the_in_tick_backoff_wait_re_reads_the_lock():
     sm, engine, ran, (slept, sleep) = _io_deferred(config)
     engine._dispatcher = _disp()  # the wait alert goes through send_or_queue
     with patch("asyncio.sleep", sleep):
+        # Free at Gate 1, at Gate 2's proposal and at Gate 2's approval
+        # re-check (#5348), then held when the waited-out action reads it.
         _, texts, _ = await _run_gates(
-            config, LockContainer(lock=(0, 0, 75)), sm=sm,
+            config, LockContainer(lock=(0, 0, 0, 75)), sm=sm,
             diagnosis=_diagnosis(RecoveryAction.IO_TRIAGE), engine=engine,
         )
     assert ran == [] and slept and sm.state.waiting_on_update_lock is True
@@ -1620,19 +1623,30 @@ async def test_a_gate_2_approve_with_a_healthy_fresh_snapshot_runs_nothing():
 
 
 async def test_a_gate_2_approve_during_a_stand_down_runs_nothing(tmp_path):
+    """Maintenance begins after Gate 2's APPROVE is consumed, before the
+    post-approval read: that read holds the action."""
     config = GuardianConfig()
-    config.maintenance_file = str(tmp_path / "maintenance")
-    (tmp_path / "maintenance").write_text("1")
-    _, texts, _ = await _run_gates_after_approve(None, config=config)
-    assert any("stood down" in t for t in texts), texts
+    marker = tmp_path / "maintenance"
+    config.maintenance_file = str(marker)
+    channel = FakeGateChannel()
+
+    async def signals(_c):
+        if (channel.sm.state.open_gate or {}).get("stage") == "executing":
+            marker.write_text("1")
+        return _snapshot(alive=False)
+
+    _, texts, _ = await _run_gates_after_approve(
+        AsyncMock(side_effect=signals), config=config, channel=channel
+    )
+    assert any("did not run" in t and "stood down" in t for t in texts), texts
 
 
-async def _run_gates_after_approve(signals, config=None):
+async def _run_gates_after_approve(signals, config=None, channel=None):
     """Both gates approve a restart; the engine must never be asked to run it."""
     config = config or GuardianConfig()
     engine = MagicMock()
     engine.execute = AsyncMock()
-    channel = _gate_channel()
+    channel = channel or FakeGateChannel()
     with (
         patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
         patch(
@@ -1648,12 +1662,12 @@ async def _run_gates_after_approve(signals, config=None):
         patch("genesis.guardian.recovery._run_subprocess", Container(_view(), on_live=False)),
         patch("genesis.guardian.live_drop._run_subprocess", Container(_view(), on_live=False)),
     ):
-        await _execute_recovery_with_approval(
+        await drive_gates(
             config, _dead_sm(config), MagicMock(send=AsyncMock()), engine,
-            _diagnosis(RecoveryAction.RESTART_SERVICES),
+            _diagnosis(RecoveryAction.RESTART_SERVICES), channel, ["APPROVE", "APPROVE"],
         )
     engine.execute.assert_not_awaited()
-    return False, [c.args[0] for c in channel.send_text.await_args_list], engine
+    return False, channel.texts, channel
 
 
 # ── #5042 round 3: approval timing ───────────────────────────────────────────

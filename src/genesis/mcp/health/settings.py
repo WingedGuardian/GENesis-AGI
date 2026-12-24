@@ -9,6 +9,7 @@ registry, not by filesystem permissions.
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import tempfile
 from contextlib import nullcontext
@@ -3023,7 +3024,6 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
 async def write_gate_disable_alert(actor: str) -> None:
     """Best-effort critical observation for a confirmed gate disable."""
     try:
-        import hashlib as _hashlib
         import uuid as _uuid
         from datetime import UTC as _UTC
         from datetime import datetime as _datetime
@@ -3036,21 +3036,14 @@ async def write_gate_disable_alert(actor: str) -> None:
             await _observations.create(
                 db,
                 id=str(_uuid.uuid4()),
-                source="settings_guard",
-                type="infrastructure_alert",
-                content=(
-                    f"Approval gate DISABLED via {actor} (confirmed): "
-                    "manual_approval_required is now false — autonomous "
-                    "Claude Code sessions dispatch WITHOUT per-run "
-                    "approval until it is set back to true "
-                    "(Settings → autonomous_cli_policy)."
-                ),
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                content=_gate_off_alert_text(f"{actor} (confirmed)"),
                 priority="critical",
                 created_at=_datetime.now(_UTC).isoformat(),
-                content_hash=_hashlib.sha256(
-                    b"approval_gate_disabled_alert",
-                ).hexdigest(),
+                content_hash=_GATE_DISABLE_ALERT_HASH,
                 skip_if_duplicate=True,
+                origin_class=_GATE_DISABLE_ALERT_ORIGIN,
             )
     except Exception:
         logger.warning(
@@ -3072,13 +3065,225 @@ async def resolve_gate_disable_alert(actor: str) -> None:
         async with get_raw_db(genesis_db_path()) as db:
             await _observations.resolve_by_source_and_type(
                 db,
-                source="settings_guard",
-                type="infrastructure_alert",
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
                 resolved_at=_datetime.now(_UTC).isoformat(),
                 resolution_notes=f"gate re-enabled via {actor}",
             )
+            # Then end the off period: its rows move to the ended identity, so
+            # the next off period starts with nothing under the live one and
+            # pages once. After the resolve, so no open row is left behind.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+            )
     except Exception:
         logger.warning("Gate-disable alert resolve failed", exc_info=True)
+
+
+#: One fixed identity for "the approval gate is off". The settings tool's
+#: confirmed-disable writer above and the awareness tick's effective-state
+#: check below write this same source + hash with ``skip_if_duplicate``, so
+#: while one alert is open no second row is created, whoever notices first.
+_GATE_DISABLE_ALERT_SOURCE = "settings_guard"
+_GATE_DISABLE_ALERT_TYPE = "infrastructure_alert"
+#: Not a hex digest on purpose: an observation written through
+#: ``observation_write`` gets the sha256 of its content as its hash, so no such
+#: row can share this identity, refresh it and keep the real alert from paging.
+#: It holds the rows of the CURRENT off period only.
+_GATE_DISABLE_ALERT_HASH = "alert:approval-gate-off"
+#: Where an off period's rows move once the gate is seen on
+#: (``observations.rekey``): history only, never read to decide a page.
+_GATE_DISABLE_ALERT_ENDED_HASH = "alert:approval-gate-off:ended"
+#: The identity rows written before this change carry. Each tick moves the
+#: OPEN critical ones to the current identity (``observations.rekey``), keeping
+#: their state, so an upgrade neither doubles nor re-pages an open alert; a
+#: forged critical row would page by itself, so moving only critical rows
+#: silences nothing. A closed legacy row stays where it is: it may belong to an
+#: off period that ended long ago, and under the current identity it would read
+#: as this period's closed row and silence it.
+_GATE_DISABLE_ALERT_LEGACY_HASH = hashlib.sha256(b"approval_gate_disabled_alert").hexdigest()
+#: A system alert, whoever triggers it. Explicit because ``observations.create``
+#: otherwise derives the origin from the calling session's env first, and its
+#: dedupe matches on origin: an owner-session MCP writer (``owner``) and the
+#: server tick (``first_party``) would each open a row and page twice.
+_GATE_DISABLE_ALERT_ORIGIN = "first_party"
+
+#: The critical-observations job sends only the first 200 characters of an
+#: alert to Telegram, so the remediation comes first and the whole text is
+#: kept within this budget.
+_GATE_ALERT_MAX_CHARS = 200
+_GATE_ALERT_PREFIX = (
+    "Approval gate OFF: autonomous CC sessions run with no per-run approval. "
+    "Fix: Settings → autonomous_cli_policy, manual_approval_required: true. Via "
+)
+
+
+def _gate_off_alert_text(via: str) -> str:
+    """The gate-off alert text: remediation first, then where it came from,
+    the whole kept within ``_GATE_ALERT_MAX_CHARS`` (``via`` is shortened)."""
+    room = _GATE_ALERT_MAX_CHARS - len(_GATE_ALERT_PREFIX) - 1  # trailing "."
+    via = via or "unknown"
+    if len(via) > room:
+        via = via[: room - 1] + "…"
+    return f"{_GATE_ALERT_PREFIX}{via}."
+
+
+def _gate_off_source_hint(policy_source: str) -> str:
+    """Name where an effectively-off gate comes from, for the alert text.
+
+    ``AutonomousCliPolicy.source`` is ``env_defaults`` when no readable policy
+    file was used (the env var decides), or ``config:<file>`` when the YAML and
+    its ``.local.yaml`` overlay were merged. The merge does not record which of
+    the two set the key, so both are named.
+    """
+    if policy_source == "env_defaults":
+        return "env GENESIS_AUTONOMOUS_CLI_APPROVAL_ENABLED"
+    if policy_source.startswith("config:"):
+        name = policy_source.split(":", 1)[1]
+        return f"{name} or its .local.yaml"
+    return policy_source or "unknown"
+
+
+async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
+    """Make the open gate-off alert match the gate's EFFECTIVE state.
+
+    Called every awareness tick, so the alert does not depend on which route
+    turned the gate off: a direct edit of the YAML or its overlay, the env
+    var, a settings writer, or a route added later all end up here. It is the
+    backstop behind the per-route confirmations, not a replacement for them.
+    Off -> one critical observation (deduped on a fixed hash and a fixed
+    ``first_party`` origin against the open one); on -> resolve it. A loader
+    that RAISES changes nothing (the gate's readers default it to on, so
+    raising here would be a false alert) and is logged. A policy file that is
+    malformed is not that case: the loader logs it and returns its env
+    defaults, which is exactly what the gate enforces (``approval_gate.py``
+    reads the same loader), so the alert follows those defaults. Never raises.
+
+    It pages ONCE per off period, with no reminders while the gate stays off
+    (owner ruling). The period lives in the rows' identity, not their notes:
+    the current off period's rows sit under ``_GATE_DISABLE_ALERT_HASH``.
+    ``infrastructure_alert`` rows carry a 3-day TTL, so every tick that finds
+    the gate still off restarts the open row's TTL (``refresh_open_expiry``)
+    instead of letting the daily expiry sweep close it and a fresh, unsurfaced
+    row page again. With no row open, ``resume_period`` decides: a row the TTL
+    closed anyway (the boot-time migration sweep after an outage longer than
+    the TTL) is reopened without paging again; a row closed before it was ever
+    surfaced is reopened and still pages; a row closed after it paged, by
+    anyone (the owner's dismiss, a reflection dedup, a session's
+    ``observation_resolve``), silences the rest of the off period (owner
+    ruling, non-owner closes included). Seeing the gate on (here or in
+    :func:`resolve_gate_disable_alert`) resolves the open row, then moves every
+    row of the period to ``_GATE_DISABLE_ALERT_ENDED_HASH``; the next off
+    period opens, and pages, one new row.
+
+    A dashboard Settings disable still sends its own direct Telegram notice,
+    so the owner gets that notice plus this alert.
+
+    The inherent limit is what gets observed: an on-then-off cycle that no
+    tick and no settings writer sees (made entirely while the runtime is down,
+    or between two ticks by a route that is not a settings writer) reads as
+    one continuous off period, so it neither pages again nor undoes a close.
+    """
+    if db is None:
+        return
+    try:
+        if policy_loader is None:
+            from genesis.autonomy.cli_policy import load_autonomous_cli_policy
+
+            policy_loader = load_autonomous_cli_policy
+        policy = policy_loader()
+        gate_on = bool(policy.manual_approval_required)
+        policy_source = str(getattr(policy, "source", "") or "")
+    except Exception:
+        logger.warning(
+            "Approval-gate state unreadable this tick; treating the gate as on "
+            "(no alert raised or resolved)",
+            exc_info=True,
+        )
+        return
+    try:
+        import uuid as _uuid
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from genesis.db.crud import observations as _observations
+
+        await _observations.rekey(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            from_hash=_GATE_DISABLE_ALERT_LEGACY_HASH,
+            to_hash=_GATE_DISABLE_ALERT_HASH,
+            priority="critical",
+            open_only=True,
+        )
+        now = _datetime.now(_UTC).isoformat()
+        if gate_on:
+            await _observations.resolve_by_source_and_type(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                resolved_at=now,
+                resolution_notes="gate re-enabled (seen via its effective state)",
+                content_hashes=[_GATE_DISABLE_ALERT_HASH],
+            )
+            # Then end the off period, as in resolve_gate_disable_alert: its
+            # rows move to the ended identity, so the next off period pages once.
+            await _observations.rekey(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                from_hash=_GATE_DISABLE_ALERT_HASH,
+                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+            )
+            return
+        # Page ONCE per off period (owner ruling): while a row is open, each
+        # tick re-confirms it and restarts its TTL, so the daily expiry sweep
+        # never closes it and no fresh, unsurfaced row is opened to page again.
+        # Matched on source + type + hash, any origin, so a row an older
+        # writer opened under another origin is kept rather than doubled.
+        if await _observations.refresh_open_expiry(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
+            return
+        # Nothing open. A row still under the live identity is this off
+        # period's: resume_period reopens it when the TTL closed it (no new
+        # page) or when it closed before it paged (still pages), and keeps
+        # quiet when it closed after it paged. Only a new off period opens,
+        # and pages, one new row.
+        if await _observations.resume_period(
+            db,
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+        ):
+            return
+        written = await _observations.create(
+            db,
+            id=str(_uuid.uuid4()),
+            source=_GATE_DISABLE_ALERT_SOURCE,
+            type=_GATE_DISABLE_ALERT_TYPE,
+            content=_gate_off_alert_text(_gate_off_source_hint(policy_source)),
+            priority="critical",
+            created_at=now,
+            content_hash=_GATE_DISABLE_ALERT_HASH,
+            skip_if_duplicate=True,
+            origin_class=_GATE_DISABLE_ALERT_ORIGIN,
+        )
+        if written:
+            logger.warning(
+                "Approval gate effectively OFF (source=%s); critical alert raised",
+                policy_source or "unknown",
+            )
+    except Exception:
+        logger.warning("Approval-gate effective-state alert failed", exc_info=True)
 
 
 # ── MCP tool wrappers ──────────────────────────────────────────────────
