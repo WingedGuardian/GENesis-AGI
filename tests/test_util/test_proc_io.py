@@ -504,3 +504,45 @@ def test_a_pid_reused_between_its_counter_and_identity_reads_is_dropped(
         [5], sample_interval_s=1.0, pid_source=(lambda: [5, 7]) if source else None
     )
     assert rates == [] and total == 0.0
+
+
+# --- pss_swap_kb: proportional RAM + swap ---------------------------------------
+
+
+def test_pss_swap_kb_on_a_real_zombie_leader(zombie_leader):
+    """The leader's own rollup may carry no Pss line; the figure then comes from a
+    live task's, and never exceeds the RSS+swap the same process reports."""
+    share, exact = proc_io.pss_swap_kb(zombie_leader)
+    assert exact and isinstance(share, int) and share > 0
+    # Strictly less: the interpreter's shared pages count in full in RSS and
+    # only in part in Pss, so equality would mean the RAM+swap stand-in.
+    assert share < proc_io.held_kb(zombie_leader)
+
+
+def test_pss_swap_kb_sums_pss_and_swap_pss(fake_proc: Path) -> None:
+    d = fake_proc / "5001"
+    d.mkdir()
+    (d / "smaps_rollup").write_text("Rss:  9000 kB\nPss:  300 kB\nSwap:  800 kB\nSwapPss:  200 kB\n")
+    assert proc_io.pss_swap_kb(5001) == (500, True)
+
+
+def test_pss_swap_kb_reads_a_live_task_when_the_leader_has_none(fake_proc: Path) -> None:
+    d = fake_proc / "5002"
+    (d / "task" / "5003").mkdir(parents=True)
+    (d / "smaps_rollup").write_text("")
+    (d / "task" / "5003" / "smaps_rollup").write_text("Pss:  70 kB\nSwapPss:  5 kB\n")
+    assert proc_io.pss_swap_kb(5002) == (75, True)
+
+
+def test_pss_swap_kb_falls_back_to_ram_swap_when_no_rollup_reads(fake_proc: Path) -> None:
+    # An unreadable rollup must not read lower than the process holds: the
+    # RAM+swap figure (an upper bound) stands in.
+    d = fake_proc / "5004"
+    d.mkdir()
+    (d / "smaps_rollup").mkdir()  # reading it raises IsADirectoryError
+    (d / "status").write_text("VmRSS:\t400 kB\nVmSwap:\t100 kB\n")
+    assert proc_io.pss_swap_kb(5004) == (500, False)
+
+
+def test_pss_swap_kb_of_a_gone_process_is_gone(fake_proc: Path) -> None:
+    assert proc_io.pss_swap_kb(5999) == (proc_io.GONE, True)

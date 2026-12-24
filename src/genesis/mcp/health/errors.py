@@ -237,10 +237,16 @@ _memory_culprits: str | None = None
 # what counts, so the alarm and the remedy cannot disagree. One /proc pass per
 # minute at most: ``_compute_alerts`` runs on every tick and every dashboard poll.
 _CODEX_MCP_TTL_S = 60.0
-# (monotonic, reading). A reading is (groups, MB, complete), or None when the
-# scan raised. Only the latest reading is kept: an incomplete one is reported
-# as UNKNOWN, never replaced by an older figure.
-_codex_mcp_cache: tuple[float, tuple[int, int, bool] | None] | None = None
+# (monotonic, reading). A reading is (groups, proportional MB, RAM+swap MB,
+# complete, members counted at RAM+swap), or None when the scan raised. Only the
+# latest reading is kept: an incomplete one is reported as UNKNOWN, never
+# replaced by an older figure.
+_codex_mcp_cache: tuple[float, tuple[int, int, int, bool, int] | None] | None = None
+# The hold (hysteresis) keeps no state here: "was it firing" is the durable open
+# ``alert_events`` row, read on each call. Every process then agrees with the
+# one that writes the row (the awareness tick), and a restart inside the hold
+# band neither clears the alarm nor cancels the Sentinel request parked on it.
+_codex_mcp_row_unread_logged_at: float | None = None
 _codex_mcp_blind_logged_at: float | None = None
 _codex_mcp_refresh_lock = None  # asyncio.Lock, made on first use: one scan at a time
 # The alarm's third state: the scan could not say whether the groups are held.
@@ -253,17 +259,55 @@ def _codex_mcp_scan():
     """The stop tool's read-only scan (a seam: the test suite replaces it)."""
     from genesis.sentinel import codex_mcp_stop
 
-    return codex_mcp_stop.scan()
+    return codex_mcp_stop.scan(proportional=True)
 
 
-async def _codex_mcp_held() -> tuple[int, int, int] | str | None:
-    """(group count, held MB, threshold MB) when the alarm should fire;
+async def _codex_mcp_was_firing(db) -> bool | None:
+    """Whether the durable alert row for ``infra:codex_mcp_held`` is open.
+
+    No database: False, so the alarm is judged against the full line, as it was
+    before the hold. A read that fails (logged at most once an hour): None. The
+    caller then reads unknown, so a busy database neither clears the alarm nor
+    cancels the Sentinel request parked on it.
+    """
+    import time
+
+    global _codex_mcp_row_unread_logged_at  # noqa: PLW0603
+    if db is None:
+        return False
+    try:
+        from genesis.db.crud import alert_events
+
+        rows = await alert_events.list_open(db)
+    except Exception:
+        now = time.monotonic()
+        if _codex_mcp_row_unread_logged_at is None or now - _codex_mcp_row_unread_logged_at >= 3600:
+            _codex_mcp_row_unread_logged_at = now
+            logger.warning(
+                "codex_mcp_held: the open alert row could not be read; the alarm reads unknown "
+                "inside the hold band",
+                exc_info=True,
+            )
+        return None
+    return any(r.get("alert_id") == "infra:codex_mcp_held" for r in rows)
+
+
+async def _codex_mcp_held(db=None) -> tuple[int, int, int, int, int, int] | str | None:
+    """(group count, proportional MB, RAM+swap MB, threshold MB, clear MB,
+    members counted at RAM+swap) when the alarm should fire;
     ``CODEX_MCP_UNKNOWN`` when the scan cannot tell; else None.
 
-    What it could read is a lower bound: past the threshold it fires even if
+    Sized by Pss + SwapPss (``Group.pss_kb``), so many copies of one server are
+    not counted once per process. It fires at the threshold and, while the
+    durable alert row is open (``db``), holds until the reading falls below the
+    clear level, so a reading hovering at the line raises one alarm, not one
+    per crossing.
+
+    What it could read is a lower bound: past the line it fires even if
     something else was unreadable. Below it, an incomplete scan (one that
-    raised, or left a candidate unclassified) is unknown, not clear. Never
-    raises; a blind scan logs at ERROR at most once an hour.
+    raised, or left a candidate unclassified) is unknown, not clear, which
+    keeps the row open. Inside the hold band a row that cannot be read is
+    unknown too. Never raises; a blind scan logs at ERROR at most once an hour.
     """
     import asyncio
     import time
@@ -276,6 +320,7 @@ async def _codex_mcp_held() -> tuple[int, int, int] | str | None:
     threshold = codex_mcp_stop.load_propose_at_mb()
     if threshold is None:
         return None
+    clear_below = codex_mcp_stop.load_clear_below_mb(threshold)
     if _codex_mcp_refresh_lock is None:
         _codex_mcp_refresh_lock = asyncio.Lock()
     async with _codex_mcp_refresh_lock:
@@ -287,9 +332,17 @@ async def _codex_mcp_held() -> tuple[int, int, int] | str | None:
     reading = _codex_mcp_cache[1] if _codex_mcp_cache is not None else None
     if reading is None:
         return CODEX_MCP_UNKNOWN
-    groups, held_mb, complete = reading
-    if groups and held_mb >= threshold:
-        return groups, held_mb, threshold
+    groups, held_mb, ram_swap_mb, complete, inexact = reading
+    # The row is read only when it can change the answer: inside the hold band.
+    line = threshold
+    if groups and clear_below <= held_mb < threshold:
+        was_firing = await _codex_mcp_was_firing(db)
+        if was_firing is None:
+            return CODEX_MCP_UNKNOWN
+        if was_firing:
+            line = clear_below
+    if groups and held_mb >= line:
+        return groups, held_mb, ram_swap_mb, threshold, clear_below, inexact
     return None if complete else CODEX_MCP_UNKNOWN
 
 
@@ -297,7 +350,7 @@ async def _refresh_codex_mcp_cache(now: float) -> None:
     import asyncio
 
     global _codex_mcp_cache, _codex_mcp_blind_logged_at  # noqa: PLW0603
-    reading: tuple[int, int, bool] | None
+    reading: tuple[int, int, int, bool, int] | None
     try:
         scan = await asyncio.to_thread(_codex_mcp_scan)
     except Exception:
@@ -307,10 +360,24 @@ async def _refresh_codex_mcp_cache(now: float) -> None:
             logger.error("codex_mcp_held: the stop tool's scan raised; the alarm is blind", exc_info=True)
     else:
         complete = not scan.uncertain
-        reading = (len(scan.groups), sum(g.rss_kb for g in scan.groups) // 1024, complete)
-        if not complete and (
-            _codex_mcp_blind_logged_at is None or now - _codex_mcp_blind_logged_at >= 3600
-        ):
+        pss_kb = sum(g.pss_kb for g in scan.groups)
+        rss_kb = sum(g.rss_kb for g in scan.groups)
+        unmeasured = bool(rss_kb) and not pss_kb
+        if unmeasured:
+            # Groups that hold memory but carry no proportional figure: a scan
+            # made without it (or every member gone between the two reads).
+            # Unknown, never a silent zero under the line.
+            complete = False
+        reading = (len(scan.groups), pss_kb // 1024, rss_kb // 1024, complete, len(scan.inexact))
+        blind_due = _codex_mcp_blind_logged_at is None or now - _codex_mcp_blind_logged_at >= 3600
+        if unmeasured and blind_due:
+            _codex_mcp_blind_logged_at = now
+            logger.error(
+                "codex_mcp_held: %d MCP group(s) hold RAM+swap but no proportional figure was read; "
+                "the alarm reads unknown",
+                len(scan.groups),
+            )
+        elif not complete and blind_due:
             # Below the threshold this reads unknown, with no alert to show it.
             _codex_mcp_blind_logged_at = now
             logger.error(
@@ -965,14 +1032,14 @@ async def _compute_alerts(
         capacity_pressure.merge_health_alerts, alerts, unknown_ids=queue_unknown_ids,
     ))
 
-    codex_held = await _codex_mcp_held()
+    codex_held = await _codex_mcp_held(getattr(_service, "_db", None))
     if codex_held == CODEX_MCP_UNKNOWN:
         # Not firing, not cleared: a durable row stays open and a pending
         # Sentinel approval stays parked (the unknown-id channel).
         if queue_unknown_ids is not None:
             queue_unknown_ids.add("infra:codex_mcp_held")
     elif codex_held is not None:
-        groups, held_mb, threshold_mb = codex_held
+        groups, held_mb, ram_swap_mb, threshold_mb, clear_mb, inexact = codex_held
         alert_id = "infra:codex_mcp_held"
         alerts.append(
             {
@@ -980,7 +1047,10 @@ async def _compute_alerts(
                 "severity": "WARNING",
                 "message": (
                     f"A shared Codex app-server holds {groups} MCP server group(s), {held_mb} MB "
-                    f"in all (alarm at {threshold_mb} MB). Remedy: codex_mcp_stop, dry-run first."
+                    f"proportional ({ram_swap_mb} MB RAM+swap counting shared pages per process; "
+                    f"alarm at {threshold_mb} MB, clears below {clear_mb} MB). "
+                    + (f"{inexact} member(s) counted at RAM+swap. " if inexact else "")
+                    + "Remedy: codex_mcp_stop, dry-run first."
                 ),
             }
         )

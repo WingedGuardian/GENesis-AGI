@@ -102,7 +102,11 @@ class Group:
     starttime: int
     cmd: str
     members: list[int] = field(default_factory=list)
-    rss_kb: int = 0
+    rss_kb: int = 0  # RSS + swap (proc_io.held_kb): what a stop frees at most
+    # Pss + SwapPss (proc_io.pss_swap_kb): shared pages split between the
+    # processes sharing them, so many copies of one server are not counted
+    # once each. The health alarm sizes groups by this (#4302).
+    pss_kb: int = 0
     app_server_pid: int | None = None
 
 
@@ -111,6 +115,8 @@ class Scan:
     app_servers: list[int] = field(default_factory=list)
     groups: list[Group] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)  # unreadable or excluded, with why
+    # Members whose proportional figure is the RAM+swap stand-in (targets all the same).
+    inexact: list[str] = field(default_factory=list)
     # Candidates that could not be classified: a structured list, never a
     # substring of the free-text reasons (a process could be named "unreadable").
     uncertain: list[str] = field(default_factory=list)
@@ -154,7 +160,22 @@ def load_mode(path: Path | None = None) -> str:
     return mode if mode in (MODE_PROPOSE_ONLY, MODE_OFF) else MODE_OFF
 
 
-DEFAULT_PROPOSE_AT_MB = 4096
+# MB of Pss + SwapPss (owner 2026-12-24: the old 4096 MB of RSS + swap scaled
+# by the ratio measured on 103 MCP server processes, 5,261 / 7,153). Groups
+# whose memory is mostly private or swapped out share few pages, so they reach
+# this line at less RSS + swap than the old one. Not 4096: a sum of RSS counts
+# every shared page once per process.
+DEFAULT_PROPOSE_AT_MB = 3000
+# The alarm's default line before it moved to proportional memory, in RAM + swap.
+# The inventory's shadow comparison (codex_mcp_paging) still measures RAM + swap
+# and uses this line whatever propose_at_mb says, so its samples stay comparable
+# with the ones recorded under the default line.
+SHADOW_RAM_SWAP_LINE_MB = 4096
+# Once firing, the alarm clears only below this share of the line. MEASURED on
+# a live install over 33 days: the alarm fired 15 times, 11 of them first at
+# 4,118-4,886 MB of RSS + swap, just over the line; 11 of the 12 Sentinel
+# requests it raised were cancelled when it cleared, 10 minutes to 15 hours later.
+CLEAR_BELOW_SHARE = 0.8
 
 
 def load_propose_at_mb(path: Path | None = None) -> int | None:
@@ -189,6 +210,43 @@ def load_propose_at_mb(path: Path | None = None) -> int | None:
             _WARNED_ONCE.add(repr(value))
             logger.warning("codex_mcp_stop.propose_at_mb=%r is not a positive integer; the alarm is off", value)
         return None
+    return value
+
+
+def load_clear_below_mb(threshold_mb: int, path: Path | None = None) -> int:
+    """MB below which a firing ``infra:codex_mcp_held`` clears.
+
+    ``codex_mcp_stop.clear_below_mb`` when it is a positive integer under the
+    line; otherwise (absent, invalid, or a config that cannot be read) 80% of
+    the line. Never above the line: a clear level at or over it would let the
+    alarm flap exactly as before.
+    """
+    default = int(threshold_mb * CLEAR_BELOW_SHARE)
+    cfg_path = path or _CONFIG_PATH
+    try:
+        import yaml
+
+        from genesis._config_overlay import merge_local_overlay
+
+        raw = yaml.safe_load(cfg_path.read_text()) if cfg_path.exists() else {}
+        raw = merge_local_overlay(raw or {}, cfg_path, strict=True)
+    except Exception:
+        return default  # load_propose_at_mb has already logged this and turned the alarm off
+    section = raw.get("codex_mcp_stop") if isinstance(raw, dict) else None
+    if not isinstance(section, dict) or "clear_below_mb" not in section:
+        return default
+    value = section["clear_below_mb"]
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < threshold_mb:
+        key = f"clear_below_mb:{value!r}:{threshold_mb}"
+        if key not in _WARNED_ONCE:
+            _WARNED_ONCE.add(key)
+            logger.warning(
+                "codex_mcp_stop.clear_below_mb=%r is not a positive integer below the line (%d MB); using %d",
+                value,
+                threshold_mb,
+                default,
+            )
+        return default
     return value
 
 
@@ -330,8 +388,14 @@ def _exited(stat) -> bool:
     return stat[1] == "Z" and stat[3] <= 1
 
 
-def scan() -> Scan:
-    """Read ``/proc`` and classify every child of a shared Codex app-server."""
+def scan(*, proportional: bool = False) -> Scan:
+    """Read ``/proc`` and classify every child of a shared Codex app-server.
+
+    ``proportional`` also fills each group's ``pss_kb`` (one ``smaps_rollup``
+    read per member, which walks its page tables: about 1-20 ms each). The
+    health alarm and this tool's own report ask for it; a caller that reads
+    only ``rss_kb`` does not pay for it, and gets ``pss_kb == 0``.
+    """
     result = Scan()
     stats = {}
     for pid in _all_pids():
@@ -460,14 +524,29 @@ def scan() -> Scan:
                 continue
             members = sorted(by_pgid.get(pg, [pid]))
             rss_kb = 0
+            pss_kb = 0
             for m in members:
                 held = proc_io.held_kb(m)
                 if held == proc_io.UNREADABLE:
                     # The group is still classified, but its figure is now a
                     # lower bound: the alarm reads unknown below the threshold.
                     result.unreadable(f"{label} (member {m} memory unreadable)")
-                elif held != proc_io.GONE:
-                    rss_kb += held
+                    continue
+                if held == proc_io.GONE:
+                    continue
+                rss_kb += held
+                if not proportional:
+                    continue
+                share, exact = proc_io.pss_swap_kb(m)
+                if share == proc_io.UNREADABLE:
+                    result.unreadable(f"{label} (member {m} memory unreadable)")
+                elif share != proc_io.GONE:
+                    pss_kb += share
+                    if not exact and share:
+                        # Counted at RAM+swap, an upper bound: say so, since the
+                        # total then mixes two measures. Not "skipped": the
+                        # member is still a target.
+                        result.inexact.append(f"{label} (member {m}: proportional memory unreadable, RAM+swap used)")
             result.groups.append(
                 Group(
                     pgid=pg,
@@ -475,6 +554,7 @@ def scan() -> Scan:
                     cmd=_safe_label(argv),
                     members=members,
                     rss_kb=rss_kb,
+                    pss_kb=pss_kb,
                     app_server_pid=app,
                 )
             )
@@ -600,11 +680,12 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_DISABLED
 
     try:
-        found = scan()
+        found = scan(proportional=True)
     except OSError as exc:
         print(f"codex_mcp_stop: FAILED: /proc could not be listed ({exc}); nothing signalled")
         return EXIT_PARTIAL
     total_mb = sum(g.rss_kb for g in found.groups) / 1024
+    share_mb = sum(g.pss_kb for g in found.groups) / 1024
     if not found.app_servers:
         print("codex_mcp_stop: no shared Codex app-server running; nothing to stop")
         return EXIT_OK
@@ -613,7 +694,9 @@ def main(argv: list[str] | None = None) -> int:
     verb = "stopping" if args.execute else "would stop"
     print(
         f"codex_mcp_stop: {verb} {len(found.groups)} MCP group(s), "
-        f"{total_mb:.0f} MB RSS; {len(found.skipped)} skipped"
+        f"{total_mb:.0f} MB RAM+swap ({share_mb:.0f} MB proportional, the alarm's measure); "
+        f"{len(found.skipped)} skipped"
+        + (f"; {len(found.inexact)} member(s) counted at RAM+swap" if found.inexact else "")
     )
     if not args.execute:
         for app in found.app_servers:
