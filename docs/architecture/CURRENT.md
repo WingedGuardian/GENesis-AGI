@@ -6065,7 +6065,9 @@ logger or unrelated exceptions with copied text and no provenance.
   while it holds another task's changes it logs `sqlite pending writes of
   other tasks: outcome=…`, with no duration threshold: who ended it
   (statement, site, origin, task) and each other task's pending rows with the
-  first statement that wrote them. `outcome` is `discarded` (ROLLBACK, close,
+  first statement that wrote them (`up to N row(s)` when an `executemany` or a
+  script raised part-way: the count then includes what the failing statement's
+  triggers did before SQLite undid it). `outcome` is `discarded` (ROLLBACK, close,
   or a reconnect) or `unknown` (ended on another statement, one SQLite
   answered by rolling the transaction back). An `executescript` commits what
   was pending before it runs, whether or not the script then fails, so those

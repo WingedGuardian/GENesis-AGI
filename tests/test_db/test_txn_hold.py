@@ -390,7 +390,7 @@ async def test_rows_standing_before_a_failed_row_are_credited(sconn, caplog):
         await _as_task("victim", writes_until_one_fails, sconn)
         await _as_task("culprit", culprit_rolls_back, sconn)
     (line,) = _write_records(caplog)
-    assert "theirs: 2 row(s) task=victim first=INSERT INTO u VALUES (?) " in line
+    assert "theirs: up to 2 row(s) task=victim first=INSERT INTO u VALUES (?) " in line
 
 
 async def test_closing_over_another_tasks_write_is_a_discard(sconn, caplog):
@@ -801,7 +801,17 @@ async def test_a_comment_led_write_after_a_cancelled_commit_settles_it(clock, ca
         ("SELECT returning_count FROM t", False),
         ("DELETE FROM t WHERE note = 'not_returning'", False),
         ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c RETURNING x", False),
-        ("INSERT INTO t VALUES ('returning')", True),  # the stated false positive
+        ("INSERT INTO t VALUES ('returning')", False),
+        ("INSERT INTO t VALUES ('it''s returning') -- returning\n", False),
+        ('/* returning */ INSERT INTO t ("returning", [returning], `returning`) VALUES (1)', False),
+        ("INSERT INTO t VALUES ('it''s returning') RETURNING x", True),
+        ("INSERT INTO t VALUES ('a -- b', '/* c') RETURNING x", True),
+        ("INSERT INTO [a 'b] VALUES (1) /* 'c */ RETURNING x", True),
+        pytest.param(
+            "INSERT INTO t VALUES ('" + "x" * 100_000 + " returning')",
+            True,
+            id="past-the-strip-limit",
+        ),
     ],
 )
 def test_only_a_write_with_a_returning_clause_has_its_fetch_credited(sql, yields_written_rows):
@@ -844,7 +854,9 @@ async def test_a_script_that_fails_has_still_committed_what_was_pending(sconn, c
         await _as_task("culprit", culprit_rolls_back, sconn)
     lines = _write_records(caplog)
     assert len(lines) == 1, lines  # only the script's own row, left pending, then rolled back
-    assert "theirs: 1 row(s) task=scripter first=BEGIN; INSERT INTO t VALUES (9); " in lines[0]
+    assert (
+        "theirs: up to 1 row(s) task=scripter first=BEGIN; INSERT INTO t VALUES (9); " in lines[0]
+    )
     assert "task=victim" not in lines[0]
     assert await _count(sconn) == 1, "the fixture's script did not commit the victim's row"
 
@@ -903,3 +915,96 @@ def test_rows_past_both_limits_are_nobodys_even_for_a_closer_outside_any_task(
     (line,) = _write_records(caplog)
     assert "theirs: 1 row(s) task=a " in line
     assert line.endswith(" (+2 row(s) past the first 1 writers, by task b, others)")
+
+
+async def test_a_script_refused_before_the_driver_keeps_the_pending_writers(
+    sconn, caplog, monkeypatch, tmp_path
+):
+    """A script the admission check refuses never reaches the driver, so
+    nothing was committed: the pending writers stay, and a later rollback
+    names them."""
+    from genesis.db import integrity
+
+    def refuse(_path):
+        raise integrity.DatabaseIntegrityError("database quarantined")
+
+    async def script_is_refused(sc):
+        with pytest.raises(integrity.DatabaseIntegrityError):
+            await sc.executescript("BEGIN;")
+
+    object.__setattr__(sconn, "_db_path", tmp_path / "hold.db")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        with monkeypatch.context() as patched:
+            patched.setattr(integrity, "assert_not_quarantined", refuse)
+            await _as_task("scripter", script_is_refused, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "task=culprit; theirs: 1 row(s) task=victim " in line
+
+
+async def test_rows_credited_from_a_failed_executemany_are_an_upper_bound(sconn, caplog):
+    """The failing row's trigger moved the counter before SQLite undid it, so
+    the count of a failed executemany says "up to"."""
+    await sconn.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)")
+    await sconn.execute("CREATE TABLE seen (y INTEGER)")
+    await sconn.execute(
+        "CREATE TRIGGER u_ai AFTER INSERT ON u BEGIN INSERT INTO seen VALUES (new.y); END"
+    )
+    await sconn.commit()
+
+    async def first_execution_fails(sc):
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.executemany("INSERT INTO u VALUES (?), (?)", [(1, 1)])
+        assert sc._conn.in_transaction, "the fixture's failure left no transaction open"
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", first_execution_fails, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "theirs: up to 1 row(s) task=victim first=INSERT INTO u VALUES (?), (?) " in line
+
+
+def test_a_read_or_the_word_in_a_literal_a_comment_or_a_quoted_name_is_no_returning_clause():
+    for sql in (
+        "SELECT x FROM t WHERE note = returning",
+        "INSERT INTO t VALUES (1) /* RETURNING x",
+        "INSERT INTO t VALUES ('a -- b', '/* c') -- returning x",
+        "INSERT INTO t VALUES ('returning')",
+        "UPDATE t SET x = 1 -- returning\n",
+        "/* returning */ DELETE FROM t",
+        'INSERT INTO t ("returning", [returning], `returning`) VALUES (1, 2, 3)',
+    ):
+        assert _txn_hold.returns_written_rows(sql) is False, sql
+
+
+async def test_a_commit_cancelled_while_it_waits_to_retry_keeps_the_writers(
+    sconn, caplog, monkeypatch
+):
+    """The COMMIT came back locked and was cancelled in its backoff sleep:
+    nothing is in flight, the transaction is still the old one, and a write
+    that follows must not be taken for the start of a new one."""
+    from genesis.db import connection
+
+    async def commit_is_locked_then_cancelled(sc):
+        async def locked():
+            raise sqlite3.OperationalError("database is locked")
+
+        async def cancelled_in_the_sleep(_delay):
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sc._conn, "commit", locked)
+            patched.setattr(connection, "_async_sleep", cancelled_in_the_sleep)
+            with pytest.raises(asyncio.CancelledError):
+                await sc.commit()
+        assert sc._conn.in_transaction, "the fixture's commit ended the transaction"
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("committer", commit_is_locked_then_cancelled, sconn)
+        await _as_task("bystander", victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "theirs: 1 row(s) task=victim " in line
+    assert "1 row(s) task=bystander " in line

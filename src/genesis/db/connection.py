@@ -448,6 +448,7 @@ class SerializedConnection:
             "_cancelled_holder",
             "_inflight",
             "_txn_hold",
+            "_driver_called",
         }
     )
 
@@ -474,6 +475,10 @@ class SerializedConnection:
         object.__setattr__(self, "_holder", None)
         object.__setattr__(self, "_cancelled_holder", None)
         object.__setattr__(self, "_inflight", {})
+        # Whether the operation holding the lock has a call handed to the
+        # driver: false while it is refused admission or sleeps before a retry.
+        # Reset per operation and read only by that operation's observation.
+        object.__setattr__(self, "_driver_called", False)
         # Long-held write transactions (genesis.db._txn_hold): who opened one
         # that kept the database's writer slot past the threshold.
         object.__setattr__(self, "_txn_hold", TxnHoldTracker())
@@ -522,6 +527,7 @@ class SerializedConnection:
                 t.acquired()
                 object.__setattr__(self, "_holder", sql)
                 object.__setattr__(self, "_cancelled_holder", None)
+                object.__setattr__(self, "_driver_called", False)
                 cancelled = failed = False
                 try:
                     yield
@@ -545,6 +551,7 @@ class SerializedConnection:
                         failed=failed,
                         many=many,
                         script=script,
+                        reached=self._driver_called,
                     )
 
     def _capture_lock_holders(self, exc: Exception, *, attempts: int, backoff_s: float) -> str:
@@ -635,6 +642,7 @@ class SerializedConnection:
                     from genesis.db.integrity import assert_not_quarantined
 
                     assert_not_quarantined(self._db_path)
+                object.__setattr__(self, "_driver_called", True)
                 result = await fn()
                 self._reset_error_count()
                 return result
@@ -662,6 +670,8 @@ class SerializedConnection:
                     attempts,
                     delay * 1000,
                 )
+                # The call came back locked: nothing is in flight while this sleeps.
+                object.__setattr__(self, "_driver_called", False)
                 await _async_sleep(delay)
         msg = "unreachable: retry loop exits via return or raise"
         raise AssertionError(msg)
@@ -742,6 +752,8 @@ class SerializedConnection:
 
                     assert_not_quarantined(self._db_path)
                 try:
+                    # From here the driver commits what is pending.
+                    object.__setattr__(self, "_driver_called", True)
                     result = await self._conn.executescript(sql)
                     self._reset_error_count()
                     return result

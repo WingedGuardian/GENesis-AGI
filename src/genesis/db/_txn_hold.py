@@ -63,9 +63,10 @@ How to read it:
   replaced the connection) or ``unknown`` (it ended on some other statement:
   one SQLite answered by rolling the transaction back, or a COMMIT that
   failed that way). COMMIT, END and a RELEASE that ends the transaction are
-  commits, and so is an ``executescript``: the driver commits what is
-  pending before it runs the script, whether or not the script then fails
-  (MEASURED), so what was pending is settled without a line.
+  commits, and so is an ``executescript`` that reached the driver: it
+  commits what is pending before it runs the script, whether or not the
+  script then fails (MEASURED), so what was pending is settled without a
+  line. One the admission check refused settles nothing.
 - ``by`` names what ended it. ``theirs`` names each other task whose rows
   were pending, with the first statement that wrote them.
 - ``(cancelled)`` after the label: a COMMIT, END or ROLLBACK was cancelled
@@ -78,23 +79,26 @@ How to read it:
   SAVEPOINT can; MEASURED), the transaction is still the old one, the closer
   did not end it, and the pending rows stay tracked. When the next operation
   is one of those, the two cases cannot be told apart and the closer is taken
-  to have ended it; so is one cancelled while it waited to retry after a lock
-  error, which never ran.
+  to have ended it. A closer cancelled with no call in the driver (asleep
+  before a retry after a lock error) is not one of these: nothing is in
+  flight, so the state read then is final.
 - A task undoing only its own writes is ordinary and is not logged. Tasks are
   told apart by a weak reference, never by ``id()``: a finished task's address
   is reused by later ones, which would make a finished writer's rows read as
   the closer's own.
 - A ``... RETURNING`` statement's rows reach the counter only when its cursor
   is exhausted or closed, which happens outside the connection's lock. A
-  fetch on such a cursor (a write whose text has the word RETURNING; a read
-  that merely mentions it is not one) and on no other credits the move to the
-  fetching task. That read is not exact: a statement of another task that
+  fetch on such a cursor (a write with the word RETURNING outside literals,
+  comments and quoted names; a read is never one) and on no other credits
+  the move to the fetching task. That read is not exact: a statement of another task that
   completes on the worker thread before the fetching coroutine resumes is
   credited to the fetcher with them, so the line can name the fetcher for
   that task's rows or miss their discard.
 - A statement cancelled mid-run finishes on the worker thread, so its rows
   are credited to the next operation.
-- An operation that raised is credited only when it was an ``executemany``:
+- An operation that raised is credited only when it was an ``executemany``
+  or a script, and then as ``up to N row(s)``: the count includes whatever the
+  failing statement's triggers did before SQLite undid it. For ``executemany``:
   the rows before the failing one stand. A single statement that fails is
   undone whole by SQLite, though its triggers may already have moved the
   counter (MEASURED: a two-row INSERT with an AFTER INSERT trigger that
@@ -174,6 +178,14 @@ _DISCARDS = ("ROLLBACK", "<CLOSE>", "<RECONNECT>")
 _WRITES = ("INSERT", "UPDATE", "DELETE", "REPLACE")
 _OPENERS = (*_WRITES, "BEGIN", "SAVEPOINT")
 _RETURNING = re.compile(r"\bRETURNING\b", re.IGNORECASE)
+# String literals, quoted names and comments: text that is not SQL keywords.
+_NOT_KEYWORDS = re.compile(
+    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|--[^\n]*|/\*.*?(?:\*/|\Z)""",
+    re.DOTALL,
+)
+# Above this many characters the word alone decides: the strip is not worth a
+# pause on the event loop (MEASURED: about a second on 5 MB).
+_STRIP_LIMIT = 100_000
 
 # What may precede a statement's first word. The driver does not skip a
 # leading ";" when it decides whether a statement opens a transaction, so
@@ -263,11 +275,16 @@ def _verb(sql: object) -> str:
 
 def returns_written_rows(sql: object) -> bool:
     """Whether ``sql`` is a write whose cursor yields rows (``... RETURNING``):
-    the one kind of cursor whose fetch moves the change counter. A write that
-    only mentions the word, in a literal, is taken for one; a fetch on it
-    yields nothing and the counter does not move for it."""
+    the one kind of cursor whose fetch moves the change counter. The word
+    counts only outside string literals, quoted names and comments (a
+    comment left open runs to the end, as SQLite reads it)."""
     try:
-        return _verb(sql) in _WRITES and _RETURNING.search(str(sql)) is not None
+        text = str(sql)
+        if _verb(text) not in _WRITES or _RETURNING.search(text) is None:
+            return False
+        if len(text) > _STRIP_LIMIT:
+            return True
+        return _RETURNING.search(_NOT_KEYWORDS.sub(" ", text)) is not None
     except Exception:  # noqa: BLE001 - it runs in the statement's own path
         return False
 
@@ -321,8 +338,9 @@ class TxnHoldTracker:
         self.opener = self.site = self.origin = self.task = ""
         # The connection's change counter at the last reading.
         self.changes: int | None = None
-        # (task, site) -> [rows, task name, first statement, origin], for the
-        # open transaction. A writer past _MAX_WRITERS keeps its task and loses
+        # (task, site) -> [rows, task name, first statement, origin, rows is
+        # an upper bound], for the open transaction. A writer past
+        # _MAX_WRITERS keeps its task and loses
         # its site: task -> [rows, task name]; past that many tasks too, the
         # rows go under no task.
         self.writes: dict[tuple[weakref.ref | None, str], list] = {}
@@ -341,13 +359,15 @@ class TxnHoldTracker:
         failed: bool = False,
         many: bool = False,
         script: bool = False,
+        reached: bool = True,
     ) -> None:
         """Record the connection's state after one operation (``sql``);
         ``changes`` is its change counter then (:func:`total_changes`),
         ``failed`` says the operation raised, ``many`` that it was an
-        ``executemany`` (whose earlier rows stand when a later one fails), and
+        ``executemany`` (whose earlier rows stand when a later one fails),
         ``script`` that it was an ``executescript`` (which commits what is
-        pending before it runs)."""
+        pending before it runs), and ``reached`` that a call was handed to the
+        driver (for a cancelled operation: that one is still in flight)."""
         if in_transaction is not None:
             try:
                 self._track_writes(
@@ -356,7 +376,9 @@ class TxnHoldTracker:
                     cancelled,
                     changes,
                     failed and not many and not script,
-                    script,
+                    script and reached,
+                    failed,
+                    cancelled and reached,
                 )
             except Exception:  # noqa: BLE001 - observability must not break writes
                 logger.debug("write attribution failed", exc_info=True)
@@ -419,6 +441,8 @@ class TxnHoldTracker:
         changes: int | None,
         undone: bool,
         committed_first: bool,
+        failed: bool,
+        in_flight: bool,
     ) -> None:
         """Credit this operation's row changes to its task; when the pending
         changes end without a COMMIT, name whose they were. ``undone``: the
@@ -446,11 +470,12 @@ class TxnHoldTracker:
         changed = self._moved(changes)
         if in_transaction:
             if changed and not undone:
-                # A failed executemany is credited too: its rows before the
-                # failing one stand. A failed single statement is not: SQLite
-                # undid it, whatever its triggers did to the counter first.
-                self._credit(changed, sql, cancelled)
-            if cancelled:
+                # A failed executemany or script is credited too: what ran
+                # before the failing statement stands (an upper bound: the
+                # failing one's triggers may have moved the counter). A failed
+                # single statement is not: SQLite undid it whole.
+                self._credit(changed, sql, cancelled, failed)
+            if in_flight:
                 label = sql_label(sql)
                 verb = _verb(sql)
                 if verb in ("COMMIT", "END", "ROLLBACK") and not label.upper().startswith(
@@ -470,14 +495,15 @@ class TxnHoldTracker:
         closer = (*_task(), *(("(cancelled)", "(cancelled)") if cancelled else _callers()))
         self._report(pending, outcome, sql_label(sql), closer, untracked)
 
-    def _credit(self, rows: int, sql: object, cancelled: bool) -> None:
+    def _credit(self, rows: int, sql: object, cancelled: bool, bound: bool = False) -> None:
         ref, task = _task()
         site, origin = ("(cancelled)", "(cancelled)") if cancelled else _callers()
         entry = self.writes.get((ref, site))
         if entry is not None:
             entry[0] += rows
+            entry[4] = entry[4] or bound
         elif len(self.writes) < _MAX_WRITERS:
-            self.writes[(ref, site)] = [rows, task, sql_label(sql), origin]
+            self.writes[(ref, site)] = [rows, task, sql_label(sql), origin, bound]
         else:
             if ref not in self.untracked and len(self.untracked) >= _MAX_WRITERS:
                 ref, task = _OVERFLOW, "others"  # too many tasks as well
@@ -503,7 +529,8 @@ class TxnHoldTracker:
             origin,
             task,
             "; ".join(
-                f"{w[0]} row(s) task={w[1]} first={w[2]} at {key[1]} via {w[3]}"
+                f"{'up to ' if w[4] else ''}{w[0]} row(s) task={w[1]} first={w[2]} "
+                f"at {key[1]} via {w[3]}"
                 for key, w in theirs
             )
             or f"none of the first {_MAX_WRITERS} writers",
