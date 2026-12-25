@@ -1651,6 +1651,7 @@ def test_check_pr_report_names_an_outside_contribution_exemption(monkeypatch, ca
                 "timelineItems": {"filteredCount": 0, "nodes": []},
                 "forcePushes": {"filteredCount": 0, "nodes": []},
                 "headMoves": {"filteredCount": 0},
+                "reopens": {"filteredCount": 0},
             }
         ),
     )

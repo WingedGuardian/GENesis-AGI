@@ -51,6 +51,7 @@ def _facts(**over):
         "timelineItems": {"filteredCount": 0, "nodes": []},
         "forcePushes": {"filteredCount": 0, "nodes": []},
         "headMoves": {"filteredCount": 0},
+        "reopens": {"filteredCount": 0},
     }
     facts.update(over)
     return json.dumps(facts)
@@ -252,6 +253,17 @@ class TestNotExempt:
             pytest.param({"forcePushes": None}, id="force-push-history-unreadable"),
             pytest.param({"headMoves": {"filteredCount": 1}}, id="head-branch-deleted-or-restored"),
             pytest.param({"headMoves": None}, id="head-move-history-unreadable"),
+            # A count that is a boolean equals 0 or 1 in Python; it is not a count.
+            pytest.param({"headMoves": {"filteredCount": False}}, id="head-move-count-a-boolean"),
+            pytest.param(
+                {"forcePushes": {"filteredCount": False, "nodes": []}},
+                id="force-push-count-a-boolean",
+            ),
+            # Closed and reopened: what the branch held meanwhile is unrecorded.
+            pytest.param({"reopens": {"filteredCount": 1}}, id="reopened"),
+            pytest.param({"reopens": None}, id="reopen-history-unreadable"),
+            pytest.param({"reopens": {}}, id="reopen-count-missing"),
+            pytest.param({"reopens": {"filteredCount": False}}, id="reopen-count-a-boolean"),
         ],
     )
     def test_pr_fact_breaks_the_exemption(self, monkeypatch, over):
@@ -560,6 +572,22 @@ class TestForcePushedBranch:
         msg = _gate() or ""
         assert "exemption for an outside contribution not applied" in msg
         assert reason in msg
+
+    def test_a_reopened_pull_request_is_not_exempt_and_reads_nothing(self, monkeypatch):
+        """While a pull request is closed its branch can take a commit of ours and
+        have it folded away, with no event this check can rely on. So a reopened
+        one keeps the leaks review, whatever its recorded force-pushes look like,
+        and no replaced head is read for it."""
+        monkeypatch.setenv(
+            "_TEST_GH_OUTSIDE_PR",
+            _facts(forcePushes=_pushes(_push()), reopens={"filteredCount": 1}),
+        )
+        monkeypatch.setenv("_TEST_GH_REPLACED_HEADS", json.dumps({BEFORE: _theirs()}))
+        read = self._count_reads(monkeypatch)
+        msg = _gate() or ""
+        assert "exemption for an outside contribution not applied" in msg
+        assert "closed and reopened" in msg
+        assert read == []
 
     def test_more_force_pushes_than_the_cap_are_not_read(self, monkeypatch):
         oids = [f"{n:040x}" for n in range(1, _mod._OUTSIDE_FORCE_PUSH_MAX + 2)]

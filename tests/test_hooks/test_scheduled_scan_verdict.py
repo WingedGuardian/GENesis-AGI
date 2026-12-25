@@ -231,6 +231,7 @@ class TestTheShortcutsStandDown:
                     "timelineItems": {"filteredCount": 0, "nodes": []},
                     "forcePushes": {"filteredCount": 0, "nodes": []},
                     "headMoves": {"filteredCount": 0},
+                    "reopens": {"filteredCount": 0},
                 }
             ),
         )

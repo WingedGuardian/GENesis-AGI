@@ -244,7 +244,8 @@ GRAPHQL_DOCUMENTS = {
         " timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:50){filteredCount"
         " nodes{... on HeadRefForcePushedEvent{actor{login} beforeCommit{oid}}}}"
         " headMoves: timelineItems(itemTypes:[HEAD_REF_DELETED_EVENT,"
-        "HEAD_REF_RESTORED_EVENT],first:1){filteredCount}}}}"
+        "HEAD_REF_RESTORED_EVENT],first:1){filteredCount}"
+        " reopens: timelineItems(itemTypes:[REOPENED_EVENT],first:1){filteredCount}}}}"
     ),
     "review_budget": (
         "query($owner: String!, $name: String!, $number: Int!, $after_reviews:"

@@ -13165,7 +13165,8 @@ _OUTSIDE_PR_QUERY = (
     "{filteredCount nodes{... on HeadRefForcePushedEvent{actor{login} "
     "beforeCommit{oid}}}} "
     "headMoves: timelineItems(itemTypes:[HEAD_REF_DELETED_EVENT,"
-    "HEAD_REF_RESTORED_EVENT],first:1){filteredCount}}}}"
+    "HEAD_REF_RESTORED_EVENT],first:1){filteredCount} "
+    "reopens: timelineItems(itemTypes:[REOPENED_EVENT],first:1){filteredCount}}}}"
 )
 
 
@@ -13308,15 +13309,30 @@ def _replaced_heads(facts: dict, me: str) -> tuple[list[str] | None, str]:
     """``(oids, "")``: the distinct heads this PR's force-pushes replaced, or
     ``(None, why)`` when the branch's history cannot be vouched for from the facts
     alone. No network: the reads happen in ``_replaced_heads_why``."""
-    moves = facts.get("headMoves")
-    if not isinstance(moves, dict) or moves.get("filteredCount") != 0:
+
+    def count(key: str) -> int | None:
+        """The event count under ``key``, or None when it is not a plain integer
+        (a boolean equals 0 or 1 in Python and must not pass for one)."""
+        block = facts.get(key)
+        value = block.get("filteredCount") if isinstance(block, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    if count("headMoves") != 0:
         return None, (
             "the PR's head branch was deleted or restored (or that history could not "
             "be read), so its earlier commits cannot be checked"
         )
+    # While a pull request is closed its branch can be pushed to and rewritten,
+    # and nothing this check reads is known to record that. So one that was ever
+    # reopened keeps the leaks review.
+    if count("reopens") != 0:
+        return None, (
+            "the PR was closed and reopened (or that history could not be read), so "
+            "what its branch held while it was closed cannot be checked"
+        )
     forced = facts.get("forcePushes")
     nodes = forced.get("nodes") if isinstance(forced, dict) else None
-    if not isinstance(nodes, list) or forced.get("filteredCount") != len(nodes):
+    if not isinstance(nodes, list) or count("forcePushes") != len(nodes):
         return None, "the PR branch's force-push history could not be read in full"
     if len(nodes) > _OUTSIDE_FORCE_PUSH_MAX:
         return None, (
@@ -13389,11 +13405,12 @@ def _outside_contribution(pr_num: str, repo: str | None, head: str) -> tuple[str
         restored (that leaves no replaced head to read). Owner ruling 2026-12-23:
         the test for a REPLACED commit is who committed it, so a copy of a main
         commit that the contributor's own rebase carried does not count against
-        them. Relied on, READ and not measured (GitHub support's reply quoted in
-        isaacs/github#361, 2015 and 2016): a closed pull request reopens only
-        when its current head descends from the head it had when it was closed.
-        So a rewrite made while it was closed is undone before the reopen, and a
-        commit on the branch at close is still in the history these checks read.
+        them. A pull request that was ever reopened is not exempt: while it was
+        closed a commit of ours could be pushed to its branch and folded into
+        one of theirs, and whether GitHub records a force-push of a closed pull
+        request's branch is not known (its reopen rule, quoted from GitHub
+        support in isaacs/github#361, only requires the new head to descend
+        from the head at close, which such a fold satisfies).
         Assumed: each non-fast-forward push of an open pull request's branch is
         recorded as its own event;
       * every commit's author is that account, and every committer is that account
