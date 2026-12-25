@@ -2687,6 +2687,16 @@
           this.settingsSaving = true;
           try {
             const payload = { ...this.settingsData[domain] };
+            // The server writes only the keys changed from what the form showed
+            // (_CHANGED_KEYS_ONLY), so a save turns the setting on exactly when it
+            // is on here and was not on in the form as loaded. Ask then.
+            // As the server judges it: enabled exactly true (absent means true).
+            const fvsOn = c => !!c && c.mode === "on" && (c.enabled === true || c.enabled === undefined);
+            if (domain === "file_viewer_secrets" && fvsOn(payload) && !fvsOn(this.settingsShown[domain])
+                && !(await this.showConfirm("Show secrets.env in Files", this._FILE_VIEWER_SECRETS_CONFIRM))) {
+              this.settingsSaving = false;
+              return;
+            }
             if (confirmGateDisable) { payload.confirm_disable_approval_gate = true; }
             if (this.settingsShown[domain]) { payload.__shown = this.settingsShown[domain]; }
             const resp = await fetchApi(`/api/genesis/settings/${domain}`, {
@@ -3359,6 +3369,21 @@
           default_model: ['fable', 'opus', 'sonnet', 'haiku'],
           default_effort: ['low', 'medium', 'high', 'xhigh', 'max'],
         },
+        // Per-domain choices and descriptions, consulted before the global maps
+        // above: a key such as `mode` or `enabled` means different things in
+        // different domains, so a global entry would mislabel the others.
+        _DOMAIN_SETTING_CHOICES: {
+          file_viewer_secrets: { mode: ['off', 'on'] },
+        },
+        _DOMAIN_SETTING_DESCS: {
+          file_viewer_secrets: {
+            enabled: 'Master switch: false keeps the Files tab from showing secrets.env whatever mode says',
+            mode: 'on: the Files tab lists, reads and edits secrets.env for a signed-in session, and you get one critical alert. off: refused like every credential file',
+          },
+        },
+        // Shown before a save that leaves the file-viewer secrets setting on.
+        _FILE_VIEWER_SECRETS_CONFIRM:
+          "Turn on file_viewer_secrets?\n\nWhile it is on, every credential in the install's secrets.env is visible and editable to a signed-in dashboard operator, until it is set back to off.",
         // Display order for settings domains — most important first
         _DOMAIN_ORDER: [
           'channels', 'autonomous_cli_policy', 'ego', 'reflection_models', 'outreach', 'tts',
@@ -3393,8 +3418,11 @@
         _settingLabel(key) {
           return this._SETTING_LABELS[key] || key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         },
-        _settingDesc(key) {
-          return this._SETTING_DESCS[key] || '';
+        _settingDesc(key, domain) {
+          return (this._DOMAIN_SETTING_DESCS[domain] || {})[key] || this._SETTING_DESCS[key] || '';
+        },
+        _settingChoices(key, domain) {
+          return (this._DOMAIN_SETTING_CHOICES[domain] || {})[key] || this._SETTING_CHOICES[key];
         },
 
         // ── Color helpers for Knowledge & Memory tabs ──────────────

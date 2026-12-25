@@ -1643,12 +1643,15 @@ def test_check_pr_report_names_an_outside_contribution_exemption(monkeypatch, ca
         json.dumps(
             {
                 "headRefOid": HEAD,
+                "baseRefName": "main",
                 "isCrossRepository": True,
                 "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
                 "author": {"__typename": "User", "login": "outsider"},
                 "userContentEdits": {"totalCount": 0, "nodes": []},
                 "timelineItems": {"filteredCount": 0, "nodes": []},
-                "forcePushes": {"filteredCount": 0},
+                "forcePushes": {"filteredCount": 0, "nodes": []},
+                "headMoves": {"filteredCount": 0},
+                "reopens": {"filteredCount": 0},
             }
         ),
     )

@@ -1459,6 +1459,25 @@ async def mark_surfaced(
     return cursor.rowcount
 
 
+async def unsurfaced_among(db: aiosqlite.Connection, ids: list[str]) -> list[str]:
+    """The ids among *ids* that carry no surfaced mark, resolved or not.
+
+    For a writer checking that its own :func:`mark_surfaced` persisted. On the
+    server's shared connection the read is of COMMITTED state: that
+    connection's own view also shows a mark that is written and not yet
+    committed, which another coroutine's rollback can still discard (#4511). A
+    connection without a committed-snapshot read is owned by its caller, and
+    its own view is the answer.
+    """
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    sql = f"SELECT id FROM observations WHERE surfaced_at IS NULL AND id IN ({placeholders})"
+    committed = getattr(db, "execute_committed_fetchall", None)
+    rows = await (committed(sql, list(ids)) if committed else db.execute_fetchall(sql, list(ids)))
+    return [row[0] for row in rows]
+
+
 async def newest_open(
     db: aiosqlite.Connection,
     *,

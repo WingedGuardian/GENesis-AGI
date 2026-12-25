@@ -278,6 +278,42 @@ async def test_unprocessed_memory_backlog_migration_removes_existing_row(db):
     assert (await cur.fetchone())[0] == 0
 
 
+async def test_boot_migration_leaves_job_health_untouched(db):
+    """The every-boot schema path must not write to job_health (#6022).
+
+    ``create_all_tables`` runs on every boot. A one-time reset of the
+    dream_cycle row once lived in ``_migrate_add_columns``, so every boot
+    replaced the job's real error with a fixed "code fix merged" string. The
+    runtime's own startup clear of stale failures is a separate, deliberate
+    step and is not exercised here.
+    """
+    from genesis.db.schema import create_all_tables
+
+    for job, error, failures in (
+        ("dream_cycle", "partial: entity_resolution failed", 4),
+        ("other_job", "boom", 1),
+    ):
+        await db.execute(
+            "INSERT INTO job_health (job_name, last_error, consecutive_failures, "
+            "total_runs, total_failures, updated_at) "
+            "VALUES (?, ?, ?, 9, ?, '2026-12-20T00:00:00+00:00')",
+            (job, error, failures, failures),
+        )
+    await db.commit()
+
+    async def snapshot():
+        cur = await db.execute("SELECT * FROM job_health ORDER BY job_name")
+        return [tuple(row) for row in await cur.fetchall()]
+
+    before = await snapshot()
+    assert len(before) == 2
+
+    await create_all_tables(db)
+    await db.commit()
+
+    assert await snapshot() == before
+
+
 # ─── Drive weights seed data ─────────────────────────────────────────────────
 
 

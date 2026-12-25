@@ -1051,3 +1051,27 @@ async def test_update_content_rewrites_only_an_open_row_and_keeps_surfacing(db):
     assert await observations.update_content(db, "c1", "new text") is False  # unchanged
     await observations.resolve(db, "c1", resolved_at="2026-01-02T00:00:00", resolution_notes="x")
     assert await observations.update_content(db, "c1", "later") is False
+
+
+async def test_unsurfaced_among_reads_committed_state_on_the_shared_connection(tmp_path):
+    """A mark written and not yet committed on the shared connection is not a
+    mark yet: a rollback from another coroutine can still discard it (#4511)."""
+    from genesis.db.connection import get_db
+    from genesis.db.schema import create_all_tables
+
+    db = await get_db(tmp_path / "shared.db", foreign_keys=False)
+    try:
+        await create_all_tables(db)
+        await db.commit()
+        await observations.create(db, id="o1", **{**_COMMON, "priority": "critical"})
+        await db.execute(
+            "UPDATE observations SET surfaced_at = ? WHERE id = ?", ("2026-01-01T00:05:00", "o1")
+        )
+        cur = await db.execute("SELECT surfaced_at FROM observations WHERE id = ?", ("o1",))
+        assert (await cur.fetchone())[0] is not None, "the mark of the fixture is not pending"
+
+        assert await observations.unsurfaced_among(db, ["o1", "no-such-row"]) == ["o1"]
+        await db.commit()
+        assert await observations.unsurfaced_among(db, ["o1"]) == []
+    finally:
+        await db.close()

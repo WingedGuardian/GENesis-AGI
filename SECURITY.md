@@ -286,7 +286,16 @@ Genesis uses an environment-file approach for secrets:
   at runtime, with support for `SECRETS_PATH` environment variable override.
 - A `detect-secrets` scan and a blocking `gitleaks` scan (`.gitleaks.toml`
   rules: API keys plus install-specific IP/hostname patterns) run in CI on
-  every PR to verify no secrets leak into the public repo.
+  every PR to verify no secrets leak into the public repo. No ignore
+  file (`.gitignore`, `.ignore`, `.rgignore`) removes a file from these scans,
+  and the `gitleaks` steps fail when a `.gitleaksignore` sits at the
+  repository root: a verified false positive is allowed in `.gitleaks.toml`.
+  The exclusions this repository adds to the gating steps (secret, `gitleaks`,
+  email) are listed path by path: anchored entries in `.gitleaks.toml` and
+  `scripts/ci/leak_scan.sh`, and the email scan's
+  `scripts/ci/leak_scan_email_rows.py`. The scanners' own built-in filters
+  still apply on top (the `gitleaks` default allowlist, and `detect-secrets`'
+  lock-file, swagger and non-text filters).
 - Scripts read `secrets.env` as data (`scripts/lib/load_secrets.sh` or the
   Python dotenv reader) — never `source` it; a sourced value containing
   `$(...)` would execute.
