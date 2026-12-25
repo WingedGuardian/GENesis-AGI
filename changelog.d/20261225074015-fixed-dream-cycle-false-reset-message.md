@@ -1,0 +1,1 @@
+- A restart no longer overwrites the dream cycle's last error in job health with an obsolete "code fix merged" message left over from a one-time reset.
