@@ -239,20 +239,56 @@ requires a leading letter or digit. Each label names a separate snapshot
 history. To switch hosts on a pinned restore, set the original host label
 and use `--refresh-snapshot` with the requested date.
 
-When enabled, the writer checks all project captures, verifies fresh database
-backups, and completes the private Git backup attempt before the off-site
-transfer. An unverified capture, mismatched retained flat copy, unavailable
+With a valid passphrase and private working directory, each verified run
+captures all projects locally before checking SQLite, Qdrant or off-site
+availability. This also runs with the backend set to `none`. Keep the working
+directory intact through outages. The next successful publication includes
+retained captures even if the live transcripts have since expired. Local
+capture alone provides no off-site confirmation. Database checks still apply
+to the backup and the private Git attempt precedes off-site transfer.
+If local capture itself fails, check the working directory and backup log.
+The run reports a local failure and withholds the verified date. A storage
+outage alone leaves the local result independent.
+
+Before publication the writer compares retained flat transcripts with v2
+captures that map to the same path under the original main project. When
+their decoded bytes differ, backup warns and keeps both versions. A complete
+date can therefore require a choice during recovery. Rehearse a restore on
+an isolated machine with its own home directory, database and Qdrant instance.
+Use the original project path on that machine. Retry the pinned date
+with `--transcript-preference` for each reported conflict as described above.
+Off-site dry runs stop before comparing the transcript payloads.
+Include the local decryption time for matching pairs in capacity tests.
+
+An unverified capture, mismatched retained flat copy, unavailable
 generation or same-date collision leaves the off-site attempt unconfirmed.
 Existing dated snapshots stay in place. A new date is complete only after the
 writer verifies required payloads and reads every referenced final pool object
 back from storage. An unchanged repeat still verifies the referenced objects
 and uploads no new transcript objects when their bytes match.
 
-Unsafe capture directory overlap stops collection before Git staging. A verified
+Direct overlap with a configured storage path or overlap with a protected
+local source stops collection before Git staging. For a mounted backend,
+the initial storage path comparison is lexical so a stalled drive cannot
+prevent local capture. Confirm the physical separation at setup. The writer
+resolves the mounted root before publication and withholds the date if
+resolution fails or exposes an alias. Local files may already have been
+written in the private working directory by then.
+
+A verified
 date also remains unconfirmed if a required core file cannot be produced,
 opened with the current backup passphrase where applicable, or listed by the
 backend under the name the restore reader selects. The payment vault's
 last-good copy retains its existing explicit gap reporting.
+
+When a named optional credential or settings source is missing or no longer
+a regular file, the verified writer omits its retained ciphertext from the
+new date. Check the backup log for the affected names and
+`omitted_named_credentials` in `backup_status.json` for the count. A date
+can complete with these omissions. Earlier dates and the private Git copy
+remain available. An inspection error, such as permission denied, or a
+failure to encrypt a present file still blocks publication. Retained core
+files must pass the same authentication check used by restore.
 
 Qualify both scheduled and pre-update backup work before enabling verified mode
 on a live install. Confirm the first verified date with a fresh restore, and

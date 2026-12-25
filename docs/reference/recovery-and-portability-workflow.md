@@ -7,7 +7,10 @@ documentation.
 For verified transcript generation commissioning, bounded seeding and
 recovery of a seed batch, see [snapshot-bound transcript restore](transcript-restore.md#seed-and-verify-a-batch).
 Keep each seed input directory frozen until all its batches are verified.
-Use a separate writable directory for subsequent captures.
+Keep the separate writable directory through outages so expired transcripts
+can reach the next verified date. Check for [warnings and omitted optional
+files](transcript-restore.md#enable-verified-publication) and rehearse each
+required transcript choice before cutover.
 
 ## Before Changing Runtime Code
 

@@ -163,6 +163,7 @@ _STARTED_AT=$(date +%s)
 _SQLITE_LINES=0
 _QDRANT_COUNT=0
 _TRANSCRIPT_COUNT=0
+_T2_OMITTED_CREDS=()
 _MEMORY_COUNT=0
 _EXTRA_SKIP_LABELS=()  # declared before the EXIT trap can fire: its status write reads it
 _EXTRA_PARTIAL_LABELS=()
@@ -277,7 +278,7 @@ print(json.dumps(out, ensure_ascii=True, separators=(",", ":")))
     fi
     mkdir -p "$(dirname "$_STATUS_FILE")"
     cat > "$_STATUS_FILE" <<STATUSEOF
-{"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","run_id":"$_RUN_ID","success":$_SUCCESS,"sqlite_lines":$_SQLITE_LINES,"qdrant_collections":$_QDRANT_COUNT,"transcript_files":$_TRANSCRIPT_COUNT,"memory_files":$_MEMORY_COUNT,"eval_files":${_EVAL_COUNT:-0},"identity_files":${_IDENTITY_COUNT:-0},"user_config_files":${_USER_CONFIG_COUNT:-0},"extra_dirs":${_EXTRA_COUNT:-0},"extra_dirs_skipped":${_EXTRA_SKIPPED:-0},"extra_dirs_partial":${_EXTRA_PARTIAL:-0},"extra_dirs_partial_detail":$_partial_detail,"extra_upload_failed":${_EXTRA_UPLOAD_FAILED:-0},"secrets_encrypted":$_SECRETS_OK,"payment_vault":"${_PV_STATUS:-skipped}","payment_vault_copies":${_PV_COPIES:-null},"duration_s":$_duration,"failure_reason":"$_safe_reason","failure_class":"$_FAILURE_CLASS","failure_stage":"$_FAILURE_STAGE","db_integrity_status":"$_DB_INTEGRITY_STATUS","sqlite_backup_verified":$_SQLITE_BACKUP_VERIFIED,"tier2_status":"${_T2_STATUS:-unknown}","offsite_confirmed":$_offsite_confirmed,"offsite_core_complete":$_offsite_core_complete,"extras_complete":$_extras_complete,"extras_gap":"$_extras_gap","offsite_core_alerted":${_ALERTED_CORE:-false},"extras_alerted_gap":"${_ALERTED_GAP:-}","tier2_backend":"${_T2_BACKEND:-none}","snapshot_id":"${_T2_STAMP:-}","snapshot_count":${_T2_SNAPSHOT_COUNT:-null},"pruned_count":${_T2_PRUNED:-null},"tier1_pushed":$_TIER1_PUSHED}
+{"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","run_id":"$_RUN_ID","success":$_SUCCESS,"sqlite_lines":$_SQLITE_LINES,"qdrant_collections":$_QDRANT_COUNT,"transcript_files":$_TRANSCRIPT_COUNT,"omitted_named_credentials":${#_T2_OMITTED_CREDS[@]},"memory_files":$_MEMORY_COUNT,"eval_files":${_EVAL_COUNT:-0},"identity_files":${_IDENTITY_COUNT:-0},"user_config_files":${_USER_CONFIG_COUNT:-0},"extra_dirs":${_EXTRA_COUNT:-0},"extra_dirs_skipped":${_EXTRA_SKIPPED:-0},"extra_dirs_partial":${_EXTRA_PARTIAL:-0},"extra_dirs_partial_detail":$_partial_detail,"extra_upload_failed":${_EXTRA_UPLOAD_FAILED:-0},"secrets_encrypted":$_SECRETS_OK,"payment_vault":"${_PV_STATUS:-skipped}","payment_vault_copies":${_PV_COPIES:-null},"duration_s":$_duration,"failure_reason":"$_safe_reason","failure_class":"$_FAILURE_CLASS","failure_stage":"$_FAILURE_STAGE","db_integrity_status":"$_DB_INTEGRITY_STATUS","sqlite_backup_verified":$_SQLITE_BACKUP_VERIFIED,"tier2_status":"${_T2_STATUS:-unknown}","offsite_confirmed":$_offsite_confirmed,"offsite_core_complete":$_offsite_core_complete,"extras_complete":$_extras_complete,"extras_gap":"$_extras_gap","offsite_core_alerted":${_ALERTED_CORE:-false},"extras_alerted_gap":"${_ALERTED_GAP:-}","tier2_backend":"${_T2_BACKEND:-none}","snapshot_id":"${_T2_STAMP:-}","snapshot_count":${_T2_SNAPSHOT_COUNT:-null},"pruned_count":${_T2_PRUNED:-null},"tier1_pushed":$_TIER1_PUSHED}
 STATUSEOF
 }
 
@@ -706,7 +707,17 @@ _verify_sql_roundtrip() {
     return 0
 }
 
-# Refuse before touching the backup clone or any canonical artifact.  A dump
+# Collect expiring transcripts locally even if a later database check or
+# off-site attempt fails. Only a complete capture can proceed to publication.
+if [ "$_T2_POOL_MODE" = verified ] && ! _backup_pool_capture; then
+    _T2_SOURCE_INCOMPLETE=true
+    _FAILURE_CLASS="non_db"
+    _FAILURE_STAGE="transcript_capture"
+    _FAILURE_REASON="Local transcript capture incomplete"
+    log "WARNING: local transcript capture incomplete, withholding verified snapshot"
+fi
+
+# Refuse before touching the backup clone or any database artifact.  A dump
 # can sometimes finish despite index corruption, but promoting it would erase
 # the provenance boundary between a known-good backup and a damaged source.
 DB_FILE="$GENESIS_DIR/data/genesis.db"
@@ -1001,7 +1012,7 @@ mkdir -p transcripts
 # Purge any pre-encryption plaintext transcripts (staging only — NOT the .gpg).
 find transcripts -maxdepth 1 -name '*.jsonl' -type f -delete 2>/dev/null || true
 if [ "$_T2_POOL_MODE" = verified ]; then
-    log "Verified transcript capture will prepare the off-site snapshot"
+    log "Verified transcript staging: $_TRANSCRIPT_COUNT local captures"
 elif [ -d "$TRANSCRIPT_DIR" ]; then
     if ! $_ENCRYPT_READY; then
         log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping transcripts (refusing plaintext)"
@@ -1981,7 +1992,15 @@ if $_ENCRYPT_READY; then
         "$HOME/.genesis/config/genesis.yaml:genesis.yaml" \
         "$HOME/.genesis/release-fingerprints.txt:release-fingerprints.txt"; do
         _srcf="${_spec%%:*}"; _dstn="${_spec##*:}"
-        [ -f "$_srcf" ] || continue
+        _source_status=0
+        _backup_source_available "$_srcf" named || _source_status=$?
+        if [ "$_source_status" -ne 0 ]; then
+            if [ "$_source_status" -eq 3 ] && [ -f "creds/${_dstn}.gpg" ]; then
+                _T2_OMITTED_CREDS+=("${_dstn}.gpg")
+                log "WARNING: omitting retained ${_dstn} from verified date, source missing or nonregular"
+            fi
+            continue
+        fi
         if encrypt_file "$_srcf" "creds/${_dstn}.gpg"; then
             _CREDS_COUNT=$(( _CREDS_COUNT + 1 ))
         else
@@ -2435,6 +2454,9 @@ else
                 break
             fi
             rel="${f#creds/}"
+            for omitted in "${_T2_OMITTED_CREDS[@]}"; do
+                if [ "$rel" = "$omitted" ]; then continue 2; fi
+            done
             # The clone keeps the last good vault archive when this run's vault step
             # did not succeed. The snapshot carries it under another name, so it is
             # never presented as this run's vault. COMPLETE records the gap.
@@ -2600,6 +2622,12 @@ user_config/ entry keeps its last good copy): ${_EXTRA_SKIPPED:-0} not captured 
 ${_EXTRA_UPLOAD_FAILED:-0} not uploaded, ${_EXTRA_PARTIAL:-0} archived without members a
 restore would refuse. Missing or partial in this snapshot:
 $(printf '%s\n' "${_EXTRA_SKIP_LABELS[@]+"${_EXTRA_SKIP_LABELS[@]}"}" "${_EXTRA_PARTIAL_LABELS[@]+"${_EXTRA_PARTIAL_LABELS[@]/%/ (partial)}"}" | head -5)
+Time: $(date -Is)"
+        elif [ "$_FAILURE_STAGE" = transcript_capture ]; then
+            _send_telegram "⚠️ *Off-site replication failed*
+
+Local transcript capture was incomplete. Check the backup log.
+Tier-2 status: ${_T2_STATUS}
 Time: $(date -Is)"
         elif [ "$_SQL_ESCROW_DRIFT" = true ]; then
             _send_telegram "⚠️ *Off-site DR degraded — backup passphrase escrow drift*

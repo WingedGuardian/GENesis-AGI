@@ -24,15 +24,14 @@ _backup_pool_admit() {
         log "WARNING: verified snapshot requires a valid host, backup passphrase and fresh database backups"
         return 1
     fi
-    [ -n "$_T2_CAPTURE_DIR" ] || return 1
-    (umask 077; mkdir -p -- "$_T2_CAPTURE_DIR") || return 1
-    [ -O "$_T2_CAPTURE_DIR" ] && [ "$(stat -c '%a' -- "$_T2_CAPTURE_DIR")" = 700 ] || return 1
-    # Archive plaintext must stay outside any recursive Tier 1 source even
-    # when SIGKILL leaves the private workspace behind.
-    _T2_VERIFY_DIR=$(mktemp -d -p "$_T2_CAPTURE_DIR" .writer.XXXXXXXX) || return 1
-    _backup_pool_cleanup() { rm -rf -- "$_T2_VERIFY_DIR"; }
+    [ -n "${_T2_VERIFY_DIR:-}" ] || return 1
     local _backend_id
     _pool_destination_identity || return 1
+    # Destination identity canonicalizes the mounted root after the Git attempt.
+    if [ "$(backend_name)" = local ] && ! _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$_BACKEND_LOCAL_ROOT"; then
+        log "WARNING: resolved off-site root overlaps transcript capture, withholding verified snapshot"
+        return 1
+    fi
     _T2_GENERATION="$(_pool_read_generation "$_T2_HOST_DIR" "$_T2_VERIFY_DIR")" || {
         log "WARNING: verified transcript generation unavailable"
         return 1
@@ -41,8 +40,9 @@ _backup_pool_admit() {
     _T2_OBJECTS="$family/$_T2_GENERATION/objects"
     backend_fence_file "$family/$_T2_GENERATION/generation.json.gpg" &&
         backend_fence_file "$family/active.json.gpg" || return 1
-    _backup_pool_capture &&
+    _backup_pool_retain_flat &&
         _pool_python pool-manifest "$_T2_CAPTURE_DIR" --destination "$_T2_VERIFY_DIR/manifest.gpg" \
+            --project="$_CC_PROJECT_ID" \
             --snapshot "$_T2_DIR" --scratch "$_T2_VERIFY_DIR" --generation "$_T2_GENERATION" \
             > "$_T2_VERIFY_DIR/rows" || return 1
     [ "$(tail -n 1 -- "$_T2_VERIFY_DIR/rows")" = . ] || return 1
@@ -67,21 +67,33 @@ _backup_listing_has() {
     grep -Fxq -- "${target##*/}" <<< "$listing"
 }
 
+_backup_capture_disjoint() {
+    [[ -n "$1" && -n "$2" && "$2" != / && "$1/" != "$2/"* && "$2/" != "$1/"* ]]
+}
+
 _backup_capture_location() {
     local input="$1" relative protected home_real
-    [[ "$input" = /* ]] && [ ! -L "$input" ] || return 1
+    [[ "$input" = /* ]] || return 1
+    local local_root="" lexical mount_path=""
+    if [ "$(_backend_resolve)" = local ]; then local_root="${GENESIS_BACKUP_LOCAL_PATH:-}"; fi
+    if [ "$_T2_POOL_MODE" = verified ] && [ -n "$local_root" ]; then
+        # -ms is lexical only. Reject a direct overlap before probing either path.
+        IFS= read -r -d '' mount_path < <(realpath -msz -- "$local_root") || return 1
+        IFS= read -r -d '' lexical < <(realpath -msz -- "$input") || return 1
+        _backup_capture_disjoint "$lexical" "$mount_path" || return 1
+        local_root=""
+    fi
+    [ ! -L "$input" ] || return 1
     IFS= read -r -d '' _T2_CAPTURE_DIR < <(realpath -m -z -- "$input") || return 1
     IFS= read -r -d '' home_real < <(realpath -e -z -- "$HOME") || return 1
     [[ "$_T2_CAPTURE_DIR" = "$home_real/"?* ]] || return 1
+    [ -z "$mount_path" ] || _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$mount_path" || return 1
     # Check before running recursive Tier 1 producers, even during rollback.
-    local local_root=""
-    if [ "$(_backend_resolve)" = local ]; then local_root="${GENESIS_BACKUP_LOCAL_PATH:-}"; fi
     for protected in "$BACKUP_DIR" "$GENESIS_DIR" "$HOME/.claude" "$HOME/.genesis" \
         "$_GENESIS_HOME" "$HOME/.ssh" "$GENESIS_BIG_TMP" "$local_root"; do
         [ -n "$protected" ] || continue
         IFS= read -r -d '' relative < <(_t_ctl realpath -m -z -- "$protected") || return 1
-        case "$_T2_CAPTURE_DIR/" in "$relative"/*) return 1 ;; esac
-        case "$relative/" in "$_T2_CAPTURE_DIR"/*) return 1 ;; esac
+        _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$relative" || return 1
     done
     refuse_if_test_fenced_live "$_T2_CAPTURE_DIR"
 }
@@ -93,18 +105,22 @@ _backup_find_checked() {
     fi
 }
 
-_backup_source_directory() {
-    local path="$1" status=0
+_backup_source_available() {
+    local path="$1" kind="$2" status=0
     if [ "$_T2_POOL_MODE" = flat ]; then
+        if [ "$kind" = named ]; then [ -f "$path" ]; return; fi
         [ -d "$path" ]
         return
     fi
-    python3 - "$path" <<'PY' || status=$?
+    python3 - "$path" "$kind" <<'PY' || status=$?
 import os
 import stat
 import sys
 
 try:
+    if sys.argv[2] == "named":
+        # Like test -f, follow a link to a regular file.
+        sys.exit(0 if stat.S_ISREG(os.stat(sys.argv[1]).st_mode) else 3)
     mode = os.lstat(sys.argv[1]).st_mode
 except FileNotFoundError:
     sys.exit(3)
@@ -114,18 +130,33 @@ sys.exit(0 if stat.S_ISDIR(mode) else 1)
 PY
     case "$status" in
         0) return 0 ;;
-        3) return 1 ;;
+        3) return 3 ;;
         *)
             _T2_SOURCE_INCOMPLETE=true
-            log "WARNING: required snapshot source is not a readable directory"
+            log "WARNING: required snapshot source cannot be inspected or has the wrong type"
             return 1
             ;;
     esac
 }
 
+_backup_source_directory() {
+    _backup_source_available "$1" directory
+}
+
 _backup_pool_capture() {
+    $_ENCRYPT_READY && [ -n "$_T2_CAPTURE_DIR" ] || return 1
+    (umask 077; mkdir -p -- "$_T2_CAPTURE_DIR") || return 1
+    [ -O "$_T2_CAPTURE_DIR" ] && [ "$(stat -c '%a' -- "$_T2_CAPTURE_DIR")" = 700 ] || return 1
+    # Keep plaintext outside recursive Tier 1 sources even on interruption.
+    _T2_VERIFY_DIR=$(mktemp -d -p "$_T2_CAPTURE_DIR" .writer.XXXXXXXX) || return 1
+    _backup_pool_cleanup() { rm -rf -- "$_T2_VERIFY_DIR"; }
+    _pool_python backup "$HOME/.claude/projects" --destination "$_T2_CAPTURE_DIR" \
+        --scratch "$_T2_VERIFY_DIR" || return 1
+    _TRANSCRIPT_COUNT=$(find "$_T2_CAPTURE_DIR" -maxdepth 1 -type f -name '*.gpg' -printf . | wc -c)
+}
+
+_backup_pool_retain_flat() {
     local source staged
-    local projects="$HOME/.claude/projects"
     while IFS= read -r -d '' source; do
         [ "$source" != "//find-failed" ] || return 1
         [ -f "$source" ] && [ ! -L "$source" ] || return 1
@@ -146,7 +177,6 @@ _backup_pool_capture() {
         fi
         rm -f -- "$staged" || return 1
     done < <(_backup_find_checked transcripts -mindepth 1 -name '*.gpg')
-    _pool_python backup "$projects" --destination "$_T2_CAPTURE_DIR" --scratch "$_T2_VERIFY_DIR"
 }
 
 _backup_tier2_put() {
@@ -161,7 +191,11 @@ _backup_tier2_put() {
         # Failed vault runs intentionally carry their last-good copy as a gap.
         "creds/$PAYMENT_VAULT_LAST_GOOD") ;;
         memory/*.gpg|eval/*.gpg|creds/*.gpg|secrets/*.gpg|identity/*.gpg|user_config/*.gpg)
-            _copy_opens "$source" || {
+            # Use restore's authenticated decoder. A successful bare gpg
+            # exit alone does not prove the input was encrypted.
+            printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
+                "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" \
+                decrypt-backup-stream "$source" >/dev/null 2>&1 || {
                 log "WARNING: snapshot core ciphertext cannot be read with the current passphrase"
                 return 1
             }

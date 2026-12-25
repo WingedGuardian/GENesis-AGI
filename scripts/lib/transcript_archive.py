@@ -595,6 +595,28 @@ def same_legacy_and_v2(legacy, v2):
     return True
 
 
+def warn_restore_conflict(directory, rows, project, scratch, password):
+    """Match the reader's original-project mapping without exposing transcript names."""
+    names = {row[0] for row in rows}
+    for name in sorted(names):
+        if not name.endswith(".jsonl.gpg"):
+            continue
+        v2 = object_name(project + "/" + name.removesuffix(".gpg"))
+        if v2 not in names:
+            continue
+        with (
+            decrypted_payload(directory / name, scratch, password) as flat,
+            decrypted_payload(directory / v2, scratch, password) as archive,
+        ):
+            if not same_legacy_and_v2([flat], archive):
+                print(
+                    "WARNING: retained flat and v2 transcripts differ. Both versions are kept. "
+                    "Restore requires --transcript-preference for each conflicting path.",
+                    file=sys.stderr,
+                )
+                return
+
+
 def restore_set(
     directory,
     root,
@@ -1001,6 +1023,8 @@ def main():
                 Path(args.source), args.destination, args.snapshot, args.scratch, password,
                 generation=args.generation,
             )
+            if args.project is not None:
+                warn_restore_conflict(Path(args.source), rows, args.project, args.scratch, password)
         else:
             rows = pool_read(
                 Path(args.source), args.snapshot, args.scratch, password, generation=args.generation

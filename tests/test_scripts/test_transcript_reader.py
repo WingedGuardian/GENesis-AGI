@@ -411,6 +411,21 @@ def test_verified_manifest_requires_exact_marker_and_selection_binding(field, va
         archive.pool_rows(manifest, snapshot, generation=generation)
 
 
+def test_guarded_verified_writer_warns_only_for_conflicting_destinations(tmp_path, monkeypatch, capsys):
+    _, captures, scratch, name = selection_setup(tmp_path, monkeypatch)
+    flat = captures / "a.jsonl.gpg"
+    rows = [[name, "v2-id", 1], [flat.name, "flat-id", 2]]
+    flat.write_bytes(b"v2")
+    archive.warn_restore_conflict(captures, rows, "p", scratch, b"fixture")
+    flat.write_bytes(b"old")
+    archive.warn_restore_conflict(captures, rows, "another", scratch, b"fixture")
+    assert not capsys.readouterr().err
+    archive.warn_restore_conflict(captures, rows, "p", scratch, b"fixture")
+    warning = capsys.readouterr()
+    assert "--transcript-preference" in warning.err and "a.jsonl" not in warning.err
+    assert not warning.out and not list(scratch.iterdir())
+
+
 def test_writer_refuses_capture_disappearing_after_attestation(tmp_path, monkeypatch):
     _, captures, scratch, name = selection_setup(tmp_path, monkeypatch)
     original_attest = archive.attest_captures

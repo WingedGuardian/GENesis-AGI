@@ -219,6 +219,160 @@ def _run_local(backup_env, offsite_root: Path, extra_env: dict | None = None):
     )
 
 
+@pytest.mark.parametrize("failure", ["sqlite", "qdrant", "none", "capture", "mount", "alias"])
+def test_guarded_verified_writer_captures_before_admission(backup_env, tmp_path, failure):
+    home, gd = backup_env["home"], backup_env["gd"]
+    project = home / ".claude/projects" / str(gd).replace("/", "-")
+    (project / "during-outage.jsonl").write_text('{"type":"user"}\n')
+    captures = home / "verified-captures"
+    offsite = tmp_path / "offsite"
+    if failure == "sqlite":
+        (gd / "data/genesis.db").unlink()
+    elif failure == "qdrant":
+        _make_stub(backup_env["bind"] / "curl", "#!/bin/bash\nexit 1\n")
+    elif failure == "capture":
+        captures.mkdir(mode=0o700)
+        (captures / ".capture-index.enc").write_bytes(b"unreadable retained index")
+    elif failure == "mount":
+        offsite.mkdir()
+        _make_stub(
+            backup_env["bind"] / "realpath",
+            '#!/bin/bash\nif [[ "$1" != -msz && "${@: -1}" == "$GENESIS_BACKUP_LOCAL_PATH" ]]; then\n'
+            '  test -f "$GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR/.capture-index.enc" || exit 1\n'
+            '  touch "$HOME/mount-probed"\n  exit 124\nfi\nexec /usr/bin/realpath "$@"\n',
+        )
+    elif failure == "alias":
+        offsite.symlink_to(captures)
+    result = _run_local(
+        backup_env,
+        offsite,
+        {
+            "GENESIS_HOME": str(home / ".genesis"),
+            "GENESIS_BACKUP_TIER2_BACKEND": (
+                "local" if failure in ("mount", "alias") else "none"
+            ),
+            "GENESIS_BACKUP_TRANSCRIPT_POOL": "verified",
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(captures),
+        },
+    )
+    assert not list(captures.glob(".writer.*"))
+    status = json.loads((home / ".genesis/backup_status.json").read_text())
+    assert not status["offsite_confirmed"]
+    if failure == "capture":
+        assert status["failure_stage"] == "transcript_capture" and not status["success"]
+        assert status["tier1_pushed"]
+        assert (captures / ".capture-index.enc").read_bytes() == b"unreadable retained index"
+        return
+    assert len(list(captures.glob("*.tar.gpg"))) == status["transcript_files"] == 1
+    assert (captures / ".capture-index.enc").is_file()
+    if failure == "sqlite":
+        assert result.returncode != 0 and "SQLite source database not found" in result.stdout
+    else:
+        assert result.returncode == 0 and status["tier1_pushed"]
+        assert status["success"] is (failure != "qdrant")
+        if failure == "mount":
+            assert (home / "mount-probed").is_file() and not list(offsite.iterdir())
+            assert status["tier2_status"] == "partial"
+        if failure == "alias":
+            assert "resolved off-site root overlaps" in result.stdout
+            assert status["tier2_status"] == "partial" and not (offsite / "Genesis").exists()
+        if failure == "qdrant":
+            assert status["failure_stage"] == "qdrant_probe"
+
+
+@pytest.mark.parametrize("root", ["captures", "captures/subdir", ".", "other/../captures"])
+def test_guarded_verified_writer_rejects_overlap_before_mount_access(backup_env, root):
+    home = backup_env["home"]
+    captures = home / "mounted/captures"
+    _make_stub(
+        backup_env["bind"] / "realpath",
+        '#!/bin/bash\nif [[ "$1" != -msz && "${@: -1}" == "$HOME/mounted"* ]]; then\n'
+        '  touch "$HOME/mount-probed"\n  exit 124\nfi\nexec /usr/bin/realpath "$@"\n',
+    )
+    result = _run_local(
+        backup_env,
+        home / "mounted" / root,
+        {
+            "GENESIS_HOME": str(home / ".genesis"),
+            "GENESIS_BACKUP_TRANSCRIPT_POOL": "verified",
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(captures),
+        },
+    )
+    assert result.returncode != 0 and "unsafe for backup collection" in result.stdout
+    assert not (home / "mount-probed").exists() and not captures.exists()
+
+
+def test_guarded_verified_writer_distinguishes_missing_from_unknown(tmp_path):
+    (tmp_path / "missing-link").symlink_to("absent")
+    (tmp_path / "loop").symlink_to("loop")
+    (tmp_path / "present").write_text("synthetic")
+    (tmp_path / "valid-link").symlink_to("present")
+    subprocess.run(
+        [
+            "bash", "-euc", r"""
+source "$1"
+log() { echo "$*"; }
+_T2_POOL_MODE=verified
+_T2_SOURCE_INCOMPLETE=false
+_backup_source_available valid-link named
+for missing in absent missing-link .; do
+    rc=0
+    _backup_source_available "$missing" named || rc=$?
+    [ "$rc" = 3 ] && [ "$_T2_SOURCE_INCOMPLETE" = false ] || exit 1
+done
+if _backup_source_available loop named; then exit 1; fi
+[ "$_T2_SOURCE_INCOMPLETE" = true ]
+""",
+            "named source fixture", str(_BACKUP.parent / "lib/backup_verified_pool.sh"),
+        ],
+        cwd=tmp_path, check=True,
+    )
+
+
+def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backup_env, tmp_path):
+    home, gd = backup_env["home"], backup_env["gd"]
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    env = {"GENESIS_HOME": str(home / ".genesis"), "GENESIS_BACKUP_NAS_HOST": "writer-fixture"}
+    source = home / ".claude/projects" / str(gd).replace("/", "-") / "session.jsonl"
+    source.write_text('{"type":"user"}\n')
+    settings = home / ".claude/settings.json"
+    settings.write_text("{}")
+    first = _run_local(backup_env, offsite, env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    host = offsite / "Genesis/writer-fixture"
+    [old_marker] = host.glob("*/COMPLETE")
+    relative = "creds/claude_settings.json.gpg"
+    old = old_marker.parent / relative
+    original = old.read_bytes()
+    settings.unlink()
+    source.write_text(source.read_text() + '{"type":"assistant"}\n')
+    captures = home / "verified-captures"
+    env.update(
+        GENESIS_BACKUP_TIER2_BACKEND="local",
+        GENESIS_BACKUP_LOCAL_PATH=str(offsite),
+        GENESIS_BACKUP_PASSPHRASE="testpass",
+        GENESIS_BACKUP_TRANSCRIPT_POOL="verified",
+        GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR=str(captures),
+    )
+    subprocess.run(
+        ["bash", str(_BACKUP.with_name("transcript_pool_migration.sh")), "commission"],
+        env=env | {"HOME": str(home), "GENESIS_DIR": str(gd), "PATH": os.environ["PATH"]},
+        check=True, capture_output=True,
+    )
+    result = _run_local(backup_env, offsite, env)
+    status = json.loads((home / ".genesis/backup_status.json").read_text())
+    current = host / status["snapshot_id"]
+    assert result.returncode == 0 and (current / "COMPLETE").is_file(), result.stdout + result.stderr
+    assert status["tier1_pushed"] and status["tier2_status"] == "ok"
+    assert not (current / relative).exists()
+    assert status["omitted_named_credentials"] == 1 and "omitting" in result.stdout
+    assert old.read_bytes() == (home / "backups/genesis-backups" / relative).read_bytes() == original
+    assert "--transcript-preference" in result.stderr
+    assert (captures / "session.jsonl.gpg").is_file()
+    assert len(list(captures.glob("*.tar.gpg"))) == 1
+
+
 def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):
     offsite = tmp_path / "offsite"
     offsite.mkdir()
@@ -376,7 +530,14 @@ def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):
     # still be readable by this date's restore before the date can complete.
     obj.write_bytes(original)
     stale_memory = clone / "memory" / "vanished.md.gpg"
-    stale_memory.write_bytes(b"synthetic unreadable retained payload")
+    # An unencrypted literal packet can exit zero under plain gpg --decrypt.
+    # Apply the actual restore decoder before treating it as a usable backup.
+    subprocess.run(
+        ["gpg", "--no-options", "--batch", "--store", "--output", str(stale_memory)],
+        env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        input=b"synthetic literal packet", capture_output=True, check=True,
+    )
+    stale_bytes = stale_memory.read_bytes()
     _next_second()
     unreadable = _run_local(backup_env, offsite, repeat_env)
     assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
@@ -384,7 +545,7 @@ def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):
     unreadable_status = json.loads(status_path.read_text())
     assert unreadable_status["tier2_status"] == "partial" and unreadable_status["tier1_pushed"]
     assert list(host.glob("*/COMPLETE")) == [marker]
-    assert stale_memory.read_bytes() == b"synthetic unreadable retained payload"
+    assert stale_memory.read_bytes() == stale_bytes
     before = set(host.iterdir())
 
     # A reachable HTTP error is not equivalent to a confirmed missing Qdrant collection.

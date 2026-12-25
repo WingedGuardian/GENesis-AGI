@@ -264,7 +264,10 @@ Use ASCII letters, digits, periods, underscores or hyphens. The labels `.` and
 The default transcript writer uses flat dated snapshots. For opt-in verified
 all-project capture, first qualify the storage backend, commission its
 generation, and seed a frozen copy of the retained captures. Keep the
-writable capture directory separate from the read-only seed inputs. Follow the
+writable capture directory separate from the read-only seed inputs. Verified
+mode captures locally even during storage outages. Preserve that directory
+and check the backup log for conflicting transcript versions and omitted
+optional settings before relying on a new date. Follow the
 [transcript backup and restore procedures](docs/reference/transcript-restore.md#enable-verified-publication).
 
 **Extra directories (optional).** To keep install-local data no other backup

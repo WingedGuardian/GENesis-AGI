@@ -1,1 +1,1 @@
-- Add opt-in verified all-project transcript publication through the normal backup entry, with verified payloads and create-only dated snapshots.
+- Add opt-in verified all-project capture before off-site checks, with create-only dated snapshots, warnings for conflicting transcript versions and reporting for omitted stale settings.
