@@ -91,3 +91,38 @@ def test_awareness_null_when_runtime_unavailable(monkeypatch):
         resp = c.get("/api/genesis/liveness")
     assert resp.status_code == 200
     assert resp.get_json()["awareness"] is None
+
+
+class _FakeRuntime:
+    is_bootstrapped = True
+    awareness_loop = None
+
+    def __init__(self, db):
+        self.db = db
+
+
+class _FakeDb:
+    def progress(self):
+        return {"busy_s": 296.0, "last_done_age_s": 310.0}
+
+
+def test_reports_the_shared_connections_progress(monkeypatch):
+    """The watchdog reads db.busy_s / db.last_done_age_s to tell a server busy
+    on a long query from a dead one."""
+    monkeypatch.setattr(loop_health, "_latest", None)
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.peek", lambda: _FakeRuntime(_FakeDb()))
+    with _app().test_client() as c:
+        resp = c.get("/api/genesis/liveness")
+    assert resp.status_code == 200
+    assert resp.get_json()["db"] == {"busy_s": 296.0, "last_done_age_s": 310.0}
+
+
+def test_db_null_when_the_connection_has_no_progress(monkeypatch):
+    """No runtime, or a connection without progress(): db is null (unknown)."""
+    monkeypatch.setattr(loop_health, "_latest", None)
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.peek", lambda: _FakeRuntime(object()))
+    with _app().test_client() as c:
+        assert c.get("/api/genesis/liveness").get_json()["db"] is None
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.peek", lambda: None)
+    with _app().test_client() as c:
+        assert c.get("/api/genesis/liveness").get_json()["db"] is None

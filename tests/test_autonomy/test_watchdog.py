@@ -1603,6 +1603,45 @@ class TestProbeLivenessClassification:
             verdict, _ = self._checker(tmp_path)._probe_liveness()
         assert verdict == "responsive"
 
+    def test_long_statement_with_progress_is_db_busy(self, tmp_path: Path):
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0},
+                   "db": {"busy_s": 296.0, "last_done_age_s": 310.0}}
+        with patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)):
+            verdict, block = self._checker(tmp_path)._probe_liveness()
+        assert verdict == "db_busy"
+        assert block["db"]["busy_s"] == 296.0
+
+    @pytest.mark.parametrize(
+        "db",
+        [
+            # Idle database, quick statements finishing: the Guardian's own probe
+            # makes this true of a server whose scheduler is dead.
+            {"busy_s": 0.0, "last_done_age_s": 2.0},
+            # Busy but nothing has finished in 10 minutes: not progressing.
+            {"busy_s": 900.0, "last_done_age_s": 900.0},
+            # A statement just under the busy line.
+            {"busy_s": 29.9, "last_done_age_s": 1.0},
+            # Nothing finished yet, or fields missing / malformed / absent.
+            {"busy_s": 120.0, "last_done_age_s": None},
+            {"busy_s": "120", "last_done_age_s": 1.0},
+            {"busy_s": True, "last_done_age_s": 1.0},
+            {},
+            None,
+        ],
+    )
+    def test_not_db_busy_unless_busy_and_progressing(self, tmp_path: Path, db):
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0}, "db": db}
+        with patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)):
+            verdict, _ = self._checker(tmp_path)._probe_liveness()
+        assert verdict == "responsive"
+
+    def test_a_wedged_loop_outranks_a_busy_database(self, tmp_path: Path):
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 500.0},
+                   "db": {"busy_s": 296.0, "last_done_age_s": 10.0}}
+        with patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)):
+            verdict, _ = self._checker(tmp_path)._probe_liveness()
+        assert verdict == "wedged"
+
     def test_stale_sample_is_wedged(self, tmp_path: Path):
         # High lag but the sample itself is old → the sampler stopped → wedged.
         payload = {"loop": {"lag_ms": 5000.0, "sample_age_s": 500.0, "lagging": True}}
@@ -1649,6 +1688,59 @@ class TestLivenessRestartGate:
             action = c.check()
         assert action is WatchdogAction.RESTART
         alert.assert_not_called()
+
+    def test_db_busy_holds_the_restart_with_its_own_alert(self, tmp_path: Path):
+        c = self._stale(tmp_path)
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0},
+                   "db": {"busy_s": 296.0, "last_done_age_s": 310.0}}
+        with (
+            patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)),
+            patch.object(c, "_alert_db_busy") as busy_alert,
+            patch.object(c, "_alert_starved") as starved_alert,
+        ):
+            action = c.check()
+        assert action is WatchdogAction.SKIP
+        busy_alert.assert_called_once()
+        starved_alert.assert_not_called()
+        state = json.loads((tmp_path / "watchdog_state.json").read_text())
+        assert state["starved_skips"] == 1
+        assert state.get("consecutive_failures", 0) == 0
+
+    def test_zombie_with_a_busy_database_is_held(self, tmp_path: Path):
+        c = _liveness_checker(tmp_path, _zombie_file(tmp_path))
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0},
+                   "db": {"busy_s": 296.0, "last_done_age_s": 310.0}}
+        with (
+            patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)),
+            patch.object(c, "_alert_db_busy"),
+        ):
+            assert c.check() is WatchdogAction.SKIP
+
+    def test_an_idle_database_does_not_hold_the_restart(self, tmp_path: Path):
+        c = self._stale(tmp_path)
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0},
+                   "db": {"busy_s": 0.0, "last_done_age_s": 2.0}}
+        with patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)):
+            assert c.check() is WatchdogAction.RESTART
+
+    def test_db_busy_shares_the_starved_bound(self, tmp_path: Path, caplog):
+        c = self._stale(tmp_path)
+        (tmp_path / "watchdog_state.json").write_text(json.dumps({
+            "consecutive_failures": 0, "next_attempt_after": None,
+            "restart_history": [], "starved_skips": 6,
+        }))
+        payload = {"loop": {"lag_ms": 5.0, "sample_age_s": 1.0},
+                   "db": {"busy_s": 296.0, "last_done_age_s": 310.0}}
+        with (
+            patch("urllib.request.OpenerDirector.open", _opener_returning(200, payload)),
+            patch.object(c, "_alert_db_busy") as busy_alert,
+            caplog.at_level("ERROR"),
+        ):
+            action = c.check()
+        assert action is WatchdogAction.RESTART
+        busy_alert.assert_not_called()
+        # Restarted because the bound was spent, not because db_busy went unseen.
+        assert "past the suppression bound" in caplog.text
 
     def test_starved_suppression_is_bounded(self, tmp_path: Path):
         c = self._stale(tmp_path)
@@ -1742,6 +1834,8 @@ class TestLivenessConfig:
         assert c._liveness_lag_suppress_ms == 1000
         assert c._liveness_sample_stale_s == 120
         assert c._liveness_max_starved_skips == 6
+        assert c._liveness_db_busy_s == 30
+        assert c._liveness_db_progress_s == 600
         assert c._liveness_url.endswith("/api/genesis/liveness")
 
 

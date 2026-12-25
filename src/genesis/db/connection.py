@@ -12,6 +12,7 @@ import logging
 import os
 import random
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -447,6 +448,9 @@ class SerializedConnection:
             "_holder",
             "_cancelled_holder",
             "_inflight",
+            "_inflight_since",
+            "_busy_since",
+            "_last_done_at",
             "_txn_hold",
         }
     )
@@ -474,6 +478,13 @@ class SerializedConnection:
         object.__setattr__(self, "_holder", None)
         object.__setattr__(self, "_cancelled_holder", None)
         object.__setattr__(self, "_inflight", {})
+        # Progress, read off the loop by the liveness probe (progress()): when the
+        # statement holding the lock started, when each fetch in flight started,
+        # and when a statement last finished. Plain monotonic floats, so a read
+        # from another thread sees a whole value.
+        object.__setattr__(self, "_inflight_since", {})
+        object.__setattr__(self, "_busy_since", None)
+        object.__setattr__(self, "_last_done_at", None)
         # Long-held write transactions (genesis.db._txn_hold): who opened one
         # that kept the database's writer slot past the threshold.
         object.__setattr__(self, "_txn_hold", TxnHoldTracker())
@@ -518,6 +529,7 @@ class SerializedConnection:
                 t.acquired()
                 object.__setattr__(self, "_holder", sql)
                 object.__setattr__(self, "_cancelled_holder", None)
+                object.__setattr__(self, "_busy_since", time.monotonic())
                 cancelled = False
                 try:
                     yield
@@ -526,6 +538,12 @@ class SerializedConnection:
                     object.__setattr__(self, "_cancelled_holder", sql)
                     raise
                 finally:
+                    object.__setattr__(self, "_busy_since", None)
+                    if not cancelled:
+                        # Finished, or failed: either way the database answered.
+                        # A cancelled statement keeps running on the worker
+                        # thread, so it is not progress.
+                        object.__setattr__(self, "_last_done_at", time.monotonic())
                     # Still under the lock, so no other operation on this
                     # connection has run in between: the state read here is the
                     # one this operation left. Read the way lock_holders reads it
@@ -533,6 +551,28 @@ class SerializedConnection:
                     self._txn_hold.observe(
                         lock_holders._in_transaction(self, "serialized"), sql, cancelled=cancelled
                     )
+
+    def progress(self) -> dict[str, float | None]:
+        """How long the current work has run, and how long since any finished.
+
+        Safe to call from another thread (the liveness probe's Flask thread):
+        it reads plain floats and copies the in-flight start times in one step.
+        ``busy_s`` is the age of the oldest statement or fetch still running (0
+        when none is); ``last_done_age_s`` is None until a statement finishes.
+        """
+        now = time.monotonic()
+        try:
+            starts = [*self._inflight_since.values()]
+        except RuntimeError:  # resized mid-copy: report not busy (a restart stays allowed)
+            starts = []
+        busy_since = self._busy_since
+        if busy_since is not None:
+            starts.append(busy_since)
+        done = self._last_done_at
+        return {
+            "busy_s": round(now - min(starts), 1) if starts else 0.0,
+            "last_done_age_s": None if done is None else round(now - done, 1),
+        }
 
     def _capture_lock_holders(self, exc: Exception, *, attempts: int, backoff_s: float) -> str:
         """Schedule sampled lock evidence; return the log text for it.
@@ -975,15 +1015,21 @@ class _TimedCursor:
         with timed(self._sql) as t:
             t.acquired()  # a fetch queues for no lock of ours: all of it is run time
             owner._inflight[token] = self._sql
+            owner._inflight_since[token] = time.monotonic()
+            cancelled = False
             try:
                 return await fetch(*args)
             except asyncio.CancelledError:
                 # Its fetch keeps running on the worker thread, like a cancelled
                 # statement: let the next statement name it.
+                cancelled = True
                 object.__setattr__(owner, "_cancelled_holder", self._sql)
                 raise
             finally:
                 owner._inflight.pop(token, None)
+                owner._inflight_since.pop(token, None)
+                if not cancelled:
+                    object.__setattr__(owner, "_last_done_at", time.monotonic())
 
     async def fetchone(self) -> Any:
         return await self._timed_fetch(self._cursor.fetchone)
