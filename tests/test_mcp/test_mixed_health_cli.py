@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests.test_mcp.test_shared_cli_startup_contract import listener_bound
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
 from tests.test_mcp.test_shared_forwarder import receive, send, stop_child
 
@@ -71,6 +72,9 @@ async def _health_backend(install, errors, env):
                 if child.returncode is not None:
                     raise AssertionError(f"Health backend exited with {child.returncode}: "
                                          f"{Path(errors.name).read_text(errors='replace')[-2000:]}")
+                if not listener_bound(install.events):
+                    await asyncio.sleep(.05)
+                    continue
                 try:
                     if (await client.get(f"http://127.0.0.1:{install.port}/status")).status_code == 200:
                         return child

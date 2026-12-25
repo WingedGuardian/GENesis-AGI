@@ -27,6 +27,12 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_FIELDS = {"name", "description", "inputSchema", "outputSchema", "annotations", "title", "icons"}
 
 
+def listener_bound(events):
+    # The owned child records this only after create_server returns. Polling
+    # HTTP during imports can hit a connect timeout before a listener exists.
+    return events.is_file() and '"bound"' in events.read_text().splitlines()
+
+
 def result(response):
     assert response.status_code == 200, response.text
     if response.headers.get("content-type", "").startswith("text/event-stream"):
@@ -122,6 +128,9 @@ async def test_real_shared_cli_preserves_catalog_calls_and_resource_shutdown(
             ) as client:
                 while True:
                     assert child.poll() is None, (tmp_path / "stderr.log").read_text()
+                    if not listener_bound(events):
+                        await asyncio.sleep(.05)
+                        continue
                     try:
                         status = await client.get("/status")
                         break

@@ -16,7 +16,7 @@ import anyio
 import httpx
 import pytest
 
-from tests.test_mcp.test_shared_cli_startup_contract import result
+from tests.test_mcp.test_shared_cli_startup_contract import listener_bound, result
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -96,6 +96,9 @@ async def test_actual_cli_preserves_full_catalog_seed_ids_and_eof(tmp_path, serv
                 async with asyncio.timeout(180):
                     while True:
                         assert backend.returncode is None
+                        if not listener_bound(shared_install.events):
+                            await asyncio.sleep(.05)
+                            continue
                         try:
                             if (await control.get("/status")).status_code == 200:
                                 break
