@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from genesis.db import integrity
+from genesis.db import admission, integrity
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
 if TYPE_CHECKING:
@@ -264,13 +264,9 @@ class DbMaintenanceExecutor:
     def __init__(self, *, db: aiosqlite.Connection) -> None:
         self._db = db
 
-    async def execute(self, task: SurplusTask) -> ExecutorResult:
-        from genesis.env import genesis_db_path
-
-        lines: list[str] = ["Database maintenance report:"]
-
-        # DB file size
-        db_path = genesis_db_path()
+    @staticmethod
+    def _file_report(db_path: Path) -> list[str]:
+        lines: list[str] = []
         try:
             db_size = db_path.stat().st_size
             lines.append(f"  DB file size: {_fmt_bytes(db_size)}")
@@ -286,6 +282,19 @@ class DbMaintenanceExecutor:
             except OSError:
                 pass
 
+        try:
+            admission.assert_admitted(db_path)
+            result = integrity.quick_check(db_path)
+            # A backup can quarantine the database while the scan is running.
+            admission.assert_admitted(db_path)
+            lines.append(f"  Integrity: {result.detail}")
+        except Exception as e:
+            lines.append(f"  Integrity check failed: {e}")
+        return lines
+
+    async def execute(self, task: SurplusTask) -> ExecutorResult:
+        lines: list[str] = ["Database maintenance report:"]
+
         # Table row counts for key tables
         key_tables = [
             "observations", "memories", "surplus_queue", "surplus_insights",
@@ -296,7 +305,7 @@ class DbMaintenanceExecutor:
         for table in key_tables:
             try:
                 cursor = await self._db.execute(
-                    f"SELECT COUNT(*) FROM {table}"  # noqa: S608 — table names from hardcoded list
+                    f"SELECT COUNT(*) FROM main.{table}"  # noqa: S608 — table names from hardcoded list
                 )
                 row = await cursor.fetchone()
                 count = row[0] if row else 0
@@ -305,11 +314,15 @@ class DbMaintenanceExecutor:
                 # Table may not exist yet
                 pass
 
-        # Keep the scan off both the event loop and the shared connection's
-        # worker so health checks can still query the database.
+        # Ask the shared connection only for its own filename. Keep the scan
+        # off both the event loop and the connection's worker.
         try:
-            result = await asyncio.to_thread(integrity.quick_check, db_path)
-            lines.append(f"  Integrity: {result.detail}")
+            databases = await self._db.execute_fetchall("PRAGMA database_list")
+            filename = next((row[2] for row in databases if row[1] == "main"), "")
+            if filename:
+                lines.extend(await asyncio.to_thread(self._file_report, Path(filename)))
+            else:
+                lines.append("  Integrity check skipped: main database has no backing file")
         except Exception as e:
             lines.append(f"  Integrity check failed: {e}")
 

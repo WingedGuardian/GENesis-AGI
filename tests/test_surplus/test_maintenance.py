@@ -206,17 +206,15 @@ class TestDbMaintenance:
 
         import aiosqlite
 
-        from genesis import env
         from genesis.db import integrity
 
         path = tmp_path / "test.db"
-        monkeypatch.setattr(env, "genesis_db_path", lambda: path)
         started = threading.Event()
         release = threading.Event()
         check = integrity.quick_check
 
         def slow_check(db_path):
-            assert db_path == path
+            assert db_path == path.resolve()
             started.set()
             assert release.wait(5)
             return check(db_path)
@@ -237,6 +235,79 @@ class TestDbMaintenance:
                 result = await task
             assert "Integrity: ok" in result.content
 
+    @pytest.mark.asyncio
+    async def test_checks_the_connected_main_database(self, tmp_path, monkeypatch):
+        import aiosqlite
+
+        from genesis import env
+        from genesis.db import integrity
+
+        path = tmp_path / "runtime.db"
+        other = tmp_path / "configured.db"
+        monkeypatch.setattr(env, "genesis_db_path", lambda: other)
+        scan = MagicMock(wraps=integrity.quick_check)
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(path) as db:
+            await db.execute("ATTACH DATABASE ? AS other", (str(other),))
+            await db.execute("CREATE TABLE other.memories (id INTEGER)")
+            await db.execute("CREATE TABLE main.observations (id INTEGER)")
+            await db.commit()
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        scan.assert_called_once_with(path.resolve())
+        assert "memories:" not in result.content
+        assert "observations: 0" in result.content
+        assert "Integrity: ok" in result.content
+
+    @pytest.mark.asyncio
+    async def test_memory_database_does_not_scan_configured_file(self, tmp_path, monkeypatch):
+        import aiosqlite
+
+        from genesis import env
+        from genesis.db import integrity
+
+        monkeypatch.setattr(env, "genesis_db_path", lambda: tmp_path / "configured.db")
+        scan = MagicMock()
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE observations (id INTEGER)")
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        scan.assert_not_called()
+        assert "observations: 0" in result.content
+        assert "Integrity check skipped" in result.content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("when", ["before", "during"])
+    async def test_quarantine_prevents_a_clean_report(self, tmp_path, monkeypatch, when):
+        import aiosqlite
+
+        from genesis.db import integrity
+
+        path = tmp_path / "runtime.db"
+        monkeypatch.setattr(integrity, "genesis_home", lambda: tmp_path)
+
+        def mark():
+            integrity.quarantine_database(path, source="test", detail="after open")
+
+        def scan_and_quarantine(db_path):
+            mark()
+            return integrity.IntegrityResult(True, "ok")
+
+        scan = MagicMock(side_effect=scan_and_quarantine)
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(path) as db:
+            if when == "before":
+                mark()
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        if when == "before":
+            scan.assert_not_called()
+        else:
+            scan.assert_called_once_with(path.resolve())
+        assert "database quarantined" in result.content
+        assert "Integrity: ok" not in result.content
+        assert integrity.database_is_quarantined(path)
 
     @pytest.mark.asyncio
     async def test_reports_stats(self, tmp_path):
