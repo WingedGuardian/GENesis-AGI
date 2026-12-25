@@ -375,7 +375,10 @@ The UserPromptSubmit hook delegates recall to the genesis-server engine
 injection defense) and injects `[Memory | age | wing | id:xxx]` tags. If the
 server is unavailable (unreachable, over its 4.5s budget/503, timed out, or
 erroring) it degrades to a clearly-labelled keyword-only FTS5 search whose banner
-names the actual cause (`[Memory·degraded …]`) and self-heals next prompt;
+names the actual cause (`[Memory·degraded …]`) and self-heals next prompt; a
+`[Recall partial — skipped: …]` line means the server returned only part of a
+recall in time (or kept the prompt from semantic search), so recall with
+`memory_recall` when that context matters;
 `GENESIS_PROACTIVE_HOOK_MODE`
 (`server`/`local`/`off`) gates it. See `.claude/docs/proactive-memory-hook.md`.
 Check these first before doing explicit recall. Ranking comes from the server
