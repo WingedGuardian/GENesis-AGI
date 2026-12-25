@@ -6074,6 +6074,32 @@ logger or unrelated exceptions with copied text and no provenance.
   Coverage is `SerializedConnection` only: owned `get_raw_db` connections
   (e.g. the knowledge batch's `BEGIN IMMEDIATE` envelope) are not observed, so
   no line does not clear them.
+  The same tracker names WHOSE pending writes a rollback took (#4511: the
+  connection is locked per statement, so one task's ROLLBACK between another
+  task's write and its COMMIT discards that write and the COMMIT still returns
+  normally). It credits row changes (the move of the connection's
+  `total_changes`, read after every operation, and after a fetch on a
+  `... RETURNING` cursor, where that statement's rows land) to the asyncio
+  task and call site that made them, and when the transaction ends by anything but a COMMIT
+  while it holds another task's changes it logs `sqlite pending writes of
+  other tasks: outcome=…`, with no duration threshold: who ended it
+  (statement, site, origin, task) and each other task's pending rows with the
+  first statement that wrote them (`up to N row(s)` when an `executemany` or a
+  script raised part-way: the count then includes what the failing statement's
+  triggers did before SQLite undid it). `outcome` is `discarded` (ROLLBACK, close,
+  or a reconnect) or `unknown` (ended on another statement, one SQLite
+  answered by rolling the transaction back). An `executescript` commits what
+  was pending before it runs, whether or not the script then fails, so those
+  rows are settled without a line. Tasks are told apart by weak reference,
+  since a finished task's address is reused. The first line per (who ended
+  it, whose writes) is a WARNING,
+  then at most one per 60 s; the ones in between are logged at INFO.
+  `GENESIS_SQLITE_TXN_HOLD_MS` does not switch it off. No line does not clear
+  a rollback of a write made earlier in the same task, pending DDL, a
+  `ROLLBACK TO` a savepoint, or a `... RETURNING` cursor not yet fetched to
+  its end. A fetch is credited only what its own cursor's row count grew by,
+  so a row another task wrote meanwhile stays that task's; the module
+  docstring lists the remaining limits.
   When a lock outlives the retry budget (`DB lock persisted through N attempts
   … giving up`, or a lock error on the unretried `executescript`),
   `db/lock_holders.py` records local failure context, then samples the kernel
