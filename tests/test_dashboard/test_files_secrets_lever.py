@@ -1997,3 +1997,93 @@ async def test_an_unusable_config_lock_does_not_silence_the_tick(db, root, tmp_p
 
     await _check_file_viewer_secrets_exposure(db)
     assert len(await _open_lever_alerts(db)) == 1
+
+
+# ── The Settings tab's form for the setting ─────────────────────────
+
+
+def test_the_setting_has_a_dashboard_form(settings_dirs, put_client):
+    client, _ = put_client
+    domains = {d["name"]: d for d in client.get("/api/genesis/settings").get_json()}
+    assert domains["file_viewer_secrets"]["has_form"] is True
+
+
+def test_the_forms_whole_config_save_goes_through_the_refusal_and_alert(settings_dirs, put_client):
+    """The form PUTs the whole config plus ``__shown``, as the editor does.
+
+    Through it a bearer alone is still refused, a signed-in save pages once and
+    writes only the key it changed, re-saving the config while it is on pages
+    nothing new, a form that loaded on does not turn it back on after something
+    else turned it off, and off resolves.
+    """
+    from pathlib import Path
+
+    import yaml
+
+    _, cfg, alert, resolve = settings_dirs
+    client, bearer = put_client
+    shipped = Path(__file__).resolve().parents[2] / "config" / "file_viewer_secrets.yaml"
+    (cfg / "file_viewer_secrets.yaml").write_text(shipped.read_text())
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    shown = client.get(_PUT).get_json()["config"]
+    assert shown == {"enabled": True, "mode": "off"}
+
+    turn_on = {**shown, "mode": "on", "__shown": shown}
+    assert client.put(_PUT, json=turn_on, headers=bearer).status_code == 403
+    assert not overlay.exists()
+    alert.assert_not_awaited()
+
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    resp = client.put(_PUT, json=turn_on)
+    assert resp.status_code == 200
+    saved = resp.get_json()["config"]
+    assert saved == {"enabled": True, "mode": "on"}
+    assert yaml.safe_load(overlay.read_text()) == {"mode": "on"}, "the shipped enabled was pinned"
+    alert.assert_awaited_once()
+
+    assert client.put(_PUT, json={**saved, "__shown": saved}).status_code == 200
+    alert.assert_awaited_once()
+
+    # Something else turns it off while the form still shows it on; saving
+    # that form unchanged must leave it off and page nothing.
+    assert client.put(_PUT, json={"mode": "off"}, headers=bearer).status_code == 200
+    stale = client.put(_PUT, json={**saved, "__shown": saved})
+    assert stale.status_code == 200
+    assert stale.get_json()["config"]["mode"] == "off"
+    alert.assert_awaited_once()
+
+    resolves = resolve.await_count
+    off = client.put(_PUT, json={**saved, "mode": "off", "__shown": saved})
+    assert off.status_code == 200
+    assert off.get_json()["config"]["mode"] == "off"
+    assert resolve.await_count == resolves + 1
+
+
+def test_an_enable_without_a_dashboard_password_says_to_set_one(settings_dirs, put_client, monkeypatch):
+    """With no password no session can sign in, so the refusal names the fix."""
+    client, bearer = put_client
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    resp = client.put(_PUT, json={"mode": "on"}, headers=bearer)
+    assert resp.status_code == 403
+    assert "set DASHBOARD_PASSWORD first" in resp.get_json()["error"]
+
+
+def test_an_off_is_written_whatever_the_forms_snapshot_says(settings_dirs, put_client):
+    """Turning it off is always allowed: a snapshot that already shows off (a
+    stale or wrong ``__shown``) cannot make the off a no-op."""
+    _, cfg, _, resolve = settings_dirs
+    client, bearer = put_client
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    overlay.write_text('mode: "on"\n')
+    off = {"enabled": True, "mode": "off"}
+    resp = client.put(_PUT, json={**off, "__shown": off}, headers=bearer)
+    assert resp.status_code == 200
+    assert resp.get_json()["config"]["mode"] == "off"
+    resolve.assert_awaited_once()
+
+    overlay.write_text('mode: "on"\n')
+    switched_off = {"enabled": False, "mode": "on"}
+    resp = client.put(_PUT, json={**switched_off, "__shown": switched_off}, headers=bearer)
+    assert resp.status_code == 200
+    assert resp.get_json()["config"]["enabled"] is False

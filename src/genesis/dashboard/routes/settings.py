@@ -8,7 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
-from genesis.dashboard.auth import has_verified_credential
+from genesis.dashboard.auth import get_dashboard_password, has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -82,7 +82,9 @@ async def _notify_gate_disabled() -> None:
 #: the overlay. For graphstore that pins `mode`: an unrelated save would make
 #: the shipped falkordb default an explicit choice, and an explicit choice is
 #: loud where the shipped default stays quiet (graphstore_config.selection).
-_CHANGED_KEYS_ONLY = frozenset({"graphstore"})
+# file_viewer_secrets: a form loaded while it was on must not turn it back on
+# when something has turned it off since, nor pin the shipped `enabled`.
+_CHANGED_KEYS_ONLY = frozenset({"graphstore", "file_viewer_secrets"})
 
 _MISSING = object()
 
@@ -181,7 +183,16 @@ async def settings_update(domain_name: str):
             shown = changes.pop("__shown", None)
 
             if domain_name in _CHANGED_KEYS_ONLY:
+                submitted = changes
                 changes = _changed_keys(domain.config_filename, changes, shown)
+                if domain_name == "file_viewer_secrets":
+                    # Turning it off is always allowed: a submitted off is written
+                    # whatever the snapshot says, so a stale or wrong `__shown`
+                    # cannot make an off a no-op.
+                    changes.update(
+                        (key, value) for key, value in submitted.items()
+                        if (key == "mode" and value == "off") or (key == "enabled" and value is False)
+                    )
             elif domain_name == "ego" and isinstance(shown, dict):
                 from genesis.ego.config import CONTINUOUS_SETTING_KEYS
 
@@ -208,9 +219,11 @@ async def settings_update(domain_name: str):
                 and file_viewer_secrets_turns_on(_load_yaml_merged(domain.config_filename), changes)
                 and not has_verified_credential()
             ):
-                return jsonify({
-                    "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
-                }), 403
+                error = "Turning file_viewer_secrets on requires a signed-in dashboard session"
+                if get_dashboard_password() is None:
+                    # No password means no session can ever prove the operator.
+                    error += "; this install has no dashboard password, so set DASHBOARD_PASSWORD first"
+                return jsonify({"error": error}), 403
 
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
@@ -304,4 +317,7 @@ _FORM_DOMAINS = frozenset({
     "tts", "ego", "inbox_monitor", "outreach", "autonomous_cli_policy",
     "surplus", "resilience", "confidence_gates", "updates", "channels",
     "reflection_models", "contribution",
+    # Its form saves through settings_update above (changed keys only), so the
+    # signed-in-session refusal and the alert steps apply to every save.
+    "file_viewer_secrets",
 })
