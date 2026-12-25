@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -270,7 +271,8 @@ def test_the_whole_findings_section_stays_within_the_budget(count, size):
 
 
 def _at_total(extra):
-    """A partial whose whole output, newest finding kept whole, is MAX_PARTIAL + extra bytes."""
+    """A partial whose whole output, newest finding kept whole, serialises to
+    MAX_PARTIAL + extra bytes: the size the result route's disclosure check counts."""
 
     def build(size):
         cap = capture(main_msg(tool("Agent", "old"), tool("Agent", "new")))
@@ -280,7 +282,7 @@ def _at_total(extra):
         return cap
 
     probe = 100_000
-    overhead = len(partial(build(probe)).encode()) - probe
+    overhead = len(json.dumps(partial(build(probe)))) - probe
     return build(MAX_PARTIAL + extra - overhead)
 
 
@@ -288,9 +290,9 @@ def test_the_size_ceiling_is_exact():
     """The newest finding is whole when the output is exactly at the ceiling, and a
     size line one byte past it, with every separator and line counted."""
     at = partial(_at_total(0))
-    assert len(at.encode()) == MAX_PARTIAL and "n" * 1000 in at
+    assert len(json.dumps(at)) == MAX_PARTIAL and "n" * 1000 in at
     over = partial(_at_total(1))
-    assert len(over.encode()) < MAX_PARTIAL and "n" * 1000 not in over
+    assert len(json.dumps(over)) < MAX_PARTIAL and "n" * 1000 not in over
     assert "bytes was left out: it would pass the size limit.)" in over
     assert "OLD FINDING" in over  # an older finding now fits
 
@@ -313,9 +315,81 @@ def test_a_finding_past_the_size_ceiling_becomes_a_size_line():
 
 
 def test_the_ceiling_matches_what_full_result_serves():
+    from genesis.peers.disclosure_scan import _MAX_JSON_BYTES
     from genesis.peers.results import MAX_RESULT
 
-    assert MAX_PARTIAL == MAX_RESULT
+    assert MAX_PARTIAL == MAX_RESULT == _MAX_JSON_BYTES
+
+
+def test_a_non_ascii_finding_is_sized_as_the_disclosure_check_sizes_it():
+    """180,000 emoji are 720 KB of UTF-8 but over 2 MiB once JSON-escaped, which is
+    what the disclosure check counts: kept whole, the entire partial would be
+    withheld. The finding gives way to its size line, and the result is servable."""
+    from genesis.peers.disclosure_scan import json_strings_safe
+
+    report = "\N{PARTY POPPER}" * 180_000
+    cap = capture(
+        main_msg(tool("Agent", "a")),
+        notification("a", summary=report),
+        main_msg(text("MAIN TEXT")),
+    )
+    out = partial(cap)
+    assert report not in out and "MAIN TEXT" in out
+    assert f"(A finding of {len(report.encode())} bytes was left out" in out
+    assert json_strings_safe(out)
+
+
+def test_the_ceiling_counts_the_text_as_it_is_served_after_redaction():
+    """Redaction can lengthen the text: a result one byte under the ceiling as
+    written passes it once a short credential member is replaced by its marker,
+    and the disclosure check would then withhold the whole reply."""
+    from genesis.peers.results import disclosable_reply
+
+    def build(size):
+        cap = capture(main_msg(tool("Agent", "new")))
+        cap.observe(notification("new", summary="n" * size))
+        cap.observe(main_msg(text('{"password": "ab"}')))
+        return cap
+
+    probe = 100_000
+    overhead = len(json.dumps(partial(build(probe)))) - probe
+    out = partial(build(MAX_PARTIAL - 1 - overhead))
+    served, redacted = disclosable_reply(out)
+    assert redacted and served is not None  # servable, with the credential redacted
+    assert "bytes was left out: it would pass the size limit.)" in out
+
+
+def _synthetic(parent, notice, **flags):
+    """A line the harness wrote itself (a usage-limit or API-error notice)."""
+    return ev(
+        {
+            "type": "assistant",
+            "parent_tool_use_id": parent,
+            "message": {"model": "<synthetic>", "content": [text(notice)]},
+            **flags,
+        }
+    )
+
+
+def test_a_notice_the_harness_wrote_is_not_an_answer():
+    """A usage-limit or API-error notice arrives as an assistant line; it must not
+    replace a helper's finding or join the main agent's text."""
+    cap = capture(
+        main_msg(tool("Agent", "a")),
+        helper_msg("a", text("USEFUL FINDING")),
+        _synthetic("a", "You've hit your weekly limit"),
+        main_msg(text("MAIN TEXT")),
+        _synthetic(None, "API Error: overloaded", isApiErrorMessage=True),
+    )
+    out = partial(cap)
+    assert "USEFUL FINDING" in out and "MAIN TEXT" in out
+    assert "weekly limit" not in out and "API Error" not in out
+    # The notice's usage is still recorded: only its text is set aside.
+    billed = _synthetic("a", "limit notice")
+    billed.raw["message"].update(id="s1", usage={"input_tokens": 3, "output_tokens": 4})
+    cap.observe(billed)
+    assert (cap.usage_totals()["input_tokens"], cap.usage_totals()["output_tokens"]) == (3, 4)
+    assert "limit notice" not in partial(cap)
 
 
 def test_odd_events_never_raise_or_capture():
