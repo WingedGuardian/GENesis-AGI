@@ -1842,17 +1842,25 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
 
     # Awareness ticks: dispatched flag so floor/ceiling checks only count
     # ticks where a reflection was actually dispatched (not throttled/failed).
+    # Read the column list BEFORE the ALTER: once the column exists, the
+    # awareness loop owns dispatched. A throttled or gate-blocked tick stays
+    # 0, and create_all_tables runs on every boot (#6073).
+    cursor = await db.execute("PRAGMA table_info(awareness_ticks)")
+    tick_columns = {row[1] for row in await cursor.fetchall()}
+    dispatched_missing = "dispatched" not in tick_columns
     await _try_alter(db,
         "ALTER TABLE awareness_ticks ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0",
         "awareness_ticks.dispatched")
-    # Backfill: treat all existing ticks as dispatched to preserve current
-    # floor behavior (prevents a burst of DEEP reflections on first deploy).
-    with contextlib.suppress(Exception):
-        await db.execute(
-            "UPDATE awareness_ticks SET dispatched = 1 "
-            "WHERE classified_depth IS NOT NULL AND dispatched = 0"
-        )
-        await db.commit()
+    # First deploy only: treat pre-column ticks as dispatched so the floor
+    # does not see a burst of DEEP reflections. Later boots must leave
+    # dispatched alone.
+    if dispatched_missing:
+        with contextlib.suppress(Exception):
+            await db.execute(
+                "UPDATE awareness_ticks SET dispatched = 1 "
+                "WHERE classified_depth IS NOT NULL AND dispatched = 0"
+            )
+            await db.commit()
 
     # Phase 1.5: backfill memory_metadata from Qdrant + pending_embeddings.
     # New memories write metadata at store time, but pre-existing memories

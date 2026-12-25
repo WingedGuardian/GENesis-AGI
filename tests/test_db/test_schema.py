@@ -314,6 +314,121 @@ async def test_boot_migration_leaves_job_health_untouched(db):
     assert await snapshot() == before
 
 
+async def test_boot_migration_leaves_awareness_tick_dispatch_untouched(db):
+    """The every-boot schema path must not rewrite awareness_ticks.dispatched (#6073).
+
+    The awareness loop leaves a classified tick at dispatched=0 when its
+    reflection was throttled or gate-blocked, so the floor and ceiling checks
+    do not count it. A first-deploy backfill in ``_migrate_add_columns`` used
+    to mark every classified tick dispatched on each boot, including those
+    ticks, on every restart.
+    """
+    from genesis.db.schema import create_all_tables
+
+    for tick_id, depth, dispatched in (
+        ("tick-throttled", "Light", 0),
+        ("tick-dispatched", "Deep", 1),
+        ("tick-unclassified", None, 0),
+    ):
+        await db.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at, dispatched) "
+            "VALUES (?, 'scheduled', '[]', '[]', ?, NULL, "
+            "'2026-12-20T00:00:00+00:00', ?)",
+            (tick_id, depth, dispatched),
+        )
+    await db.commit()
+
+    async def snapshot():
+        cur = await db.execute(
+            "SELECT id, dispatched FROM awareness_ticks ORDER BY id"
+        )
+        return [tuple(row) for row in await cur.fetchall()]
+
+    before = await snapshot()
+    assert before == [
+        ("tick-dispatched", 1),
+        ("tick-throttled", 0),
+        ("tick-unclassified", 0),
+    ]
+
+    await create_all_tables(db)
+    await db.commit()
+
+    assert await snapshot() == before
+
+
+async def test_first_deploy_backfill_marks_pre_column_ticks_dispatched():
+    """A database that predates awareness_ticks.dispatched still gets the one-time backfill.
+
+    The column is added with DEFAULT 0. On that first boot, classified ticks
+    that existed before the column are marked dispatched so the floor does not
+    treat them as reflections that never ran. A later boot must not repeat it
+    (see test_boot_migration_leaves_awareness_tick_dispatch_untouched).
+    """
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    try:
+        await conn.execute(
+            """
+            CREATE TABLE awareness_ticks (
+                id               TEXT PRIMARY KEY,
+                source           TEXT NOT NULL,
+                signals_json     TEXT NOT NULL,
+                scores_json      TEXT NOT NULL,
+                classified_depth TEXT,
+                trigger_reason   TEXT,
+                created_at       TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at) VALUES "
+            "('old-classified', 'scheduled', '[]', '[]', 'Deep', NULL, "
+            "'2026-05-01T00:00:00+00:00'), "
+            "('old-idle', 'scheduled', '[]', '[]', NULL, NULL, "
+            "'2026-05-01T00:00:00+00:00')"
+        )
+        await conn.commit()
+
+        await create_all_tables(conn)
+        await conn.commit()
+
+        cur = await conn.execute(
+            "SELECT id, dispatched FROM awareness_ticks ORDER BY id"
+        )
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            ("old-classified", 1),
+            ("old-idle", 0),
+        ]
+
+        # Second boot: the column is already there, so a classified tick the
+        # loop left undispatched stays undispatched.
+        await conn.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at, dispatched) VALUES "
+            "('later-throttled', 'scheduled', '[]', '[]', 'Light', NULL, "
+            "'2026-12-20T00:00:00+00:00', 0)"
+        )
+        await conn.commit()
+        await create_all_tables(conn)
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT dispatched FROM awareness_ticks WHERE id = 'later-throttled'"
+        )
+        assert (await cur.fetchone())[0] == 0
+    finally:
+        await conn.close()
+
+
 # ─── Drive weights seed data ─────────────────────────────────────────────────
 
 
