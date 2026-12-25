@@ -74,7 +74,7 @@ async def pending_approvals():
     if not rt.is_bootstrapped or rt._db is None:
         return jsonify([])
 
-    from genesis.autonomy.desktop_gate import DESKTOP_GATE_ACTION_TYPE
+    from genesis.autonomy.approval_gate import GENERIC_REFUSED_ACTION_TYPES
 
     pending = await approval_requests.list_pending(rt._db)
     # Desktop-takeover rows are withheld from this queue on purpose. The cards
@@ -85,13 +85,11 @@ async def pending_approvals():
     # Approve on that would believe they cleared a stuck dispatch while
     # actually handing over their keyboard and mouse. Desktop consent belongs
     # to the purpose-built surface that names the target window back to them.
-    from genesis.payments.approval import PAYMENT_APPROVAL_ACTION_TYPE
-
-    # A card release is approved only by its Telegram tap (payments/approval.py).
-    pending = [
-        r for r in pending
-        if r.get("action_type") not in (DESKTOP_GATE_ACTION_TYPE, PAYMENT_APPROVAL_ACTION_TYPE)
-    ]
+    # A card release is approved only by its Telegram tap (payments/approval.py),
+    # and a blocked task only by its own card (autonomy/task_unblock.py): the
+    # generic resolve route below refuses all of these types, so a button here
+    # could only fail.
+    pending = [r for r in pending if r.get("action_type") not in GENERIC_REFUSED_ACTION_TYPES]
     return jsonify(_parse_approval_rows(pending))
 
 

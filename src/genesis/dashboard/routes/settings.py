@@ -82,9 +82,13 @@ async def _notify_gate_disabled() -> None:
 #: the overlay. For graphstore that pins `mode`: an unrelated save would make
 #: the shipped falkordb default an explicit choice, and an explicit choice is
 #: loud where the shipped default stays quiet (graphstore_config.selection).
-# file_viewer_secrets: a form loaded while it was on must not turn it back on
-# when something has turned it off since, nor pin the shipped `enabled`.
-_CHANGED_KEYS_ONLY = frozenset({"graphstore", "file_viewer_secrets"})
+#: For memory_recall it also keeps the echo of `proactive.enabled`/`profiles`
+#: away from the validator, which deliberately refuses to edit them: unchanged
+#: siblings are dropped key by key, while a genuinely edited one still reaches
+#: validation and is refused.
+#: For file_viewer_secrets, a form loaded while it was on must not turn it back
+#: on when something has turned it off since, nor pin the shipped `enabled`.
+_CHANGED_KEYS_ONLY = frozenset({"graphstore", "memory_recall", "file_viewer_secrets"})
 
 _MISSING = object()
 
@@ -100,14 +104,30 @@ def _changed_keys(config_filename: str, submitted: dict, shown: dict | None = No
     the current merged config; to write a value equal to it, such a client sends
     ``__shown`` naming what it replaces (``{}`` writes every submitted key). A
     key the overlay already holds needs no special case: the write merges into
-    the existing overlay, so a dropped unchanged key keeps its value."""
+    the existing overlay, so a dropped unchanged key keeps its value.
+
+    Mappings are compared key by key, not as one blob: an editor that submits
+    the whole current config changes only the leaf the user touched, and its
+    unchanged siblings must not be revalidated as if they were edits (the
+    memory_recall validator refuses `proactive.enabled`/`profiles` precisely
+    because they are not editable there)."""
     current = shown if isinstance(shown, dict) else _load_yaml_merged(config_filename)
 
-    def unchanged(k, v):
-        cur = current.get(k, _MISSING)
-        return cur is not _MISSING and type(cur) is type(v) and cur == v
+    def diff(submitted: dict, current: dict) -> dict:
+        changed = {}
+        for k, v in submitted.items():
+            cur = current.get(k, _MISSING)
+            if cur is _MISSING or type(cur) is not type(v):
+                changed[k] = v
+            elif isinstance(v, dict):
+                nested = diff(v, cur)
+                if nested:  # a mapping with nothing edited is not a change
+                    changed[k] = nested
+            elif cur != v:
+                changed[k] = v
+        return changed
 
-    return {k: v for k, v in submitted.items() if not unchanged(k, v)}
+    return diff(submitted, current)
 
 
 def _strip_hidden(domain, data: dict) -> dict:
