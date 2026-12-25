@@ -739,9 +739,11 @@ _MEMBER_VALUE_SHAPES = {
     # Fourth pass: a key under an empty parent (YAML nesting), Go and Ruby
     # separators there, and a long gap after the separator.
     "nested_under_parent": "environment:\n  @KEY@: TAILFAKE\n",
-    "nested_go_assign": "note:\n\t@KEY@ := \"TAILFAKE\"",
+    "nested_go_assign": 'note:\n\t@KEY@ := "TAILFAKE"',
     "nested_arrow": "x:\n  @KEY@ => TAILFAKE",
     "long_gap": '"@KEY@":' + " " * 300 + "TAILFAKE",
+    # Fifth pass: a key after an escaped line break inside a JSON string.
+    "escaped_newline": '"x\\n@KEY@: TAILFAKE"',
 }
 
 

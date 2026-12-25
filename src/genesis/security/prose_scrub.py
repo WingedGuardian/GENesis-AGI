@@ -67,8 +67,8 @@ def scrub_prose(text: str | None) -> tuple[str | None, bool]:
         out = _SIGNED_QUERY_RE.sub(r"\g<name>[REDACTED]", out)
         # JSON decoding turns an escaped line break into a real one, and a
         # label right after it is then a label. Read as written, it is glued to
-        # the escape's letter and the policy cannot see it: withhold the text
-        # when decoding the escapes would let the policy find something.
+        # the escape's letter and neither the policy nor the member rule can
+        # see it: withhold the text when decoding would let either find one.
         decoded = out
         for escape, char in (
             ("\\n", "\n"),
@@ -79,7 +79,10 @@ def scrub_prose(text: str | None) -> tuple[str | None, bool]:
             ("\\v", "\v"),
         ):
             decoded = decoded.replace(escape, char)
-        if decoded != out and scrub._scrub(decoded) != decoded:
+        if decoded != out and (
+            scrub._scrub(decoded) != decoded
+            or _redact_members(decoded, scrub._label_kind) != decoded
+        ):
             return None, True
     except Exception:  # noqa: BLE001 - any failure means: do not send text
         return None, True
