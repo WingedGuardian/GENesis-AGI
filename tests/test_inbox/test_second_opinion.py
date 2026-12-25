@@ -873,6 +873,9 @@ def test_a_lowercase_key_under_an_empty_parent_is_redacted(key, sep):
         "**`SESSION_KEY`:** TAILFAKE",
         "**`SESSION_KEY`**: TAILFAKE",
         '**"DB_CREDENTIALS":** TAILFAKE',
+        # A rejected bold candidate must not swallow the real label after it.
+        "**Admin** login: **Password:** TAILFAKE",
+        "Set **this** first: **API key:** TAILFAKE",
     ],
 )
 def test_a_markdown_bold_credential_label_loses_its_value(line):

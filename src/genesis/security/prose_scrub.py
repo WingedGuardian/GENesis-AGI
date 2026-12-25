@@ -137,16 +137,17 @@ def _redact_members(text: str, label_kind) -> str:
 def _redact_pass(text: str, pattern: re.Pattern, label_kind) -> str:
     balance_of, structured_end = _STRUCTURE
     out: list[str] = []
-    pos = 0
-    for m in pattern.finditer(text):
-        if m.start() < pos:
-            continue  # inside a value already withheld
+    pos = at = 0
+    while (m := pattern.search(text, at)) is not None:
         groups = m.groupdict()
         if groups.get("md"):
             label = groups["md"].strip(" \t`\"'\\")
         else:
             label = groups.get("key") or groups.get("bare") or groups.get("env")
         if not label or label_kind(label) is None:
+            # A rejected candidate must not hide one that starts inside it
+            # ("**Admin** login: **Password:** v"): try again one char on.
+            at = m.start() + 1
             continue
         start = _GAP.match(text, m.end()).end()
         if start == len(text) or text[start] in "\r\n":
@@ -155,6 +156,7 @@ def _redact_pass(text: str, pattern: re.Pattern, label_kind) -> str:
             # next line was a closing code fence).
             nxt = None if groups.get("env") else _NEXT_LINE.match(text, start)
             if nxt is None:
+                at = m.start() + 1
                 continue
             start = nxt.end()
         end = _LINE_END.search(text, start).start()
@@ -163,6 +165,6 @@ def _redact_pass(text: str, pattern: re.Pattern, label_kind) -> str:
             end = structured_end(text, end, balance)
         out.append(text[pos:start])
         out.append("[REDACTED]")
-        pos = end
+        pos = at = max(end, m.start() + 1)
     out.append(text[pos:])
     return "".join(out)
