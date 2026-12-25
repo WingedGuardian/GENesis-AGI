@@ -267,7 +267,8 @@ def test_update_aligns_after_rollback_boundary_and_retries_same_head(tmp_path):
     publish = success.rindex("trap - ERR INT TERM")
     normal = success[publish:]
     assert normal.count("\n    _align_harness_pins\n") == 1
-    assert 'if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then\n    _align_harness_pins\nfi' in normal
+    gate = normal[normal.index('if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then\n    _align_harness_pins'):]
+    gate = gate.split("\nfi", 1)[0] + "\nfi\n"
     no_delta = update.split("elif _nothing_new; then", 1)[1].split("# Transitional (settings.local.json", 1)[0]
     assert no_delta.index("_guardian_resume") < no_delta.index("_align_harness_pins")
     assert "HARNESS_PINS_DEGRADED" in no_delta
@@ -281,6 +282,7 @@ def test_update_aligns_after_rollback_boundary_and_retries_same_head(tmp_path):
     fixture.write_text('import os\nraise SystemExit(int(os.environ["PIN_TEST_RC"]))\n')
     shell = '_metadata_python() { command -v python3; }\n_align_harness_pins() {\n' + function + """
 }
+uname() { echo "Linux x86_64"; }
 export PIN_TEST_RC=1
 _align_harness_pins
 test "$HARNESS_PINS_DEGRADED" = harness_pins
@@ -288,6 +290,14 @@ export PIN_TEST_RC=0
 _align_harness_pins
 test -z "$HARNESS_PINS_DEGRADED"
 test "$HARNESS_PINS_ALIGNED" = 1
+WERE_RUNNING=()
+""" + gate + """
+test "$HARNESS_PINS_ALIGNED" = 0
+test "$HARNESS_PINS_DEGRADED" = harness_pins
+uname() { echo "Linux aarch64"; }
+_align_harness_pins
+test "$HARNESS_PINS_ALIGNED" = 0
+test -z "$HARNESS_PINS_DEGRADED"
 """
     subprocess.run(["/bin/bash", "-e", "-c", shell], check=True,
                    env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path)})

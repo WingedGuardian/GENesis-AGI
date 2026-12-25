@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import tomllib
 import urllib.request
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -171,7 +172,9 @@ def align(home: Path, pin: Pin) -> Path:
                 quarantine = None
                 try:
                     if release.is_dir():
-                        quarantine = Path(tempfile.mkdtemp(dir=release.parent, prefix=".damaged-")) / release.name
+                        archive = release.parent / f".damaged-{uuid.uuid4().hex}"
+                        archive.mkdir(mode=0o700)
+                        quarantine = archive / release.name
                         release.rename(quarantine)
                     stage.rename(release)
                 except (OSError, KeyboardInterrupt):

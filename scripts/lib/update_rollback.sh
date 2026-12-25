@@ -717,12 +717,30 @@ _latest_update_status() {
         echo "unreadable"
         return 0
     fi
-    GH_PINS_CHECKED="${HARNESS_PINS_ALIGNED:-0}" \
-        GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" GH_PIN_ERROR="${HARNESS_PINS_DEGRADED:-}" \
+    GH_PINS_CHECKED="${2:-0}" GH_PIN_ERROR="${3:-}" \
+        GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" \
         "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
 import os
+import re
 import sqlite3
+import subprocess
 import sys
+
+def same_commit(stored, current):
+    if stored == current:
+        return True
+    # core.abbrev can change between runs. Match a shorter name only if
+    # it still identifies one object. A ref with that name must not win.
+    if not isinstance(stored, str) or not re.fullmatch(r"[0-9a-f]{4,64}", stored):
+        return False
+    short, long = sorted((stored, current), key=len)
+    if not long.startswith(short):
+        return False
+    root = os.path.dirname(os.path.dirname(os.environ["GH_DB_PATH"]))
+    matches = subprocess.check_output(
+        ["git", "-C", root, "rev-parse", "--disambiguate=" + short], text=True, timeout=5
+    ).splitlines()
+    return len(matches) == 1 and matches[0].startswith(long)
 
 try:
     # Read-only: never create or migrate the database from a status probe.
@@ -743,7 +761,7 @@ try:
         row = None
     if not commit:
         print((row[0] or "") if row else "")
-    elif row and row[0] == "success" and row[1] == commit:
+    elif row and row[0] == "success" and same_commit(row[1], commit):
         degraded = (row[2] or "").split(",")
         aligned = set()
         if os.environ["GH_PINS_CHECKED"] == "1":

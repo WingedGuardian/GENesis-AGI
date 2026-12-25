@@ -2027,7 +2027,12 @@ _align_harness_pins() {
     HARNESS_PINS_DEGRADED=""
     HARNESS_PINS_ALIGNED=0
     [ -f "$aligner" ] || return 0
-    if ! interpreter="$(_metadata_python 11)" || ! "$interpreter" -I -S "$aligner"; then
+    # The standalone installer exits successfully on unsupported hosts.
+    # That is a skip, so it cannot discharge a previous failed check.
+    [ "$(uname -sm)" = "Linux x86_64" ] || return 0
+    if [ "${1:-}" = deferred ]; then
+        HARNESS_PINS_DEGRADED="harness_pins"
+    elif ! interpreter="$(_metadata_python 11)" || ! "$interpreter" -I -S "$aligner"; then
         echo "  WARNING: Harness alignment incomplete. The next update will retry."
         HARNESS_PINS_DEGRADED="harness_pins"
     else
@@ -2758,6 +2763,8 @@ elif _nothing_new; then
     # verifies health and rolls back on failure, so entry-state membership is
     # enough there.)
     _nd_server_not_restarted=true
+    HARNESS_PINS_ALIGNED=0
+    HARNESS_PINS_DEGRADED=""
     if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]] && _server_health_ok; then
         _nd_server_not_restarted=false
         _align_harness_pins
@@ -2778,7 +2785,7 @@ elif _nothing_new; then
     if [ -n "${NEW_COMMIT:-}" ] && { [ -n "$_nd_base_degraded" ] \
         || [ -f "$HOME/.genesis/last_update_failure.json" ] \
         || [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ]; }; then
-        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT")"
+        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" "$HARNESS_PINS_ALIGNED" "$HARNESS_PINS_DEGRADED")"
         if [[ "$_nd_harness_history" == recovered,* && "$_nd_server_not_restarted" = false ]]; then
             _nd_harness_recovered=1
         fi
@@ -2910,8 +2917,8 @@ echo "--- Running bootstrap ---"
 # Bootstrap also takes its direct parent being that pid (how an update.sh from
 # before the token calls it), so the token is what keeps a call that is not a
 # direct child, a subshell or a wrapper, working.
-GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 GENESIS_HARNESS_PINS_AFTER_HEALTH=1 \
-    "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
+GENESIS_HARNESS_PINS_AFTER_HEALTH=1 \
+GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
 echo "  Bootstrap complete"
 echo ""
 
@@ -3466,6 +3473,8 @@ _sync_deploy_targets
 # skipped verification and must leave the previous selection in place.
 if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
     _align_harness_pins
+else
+    _align_harness_pins deferred
 fi
 
 # ── Refresh CLAUDE.md blocks (hoisted OUT of the downtime window) ──────────

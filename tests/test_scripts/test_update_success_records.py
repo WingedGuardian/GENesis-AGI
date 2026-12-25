@@ -584,6 +584,9 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
          "cc_updater_suppression_unverified,check:manifest-interpreter-failed,harness_pins",
          "check:manifest-interpreter-failed"),
         (True, True, "success", "abc123", "harness_pins,genesis-server-not-restarted", ""),
+        (True, True, "success", "short", "harness_pins,other", "other"),
+        (True, True, "success", "long", "harness_pins,other", "other"),
+        (True, True, "success", "absent", "harness_pins,other", None),
         (True, True, "success", "abc123", "cc", None),
         (True, True, "success", "abc000", "cc,harness_pins", None),
         (True, True, "failed", "abc123", "cc,harness_pins", None),
@@ -602,6 +605,15 @@ def test_harness_retry_supersedes_only_current_success(
 ):
     text = update_text()
     db = tmp_path / "data/genesis.db"
+    current = "abc123"
+    if prior_commit in {"short", "long", "absent"}:
+        git = ["git", "-C", str(tmp_path)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture", "--allow-empty"], check=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        prior_commit, current = {"short": (head[:9], head), "long": (head, head[:9]),
+                                 "absent": ("abc123456789", "abc1234567890")}[prior_commit]
     if latest_status == "unreadable":
         db.parent.mkdir()
         db.write_text("unreadable history")
@@ -624,7 +636,7 @@ def test_harness_retry_supersedes_only_current_success(
         + ("_align_harness_pins() { HARNESS_PINS_ALIGNED=1; }\n" if aligned else
            "_align_harness_pins() { HARNESS_PINS_DEGRADED=harness_pins; }\n")
         + ("HOST_CC_DEGRADED=container_cc_sync\n" if "check:pending" in prior_markers else "")
-        + "PRE_UPDATE_DEGRADED=\nNEW_COMMIT=abc123\n"
+        + f"PRE_UPDATE_DEGRADED=\nNEW_COMMIT={current}\n"
         + _no_delta_block(text)
     )
     result = subprocess.run(

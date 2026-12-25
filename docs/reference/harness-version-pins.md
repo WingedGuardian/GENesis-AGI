@@ -30,8 +30,10 @@ shared servers remain on the binaries they started with.
 
 Full update aligns the CLIs after its rollback-capable stages and server
 health verification. An unhealthy or operator-stopped server leaves the
-previous selection in place, including on a same-commit retry. A failure is
-reported as `harness_pins` degradation. A later update retries at the same
+previous selection in place, including on a same-commit retry. A failed
+alignment or an upgrade deferred by an operator stop on a supported host
+records `harness_pins` degradation. Skipping an unsupported platform cannot
+clear an earlier failure. A later update retries at the same
 commit and records recovery when the server is healthy. When this feature
 first arrives through a full update, bootstrap defers alignment because the
 previous updater still owns the health check. Run the updater again after
@@ -46,9 +48,20 @@ one-launch owner override.
 2. For Codex, update the shared reference and run both contained native
    workflows and independent readbacks on the proposed commit. Recheck
    instruction delivery and managed validator selection.
-3. For Antigravity, rerun the native instruction and guard probes and verify
-   launch-time updater suppression. Qualify attached-server behavior
-   separately where needed.
+3. Before moving the Antigravity pin, verify launch-time updater suppression
+   and rerun the opt-in native probes in a disposable trusted workspace with
+   synthetic data. Record the CLI version and results for each check.
+   - Check instruction delivery and workspace MCP startup from the root,
+     a nested directory and a linked worktree. Check the working directory,
+     hook counts, trust behavior and duplicate server starts.
+   - Check the parent process and dispatch marker for hook and MCP children.
+     Verify lazy MCP routing with the server name, tool name and arguments.
+   - Check startup and per-turn context delivery, truncation, split messages
+     and resume behavior. Check hook timeouts, subagent events and actual
+     write denial under always-proceed and request-review.
+   - Test attached sessions separately against a signed-in server. Record
+     attended approval results separately from headless probes. Keep any
+     missing result open when preparing a candidate.
 4. In disposable homes, exercise clean install, upgrade, same-pin rerun,
    failure recovery, rollback and PATH collisions. After an authorized full
    update, compare the managed and effective launch versions.
