@@ -816,6 +816,32 @@ def test_a_lowercase_key_under_an_empty_parent_is_redacted(key, sep):
     assert out is None or "TAILFAKE" not in out
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "**API key:** TAILFAKE",
+        "**API_KEY**: TAILFAKE",
+        "**Password:** TAILFAKE more words",
+        "- **Access token:** `TAILFAKE`",
+        "Use **secret key**: TAILFAKE here",
+    ],
+)
+def test_a_markdown_bold_credential_label_loses_its_value(line):
+    """The one residual shape seen in real inbox-linked pages (owner, 12-25):
+    a credential label in markdown bold, with its colon inside or after."""
+    from genesis.security.egress_scrub import EgressScrub
+
+    out = EgressScrub(values=_values(), bracket_budget=False).clean(f"Setup\n{line}\nafter")
+    assert out is None or "TAILFAKE" not in out
+
+
+def test_a_bold_label_that_names_no_credential_is_untouched():
+    from genesis.security.prose_scrub import scrub_prose
+
+    text = "**Notes:** keep this\n**Max tokens:** 4096"
+    assert scrub_prose(text) == (text, False)
+
+
 def test_the_second_opinion_uses_the_redacting_chain():
     assert _REAL_MAKE_EGRESS()._bracket_budget is False
 

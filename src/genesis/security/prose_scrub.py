@@ -99,9 +99,11 @@ _SIGNED_QUERY_RE = re.compile(
 # A member key whose value _redact_members withholds: quoted (any quote, any
 # escaping, an index bracket allowed: env["KEY"] = ...), or a bare identifier
 # where code puts one (line start, or after { , ( [), or an env-shaped name
-# (UPPER_CASE) anywhere after a space. Then : = or =>.
+# (UPPER_CASE) anywhere after a space. Then : = or =>. Or a markdown bold
+# label with its colon inside or just after the bold (**API key:** v).
 _PROSE_MEMBER_KEY_RE = re.compile(
-    r"(?:\\{0,15}[\"'`](?P<key>[^\"'`\\\r\n]{1,512})\\{0,15}[\"'`]\]?"
+    r"\*\*[ \t]*(?P<md>[^*:\r\n]{1,64}?)[ \t]*(?::\*\*|\*\*[ \t]*:)"
+    r"|(?:\\{0,15}[\"'`](?P<key>[^\"'`\\\r\n]{1,512})\\{0,15}[\"'`]\]?"
     r"|(?:^|(?<=[{,(\[]))[ \t]*(?P<bare>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r"|(?<=\s)(?P<env>[A-Z][A-Z0-9]*_[A-Z0-9_]{1,126}))"
     r"[ \t\r\n]{0,256}(?::|=>?)",
@@ -126,7 +128,7 @@ def _redact_members(text: str, label_kind) -> str:
     for m in _PROSE_MEMBER_KEY_RE.finditer(text):
         if m.start() < pos:
             continue  # inside a value already withheld
-        if label_kind(m.group("key") or m.group("bare") or m.group("env")) is None:
+        if label_kind(m.group("md") or m.group("key") or m.group("bare") or m.group("env")) is None:
             continue
         start = _GAP.match(text, m.end()).end()
         if start == len(text) or text[start] in "\r\n":
