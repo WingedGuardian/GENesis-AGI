@@ -1,0 +1,1 @@
+- The deploy-status validation bracket now covers `plugins/genesis-secret-redact/bin/known_values.py` — the ruling judge's secret-scanning helper is loaded fresh by path on every run, so a pull changing it now voids validation instead of reading valid against stale behavior (#5386).
