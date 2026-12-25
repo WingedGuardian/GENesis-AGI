@@ -314,8 +314,9 @@
      gates would have blocked, so the row never claims a waiver; the verdict
      still reads `OVERRIDDEN`, since the sigil, not a read, let them pass.
    - `waived`: a sigil let through what the gate would have blocked. `ci` under
-     `# ci-override` on red or pending, or on absent or incomplete on the
-     canonical repo. `codex-at-head` when a substitute or a CLI review stood in,
+     `# ci-override` on red or pending, on absent or incomplete on the
+     canonical repo, or in any state for a fork PR that changes CI-defining
+     files. `codex-at-head` when a substitute or a CLI review stood in,
      or, under `# stale-review-override`, Codex's clean verdict on an earlier commit
      or naming the head by its full id.
      `inline-findings` when `# floor-accept` was used, or when `#
