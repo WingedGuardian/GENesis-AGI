@@ -16,6 +16,32 @@ register its transcript, create a charter for it, send its identifiers to
 session tools, or add lifecycle hooks; that is a later phase. See
 `.agents/skills/genesis-external-client/SKILL.md` when working through Codex.
 
+## Working on a pull request branch
+
+These rules apply to every PR branch, from a fork or from this repository, and
+to agents working on a contributor's behalf. The merge gate reads a PR's
+commit history, so a rewritten branch costs the PR its existing reviews and
+exemptions.
+
+- **Never rewrite a branch once it is pushed.** Do not rebase or amend it, do
+  not squash or reset its pushed commits, and do not force-push. (The squash a
+  maintainer applies at merge is separate, and so is work you have not pushed
+  yet.) Fix review findings with new commits on top.
+- **Do not delete or rename the branch while its pull request is open.**
+  GitHub closes a pull request whose head branch is renamed, and a replacement
+  pull request starts with none of the reviews.
+- **Update the branch by merging `main` into it, by branch name.** On a fork,
+  add this repository once as `upstream`
+  (`git remote add upstream <this repository's URL>`), then
+  `git fetch upstream && git merge upstream/main`. On a branch in this
+  repository, `git fetch origin && git merge origin/main`. Never merge a raw
+  commit id: the 40-character id lands in the merge commit's message, and on a
+  branch in this repository the history secret scan reads it as a possible
+  secret and keeps failing. If that has already happened, tell a maintainer,
+  who can allowlist that finding; do not rewrite the branch to remove it.
+- **Keep "Allow edits by maintainers" enabled** where GitHub offers it, so
+  maintainers can push a fix or a merge of `main` to the branch.
+
 ## Deploy and working-tree boundary
 
 The repository checkout you are working in is the tree the running server

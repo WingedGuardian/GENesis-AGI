@@ -8,7 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
-from genesis.dashboard.auth import has_verified_credential
+from genesis.dashboard.auth import get_dashboard_password, has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -82,7 +82,13 @@ async def _notify_gate_disabled() -> None:
 #: the overlay. For graphstore that pins `mode`: an unrelated save would make
 #: the shipped falkordb default an explicit choice, and an explicit choice is
 #: loud where the shipped default stays quiet (graphstore_config.selection).
-_CHANGED_KEYS_ONLY = frozenset({"graphstore"})
+#: For memory_recall it also keeps the echo of `proactive.enabled`/`profiles`
+#: away from the validator, which deliberately refuses to edit them: unchanged
+#: siblings are dropped key by key, while a genuinely edited one still reaches
+#: validation and is refused.
+#: For file_viewer_secrets, a form loaded while it was on must not turn it back
+#: on when something has turned it off since, nor pin the shipped `enabled`.
+_CHANGED_KEYS_ONLY = frozenset({"graphstore", "memory_recall", "file_viewer_secrets"})
 
 _MISSING = object()
 
@@ -98,14 +104,30 @@ def _changed_keys(config_filename: str, submitted: dict, shown: dict | None = No
     the current merged config; to write a value equal to it, such a client sends
     ``__shown`` naming what it replaces (``{}`` writes every submitted key). A
     key the overlay already holds needs no special case: the write merges into
-    the existing overlay, so a dropped unchanged key keeps its value."""
+    the existing overlay, so a dropped unchanged key keeps its value.
+
+    Mappings are compared key by key, not as one blob: an editor that submits
+    the whole current config changes only the leaf the user touched, and its
+    unchanged siblings must not be revalidated as if they were edits (the
+    memory_recall validator refuses `proactive.enabled`/`profiles` precisely
+    because they are not editable there)."""
     current = shown if isinstance(shown, dict) else _load_yaml_merged(config_filename)
 
-    def unchanged(k, v):
-        cur = current.get(k, _MISSING)
-        return cur is not _MISSING and type(cur) is type(v) and cur == v
+    def diff(submitted: dict, current: dict) -> dict:
+        changed = {}
+        for k, v in submitted.items():
+            cur = current.get(k, _MISSING)
+            if cur is _MISSING or type(cur) is not type(v):
+                changed[k] = v
+            elif isinstance(v, dict):
+                nested = diff(v, cur)
+                if nested:  # a mapping with nothing edited is not a change
+                    changed[k] = nested
+            elif cur != v:
+                changed[k] = v
+        return changed
 
-    return {k: v for k, v in submitted.items() if not unchanged(k, v)}
+    return diff(submitted, current)
 
 
 def _strip_hidden(domain, data: dict) -> dict:
@@ -152,6 +174,13 @@ async def settings_get(domain_name: str):
         from genesis.cc.reflection_bridge.reflection_models_config import editor_view
 
         data = editor_view(data)
+    elif domain_name == "file_viewer_secrets":
+        # A stored value the runtime reads as off (an unquoted `mode: on` is the
+        # boolean True) is shown as off, so the form's controls apply to it and
+        # a save writes a valid value.
+        from genesis.dashboard.file_viewer_secrets_config import editor_view
+
+        data = editor_view(data)
     _strip_hidden(domain, data)
     return jsonify({"domain": domain_name, "config": data, "readonly": domain.readonly})
 
@@ -181,7 +210,16 @@ async def settings_update(domain_name: str):
             shown = changes.pop("__shown", None)
 
             if domain_name in _CHANGED_KEYS_ONLY:
+                submitted = changes
                 changes = _changed_keys(domain.config_filename, changes, shown)
+                if domain_name == "file_viewer_secrets":
+                    # Turning it off is always allowed: a submitted off is written
+                    # whatever the snapshot says, so a stale or wrong `__shown`
+                    # cannot make an off a no-op.
+                    changes.update(
+                        (key, value) for key, value in submitted.items()
+                        if (key == "mode" and value == "off") or (key == "enabled" and value is False)
+                    )
             elif domain_name == "ego" and isinstance(shown, dict):
                 from genesis.ego.config import CONTINUOUS_SETTING_KEYS
 
@@ -208,9 +246,11 @@ async def settings_update(domain_name: str):
                 and file_viewer_secrets_turns_on(_load_yaml_merged(domain.config_filename), changes)
                 and not has_verified_credential()
             ):
-                return jsonify({
-                    "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
-                }), 403
+                error = "Turning file_viewer_secrets on requires a signed-in dashboard session"
+                if get_dashboard_password() is None:
+                    # No password means no session can ever prove the operator.
+                    error += "; this install has no dashboard password, so set DASHBOARD_PASSWORD first"
+                return jsonify({"error": error}), 403
 
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
@@ -304,4 +344,7 @@ _FORM_DOMAINS = frozenset({
     "tts", "ego", "inbox_monitor", "outreach", "autonomous_cli_policy",
     "surplus", "resilience", "confidence_gates", "updates", "channels",
     "reflection_models", "contribution",
+    # Its form saves through settings_update above (changed keys only), so the
+    # signed-in-session refusal and the alert steps apply to every save.
+    "file_viewer_secrets",
 })

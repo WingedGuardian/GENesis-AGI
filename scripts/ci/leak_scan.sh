@@ -70,7 +70,9 @@ _detect_secrets_scan() {
 }
 
 _detect_secrets_count() {
-  python3 -c "
+  # -P: with -c the working directory would be first on the import path, and this
+  # runs in the scanned checkout.
+  python3 -P -c "
 import json, sys
 data = json.load(open(sys.argv[1]))
 results = data.get('results', {})

@@ -328,7 +328,7 @@
                         <div style="display:flex; flex-direction:column; gap:2px;">
                           <label style="font-size:0.7rem; color:var(--color-text-secondary);"
                                  x-text="$store.genesisDashboard._settingLabel(key)"
-                                 :title="$store.genesisDashboard._settingDesc(key)"></label>
+                                 :title="$store.genesisDashboard._settingDesc(key, domain.name)"></label>
                           <template x-if="typeof val === 'boolean'">
                             <select style="font-size:0.78rem; padding:3px 6px;"
                                     @change="$store.genesisDashboard.settingsData[domain.name][key] = $event.target.value === 'true'"
@@ -342,16 +342,16 @@
                                    :value="val" step="any"
                                    @change="$store.genesisDashboard.settingsData[domain.name][key] = parseFloat($event.target.value)">
                           </template>
-                          <template x-if="typeof val === 'string' && $store.genesisDashboard._SETTING_CHOICES[key]">
+                          <template x-if="typeof val === 'string' && $store.genesisDashboard._settingChoices(key, domain.name)">
                             <select style="font-size:0.78rem; padding:3px 6px; width:100%;"
                                     @change="$store.genesisDashboard.settingsData[domain.name][key] = $event.target.value"
                                     :value="val">
-                              <template x-for="opt in $store.genesisDashboard._SETTING_CHOICES[key]" :key="opt">
+                              <template x-for="opt in $store.genesisDashboard._settingChoices(key, domain.name)" :key="opt">
                                 <option :value="opt" :selected="val === opt" x-text="opt"></option>
                               </template>
                             </select>
                           </template>
-                          <template x-if="typeof val === 'string' && !$store.genesisDashboard._SETTING_CHOICES[key]">
+                          <template x-if="typeof val === 'string' && !$store.genesisDashboard._settingChoices(key, domain.name)">
                             <input type="text" style="font-size:0.78rem; padding:3px 6px; width:100%;"
                                    :value="val"
                                    @change="$store.genesisDashboard.settingsData[domain.name][key] = $event.target.value">
@@ -368,7 +368,7 @@
                             <div style="display:flex; flex-direction:column; gap:2px;">
                               <label style="font-size:0.7rem; color:var(--color-text-secondary);"
                                      x-text="$store.genesisDashboard._settingLabel(sk)"
-                                     :title="$store.genesisDashboard._settingDesc(sk)"></label>
+                                     :title="$store.genesisDashboard._settingDesc(sk, domain.name)"></label>
                               <template x-if="typeof sv === 'boolean'">
                                 <select style="font-size:0.78rem; padding:3px 6px;"
                                         @change="$store.genesisDashboard.settingsData[domain.name][key][sk] = $event.target.value === 'true'"
@@ -382,16 +382,16 @@
                                        :value="sv" step="any"
                                        @change="$store.genesisDashboard.settingsData[domain.name][key][sk] = parseFloat($event.target.value)">
                               </template>
-                              <template x-if="typeof sv === 'string' && $store.genesisDashboard._SETTING_CHOICES[sk]">
+                              <template x-if="typeof sv === 'string' && $store.genesisDashboard._settingChoices(sk, domain.name)">
                                 <select style="font-size:0.78rem; padding:3px 6px; width:100%;"
                                         @change="$store.genesisDashboard.settingsData[domain.name][key][sk] = $event.target.value"
                                         :value="sv">
-                                  <template x-for="opt in $store.genesisDashboard._SETTING_CHOICES[sk]" :key="opt">
+                                  <template x-for="opt in $store.genesisDashboard._settingChoices(sk, domain.name)" :key="opt">
                                     <option :value="opt" :selected="sv === opt" x-text="opt"></option>
                                   </template>
                                 </select>
                               </template>
-                              <template x-if="typeof sv === 'string' && !$store.genesisDashboard._SETTING_CHOICES[sk]">
+                              <template x-if="typeof sv === 'string' && !$store.genesisDashboard._settingChoices(sk, domain.name)">
                                 <input type="text" style="font-size:0.78rem; padding:3px 6px; width:100%;"
                                        :value="sv"
                                        @change="$store.genesisDashboard.settingsData[domain.name][key][sk] = $event.target.value">

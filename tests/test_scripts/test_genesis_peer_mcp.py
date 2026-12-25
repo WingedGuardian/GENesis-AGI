@@ -303,6 +303,37 @@ async def test_failed_task_still_returns_its_committed_report(peer, monkeypatch)
     assert out["reply"] == "full failure report"
 
 
+@pytest.mark.parametrize("head", [True, False])
+async def test_a_deadline_partial_is_returned_marked_partial(peer, monkeypatch, head):
+    """#5933 D6: a task cut off at its deadline fails, and its served partial
+    answer comes back marked as partial, with or without a head in the status."""
+    task = _task("TASK_STATE_FAILED", error="deadline_exceeded", replyIsPartial=True)
+    if head:
+        task["status"]["message"] = {"parts": [{"text": "Stopped at the deadline"}]}
+
+    def handler(request, n):
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, text="Stopped at the deadline; the answer so far")
+        return httpx.Response(200, json=task)
+
+    _bind(peer, monkeypatch, handler)
+    out = await _fn(peer.genesis_check)("task-1", wait_s=0)
+
+    assert out["reply"] == "Stopped at the deadline; the answer so far"
+    assert out["reply_is_partial"] is True and out["error"] == "deadline_exceeded"
+
+
+async def test_an_ordinary_reply_is_not_marked_partial(peer, monkeypatch):
+    def handler(request, n):
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, text="full report")
+        return httpx.Response(200, json=_task("TASK_STATE_COMPLETED", replyIsSummary=True))
+
+    _bind(peer, monkeypatch, handler)
+    out = await _fn(peer.genesis_check)("task-1", wait_s=0)
+    assert "reply_is_partial" not in out
+
+
 async def test_task_listing_forwards_the_page_token(peer, monkeypatch):
     page = {"tasks": [_task("TASK_STATE_COMPLETED")], "totalSize": 11, "nextPageToken": "p2"}
     calls = _bind(peer, monkeypatch, lambda request, n: httpx.Response(200, json=page))

@@ -994,6 +994,17 @@ allowed/warning and explicitly usable overage are not refusals, and a later
 allowed event supersedes a rejection. Result and no-result streaming paths
 preserve usable answers, real refusal health and dropped-output replay guards.
 
+A managed peer turn knows its deadline (`cc/turn_deadline.py`, #5933): as the last
+step before the launch, after provider readiness, `managed_fallback.execute_selected`
+adds the stored deadline and wrap-up time to the launch system prompt (and the
+research budget when the turn has tools), never to the request, so its receipt
+fingerprint is unchanged. A same-owner turn
+also carries `CCInvocation.managed_turn`, whose span-settings variant pins at most
+8 helpers at once, no nesting, no Workflow tool and a 120-search WebSearch budget,
+and registers `scripts/hooks/turn_deadline_hook.py`
+(PostToolUse and PostToolUseFailure), which tells each agent to wrap up. A
+contained segment refuses the marker.
+
 
 ```yaml subsystem-map
 entry: execution-cc
@@ -1923,6 +1934,32 @@ verified: 0164dd1f0 2026-10-14
 - **`content/egress.py gate()` is LIVE** in the pipeline: anti-slop scrub +
   PII scan for EXTERNAL channels and `content`-category drafts only. Never
   applied to owner channels — don't add them.
+- **A blocked autonomy task gets an owner card** (`autonomy/task_unblock.py`).
+  When the executor blocks a task (`engine._persist_blocker`) it writes the
+  blocker's `kind` and sends a Telegram card in place of the old plain
+  "Blocked:" text; its short spoken line goes with the card's first delivery
+  only, never a reminder. The card goes only to a task whose phase is
+  `blocked`. The card is one `task_unblock`
+  approval row per block (`task_id` + `blocked_at`) with no timeout. Its
+  buttons follow the kind: `question` offers Retry (the step re-runs from its
+  start without an answer) and Cancel; `review_error` offers Resume and Cancel;
+  `gate`, `step_failed` and a blocker with no kind offer Cancel only. Retry and
+  Resume approve the row, and the dispatcher's Path 1b claims it and resumes
+  the task. Cancel moves the task BLOCKED -> CANCELLED and then rejects the row.
+  Each dispatcher cycle (Path 1c, and `recover_incomplete` at boot) makes a
+  missing card, re-sends an undelivered one, re-sends a delivered one after
+  4 h, and cancels the row of a task that left BLOCKED or blocked again
+  (`signal_type` `task_unblock` for the first delivery, `blocked_task_reminder`
+  for later sends, which is off the voice allowlist; both 0 h dedup windows).
+  A tap acts once: a second tap, or a tap on an old copy, answers "This card
+  is no longer open". No generic path resolves this type: per-item Approve,
+  approve-all, a quote-reply (`resolve_from_reply`; `hydrate_delivery_map`
+  skips it), a bare "approve" and voice all refuse it
+  (`approval_gate.GENERIC_REFUSED_ACTION_TYPES`), and the dashboard approval
+  queues do not list it. A run never overwrites a `cancelled` phase written
+  after it read the task (`TaskCancelledInStoreError`; it stops). MCP
+  `task_control cancel` and the dashboard cancel also cancel a BLOCKED task
+  (`CCSessionExecutor.cancel_blocked`), refused while a run of it is in flight.
 - `_NEVER_DISPATCH_ACTION_TYPES` lives in `ego/session.py`, not here.
 - **`DistributionManager` is not dead code** — instantiated by
   `modules/content_pipeline`, but its autonomous publish path is
@@ -2392,7 +2429,10 @@ the shared banner is not an assertion about all concurrent sessions.
   ACKing, and posts the disclosed full result back as the reply. `peer_collected`
   holds each message's state and texts; `peer_collect` in outreach.yaml sets the
   per-context and per-day loop brakes. A turn cut off by a restart after it started
-  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  is held for the owner (one that never started is retried). A turn cut off at its
+  deadline after it started replies with the partial answer it committed and is not
+  retried (`cc/turn_capture.py` builds it; one that never started is retried).
+  Owner levers: `peers remote` and
   `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:

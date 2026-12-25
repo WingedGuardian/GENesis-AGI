@@ -1,5 +1,7 @@
 - **The dashboard file viewer can show and edit the install's `secrets.env`, off by
-  default.** A new `file_viewer_secrets` setting (`mode: off|on`) lets the Files tab
+  default.** A new `file_viewer_secrets` setting (`mode: off|on`), switched from the
+  dashboard's Settings tab by a signed-in session (it asks for confirmation before
+  saving it on), lets the Files tab
   list, read and edit the file the install's secrets resolver names, when that file
   lies inside the viewer's allowed roots; when the resolver names a file outside
   them (such as a home-config location), the setting has no effect. While it is

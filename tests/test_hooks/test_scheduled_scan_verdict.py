@@ -68,6 +68,12 @@ def _base(monkeypatch):
     # No relief and no exemption unless a test arms them.
     monkeypatch.setenv("_TEST_GH_ROLLUP_WITH_HEAD", "")
     monkeypatch.setenv("_TEST_GH_COMPARE_STATUS", "diverged")
+    # A PR in this repository with a readable file list: relief is never carried
+    # forward on a fork PR, and the exemption needs the file list (_fork_ci_edit).
+    monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", json.dumps({"isCrossRepository": False}))
+    monkeypatch.setenv(
+        "_TEST_GH_PR_FILES", json.dumps({"filename": "src/x.py", "previous_filename": None})
+    )
 
 
 def _gate(monkeypatch, *rows, **kw):
