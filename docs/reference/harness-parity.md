@@ -68,6 +68,33 @@ memory tools. Outreach and recon stay off for those runs. Audit labels are
 `antigravity` and `antigravity-external`. Preapproved operations can still
 update retrieval metrics or audit records. This step registers no sessions.
 
+### Antigravity read permissions
+
+Run `python3 -I -S scripts/setup_antigravity.py --dry-run` with Python 3.11+
+to preview drift against the primary checkout. Omit `--dry-run` to apply.
+Use `--check` for a read-only
+comparison or `--remove` to withdraw exact Genesis grants. Exit 1 indicates
+drift in check mode or a global configuration conflict. Exit 2 indicates
+setup could not finish. Close the CLI while applying changes. The installer
+locks against other setup runs and rechecks inputs before replacement.
+An editor that ignores the lock can still race the last check.
+
+These grants apply to the entire account. Reserve `genesis-health`,
+`genesis-memory`, `genesis-recon` and `genesis-outreach` for Genesis in
+every trusted workspace. Setup owns exact tool allows under those IDs in
+`~/.gemini/antigravity-cli/settings.json`, including obsolete names.
+It preserves unrelated entries and wildcards. It skips grants covered by
+ask or deny, because an explicit allow can override an ask on 1.6.1.
+A matching server in `~/.gemini/config/mcp_config.json`, even disabled,
+preempts the workspace. Setup withdraws its exact grants and warns.
+Unreadable global configuration withholds all four sets. Resolve collisions
+and rerun setup. User wildcards may still authorize other servers.
+
+Existing files are backed up privately under the Genesis home's
+`deploy-backups` before replacement. Linked files, unsafe permissions,
+extended attributes and malformed settings need manual attention.
+New settings files are private. Restart the CLI after changes.
+
 ## Project instruction delivery
 
 AGENTS.md now links to the [Genesis Capability Surface](capability-surface.md)
