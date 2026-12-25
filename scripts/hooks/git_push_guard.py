@@ -8924,6 +8924,9 @@ _HOOK_SURFACE_FILES = (
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
             ".codex/config.toml", "config/mcp_tool_classification.toml",
+            "scripts/antigravity_workspace.py",
+            "src/genesis/mcp/tool_policy.py",
+            "scripts/antigravity_json.py",
             "scripts/codex_external_mcp.py", "scripts/codex_owner_mcp.py",
             "scripts/genesis_mcp_server.py", "src/genesis/mcp/antigravity_stdio.py",
             "scripts/codex_shared_guards.py",
