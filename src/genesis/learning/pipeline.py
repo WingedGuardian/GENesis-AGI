@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -140,6 +141,38 @@ def build_triage_pipeline(
 
         if triage.depth == TriageDepth.SKIP:
             return
+
+        # 3b. Persist the ORIGINAL interaction for calibration replay. The
+        # daily calibration measures a candidate by replaying real inputs at
+        # every depth through the old/new calibrations; the depth>=3
+        # observation below only stores the classifier's own rationale, so
+        # without this record the replay would present that explanation as a
+        # user request and never exercise low-depth decisions. DB-only
+        # (``triage_replay`` is in the writer's skip-embed set) and stamped
+        # with the analyzed conversation's origin, like the other
+        # retrospective writes about this session. The persisted texts are
+        # the summary's already capped/elided texts (``build_summary``), not
+        # the raw full response, and ``triage_replay`` rows expire after
+        # 30 days (``observations._TTL_PREFIX``) — comfortably past the
+        # calibration replay's 7-day window.
+        await observation_writer.write(
+            db,
+            source="retrospective",
+            type="triage_replay",
+            content=json.dumps(
+                {
+                    "session_id": summary.session_id,
+                    "channel": summary.channel,
+                    "user_text": summary.user_text,
+                    "response_text": summary.response_text,
+                    "tool_calls": list(summary.tool_calls),
+                },
+                ensure_ascii=False,
+            ),
+            priority="low",
+            category="learning",
+            origin_class=obs_origin,
+        )
 
         # 4. Emit triage event
         if event_bus is not None:
