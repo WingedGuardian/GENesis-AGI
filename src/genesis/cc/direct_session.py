@@ -1496,7 +1496,6 @@ class DirectSessionRunner:
                 origin="external_untrusted",
                 supervised=False,
             )
-            invocation = await self._with_turn_deadline(request, session_id, invocation)
         if invocation.claude_code_tmpdir:
             Path(invocation.claude_code_tmpdir).mkdir(parents=True, exist_ok=True)
         try:

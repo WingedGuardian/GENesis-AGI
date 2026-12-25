@@ -37,8 +37,29 @@ def test_launch_line_names_the_stored_deadline_and_wrapup():
 def test_launch_line_when_wrapup_is_already_due():
     """A short turn (or one that waited in the queue) is told to write at once."""
     line = td.deadline_line(DEADLINE, 300, DEADLINE - timedelta(seconds=100))
-    assert "1 minutes" in line
+    assert "100 seconds from now" in line
     assert "write your answer as soon as you have it" in line
+
+
+def test_a_time_under_two_minutes_away_is_shown_in_seconds():
+    """A 45-second turn starts and ends inside one minute: in whole minutes both
+    times would read as already past, and the time left as 0 minutes."""
+    line = td.deadline_line(DEADLINE, 45, DEADLINE - timedelta(seconds=45))
+    assert "finish by 2026-12-20 18:00:00 UTC (45 seconds from now)" in line
+    assert "From 17:59:37 UTC, stop gathering" in line  # half the turn before the deadline
+
+
+def test_a_time_two_minutes_or_more_away_keeps_whole_minutes():
+    line = td.deadline_line(DEADLINE, 600, DEADLINE - timedelta(seconds=420))
+    assert "finish by 2026-12-20 18:00 UTC (7 minutes from now)" in line
+    assert "From 17:55 UTC, stop gathering" in line
+
+
+def test_the_seconds_grain_starts_just_under_two_minutes():
+    at = td.deadline_line(DEADLINE, 600, DEADLINE - timedelta(seconds=120))
+    assert "finish by 2026-12-20 18:00 UTC (2 minutes from now)" in at
+    under = td.deadline_line(DEADLINE, 600, DEADLINE - timedelta(seconds=119))
+    assert "finish by 2026-12-20 18:00:00 UTC (119 seconds from now)" in under
 
 
 def _invocation(**kw):

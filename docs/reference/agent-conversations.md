@@ -412,7 +412,9 @@ normal roster handling, so a requested tier is not a guaranteed provider/model.
 A turn knows its deadline (#5933). At launch its system prompt names the deadline
 (receipt time plus `timeout_s`) and the wrap-up time: 25% of the time before the
 deadline and at least 10 minutes before it, or half the turn for a turn of 10
-minutes or less. A turn with
+minutes or less. The line is built after the provider readiness checks, as the
+last step before the launch; a time under two minutes away is given in seconds.
+A turn with
 tools also gets a research budget (at most 8 helpers at once, about 15 web calls
 each, foreground helpers, do not end the turn while one runs). A same-owner turn
 additionally runs with at most 8 helpers at once, no nested helpers, no Workflow

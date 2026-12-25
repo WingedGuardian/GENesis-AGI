@@ -66,20 +66,31 @@ def wrapup_at(deadline: datetime, timeout_s: int) -> datetime:
     return deadline - timedelta(seconds=before)
 
 
+# A time nearer than this is shown and counted in seconds: in whole minutes a time
+# inside the current minute reads as already past, and the time left as 0 minutes.
+_NEAR_S = 120
+
+
+def _clock(when: datetime, now: datetime) -> str:
+    near = (when - now).total_seconds() < _NEAR_S
+    return f"{when:%H:%M:%S}" if near else f"{when:%H:%M}"
+
+
 def deadline_line(deadline: datetime, timeout_s: int, now: datetime) -> str:
-    """D1: the deadline, the minutes from launch to it, the wrap-up time, and what a
+    """D1: the deadline, the time from launch to it, the wrap-up time, and what a
     stopped turn returns."""
     deadline = deadline.astimezone(UTC)
-    minutes = max(0, int((deadline - now).total_seconds() // 60))
+    left = max(0, int((deadline - now).total_seconds()))
+    span = f"{left} seconds" if left < _NEAR_S else f"{left // 60} minutes"
     wrap = wrapup_at(deadline, timeout_s)
     if wrap <= now:
         when = "Stop gathering early: write your answer as soon as you have it."
     else:
-        when = f"From {wrap:%H:%M} UTC, stop gathering and write your answer."
+        when = f"From {_clock(wrap, now)} UTC, stop gathering and write your answer."
     return (
-        f"This turn must finish by {deadline:%Y-%m-%d %H:%M} UTC ({minutes} minutes "
-        f"from now). {when} A turn stopped at the deadline returns only what it has "
-        "already written."
+        f"This turn must finish by {deadline:%Y-%m-%d} {_clock(deadline, now)} UTC "
+        f"({span} from now). {when} A turn stopped at the deadline returns only what "
+        "it has already written."
     )
 
 

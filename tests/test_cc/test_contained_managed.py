@@ -161,3 +161,39 @@ async def test_contained_finalization_faults_do_not_release_early_or_repeat_work
     assert row["status"] == ("failed" if failure == "artifact" else "completed")
     assert meta["result_committed"] is (failure != "artifact")
     assert meta["transcript_path"] == ""
+
+
+@pytest.mark.parametrize("contained", [False, True])
+async def test_the_deadline_line_is_built_at_the_launch_after_readiness(
+    managed, monkeypatch, contained
+):
+    """#5933 D1: readiness checks spend part of the turn (up to 90 s a candidate),
+    so the line is built on the selected invocation as the last step before the
+    launch, never before the checks."""
+    from genesis.cc import turn_deadline
+
+    b = managed
+    fallback_state.clear()
+    order = []
+    real = turn_deadline.for_launch
+
+    def for_launch(*args, **kwargs):
+        order.append("line")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(turn_deadline, "for_launch", for_launch)
+
+    async def execute(invocation, on_event=None):
+        if invocation.caller_tag == PROBE_CALLER_TAG:
+            order.append("probe")
+            return await readiness(on_event)
+        order.append("launch")
+        assert "This turn must finish by" in invocation.system_prompt
+        return answer()
+
+    b.invoker.run_streaming.side_effect = execute
+    req = request(contained)
+    sid = await prepare(b, req)
+    await b.runner.adopt(sid, req)
+    await asyncio.wait_for(asyncio.shield(b.runner._active[sid]), 5)
+    assert "probe" in order and order[-2:] == ["line", "launch"] and order.count("line") == 1
