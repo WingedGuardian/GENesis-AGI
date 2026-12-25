@@ -106,6 +106,44 @@ async def test_failed_audit_write_is_visible_in_phase_health(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_one_failed_candidate_search_does_not_end_the_phase(db, monkeypatch):
+    """A search that never answers is skipped and reported; the phase finishes (#6021)."""
+    from genesis.memory import entity_resolution
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    points = [
+        _point(pid, confidence=0.5, retrieved_count=0, created_at=NOW)
+        for pid in ("a", "b", "c")
+    ]
+    vectors = {"a": [0.1] * 8, "b": [0.2] * 8, "c": [0.3] * 8}
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        MagicMock(return_value=vectors),
+    )
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    searched: list[float] = []
+
+    def fake_search(_client, *, query_vector, **_k):
+        searched.append(query_vector[0])
+        if query_vector[0] == 0.1:  # point "a" stalls on every attempt
+            raise TimeoutError("timed out")
+        return []
+
+    monkeypatch.setattr("genesis.qdrant.collections.search", fake_search)
+
+    report = await dream_entity_scan.run_entity_resolution(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+        run_id="test-run", dry_run=True, buckets={("memory", "test"): points},
+    )
+
+    assert report["failure_counts"] == {"search/TimeoutError": 1}
+    assert searched == [0.1] * entity_resolution.SEARCH_ATTEMPTS + [0.2, 0.3]
+    outcome, detail = _weekly_outcome({"entity_resolution": report})
+    assert outcome == "partial"
+    assert "entity_resolution (1 item error(s))" in detail
+
+
+@pytest.mark.asyncio
 async def test_strong_pair_still_auto_merges(db, monkeypatch):
     """Near-identical, close-in-time, confident pair still auto-merges."""
     a = _point("a", confidence=0.8, retrieved_count=0, created_at=NOW)

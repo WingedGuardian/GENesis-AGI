@@ -160,11 +160,16 @@ async def run_entity_resolution(
             try:
                 candidates = await find_dedup_candidates(
                     qdrant, active_chunk, vectors, collection=COLLECTION,
+                    failures=failures,
                 )
             except Exception as exc:
+                # The report holding ``failures`` is never returned on this
+                # path, so the skips counted before the stop are logged here.
                 logger.warning(
-                    "Dream entity candidate search failed after %.1fs (%s, %d points, %d vectors)",
+                    "Dream entity candidate search failed after %.1fs "
+                    "(%s, %d points, %d vectors); item failures so far: %s",
                     time.monotonic() - started, type(exc).__name__, len(active_chunk), len(vectors),
+                    dict(failures),
                 )
                 raise
 
