@@ -94,8 +94,10 @@ counts against the budget. Then:
   …; use memory_recall if prior context matters]`. The same line reports a
   prompt the privacy check kept from the embedder: `semantic search (prompt over
   4,096 characters)` for length, `semantic search (privacy check)` for every
-  other reason, so it never says which check matched. The server writes this
-  line; the hook prints it like any other server line.
+  other reason, so it never says which check matched. A cut to reranking, hints
+  or the procedure line removes no memory, so it is recorded in the trace's
+  `degraded_reasons` and not announced. The server writes this line; the hook
+  prints it like any other server line.
 - A recall that is still cut by the route (neither lane back, or the steps that
   cannot be skipped ran too long) is a 503 exactly as before.
 

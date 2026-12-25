@@ -62,8 +62,10 @@ proactive:
   # embed-and-vector-search lane beside its keyword lane under a deadline taken
   # from the route's own clock, returns whatever finished, cuts reranking,
   # linked memories, hints and the procedure line when time runs short, and
-  # leads with one "[Recall partial — skipped: …]" line when it skipped part of
-  # itself. Off (default): unchanged. Read live; anything but on/true/yes is off.
+  # leads with one "[Recall partial — skipped: …]" line when a search lane or
+  # the linked memories were skipped (a cut to reranking, hints or the procedure
+  # line removes no memory, so it is recorded in the trace only). Off (default):
+  # unchanged. Read live; anything but on/true/yes is off.
   partial_results: "off"
   profiles:
     cc_hook:

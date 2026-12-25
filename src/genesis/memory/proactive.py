@@ -233,10 +233,14 @@ def _reason_code(code: object) -> str:
 
 
 def _partial_notice(reasons: list[str]) -> str | None:
-    """The one line a session sees when a budgeted recall skipped part of
-    itself (P9, AM-20/21), or None. Every withheld reason other than length
-    reads "privacy check", so the line never tells a stored-credential match
-    apart from a busy or timed-out check."""
+    """The one line a session sees when a budgeted recall may be missing
+    memories (P9, AM-20/21): a search lane or the linked memories were skipped,
+    or the prompt was kept from semantic search. None otherwise. A skipped
+    rerank changes order only, and skipped hints or a skipped procedure line
+    remove no memory, so those are recorded in ``degraded_reasons`` and not
+    announced. Every withheld reason other than length reads "privacy check",
+    so the line never tells a stored-credential match apart from a busy or
+    timed-out check."""
     parts: list[str] = []
     withheld = next((r.split(":", 1)[1] for r in reasons if r.startswith("withheld:")), None)
     if "embed_timed_out" in reasons or "vector_timed_out" in reasons:
@@ -1017,8 +1021,9 @@ async def proactive_context(
     ``proactive.partial_results`` on): the route's limit and the monotonic
     instant its clock started. With them recall runs its lanes side by side
     against :class:`RecallDeadlines`, the steps after recall are cut at the
-    final deadline, and a recall that skipped part of itself leads ``lines``
-    with a ``[Recall partial — skipped: …]`` notice. Without them, today's
+    final deadline, and a recall that skipped a search lane or the linked
+    memories leads ``lines`` with a ``[Recall partial — skipped: …]`` notice
+    (see ``_partial_notice`` for what is trace-only). Without them, today's
     behaviour (including the pre-embed below).
 
     Returns a JSON-serializable dict (see routes/proactive.py for the wire

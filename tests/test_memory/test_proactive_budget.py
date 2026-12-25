@@ -358,6 +358,15 @@ async def test_cancel_during_the_lanes_does_not_report_a_false_no_embedding():
     assert "embed_timed_out" in reasons
 
 
+@pytest.mark.parametrize("flag", ["rerank_no_time", "enrich_timed_out", "procedure_timed_out"])
+async def test_a_cut_that_removes_no_memory_is_in_the_trace_and_not_announced(flag):
+    """Reranking, hints and the procedure line: skipping one changes order or
+    decoration, not which memories are shown, so the session gets no notice."""
+    resp, written, _ = await _run(_engine(dict(_DONE, **{flag: True})))
+    assert not any(line.startswith("[Recall partial") for line in resp["lines"])
+    assert flag in written[0]["degraded_reasons"]
+
+
 # --- the steps after recall are cut at the final deadline ------------------------
 
 
