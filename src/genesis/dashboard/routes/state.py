@@ -370,74 +370,103 @@ async def settings_timezone():
     import shutil
     import tempfile
 
+    from genesis._config_overlay import ConfigWriteLockError, config_write_lock
+    from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
+
     cfg_path = Path.home() / ".genesis" / "config" / "genesis.yaml"
     malformed_backup: str | None = None
     clock_change = True
     try:
-        import yaml
-        existing = {}
-        if cfg_path.is_file():
-            with cfg_path.open() as fh:
-                loaded = yaml.safe_load(fh)
-            # `or {}` covers an empty file but keeps a truthy non-mapping root, and
-            # the assignment below would then TypeError into an opaque 500. This
-            # dropdown is the recovery surface for a broken genesis.yaml, so it has
-            # to survive the one file the operator has just broken.
+        async with config_write_lock():
+            # The same lock as the settings writers, so this read-modify-write
+            # and the check below cannot interleave with theirs.
             #
-            # BUT SURVIVING MUST NOT MEAN DELETING. Coercing a non-mapping root to
-            # {} and then writing the file back replaces whatever was in it with a
-            # lone timezone key — so a stray top-level list carrying real network /
-            # github / custom settings would be destroyed by the very control
-            # documented as the way to recover. That is worse than the 500 it
-            # replaced, which at least left the file intact. Side the original
-            # first, and tell the operator where it went.
-            if not isinstance(loaded, dict):
-                # Second-resolution timestamps COLLIDE: two malformed writes in
-                # the same second would have the second overwrite the first
-                # backup, losing the very content the backup exists to preserve.
-                # Find a free name instead of trusting the clock to be unique.
-                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-                backup = cfg_path.with_suffix(f".malformed-{stamp}.yaml")
-                suffix = 2
-                while backup.exists():
-                    backup = cfg_path.with_suffix(f".malformed-{stamp}-{suffix}.yaml")
-                    suffix += 1
-                shutil.copy2(cfg_path, backup)
-                malformed_backup = str(backup)
-                logger.warning(
-                    "genesis.yaml root is %s, not a mapping — copied the original to %s "
-                    "before writing the timezone; its other settings are NOT carried over.",
-                    type(loaded).__name__,
-                    backup,
-                )
-            existing = loaded if isinstance(loaded, dict) else {}
-        # Clock alignment moves the HOST clock too, so it starts only for a real
-        # change: a new zone, or a zone not yet marked chosen (a UTC placeholder).
-        clock_change = (
-            existing.get("timezone") != new_tz or existing.get("timezone_chosen") is not True
-        )
-        existing["timezone"] = new_tz
-        # A chosen UTC is otherwise indistinguishable from the shipped
-        # placeholder, which clock alignment never applies (tz_align_config).
-        existing["timezone_chosen"] = True
-        # Ensure the config dir exists — on an install that never ran
-        # setup-local-config, ~/.genesis/config/ may be absent and the dropdown
-        # is the first thing to create genesis.yaml. 0o700 matches the personal
-        # config-dir posture (genesis.yaml holds no secrets, but stay tight).
-        cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            dir=str(cfg_path.parent), suffix=".yaml.tmp",
-        )
-        try:
-            import os
-            with os.fdopen(tmp_fd, "w") as f:
-                yaml.dump(existing, f, default_flow_style=False)
-            os.replace(tmp_path, str(cfg_path))
-        except Exception:
-            import contextlib
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)  # don't mask the original error if cleanup fails
-            raise
+            # The mkdir below creates a missing config dir; creating it can wake
+            # a dormant gate lookup link that walks through it, changing the
+            # approval policy unasked. Refused before anything is created.
+            if any(wakes_gate(d) for d in created_by_mkdir(cfg_path.parent)):
+                from genesis.dashboard.routes.settings import CREATES_GATE_DIR_ERROR
+
+                return jsonify({"error": CREATES_GATE_DIR_ERROR}), 403
+            # The replace below swaps the genesis.yaml entry: refused, as the
+            # settings writers refuse, when that entry is on the gate's chain.
+            try:
+                on_chain = on_gate_chain(cfg_path.parent.resolve() / cfg_path.name)
+            except (OSError, RuntimeError):
+                on_chain = True  # unresolvable: refuse rather than guess
+            if on_chain:
+                return jsonify({
+                    "error": "genesis.yaml is the approval gate's policy file (or on the "
+                    "path the gate loads it through); fix the link first",
+                }), 403
+
+            import yaml
+            existing = {}
+            if cfg_path.is_file():
+                with cfg_path.open() as fh:
+                    loaded = yaml.safe_load(fh)
+                # `or {}` covers an empty file but keeps a truthy non-mapping root, and
+                # the assignment below would then TypeError into an opaque 500. This
+                # dropdown is the recovery surface for a broken genesis.yaml, so it has
+                # to survive the one file the operator has just broken.
+                #
+                # BUT SURVIVING MUST NOT MEAN DELETING. Coercing a non-mapping root to
+                # {} and then writing the file back replaces whatever was in it with a
+                # lone timezone key — so a stray top-level list carrying real network /
+                # github / custom settings would be destroyed by the very control
+                # documented as the way to recover. That is worse than the 500 it
+                # replaced, which at least left the file intact. Side the original
+                # first, and tell the operator where it went.
+                if not isinstance(loaded, dict):
+                    # Second-resolution timestamps COLLIDE: two malformed writes in
+                    # the same second would have the second overwrite the first
+                    # backup, losing the very content the backup exists to preserve.
+                    # Find a free name instead of trusting the clock to be unique.
+                    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+                    backup = cfg_path.with_suffix(f".malformed-{stamp}.yaml")
+                    suffix = 2
+                    while backup.exists():
+                        backup = cfg_path.with_suffix(f".malformed-{stamp}-{suffix}.yaml")
+                        suffix += 1
+                    shutil.copy2(cfg_path, backup)
+                    malformed_backup = str(backup)
+                    logger.warning(
+                        "genesis.yaml root is %s, not a mapping — copied the original to %s "
+                        "before writing the timezone; its other settings are NOT carried over.",
+                        type(loaded).__name__,
+                        backup,
+                    )
+                existing = loaded if isinstance(loaded, dict) else {}
+            # Clock alignment moves the HOST clock too, so it starts only for a real
+            # change: a new zone, or a zone not yet marked chosen (a UTC placeholder).
+            clock_change = (
+                existing.get("timezone") != new_tz or existing.get("timezone_chosen") is not True
+            )
+            existing["timezone"] = new_tz
+            # A chosen UTC is otherwise indistinguishable from the shipped
+            # placeholder, which clock alignment never applies (tz_align_config).
+            existing["timezone_chosen"] = True
+            # Ensure the config dir exists — on an install that never ran
+            # setup-local-config, ~/.genesis/config/ may be absent and the dropdown
+            # is the first thing to create genesis.yaml. 0o700 matches the personal
+            # config-dir posture (genesis.yaml holds no secrets, but stay tight).
+            cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                dir=str(cfg_path.parent), suffix=".yaml.tmp",
+            )
+            try:
+                import os
+                with os.fdopen(tmp_fd, "w") as f:
+                    yaml.dump(existing, f, default_flow_style=False)
+                os.replace(tmp_path, str(cfg_path))
+            except Exception:
+                import contextlib
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)  # don't mask the original error if cleanup fails
+                raise
+    except ConfigWriteLockError:
+        logger.warning("Could not lock local configuration for the timezone", exc_info=True)
+        return jsonify({"error": "Could not lock the local configuration directory"}), 503
     except Exception as exc:
         logger.error("Failed to write timezone config: %s", exc, exc_info=True)
         return jsonify({"error": "Failed to write config"}), 500

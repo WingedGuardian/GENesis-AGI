@@ -223,6 +223,15 @@ def _set_timer_schedule(interval_key: str) -> bool:
     calendar = _INTERVAL_TO_CALENDAR.get(interval_key)
     if calendar is None:
         return False
+    from genesis.dashboard._gate_paths import created_by_mkdir, wakes_gate
+
+    # Creating the drop-in dir can wake a dormant approval-gate lookup link
+    # that walks through it; refuse before anything is created.
+    if any(wakes_gate(d) for d in created_by_mkdir(_TIMER_DROPIN.parent)):
+        logger.warning(
+            "Refused backup timer drop-in: its directory is on the approval gate's lookup path"
+        )
+        return False
     try:
         _TIMER_DROPIN.parent.mkdir(parents=True, exist_ok=True)
         _TIMER_DROPIN.write_text(f"[Timer]\nOnCalendar=\nOnCalendar={calendar}\n")

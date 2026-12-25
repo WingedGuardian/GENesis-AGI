@@ -247,6 +247,19 @@ async def update_surplus_config():
             # _deep_merge is PURE — discarding its return wrote the UNMERGED overlay
             # back for months (pre-existing bug surfaced by the 2026-08-18 review).
             local = _deep_merge(local, data)
+            from genesis.dashboard.routes.settings import (
+                CREATES_GATE_DIR_ERROR,
+                _creates_gate_dirs,
+                _replaces_a_gate_file,
+            )
+
+            if _creates_gate_dirs():
+                return jsonify({"error": CREATES_GATE_DIR_ERROR}), 403
+            if _replaces_a_gate_file(_local_filename("surplus.yaml")):
+                return jsonify({
+                    "error": "this setting's overlay file is the approval gate's policy file "
+                    "(or on the path the gate loads it through); fix the link first",
+                }), 403
             _atomic_yaml_write(
                 _local_filename("surplus.yaml"), local,
                 provenance="user via dashboard surplus PUT",
