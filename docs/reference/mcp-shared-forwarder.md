@@ -25,25 +25,47 @@ memory DB still refuses, while health keeps its degraded mode.
 At the effective `health-reads` stage, the exact ordinary health stdio command
 can forward the five health-floor reads. The selected adapter must use that
 same command. Selection and endpoint settings come from the same configuration
-read. The unit must be ready and the interpreter and source must qualify. Once
-the launcher prepares the ordinary health server, a two-second authenticated
-`HEAD` check confirms that the shared backend serves the same catalog. The
-launcher reuses the prepared server in ordinary mode on refusal or timeout.
-This check happens before claiming stdio. The shipped ceiling is `off` and
+read. Each unit readiness query has a two-second timeout. The interpreter and
+source must qualify. After preparing the ordinary server and before claiming
+stdio, the launcher gives an authenticated `HEAD` two seconds to confirm
+the catalog and backing paths. Failure leaves the ordinary server in charge.
+The shipped ceiling is `off` and
 the default adapter is empty. Labelled and external clients select ordinary stdio.
 
 One prepared health server owns discovery, protocol state, local tools and
 browser cleanup. It retains the ordinary catalog, context, progress and
 lifespan. Eligible reads keep their original request IDs through the shared
-service. Local work settles before browser cleanup returns.
+service. For callbacks in the opposite direction, both owners use the same
+frontend ID allocator. Each owner receives its own reply even if both used
+the same ID and the client answers in reverse order. Cancelling a callback
+uses only its frontend ID, leaving the other owner's request intact. The explicit forwarder
+keeps its single owner's callback IDs. Local work settles before browser
+cleanup returns.
 
 Mixed health reads use `/mcp/health/v2` on the existing health service and
-session manager. The backend compares the catalog revision on the authenticated
-HTTP request before SDK dispatch. The route refuses an incompatible catalog,
-including when a modern client reuses its connection after an idle restart.
-Older services do not serve that route. The mixed frontend keeps using the
-versioned route after a restart and never replays a read with an uncertain
-outcome. The explicit forwarder continues to use `/mcp/v1`.
+session manager. Both ends fingerprint the prepared catalog and the canonical
+paths for HOME, the database and the status file. The DB must exist. The
+status file can appear later. This compares path names, not file contents,
+inodes or process-local tracker state. Restart the service after restoring
+the database. Each forwarded read carries the original binding, so a change
+of source after a service restart refuses that read before SDK dispatch.
+
+A successful probe reserves no session slot. Legacy initialization has five
+seconds to acquire a connection and negotiate. If that first attempt fails,
+the local SDK handles initialization and all tools for the rest of the session.
+Modern clients can start with a call. Once a handshake succeeds or a read
+is sent, connection failures surface to the caller. The frontend never retries
+the read locally. A later call can reconnect to a compatible backend. The
+five-second connection budget includes queuing, session checks and handshake
+replay. The separate legacy `notifications/initialized` step also has five
+seconds. The frontend records its arrival in wire order before scheduling
+handlers. Later shared reads wait for HTTP acceptance or retirement of that
+connection. Local tools do not wait on the backend notification.
+A stalled notification retires that connection. Failed negotiation leaves
+session cleanup with the connection owner, so a slow DELETE cannot hold up
+ordinary startup. The next connection still waits for cleanup within its own
+budget. Tool execution has no new timeout. The explicit forwarder continues
+to use `/mcp/v1`.
 
 ## Explicit invocation
 

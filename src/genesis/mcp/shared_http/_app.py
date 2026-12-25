@@ -18,7 +18,12 @@ from genesis.caller_context import CallerContext, enter_shared_service
 from genesis.db.crud.update_history import last_successful_update
 from genesis.db.request_database import RequestDatabase
 from genesis.mcp.external_profiles import ExternalProfileMiddleware
-from genesis.mcp.shared_paths import FORWARDER_ENDPOINT, HEALTH_READ_ENDPOINT
+from genesis.mcp.shared_paths import (
+    FORWARDER_ENDPOINT,
+    HEALTH_READ_ENDPOINT,
+    SharedPathError,
+    health_read_headers,
+)
 from genesis.observability.commit_identity import is_stale
 from genesis.observability.mcp_middleware import InstrumentationMiddleware
 
@@ -36,7 +41,7 @@ _STATUS_FRESHNESS_WAIT_S = 1.0
 
 
 async def build_http_app(server, *, config, resolver, database, tracker,
-                         loaded_commit, started_at, enabled):
+                         loaded_commit, started_at, enabled, status_path=None):
     if not isinstance(config, SharedHTTPConfig) or not isinstance(database, RequestDatabase):
         raise ValueError("Shared MCP requires qualified configuration and request database")
     if database.foreground_limit != config.db_units:
@@ -123,9 +128,14 @@ async def build_http_app(server, *, config, resolver, database, tracker,
         Route(FORWARDER_ENDPOINT, transport, methods=["GET", "POST", "DELETE"]),
         Route("/status", status, methods=["GET", "HEAD"]),
     ]
-    if config.service == "health":
-        health_reads = HealthReadRoute(transport, catalog.revision(CallerContext()), enabled)
-        routes.append(Route(HEALTH_READ_ENDPOINT, health_reads, methods=["HEAD", "GET", "POST", "DELETE"]))
+    if config.service == "health" and status_path is not None:
+        try:
+            binding = health_read_headers(catalog.revision(CallerContext()), database.path, status_path)
+        except (SharedPathError, OSError, RuntimeError):
+            logger.warning("Shared health read route unavailable for these source paths")
+        else:
+            health_reads = HealthReadRoute(transport, binding, enabled)
+            routes.append(Route(HEALTH_READ_ENDPOINT, health_reads, methods=["HEAD", "GET", "POST", "DELETE"]))
     app = create_base_app(
         routes=routes,
         middleware=[Middleware(ExactAuthority, authority=config.authority, origin=config.origin),

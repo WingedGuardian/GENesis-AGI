@@ -135,10 +135,11 @@ def _run(argv):
     runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env.setdefault("XDG_RUNTIME_DIR", runtime)
     env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
-    # No timeout of its own: this runs only at an opted-in MCP spawn, and Claude
-    # Code's MCP startup window already bounds a spawn that hangs on the bus.
+    # Reserve the rest of the native startup window for ordinary fallback.
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
+        done = subprocess.run(argv, capture_output=True, text=True, env=env, check=False, timeout=2)
+    except subprocess.TimeoutExpired:
+        return 124, ""
     except OSError:
         return 127, ""
     return done.returncode, done.stdout

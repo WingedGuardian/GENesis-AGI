@@ -42,7 +42,7 @@ SEQUENCES = {
     "legacy-modern-remote": [INIT, call("health_status")],
     "valid-modern": [call("browser_fill"), call("health_status")],
     "valid-legacy": [INIT, call("browser_fill", False), call("health_status", False)],
-    "failed-init": [INIT, call("browser_fill", False), call("health_status", False)],
+    "failed-init": [INIT, INIT, call("browser_fill", False), call("health_status", False)],
     "stamped-modern-init": [("initialize", {**INIT[1], "_meta": MODERN}), call("browser_fill", False)],
     "remote-wire-error": [call("health_status")],
     "remote-unknown-outcome": [call("health_status")],
@@ -94,13 +94,6 @@ async def _run(monkeypatch, sequence, id_kind, arm):
             }})
         server.add_tool(tool)
 
-    class RejectInitialize(Middleware):
-        async def on_initialize(self, context, call_next):
-            raise MCPError(-32000, "fixture initialization refused", data={"fixture": "kept"})
-
-    if arm == "oracle" and sequence == "failed-init":
-        server.add_middleware(RejectInitialize())
-
     def remote_error():
         if sequence == "remote-wire-error":
             return MCPError(-32000, "fixture busy", data={"fixture": "kept"})
@@ -116,6 +109,8 @@ async def _run(monkeypatch, sequence, id_kind, arm):
         server.add_middleware(RemoteFailure())
 
     class Remote:
+        accepted = False
+
         def __init__(self, group, settings, header_factory, **kwargs):
             self.group, self.version, self.front = group, None, None
             assert kwargs["health_reads"] is True
@@ -134,6 +129,8 @@ async def _run(monkeypatch, sequence, id_kind, arm):
                 assert self.expected_version == self.version
                 return {"protocolVersion": self.version}
             assert method == "tools/call" and params["name"] == "health_status"
+            if sequence == "valid-legacy":
+                assert self.accepted, "read overtook notifications/initialized"
             if sequence == "remote-wire-error":
                 raise remote_error()
             effects.append({"name": "health_status", "id": context.request_id, "owner": "remote"})
@@ -142,10 +139,15 @@ async def _run(monkeypatch, sequence, id_kind, arm):
             return payload().model_dump(mode="json", by_alias=True, exclude_none=True)
 
         async def notify(self, context, method, params):
-            pass
+            if method == "notifications/initialized":
+                await anyio.wait_all_tasks_blocked()
+                self.accepted = True
 
         async def remote_request(self, context, method, params):
             raise AssertionError("Unexpected callback from the synthetic peer")
+
+        def retire(self):
+            pass
 
         async def close(self):
             pass
@@ -182,13 +184,16 @@ async def _run(monkeypatch, sequence, id_kind, arm):
             async with create_client_server_memory_streams() as (client_streams, server_streams):
                 native, front = JSONRPCDispatcher(*client_streams), JSONRPCDispatcher(*server_streams)
                 async with anyio.create_task_group() as group:
-                    prepared = await _local.PreparedHealth.capture(settings, server)
+                    prepared = await _local.PreparedHealth.capture(settings, server, __file__, __file__)
+                    assert prepared.remote_names == {
+                        "health_status", "bootstrap_manifest", "subsystem_heartbeats", "job_health", "provider_activity",
+                    }
                     async with _local.local_peer(group, settings, lambda: {}, prepared, front) as peer:
                         stopped = anyio.Event()
 
                         async def drive(*, task_status=anyio.TASK_STATUS_IGNORED):
                             try:
-                                await front.run(peer.request, peer.notify, task_status=task_status)
+                                await front.run(peer.request, peer.notify, peer.intercept, task_status=task_status)
                             finally:
                                 stopped.set()
 

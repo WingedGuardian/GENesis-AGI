@@ -1,5 +1,7 @@
 """Caller-file interpretation and ephemeral identity binding for shared calls."""
 
+import hashlib
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -12,6 +14,7 @@ BASE_ENDPOINT = "/mcp"
 FORWARDER_ENDPOINT = "/mcp/v1"
 HEALTH_READ_ENDPOINT = "/mcp/health/v2"
 HEALTH_CATALOG_HEADER = "x-genesis-health-catalog"
+HEALTH_SCOPE_HEADER = "x-genesis-health-scope"
 IDENTITY_META = "genesis/callerPath"
 INPUT_META = "genesis/callerFileIntent"
 RESUME_FILE = "resume-file"
@@ -21,6 +24,20 @@ _UNRESOLVED_PLAN_HOME = "unresolved-plan-home"
 
 class SharedPathError(ValueError):
     """A caller-file request cannot be interpreted without guessing."""
+
+
+def health_read_headers(revision, database, status):
+    """Bind the prepared paths without exposing their spellings on the wire."""
+    paths = (Path.home(), Path(database), Path(status))
+    if not paths[1].is_file() or any(not p.is_absolute() or p.resolve() != p for p in paths):
+        raise SharedPathError("Health sources unavailable or noncanonical")
+    encoded = json.dumps([str(p) for p in paths], separators=(",", ":")).encode("ascii")
+    # Earlier catalog-only v2 backends ignore unknown headers. Change the
+    # existing comparison too so rollback refuses even a stateless first call.
+    return {
+        HEALTH_CATALOG_HEADER: hashlib.sha256(b"genesis.health.catalog/2\0" + revision.encode("ascii")).hexdigest(),
+        HEALTH_SCOPE_HEADER: hashlib.sha256(b"genesis.health.scope/1\0" + encoded).hexdigest(),
+    }
 
 
 @dataclass(frozen=True)

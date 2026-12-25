@@ -766,13 +766,17 @@ They neither contact a native client/provider nor activate routing.
 The mixed health tests compare ordinary SDK results and ownership in both
 protocol eras, then launch the ordinary health command against an owned TCP
 service. They cover catalog and schema parity, original IDs, local progress,
-one callback from each owner, cancellation, browser and database closure,
+overlapping callbacks from both owners answered in reverse order, cancellation,
+browser and database closure,
 and admission after an idle restart at the versioned health route. Fresh
 clients exercise ordinary startup after a missing, mismatched or stalled
-backend preflight. Separate
-selection tests cover configuration, readiness and fallback.
+backend preflight. Tests vary HOME, status and DB independently, fill the
+session pool, stall or refuse initialization, and check owner-only cleanup
+after disablement. Separate tests cover configuration, readiness, bounded
+reconnection, a stalled legacy initialized notification on both startup and
+replay, and local fallback.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 464 cases. Installation, collection, test or report-check failure
+and a floor of 506 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. The main suite has no skip budget for this
 workflow to raise: its skip floor compares skip ids (above, #5025).

@@ -14,6 +14,7 @@ from genesis.mcp.shared_paths import (
     FORWARDER_ENDPOINT,
     HEALTH_CATALOG_HEADER,
     HEALTH_READ_ENDPOINT,
+    HEALTH_SCOPE_HEADER,
 )
 
 from ._auth import authenticated_caller
@@ -115,15 +116,26 @@ class EnvelopeGuard:
 class HealthReadRoute:
     """Verify the exact request against this backend before SDK dispatch."""
 
-    def __init__(self, app, revision, enabled):
-        self.app, self.revision, self.enabled = app, revision, enabled
+    def __init__(self, app, binding, enabled):
+        self.app, self.binding, self.enabled = app, binding, enabled
 
     async def __call__(self, scope, receive, send):
         request = Request(scope)
         caller = authenticated_caller(scope)
-        if (caller.profile is not None or self.enabled() is not True
-                or request.headers.getlist(HEALTH_CATALOG_HEADER) != [self.revision]):
-            return await Response("Incompatible shared health catalog", status_code=409)(scope, receive, send)
-        if request.method == "HEAD":
+        if caller.profile is not None:
+            reason = "profile"
+        elif request.method == "DELETE":
+            # Authentication and the SDK session-owner comparison still apply.
+            return await self.app(scope, receive, send)
+        elif self.enabled() is not True:
+            reason = "disabled"
+        elif request.headers.getlist(HEALTH_CATALOG_HEADER) != [self.binding[HEALTH_CATALOG_HEADER]]:
+            reason = "catalog"
+        elif request.headers.getlist(HEALTH_SCOPE_HEADER) != [self.binding[HEALTH_SCOPE_HEADER]]:
+            reason = "scope"
+        elif request.method == "HEAD":
             return await Response(status_code=204)(scope, receive, send)
-        await self.app(scope, receive, send)
+        else:
+            return await self.app(scope, receive, send)
+        return await Response("Incompatible shared health route", status_code=409,
+                              headers={"x-genesis-health-refusal": reason})(scope, receive, send)

@@ -177,6 +177,6 @@ async def serve(settings, header_factory, *, local_health=None):
                     async with _frontend(owners, settings, header_factory, local_health, dispatcher) as peer:
                         owners.start_soon(send_refusals, outgoing)
                         ready.set()
-                        await dispatcher.run(peer.request, peer.notify)
+                        await dispatcher.run(peer.request, peer.notify, peer.intercept if local_health else None)
                     owners.cancel_scope.cancel()
                 stdio_owner.cancel()

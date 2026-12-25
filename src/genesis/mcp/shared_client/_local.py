@@ -1,6 +1,7 @@
 """One SDK connection owns the ordinary frontend; middleware selects execution."""
 
 import copy
+import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERS
 from genesis.caller_context import caller_context
 from genesis.mcp.external_profiles import HEALTH_FLOOR_TOOLS, ExternalProfileMiddleware
 from genesis.mcp.shared_http._catalog import Catalog
-from genesis.mcp.shared_paths import HEALTH_CATALOG_HEADER, forwarder_url
+from genesis.mcp.shared_paths import forwarder_url, health_read_headers
 
 from ._connection import RemotePeer, _Negotiation
 
@@ -39,11 +40,11 @@ class _Frame:
 class PreparedHealth:
     server: object
     catalog: Catalog
-    revision: str
+    binding: dict[str, str]
     remote_names: frozenset[str]
 
     @classmethod
-    async def capture(cls, settings, server):
+    async def capture(cls, settings, server, database, status):
         caller = caller_context()
         if (settings.http.service != "health" or caller.profile is not None
                 or any(isinstance(m, ExternalProfileMiddleware) for m in server.middleware)):
@@ -55,14 +56,14 @@ class PreparedHealth:
         )
         if remote_names != HEALTH_FLOOR_TOOLS:
             raise ValueError("Incomplete health read frontend")
-        return cls(server, catalog, catalog.revision(caller), remote_names)
+        return cls(server, catalog, health_read_headers(catalog.revision(caller), database, status), remote_names)
 
     def headers(self, header_factory):
-        return {**header_factory(), HEALTH_CATALOG_HEADER: self.revision}
+        return {**header_factory(), **self.binding}
 
 
-async def prepare_health(settings, header_factory, server):
-    prepared = await PreparedHealth.capture(settings, server)
+async def prepare_health(settings, header_factory, server, database, status):
+    prepared = await PreparedHealth.capture(settings, server, database, status)
     async with httpx2.AsyncClient(headers=prepared.headers(header_factory), trust_env=False, max_redirects=0) as client:
         with anyio.fail_after(_HEALTH_PROBE_SECONDS):
             response = await client.head(forwarder_url(settings.http.url, health_reads=True))
@@ -81,9 +82,11 @@ def _original_frame(method):
 class _Routes(Middleware):
     def __init__(self, peer, prepared):
         self.peer, self.prepared = peer, prepared
+        self.local_only = False
+        self.shared = False
 
     async def on_initialize(self, context, call_next):
-        if context.message is None:
+        if self.local_only or context.message is None:
             return await call_next(context)  # SDK owns malformed initialization.
         frame = _original_frame("initialize")
         requested = context.message.params.protocol_version
@@ -91,17 +94,19 @@ class _Routes(Middleware):
         self.peer.remote.arm_initialize(version)
         # The SDK treats initialize as legacy even when its metadata is modern.
         # Select that HTTP era while retaining the native ID/body verbatim.
-        await self.peer.remote.request(frame, frame.method, frame.params)
-        # FastMCP's compatibility hook swallows an MCPError AFTER call_next.
-        # Veto before it: the SDK commits local state only on chain success.
+        try:
+            await self.peer.remote.request(frame, frame.method, frame.params)
+        except MCPError as error:
+            if self.shared:
+                raise
+            # No tool has crossed the wire. Commit the local SDK handshake
+            # once and never contact this peer again, even on re-initialize.
+            self.local_only = True
+            self.peer.remote.retire()  # EOF still joins the bounded cleanup.
+            logging.getLogger(__name__).warning("Health session staying local (initialize %s)", error.code)
+        else:
+            self.shared = True
         return await call_next(context)
-
-    async def on_notification(self, context, call_next):
-        result = await call_next(context)
-        if context.method == "notifications/initialized":
-            frame = _original_frame(context.method)
-            await self.peer.remote.notify(frame, frame.method, frame.params)
-        return result
 
     async def on_call_tool(self, context, call_next):
         name = context.message.name
@@ -109,9 +114,12 @@ class _Routes(Middleware):
             # Prevent SDK hidden hash lookup from bypassing the frozen route.
             return ToolResult(content=[types.TextContent(type="text", text=f"Unknown tool: {name!r}")],
                               is_error=True)
-        if name not in self.prepared.remote_names:
+        if self.local_only or name not in self.prepared.remote_names:
             return await call_next(context)
         frame = _original_frame("tools/call")
+        self.shared = True  # Modern calls do not negotiate before dispatch.
+        if self.peer.initialized is not None:
+            await self.peer.initialized.wait()
         reply = await self.peer.remote.request(frame, frame.method, frame.params)
         return ToolResult.from_mcp_result(types.CallToolResult.model_validate(reply))
 
@@ -120,6 +128,16 @@ class _LocalPeer:
     def __init__(self, remote, frontend):
         self.remote, self.group = remote, remote.group
         self.front, self.local, self.negotiation = frontend, None, None
+        self.initialized = None
+
+    def intercept(self, method, _params):
+        # The SDK calls this in wire order, before spawning notify and
+        # subsequent request handlers. Reserve only the first legacy signal.
+        if method == "notifications/initialized" and self.remote.version is not None:
+            if self.initialized is not None:
+                return True
+            self.initialized = anyio.Event()
+        return False
 
     def arm_initialize(self):
         self.negotiation = _Negotiation.replacement(self.negotiation)
@@ -146,15 +164,23 @@ class _LocalPeer:
     async def notify(self, context, method, params):
         if method == "notifications/cancelled":
             return  # Front cancellation emits the selected SDK courtesy chain.
-        await self._wait_initialize()
-        token = _FRAME.set(_Frame(None, method, copy.deepcopy(params)))
+        gate = self.initialized if method == "notifications/initialized" else None
         try:
+            await self._wait_initialize()
             await self.local.notify(method, params)
+            if gate is not None:
+                await self.remote.notify(context, method, params)
+        except MCPError as error:
+            # A failed one-way notification retires its HTTP generation.
+            logging.getLogger(__name__).warning("Shared health notification failed (%s)", error.code)
         finally:
-            _FRAME.reset(token)
+            if gate is not None:
+                gate.set()
 
     async def remote_notify(self, context, method, params):
-        await self.front.notify(method, params)
+        # The front dispatcher already cancels using its own callback ID.
+        if method != "notifications/cancelled":
+            await self.front.notify(method, params)
 
     async def close(self):
         await self.remote.close()

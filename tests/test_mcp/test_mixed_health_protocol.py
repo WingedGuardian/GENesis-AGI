@@ -30,11 +30,15 @@ async def test_mixed_sdk_protocol(monkeypatch, sequence, id_kind):
     assert [{k: v for k, v in row.items() if k != "owner"} for row in mixed["effects"]] == [
         {k: v for k, v in row.items() if k != "owner"} for row in ordinary["effects"]
     ]
+    if sequence == "failed-init":
+        assert [r["method"] for r in mixed["requests"]] == ["initialize"]
+        assert [r["owner"] for r in mixed["effects"]] == ["local", "local"]
+        return
     assert all(row["owner"] == ("remote" if row["name"] == "health_status" else "local")
                for row in mixed["effects"])
     assert all(type(row["id"]) is (int if id_kind == "int" else str) for row in mixed["requests"])
     if sequence.startswith("remote-"):
-        assert len(mixed["requests"]) == 1
+        assert [row["id"] for row in mixed["requests"]] == [3 if id_kind == "int" else "native-0"]
 
 
 async def test_backend_must_agree_before_the_mixed_handshake_commits(monkeypatch):
@@ -87,6 +91,56 @@ async def test_replayed_handshake_refuses_changed_version_before_initialized(mon
         assert peer.current is None and peer.version == "2025-06-18"
     send.assert_awaited_once()
     notify.assert_not_awaited()
+
+
+async def test_stalled_replay_releases_waiters_without_timing_out_tool_execution(monkeypatch):
+    settings = SimpleNamespace(http=SimpleNamespace(service="health", url="http://127.0.0.1:9123/mcp"))
+    # Acquisition constructs a real HTTP client even with the stub transport.
+    # Give setup headroom on capped runners, then exceed that budget in the tool.
+    budget = .5
+    stalled = True
+    calls, failures = [], []
+
+    async def send(method, params, options):
+        calls.append(method)
+        if method == "initialize":
+            if stalled:
+                await anyio.sleep_forever()
+            return {"protocolVersion": "2025-06-18"}
+        await anyio.sleep(budget + .15)
+        return {"ok": True}
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        yield None, None
+
+    async def run(*args, task_status):
+        task_status.started()
+        await anyio.sleep_forever()
+
+    async def attempt():
+        with pytest.raises(MCPError, match="timed out"):
+            await peer._get()
+        failures.append(True)
+
+    monkeypatch.setattr(_connection, "_NEGOTIATION_SECONDS", budget)
+    monkeypatch.setattr(_connection, "streamable_http_client", transport)
+    monkeypatch.setattr(_connection, "JSONRPCDispatcher",
+                        lambda *_: SimpleNamespace(run=run, send_raw_request=send, _closed=False))
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+            peer = RemotePeer(group, settings, lambda: {}, health_reads=True)
+            peer.version = "2025-06-18"
+            peer.initialization = (7, {"protocolVersion": peer.version}, peer.version)
+            async with anyio.create_task_group() as waiting:
+                waiting.start_soon(attempt)
+                waiting.start_soon(attempt)
+            assert len(failures) == 2 and peer.current is None
+            assert calls and set(calls) == {"initialize"}
+            stalled = False
+            assert await peer.request(SimpleNamespace(request_id=8), "tools/call", None) == {"ok": True}
+            await peer.close()
+            assert calls.count("tools/call") == 1
 
 
 async def test_local_lifespan_exits_before_retiring_remote_client(monkeypatch):

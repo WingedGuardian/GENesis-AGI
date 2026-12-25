@@ -741,63 +741,25 @@ def _bearer_auth_middleware(expected_token: str):
     return Middleware(_AuthGuard)
 
 
-def _local_health_frontend(args, argv, transport_kwargs):
-    """Preflight a mixed ordinary health command before preparing any resource."""
-    import os
-
+def _try_health_frontend(args, argv, transport_kwargs):
     actual_args = list(sys.argv[1:] if argv is None else argv)
     if (actual_args != ["--server", "health"] or args.transport != "stdio"
             or args.external_client is not None):
-        return None
+        return False
     try:
-        from genesis.caller_context import caller_context_from_env
-
-        if caller_context_from_env().profile:
-            return None
-        from genesis.mcp.shared_settings import load_health_read_settings
+        from genesis.mcp.shared_client import select_health_frontend
 
         root = Path(__file__).resolve().parents[1]
-        stdio = [sys.executable, str(root / "scripts/genesis_mcp_server.py"), *actual_args]
-        settings = load_health_read_settings(root, dict(os.environ), stdio)
-        if settings is None:
-            return None
-        from genesis.caller_credentials import forwarder_headers
-        from genesis.mcp.shared_http import require_qualified_stack
-        from genesis.mcp.shared_runner import require_source_checkout
-
-        require_qualified_stack()
-        require_source_checkout(root)
-
-        def headers():
-            return forwarder_headers(caller_context_from_env())
-
-        headers()  # Refusal still leaves ordinary startup/input untouched.
+        run = select_health_frontend(root, [sys.executable, str(root / "scripts/genesis_mcp_server.py"), *actual_args])
     except Exception as error:
         logger.warning("Local shared frontend preflight declined (%s)", type(error).__name__)
-        return None
-
-    def run():
-        from functools import partial
-
-        import anyio
-
-        from genesis.mcp.shared_client import serve_health_stdio
-        from genesis.mcp.shared_client._diagnostics import SafeDiagnostics
-
-        server = _prepare_health()
-        handlers = logging.getLogger().handlers[:]
-        diagnostics = SafeDiagnostics()
-        for handler in handlers:
-            handler.addFilter(diagnostics)
-        try:
-            served = anyio.run(partial(serve_health_stdio, settings, headers, server))
-        finally:
-            for handler in handlers:
-                handler.removeFilter(diagnostics)
-        if not served:
-            _run_mcp(server, transport_kwargs)
-
-    return run
+        return False
+    if run is None:
+        return False
+    server = _prepare_health()
+    if not run(server, _DEFAULT_DB, _DEFAULT_STATUS):
+        _run_mcp(server, transport_kwargs)
+    return True
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -981,8 +943,7 @@ def main(argv: list[str] | None = None) -> None:
     bootstrapper = _BOOTSTRAPPERS[args.server]
     options = {"external_profile": args.external_client} if args.external_client else {}
     try:
-        if local_frontend := _local_health_frontend(args, argv, transport_kwargs):
-            local_frontend()
+        if _try_health_frontend(args, argv, transport_kwargs):
             return
         bootstrapper(transport_kwargs, **options)
     except Exception:

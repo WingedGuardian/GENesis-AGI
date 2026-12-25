@@ -7,6 +7,7 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 import asyncio
 import json
 import os
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ import httpx
 import pytest
 
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
-from tests.test_mcp.test_shared_forwarder import receive, send
+from tests.test_mcp.test_shared_forwarder import receive, send, stop_child
 
 ROOT = Path(__file__).resolve().parents[2]
 MODERN = "2026-07-28"
@@ -24,28 +25,24 @@ LEGACY = "2025-06-18"
 
 
 def _health_frontend_environment(install, directory, injection, *, role, mixed):
-    home = directory / "home"
-    state = home / ".genesis"
-    (state / "config").mkdir(parents=True)
-    (state / "cc_context_enabled").touch()
-    (state / "status.json").write_text(json.dumps({"queue_depths": {"fixture": 9}}))
-    (state / "empty.env").write_text("")
-    credentials = state / "mcp_credentials"
-    credentials.mkdir(mode=0o700)
-    token = credentials / "forwarder"
-    token.write_text("f" * 43 + "\n")
-    token.chmod(0o600)
+    directory.mkdir()
     config = json.loads((Path(install.env["GENESIS_HOME"]) / "config/mcp_shared.json").read_text())
     config.update(stage="health-reads", adapter={"argv": [
         "{python}", "{root}/scripts/genesis_mcp_server.py", "--server", "{server}",
     ]})
-    (state / "config/mcp_shared.json").write_text(json.dumps(config))
+    (Path(install.env["GENESIS_HOME"]) / "config/mcp_shared.json").write_text(json.dumps(config))
     report = directory / "receipt.jsonl"
-    return dict(install.env, HOME=str(home), GENESIS_HOME=str(state), SECRETS_PATH=str(state / "empty.env"),
+    return dict(install.env,
                 PYTHONPATH=os.pathsep.join([str(injection), str(ROOT / "src"), str(ROOT)]),
                 GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted",
                 LOCAL_HEALTH_TEST_PORT=str(install.port), LOCAL_HEALTH_TEST_REPORT=str(report),
                 LOCAL_HEALTH_TEST_ROLE=role, LOCAL_HEALTH_TEST_MIXED="1" if mixed else "0")
+
+
+def _other_status(env, directory):
+    shutil.copytree(env["GENESIS_HOME"], directory)
+    (directory / "status.json").write_text(json.dumps({"queue_depths": {"fixture": 9}}))
+    env["GENESIS_HOME"] = str(directory)
 
 
 def _health_injection(tmp_path):
@@ -81,9 +78,7 @@ async def _health_backend(install, errors, env):
                     pass
                 await asyncio.sleep(.02)
     except BaseException:
-        if child.returncode is None:
-            child.terminate()
-            await child.wait()
+        await stop_child(child)
         raise
 
 
@@ -96,13 +91,31 @@ def _health_frame(era, request_id, method, **params):
             "params": {**params, "_meta": {**meta, **params.get("_meta", {})}}}
 
 
+async def _schemas(child, era):
+    schemas, cursor = [], None
+    for page in range(20):  # Seven tools per page. Saturation is an error below.
+        params = {} if cursor is None else {"cursor": cursor}
+        await send(child, _health_frame(era, "list-" + str(page), "tools/list", **params))
+        listed = await receive(child)
+        assert listed["id"] == "list-" + str(page)
+        schemas.extend(listed["result"]["tools"])
+        cursor = listed["result"].get("nextCursor")
+        if cursor is None:
+            break
+    assert cursor is None, "catalog cursor traversal saturated"
+    return schemas
+
+
 async def _finish_health_backend(backend, install):
     if backend is None:
         return
     if backend.returncode is None:
         backend.send_signal(signal.SIGTERM)
     # Uvicorn restores/re-raises the signal after graceful shutdown.
-    assert await asyncio.wait_for(backend.wait(), 30) == -signal.SIGTERM
+    try:
+        assert await asyncio.wait_for(backend.wait(), 30) == -signal.SIGTERM
+    finally:
+        await stop_child(backend)
     events = [json.loads(line) for line in install.events.read_text().splitlines()]
     assert events.count("resources-closed") == 1 and events[-1] == "resources-closed"
     assert events.index("lifespan-stopped") < events.index("resources-closed")
@@ -110,15 +123,16 @@ async def _finish_health_backend(backend, install):
 
 
 @pytest.mark.parametrize("service", ["health"])
-@pytest.mark.parametrize("era,init_stamp", [(LEGACY, False), (MODERN, False), (LEGACY, True)],
-                         ids=["legacy", "modern", "legacy-modern-meta"])
+@pytest.mark.parametrize("era,init_stamp,stall", [
+    (LEGACY, False, False), (MODERN, False, False), (LEGACY, True, False), (LEGACY, False, True),
+], ids=["legacy", "modern", "legacy-modern-meta", "legacy-stalled-notification"])
 async def test_ordinary_health_entry_composes_local_remote_catalog_and_progress(
-    tmp_path, service, era, init_stamp, shared_install,
+    tmp_path, service, era, init_stamp, stall, shared_install,
 ):
     injection = _health_injection(tmp_path)
     backend_env = _health_frontend_environment(shared_install, tmp_path / "backend", injection, role="backend", mixed=False)
-    # The independent shared source has a distinct seeded status value.
-    (Path(backend_env["GENESIS_HOME"]) / "status.json").write_text(json.dumps({"queue_depths": {"fixture": 7}}))
+    if stall:
+        backend_env["LOCAL_HEALTH_TEST_BACKEND"] = "stall-notification"
     backend = None
     catalogs = []
     with (tmp_path / "backend.stderr").open("w") as backend_errors:
@@ -147,22 +161,22 @@ async def test_ordinary_health_entry_composes_local_remote_catalog_and_progress(
                             (directory / "initialize.json").write_text(json.dumps({"request": initialize, "response": initialized}))
                             assert initialized["id"] == "init" and "result" in initialized
                             await send(child, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+                            if stall and mode == "mixed":
+                                report = Path(env["LOCAL_HEALTH_TEST_REPORT"])
+                                async with asyncio.timeout(10):
+                                    while '"method": "DELETE"' not in report.read_text():
+                                        await asyncio.sleep(.01)
+                                await send(child, _health_frame(era, "still-local", "tools/call", name="browser_fill",
+                                                                arguments={"selector": "#fixture", "value": "ok"}))
+                                assert not (await receive(child))["result"].get("isError")
                         # Modern mode's first request is a tool, with no handshake/discovery.
                         await send(child, _health_frame(era, 3, "tools/call", name="health_status", arguments={}))
                         called = await receive(child, timeout=120)
                         assert type(called["id"]) is int and called["id"] == 3
-                        assert json.loads(called["result"]["content"][0]["text"])["queues"] == {"fixture": 7 if mode == "mixed" else 9}
-                        schemas, cursor = [], None
-                        for page in range(20):  #92tools/page7; saturation is an error below.
-                            params = {} if cursor is None else {"cursor": cursor}
-                            await send(child, _health_frame(era, "list-" + str(page), "tools/list", **params))
-                            listed = await receive(child)
-                            assert listed["id"] == "list-" + str(page)
-                            schemas.extend(listed["result"]["tools"])
-                            cursor = listed["result"].get("nextCursor")
-                            if cursor is None:
-                                break
-                        assert cursor is None, "catalog cursor traversal saturated"
+                        snapshot = json.loads(called["result"]["content"][0]["text"])
+                        assert snapshot["queues"] == {"fixture": 7}
+                        assert snapshot["services"] == {"fixture": "backend" if mode == "mixed" else mode}
+                        schemas = await _schemas(child, era)
                         (directory / "catalog.json").write_text(json.dumps(schemas))
                         catalogs.append(schemas)
                         if era == MODERN:
@@ -182,28 +196,37 @@ async def test_ordinary_health_entry_composes_local_remote_catalog_and_progress(
                         assert progress["params"]["progressToken"] == "fixture-progress"
                         assert not filled["result"].get("isError")
                         if mode == "mixed" and era == LEGACY and not init_stamp:
+                            callbacks = {}
                             for name, arguments in (("health_status", {}),
                                                     ("browser_fill", {"selector": "#synthetic", "value": "callback"})):
                                 await send(child, _health_frame(era, f"callback-{name}", "tools/call", name=name,
                                                                arguments=arguments, _meta={"fixture.callback": True}))
                                 callback = await receive(child)
-                                assert callback["method"] == "roots/list"
+                                assert callback.get("method") == "roots/list", callback
+                                callbacks[name] = callback
+                            assert len({callback["id"] for callback in callbacks.values()}) == 2
+                            for name, callback in reversed(callbacks.items()):
+                                if stall and name == "browser_fill":
+                                    await send(child, {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                                       "params": {"requestId": "callback-browser_fill"}})
+                                    cancelled = await receive(child)
+                                    assert cancelled["method"] == "notifications/cancelled"
+                                    assert cancelled["params"]["requestId"] == callback["id"]
+                                    continue  # The remote callback must still receive its own result.
                                 roots = [{"uri": "file:///fixture", "name": name}]
                                 await send(child, {"jsonrpc": "2.0", "id": callback["id"], "result": {"roots": roots}})
                                 reply = await receive(child)
-                                assert reply["id"] == f"callback-{name}"
+                                assert reply.get("id") == f"callback-{name}", reply
                                 assert reply["result"]["structuredContent"]["fixture_roots"] == [name]
                         child.stdin.close()
                         assert await asyncio.wait_for(child.wait(), 30) == 0
                     finally:
-                        if child is not None and child.returncode is None:
-                            child.terminate()
-                            await child.wait()
+                        await stop_child(child)
                 receipts = [json.loads(line) for line in Path(env["LOCAL_HEALTH_TEST_REPORT"]).read_text().splitlines()]
                 source = next(r for r in receipts if r["event"] == "source")
                 assert source["argv"] == [str(ROOT / "scripts/genesis_mcp_server.py"), "--server", "health"]
                 bodies = [r for r in receipts if r["event"] == "body"]
-                local_ids = ["local-original"]
+                local_ids = ["still-local", "local-original"] if stall and mode == "mixed" else ["local-original"]
                 if mode == "mixed" and era == LEGACY and not init_stamp:
                     local_ids.append("callback-browser_fill")
                 assert [r["id"] for r in bodies if r["tool"] == "browser_fill"] == local_ids
@@ -217,8 +240,8 @@ async def test_ordinary_health_entry_composes_local_remote_catalog_and_progress(
                     assert wire[0]["method"] == "HEAD"
                     if era == LEGACY:
                         forwarded = [r for r in wire if (r["body"] or {}).get("method") == "initialize"]
-                        assert len(forwarded) == 1 and forwarded[0]["body"] == initialize
-                        assert forwarded[0]["protocol"] == LEGACY
+                        assert len(forwarded) == (2 if stall else 1)
+                        assert all(r["body"] == initialize and r["protocol"] == LEGACY for r in forwarded)
                 else:
                     assert not wire
                 assert [r["active"] for r in receipts if r["event"] == "browser-cleanup-returned"] == [0]
@@ -241,7 +264,6 @@ async def test_ordinary_health_entry_composes_local_remote_catalog_and_progress(
 async def test_ordinary_health_entry_settles_local_work_before_browser_close(tmp_path, service, ending, shared_install):
     injection = _health_injection(tmp_path)
     backend_env = _health_frontend_environment(shared_install, tmp_path / "backend", injection, role="backend", mixed=False)
-    (Path(backend_env["GENESIS_HOME"]) / "status.json").write_text(json.dumps({"queue_depths": {"fixture": 7}}))
     env = _health_frontend_environment(shared_install, tmp_path / "mixed", injection, role="mixed", mixed=True)
     backend = child = None
     with (tmp_path / "backend.stderr").open("w") as backend_errors, (tmp_path / "mixed/stderr.log").open("w") as errors:
@@ -277,6 +299,9 @@ async def test_ordinary_health_entry_settles_local_work_before_browser_close(tmp
                 await send(child, _health_frame(MODERN, "after-cancel", "tools/list"))
                 listed = await receive(child)
                 assert listed["id"] == "after-cancel" and listed["result"]["tools"]
+                async with asyncio.timeout(5):
+                    while '"event": "handler-finished"' not in Path(env["LOCAL_HEALTH_TEST_REPORT"]).read_text():
+                        await asyncio.sleep(.01)
             child.stdin.close()
             assert await asyncio.wait_for(child.wait(), 30) == 0
             receipts = [json.loads(line) for line in Path(env["LOCAL_HEALTH_TEST_REPORT"]).read_text().splitlines()]
@@ -288,14 +313,15 @@ async def test_ordinary_health_entry_settles_local_work_before_browser_close(tmp
             assert receipts[cleaned]["active"] == receipts[returned]["active"] == 0
             assert len([row for row in receipts if row["event"] == "browser-cleanup-returned"]) == 1
         finally:
-            if child is not None and child.returncode is None:
-                child.terminate()
-                await child.wait()
+            await stop_child(child)
             await _finish_health_backend(backend, shared_install)
 
 
 @pytest.mark.parametrize("service", ["health"])
-@pytest.mark.parametrize("backend_mode,era", [("older", LEGACY), ("other-catalog", MODERN), ("slow-probe", MODERN)])
+@pytest.mark.parametrize("era,backend_mode", [
+    (era, mode) for era in (LEGACY, MODERN)
+    for mode in ("older", "other-catalog", "slow-probe", "other-status", "other-db", "other-home")
+] + [(LEGACY, mode) for mode in ("init-401", "init-409", "init-404", "init-stall", "full")])
 async def test_fresh_health_client_keeps_ordinary_startup_on_incompatible_backend(
     tmp_path, service, backend_mode, era, shared_install,
 ):
@@ -304,34 +330,73 @@ async def test_fresh_health_client_keeps_ordinary_startup_on_incompatible_backen
     backend_env["LOCAL_HEALTH_TEST_BACKEND"] = backend_mode
     directory = tmp_path / "client"
     env = _health_frontend_environment(shared_install, directory, injection, role="mixed", mixed=True)
+    rejected_init = backend_mode.startswith("init-") or backend_mode == "full"
+    if backend_mode == "full":
+        config = Path(env["GENESIS_HOME"]) / "config/mcp_shared.json"
+        data = json.loads(config.read_text())
+        data["servers"]["health"]["session_idle_timeout_s"] = 300
+        config.write_text(json.dumps(data))
+    if backend_mode == "other-status":
+        _other_status(backend_env, tmp_path / "other-state")
+    if backend_mode == "other-home":
+        backend_env["HOME"] = str(tmp_path / "other-home")
+    if backend_mode == "other-db":
+        other = tmp_path / "other.db"
+        shutil.copyfile(backend_env.pop("GENESIS_DB_PATH"), other)
+        secrets = tmp_path / "backend.env"
+        secrets.write_text(f"GENESIS_DB_PATH={other}\n")
+        backend_env["SECRETS_PATH"] = str(secrets)
     with (tmp_path / "backend.stderr").open("w") as backend_errors, (directory / "stderr.log").open("w") as errors:
         backend = await _health_backend(shared_install, backend_errors, backend_env)
         child = None
         try:
+            initialize = {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {
+                "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"},
+            }}
+            if backend_mode == "full":
+                headers = {"Authorization": "Bearer " + "f" * 43, "MCP-Protocol-Version": LEGACY,
+                           "Accept": "application/json, text/event-stream",
+                           "X-Genesis-Caller": json.dumps({"dispatched": True, "supervised": False,
+                                                            "origin": "external_untrusted"})}
+                async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
+                    for expected in (200, 200, 503):
+                        response = await client.post(f"http://127.0.0.1:{shared_install.port}/mcp", json=initialize)
+                        assert response.status_code == expected
             child = await asyncio.create_subprocess_exec(
                 sys.executable, str(ROOT / "scripts/genesis_mcp_server.py"), "--server", "health",
                 cwd="/", env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=errors,
             )
             if era == LEGACY:
-                await send(child, {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {
-                    "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"},
-                }})
-                assert "result" in await receive(child, timeout=120)
+                await send(child, initialize)
+                if backend_mode == "init-stall":
+                    report = Path(env["LOCAL_HEALTH_TEST_REPORT"])
+                    async with asyncio.timeout(120):
+                        while not report.exists() or '"method": "POST"' not in report.read_text():
+                            await asyncio.sleep(.01)
+                    assert "result" in await receive(child, timeout=9)
+                else:
+                    assert "result" in await receive(child, timeout=120)
                 await send(child, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            if rejected_init:
+                schemas = await _schemas(child, era)
+                frozen = json.loads((Path(__file__).with_name("fixtures") / "mcp_catalogs.json").read_text())["health"]
+                assert {tool["name"] for tool in schemas} == {tool["name"] for tool in frozen}
+                await send(child, _health_frame(era, 2, "tools/call", name="browser_fill",
+                                                arguments={"selector": "fixture", "value": "ok"}))
+                assert not (await receive(child))["result"].get("isError")
             await send(child, _health_frame(era, 3, "tools/call", name="health_status", arguments={}))
             reply = await receive(child, timeout=120)
-            assert reply["id"] == 3 and json.loads(reply["result"]["content"][0]["text"])["queues"] == {"fixture": 9}
+            assert reply["id"] == 3 and json.loads(reply["result"]["content"][0]["text"])["queues"] == {"fixture": 7}
             child.stdin.close()
             assert await asyncio.wait_for(child.wait(), 30) == 0
             client_rows = [json.loads(line) for line in Path(env["LOCAL_HEALTH_TEST_REPORT"]).read_text().splitlines()]
-            assert [row["method"] for row in client_rows if row["event"] == "http-request"] == ["HEAD"]
-            assert [row["id"] for row in client_rows if row["event"] == "body"] == [3]
+            wire = [row["method"] for row in client_rows if row["event"] == "http-request"]
+            assert wire == (["HEAD", "POST"] if rejected_init else ["HEAD"])
+            assert [row["id"] for row in client_rows if row["event"] == "body"] == ([2, 3] if rejected_init else [3])
             backend_rows = Path(backend_env["LOCAL_HEALTH_TEST_REPORT"]).read_text().splitlines()
             assert all(json.loads(line)["event"] != "body" for line in backend_rows)
         finally:
-            if child is not None and child.returncode is None:
-                child.terminate()
-                await child.wait()
+            await stop_child(child)
             await _finish_health_backend(backend, shared_install)
 
 
@@ -348,11 +413,13 @@ async def test_ordinary_health_refuses_incompatible_backends_after_idle_restart(
     child = None
     with (tmp_path / "client/stderr.log").open("w") as errors:
         try:
-            for sequence, mode in enumerate(("current", "older", "other-catalog", "current")):
+            for sequence, mode in enumerate(("current", "older", "other-catalog", "other-status", "current")):
                 directory = tmp_path / f"backend-{sequence}"
                 install = SimpleNamespace(**(vars(shared_install) | {"events": directory / "events.jsonl"}))
                 backend_env = _health_frontend_environment(install, directory, injection, role="backend", mixed=False)
                 backend_env["LOCAL_HEALTH_TEST_BACKEND"] = mode
+                if mode == "other-status":
+                    _other_status(backend_env, directory / "other-state")
                 with (directory / "stderr.log").open("w") as backend_errors:
                     backend = await _health_backend(install, backend_errors, backend_env)
                     try:
@@ -377,11 +444,13 @@ async def test_ordinary_health_refuses_incompatible_backends_after_idle_restart(
                         else:
                             assert "error" in reply or reply["result"].get("isError")
                             assert effects == []
+                            await send(child, _health_frame(era, "local", "tools/call", name="browser_fill",
+                                                            arguments={"selector": "fixture", "value": "ok"}))
+                            local = await receive(child)
+                            assert local["id"] == "local" and not local["result"].get("isError")
                     finally:
                         await _finish_health_backend(backend, install)
             child.stdin.close()
             assert await asyncio.wait_for(child.wait(), 30) == 0
         finally:
-            if child is not None and child.returncode is None:
-                child.terminate()
-                await child.wait()
+            await stop_child(child)

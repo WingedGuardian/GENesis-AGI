@@ -73,6 +73,9 @@ def install():
     from genesis.db.connection import SerializedConnection
     from genesis.mcp import shared_settings
     from genesis.mcp.health import browser, mcp, status
+    from genesis.observability import service_status
+
+    service_status.collect_service_status = lambda: {"fixture": role}
 
     backend_mode = os.environ.get("LOCAL_HEALTH_TEST_BACKEND")
     if backend_mode == "older":
@@ -85,17 +88,30 @@ def install():
 
         fixture_changed_catalog.__module__ = status.__name__
         mcp.tool(fixture_changed_catalog)
-    if backend_mode == "slow-probe":
+    if backend_mode in {"slow-probe", "stall-notification"} or (backend_mode or "").startswith("init-"):
+        from starlette.responses import Response
+
         from genesis.mcp.shared_http._admission import HealthReadRoute
 
         call_route = HealthReadRoute.__call__
+        stall = backend_mode == "stall-notification"
 
-        async def slow_probe(route, scope, receive, send):
-            if scope["method"] == "HEAD":
+        async def control_admission(route, scope, receive, send):
+            nonlocal stall
+            if stall and dict(scope["headers"]).get(b"mcp-method") == b"notifications/initialized":
+                stall = False
+                await anyio.sleep(12)
+                return await Response(status_code=409)(scope, receive, send)
+            if backend_mode == "slow-probe" and scope["method"] == "HEAD":
                 await anyio.sleep(3)
+            if backend_mode.startswith("init-") and dict(scope["headers"]).get(b"mcp-method") == b"initialize":
+                if backend_mode == "init-stall":
+                    await anyio.sleep(12)
+                else:
+                    return await Response(status_code=int(backend_mode[5:]))(scope, receive, send)
             await call_route(route, scope, receive, send)
 
-        HealthReadRoute.__call__ = slow_probe
+        HealthReadRoute.__call__ = control_admission
 
     original_program = shared_settings._rollout_program
 

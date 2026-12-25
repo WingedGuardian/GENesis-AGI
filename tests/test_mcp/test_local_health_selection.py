@@ -109,3 +109,62 @@ def test_rollout_program_namespace_is_released_after_local_selection(checkout):
     before = set(sys.modules)
     assert select(root, env, stdio) is not None
     assert not {name for name in set(sys.modules) - before if name.startswith("_genesis_shared_rollout_")}
+
+
+@pytest.mark.parametrize("invalid", ["missing-db", "relative-db", "linked-db", "linked-status", "linked-home"])
+def test_noncanonical_health_sources_do_not_qualify(invalid, tmp_path, monkeypatch):
+    from genesis.mcp.shared_paths import SharedPathError, health_read_headers
+
+    db, status = tmp_path / "db", tmp_path / "status"
+    db.touch()
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    if invalid == "missing-db":
+        db.unlink()
+    elif invalid == "relative-db":
+        monkeypatch.chdir(tmp_path)
+        db = db.name
+    elif invalid == "linked-db":
+        db = alias / db.name
+    elif invalid == "linked-status":
+        status = alias / status.name
+    else:
+        monkeypatch.setenv("HOME", str(alias))
+    with pytest.raises(SharedPathError):
+        health_read_headers("fixture", db, status)
+
+
+def test_stalled_unit_query_keeps_ordinary_startup(checkout, monkeypatch):
+    import subprocess
+
+    root, env, stdio = configured(checkout)
+    deadlines = []
+
+    def stall(argv, **kwargs):
+        deadlines.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(argv, 2)
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    assert select(root, env, stdio, ready=None) is None
+    assert deadlines == [2]
+
+
+async def test_service_status_collection_does_not_block_health_loop(tmp_path, monkeypatch):
+    import threading
+
+    from genesis.mcp.standalone_health import StandaloneHealthDataService
+    from genesis.observability import service_status
+
+    path = tmp_path / "status.json"
+    path.write_text("{}")
+    loop_thread = threading.get_ident()
+    workers = []
+
+    def collect():
+        workers.append(threading.get_ident())
+        return {"fixture": "active"}
+
+    monkeypatch.setattr(service_status, "collect_service_status", collect)
+    result = await StandaloneHealthDataService(status_path=path).snapshot()
+    assert result["services"] == {"fixture": "active"}
+    assert len(workers) == 1 and workers[0] != loop_thread
