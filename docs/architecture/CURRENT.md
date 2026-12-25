@@ -6403,6 +6403,8 @@ logger or unrelated exceptions with copied text and no provenance.
   projects locally and attempts the private Git backup before off-site
   transfer. Publication checks each referenced final object, warns about
   conflicting versions and excludes stale named settings from the new date.
+  The selected COMPLETE record carries those omissions across fresh restores.
+  Restore reports them without changing an otherwise successful result.
   See [verified publication](../reference/transcript-restore.md#enable-verified-publication).
   Persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),

@@ -230,12 +230,17 @@ The directory must be owned by the backup account and use mode 0700.
 Transient writer files, including decrypted work, stay in a private
 subdirectory there. Allow room on that filesystem for transfer and
 verification scratch. The default `flat` setting remains available for
-rollback. Both modes refuse to reuse an existing snapshot date.
+rollback. Both modes refuse to reuse an existing snapshot date. During
+flat rollback, failure to initialize storage, create a payload directory
+or allocate the receipt leaves the off-site attempt partial. The private
+Git push can still succeed.
 
 Check the host label before the first backup. Flat publication now requires
 the same label that explicit dated restore accepts. Use ASCII letters, digits,
 periods, underscores or hyphens, excluding `.` and `..`. Verified mode also
-requires a leading letter or digit. Each label names a separate snapshot
+requires a leading letter or digit. An invalid label in either mode logs a
+warning and sets `tier2_status` to `not_configured`. Local collection and
+the private Git attempt still run. Each label names a separate snapshot
 history. To switch hosts on a pinned restore, set the original host label
 and use `--refresh-snapshot` with the requested date.
 
@@ -284,7 +289,10 @@ last-good copy retains its existing explicit gap reporting.
 When a named optional credential or settings source is missing or no longer
 a regular file, the verified writer omits its retained ciphertext from the
 new date. Check the backup log for the affected names and
-`omitted_named_credentials` in `backup_status.json` for the count. A date
+`omitted_named_credentials` in `backup_status.json` for the count. Each
+`omitted creds/<name>.gpg` entry in the selected date's `COMPLETE` record
+also produces an informational warning during off-site restore. These
+warnings alone leave a successful exit unchanged. A date
 can complete with these omissions. Earlier dates and the private Git copy
 remain available. An inspection error, such as permission denied, or a
 failure to encrypt a present file still blocks publication. Retained core
@@ -293,6 +301,48 @@ files must pass the same authentication check used by restore.
 Qualify both scheduled and pre-update backup work before enabling verified mode
 on a live install. Confirm the first verified date with a fresh restore, and
 check that an earlier date remains recoverable.
+
+### Resume verified backups after a flat refresh
+
+The flat writer can refresh a transcript after seed preparation or during
+rollback. If a file in the clone differs from the same flat name in the
+verified directory, publication stops even when the decoded contents might
+match. This protects the earlier copy. A restore preference resolves a
+different case, where a flat file and a v2 file share a destination.
+
+Keep the prior directory and every frozen seed input intact. Check that the
+earlier flat versions can be recovered from their original dates or verified
+seed exports. Check the replacement versions against the rollback date.
+If any version lacks verified coverage, preserve its private copy and
+reconcile it before switching. Work with backup, seed and update jobs idle.
+
+In Bash, set `GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the previous private
+working directory. Use a fresh location outside all backup sources and the
+off-site root. This example copies the hidden index and every retained
+capture, then replaces flat files only in the new directory.
+
+```bash
+set -eu
+prior=${GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR:?}
+clone="$HOME/backups/genesis-backups/transcripts"
+next=$(mktemp -d "$HOME/verified-reentry.XXXXXXXX")
+cp -a --reflink=auto -- "$prior/." "$next/"
+for src in "$clone"/*.jsonl.gpg "$clone"/.*.jsonl.gpg; do
+    [ -e "$src" ] || continue
+    [ -f "$src" ] && [ ! -L "$src" ] || exit 1
+    staged=$(mktemp -p "$next" .replacement.XXXXXXXX)
+    cp -pT -- "$src" "$staged"
+    cmp -- "$src" "$staged"
+    mv -T -- "$staged" "$next/${src##*/}"
+done
+printf 'New working copy: %s\n' "$next"
+```
+
+Point a single verified run at the printed directory using the same host,
+generation and passphrase. The writer authenticates changed files before
+publication. Check the new date and rehearse recovery of it and the older
+dates before making the new path persistent. On failure, keep both
+directories and the earlier dates for investigation.
 
 ## Historical snapshot retention
 

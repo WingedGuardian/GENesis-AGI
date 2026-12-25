@@ -2181,19 +2181,16 @@ if [ "$_T2_POOL_MODE" = verified ]; then _backup_publish_tier1; fi
 # _T2_STATUS value strings (ok/partial/not_configured/no_smbclient) are unchanged
 # — they're read by the dashboard + health alerts.
 _T2_STATUS="skipped"
-_T2_INIT_OK=true
-if [ "$_T2_POOL_MODE" = verified ]; then
-    backend_init || _T2_INIT_OK=false
-else
-    backend_init
-fi
-_T2_BACKEND="$(backend_name)"
-if [ "$_T2_INIT_OK" != true ]; then
-    log "WARNING: could not initialize verified snapshot backend"
-    _T2_STATUS="partial"
-elif [ "$_T2_BACKEND" = "none" ]; then
+_T2_BACKEND="$(_backend_resolve)"
+if [ "$_T2_BACKEND" = "none" ]; then
     log "Tier 2 backup target not configured — large files are local-only"
     _T2_STATUS="not_configured"
+elif ! _backup_host_configured; then
+    log "WARNING: invalid backup host label for this transcript mode, skipping off-site publication"
+    _T2_STATUS="not_configured"
+elif ! backend_init; then
+    log "WARNING: could not initialize snapshot backend"
+    _T2_STATUS="partial"
 elif ! backend_available; then
     if [ "$_T2_BACKEND" = "smb" ]; then
         log "WARNING: smbclient not installed — Tier 2 backup skipped"
@@ -2488,9 +2485,12 @@ else
     if [ "$_T2_OK" = true ]; then
         if [ "$_T2_POOL_MODE" = verified ]; then
             _T2_MARKER="$_T2_VERIFY_DIR/complete-marker"
-        else
-            _T2_MARKER=$(mktemp)
+        elif ! _T2_MARKER=$(mktemp); then
+            log "WARNING: could not allocate temporary COMPLETE receipt"
+            _T2_OK=false
         fi
+    fi
+    if [ "$_T2_OK" = true ]; then
         # The marker lists the extra archives this snapshot holds. restore.sh reads it
         # back to know what to expect, because a failed off-site LISTING looks the same
         # as an empty one, while a failed download of this file is detectable.
@@ -2531,11 +2531,7 @@ else
         fi
     fi
 fi
-if [ "$_T2_POOL_MODE" = verified ]; then
-    backend_cleanup || log "WARNING: could not remove temporary backend credentials"
-else
-    backend_cleanup
-fi
+backend_cleanup || log "WARNING: could not remove temporary backend credentials"
 
 if [ "$_T2_POOL_MODE" != verified ]; then _backup_publish_tier1; fi
 

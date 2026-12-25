@@ -145,7 +145,10 @@ backend_init() {
 }
 
 backend_cleanup() {
-    [ -n "$_BACKEND_CREDS" ] && rm -f "$_BACKEND_CREDS"
+    # Preserve the path for an EXIT retry when the caller handles a failure.
+    if [ -n "$_BACKEND_CREDS" ]; then
+        rm -f -- "$_BACKEND_CREDS" || return 1
+    fi
     _BACKEND_CREDS=""
 }
 

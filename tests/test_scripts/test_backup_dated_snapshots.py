@@ -366,11 +366,155 @@ def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backu
     assert result.returncode == 0 and (current / "COMPLETE").is_file(), result.stdout + result.stderr
     assert status["tier1_pushed"] and status["tier2_status"] == "ok"
     assert not (current / relative).exists()
+    assert f"omitted {relative}" in (current / "COMPLETE").read_text().splitlines()
     assert status["omitted_named_credentials"] == 1 and "omitting" in result.stdout
     assert old.read_bytes() == (home / "backups/genesis-backups" / relative).read_bytes() == original
     assert "--transcript-preference" in result.stderr
     assert (captures / "session.jsonl.gpg").is_file()
     assert len(list(captures.glob("*.tar.gpg"))) == 1
+
+    # Rollback refreshes only the clone's flat capture. A retry must preserve
+    # the conflicting working copy until the operator reconciles a new one.
+    flat = captures / "session.jsonl.gpg"
+    prior = flat.read_bytes()
+    rollback = _run_local(backup_env, offsite, env | {"GENESIS_BACKUP_TRANSCRIPT_POOL": "flat"})
+    rollback_status = json.loads((home / ".genesis/backup_status.json").read_text())
+    assert rollback.returncode == 0 and rollback_status["tier2_status"] == "ok"
+    refreshed = home / "backups/genesis-backups/transcripts" / flat.name
+    rollback_copy = host / rollback_status["snapshot_id"] / "transcripts" / flat.name
+    assert refreshed.read_bytes() == rollback_copy.read_bytes() != prior
+    dates = set(host.glob("*/COMPLETE"))
+    blocked = _run_local(backup_env, offsite, env)
+    assert "retained flat capture differs" in blocked.stdout and flat.read_bytes() == prior
+    assert set(host.glob("*/COMPLETE")) == dates
+    before = {p.name: p.read_bytes() for p in captures.iterdir()}
+    reconciled = shutil.copytree(captures, home / "reconciled")
+    shutil.copy2(refreshed, reconciled / flat.name)
+    resumed = _run_local(
+        backup_env, offsite, env | {"GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(reconciled)}
+    )
+    assert resumed.returncode == 0 and "--transcript-preference" not in resumed.stderr
+    assert json.loads((home / ".genesis/backup_status.json").read_text())["tier2_status"] == "ok"
+    assert dates < set(host.glob("*/COMPLETE"))
+    assert before == {p.name: p.read_bytes() for p in captures.iterdir()}
+    assert flat.read_bytes() == (old_marker.parent / "transcripts" / flat.name).read_bytes()
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_guarded_verified_writer_flat_rollback_keeps_local_tiers(backup_env, tmp_path, alias):
+    home = backup_env["home"]
+    captures = home / "retained"
+    captures.mkdir(mode=0o700)
+    offsite = tmp_path / "drive"
+    if alias:
+        offsite.symlink_to(captures)
+    else:
+        offsite.mkdir()
+        _make_stub(
+            backup_env["bind"] / "realpath",
+            '#!/bin/bash\nif [[ "$1" != -msz && "${@: -1}" == "$GENESIS_BACKUP_LOCAL_PATH" ]]; then\n'
+            '  exit 124\nfi\nexec /usr/bin/realpath "$@"\n',
+        )
+    result = _run_local(
+        backup_env, offsite,
+        {
+            "GENESIS_HOME": str(home / ".genesis"),
+            "GENESIS_BACKUP_TRANSCRIPT_POOL": "flat",
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(captures),
+        },
+    )
+    status = json.loads((home / ".genesis/backup_status.json").read_text())
+    assert result.returncode == 0 and status["success"] and status["tier1_pushed"]
+    assert status["tier2_status"] == "partial" and not list(offsite.iterdir())
+
+
+def test_guarded_verified_writer_retries_smb_cleanup_after_git(backup_env, tmp_path):
+    home = backup_env["home"]
+    _make_stub(
+        backup_env["bind"] / "mktemp",
+        '#!/bin/bash\nif [ "$#" = 0 ]; then exec /usr/bin/mktemp "$HOME/smb.XXXXXXXX"; fi\n'
+        'exec /usr/bin/mktemp "$@"\n',
+    )
+    _make_stub(
+        backup_env["bind"] / "rm",
+        '#!/bin/bash\nif [[ "${@: -1}" == "$HOME"/smb.* ]] && grep -q "^username=" "${@: -1}"; then\n'
+        '  echo "${@: -1}" >> "$HOME/attempts"\n'
+        '  if [ ! -e "$HOME/injected" ]; then touch "$HOME/injected"; exit 1; fi\n'
+        'fi\nexec /usr/bin/rm "$@"\n',
+    )
+    result = _run_local(
+        backup_env, tmp_path,
+        {"GENESIS_HOME": str(home / ".genesis"), "GENESIS_BACKUP_TRANSCRIPT_POOL": "flat",
+         "GENESIS_BACKUP_TIER2_BACKEND": "smb", "GENESIS_BACKUP_NAS": "//nas/share"},
+    )
+    attempts = (home / "attempts").read_text().splitlines()
+    assert len(attempts) == 2 and attempts[0] == attempts[1] and not Path(attempts[0]).exists()
+    assert "WARNING: could not remove temporary backend credentials" in result.stdout
+    assert result.returncode == 0 and _status(backup_env)["tier1_pushed"]
+    _git("cat-file", "-e", "HEAD:memory/note.md.gpg", cwd=tmp_path / "remote.git")
+
+
+@pytest.mark.parametrize("failure", ["init", "mkdir", "receipt"])
+def test_guarded_verified_writer_flat_failure_still_pushes(backup_env, tmp_path, failure):
+    home = backup_env["home"]
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    env = {"GENESIS_HOME": str(home / ".genesis"), "GENESIS_BACKUP_TRANSCRIPT_POOL": "flat"}
+    if failure == "init":
+        env.update(GENESIS_BACKUP_TIER2_BACKEND="smb", GENESIS_BACKUP_NAS="//nas/share")
+    if failure == "mkdir":
+        _make_stub(
+            backup_env["bind"] / "mkdir",
+            '#!/bin/bash\nif [[ "${@: -1}" == "$GENESIS_BACKUP_LOCAL_PATH"/Genesis/*/*/data ]]; then\n'
+            '  touch "$HOME/injected"\n  exit 124\nfi\nexec /usr/bin/mkdir "$@"\n',
+        )
+    else:
+        # SMB credentials and the flat receipt are the two argument-free allocations.
+        _make_stub(
+            backup_env["bind"] / "mktemp",
+            '#!/bin/bash\nif [ "$#" = 0 ] && [ ! -e "$HOME/injected" ]; then\n'
+            '  touch "$HOME/injected"\n  exit 1\nfi\nexec /usr/bin/mktemp "$@"\n',
+        )
+    result = _run_local(backup_env, offsite, env)
+    assert (home / "injected").exists()
+    assert result.returncode == 0, result.stdout + result.stderr
+    status = json.loads((home / ".genesis/backup_status.json").read_text())
+    assert status["success"] and status["tier1_pushed"] and not status["offsite_confirmed"]
+    assert status["tier2_status"] == "partial" and not list(offsite.rglob("COMPLETE"))
+    _git("cat-file", "-e", "HEAD:memory/note.md.gpg", cwd=tmp_path / "remote.git")
+    if failure == "init":
+        assert not backup_env["smb_log"].exists()
+    else:
+        assert len(list(offsite.glob("Genesis/*/*"))) == 1
+
+
+@pytest.mark.parametrize(("mode", "label"), [("flat", ".."), ("verified", "_historical")])
+def test_guarded_verified_writer_invalid_host_is_not_configured(backup_env, tmp_path, mode, label):
+    home = backup_env["home"]
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    project = home / ".claude/projects" / str(backup_env["gd"]).replace("/", "-")
+    (project / "local.jsonl").write_text('{"type":"user"}\n')
+    captures = home / "verified-captures"
+    result = _run_local(
+        backup_env,
+        offsite,
+        {
+            "GENESIS_HOME": str(home / ".genesis"),
+            "GENESIS_BACKUP_NAS_HOST": label,
+            "GENESIS_BACKUP_TRANSCRIPT_POOL": mode,
+            "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(captures) if mode == "verified" else "",
+        },
+    )
+    status = json.loads((home / ".genesis/backup_status.json").read_text())
+    assert result.returncode == 0 and status["success"] and status["tier1_pushed"]
+    assert status["tier2_status"] == "not_configured" and not status["offsite_confirmed"]
+    assert "WARNING: invalid backup host label" in result.stdout
+    assert not status["snapshot_id"] and not list(offsite.iterdir())
+    if mode == "verified":
+        assert len(list(captures.glob("*.tar.gpg"))) == 1
+    else:
+        assert (home / "backups/genesis-backups/transcripts/local.jsonl.gpg").is_file()
 
 
 def test_guarded_verified_writer_uses_commissioned_pool(backup_env, tmp_path):

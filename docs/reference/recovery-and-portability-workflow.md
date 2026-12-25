@@ -10,7 +10,10 @@ Keep each seed input directory frozen until all its batches are verified.
 Keep the separate writable directory through outages so expired transcripts
 can reach the next verified date. Check for [warnings and omitted optional
 files](transcript-restore.md#enable-verified-publication) and rehearse each
-required transcript choice before cutover.
+required transcript choice before cutover. If flat rollback refreshed a
+retained file, [prepare a separate working copy](transcript-restore.md#resume-verified-backups-after-a-flat-refresh)
+before re-entering verified mode. The selected date reports optional
+omissions during restore without failing an otherwise successful recovery.
 
 ## Before Changing Runtime Code
 

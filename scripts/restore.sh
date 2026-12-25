@@ -773,6 +773,10 @@ PYBOUNDARY
                 *) warn "off-site: snapshot does not hold extra directory $fname (backup skipped it that run)" ;;
             esac
         done < <(awk '$1 == "skipped" {$1=""; sub(/^ /, ""); print}' "$marker" | tr -cd '[:print:]\n')
+        # These sources were deliberately omitted. warn() would fail a successful restore.
+        while IFS= read -r fname; do
+            log "WARNING: selected date omitted optional file $fname (missing or nonregular at backup)"
+        done < <(LC_ALL=C awk '/^omitted creds\/[A-Za-z0-9._-]+\.gpg$/ {print $2}' "$marker")
         # The run that wrote this snapshot did not back up the card vault (§8 says so).
         if grep -q '^payment_vault' "$marker"; then
             _PV_GAP="$(awk '$1 == "payment_vault" {print $2; exit}' "$marker" | tr -cd 'a-z')"

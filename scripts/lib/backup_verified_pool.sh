@@ -2,26 +2,37 @@
 # shellcheck disable=SC2154
 # The backup driver owns the DR lock and cleanup of _T2_VERIFY_DIR.
 
-_backup_pool_admit() {
+_backup_host_configured() {
     _T2_HOST_DIR="Genesis/${GENESIS_BACKUP_NAS_HOST:-$(hostname)}"
+    if [ "$_T2_POOL_MODE" = verified ]; then
+        _pool_host_safe "$_T2_HOST_DIR"
+    else
+        [[ "$_T2_HOST_DIR" =~ ^Genesis/[A-Za-z0-9._-]+$ &&
+            "$_T2_HOST_DIR" != Genesis/. && "$_T2_HOST_DIR" != Genesis/.. ]]
+    fi
+}
+
+_backup_pool_admit() {
     _T2_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
     _T2_DIR="$_T2_HOST_DIR/$_T2_STAMP"
     case "$_T2_POOL_MODE" in
         flat)
-            [[ "$_T2_HOST_DIR" =~ ^Genesis/[A-Za-z0-9._-]+$ &&
-                "$_T2_HOST_DIR" != Genesis/. && "$_T2_HOST_DIR" != Genesis/.. ]] &&
-                backend_mkdir "$_T2_HOST_DIR" &&
-                _backup_reserve_date
+            if [ -n "$_T2_CAPTURE_DIR" ] && [ "$(backend_name)" = local ]; then
+                local resolved
+                IFS= read -r -d '' resolved < <(_t_ctl realpath -e -z -- "$_BACKEND_LOCAL_ROOT") || return 1
+                _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$resolved" || return 1
+            fi
+            backend_mkdir "$_T2_HOST_DIR" && _backup_reserve_date
             return
             ;;
         verified) ;;
         *) log "WARNING: invalid transcript pool mode"; return 1 ;;
     esac
-    if ! _pool_host_safe "$_T2_HOST_DIR" || ! $_SQL_FRESH || ! $_SQL_RESTORABLE ||
+    if ! $_SQL_FRESH || ! $_SQL_RESTORABLE ||
         [ ! -f data/genesis.sql.gpg ] || [ "$_SQLITE_BACKUP_VERIFIED" != true ] ||
         [ -z "${_BACKUP_PASSPHRASE:-}" ] || [ -n "$_QDRANT_FAILED" ] ||
         [ "$_T2_SOURCE_INCOMPLETE" = true ]; then
-        log "WARNING: verified snapshot requires a valid host, backup passphrase and fresh database backups"
+        log "WARNING: verified snapshot requires complete sources, a backup passphrase and fresh database backups"
         return 1
     fi
     [ -n "${_T2_VERIFY_DIR:-}" ] || return 1
@@ -74,14 +85,12 @@ _backup_capture_disjoint() {
 _backup_capture_location() {
     local input="$1" relative protected home_real
     [[ "$input" = /* ]] || return 1
-    local local_root="" lexical mount_path=""
-    if [ "$(_backend_resolve)" = local ]; then local_root="${GENESIS_BACKUP_LOCAL_PATH:-}"; fi
-    if [ "$_T2_POOL_MODE" = verified ] && [ -n "$local_root" ]; then
+    local lexical mount_path=""
+    if [ "$(_backend_resolve)" = local ] && [ -n "${GENESIS_BACKUP_LOCAL_PATH:-}" ]; then
         # -ms is lexical only. Reject a direct overlap before probing either path.
-        IFS= read -r -d '' mount_path < <(realpath -msz -- "$local_root") || return 1
+        IFS= read -r -d '' mount_path < <(realpath -msz -- "$GENESIS_BACKUP_LOCAL_PATH") || return 1
         IFS= read -r -d '' lexical < <(realpath -msz -- "$input") || return 1
         _backup_capture_disjoint "$lexical" "$mount_path" || return 1
-        local_root=""
     fi
     [ ! -L "$input" ] || return 1
     IFS= read -r -d '' _T2_CAPTURE_DIR < <(realpath -m -z -- "$input") || return 1
@@ -90,7 +99,7 @@ _backup_capture_location() {
     [ -z "$mount_path" ] || _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$mount_path" || return 1
     # Check before running recursive Tier 1 producers, even during rollback.
     for protected in "$BACKUP_DIR" "$GENESIS_DIR" "$HOME/.claude" "$HOME/.genesis" \
-        "$_GENESIS_HOME" "$HOME/.ssh" "$GENESIS_BIG_TMP" "$local_root"; do
+        "$_GENESIS_HOME" "$HOME/.ssh" "$GENESIS_BIG_TMP"; do
         [ -n "$protected" ] || continue
         IFS= read -r -d '' relative < <(_t_ctl realpath -m -z -- "$protected") || return 1
         _backup_capture_disjoint "$_T2_CAPTURE_DIR" "$relative" || return 1
@@ -280,10 +289,8 @@ _backup_tier1_stage() {
 }
 
 _backup_tier2_mkdir() {
-    if [ "$_T2_POOL_MODE" = flat ]; then
-        backend_mkdir "$@"
-    elif ! backend_mkdir "$@"; then
-        log "WARNING: could not create verified snapshot payload directory"
+    if ! backend_mkdir "$@"; then
+        log "WARNING: could not create snapshot payload directory"
         _T2_OK=false
     fi
 }
@@ -293,6 +300,9 @@ _backup_complete_receipt() {
     printf 'genesis-snapshot 1\n' || return 1
     if [ "$_T2_POOL_MODE" = verified ]; then
         printf 'transcript-pool 1\ntranscript-pool-format 2\ntranscript-pool-generation %s\n' "$_T2_GENERATION" || return 1
+        for name in "${_T2_OMITTED_CREDS[@]}"; do
+            printf 'omitted creds/%s\n' "$name" || return 1
+        done
     fi
     for name in "${_EXTRA_UPLOADED[@]}"; do printf 'extra %s\n' "$name" || return 1; done
     for name in "${_EXTRA_SKIP_LABELS[@]}"; do printf 'skipped %s\n' "$name" || return 1; done

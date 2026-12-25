@@ -262,6 +262,7 @@ def test_incomparable_legacy_v2_is_conflict_even_force(tmp_path, monkeypatch, ca
         (1, "recover"),
         (1, "recover legacy marker"),
         (2, "recover"),
+        (2, "recover with omissions"),
         (2, "legacy objects"),
         (2, "wrong generation"),
         (2, "corrupt objects"),
@@ -292,6 +293,8 @@ def test_shell_reads_bound_pool_without_confusing_formats(
     else:
         generation = '1' * 32
         marker += f'transcript-pool-format 2\ntranscript-pool-generation {generation}\n'
+        if scenario == 'recover with omissions':
+            marker += 'omitted creds/claude_settings.json.gpg\nomitted creds/gh_hosts.yml.gpg\n'
         objects = host / 'transcript-verified' / generation / 'objects'
         manifest = offsite / 'transcripts/manifest-v2.json.gpg'
         rows = archive.pool_manifest(staging, tmp_path / 'unused-v1.gpg', snapshot, scratch, password)
@@ -348,6 +351,11 @@ def test_shell_reads_bound_pool_without_confusing_formats(
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'transcript restore incomplete' not in result.stdout + result.stderr
+    if scenario == 'recover with omissions':
+        assert 'WARNING: selected date omitted optional file creds/claude_settings.json.gpg' in result.stdout
+        assert 'WARNING: selected date omitted optional file creds/gh_hosts.yml.gpg' in result.stdout
+    else:
+        assert 'selected date omitted optional file' not in result.stdout
     assert target.read_bytes() == plain
     assert target.stat().st_mtime_ns == 1234567890000000000
     if pool_version == 2:
