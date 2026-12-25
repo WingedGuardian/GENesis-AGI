@@ -40,6 +40,7 @@ async def test_version_probe_never_enters_launch_protocol(tmp_path, stub_claude)
     assert not (tmp_path / "process.json").exists()
 
 
+@pytest.mark.real_killpg
 async def test_real_group_waits_for_ack_and_execs_with_prepared_environment(
     tmp_path, stub_claude,
 ):

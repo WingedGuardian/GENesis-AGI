@@ -101,6 +101,22 @@ def _no_real_oom_score_adj(monkeypatch):
     monkeypatch.setattr(inv_mod, "set_oom_score_adj", lambda *_a, **_k: None)
 
 
+# ── Safety: prevent tests from signalling real process groups via killpg ────
+# The issue: unpatched os.killpg in mock subprocess tests can send SIGKILL to
+# every process the user owns (killpg(1, sig) == kill(-1, sig)).  Stub it so
+# process_group_alive() always reads "not alive" and kill_process_group never
+# reaches the real syscall.  Tests that genuinely need the real call can opt out
+# with the real_killpg marker.
+def _killpg_stub(*_a, **_k):
+    raise ProcessLookupError  # report "not alive"; never reach the real syscall
+
+@pytest.fixture(autouse=True)
+def _killpg_stub_for_tests(request, monkeypatch):
+    if request.node.get_closest_marker("real_killpg") is None:
+        monkeypatch.setattr("genesis.util.proc_kill.os.killpg", _killpg_stub)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _no_real_claude_login(tmp_path, monkeypatch):
     """The launch path reads the login's expiry from ``~/.claude/.credentials.json``.

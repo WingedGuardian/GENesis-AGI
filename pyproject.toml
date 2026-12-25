@@ -249,6 +249,9 @@ quote-style = "double"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "real_killpg: allow tests to use the real os.killpg syscall",
+]
 # Pytest bootstraps a fresh cache beside cache_dir. Nest it so those transient
 # files also stay inside the existing test-owned .pytest_cache directory.
 cache_dir = ".pytest_cache/pytest"

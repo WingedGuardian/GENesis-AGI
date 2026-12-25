@@ -686,6 +686,7 @@ async def test_stdin_failure_still_drains_when_both_kill_methods_refuse(
     assert meta["error"] == "execution_failed"
 
 
+@pytest.mark.real_killpg
 @pytest.mark.parametrize("behavior", ["result", "eof", "cancel"])
 @pytest.mark.parametrize(
     "scoped",
