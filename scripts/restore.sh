@@ -777,6 +777,11 @@ PYBOUNDARY
         while IFS= read -r fname; do
             log "WARNING: selected date omitted optional file $fname (missing or nonregular at backup)"
         done < <(LC_ALL=C awk '/^omitted creds\/[A-Za-z0-9._-]+\.gpg$/ {print $2}' "$marker")
+        local omitted_ssh
+        omitted_ssh=$(LC_ALL=C awk '/^omitted ssh [1-9][0-9]*$/ {print $3; exit}' "$marker")
+        if [ -n "$omitted_ssh" ]; then
+            log "WARNING: selected date omitted $omitted_ssh retained SSH file(s) absent from that collection"
+        fi
         # The run that wrote this snapshot did not back up the card vault (§8 says so).
         if grep -q '^payment_vault' "$marker"; then
             _PV_GAP="$(awk '$1 == "payment_vault" {print $2; exit}' "$marker" | tr -cd 'a-z')"

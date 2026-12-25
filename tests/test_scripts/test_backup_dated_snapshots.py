@@ -338,6 +338,10 @@ def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backu
     source.write_text('{"type":"user"}\n')
     settings = home / ".claude/settings.json"
     settings.write_text("{}")
+    ssh = home / ".ssh"
+    ssh.mkdir(mode=0o700)
+    (ssh / "retired-fixture").write_text("retired")
+    (ssh / "active-fixture").write_text("before")
     first = _run_local(backup_env, offsite, env)
     assert first.returncode == 0, first.stdout + first.stderr
     host = offsite / "Genesis/writer-fixture"
@@ -345,6 +349,10 @@ def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backu
     relative = "creds/claude_settings.json.gpg"
     old = old_marker.parent / relative
     original = old.read_bytes()
+    retired = "creds/ssh/retired-fixture.gpg"
+    retired_bytes = (old_marker.parent / retired).read_bytes()
+    (ssh / "retired-fixture").unlink()
+    (ssh / "active-fixture").write_text("after")
     settings.unlink()
     source.write_text(source.read_text() + '{"type":"assistant"}\n')
     captures = home / "verified-captures"
@@ -368,6 +376,12 @@ def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backu
     assert not (current / relative).exists()
     assert f"omitted {relative}" in (current / "COMPLETE").read_text().splitlines()
     assert status["omitted_named_credentials"] == 1 and "omitting" in result.stdout
+    assert not (current / retired).exists()
+    assert (old_marker.parent / retired).read_bytes() == (_repo(backup_env) / retired).read_bytes() == retired_bytes
+    assert _gpg(home, "-d", str(current / "creds/ssh/active-fixture.gpg")) == b"after"
+    assert "omitted ssh 1" in (current / "COMPLETE").read_text().splitlines()
+    assert "retired-fixture" not in (current / "COMPLETE").read_text() + result.stdout
+    assert "omitting 1 retained SSH" in result.stdout
     assert old.read_bytes() == (home / "backups/genesis-backups" / relative).read_bytes() == original
     assert "--transcript-preference" in result.stderr
     assert (captures / "session.jsonl.gpg").is_file()
@@ -390,12 +404,17 @@ def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backu
     before = {p.name: p.read_bytes() for p in captures.iterdir()}
     reconciled = shutil.copytree(captures, home / "reconciled")
     shutil.copy2(refreshed, reconciled / flat.name)
+    ssh.rename(home / "previous-ssh")
     resumed = _run_local(
         backup_env, offsite, env | {"GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(reconciled)}
     )
     assert resumed.returncode == 0 and "--transcript-preference" not in resumed.stderr
     assert json.loads((home / ".genesis/backup_status.json").read_text())["tier2_status"] == "ok"
     assert dates < set(host.glob("*/COMPLETE"))
+    [resumed_marker] = set(host.glob("*/COMPLETE")) - dates
+    assert "omitted ssh 2" in resumed_marker.read_text().splitlines()
+    assert not list((resumed_marker.parent / "creds/ssh").glob("*.gpg"))
+    assert (_repo(backup_env) / retired).read_bytes() == retired_bytes
     assert before == {p.name: p.read_bytes() for p in captures.iterdir()}
     assert flat.read_bytes() == (old_marker.parent / "transcripts" / flat.name).read_bytes()
 
@@ -709,6 +728,12 @@ def test_verified_writer_requires_exact_recovery_hierarchy():
             "-euc",
             r"""
 source "$1"
+source "${1%/*}/payment_vault_backup.sh"
+_backup_restore_can_select creds/ssh/config.gpg
+for name in "$PAYMENT_VAULT_ARCHIVE" "$PAYMENT_VAULT_LAST_GOOD"; do
+    _backup_restore_can_select "creds/$name"
+    if _backup_restore_can_select "creds/ssh/$name"; then exit 1; fi
+done
 _T2_DIR=Genesis/fixture-host/20261221T000001Z
 _T2_VERIFIED_PATHS=("$_T2_DIR/eval/golden/note.gpg")
 eval_name=eval

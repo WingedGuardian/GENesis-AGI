@@ -164,6 +164,7 @@ _SQLITE_LINES=0
 _QDRANT_COUNT=0
 _TRANSCRIPT_COUNT=0
 _T2_OMITTED_CREDS=()
+_T2_OMITTED_SSH=0
 _MEMORY_COUNT=0
 _EXTRA_SKIP_LABELS=()  # declared before the EXIT trap can fire: its status write reads it
 _EXTRA_PARTIAL_LABELS=()
@@ -1967,14 +1968,16 @@ fi
 log "Backing up critical credential & wiring files (encrypted)..."
 mkdir -p creds
 _CREDS_COUNT=0
+declare -A _T2_CURRENT_CREDS=()
 if $_ENCRYPT_READY; then
     # Whole ~/.ssh (keys, config, known_hosts) — regular files only.
     if _backup_source_directory "$HOME/.ssh"; then
         mkdir -p creds/ssh
         while IFS= read -r -d '' _f; do
             if [ "$_f" = "//find-failed" ]; then _T2_SOURCE_INCOMPLETE=true; break; fi
-            _base="$(basename "$_f")"
+            _base="${_f##*/}"
             if encrypt_file "$_f" "creds/ssh/${_base}.gpg"; then
+                _T2_CURRENT_CREDS["ssh/${_base}.gpg"]=1
                 _CREDS_COUNT=$(( _CREDS_COUNT + 1 ))
             else
                 _T2_SOURCE_INCOMPLETE=true
@@ -2002,6 +2005,7 @@ if $_ENCRYPT_READY; then
             continue
         fi
         if encrypt_file "$_srcf" "creds/${_dstn}.gpg"; then
+            _T2_CURRENT_CREDS["${_dstn}.gpg"]=1
             _CREDS_COUNT=$(( _CREDS_COUNT + 1 ))
         else
             _T2_SOURCE_INCOMPLETE=true
@@ -2442,6 +2446,7 @@ else
     # §8). One level of nesting: creds/*.gpg + creds/ssh/*.gpg (the card vault is
     # the flat creds/payment_vault.tar.gpg); a failed upload of a present file
     # flips _T2_OK, same contract as the payloads above.
+    _T2_CREDENTIALS_SEEN=0
     if [ -d creds ]; then
         _backup_tier2_mkdir "${_T2_DIR}/creds"
         [ -d creds/ssh ] && _backup_tier2_mkdir "${_T2_DIR}/creds/ssh"
@@ -2451,9 +2456,23 @@ else
                 break
             fi
             rel="${f#creds/}"
-            for omitted in "${_T2_OMITTED_CREDS[@]}"; do
-                if [ "$rel" = "$omitted" ]; then continue 2; fi
-            done
+            # The Git clone intentionally retains old copies. A verified date
+            # may present only files collected this run as current credentials.
+            if [ "$_T2_POOL_MODE" = verified ] && [ "$rel" != "$PAYMENT_VAULT_ARCHIVE" ]; then
+                if [ -z "${_T2_CURRENT_CREDS["$rel"]:-}" ]; then
+                    if [[ "$rel" = ssh/* ]]; then
+                        _T2_OMITTED_SSH=$((_T2_OMITTED_SSH + 1))
+                        continue
+                    fi
+                    for omitted in "${_T2_OMITTED_CREDS[@]}"; do
+                        if [ "$rel" = "$omitted" ]; then continue 2; fi
+                    done
+                    log "WARNING: credential outside the current inventory, withholding verified date"
+                    _T2_OK=false
+                    continue
+                fi
+                _T2_CREDENTIALS_SEEN=$((_T2_CREDENTIALS_SEEN + 1))
+            fi
             # The clone keeps the last good vault archive when this run's vault step
             # did not succeed. The snapshot carries it under another name, so it is
             # never presented as this run's vault. COMPLETE records the gap.
@@ -2467,6 +2486,13 @@ else
                 _T2_OK=false
             fi
         done < <(_backup_find_checked creds -type f -name '*.gpg')
+    fi
+    if [ "$_T2_POOL_MODE" = verified ] && [ "$_T2_CREDENTIALS_SEEN" -ne "$_CREDS_COUNT" ]; then
+        log "WARNING: missing current credential, withholding verified date"
+        _T2_OK=false
+    fi
+    if [ "$_T2_OMITTED_SSH" -gt 0 ]; then
+        log "WARNING: omitting $_T2_OMITTED_SSH retained SSH file(s) absent from current collection"
     fi
 
     # Mark the snapshot COMPLETE only when every upload succeeded, so restore never

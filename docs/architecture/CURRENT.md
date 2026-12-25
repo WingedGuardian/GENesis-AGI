@@ -6402,8 +6402,9 @@ logger or unrelated exceptions with copied text and no provenance.
   empty input. In opt-in verified mode, `scripts/backup.sh` captures all
   projects locally and attempts the private Git backup before off-site
   transfer. Publication checks each referenced final object, warns about
-  conflicting versions and excludes stale named settings from the new date.
-  The selected COMPLETE record carries those omissions across fresh restores.
+  conflicting versions and excludes stale named settings and retired SSH
+  files from the new date. The selected COMPLETE record carries the fixed
+  settings names and the number of SSH omissions across fresh restores.
   Restore reports them without changing an otherwise successful result.
   See [verified publication](../reference/transcript-restore.md#enable-verified-publication).
   Persistent analytics settings recovery lands separately.

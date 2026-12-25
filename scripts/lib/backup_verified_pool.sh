@@ -248,6 +248,9 @@ _backup_restore_can_select() {
     # Mirror the existing reader's component scopes. Any other payload remains
     # unconfirmed until the reader can select it during disaster recovery.
     case "$path" in
+        # Restore excludes these basenames at every depth and handles only
+        # the top-level vault archives through its dedicated checks.
+        "creds/ssh/$PAYMENT_VAULT_ARCHIVE"|"creds/ssh/$PAYMENT_VAULT_LAST_GOOD") return 1 ;;
         COMPLETE|TRANSCRIPT_POOL|transcripts/manifest-v2.json.gpg|data/genesis.sql.gpg|secrets/secrets.env.gpg)
             return 0 ;;
         qdrant/*) [[ "$path" =~ ^qdrant/[A-Za-z0-9._-]+\.snapshot\.gpg$ ]] ;;
@@ -303,6 +306,10 @@ _backup_complete_receipt() {
         for name in "${_T2_OMITTED_CREDS[@]}"; do
             printf 'omitted creds/%s\n' "$name" || return 1
         done
+        # Unlike the fixed names above, SSH basenames can identify people.
+        if [ "$_T2_OMITTED_SSH" -gt 0 ]; then
+            printf 'omitted ssh %s\n' "$_T2_OMITTED_SSH" || return 1
+        fi
     fi
     for name in "${_EXTRA_UPLOADED[@]}"; do printf 'extra %s\n' "$name" || return 1; done
     for name in "${_EXTRA_SKIP_LABELS[@]}"; do printf 'skipped %s\n' "$name" || return 1; done

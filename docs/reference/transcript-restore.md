@@ -292,8 +292,22 @@ new date. Check the backup log for the affected names and
 `omitted_named_credentials` in `backup_status.json` for the count. Each
 `omitted creds/<name>.gpg` entry in the selected date's `COMPLETE` record
 also produces an informational warning during off-site restore. These
-warnings alone leave a successful exit unchanged. A date
-can complete with these omissions. Earlier dates and the private Git copy
+warnings alone leave a successful exit unchanged.
+
+For SSH, a verified date includes only files encrypted from the current
+collection. If older encrypted files remain in the clone after removal of
+individual sources or the whole SSH directory, the backup log and the
+selected date's `omitted ssh <count>` record report how many were left out.
+Restore reports the count without printing the omitted filenames. It does
+not remove files already in the recovery staging directory. Use a fresh
+private staging directory when comparing dates. A source inspection error,
+a missing newly collected file or an unrecognized top-level credential
+prevents confirmation. Restore reserves the vault archive names at every
+depth. A current SSH file named `payment_vault.tar` or
+`payment_vault.last-good.tar` therefore prevents a verified date from
+completing. The top-level vault retains its separate last-good rule.
+
+A date can complete with intentional omissions. Earlier dates and the private Git copy
 remain available. An inspection error, such as permission denied, or a
 failure to encrypt a present file still blocks publication. Retained core
 files must pass the same authentication check used by restore.

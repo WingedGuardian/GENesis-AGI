@@ -295,6 +295,7 @@ def test_shell_reads_bound_pool_without_confusing_formats(
         marker += f'transcript-pool-format 2\ntranscript-pool-generation {generation}\n'
         if scenario == 'recover with omissions':
             marker += 'omitted creds/claude_settings.json.gpg\nomitted creds/gh_hosts.yml.gpg\n'
+            marker += 'omitted ssh 2\n'
         objects = host / 'transcript-verified' / generation / 'objects'
         manifest = offsite / 'transcripts/manifest-v2.json.gpg'
         rows = archive.pool_manifest(staging, tmp_path / 'unused-v1.gpg', snapshot, scratch, password)
@@ -354,8 +355,10 @@ def test_shell_reads_bound_pool_without_confusing_formats(
     if scenario == 'recover with omissions':
         assert 'WARNING: selected date omitted optional file creds/claude_settings.json.gpg' in result.stdout
         assert 'WARNING: selected date omitted optional file creds/gh_hosts.yml.gpg' in result.stdout
+        assert 'WARNING: selected date omitted 2 retained SSH' in result.stdout
     else:
         assert 'selected date omitted optional file' not in result.stdout
+        assert 'retained SSH' not in result.stdout
     assert target.read_bytes() == plain
     assert target.stat().st_mtime_ns == 1234567890000000000
     if pool_version == 2:
@@ -368,6 +371,9 @@ def test_shell_reads_bound_pool_without_confusing_formats(
         retry = _run(sandbox, host_override='archive-host')
         assert retry.returncode == 0, retry.stdout + retry.stderr
         assert 'using authenticated cached snapshot manifest' in retry.stderr
+        if scenario == 'recover with omissions':
+            assert 'selected date omitted optional file creds/claude_settings.json.gpg' in retry.stdout
+            assert 'selected date omitted 2 retained SSH' in retry.stdout
         assert target.read_bytes() == plain
         target.unlink()
         (cached_manifest,) = cache.glob('manifest-*.enc')
