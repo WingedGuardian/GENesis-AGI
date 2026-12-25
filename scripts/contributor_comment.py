@@ -63,15 +63,20 @@ import file_tracker_issue as filer  # noqa: E402 - path set above
 
 _BOT_MENTION = re.compile(r"(?<![\w@])@(codex|coderabbitai|coderabbit)\b", re.IGNORECASE)
 
-_REWRITE_VERB = re.compile(
-    r"--force-with-lease"
-    r"|\bpush\b[^\n;]*?\s(?:--force\b|-f\b|\+\S)"
-    r"|\bforce[- ]?push\w*"
-    r"|\bre-?bas\w*"
-    r"|\bsquash(?![- ]merg)\w*"
-    r"|\bamend(?!ments?\b)\w*",
-    re.IGNORECASE,
+_REWRITE_FORMS = (
+    r"--force-with-lease",
+    r"\bpush\b(?:(?!\bpush\b)[^\n;])*?\s(?:--force\b|-f\b|\+\S)",
+    r"\bforce[- ]?push\w*",
+    r"\bre-?bas\w*",
+    r"\bsquash(?![- ]merg)\w*",
+    r"\bamend(?!ments?\b)\w*",
 )
+_REWRITE_VERB = re.compile("|".join(_REWRITE_FORMS), re.IGNORECASE)
+# Each form is searched on its own, so a push command's span never hides another
+# verb inside it ("don't push yet (rebase first and then git push --force)"); the
+# push form stops at another `push`, so a negated first push cannot swallow a
+# second, forced one.
+_REWRITE_PARTS = tuple(re.compile(f, re.IGNORECASE) for f in _REWRITE_FORMS)
 # A negation counts only when it ends within two words of the verb and only glue
 # words sit between ("don't forget to rebase" and "not hard to rebase" do not count).
 _NEGATION = re.compile(
@@ -107,6 +112,18 @@ _DECISION_VERBS = frozenset(
         "prefers",
         "chose",
         "leans",
+        "rejected",
+        "rejects",
+        "declined",
+        "declines",
+        "refused",
+        "vetoed",
+        "reject",
+        "decline",
+        "refuse",
+        "refuses",
+        "veto",
+        "vetoes",
     }
 )
 _WORD = re.compile(r"[A-Za-z'’]+")
@@ -131,8 +148,12 @@ def _clauses(text: str) -> list[str]:
 
 
 def _negated(before: str) -> bool:
-    """A negation ending within two words of the verb governs it."""
+    """A negation ending within two words of the verb governs it, unless it asks
+    "why": "why not rebase?" and "why don't you squash?" are advice."""
     for m in _NEGATION.finditer(before):
+        prior = _WORD.findall(before[: m.start()])
+        if prior and prior[-1].lower() == "why":
+            continue
         after = _WORD.findall(before[m.end() :])
         if len(after) <= 2 and all(
             w.lower() in _NEGATION_GLUE or _REWRITE_VERB.fullmatch(w) for w in after
@@ -158,7 +179,7 @@ def _rewrite_advice(body: str) -> list[str]:
     """The operations a body advises, by fixed name only."""
     found: list[str] = []
     for clause in _clauses(body):
-        for m in _REWRITE_VERB.finditer(clause):
+        for m in (m for part in _REWRITE_PARTS for m in part.finditer(clause)):
             before = clause[: m.start()]
             if _negated(before):
                 continue
