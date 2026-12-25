@@ -1860,7 +1860,11 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
                 "UPDATE awareness_ticks SET dispatched = 1 "
                 "WHERE classified_depth IS NOT NULL AND dispatched = 0"
             )
-            await db.commit()
+    # Close the write transaction on every boot, including one that already
+    # has the column. The signal_weights updates above open it, and the
+    # memory-metadata backfill below must not run while that lock is held.
+    with contextlib.suppress(Exception):
+        await db.commit()
 
     # Phase 1.5: backfill memory_metadata from Qdrant + pending_embeddings.
     # New memories write metadata at store time, but pre-existing memories

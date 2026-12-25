@@ -359,6 +359,26 @@ async def test_boot_migration_leaves_awareness_tick_dispatch_untouched(db):
     assert await snapshot() == before
 
 
+async def test_later_boot_commits_before_memory_metadata_backfill(db, monkeypatch):
+    """A boot that already has awareness_ticks.dispatched must not hold a write lock into the metadata backfill.
+
+    The signal_weights updates above that backfill open a write transaction.
+    The commit that closes it used to run on every boot. Guarding the whole
+    block, commit included, left that transaction open while the backfill
+    scanned Qdrant, and other writers then saw database is locked (#6073).
+    """
+    from genesis.db.schema import _migrations
+
+    seen = {}
+
+    async def capture(conn):
+        seen["in_transaction"] = conn.in_transaction
+
+    monkeypatch.setattr(_migrations, "_migrate_backfill_memory_metadata", capture)
+    await _migrations.create_all_tables(db)
+    assert seen.get("in_transaction") is False
+
+
 async def test_first_deploy_backfill_marks_pre_column_ticks_dispatched():
     """A database that predates awareness_ticks.dispatched still gets the one-time backfill.
 
