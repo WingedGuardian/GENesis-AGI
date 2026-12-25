@@ -55,3 +55,18 @@ one-launch owner override.
 
 [Codex startup configuration](https://learn.chatgpt.com/docs/config-file/config-reference) ·
 [Antigravity updater controls](https://antigravity.google/docs/cli/troubleshooting/)
+
+### Antigravity 1.6.2
+
+Use the exact Linux x64 release asset and its recorded archive and executable
+digests. A newer updater manifest does not change this selection. Rehearse
+the upgrade and rollback in an isolated home before adopting a managed command.
+For an existing installation, record the original executable and preserve it
+for rollback. Confirm that a fresh shell resolves the managed launcher and
+that the child receives the updater setting without help from shell startup.
+
+The CLI can overlap read calls. Check tool attribution and results for each
+call separately. In always-proceed mode a saved ask rule alone did not stop
+fixture writes. Require Genesis to deny protected calls before execution.
+Test both owner and dispatched paths and record attached-server checks
+separately from local CLI results.
