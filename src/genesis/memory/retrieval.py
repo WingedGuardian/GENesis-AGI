@@ -1142,6 +1142,13 @@ class HybridRetriever:
                     # neither lane is back: answering now would be an empty 200,
                     # which takes the hook's own fallback away.
                     done |= await _wait_for_lanes([local], deadlines.lanes)
+            except asyncio.CancelledError:
+                lane_stats["lanes_wait_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+                if not outbound.done():
+                    lane_stats["vector_lane_missing"] = True
+                if not local.done():
+                    lane_stats["fts_lane_missing"] = True
+                raise
             finally:
                 # Cancelling an unfinished lane returns at once: a vector search
                 # already in its worker thread runs on and is discarded (bounded

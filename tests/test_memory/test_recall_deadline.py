@@ -652,3 +652,115 @@ async def test_rerank_untouched_without_deadlines(mock_qdrant, mock_crud, mock_l
     )
     assert seen[-1]["rerank"] is True and seen[-1]["timeout_s"] == 1.0
     assert "rerank_no_time" not in stats
+
+
+@_patched
+async def test_cancelled_recall_during_lane_wait_keeps_lane_fields_and_degraded_reason(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    from genesis.memory.proactive import _degraded_reasons
+
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    h.vector_gate.clear()
+    stats: dict = {"budget_mode": True}
+    prepared = await h.prepared()
+    now = time.monotonic()
+
+    task = asyncio.ensure_future(
+        h.retriever.recall(
+            "test query",
+            prepared=prepared,
+            limit=5,
+            source="episodic",
+            stats=stats,
+            defer_side_effects=True,
+            rerank=False,
+            deadlines=RecallDeadlines(lanes=now + 5.0, final=now + 10.0),
+        )
+    )
+    try:
+        # Wait until embed completed and vector search is parked on vector_gate.
+        deadline = time.monotonic() + 2.0
+        while not stats.get("embed_done") and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert stats.get("embed_done") is True
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        h.vector_gate.set()
+
+    assert stats["lanes_wait_ms"] >= 0
+    assert stats["vector_lane_missing"] is True
+    assert stats["embed_done"] is True
+    assert stats["embedding_available"] is True
+    assert "reembed_ms" in stats
+    reasons = _degraded_reasons(
+        stats,
+        vector=stats.get("query_vector"),
+        rerank_requested=False,
+        trace={"outcome": "cancelled:lanes"},
+    )
+    assert "vector_timed_out" in reasons
+
+
+async def test_graph_timeout_degraded_reason_follows_lookup_start_mode():
+    from genesis.memory import graph_expansion
+    from genesis.memory.proactive import _degraded_reasons
+    from genesis.memory.retrieval import RetrievalResult
+
+    seed = RetrievalResult(
+        memory_id="m1",
+        content="memory 1",
+        source="episodic",
+        memory_type="fact",
+        score=0.9,
+        vector_rank=1,
+        fts_rank=None,
+        activation_score=1.0,
+        payload={},
+    )
+    gate = asyncio.Event()
+
+    async def _slow_expand(*_a, **_kw):
+        await gate.wait()
+        return []
+
+    # Case 1: lookup started in shadow mode, then config flipped to live before _degraded_reasons runs.
+    stats_shadow: dict = {"budget_mode": True}
+    with (
+        patch.object(graph_expansion, "load_recall_config", return_value={"graph_expansion": {"mode": "shadow"}}),
+        patch.object(graph_expansion, "expand_neighbors", side_effect=_slow_expand),
+    ):
+        await graph_expansion.maybe_expand(
+            MagicMock(),
+            MagicMock(),
+            [seed],
+            surface="proactive",
+            stats=stats_shadow,
+            deadline=time.monotonic() + 0.02,
+        )
+    assert stats_shadow["graph_timed_out"] is True
+    assert stats_shadow["graph_mode"] == "shadow"
+    with patch.object(graph_expansion, "expansion_mode", return_value="live"):
+        assert "graph_timed_out" not in _degraded_reasons(stats_shadow, vector=[0.1], rerank_requested=False)
+
+    # Case 2: lookup started in live mode, then config flipped to shadow before _degraded_reasons runs.
+    stats_live: dict = {"budget_mode": True}
+    with (
+        patch.object(graph_expansion, "load_recall_config", return_value={"graph_expansion": {"mode": "live"}}),
+        patch.object(graph_expansion, "expand_neighbors", side_effect=_slow_expand),
+    ):
+        await graph_expansion.maybe_expand(
+            MagicMock(),
+            MagicMock(),
+            [seed],
+            surface="proactive",
+            stats=stats_live,
+            deadline=time.monotonic() + 0.02,
+        )
+    assert stats_live["graph_timed_out"] is True
+    assert stats_live["graph_mode"] == "live"
+    with patch.object(graph_expansion, "expansion_mode", return_value="shadow"):
+        assert "graph_timed_out" in _degraded_reasons(stats_live, vector=[0.1], rerank_requested=False)
+
