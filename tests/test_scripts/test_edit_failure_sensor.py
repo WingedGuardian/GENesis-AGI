@@ -21,6 +21,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,17 @@ def _run_process(monkeypatch, db_path, payload):
 _MISSING = object()
 
 
+def _fresh_ts() -> str:
+    """A run-time timestamp inside both retention windows (90d snippet / 180d row).
+
+    A fixed calendar date silently expires out of those windows and the
+    snippet/row assertions start failing on an unrelated clock change.
+    Generating fresh timestamps also covers the subprocess cases, which
+    cannot monkeypatch/freezing the in-process clock.
+    """
+    return datetime.now(UTC).isoformat()
+
+
 def _tool_use(tid, name="Edit", file_path="/tmp/x.py", sidechain=False):
     return {
         "type": "assistant",
@@ -120,7 +132,7 @@ def _tool_result(tid, is_error=_MISSING, text="String to replace not found in fi
         "type": "user",
         "isSidechain": sidechain,
         "sessionId": "s1",  # see _tool_use — camelCase is the transcript's own field
-        "timestamp": "2026-09-02T22:00:00+00:00",
+        "timestamp": _fresh_ts(),  # within 90-day snippet retention window
         "message": {"content": [result]},
     }
     if failure:
@@ -160,6 +172,66 @@ class TestStopScan:
         tool_name, file_path, success, snippet, tid = rows[0]
         assert (tool_name, file_path, success, tid) == ("Edit", "/tmp/x.py", 0, "toolu_fail01")
         assert "String to replace not found" in snippet
+
+    def test_naive_timestamp_does_not_abandon_the_batch(self, monkeypatch, sensor_db, tmp_path):
+        """A timezone-less stamp parses naive; comparing it with the UTC-aware
+        retention cutoffs raised TypeError (only ValueError was caught), so
+        main() silently abandoned the ENTIRE batch — including valid rows
+        after it — on every rescan. Normalize to aware UTC instead."""
+        naive_failure = _tool_result("toolu_naive", is_error=True)
+        naive_failure["timestamp"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
+        tp = _write_transcript(
+            tmp_path,
+            [
+                _tool_use("toolu_naive", file_path="/tmp/naive.py"),
+                naive_failure,
+                _tool_use("toolu_after", file_path="/tmp/after.py"),
+                _tool_result("toolu_after"),
+            ],
+        )
+        _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+        rows = _rows(sensor_db)
+        assert [(r[4], r[2]) for r in rows] == [("toolu_naive", 0), ("toolu_after", 1)]
+        assert "String to replace not found" in rows[0][3]
+
+    def test_compact_iso_timestamp_is_stored_in_extended_form(
+        self, monkeypatch, sensor_db, tmp_path
+    ):
+        """A compact-ISO stamp parses, does not abandon the batch, and is
+        STORED in extended ISO form, never raw (#4725): the prune compares
+        with SQLite datetime(), which rejects compact spellings such as
+        20261212T120000Z that Python accepts, so a raw compact stamp would
+        outlive every retention horizon. The compact stamp is derived from
+        a fresh instant (see _fresh_ts) so the fixture cannot silently age
+        out of the retention windows on an unrelated clock change."""
+        instant = datetime.now(UTC).replace(microsecond=0)
+        compact_ts = instant.strftime("%Y%m%dT%H%M%SZ")
+        failure = _tool_result("toolu_compact", is_error=True, text="compact error")
+        failure["timestamp"] = compact_ts
+        tp = _write_transcript(
+            tmp_path,
+            [
+                _tool_use("toolu_compact", file_path="/tmp/compact.py"),
+                failure,
+                _tool_use("toolu_after", file_path="/tmp/after.py"),
+                _tool_result("toolu_after"),
+            ],
+        )
+        _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+        rows = _rows(sensor_db)
+        assert [(r[4], r[2]) for r in rows] == [("toolu_compact", 0), ("toolu_after", 1)]
+        assert "compact error" in rows[0][3]
+        conn = sqlite3.connect(sensor_db)
+        try:
+            stored, sqlite_parsed = conn.execute(
+                "SELECT timestamp, datetime(timestamp) "
+                "FROM tool_call_outcomes WHERE tool_use_id = ?",
+                ("toolu_compact",),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert stored == instant.isoformat()
+        assert sqlite_parsed is not None
 
     def test_records_edit_success(self, monkeypatch, sensor_db, tmp_path):
         """Success (is_error omitted) → success=1 row, tool_use_id set, no snippet."""
@@ -267,6 +339,28 @@ class TestStopScan:
         )
         _run_process(monkeypatch, sensor_db, _stop_payload(tp))
         assert len(_rows(sensor_db)[0][3]) == 200
+
+    def test_scrub_failure_withholds_snippet_but_records_the_row(
+        self, monkeypatch, sensor_db, tmp_path
+    ):
+        """The scrubber is reached lazily at call time, guarded: if it (or
+        its import) fails, the failure row is still recorded with NO snippet
+        -- unscrubbed text is never stored as a fallback."""
+        from genesis.transcript_analytics import scrub
+
+        def _boom(_text):
+            raise RuntimeError("scrub unavailable")
+
+        monkeypatch.setattr(scrub, "scrub_text", _boom)
+        tp = _write_transcript(
+            tmp_path,
+            [
+                _tool_use("toolu_noscrub", file_path="/tmp/noscrub.py"),
+                _tool_result("toolu_noscrub", is_error=True, text="do not store this raw"),
+            ],
+        )
+        _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+        assert _rows(sensor_db) == [("Edit", "/tmp/noscrub.py", 0, None, "toolu_noscrub")]
 
     def test_missing_transcript_path_no_rows(self, monkeypatch, sensor_db):
         _run_process(monkeypatch, sensor_db, {"hook_event_name": "Stop", "session_id": "s1"})
@@ -379,7 +473,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {"type": "tool_result", "tool_use_id": "toolu_soft", "content": text}
@@ -417,7 +511,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {
@@ -443,7 +537,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {
@@ -637,6 +731,40 @@ class TestSessionProvenance:
         payload["session_id"] = "from-payload"
         _run_process(monkeypatch, sensor_db, payload)
         assert _session_ids(sensor_db) == ["from-payload"]
+
+
+# --- Module load ----------------------------------------------------------------
+
+
+class TestStdlibOnlyModuleLoad:
+    """Loading the sensor must stay stdlib-only: no ``src/genesis`` on
+    ``sys.path`` (that would expose ``mcp``/``memory`` as top-level modules)
+    and no genesis import at load time -- scrub is imported lazily, inside
+    a guard, only when a snippet is actually scrubbed. Run in a subprocess
+    so the parent's already-imported genesis modules cannot mask a leak."""
+
+    def test_module_load_neither_adds_src_genesis_nor_imports_scrub(self, tmp_path):
+        code = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('sensor_under_test', {str(SCRIPT)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "bad_path = [p for p in sys.path if p.rstrip('/').endswith('src/genesis')]\n"
+            "print('bad_path', bad_path)\n"
+            "print('scrub_loaded', 'genesis.transcript_analytics.scrub' in sys.modules)\n"
+            "print('mcp_loaded', 'mcp' in sys.modules)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"PATH": "/usr/bin:/bin", "GENESIS_DB_PATH": str(tmp_path / "genesis.db")},
+        )
+        assert result.returncode == 0, result.stderr
+        assert "bad_path []" in result.stdout
+        assert "scrub_loaded False" in result.stdout
+        assert "mcp_loaded False" in result.stdout
 
 
 # --- Wiring -------------------------------------------------------------------
