@@ -463,6 +463,27 @@ async def claim_approved_for_task(
 
     now = datetime.now(UTC).isoformat()
 
+    # Read first, and write only when the newest answer is an approval. A
+    # zero-row UPDATE still opens a transaction, and ending it with ROLLBACK on
+    # the server's shared connection discards every write another coroutine has
+    # made and not yet committed (#4511). The dispatcher calls this each cycle
+    # for each blocked task, so a claim with nothing to claim must open no
+    # transaction at all. This read only says whether a claim is worth trying:
+    # the UPDATE below still selects its candidate and decides, indivisibly.
+    cursor = await db.execute(
+        f"""SELECT status FROM approval_requests
+             WHERE consumed_at IS NULL
+               AND resolved_at IS NOT NULL
+               AND action_type = ?
+               AND {_TASK_MATCH}
+             ORDER BY resolved_at DESC, id DESC
+             LIMIT 1""",
+        (action_type, task_id),
+    )
+    newest = await cursor.fetchall()
+    if not newest or newest[0][0] != "approved":
+        return None
+
     # Steps 1+2 in ONE statement: claim the newest RESOLVED row for this task,
     # but only when that row is 'approved'. Selecting the candidate INSIDE the
     # UPDATE makes the decision read and the claim indivisible — the subquery
@@ -495,7 +516,11 @@ async def claim_approved_for_task(
     )
     row = await cursor.fetchone()
     if row is None:
-        await db.rollback()
+        # The answer changed between the read above and this claim. COMMIT, not
+        # ROLLBACK, ends the empty transaction the UPDATE opened: this
+        # statement changed nothing, and a rollback would discard other
+        # coroutines' pending writes on the shared connection.
+        await db.commit()
         return None
     request_id = row["id"] if isinstance(row, aiosqlite.Row) else row[0]
 
