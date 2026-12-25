@@ -533,6 +533,8 @@ async def maybe_expand(
     mode = _mode_from(cfg)
     if mode == "off":
         return results
+    if stats is not None:
+        stats["graph_mode"] = mode
     t0 = time.monotonic()
     bound: Any = contextlib.nullcontext()
     try:

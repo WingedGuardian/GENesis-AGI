@@ -309,8 +309,10 @@ def _degraded_reasons(
                 continue
             # A cut graph lookup only lost something when its neighbours are
             # shown: in shadow mode none are, so it is not a degradation.
-            if flag == "graph_timed_out" and graph_expansion.expansion_mode() != "live":
-                continue
+            if flag == "graph_timed_out":
+                graph_mode = engine_stats.get("graph_mode") or graph_expansion.expansion_mode()
+                if graph_mode != "live":
+                    continue
             reasons.append(reason)
     else:
         # Prefer recall's own verdict (it embeds independently); fall back to ours.
