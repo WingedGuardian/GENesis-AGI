@@ -221,10 +221,16 @@ holdout path in any other result as an exposure.
 A failing scenario's `observed` text replaces any output line that holds a whole
 line of the scenario's own steps (six characters or more, whitespace collapsed)
 with
-`[a line of this scenario's steps]`. It catches a verbatim, whole-line echo of
-the step script only. An escaped copy (a JSON or repr record of the file), an
-encoded one, a line wrapped across output lines, or a partial line is not
-masked. Nor is the read itself: code under test runs as a child of the script,
+`[a line of this scenario's steps]`. It catches a verbatim echo of the step
+script, an exact escaped copy of a step line (the JSON/repr inner form, e.g.
+`print(calc.f(\"x\"))` for a step printing `calc.f("x")`, including such a copy
+inside a JSON record), and a step line wrapped across output lines (every line
+carrying the wrapped copy is replaced). It matches those exact forms rather
+than stripping quotes and backslashes from both sides, so JSON output holding
+no whole step line verbatim or in exact escaped form stays visible. An encoded
+copy (base64 and the like) or a partial fragment is not masked: steps print
+their own labels and values, and masking fragments would hide the result. Nor
+is the read itself: code under test runs as a child of the script,
 which sits in the scratch directory beside `$TMPDIR` and is named on the step's
 own command line, so moving it would not hide it. A step line that is also
 output (a heredoc's data line passed through unchanged) is masked too, labelled

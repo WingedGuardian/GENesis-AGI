@@ -131,7 +131,7 @@ GIT_STOP_GRACE_S = 10
 # Observed output from a failing arm is shown so the failure can be acted on.
 # It is bounded, and the omission is stated, never silent.
 OBSERVED_CHARS = 400
-STEP_LINE_MIN = 6
+STEP_LINE_MIN = 7
 MASKED_STEP_LINE = "[a line of this scenario's steps]"
 
 # Port 9 (discard) on loopback: a Qdrant client gets a refused connection
@@ -155,7 +155,7 @@ _INHERITED_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "USER", "LOGNAME",
 # GitHub's closing keywords only. "Part of #N" and "implements #N" do not link:
 # under a split, every PR but the last is part of the issue and cannot deliver
 # its intent, and charging each would open a false fail-intent per PR.
-_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[:\s]+#(\d+)\b")
+_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)[:\s]+#(\d+)\b")
 
 
 class RunnerError(Exception):
@@ -513,6 +513,55 @@ def _kill_marked(marker: str) -> None:
             return
 
 
+def _escaped_variants(piece: str) -> set[str]:
+    """Exact escaped spellings of one step line: its JSON/repr inner forms.
+
+    Matching these (and undoing escapes on the output side) masks a copy that
+    really is the step line escaped, without stripping quotes or backslashes
+    from both sides. JSON output that does not contain a whole step line
+    verbatim or in one of these exact escaped forms stays visible.
+    """
+    variants = {
+        piece,
+        json.dumps(piece, ensure_ascii=False)[1:-1],
+        json.dumps(piece)[1:-1],
+        piece.replace("\\", "\\\\").replace('"', '\\"'),
+        piece.replace("\\", "\\\\").replace("'", "\\'"),
+        repr(piece)[1:-1],
+    }
+    collapsed = {" ".join(v.split()) for v in variants}
+    return {v for v in collapsed if len(v) >= STEP_LINE_MIN}
+
+
+def _unescape_output(s: str) -> str:
+    """Undo ``\\"``, ``\\'``, ``\\\\`` and ``\\uXXXX`` escapes, keeping the chars.
+
+    A quote that was in the step line stays a quote after unescaping, so a
+    dequoted JSON record does not turn into a step-line match the way
+    stripping all quotes and backslashes from both sides would.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            nxt = s[i + 1]
+            if nxt == "u" and i + 6 <= len(s):
+                try:
+                    out.append(chr(int(s[i + 2 : i + 6], 16)))
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+                    continue
+                i += 6
+                continue
+            out.append(" " if nxt in "ntr" else nxt)
+            i += 2
+            continue
+        out.append(s[i])
+        i += 1
+    return " ".join("".join(out).split())
+
+
 def _mask_steps(text: str, steps: str | None) -> str:
     """Replace each output line that echoes a line of the scenario's own steps.
 
@@ -520,22 +569,83 @@ def _mask_steps(text: str, steps: str | None) -> str:
     under test can read it and print it; this line is then shown to validators
     where the fence does not scan. An output line is masked when it holds a
     whole step line of ``STEP_LINE_MIN`` characters or more, whitespace
-    collapsed. A fragment of a step line is not masked: steps print their own
-    labels and values, and masking those would hide the result. It catches a
-    verbatim whole-line echo of the script only; an escaped (JSON, repr),
-    encoded, wrapped or partial copy passes, and the script stays readable
-    (beside ``$TMPDIR``, and through the step's own command line).
+    collapsed, whether the copy is verbatim, an exact escaped (JSON/repr)
+    copy, or wrapped across output lines (every line carrying the wrapped
+    copy is masked). Encoded copies, partial fragments (steps print their
+    own labels and values, so those stay visible), and the read of the
+    script itself are not closed by this mask.
     """
     pieces = [" ".join(ln.split()) for ln in (steps or "").splitlines()]
     pieces = [p for p in pieces if len(p) >= STEP_LINE_MIN]
     if not pieces:
         return text
-    lines = []
-    for line in text.split("\n"):
-        flat = " ".join(line.split())
-        echoed = len(flat) >= STEP_LINE_MIN and any(p in flat for p in pieces)
-        lines.append(MASKED_STEP_LINE if echoed else line)
-    return "\n".join(lines)
+    variants: set[str] = set()
+    for piece in pieces:
+        variants |= _escaped_variants(piece)
+    lines = text.split("\n")
+    flats = [" ".join(ln.split()) for ln in lines]
+    unescaped = [_unescape_output(flat) for flat in flats]
+    masked: list[bool] = []
+    for idx, flat in enumerate(flats):
+        if len(flat) < STEP_LINE_MIN and len(unescaped[idx]) < STEP_LINE_MIN:
+            masked.append(False)
+            continue
+        masked.append(any(v in flat for v in variants) or any(p in unescaped[idx] for p in pieces))
+    # A copy wrapped across lines holds no whole step line on any one line:
+    # search the lines rejoined (with a space, and with nothing between them
+    # for a break inside a word) and mask every line the match overlaps.
+    for hay_flats, needles in ((flats, variants), (unescaped, pieces)):
+        if all(masked):
+            break
+        for sep in (" ", ""):
+            segments: list[tuple[int, int, int]] = []
+            pos = 0
+            for idx, flat in enumerate(hay_flats):
+                segments.append((pos, pos + len(flat), idx))
+                pos += len(flat) + len(sep)
+            haystack = sep.join(hay_flats)
+            for needle in needles:
+                start = haystack.find(needle)
+                while start != -1:
+                    end = start + len(needle)
+                    for seg_start, seg_end, idx in segments:
+                        if seg_start < end and start < seg_end:
+                            masked[idx] = True
+                    if all(masked):
+                        break
+                    start = haystack.find(needle, end)
+                if all(masked):
+                    break
+        # Mixed-boundary wraps break at spaces on one line and mid-token on
+        # another (e.g. "import calc;" / "print(calc." / "f())"); stripping
+        # whitespace from both needles and output lines catches any combination
+        # while keeping per-line segment spans.
+        if not all(masked):
+            compact_segments: list[tuple[int, int, int]] = []
+            compact_parts: list[str] = []
+            pos = 0
+            for idx, flat in enumerate(hay_flats):
+                part = "".join(flat.split())
+                compact_segments.append((pos, pos + len(part), idx))
+                compact_parts.append(part)
+                pos += len(part)
+            compact_haystack = "".join(compact_parts)
+            for needle in needles:
+                compact_needle = "".join(needle.split())
+                if not compact_needle:
+                    continue
+                start = compact_haystack.find(compact_needle)
+                while start != -1:
+                    end = start + len(compact_needle)
+                    for seg_start, seg_end, idx in compact_segments:
+                        if seg_start < end and start < seg_end:
+                            masked[idx] = True
+                    if all(masked):
+                        break
+                    start = compact_haystack.find(compact_needle, end)
+                if all(masked):
+                    break
+    return "\n".join(MASKED_STEP_LINE if m else ln for ln, m in zip(lines, masked, strict=True))
 
 
 def describe_failed_arm(arm: Arm, steps: str | None = None) -> str:
