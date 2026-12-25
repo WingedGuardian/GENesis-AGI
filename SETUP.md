@@ -302,7 +302,13 @@ A listed directory is skipped with a warning when it:
   `tarfile` has the 2025 extraction-filter fixes (CPython 3.12.11 or later, or a
   distribution backport). The machine you restore onto needs one too.
 
-A skipped directory is simply absent from that snapshot; older snapshots keep it
+**Linked user configuration in verified mode.** If `~/.genesis/config` is a
+symlink, list the actual directory under your home in
+`GENESIS_BACKUP_EXTRA_DIRS`. That archive is required for a verified date.
+Check the [recovery steps](docs/reference/transcript-restore.md#enable-verified-publication)
+before relying on it. Other extra directories remain optional.
+
+A skipped optional directory is simply absent from that snapshot; older snapshots keep it
 until retention drops them. None of this fails the backup, but each skip, and
 each archive that fails to upload, marks the off-site copy `partial`
 (`offsite_confirmed: false`, `extras_complete: false`) and sends the off-site

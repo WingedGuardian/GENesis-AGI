@@ -1318,6 +1318,8 @@ fi
 # user_config/modules__x.yaml.gpg. A real name containing `__` would be ambiguous,
 # so it is skipped with a warning.
 _USER_CONFIG_SRC="$HOME/.genesis/config"
+_T2_CONFIG_TARGET=""
+_T2_CONFIG_ARCHIVE=""
 _USER_CONFIG_COUNT=0
 mkdir -p user_config
 find user_config -type f ! -name '*.gpg' -delete 2>/dev/null || true
@@ -1329,8 +1331,7 @@ _ucfg_gap() {
     esac
     _IDENTITY_GAPS+=("user_config/$_n ($2)")
 }
-# Whether an opt-in extra dir names the real directory behind a symlinked config
-# dir: §6f archives that directory then, so the symlink leaves no gap.
+# A listing is only intent. Verified coverage depends on the actual §6f result.
 _ucfg_real_is_extra() {
     local _real _e
     local -a _es=()
@@ -1344,7 +1345,9 @@ _ucfg_real_is_extra() {
     return 1
 }
 if [ -L "$_USER_CONFIG_SRC" ]; then
-    _T2_SOURCE_INCOMPLETE=true
+    if [ "$_T2_POOL_MODE" = verified ]; then
+        backup_capture_path _T2_CONFIG_TARGET realpath -e -- "$_USER_CONFIG_SRC" || _T2_SOURCE_INCOMPLETE=true
+    fi
     log "WARNING: $_USER_CONFIG_SRC is a symlink — user config copies left as they are"
     if ! _ucfg_real_is_extra; then
         _ucfg_gap "*" "config directory is a symlink; list its real directory in GENESIS_BACKUP_EXTRA_DIRS"
@@ -1793,6 +1796,9 @@ else
                 _EXTRA_PARTIAL=$((_EXTRA_PARTIAL + 1))
                 _EXTRA_PARTIAL_LABELS+=("$(LC_ALL=C printf '%q' "$_rel" | cut -c1-200)")
                 _EXTRA_PARTIAL_DETAIL+=("${_EXTRA_PARTIAL_LABELS[-1]}"$'\t'"$_tar_summary")
+            elif [ "$_abs" = "$_T2_CONFIG_TARGET" ] && [ "$_tar_rc" -eq 0 ]; then
+                # Only this run's authenticated, restorable archive covers §6g.
+                _T2_CONFIG_ARCHIVE="$_name"
             fi
         else
             rm -f "$_gpg_tmp"
@@ -1804,6 +1810,10 @@ else
         _extra_skip "the list has no entries" "GENESIS_BACKUP_EXTRA_DIRS=$GENESIS_BACKUP_EXTRA_DIRS"
     fi
     log "Extra dirs: $_EXTRA_COUNT archived ($_EXTRA_PARTIAL partial), $_EXTRA_SKIPPED skipped"
+fi
+if [ -n "$_T2_CONFIG_TARGET" ] && [ -z "$_T2_CONFIG_ARCHIVE" ]; then
+    log "WARNING: verified snapshot needs a complete archive of the linked config directory"
+    _T2_SOURCE_INCOMPLETE=true
 fi
 # Local manifest (same format as the off-site COMPLETE marker), written on EVERY run,
 # the setting unset included: a restore without an off-site pull restores only the
@@ -2370,8 +2380,9 @@ else
             || printf '%s\0' //find-failed)
     fi
 
-    # Upload the user config copies (§6g): flat by construction.
-    if [ -d user_config ]; then
+    # With a verified fallback, older flat copies would restore stale settings
+    # at the default path alongside the current real directory. Keep them in Git.
+    if [ -d user_config ] && [ -z "$_T2_CONFIG_ARCHIVE" ]; then
         _backup_tier2_mkdir "${_T2_DIR}/user_config"
         while IFS= read -r -d '' f; do
             if [ "$f" = "//find-failed" ]; then
@@ -2402,10 +2413,12 @@ else
                 _EXTRA_UPLOADED+=("$fname")
                 log "  off-site: uploaded extra/${fname}"
             else
-                # Opt-in payload: it never withholds the core snapshot's COMPLETE marker
-                # (restore would then skip the core data too), but it does mark the off-site
-                # copy unconfirmed below (tier2_status=partial, offsite_confirmed=false).
-                log "WARNING: off-site upload failed for extra/${fname} (core snapshot still COMPLETE)"
+                if [ "$fname" = "$_T2_CONFIG_ARCHIVE" ]; then
+                    log "WARNING: linked config archive upload failed, withholding verified date"
+                    _T2_OK=false
+                else
+                    log "WARNING: off-site upload failed for extra/${fname} (core snapshot still COMPLETE)"
+                fi
                 # Named in COMPLETE (written after this loop) so restore reports the gap.
                 _EXTRA_SKIP_LABELS+=("${fname} (upload failed)")
                 _EXTRA_UPLOAD_FAILED=$((_EXTRA_UPLOAD_FAILED + 1))

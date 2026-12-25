@@ -6406,6 +6406,9 @@ logger or unrelated exceptions with copied text and no provenance.
   files from the new date. The selected COMPLETE record carries the fixed
   settings names and the number of SSH omissions across fresh restores.
   Restore reports them without changing an otherwise successful result.
+  When the config root is a symlink, verified publication requires a clean
+  extra archive of its real target and verifies that archive as core data.
+  Older flat config copies stay outside that date.
   See [verified publication](../reference/transcript-restore.md#enable-verified-publication).
   Persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),

@@ -657,17 +657,17 @@ PYBOUNDARY
             if [ "${#inventory[@]}" -eq 0 ]; then
                 python3 "$_SCRIPT_DIR/lib/restore_selection.py" state "$_RESTORE_WORKSPACE" "$target" empty || die "cannot record inventory"
             else
-                python3 "$_SCRIPT_DIR/lib/restore_selection.py" state "$_RESTORE_WORKSPACE" "$target" expected "${inventory[@]}" || die "cannot record inventory"
+                python3 "$_SCRIPT_DIR/lib/restore_selection.py" state "$_RESTORE_WORKSPACE" "$target" expected -- "${inventory[@]}" || die "cannot record inventory"
             fi
         fi
         while IFS= read -r name; do
             [ -n "$name" ] || continue
             status=0
-            python3 "$_SCRIPT_DIR/lib/restore_selection.py" cached "$_RESTORE_WORKSPACE" "$target" "$name" || status=$?
+            python3 "$_SCRIPT_DIR/lib/restore_selection.py" cached "$_RESTORE_WORKSPACE" "$target" -- "$name" || status=$?
             if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then die "unsafe selected cache payload: $target/$name"; fi
             if [ "$status" -eq 3 ]; then
                 temporary=$(mktemp -p "$_RESTORE_WORKSPACE" .payload.XXXXXX)
-                if backend_get "$snap/$remote/$name" "$temporary" && python3 "$_SCRIPT_DIR/lib/restore_selection.py" publish "$_RESTORE_WORKSPACE" "$target" "$name" "$temporary"; then :
+                if backend_get "$snap/$remote/$name" "$temporary" && python3 "$_SCRIPT_DIR/lib/restore_selection.py" publish "$_RESTORE_WORKSPACE" "$target" -- "$name" "$temporary"; then :
                 else warn "off-site: failed to pull $remote/$name from selected snapshot"; fi
                 rm -f "$temporary"
             fi
@@ -762,7 +762,7 @@ PYBOUNDARY
         done <<<"$names"
         if [ "${#extra_names[@]}" -gt 0 ]; then
             if ! python3 "$_SCRIPT_DIR/lib/restore_selection.py" inventory "$_RESTORE_WORKSPACE" extra >/dev/null; then
-                python3 "$_SCRIPT_DIR/lib/restore_selection.py" state "$_RESTORE_WORKSPACE" extra expected "${extra_names[@]}" || die "cannot record extra inventory"
+                python3 "$_SCRIPT_DIR/lib/restore_selection.py" state "$_RESTORE_WORKSPACE" extra expected -- "${extra_names[@]}" || die "cannot record extra inventory"
             fi
             _selected_pull_component extra extra '^[A-Za-z0-9._-]+\.tar\.gpg$'
             [ ! -d "$BACKUP_DIR/extra" ] || _EXTRA_PULLED=$(find "$BACKUP_DIR/extra" -maxdepth 1 -type f -name '*.tar.gpg' -printf '%f\n')

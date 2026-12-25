@@ -215,6 +215,7 @@ _backup_tier2_put() {
         backend_fence_file "$target" || return 1
     case "$relative" in
         COMPLETE) _backup_listing_has backend_list_strict "$target" ;;
+        "extra/${_T2_CONFIG_ARCHIVE:-}") _T2_VERIFIED_PATHS+=("$target") ;;
         extra/*)
             # Extras use the existing per-archive gap reporting, independently
             # of the required inventory and the final receipt.

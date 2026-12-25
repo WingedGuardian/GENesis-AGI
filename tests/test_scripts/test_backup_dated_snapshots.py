@@ -329,6 +329,92 @@ if _backup_source_available loop named; then exit 1; fi
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "covered", "unrelated-gap", "unlisted", "alias", "missing", "excluded",
+        "partial", "changed", "upload", "source",
+    ],
+)
+def test_guarded_verified_writer_config_fallback(backup_env, tmp_path, case):
+    home = backup_env["home"]
+    real = home / "cfg-real"
+    real.mkdir()
+    (real / "ego.local.yaml").write_bytes(b"cadence: 2\n")
+    (home / ".genesis/config").symlink_to(real, target_is_directory=True)
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    env = {
+        "GENESIS_HOME": str(home / ".genesis"),
+        "GENESIS_BACKUP_NAS_HOST": "writer-fixture",
+        "GENESIS_BACKUP_TIER2_BACKEND": "local",
+        "GENESIS_BACKUP_LOCAL_PATH": str(offsite),
+        "GENESIS_BACKUP_PASSPHRASE": "testpass",
+        "GENESIS_BACKUP_TRANSCRIPT_POOL": "verified",
+        "GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR": str(home / "verified-captures"),
+        "GENESIS_BACKUP_EXTRA_DIRS": "~/cfg-real",
+    }
+    subprocess.run(
+        ["bash", str(_BACKUP.with_name("transcript_pool_migration.sh")), "commission"],
+        env=env | {"HOME": str(home), "GENESIS_DIR": str(backup_env["gd"]), "PATH": os.environ["PATH"]},
+        check=True, capture_output=True,
+    )
+    if case == "unrelated-gap":
+        env["GENESIS_BACKUP_EXTRA_DIRS"] = f"{real}:~/missing"
+    elif case == "unlisted":
+        (home / "other").mkdir()
+        env["GENESIS_BACKUP_EXTRA_DIRS"] = "~/other"
+    elif case == "alias":
+        env["GENESIS_BACKUP_EXTRA_DIRS"] = "~/.genesis/config"
+    elif case == "missing":
+        real.rename(home / "previous")
+    elif case == "excluded":
+        env["GENESIS_BACKUP_EXTRA_EXCLUDES"] = "cfg-real"
+    elif case == "partial":
+        (real / "outside").symlink_to(home / "elsewhere")
+    elif case == "changed":
+        _make_stub(backup_env["bind"] / "tar", f'#!/bin/bash\n{shutil.which("tar")} "$@" || exit $?\nexit 1\n')
+    elif case == "upload":
+        _fail_offsite_cp(backup_env, "extra")
+    elif case == "source":
+        overlays = backup_env["gd"] / "config"
+        overlays.rename(home / "old-overlays")
+        overlays.symlink_to(home / "old-overlays", target_is_directory=True)
+    else:
+        # An old flat copy from before the switch must stay out of the new date.
+        retained = _repo(backup_env) / "user_config/ego.local.yaml.gpg"
+        retained.parent.mkdir()
+        retained.write_bytes(b"unreadable old copy")
+
+    proc = _run_local(backup_env, offsite, env)
+    status = _status(backup_env)
+    assert proc.returncode == 0 and status["tier1_pushed"], proc.stdout + proc.stderr
+    markers = list((offsite / "Genesis/writer-fixture").glob("*/COMPLETE"))
+    if case not in {"covered", "unrelated-gap"}:
+        assert not markers and not status["offsite_core_complete"], proc.stdout
+        if case == "upload":
+            assert status["extra_upload_failed"] == 1
+        if case == "partial":
+            assert status["extra_dirs_partial"] == 1
+        if case in {"source", "changed", "unlisted"}:
+            assert status["extra_dirs"] == 1
+        return
+    assert status["offsite_core_complete"] and len(markers) == 1, proc.stdout
+    [marker] = markers
+    [archive] = (marker.parent / "extra").glob("cfg-real-*.tar.gpg")
+    assert f"extra {archive.name}" in marker.read_text().splitlines()
+    assert not (marker.parent / "user_config/ego.local.yaml.gpg").exists()
+    recovered = subprocess.run(
+        ["tar", "-xOf", "-", "cfg-real/ego.local.yaml"], input=_gpg(home, "-d", str(archive)),
+        check=True, capture_output=True,
+    )
+    assert recovered.stdout == b"cadence: 2\n"
+    if case == "covered":
+        assert status["offsite_confirmed"] and retained.read_bytes() == b"unreadable old copy"
+    else:
+        assert status["tier2_status"] == "partial" and "skipped missing" in marker.read_text()
+
+
 def test_guarded_verified_writer_retains_conflicts_and_omits_retired_files(backup_env, tmp_path):
     home, gd = backup_env["home"], backup_env["gd"]
     offsite = tmp_path / "offsite"

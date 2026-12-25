@@ -286,6 +286,19 @@ opened with the current backup passphrase where applicable, or listed by the
 backend under the name the restore reader selects. The payment vault's
 last-good copy retains its existing explicit gap reporting.
 
+If `~/.genesis/config` is a symlink, list its real directory under your
+home in `GENESIS_BACKUP_EXTRA_DIRS`, for example `~/cfg-real`. Check that
+your archive exclusions leave the settings you need. The verified writer
+requires this run's archive of that exact directory to pass readback,
+transfer and listing checks. A skipped, partial or changing archive blocks
+the date. Unrelated optional archives still report their own gaps.
+
+On a fresh restore, check the files at the original home-relative target
+before reconnecting the link. Restore does not recreate that symlink.
+Review any existing default configuration before changing it. A verified
+date using this archive leaves earlier flat user config copies in Git and
+on earlier dates so they cannot populate the default path on that restore.
+
 When a named optional credential or settings source is missing or no longer
 a regular file, the verified writer omits its retained ciphertext from the
 new date. Check the backup log for the affected names and
