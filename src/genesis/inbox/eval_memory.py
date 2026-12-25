@@ -141,7 +141,7 @@ def _parse_eval_memory_array(text: str) -> list[EvalMemory] | None:
         kind = item.get("kind")
         if not isinstance(content, str) or not content.strip():
             continue
-        if kind not in _VALID_KINDS:
+        if not isinstance(kind, str) or kind not in _VALID_KINDS:
             continue
         raw_tags = item.get("tags")
         if isinstance(raw_tags, list):
@@ -152,7 +152,13 @@ def _parse_eval_memory_array(text: str) -> list[EvalMemory] | None:
         if isinstance(conf, bool) or not isinstance(conf, (int, float)):
             confidence = _DEFAULT_CONFIDENCE
         else:
-            confidence = max(0.0, min(1.0, float(conf)))
+            try:
+                confidence = max(0.0, min(1.0, float(conf)))
+            except OverflowError:
+                # An enormous integer literal overflows float() — same
+                # malformed-entry class as an unhashable kind. Saturate rather
+                # than crash, matching how out-of-range confidences clamp.
+                confidence = 1.0 if conf > 0 else 0.0
         out.append(
             EvalMemory(
                 content=content.strip(),
