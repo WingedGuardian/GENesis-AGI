@@ -64,6 +64,12 @@ def _base(monkeypatch):
     monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "acme/pub")
     monkeypatch.setenv("_TEST_REQUIRED_SCHEDULED_REVIEWS", "leaks")
     monkeypatch.setenv("_TEST_GH_COMPARE_STATUS", "ahead")  # ancestor unless overridden
+    # A PR in this repository with a readable file list: relief is never carried
+    # forward on a fork PR, and the fork flag has to be readable to say so.
+    monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", json.dumps({"isCrossRepository": False}))
+    monkeypatch.setenv(
+        "_TEST_GH_PR_FILES", json.dumps({"filename": "src/x.py", "previous_filename": None})
+    )
 
 
 def _gate(relief_out=None):
