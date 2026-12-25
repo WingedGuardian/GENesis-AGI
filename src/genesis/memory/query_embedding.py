@@ -451,8 +451,23 @@ async def resolve_recall_query(query: str, db, prepared: RecallQuery | None) -> 
     return prepared
 
 
-async def embed_prepared(provider: EmbeddingProvider, recall: RecallQuery) -> list[float]:
-    """Run the existing cache and provider chain only with authorized input."""
+async def embed_prepared(
+    provider: EmbeddingProvider,
+    recall: RecallQuery,
+    *,
+    deadline: float | None = None,
+    sink: dict | None = None,
+) -> list[float]:
+    """Run the existing cache and provider chain only with authorized input.
+
+    ``deadline`` and ``sink`` go to ``EmbeddingProvider.embed`` only when set,
+    so a caller with neither calls the provider exactly as before.
+    """
     if _checked(recall).outbound is None:
         raise QueryEmbeddingWithheld(recall.reason or "withheld")
-    return await provider.embed(recall.outbound)
+    extra: dict = {}
+    if deadline is not None:
+        extra["deadline"] = deadline
+    if sink is not None:
+        extra["sink"] = sink
+    return await provider.embed(recall.outbound, **extra)

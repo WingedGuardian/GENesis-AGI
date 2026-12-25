@@ -250,6 +250,10 @@ async def test_budget_mode_folds_the_lane_embed_into_the_embed_timing():
     [
         ({"vector_lane_missing": True}, "semantic search (ran out of time)"),
         (dict(_DONE, vector_lane_missing=True), "semantic search (ran out of time)"),
+        (
+            {"embed_done": True, "embedding_available": False, "embed_deadline_hit": True},
+            "semantic search (ran out of time)",
+        ),
         (dict(_DONE, fts_lane_missing=True), "keyword search (ran out of time)"),
         (dict(_DONE, graph_timed_out=True), "linked memories (ran out of time)"),
         (
@@ -365,6 +369,20 @@ async def test_a_cut_that_removes_no_memory_is_in_the_trace_and_not_announced(fl
     resp, written, _ = await _run(_engine(dict(_DONE, **{flag: True})))
     assert not any(line.startswith("[Recall partial") for line in resp["lines"])
     assert flag in written[0]["degraded_reasons"]
+
+
+async def test_an_embed_cut_by_its_own_deadline_is_timed_out_not_unavailable():
+    flags = {"embed_done": True, "embedding_available": False, "embed_deadline_hit": True}
+    resp, written, _ = await _run(_engine(flags))
+    reasons = written[0]["degraded_reasons"]
+    assert "embed_timed_out" in reasons and "no_embedding" not in reasons
+
+
+async def test_the_embeds_sub_timers_are_in_the_timings():
+    flags = dict(_DONE, embed_cache_get_ms=40.0, embed_remote_ms=250.0, embed_cache_put_ms=15.0)
+    resp, written, _ = await _run(_engine(flags))
+    t = resp["timings_ms"]
+    assert (t["embed_cache_get"], t["embed_remote"], t["embed_cache_put"]) == (40.0, 250.0, 15.0)
 
 
 # --- the steps after recall are cut at the final deadline ------------------------
