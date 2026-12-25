@@ -345,6 +345,7 @@ class TestWiredHooksFenceGuardrail:
             "src/genesis/mcp/tool_policy.py",
             "scripts/antigravity_json.py",
             "scripts/setup_antigravity.py",
+            ".agents/mcp_config.json",
             "scripts/codex_owner_mcp.py",
             "scripts/genesis_mcp_server.py",
             "src/genesis/mcp/antigravity_stdio.py",

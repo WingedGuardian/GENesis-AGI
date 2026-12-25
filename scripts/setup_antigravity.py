@@ -7,6 +7,8 @@ import fcntl
 import fnmatch
 import json
 import os
+import platform
+import shutil
 import stat
 import sys
 import tempfile
@@ -198,20 +200,30 @@ def setup(home, *, check=False, dry_run=False, remove=False, policy_path=POLICY)
         return int(bool(excluded))
 
 
+def participating(home):
+    return (platform.system() == "Linux" and platform.machine() == "x86_64"
+            and (os.environ.get("GENESIS_INSTALL_ANTIGRAVITY") == "1"
+                 or shutil.which("agy") is not None or (home / ".local/bin/agy").is_file()
+                 or (home / ".local/share/genesis/harnesses/bin/agy").is_file()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="exit 1 for drift or conflicts")
     mode.add_argument("--dry-run", action="store_true", help="report changes without writing")
     parser.add_argument("--remove", action="store_true", help="remove only exact Genesis grants")
+    parser.add_argument("--if-installed", action="store_true", help="exit 3 on hosts without a supported CLI")
     args = parser.parse_args()
+    if args.if_installed and not participating(Path.home()):
+        return 3
     try:
         policy = POLICY if args.remove else runtime_root(ROOT) / POLICY.relative_to(ROOT)
     except SystemExit:
         print("Antigravity setup could not locate the primary checkout.", file=sys.stderr)
         return 2
     try:
-        return setup(Path.home(), policy_path=policy, **vars(args))
+        return setup(Path.home(), policy_path=policy, check=args.check, dry_run=args.dry_run, remove=args.remove)
     except (OSError, ValueError, RecursionError, RuntimeError, AttributeError):
         print("Antigravity setup incomplete. Check file safety, JSON and concurrent changes.", file=sys.stderr)
         return 2

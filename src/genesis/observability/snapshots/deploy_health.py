@@ -77,6 +77,11 @@ TIER2_PATHS = (
     ".claude/settings.json",
     "scripts/hooks",
     "pyproject.toml",
+    "scripts/setup_antigravity.py",
+    "scripts/antigravity_json.py",
+    "config/mcp_tool_classification.toml",
+    "src/genesis/mcp/tool_policy.py",
+    ".agents/mcp_config.json",
 )
 
 # Guardian-relevant paths — keep in LOCKSTEP with update.sh GUARDIAN_PATHS

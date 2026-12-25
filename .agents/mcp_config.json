@@ -1,0 +1,69 @@
+{
+  "mcpServers": {
+    "genesis-health": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-S",
+        "-c",
+        "import os, subprocess, sys; root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}, timeout=5).removesuffix(b'\\n'); os.execv(sys.executable, [sys.executable, '-I', '-S', os.fsdecode(root) + '/scripts/antigravity_workspace.py', *sys.argv[1:]])",
+        "--server",
+        "health"
+      ],
+      "tools": {
+        "session_ledger_add": {
+          "eager": true
+        },
+        "session_ledger_update": {
+          "eager": true
+        }
+      }
+    },
+    "genesis-memory": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-S",
+        "-c",
+        "import os, subprocess, sys; root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}, timeout=5).removesuffix(b'\\n'); os.execv(sys.executable, [sys.executable, '-I', '-S', os.fsdecode(root) + '/scripts/antigravity_workspace.py', *sys.argv[1:]])",
+        "--server",
+        "memory"
+      ],
+      "tools": {
+        "memory_recall": {
+          "eager": true
+        },
+        "memory_store": {
+          "eager": true
+        },
+        "procedure_recall": {
+          "eager": true
+        }
+      }
+    },
+    "genesis-outreach": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-S",
+        "-c",
+        "import os, subprocess, sys; root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}, timeout=5).removesuffix(b'\\n'); os.execv(sys.executable, [sys.executable, '-I', '-S', os.fsdecode(root) + '/scripts/antigravity_workspace.py', *sys.argv[1:]])",
+        "--server",
+        "outreach"
+      ],
+      "tools": {}
+    },
+    "genesis-recon": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-S",
+        "-c",
+        "import os, subprocess, sys; root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}, timeout=5).removesuffix(b'\\n'); os.execv(sys.executable, [sys.executable, '-I', '-S', os.fsdecode(root) + '/scripts/antigravity_workspace.py', *sys.argv[1:]])",
+        "--server",
+        "recon"
+      ],
+      "tools": {}
+    }
+  }
+}

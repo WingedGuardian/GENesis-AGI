@@ -4,6 +4,15 @@ Read [CLAUDE.md](CLAUDE.md) for Genesis architecture, memory, services, and
 project rules. Read the [Genesis development skill](.claude/skills/genesis-development/SKILL.md)
 before changing the project.
 
+## Genesis tools
+
+In a trusted workspace, use `agy --no-server` for a dedicated local session.
+The [harness guide](docs/reference/harness-parity.md) explains owner reads,
+the restricted health and memory profile, and account-wide permissions.
+Genesis blocks calls requiring approval even in always-proceed mode.
+Do not register this session, create a charter or pass its identifiers to
+session tools.
+
 ## Checkout and deployment
 
 - Treat the primary checkout (normally `~/genesis`) as the running install.

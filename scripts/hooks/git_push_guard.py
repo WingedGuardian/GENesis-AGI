@@ -8928,6 +8928,7 @@ _HOOK_SURFACE_FILES = (
             "src/genesis/mcp/tool_policy.py",
             "scripts/antigravity_json.py",
             "scripts/setup_antigravity.py",
+            ".agents/mcp_config.json",
             "scripts/codex_external_mcp.py", "scripts/codex_owner_mcp.py",
             "scripts/genesis_mcp_server.py", "src/genesis/mcp/antigravity_stdio.py",
             "scripts/codex_shared_guards.py",
