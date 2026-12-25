@@ -195,7 +195,8 @@ _runtime_held() {
 # The server-loaded changes the running server has not loaded, between the
 # commit it booted from and HEAD. When that commit is unknown, <fallback-from>
 # (this run's pull range) is used instead, and said so. Addressed to the session
-# that ran the command: it names the next step and pages nobody.
+# that ran the command: it names the next step and pages nobody. The step is a
+# restart unless the caller sets _PENDING_NEXT (a restart that would refuse).
 # shellcheck disable=SC2120  # the fallback is optional: status passes none
 _report_pending() {
     local fallback_from="${1:-}" head from changed
@@ -223,7 +224,7 @@ _report_pending() {
                 echo "  The files the server loads match its boot commit again, but since the boot"
                 echo "  HEAD has held other runtime files (at ${_HELD_OTHER:0:12}). The server imports src/"
                 echo "  lazily, so it may run some of them until it restarts."
-                echo "  Next step, once no validation holds the lock: scripts/deploy_code_only.sh restart"
+                echo "  Next step, once no validation holds the lock: ${_PENDING_NEXT:-scripts/deploy_code_only.sh restart}"
                 return 0
             elif [ "$rc" -ne 0 ]; then
                 echo "  NOTE: cannot compare every commit HEAD has held since the boot with the boot commit."
@@ -236,7 +237,7 @@ _report_pending() {
     echo "  PENDING: the running server has not loaded these changes. It imports src/ lazily,"
     echo "  so until it restarts it can run a mix of old and new code:"
     echo "$changed" | sed 's/^/          /'
-    echo "  Next step, once no validation holds the lock: scripts/deploy_code_only.sh restart"
+    echo "  Next step, once no validation holds the lock: ${_PENDING_NEXT:-scripts/deploy_code_only.sh restart}"
     echo "  (launch it detached; the header of the script has the command)."
 }
 

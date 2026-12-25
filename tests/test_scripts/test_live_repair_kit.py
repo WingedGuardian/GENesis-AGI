@@ -683,13 +683,16 @@ def test_deploy_code_only_survives_a_head_without_the_kit(station):
 
 def test_deploy_code_only_installs_only_past_the_state_refusal():
     """The kit is the version of the code that wrote the update state, so
-    deploy_code_only.sh never installs over a state (its refusal dies first)."""
+    deploy_code_only.sh never installs over a state (its refusal dies first).
+    On `live` the rebuild installs it before its readiness read too (#6003),
+    as update.sh does; both installs come after the refusal."""
     text = (REPO / "scripts" / "deploy_code_only.sh").read_text()
     refusal = text.index("# END update-state-refusal")
-    install = text.index('lib/live_repair_kit.py" install')
+    installs = [m.start() for m in re.finditer(re.escape('lib/live_repair_kit.py" install'), text)]
     unmoved = text.index("_checkout_unmoved || _restart_or_refuse\n")
-    pull_exit = text.index('if [ "$MODE" = pull ]; then')
-    assert refusal < unmoved < install < pull_exit
+    pull_exit = text.index('\nif [ "$MODE" = pull ]; then')  # the top-level pull exit
+    assert len(installs) == 2 and all(refusal < at for at in installs)
+    assert refusal < unmoved < installs[-1] < pull_exit
 
 
 # ── bootstrap installs the kit ──────────────────────────────────────────────

@@ -17,10 +17,19 @@
 #            tree applies by itself (Claude Code hooks, docs), or to stage code
 #            for a later restart. Any range is accepted: the report names every
 #            change the running server has not loaded, and the next step.
-#   restart  restart genesis-server on the tree as it stands; no fetch. The one
-#            mode that runs on `live`, the integration branch
-#            scripts/deploy_candidates builds from the deploy manifest; deploy and
-#            pull refuse there and name the rebuild instead.
+#   restart  restart genesis-server on the tree as it stands; no fetch.
+#   On `live`, the integration branch scripts/deploy_candidates builds from the
+#            deploy manifest, nothing is fast-forwarded from upstream (that would
+#            drop every candidate): pull and deploy run the engine's rebuild
+#            instead (fetch main, retire merged candidates, re-merge the rest at
+#            their pinned commits), under the lock and marker this run holds, and
+#            name each candidate it retired or left out. pull then reports as
+#            above and does not restart. deploy stops the server first, as above,
+#            then rebuilds, then starts it with the same checks and health wait;
+#            on `live` it always restarts. A refused rebuild prints the engine's
+#            reason, starts a server deploy stopped again on the unchanged tree,
+#            and does nothing else (the excused files it reset stay reset, backed
+#            up). restart runs on `live` as it stands.
 #   status   read-only, takes no lock: the commit the server booted from, HEAD,
 #            the server's MainPID and invocation, and what runs beside the commit
 #            (runtime-edits, runtime-overrides), and the validation bracket's
@@ -39,11 +48,14 @@
 #   the update.lock, EXCLUSIVE and QUEUING (update.sh keeps `flock -n`, so it
 #     REFUSES while a validation holds the lock shared);
 #   refusals BEFORE anything changes: a linked worktree, an unfinished update.sh
-#     run, a branch other than main (restart also accepts `live` when the deploy
-#     manifest names this repository; a manifest it cannot read refuses), a
+#     run, a branch other than main (or `live` when the deploy manifest names
+#     this repository; a manifest it cannot read refuses), a
 #     dirty tree, a unit that runs a different venv or from a different directory, a live foreign deploy marker, and a
 #     venv that does not match the pyproject.toml being deployed (that one needs
-#     update.sh, which reinstalls). deploy and restart also refuse untracked
+#     update.sh, which reinstalls; on `live` only the rebuild can name that
+#     pyproject.toml, so it is checked AFTER the move: deploy starts the server
+#     again on the rebuilt tree, pull reports the remedy as the next step; both
+#     queue a critical alert and exit 1). deploy and restart also refuse untracked
 #     files under src/, config/ or pyproject.toml, and a server running outside
 #     the unit (update.sh's fallback), which a restart would not replace, and,
 #     just before the server is first touched, a Claude Code session the server
@@ -68,9 +80,10 @@
 #     in a critical alert: refusing then would leave it down;
 #   the deploy marker for the whole run (the watchdog defers; a dashboard update
 #     or a restore cannot start underneath).
-# pull and deploy add a bounded fetch and a fast-forward-only merge. deploy and
+# pull and deploy add a bounded fetch and a fast-forward-only merge (on `live`,
+# the rebuild). deploy and
 # restart add a Guardian pause (no false "Genesis down" alert or paid diagnosis)
-# and a health wait sized the way update.sh sizes its own. deploy skips the stop
+# and a health wait sized the way update.sh sizes its own. deploy on main skips the stop
 # and the restart when the files the server loads (src/, config/,
 # pyproject.toml, and the scripts it keeps imported: _RUNTIME_RELOAD_SCRIPTS in
 # lib/deploy_status.sh) are the ones it booted from, after the merge and at every
@@ -348,6 +361,13 @@ echo "  Lock held (exclusive): $LOCK_FILE"
 _PHASE="checks"
 _ALERTED=""
 _RESET_NOTE=""
+# Added to the failure alert below when a step knows more than the phase says.
+_ALERT_DETAIL=""
+# The next step the pull report names instead of a restart (lib/deploy_status.sh);
+# cleared so an inherited value can change neither the report nor `status`.
+_PENDING_NEXT=""
+# Set by the pull on `live` whose rebuilt tree the venv cannot run.
+_PULL_VENV_MISMATCH=""
 _cleanup() {
     local rc=$?
     # A second signal during cleanup must not cut it short (skipping the marker
@@ -372,7 +392,7 @@ _cleanup() {
         _sha="$(git -C "$GENESIS_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
         queue_alert critical deploy-code-only \
             "code-only deploy failed at phase $_PHASE ($_sha)" \
-            "The code-only deploy ($MODE) stopped at phase '$_PHASE'. The tree is at $_sha and was NOT reverted (by design).${_restarted_note}${_resets_note} If the merge ran but no restart did, a running server still has the old code in memory and imports new files lazily. Converge by hand: journalctl --user -u genesis-server -n 50, then scripts/deploy_code_only.sh restart."
+            "The code-only deploy ($MODE) stopped at phase '$_PHASE'. The tree is at $_sha and was NOT reverted (by design).${_restarted_note}${_resets_note}${_ALERT_DETAIL:+ $_ALERT_DETAIL} If the merge ran but no restart did, a running server still has the old code in memory and imports new files lazily. Converge by hand: journalctl --user -u genesis-server -n 50, then scripts/deploy_code_only.sh restart."
     fi
     _guardian_resume
     _release_deploy_marker
@@ -407,13 +427,14 @@ fi
 # END update-state-refusal
 # `live`, the integration branch scripts/deploy_candidates builds from the deploy
 # manifest, is never pulled into: a fast-forward from upstream would drop every
-# candidate. restart runs on it as it stands; the rebuild moves it (#2978).
+# candidate. restart runs on it as it stands; pull and deploy move it with the
+# engine's rebuild (#2978, #6003).
+_ON_LIVE=""
 _live_rc=0
 genesis_live_checkout "$GENESIS_ROOT" || _live_rc=$?
 case "$_live_rc" in
     0)
-        [ "$MODE" = restart ] \
-            || die "$GENESIS_ROOT is on live, which the deploy manifest builds, and a $MODE would pull into it. Run scripts/deploy_candidates rebuild, then scripts/deploy_code_only.sh restart."
+        _ON_LIVE=1
         # Spelled as _checkout_unmoved reads it before the restart (`--short`,
         # which prints heads/live when a tag shares the name).
         _branch="$(git -C "$GENESIS_ROOT" symbolic-ref --short -q HEAD || true)"
@@ -427,6 +448,19 @@ case "$_live_rc" in
         die "cannot tell whether $GENESIS_ROOT is on the live branch the deploy manifest builds (the manifest or git could not be read). Nothing was deployed."
         ;;
 esac
+# The engine of `live` takes its root from its own path, never from the
+# environment, so it rebuilds the checkout it lives in: that must be this one.
+# GENESIS_DEPLOY_CANDIDATES_ENGINE is a TEST seam, read only beside the
+# GENESIS_DEPLOY_ROOT one: a stub stands in for the engine, which would otherwise
+# rebuild this script's own checkout rather than the fixture.
+_ENGINE="$_SELF_DIR/deploy_candidates.py"
+if [ -n "${GENESIS_DEPLOY_ROOT:-}" ] && [ -n "${GENESIS_DEPLOY_CANDIDATES_ENGINE:-}" ]; then
+    _ENGINE="$GENESIS_DEPLOY_CANDIDATES_ENGINE"
+fi
+if [ -n "$_ON_LIVE" ] && [ "$MODE" != restart ] && [ "$_ENGINE" = "$_SELF_DIR/deploy_candidates.py" ] \
+    && [ "$(unset CDPATH; cd -- "$_SELF_DIR/.." && pwd -P)" != "$(unset CDPATH; cd -- "$GENESIS_ROOT" && pwd -P)" ]; then
+    die "the live engine $_ENGINE acts on the checkout it lives in, not $GENESIS_ROOT: run that checkout's own scripts/deploy_code_only.sh. Nothing changed."
+fi
 # After the branch check, on purpose: anything sourced before it runs first, so a
 # candidate editing it could switch the refusal off.
 # shellcheck source=scripts/lib/gnu_timeout.sh
@@ -505,10 +539,13 @@ _extras_advisory() {
 # command in <remedy>, which does. Exit 3 is the one difference a reinstall
 # cannot fix: this interpreter is outside the incoming requires-python (too old,
 # or too new for its upper bound).
+# _DEPS_RC keeps the gate's exit (3: the Python version, which no reinstall fixes).
+_DEPS_RC=0
 _deps_ok() {
     local what="$1" remedy="$2" out rc=0 pyproject
     pyproject="$(cat)"
     out="$(printf '%s\n' "$pyproject" | "$VENV_DIR/bin/python" -P "$_SELF_DIR/lib/venv_matches_pyproject.py" "$GENESIS_ROOT" 2>&1)" || rc=$?
+    _DEPS_RC="$rc"
     case "$rc" in
         0)
             _extras_advisory "$what" "$pyproject"
@@ -620,7 +657,7 @@ _restart_or_refuse() {
     echo "  The server is stopped, so it is restarted on the tree as it stands ($SHA), health-checked, and alerted." >&2
 }
 
-# deploy's stop before the fast-forward. _STOPPED stays set until the server is
+# deploy's stop before the fast-forward (on `live`, the rebuild). _STOPPED stays set until the server is
 # started again; the exit trap starts it if this run ends first, so a failure
 # never leaves it down.
 _STOPPED=""
@@ -635,7 +672,11 @@ _stop_for_deploy() {
     # resumes the Guardian and pages no one.
     _refuse_if_sessions
     _PHASE="stopping"
-    echo "  Stopping genesis-server before the fast-forward…"
+    if [ -n "$_ON_LIVE" ]; then
+        echo "  Stopping genesis-server before the rebuild…"
+    else
+        echo "  Stopping genesis-server before the fast-forward…"
+    fi
     _STOPPED=1
     systemctl --user stop genesis-server {_UPDATE_LOCK_FD}>&-
     _PHASE="stopped"
@@ -651,6 +692,140 @@ _stop_for_deploy() {
 # maintenance process; gc.auto=0 alone already stops the gc and prune, and covers
 # a git that runs `gc --auto` directly. An older git ignores an unknown key.
 _GIT_NO_AUTO_MAINT=(-c gc.autoDetach=false -c maintenance.auto=false -c gc.auto=0)
+
+# The files the range $_head..$_upstream changes under the given paths.
+# --no-renames: with rename detection on (git's default), a file MOVED out of a
+# path lists only its destination.
+_range_changed() { git -C "$GENESIS_ROOT" diff --no-renames --name-only "$_head" "$_upstream" -- "$@"; }
+
+# Advisory, for the range $_head..$_upstream: what this deploy does NOT activate.
+# scripts/hooks is on the snapshot's list but is applied here: the tree runs the
+# Claude Code hooks, and the git hook copies are synced after the move.
+_activation_notes() {
+    local _tier2 _guardian _watchgod _activation _host _wg
+    mapfile -t _tier2 < <(_both_refs _deploy_health_paths TIER2_PATHS | grep -vx 'scripts/hooks' || true)
+    mapfile -t _guardian < <(_both_refs _deploy_health_paths GUARDIAN_HOST_PATHS)
+    mapfile -t _watchgod < <(_both_refs _watchgod_paths)
+    if [ "${#_tier2[@]}" -eq 0 ] || [ "${#_guardian[@]}" -eq 0 ]; then
+        echo "  NOTE: cannot read the deploy-health path lists at either end of this range;"
+        echo "        the notes on activation paths and host Guardian code are skipped."
+    fi
+    if [ "${#_tier2[@]}" -gt 0 ]; then
+        _activation="$(_range_changed "${_tier2[@]}" || true)"
+        if [ -n "$_activation" ]; then
+            echo "  NOTE: this range changes activation paths a code-only deploy does not apply"
+            echo "        (systemd units, the bootstrap, the Claude Code pin, dependencies). Run scripts/update.sh for those:"
+            echo "$_activation" | sed 's/^/          /'
+        fi
+    fi
+    if [ "${#_guardian[@]}" -gt 0 ]; then
+        _host="$(_range_changed "${_guardian[@]}" || true)"
+        if [ -n "$_host" ]; then
+            echo "  NOTE: this range changes code the host Guardian runs; the host keeps the old copy"
+            echo "        until scripts/update.sh redeploys it:"
+            echo "$_host" | sed 's/^/          /'
+        fi
+    fi
+    if [ "${#_watchgod[@]}" -gt 0 ]; then
+        _wg="$(_range_changed "${_watchgod[@]}" || true)"
+        if [ -n "$_wg" ]; then
+            echo "  NOTE: this range changes code genesis-tmp-watchgod runs from the tree; the running"
+            echo "        watchgod keeps its old copy until it restarts (scripts/update.sh restarts it):"
+            echo "$_wg" | sed 's/^/          /'
+        fi
+    fi
+}
+
+# ── Excused local edits a move would overwrite ───────────────────────
+# AGENTS.md and config/procedure_triggers.yaml are machine-written and excused by
+# the dirty-tree refusal, so a move over a local edit to one would abort. They are
+# backed up (the timestamp-pid root is shared with update.sh) and reset to HEAD
+# first. Which ones is the predicate passed in: _needs_reset on main, where the
+# range is known (edited AND changed by it); _needs_reset_live on `live`, where
+# the rebuild's tip is not known until it runs (edited at all). _reset holds them.
+_RESETTABLE=(AGENTS.md config/procedure_triggers.yaml)
+_reset=()
+_excused_edit() {
+    git -C "$GENESIS_ROOT" ls-files --error-unmatch "$1" >/dev/null 2>&1 \
+        && ! git -C "$GENESIS_ROOT" diff --quiet HEAD -- "$1" 2>/dev/null
+}
+_needs_reset() { _excused_edit "$1" && [ -n "$(_range_changed "$1")" ]; }
+_needs_reset_live() { _excused_edit "$1"; }
+
+# Before any stop: back up each edit <predicate> names, while the server is
+# still untouched.
+_backup_resets() {
+    local f
+    _reset=()
+    for f in "${_RESETTABLE[@]}"; do
+        if "$1" "$f"; then
+            _reset+=("$f")
+        fi
+    done
+    for f in "${_reset[@]}"; do
+        if ! _ephemeral_backup "$f" "$EPHEMERAL_BACKUP_ROOT"; then
+            die "could not back up local edits to $f under $EPHEMERAL_BACKUP_ROOT — server NOT stopped; nothing changed."
+        fi
+        echo "  Backed up local edits to $f: $EPHEMERAL_BACKUP_ROOT/$f"
+    done
+}
+
+# After the stop (or where a stop would be): a stop hook or another writer may
+# have changed a file since the first copy (its newer content is saved apart
+# rather than over the first), or first dirtied one during the stop.
+_backup_late_resets() {
+    local f r
+    for f in "${_reset[@]}"; do
+        _ephemeral_backup_is_current "$f" "$EPHEMERAL_BACKUP_ROOT" && continue
+        if ! _ephemeral_backup "$f" "$EPHEMERAL_BACKUP_ROOT/late"; then
+            die "could not back up local edits to $f under $EPHEMERAL_BACKUP_ROOT/late — leaving the edit in place."
+        fi
+        echo "  Backed up updated local edits to $f: $EPHEMERAL_BACKUP_ROOT/late/$f"
+    done
+    for f in "${_RESETTABLE[@]}"; do
+        for r in "${_reset[@]}"; do
+            [ "$r" = "$f" ] && continue 2
+        done
+        if "$1" "$f"; then
+            if ! _ephemeral_backup "$f" "$EPHEMERAL_BACKUP_ROOT/late"; then
+                die "could not back up local edits to $f under $EPHEMERAL_BACKUP_ROOT/late — leaving the edit in place."
+            fi
+            echo "  Backed up local edits made during the stop to $f: $EPHEMERAL_BACKUP_ROOT/late/$f"
+            _reset+=("$f")
+        fi
+    done
+}
+
+# Reset each backed-up file to HEAD for the <what> (merge, rebuild), with
+# genesis-checkout.lock held.
+_apply_resets() {
+    local f
+    for f in "${_reset[@]}"; do
+        echo "  Resetting $f to HEAD for the $1; its local edits are saved under $EPHEMERAL_BACKUP_ROOT."
+        if genesis_without_checkout_lock git -C "$GENESIS_ROOT" checkout HEAD -- "$f"; then
+            _RESET_NOTE="$_RESET_NOTE $f"
+        else
+            die "could not reset $f to HEAD; its local edit is left in place and backed up under $EPHEMERAL_BACKUP_ROOT."
+        fi
+    done
+}
+
+# BEGIN stale-index-lock (#3792): a dead git's .git/index.lock would make every
+# index write that follows fail; retire it when no process holds it. Called with
+# genesis-checkout.lock held.
+_retire_stale_index_lock() {
+    local _sil_rc=0 _sil_out
+    _sil_out="$(python3 -I -S "$_SELF_DIR/lib/stale_index_lock.py" "$GENESIS_ROOT" 2>&1)" || _sil_rc=$?
+    case "$_sil_rc" in
+        0) case "$_sil_out" in *"left "*) echo "  $_sil_out" ;; esac ;;
+        3)
+            echo "  $_sil_out"
+            queue_alert warning deploy-code-only "code-only deploy: cleared a stale .git/index.lock" "$_sil_out"
+            ;;
+        *) echo "  WARNING: ${_sil_out:-stale-index-lock check failed (exit $_sil_rc)}" ;;
+    esac
+}
+# END stale-index-lock
 
 # ── Pull ──────────────────────────────────────────────────────────────
 # The pull for <branch>: a bounded fetch of that branch's configured upstream,
@@ -695,15 +870,6 @@ _pull() {
     # a refusal leaves the tree untouched. update.sh merges it and reinstalls.
     git -C "$GENESIS_ROOT" show "$_upstream:pyproject.toml" | _deps_ok "$_upstream" "scripts/update.sh" \
         || exit 1
-    # --no-renames: with rename detection on (git's default), a file MOVED out of
-    # a path lists only its destination.
-    _range_changed() { git -C "$GENESIS_ROOT" diff --no-renames --name-only "$_head" "$_upstream" -- "$@"; }
-    _needs_reset() {
-        local _path="$1"
-        git -C "$GENESIS_ROOT" ls-files --error-unmatch "$_path" >/dev/null 2>&1 \
-            && ! git -C "$GENESIS_ROOT" diff --quiet HEAD -- "$_path" 2>/dev/null \
-            && [ -n "$(_range_changed "$_path")" ]
-    }
     _hidden_dirty="$(_genesis_hidden_dirty_lines "$GENESIS_ROOT")" \
         || die "cannot inspect files hidden by assume-unchanged or skip-worktree — nothing changed."
     while IFS= read -r _hidden_line; do
@@ -742,54 +908,8 @@ _pull() {
         printf '%s' "$_collisions" | sed 's/^/         /' >&2
         die "move them aside first (scripts/update.sh carries .claude/settings.local.json, .serena/project.yml and src/genesis/identity/USER.md across) — nothing changed."
     fi
-    # Advisory: what this deploy does NOT activate. scripts/hooks is on the
-    # snapshot's list but is applied here: the tree runs the Claude Code hooks,
-    # and the git hook copies are synced after the merge.
-    mapfile -t _tier2 < <(_both_refs _deploy_health_paths TIER2_PATHS | grep -vx 'scripts/hooks' || true)
-    mapfile -t _guardian < <(_both_refs _deploy_health_paths GUARDIAN_HOST_PATHS)
-    mapfile -t _watchgod < <(_both_refs _watchgod_paths)
-    if [ "${#_tier2[@]}" -eq 0 ] || [ "${#_guardian[@]}" -eq 0 ]; then
-        echo "  NOTE: cannot read the deploy-health path lists at either end of this range;"
-        echo "        the notes on activation paths and host Guardian code are skipped."
-    fi
-    if [ "${#_tier2[@]}" -gt 0 ]; then
-        _activation="$(_range_changed "${_tier2[@]}" || true)"
-        if [ -n "$_activation" ]; then
-            echo "  NOTE: this range changes activation paths a code-only deploy does not apply"
-            echo "        (systemd units, the bootstrap, the Claude Code pin, dependencies). Run scripts/update.sh for those:"
-            echo "$_activation" | sed 's/^/          /'
-        fi
-    fi
-    if [ "${#_guardian[@]}" -gt 0 ]; then
-        _host="$(_range_changed "${_guardian[@]}" || true)"
-        if [ -n "$_host" ]; then
-            echo "  NOTE: this range changes code the host Guardian runs; the host keeps the old copy"
-            echo "        until scripts/update.sh redeploys it:"
-            echo "$_host" | sed 's/^/          /'
-        fi
-    fi
-    if [ "${#_watchgod[@]}" -gt 0 ]; then
-        _wg="$(_range_changed "${_watchgod[@]}" || true)"
-        if [ -n "$_wg" ]; then
-            echo "  NOTE: this range changes code genesis-tmp-watchgod runs from the tree; the running"
-            echo "        watchgod keeps its old copy until it restarts (scripts/update.sh restarts it):"
-            echo "$_wg" | sed 's/^/          /'
-        fi
-    fi
-    # Back up every excused edit this range will reset while the server is still
-    # untouched. The timestamp-pid root is shared with update.sh.
-    _reset=()
-    for _f in AGENTS.md config/procedure_triggers.yaml; do
-        if _needs_reset "$_f"; then
-            _reset+=("$_f")
-        fi
-    done
-    for _f in "${_reset[@]}"; do
-        if ! _ephemeral_backup "$_f" "$EPHEMERAL_BACKUP_ROOT"; then
-            die "could not back up local edits to $_f under $EPHEMERAL_BACKUP_ROOT — server NOT stopped; nothing changed."
-        fi
-        echo "  Backed up local edits to $_f: $EPHEMERAL_BACKUP_ROOT/$_f"
-    done
+    _activation_notes
+    _backup_resets _needs_reset
     # deploy stops the server BEFORE the fast-forward, as update.sh does: the
     # editable install imports src/ from disk, so a live server would serve
     # requests against a mix of old and new modules until its restart. pull keeps
@@ -801,19 +921,7 @@ _pull() {
     if ! genesis_checkout_lock "$GENESIS_ROOT"; then
         die "checkout busy (a Claude launch holds genesis-checkout.lock); nothing changed"
     fi
-    # BEGIN stale-index-lock (#3792): a dead git's .git/index.lock would make
-    # every index write below fail; retire it when no process holds it.
-    _sil_rc=0
-    _sil_out="$(python3 -I -S "$_SELF_DIR/lib/stale_index_lock.py" "$GENESIS_ROOT" 2>&1)" || _sil_rc=$?
-    case "$_sil_rc" in
-        0) case "$_sil_out" in *"left "*) echo "  $_sil_out" ;; esac ;;
-        3)
-            echo "  $_sil_out"
-            queue_alert warning deploy-code-only "code-only deploy: cleared a stale .git/index.lock" "$_sil_out"
-            ;;
-        *) echo "  WARNING: ${_sil_out:-stale-index-lock check failed (exit $_sil_rc)}" ;;
-    esac
-    # END stale-index-lock
+    _retire_stale_index_lock
     if [ "$MODE" = deploy ]; then
         _read_baseline
         if [ -n "$SERVING" ] && _runtime_held "$_upstream"; then
@@ -822,28 +930,7 @@ _pull() {
             _stop_for_deploy
         fi
     fi
-    # A stop hook or another writer may have changed a file since the first
-    # copy. Save its newer content separately rather than overwrite the first.
-    for _f in "${_reset[@]}"; do
-        _ephemeral_backup_is_current "$_f" "$EPHEMERAL_BACKUP_ROOT" && continue
-        if ! _ephemeral_backup "$_f" "$EPHEMERAL_BACKUP_ROOT/late"; then
-            die "could not back up local edits to $_f under $EPHEMERAL_BACKUP_ROOT/late — leaving the edit in place."
-        fi
-        echo "  Backed up updated local edits to $_f: $EPHEMERAL_BACKUP_ROOT/late/$_f"
-    done
-    # Stop hooks or other writers can first dirty an excused path during the stop.
-    for _f in AGENTS.md config/procedure_triggers.yaml; do
-        for _r in "${_reset[@]}"; do
-            [ "$_r" = "$_f" ] && continue 2
-        done
-        if _needs_reset "$_f"; then
-            if ! _ephemeral_backup "$_f" "$EPHEMERAL_BACKUP_ROOT/late"; then
-                die "could not back up local edits to $_f under $EPHEMERAL_BACKUP_ROOT/late — leaving the edit in place."
-            fi
-            echo "  Backed up local edits made during the stop to $_f: $EPHEMERAL_BACKUP_ROOT/late/$_f"
-            _reset+=("$_f")
-        fi
-    done
+    _backup_late_resets _needs_reset
     # The tree's state before this run touches it, leaving out the files reset
     # below: a merge git refuses counts as "nothing merged" only when HEAD and
     # this status come back unchanged.
@@ -854,14 +941,7 @@ _pull() {
     }
     _status_before="$(_status_outside_resets)" || _status_before="unreadable before"
     _PHASE="merging"
-    for _f in "${_reset[@]}"; do
-        echo "  Resetting $_f to HEAD for the merge; its local edits are saved under $EPHEMERAL_BACKUP_ROOT."
-        if genesis_without_checkout_lock git -C "$GENESIS_ROOT" checkout HEAD -- "$_f"; then
-            _RESET_NOTE="$_RESET_NOTE $_f"
-        else
-            die "could not reset $_f to HEAD; its local edit is left in place and backed up under $EPHEMERAL_BACKUP_ROOT."
-        fi
-    done
+    _apply_resets merge
     # Safe for this script to merge the tree it runs from: git REPLACES a changed
     # file rather than rewriting it in place, so bash keeps reading the old copy
     # (measured, git 2.43). update.sh copies itself to temp instead.
@@ -901,6 +981,8 @@ _pull() {
 # someone modified; its non-zero exits are reported, never fatal.
 _sync_git_hooks() {
     local s="$GENESIS_ROOT/scripts/hooks/sync-hooks.sh" rc=0
+    # On `live` the engine restores and syncs them after its own move.
+    [ -z "$_ON_LIVE" ] || return 0
     if [ ! -f "$s" ]; then
         echo "  NOTE: $s is missing; the git hook copies were not synced."
         return 0
@@ -929,13 +1011,162 @@ _queue_code_intel_index() {
     fi
 }
 
+# ── Rebuild (on `live`) ───────────────────────────────────────────────
+# pull and deploy on `live`: the engine's rebuild (deploy_candidates.py rebuild:
+# fetch origin/main, readiness, retire merged candidates, re-merge the rest at
+# their pinned commits, one move, the git hook sync; it never restarts). Run
+# directly, as update.sh runs it, not through scripts/deploy_candidates, whose
+# own update.lock would wait on this run's: the lock goes over by fd, and the
+# deploy marker the entry would take is already this run's. No
+# DEPLOY_CANDIDATES_OWN_STATE_PID: this run keeps no update_state row, so the
+# engine writes its move's own row (what the boot repair reads after a crash)
+# and removes it when done, as for a rebuild run by hand. --expect-branch and
+# --expect-head name what this run checked: elsewhere, the engine moves nothing.
+#
+# deploy stops the server first, exactly as on main (_stop_for_deploy: the
+# Guardian pause, the session scan last, the stop), so no request runs against
+# a mix of old and new modules; readiness then judges the checkout the next start
+# runs (the engine's server-down case, as under update.sh). There is no
+# no-restart shortcut on `live`: what the rebuild changes is known only after
+# it, and no read-only engine command names the tip it would build. pull keeps
+# the server running; readiness judges the commit it booted from.
+#
+# The excused edits (AGENTS.md, config/procedure_triggers.yaml) are backed up
+# and reset whenever they are edited, since the rebuild's range is not known
+# before it runs. The install-local ones are never reset: a rebuild that would
+# overwrite one is refused by the engine (git cannot switch over it), and the
+# refusal names update.sh. Sets _PULL_FROM, _CHECKED, _head and _upstream.
+_INSTALL_LOCAL=(.claude/settings.local.json .serena/project.yml src/genesis/identity/USER.md)
+_rebuild_live() {
+    local out rc=0 tip br left f
+    _PULL_FROM="$_CHECKED"
+    # The boot repair kit from HEAD before readiness reads it (update.sh's order).
+    python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME" {_UPDATE_LOCK_FD}>&- \
+        || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
+    _backup_resets _needs_reset_live
+    if ! genesis_checkout_lock "$GENESIS_ROOT"; then
+        die "checkout busy (a Claude launch holds genesis-checkout.lock); nothing changed"
+    fi
+    _retire_stale_index_lock
+    if [ "$MODE" = deploy ]; then
+        _stop_for_deploy
+    fi
+    _backup_late_resets _needs_reset_live
+    # Past the backups the tree is being changed: a failure from here alerts.
+    _PHASE="resetting"
+    _apply_resets rebuild
+    [ -z "$_RESET_NOTE" ] \
+        || echo "  The reset files' local edits are NOT put back: restore them from $EPHEMERAL_BACKUP_ROOT by hand if they are still wanted."
+    # The engine takes genesis-checkout.lock itself for its move.
+    genesis_checkout_unlock
+    echo "  On live: rebuilding it from origin/main and the deploy manifest (never a fast-forward)…"
+    _PHASE="rebuilding"
+    # stdout is kept to name what the rebuild left out; stderr (its refusals) passes through.
+    out="$(DEPLOY_CANDIDATES_LOCK_FD="$_UPDATE_LOCK_FD" DEPLOY_CANDIDATES_EPHEMERAL_RE="$EPHEMERAL_DIRTY_RE" \
+        python3 -I -S "$_ENGINE" rebuild --expect-branch "$_branch" --expect-head "$_CHECKED")" || rc=$?
+    [ -z "$out" ] || printf '%s\n' "$out"
+    tip="$(git -C "$GENESIS_ROOT" rev-parse HEAD 2>/dev/null || echo unreadable)"
+    br="$(git -C "$GENESIS_ROOT" symbolic-ref --short -q HEAD || true)"
+    if [ "$rc" -ne 0 ]; then
+        # A refusal: the checkout where this run left it, and no move row of the
+        # engine's standing (it writes one before its move's first write and
+        # removes it once git refused cleanly or the move finished). HEAD alone
+        # cannot say a killed switch wrote nothing.
+        if [ "$tip" = "$_CHECKED" ] && [ "$br" = "$_branch" ] \
+            && [ ! -e "$UPDATE_STATE_FILE" ] && [ ! -L "$UPDATE_STATE_FILE" ]; then
+            for f in "${_INSTALL_LOCAL[@]}"; do
+                _excused_edit "$f" \
+                    && echo "NOTE: $f is edited locally; if the engine named it above, run scripts/update.sh, which carries it across." >&2
+            done
+            # A server this run stopped goes back up on the same tree; only if
+            # that fails does the exit still alert.
+            if [ -n "$_STOPPED" ]; then
+                echo "  Starting genesis-server again on the unchanged tree…"
+                systemctl --user start genesis-server {_UPDATE_LOCK_FD}>&- && _STOPPED=""
+            fi
+            [ -n "$_STOPPED" ] || _PHASE="checks"
+            die "the rebuild of live refused (exit $rc; the engine's reason is above) — nothing else was done.${_RESET_NOTE:+ Local edits saved under $EPHEMERAL_BACKUP_ROOT for the reset files:$_RESET_NOTE.}"
+        fi
+        _ALERT_DETAIL="The rebuild of live (scripts/deploy_candidates.py rebuild) exited $rc after it began moving the checkout (now ${br:-a detached HEAD} at $tip); scripts/deploy_candidates repair-move puts a half-written tree back."
+        die "the rebuild of live failed after it began moving the checkout (exit $rc; now ${br:-a detached HEAD} at $tip). scripts/deploy_candidates repair-move puts a half-written tree back."
+    fi
+    [ "$br" = "$_branch" ] \
+        || { _ALERT_DETAIL="The rebuild of live finished, but the checkout is on ${br:-a detached HEAD} at $tip."; \
+             die "the rebuild of live finished, but the checkout is on ${br:-a detached HEAD} at $tip, not $_branch."; }
+    # What update.sh requires of a rebuild's tip: origin/main's history with only
+    # rebuild merges of candidates on top.
+    if ! python3 -I -S "$_ENGINE" live-shaped "$tip" >/dev/null {_UPDATE_LOCK_FD}>&-; then
+        _ALERT_DETAIL="The rebuild of live left $tip, which is not a rebuild's tip (deploy_candidates.py live-shaped refused it)."
+        die "the rebuild of live left $tip, which is not a rebuild's tip (see above)."
+    fi
+    _PHASE="rebuilt"
+    _CHECKED="$tip"
+    _head="$_PULL_FROM"
+    _upstream="$tip"
+    # The engine's own plan lines, restated: each candidate this tip does not hold.
+    left="$(printf '%s\n' "$out" | sed -n \
+        -e 's/^  retiring: \(.*\)$/    retired: \1 (its PR is in origin\/main)/p' \
+        -e 's/^  EXCLUDED: /    excluded: /p')"
+    if [ -n "$left" ]; then
+        echo "  Left out of live by this rebuild:"
+        printf '%s\n' "$left"
+    else
+        echo "  No candidate was retired or left out of live."
+    fi
+    if [ "$tip" = "$_PULL_FROM" ]; then
+        echo "  live is unchanged at $tip."
+    else
+        echo "  Rebuilt live: $_PULL_FROM..$tip"
+        _activation_notes
+    fi
+    # The venv must match the rebuilt pyproject.toml, which only the rebuild
+    # could name. A restart would refuse it, so the next step is a reinstall
+    # (update.sh --post-merge), or, when the rebuilt requires-python excludes this
+    # venv's Python (exit 3), a venv no reinstall gives: said in its own alert,
+    # since the generic one would name a restart.
+    if ! _deps_ok "the rebuilt live" "scripts/update.sh --post-merge" < "$GENESIS_ROOT/pyproject.toml"; then
+        local why
+        if [ "$_DEPS_RC" -eq 3 ]; then
+            _PENDING_NEXT="a venv on a Python that satisfies the rebuilt pyproject.toml's requires-python (a reinstall into this venv cannot change its Python)"
+            why="live was rebuilt to $tip, whose pyproject.toml requires-python excludes this venv's Python; a reinstall cannot fix that: it needs $_PENDING_NEXT."
+        else
+            _PENDING_NEXT="scripts/update.sh --post-merge (the venv does not match the rebuilt pyproject.toml)"
+            why="live was rebuilt to $tip but the venv does not match its pyproject.toml; run scripts/update.sh --post-merge, which reinstalls."
+        fi
+        if [ "$MODE" = pull ]; then
+            echo "  The engine's next step above does not apply: the venv must match the rebuilt pyproject.toml first (the step below)."
+            _PULL_VENV_MISMATCH=1
+            _ALERTED=1
+            queue_alert critical deploy-code-only "code-only pull: live rebuilt, venv does not match ($tip)" \
+                "$why genesis-server still runs what it booted from; a restart refuses until then."
+            return 0
+        fi
+        # The server is stopped. As every deploy that ends after its stop, it is
+        # started again on the tree as it stands (never left down), here without
+        # the health window, and the alert says which.
+        local started="genesis-server, stopped for this deploy, was started again on the rebuilt tree without a health check; it may fail on the mismatched venv."
+        if ! systemctl --user start genesis-server {_UPDATE_LOCK_FD}>&-; then
+            started="genesis-server was stopped for this deploy and could NOT be started again: it is DOWN."
+        fi
+        _STOPPED=""
+        _ALERTED=1
+        queue_alert critical deploy-code-only "code-only deploy: live rebuilt, venv does not match ($tip)" "$why $started"
+        die "$why $started"
+    fi
+    [ "$MODE" = pull ] || echo "  (The engine's next step above is this run's own: this deploy restarts genesis-server now.)"
+}
+
 case "$MODE" in
     deploy|pull)
-        _pull "$_branch"
-        # deploy syncs after its restart: the server may be stopped now, and the
-        # sync runs a script from the merged tree that has no reason to lengthen
-        # the outage.
-        [ "$MODE" = deploy ] || _sync_git_hooks
+        if [ -n "$_ON_LIVE" ]; then
+            _rebuild_live
+        else
+            _pull "$_branch"
+            # deploy syncs after its restart: the server may be stopped now, and the
+            # sync runs a script from the merged tree that has no reason to lengthen
+            # the outage.
+            [ "$MODE" = deploy ] || _sync_git_hooks
+        fi
         ;;
     restart)
         # No fetch, so nothing to merge: update.sh --post-merge is what reinstalls.
@@ -957,7 +1188,13 @@ python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME
 if [ "$MODE" = pull ]; then
     _queue_code_intel_index
     _report_pending "$_PULL_FROM"
-    echo "  Pulled — tree at $SHA (no restart)."
+    if [ -n "$_ON_LIVE" ]; then
+        echo "  Rebuilt — live at $SHA (no restart)."
+    else
+        echo "  Pulled — tree at $SHA (no restart)."
+    fi
+    # The tree now holds code this venv cannot run (alerted above): not a success.
+    [ -z "$_PULL_VENV_MISMATCH" ] || exit 1
     exit 0
 fi
 
