@@ -17,6 +17,11 @@ set -euo pipefail
 SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GENESIS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Shared CPU probe for prebuilt binaries (#4730): check_avx2 lives in
+# lib/cpu_probe.sh so bootstrap and host-setup probe identically.
+# shellcheck source=lib/cpu_probe.sh
+. "$SCRIPT_DIR/lib/cpu_probe.sh"
+
 # HOME may be unset in some container environments; derive from passwd (uid,
 # not whoami — robust when the name lookup is missing) and fail closed rather
 # than proceed with HOME="" (which `set -u` would not catch).
@@ -1008,6 +1013,19 @@ OCLI_SHA256_x64="6a29c598a789b57c92c03e560907d3f131a4bd0a068785b1d338a86fc31a58a
 OCLI_SHA256_arm64="c50298e4698fcd1b15fe1a0f096405ad260b5c84d4440882582d0bba1e57bd49"  # pragma: allowlist secret  (public release checksum, not a secret)
 if [[ -z "$OCLI_ARCH" ]]; then
     echo "  OfficeCLI: unsupported arch $(uname -m) — skipping (deliverable-builder uses pandoc/CSV)"
+elif ! check_avx2; then
+    # Optional binary: a CPU that cannot run it skips like an unsupported
+    # arch (above), never aborts the whole bootstrap for it. SIGILL is
+    # never the error message — the requirement is named here (#4730).
+    # Quarantine an already-installed copy: the runtime selects the pinned
+    # path by existence + exec-bit + checksum alone, so leaving a verified
+    # binary in place would still report OfficeCLI ok on a CPU that
+    # SIGILLs on it. Remove it, as the checksum/smoke refusals below do.
+    rm -f "$OCLI_DIR/officecli-linux-$OCLI_ARCH"
+    echo "  OfficeCLI: skipping — needs AVX2 (x86-64-v3); this CPU lacks it (deliverable-builder uses pandoc/CSV)"
+    # Survives update.sh's tail of this output (see the Python path below),
+    # so an update run still names the refusal.
+    echo "OfficeCLI unavailable: needs AVX2 (x86-64-v3); this CPU lacks it, so no OfficeCLI binary was kept or installed (deliverable-builder uses pandoc/CSV)." >> "$GENESIS_DEPLOY_SUMMARY" || true
 else
     OCLI_BIN="$OCLI_DIR/officecli-linux-$OCLI_ARCH"
     _ocli_sha_var="OCLI_SHA256_$OCLI_ARCH"; OCLI_SHA256="${!_ocli_sha_var}"
@@ -1044,7 +1062,23 @@ else
         fi
     fi
     if [[ -x "$OCLI_BIN" ]]; then
-        echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
+        # Post-verify smoke test (#4730): a checksum-matching binary that
+        # cannot execute (e.g. SIGILL) must not be reported as installed.
+        # Optional binary, so refuse it and fall back — never exit 1 here.
+        # The probe runs in an enclosing command group whose output is
+        # redirected, and the warning stays outside it: redirecting the
+        # binary alone does not stop the parent shell printing its own
+        # "Illegal instruction" diagnostic when the child dies by SIGILL,
+        # and SIGILL is never the error message (#4730).
+        if ! { "$OCLI_BIN" --version; } >/dev/null 2>&1; then
+            echo "  WARNING: OfficeCLI --version check failed — binary may be corrupted or incompatible (deliverable-builder uses pandoc/CSV)" >&2
+            rm -f "$OCLI_BIN"
+            # Survives update.sh's tail of this output (see the Python path
+            # below), so an update run still names the refusal.
+            echo "OfficeCLI unavailable: --version check failed — binary may be corrupted or incompatible, so it was removed (deliverable-builder uses pandoc/CSV)." >> "$GENESIS_DEPLOY_SUMMARY" || true
+        else
+            echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
+        fi
     fi
 fi
 echo
