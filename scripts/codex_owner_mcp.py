@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Launch a Genesis MCP server for Codex: the owner's client, or an unattended run.
+"""Launch a Genesis MCP server for Codex or explicitly selected Antigravity.
+
+With --antigravity first, both roles run the primary checkout's restricted
+stdio entry. An older server must reject the new arguments. Never fall back
+to the ordinary full-access invocation.
 
 An owner-operated Codex session gets the same Genesis MCP servers, and the same
 tools, a Claude Code session gets: the ordinary bootstrap, no allowlist. The
@@ -73,12 +77,21 @@ def server_name(args: list[str]) -> str:
 
 def plan(args: list[str], env: Mapping[str, str]) -> tuple[list[str], dict[str, str]] | None:
     """The launcher argv and environment to exec, or None to start nothing."""
-    server = server_name(args)
+    antigravity = args[:1] == ["--antigravity"]
+    server = server_name(args[1:] if antigravity else args)
+    external = is_unattended(env)
+    if external and server not in _FLOOR_SERVERS:
+        return None
     child_env = sanitized_environment(dict(env))
     child_env.pop(PROFILE_ENV, None)
-    if is_unattended(env):
-        if server not in _FLOOR_SERVERS:
-            return None
+    if antigravity:
+        child_env = {k: v for k, v in child_env.items() if not k.startswith("GIT_")}
+        primary = Path(child_env["GENESIS_REPO_ROOT"])
+        child_env["PYTHONPATH"] = str(primary / "src")
+        script = primary / ".claude/mcp/run-mcp-server"
+        role = "external" if external else "owner"
+        return [str(script), "--antigravity", role, "--server", server], child_env
+    if external:
         # Exactly what the external launcher starts (its own launcher path).
         return [str(launcher_path()), "--external-client", "--server", server], child_env
     child_env[PROFILE_ENV] = CLIENT_LABEL
@@ -93,9 +106,12 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"Genesis MCP launcher not found: {launcher}")
     planned = plan(args, os.environ)
     if planned is None:
+        antigravity = args[0] == "--antigravity"
+        client = "Antigravity" if antigravity else "Codex"
+        server = server_name(args[1:] if antigravity else args)
         print(
-            f"Genesis {server_name(args)} server is not available to an unattended "
-            "Codex run; it gets the external health/memory floor only.",
+            f"Genesis {server} server is not available to an unattended "
+            f"{client} run; it gets the external health/memory floor only.",
             file=sys.stderr,
         )
         raise SystemExit(0)
