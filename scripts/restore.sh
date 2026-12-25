@@ -118,6 +118,8 @@ _IDENTITY_RESTORED=0
 _IDENTITY_KEPT=0
 _USER_CONFIG_RESTORED=0
 _USER_CONFIG_KEPT=0
+_CLAUDE_RESTORED=0
+_CLAUDE_KEPT=0
 _EXTRA_RESTORED=0
 # Set by _pull_from_offsite once a snapshot is selected: §4c then restores only
 # the extra archives that snapshot supplied (newline-separated names), never a
@@ -1718,6 +1720,84 @@ if [ -d "$BACKUP_DIR/user_config" ]; then
     fi
 else
     log "User config: no backup directory"
+fi
+
+# ── 4h. User-level Claude Code config (backup.sh §6h) ────────────────
+# ~/.claude (CLAUDE.md, install-local skills, hookify/hooks/personas and
+# history.jsonl). Copies keep their path relative to ~/.claude, so
+# claude_backup/skills/<name>/references/x.md.gpg restores to that same
+# relative path — never a flattened basename. Copies set aside under an
+# unopenable/ directory (made under another passphrase) are not restored.
+# An existing local file is kept unless --force, which keeps a copy first
+# (as §4d/§4e); no symlink on the way to the destination is written through.
+log "--- Claude Code config ---"
+if [ -d "$BACKUP_DIR/claude_backup" ]; then
+    _CLAUDE_TARGET="$HOME/.claude"
+    _claude_stamp="${_IDENTITY_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
+    if [ -L "$_CLAUDE_TARGET" ]; then
+        warn "claude config: $_CLAUDE_TARGET is a symlink; not restored through it"
+    else
+        while IFS= read -r -d '' src; do
+            rel="${src#"$BACKUP_DIR/claude_backup"/}"
+            rel="${rel%.gpg}"
+            _claude_bad=false
+            case "$rel" in ''|/*|*/|*[[:cntrl:]]*) _claude_bad=true ;; esac
+            _claude_parts=()
+            $_claude_bad || IFS='/' read -r -a _claude_parts <<< "$rel"
+            for _seg in "${_claude_parts[@]}"; do
+                case "$_seg" in ''|.|..|unopenable) _claude_bad=true ;; esac
+            done
+            case "$(realpath -m -- "$_CLAUDE_TARGET/$rel")/" in
+                "$(realpath -m -- "$_CLAUDE_TARGET")"/?*) ;;
+                *) _claude_bad=true ;;
+            esac
+            if $_claude_bad; then
+                warn "claude config: unexpected payload $rel; skipped"
+                continue
+            fi
+            dst="$_CLAUDE_TARGET/$rel"
+            _claude_dir="$_CLAUDE_TARGET"
+            for _seg in "${_claude_parts[@]:0:${#_claude_parts[@]}-1}"; do
+                _claude_dir="$_claude_dir/$_seg"
+                [ -L "$_claude_dir" ] && _claude_bad=true
+            done
+            if $_claude_bad || [ -L "$dst" ]; then
+                warn "claude config: $rel runs through a symlink; skipped"
+                continue
+            fi
+            if [ -e "$dst" ] && [ ! -f "$dst" ]; then
+                warn "claude config: $rel is not a regular file here; skipped"
+                continue
+            fi
+            if [ -f "$dst" ]; then
+                if ! $FORCE; then
+                    log "Claude config: $rel is already here; kept (--force replaces it, keeping a copy)"
+                    _CLAUDE_KEPT=$(( _CLAUDE_KEPT + 1 ))
+                    continue
+                fi
+                _claude_aside="$(_backup_core_home)/restore-displaced/$_claude_stamp/claude"
+                if $DRY_RUN; then
+                    log "Claude config: would move the local $rel aside to $_claude_aside/$rel"
+                elif ! { mkdir -p -- "$(dirname "$_claude_aside/$rel")" && cp -p -- "$dst" "$_claude_aside/$rel"; }; then
+                    warn "claude config: could not keep a copy of $rel; not replaced"
+                    continue
+                else
+                    log "Claude config: the replaced $rel is kept at $_claude_aside/$rel"
+                fi
+            fi
+            if $DRY_RUN; then
+                log "Claude config: would restore $rel → $dst"
+                _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
+                continue
+            fi
+            mkdir -p "$(dirname "$dst")" || { warn "claude config: cannot create the directory for $rel"; continue; }
+            decrypt_file "$src" "$dst" || { warn "claude config decrypt failed: $rel"; continue; }
+            _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
+        done < <(find "$BACKUP_DIR/claude_backup" -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
+        log "Claude Code config: $_CLAUDE_RESTORED restored"
+    fi
+else
+    log "Claude Code config: no backup directory"
 fi
 
 # ── 4c. Opt-in extra directories (backup.sh §6f) ─────────────────────
