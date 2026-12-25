@@ -1098,11 +1098,27 @@ def test_a_backup_schedule_change_never_creates_a_dir_that_wakes_a_gate_link(
         assert _gate(config_dir) is False  # the link was live: the refusal mattered
 
 
+def test_a_timezone_save_never_replaces_a_file_the_overlay_links_to(real_layout):
+    """The timezone save replaces genesis.yaml; with the gate's user overlay
+    linked to it, the save is refused rather than replacing the overlay."""
+    client, config_dir, missing, _plant = real_layout
+    missing.mkdir()
+    target = missing / "genesis.yaml"
+    target.write_text("manual_approval_required: true\n")
+    (missing / LOCAL).symlink_to(target)
+    (config_dir / BASE).write_text("manual_approval_required: false\n")
+    assert _gate(config_dir) is True
+    resp = client.post("/api/genesis/settings/timezone", json={"timezone": "Europe/Paris"})
+    assert resp.status_code == 403, resp.get_json()
+    assert target.read_text() == "manual_approval_required: true\n"
+    assert _gate(config_dir) is True
+
+
 _CREATING_SAVES = [
     ("/api/genesis/settings/surplus", "put", {"enabled": True}),
     ("/api/genesis/surplus/config", "put", {"enabled": True}),
     ("/api/genesis/settings/autonomous_cli_policy", "put", {"manual_approval_required": True}),
-    ("/api/genesis/settings/timezone", "post", {"timezone": "America/New_York"}),
+    ("/api/genesis/settings/timezone", "post", {"timezone": "Europe/Paris"}),
 ]
 
 

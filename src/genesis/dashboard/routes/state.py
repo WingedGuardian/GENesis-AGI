@@ -371,7 +371,7 @@ async def settings_timezone():
     import tempfile
 
     from genesis._config_overlay import ConfigWriteLockError, config_write_lock
-    from genesis.dashboard._gate_paths import created_by_mkdir, wakes_gate
+    from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
 
     cfg_path = Path.home() / ".genesis" / "config" / "genesis.yaml"
     malformed_backup: str | None = None
@@ -388,6 +388,17 @@ async def settings_timezone():
                 from genesis.dashboard.routes.settings import CREATES_GATE_DIR_ERROR
 
                 return jsonify({"error": CREATES_GATE_DIR_ERROR}), 403
+            # The replace below swaps the genesis.yaml entry: refused, as the
+            # settings writers refuse, when that entry is on the gate's chain.
+            try:
+                on_chain = on_gate_chain(cfg_path.parent.resolve() / cfg_path.name)
+            except (OSError, RuntimeError):
+                on_chain = True  # unresolvable: refuse rather than guess
+            if on_chain:
+                return jsonify({
+                    "error": "genesis.yaml is the approval gate's policy file (or on the "
+                    "path the gate loads it through); fix the link first",
+                }), 403
 
             import yaml
             existing = {}
