@@ -64,10 +64,12 @@ async def install(db):
         ("update", "UPDATE OF status,context", f"{old},{new}"),
         ("delete", "DELETE", old),
     ):
-        await db.execute(
-            f"CREATE TRIGGER IF NOT EXISTS peer_status_approval_{suffix} AFTER {event} ON approval_requests "
-            f"BEGIN {_refresh(f'id IN ({ids}) AND source_tag=\'agent_api\'')} END"
+        condition = "id IN ({}) AND source_tag='agent_api'".format(ids)
+        tpl = (
+            "CREATE TRIGGER IF NOT EXISTS peer_status_approval_%s AFTER %s ON approval_requests "
+            "BEGIN _refresh(%s) END"
         )
+        await db.execute(tpl % (suffix, event, condition))
     await db.execute(
         f"UPDATE cc_sessions SET a2a_state=COALESCE(a2a_state,({_STATE})), "  # noqa: S608 — static projection expression
         f"a2a_status_at=COALESCE(a2a_status_at,strftime('{FORMAT}',"

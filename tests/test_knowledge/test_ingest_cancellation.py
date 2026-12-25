@@ -278,3 +278,41 @@ async def test_cancelled_owner_finishes_before_competing_ingest_borrows_id(
     assert result["qdrant_id"] != created[0], "owner left its created memory uncompensated"
     assert not qdrant.retrieve("knowledge_base", [created[0]])
     assert qdrant.retrieve("knowledge_base", [result["qdrant_id"]])
+
+
+async def test_cancel_before_commit_survives_teardown_failure(owned_storage, monkeypatch):
+    """A cancellation during the batch (before commit) must still reach the
+    caller even when the owned connection close also raises (issue #4325)."""
+    store, db, qdrant = owned_storage
+    units = [KnowledgeUnit(domain="owned", concept=f"concept-{i}", body=f"owned body {i}")
+             for i in range(2)]
+    actual_db = connection.get_raw_db
+
+    @contextlib.asynccontextmanager
+    async def close_error(path):
+        try:
+            async with actual_db(path) as own:
+                yield own
+        finally:
+            raise OSError("owned teardown error")
+
+    monkeypatch.setattr(connection, "get_raw_db", close_error)
+    actual_upsert = memory_mcp.knowledge.upsert
+    calls = 0
+
+    async def cancelled_upsert(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise asyncio.CancelledError("owned cancel during upsert")
+        return await actual_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(memory_mcp.knowledge, "upsert", cancelled_upsert)
+    orch = KnowledgeOrchestrator.__new__(KnowledgeOrchestrator)
+    with pytest.raises(asyncio.CancelledError):
+        await orch._store_units(units, project_type="owned", source="owned-source",
+                                content=ProcessedContent(text="owned"), purpose=None)
+    assert calls == 1
+    if _BACKGROUND_COMPENSATIONS:
+        await asyncio.gather(*list(_BACKGROUND_COMPENSATIONS))
+    assert not await rows(db, "knowledge_units")
