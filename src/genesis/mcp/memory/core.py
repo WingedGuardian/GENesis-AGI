@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import asdict
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from genesis.memory import graph_expansion
 from genesis.memory.activation import compute_activation
@@ -26,6 +27,9 @@ from genesis.security import immunity_shadow
 
 from ..memory import mcp
 from ._scoring import DEFAULT_KB_FLOOR_RATIO, relative_kb_floor
+
+if TYPE_CHECKING:
+    from genesis.memory.retrieval import RecallDeadlines
 
 
 def _memory_mod():
@@ -1308,8 +1312,14 @@ async def _proactive_impl(
     defer_side_effects: bool = False,
     trace: dict | None = None,
     prepared: RecallQuery | None = None,
+    deadlines: RecallDeadlines | None = None,
 ) -> list[dict]:
     """Cross-session context injection for prompts — shared engine.
+
+    ``deadlines``: the prompt-time budget, from the proactive endpoint only
+    (``proactive.partial_results`` on). Forwarded to ``recall`` (its lanes run
+    side by side; rerank runs only if its timebox fits) and to graph expansion (the
+    neighbour lookup is cut at ``deadlines.final``). None is today's behaviour.
 
     ``prepared``: the request's decision about ``current_message`` when the
     caller already made it (the proactive endpoint embeds first); ``recall()``
@@ -1378,6 +1388,7 @@ async def _proactive_impl(
         defer_side_effects=defer_side_effects,
         trace=trace,
         prepared=prepared,
+        **({"deadlines": deadlines} if deadlines is not None else {}),
         skip_writeback=lambda r: (
             immunity_shadow.should_enforce_drop(
                 gate="injection",
@@ -1489,6 +1500,7 @@ async def _proactive_impl(
         # tool (defer_side_effects=False) keeps the inline write.
         defer_metric=defer_side_effects,
         stats=stats,
+        **({"deadline": deadlines.final} if deadlines is not None else {}),
     )
     if trace is not None:
         trace["graph_mode"] = graph_expansion.expansion_mode()

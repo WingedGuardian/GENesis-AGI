@@ -58,6 +58,13 @@ proactive:
   # final scores, injected-vs-dropped). Written off the request path, kept 14
   # days. Read live; off stops new rows.
   trace: on
+  # on | off — partial results inside the time limit (P9). On: recall runs its
+  # embed-and-vector-search lane beside its keyword lane under a deadline taken
+  # from the route's own clock, returns whatever finished, cuts reranking,
+  # linked memories, hints and the procedure line when time runs short, and
+  # leads with one "[Recall partial — skipped: …]" line when it skipped part of
+  # itself. Off (default): unchanged. Read live; anything but on/true/yes is off.
+  partial_results: "off"
   profiles:
     cc_hook:
       # on | off — Voyage rerank on the per-prompt hook path (user decision

@@ -37,6 +37,7 @@ warning, never silently ``live``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import logging
 import time
@@ -490,6 +491,7 @@ async def maybe_expand(
     neighbor_sink: list[RetrievalResult] | None = None,
     defer_metric: bool = False,
     stats: dict | None = None,
+    deadline: float | None = None,
 ) -> list[RetrievalResult]:
     """Apply configured graph expansion to a recall surface's results.
 
@@ -519,6 +521,11 @@ async def maybe_expand(
     ``graph_emit_deferred`` or ``graph_emit_inline`` (set BEFORE the inline
     await, so a request cancelled inside the write still says so) plus
     ``graph_emit_ms`` once an inline write finishes.
+
+    *deadline* (the prompt-time budget's final instant, ``time.monotonic()``)
+    bounds the neighbour lookup only: when it runs out the lookup is abandoned,
+    *results* come back unchanged, ``stats["graph_timed_out"]`` is set and no
+    metric row is written. The metric write itself is never cut.
     """
     if not results:
         return results
@@ -527,6 +534,7 @@ async def maybe_expand(
     if mode == "off":
         return results
     t0 = time.monotonic()
+    bound: Any = contextlib.nullcontext()
     try:
         # Config value extraction stays INSIDE the guard: the overlay is a
         # hand-editable file (settings_update validates, a text editor does
@@ -539,16 +547,25 @@ async def maybe_expand(
         cap = section.get(cap_key, DEFAULTS["graph_expansion"][cap_key])
         exclude_types = tuple(section.get("exclude_link_types") or ())
         seed_ids = [r.memory_id for r in results]
-        neighbors = await expand_neighbors(
-            db,
-            qdrant,
-            seed_ids,
-            cap=cap,
-            exclude_ids=seed_ids,
-            exclude_link_types=exclude_types,
-            stats=stats,
-        )
-    except Exception:
+        if deadline is not None:
+            loop = asyncio.get_running_loop()
+            bound = asyncio.timeout_at(loop.time() + (deadline - time.monotonic()))
+        async with bound:
+            neighbors = await expand_neighbors(
+                db,
+                qdrant,
+                seed_ids,
+                cap=cap,
+                exclude_ids=seed_ids,
+                exclude_link_types=exclude_types,
+                stats=stats,
+            )
+    except Exception as exc:
+        if isinstance(exc, TimeoutError) and isinstance(bound, asyncio.Timeout) and bound.expired():
+            if stats is not None:
+                stats["graph_timed_out"] = True
+            logger.info("graph expansion cut at the recall deadline (surface=%s)", surface)
+            return results
         logger.warning(
             "graph expansion failed (surface=%s) — recall unaffected",
             surface,

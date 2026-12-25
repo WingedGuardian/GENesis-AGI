@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import time
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import wraps
 from pathlib import Path
@@ -11,6 +13,24 @@ from pathlib import Path
 from flask import Blueprint
 
 logger = logging.getLogger("genesis.dashboard")
+
+# The instant (``time.monotonic()``) _async_route handed the current handler's
+# coroutine to its loop: the same moment its own timeout starts. Set in the
+# Flask thread just before the hand-off; the coroutine sees it because the task
+# runs in a copy of that thread's context.
+_ROUTE_SUBMITTED_AT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "genesis_route_submitted_at", default=None
+)
+
+
+def route_submitted_at() -> float | None:
+    """When ``_async_route`` submitted this handler (monotonic), else None.
+
+    A handler with its own time budget counts from here, not from when the loop
+    got round to running it: under loop lag the difference is time the route's
+    timeout has already spent.
+    """
+    return _ROUTE_SUBMITTED_AT.get()
 
 # Substrings that identify an asyncio *loop-binding* RuntimeError — a coroutine
 # or shared async object (aiosqlite connection, asyncio.Lock) reached on a loop
@@ -79,6 +99,13 @@ def _async_route(f=None, *, timeout: float | None = None):
     def decorate(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
+            token = _ROUTE_SUBMITTED_AT.set(time.monotonic())
+            try:
+                return dispatch(*args, **kwargs)
+            finally:
+                _ROUTE_SUBMITTED_AT.reset(token)
+
+        def dispatch(*args, **kwargs):
             from flask import current_app, jsonify
 
             loop = current_app.config.get("GENESIS_EVENT_LOOP")
