@@ -79,9 +79,11 @@ counts against the budget. Then:
 - **The two candidate lanes run side by side.** The outbound lane (the query
   embed, then the vector search) and the local lane (event calendar, tag
   expansion, keyword search) start together. Whatever is back 1.2 s before the
-  limit is used; a lane that is not is abandoned. If neither is back, recall
-  waits for the first one, and the route's own limit (and the hook fallback
-  above) still applies. There is no separate pre-embed in this mode, so each
+  limit is used; a lane that is not is abandoned. If neither is back, or only
+  the outbound lane is and it has no candidates (a withheld prompt, a failed
+  embed, a search with no hits), recall waits for the keyword lane, and the route's own limit (and
+  the hook fallback above) still applies: an empty answer at the deadline
+  would take that fallback away. There is no separate pre-embed in this mode, so each
   prompt makes one embedding call.
 - **Optional steps are cut 0.3 s before the limit**: the linked-memory lookup,
   hints and labels, and the procedure line. Reranking runs only if its whole

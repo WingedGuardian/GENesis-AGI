@@ -285,6 +285,89 @@ async def test_both_lanes_stalled_waits_past_the_deadline_for_the_first_to_finis
 
 
 @_patched
+async def test_a_failed_embed_does_not_make_recall_answer_empty_at_the_deadline(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    """The outbound lane is back, but with no embedding: it has nothing to fuse.
+    Answering at the deadline would be an empty 200 (no hook fallback), so the
+    keyword lane is waited for, as when neither lane is back."""
+    from genesis.memory.embeddings import EmbeddingUnavailableError
+
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    h.embed_error = EmbeddingUnavailableError("every backend down")
+    h.fts_gate.clear()
+    task = asyncio.ensure_future(h.recall(lanes_in=0.1))
+    await asyncio.sleep(0.4)
+    assert not task.done()
+    h.fts_gate.set()
+    results, stats = await asyncio.wait_for(task, 2.0)
+    assert _ids(results) == {"kw-1"}
+    assert stats["embed_done"] is True and stats["embedding_available"] is False
+    assert "fts_lane_missing" not in stats and "vector_lane_missing" not in stats
+    h.embed_error = None
+
+
+@_patched
+async def test_a_withheld_prompt_does_not_make_recall_answer_empty_at_the_deadline(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    h.fts_gate.clear()
+    stats: dict = {}
+    now = time.monotonic()
+    task = asyncio.ensure_future(
+        h.retriever.recall(
+            "word " * 2000,  # over the length limit: never embedded
+            limit=5,
+            source="episodic",
+            stats=stats,
+            defer_side_effects=True,
+            rerank=False,
+            deadlines=RecallDeadlines(lanes=now + 0.1, final=now + 5.0),
+        )
+    )
+    await asyncio.sleep(0.4)
+    assert not task.done()
+    h.fts_gate.set()
+    results = await asyncio.wait_for(task, 2.0)
+    assert _ids(results) == {"kw-1"}
+    assert stats["withheld_reason"] == "query_too_long"
+    assert "fts_lane_missing" not in stats
+
+
+@_patched
+async def test_a_vector_search_with_no_hits_does_not_make_recall_answer_empty(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    """An embedding was made but the search found nothing: the outbound lane
+    still contributes no candidates, so the keyword lane is waited for."""
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    mock_qdrant.search.side_effect = lambda client, **kwargs: []
+    h.fts_gate.clear()
+    task = asyncio.ensure_future(h.recall(lanes_in=0.1))
+    await asyncio.sleep(0.4)
+    assert not task.done()
+    h.fts_gate.set()
+    results, stats = await asyncio.wait_for(task, 2.0)
+    assert _ids(results) == {"kw-1"}
+    assert stats["embedding_available"] is True and "fts_lane_missing" not in stats
+
+
+@_patched
+async def test_a_vector_lane_with_hits_still_lets_a_slow_keyword_lane_go(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    """The control: with vector candidates in hand, a keyword lane that is not
+    back by the deadline is abandoned and the vector results are returned."""
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    h.fts_gate.clear()
+    results, stats = await asyncio.wait_for(h.recall(lanes_in=0.2), 2.5)
+    assert _ids(results) == {"vec-1"}
+    assert stats["fts_lane_missing"] is True
+    h.fts_gate.set()
+
+
+@_patched
 async def test_cancelling_recall_cancels_both_lanes(mock_qdrant, mock_crud, mock_links, _e):
     h = Harness(mock_qdrant, mock_crud, mock_links)
     h.embed_gate.clear()

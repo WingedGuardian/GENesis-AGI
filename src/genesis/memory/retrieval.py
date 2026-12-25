@@ -1111,6 +1111,13 @@ class HybridRetriever:
                 lane.add_done_callback(_reap_lane)
             try:
                 done = await _wait_for_lanes([outbound, local], deadlines.lanes)
+                if local not in done and outbound in done and not outbound.result()[2]:
+                    # The outbound lane came back with no candidates (a withheld
+                    # prompt, a failed embed, a search with no hits), so the
+                    # keyword lane is the only source left. Wait for it as when
+                    # neither lane is back: answering now would be an empty 200,
+                    # which takes the hook's own fallback away.
+                    done |= await _wait_for_lanes([local], deadlines.lanes)
             finally:
                 # Cancelling an unfinished lane returns at once: a vector search
                 # already in its worker thread runs on and is discarded (bounded
