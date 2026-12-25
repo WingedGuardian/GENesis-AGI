@@ -28,8 +28,9 @@ if [ -z "${HOME:-}" ]; then
 fi
 
 # --warn: NON-gating advisory sweep for the contributor-facing CI. It also
-# covers tests/ and ALWAYS exits 0 (fixtures may carry in-class placeholder
-# addresses — surfaced as warnings, never a hard block). Default (no flag)
+# covers tests/ and exits 0 whatever it finds (fixtures may carry in-class
+# placeholder addresses — surfaced as warnings, never a hard block); only a
+# sweep that could not run exits non-zero. Default (no flag)
 # keeps the fail-fast gate for local/maintainer use. This is the single source
 # of truth for the network-address class vocabulary shared with sanitize.py's
 # _PORTABILITY_PATTERNS and the commit-msg hook (a drift test asserts parity).
@@ -129,12 +130,16 @@ for pattern in "${patterns[@]}"; do
         # rg itself failed (bad glob, I/O error) — never report clean.
         echo "check_portability: rg error (exit $rc) for pattern: $pattern" >&2
         status="$rc"
+        if [ "$WARN" -eq 1 ]; then
+            # Whatever it matched before failing is still worth a warning.
+            cat "$SCAN_OUT"
+        fi
     fi
 done
 
-# --warn is purely advisory — CI must never fail on it (grep/rg no-match and
-# fixture hits alike exit 0). The exact-value hard gate lives in the CI secret scan.
-if [ "$WARN" -eq 1 ]; then
-    exit 0
-fi
+# --warn is advisory about FINDINGS: hits and no-match alike leave the status
+# at 0 above. A sweep that could not run is not a finding, so its status is
+# passed on and the caller (the CI class step, itself non-gating) can say the
+# scan was incomplete where it used to read no output as a clean tree. The
+# exact-value hard gate lives in the CI secret scan.
 exit "$status"

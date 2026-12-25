@@ -203,12 +203,20 @@ step_class() {
   # RFC 5737 ranges (192.0.2.x / 198.51.100.x / 203.0.113.x), which are
   # deliberately not matched. Network-address class vocabulary comes from
   # scripts/check_portability.sh --warn (single source of truth).
-  local net paths findings n
-  net="$(bash scripts/check_portability.sh --warn 2>/dev/null || true)"
+  # Advisory about findings, not about itself: a half that could not run is
+  # named, and the step then says INCOMPLETE where it used to print a clean
+  # scan over a tree it never read. It still exits 0. Neither sweep's stderr is
+  # dropped: it is where the reason is (ripgrep and the helper name a path or
+  # a pattern there, never matched text).
+  local net paths findings n rc incomplete=""
+  rc=0
+  net="$(bash scripts/check_portability.sh --warn)" || rc=$?
+  if (( rc != 0 )); then incomplete="network classes (exit $rc)"; fi
   # Home-path + CC-slug classes (check_portability owns network only).
   # Exclude scanner-definition files that embed these patterns as data.
   # --no-ignore --text: as in the email step, no ignore file and no NUL byte
   # removes a file from this scan.
+  rc=0
   paths="$(rg -n --no-config --hidden --no-ignore --text \
     --glob '!**/.git/**' \
     --glob '!**/src/genesis/contribution/sanitize.py' \
@@ -219,15 +227,23 @@ step_class() {
     -e '/home/[a-z_][a-z0-9_-]*/genesis' \
     -e '/home/[a-z_][a-z0-9_-]*/\.[A-Za-z]' \
     -e '-home-[a-z0-9-]+-genesis' \
-    . 2>/dev/null || true)"
-  findings="$(printf '%s\n%s\n' "$net" "$paths" | grep -avE '^[[:space:]]*$' || true)"
+    .)" || rc=$?
+  # ripgrep: 0 matched, 1 nothing matched, anything else it did not finish.
+  if (( rc > 1 )); then incomplete="${incomplete:+$incomplete, }path classes (exit $rc)"; fi
+  # sed, not `grep -v ... || true`: no status to mask, and a row with an
+  # invalid byte is kept (a NUL never gets this far: bash drops that byte).
+  findings="$(printf '%s\n%s\n' "$net" "$paths" | sed '/^[[:space:]]*$/d')"
   if [[ -n "$findings" ]]; then
     # path:line only: these logs are public and outlive the branch, so the
     # matched text itself is never printed.
     printf '%s\n' "$findings" | cut -d: -f1,2 | sed 's/^/::warning::class match at /'
     n="$(printf '%s\n' "$findings" | wc -l)"
     echo "Class scan: $n advisory finding(s) — non-gating."
-  else
+  fi
+  if [[ -n "$incomplete" ]]; then
+    echo "::warning::class scan incomplete: could not sweep $incomplete"
+    echo "Class scan: INCOMPLETE — could not sweep $incomplete. Non-gating."
+  elif [[ -z "$findings" ]]; then
     echo "Class scan: CLEAN"
   fi
 }

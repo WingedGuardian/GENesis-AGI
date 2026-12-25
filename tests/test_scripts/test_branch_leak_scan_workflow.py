@@ -784,6 +784,127 @@ def test_class_scan_reads_a_file_an_ignore_file_names(tmp_path: Path, ignore_fil
     assert "10.11.12.13" not in cp.stdout + cp.stderr
 
 
+def _run_class(root: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(root / "scripts" / "ci" / "leak_scan.sh"), "class"],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("status", [2, 127])
+def test_class_scan_is_not_clean_when_ripgrep_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+):
+    """The advisory step never gates, but a sweep that did not run used to print
+    a clean scan over a tree it never read. It names each half that failed."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(f"#!/usr/bin/env bash\nexit {status}\n", encoding="utf-8")
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    assert Path(shutil.which("rg") or "").parent == stubs, "the stand-in must be the one found"
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "CLEAN" not in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert f"network classes (exit {status})" in cp.stdout, cp.stdout
+    assert f"path classes (exit {status})" in cp.stdout, cp.stdout
+    assert "::warning::class scan incomplete" in cp.stdout, cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_keeps_one_half_when_the_other_fails(tmp_path: Path):
+    """A failed network sweep does not drop the path findings, and the step still
+    says the scan is incomplete, naming only the half that failed."""
+    root = _scratch_tree(tmp_path)
+    (root / "scripts" / "check_portability.sh").write_text(
+        "#!/usr/bin/env bash\nexit 2\n", encoding="utf-8"
+    )
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "::warning::class match at ./src/b.py:1" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "network classes (exit 2)" in cp.stdout, cp.stdout
+    assert "path classes" not in cp.stdout, cp.stdout
+    assert "CLEAN" not in cp.stdout, cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_keeps_the_network_half_when_its_own_sweep_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The other direction: ripgrep fails only for the step's own path patterns."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "c.py").write_text('HOST = "10.11.12.13"\n', encoding="utf-8")
+    real = shutil.which("rg")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(
+        "#!/usr/bin/env bash\n"
+        f'case "$*" in *-home-*) echo hit > "{stubs}/hit"; exit 2 ;; esac\n'
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    cp = _run_class(root)
+    assert (stubs / "hit").exists(), "the stand-in no longer recognises the step's own sweep"
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "src/c.py:1" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "path classes (exit 2)" in cp.stdout, cp.stdout
+    assert "network classes" not in cp.stdout, cp.stdout
+
+
+def test_class_scan_keeps_what_a_failed_sweep_did_find_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ripgrep that prints a row and then fails: the row is still reported,
+    the scan is still incomplete, and the reason reaches the log (the helper's
+    and ripgrep's own messages are on stderr, which the step no longer drops)."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(
+        "#!/usr/bin/env bash\necho './src/z.py:7:row'\necho 'rg: boom' >&2\nexit 2\n",
+        encoding="utf-8",
+    )
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "::warning::class match at ./src/z.py:7" in cp.stdout, cp.stdout
+    assert "advisory finding(s)" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "CLEAN" not in cp.stdout, cp.stdout
+    assert "rg: boom" in cp.stderr, cp.stderr
+    assert "check_portability: rg error (exit 2)" in cp.stderr, cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_with_nothing_to_report_still_says_clean(tmp_path: Path):
+    """The control for the three tests above: both halves ran and found nothing.
+    The network half is a stand-in that succeeds with no output, because the
+    real one reports the private-range example in this script's own comments."""
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "b.py").write_text("P = 1\n", encoding="utf-8")
+    (root / "scripts" / "check_portability.sh").write_text(
+        "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+    )
+    cp = _run_class(root)
+    assert cp.returncode == 0
+    assert cp.stdout.strip().splitlines()[-1] == "Class scan: CLEAN", cp.stdout
+    assert "INCOMPLETE" not in cp.stdout
+
+
 def _stub_gitleaks(tmp_path: Path) -> Path:
     """A stand-in scanner at the script's download path, so no test reaches the
     network. It finds nothing and records that it ran; returns that record."""
