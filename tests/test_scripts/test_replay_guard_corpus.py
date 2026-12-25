@@ -101,7 +101,7 @@ def cache(tmp_path, rgc, monkeypatch):
     """
     path = tmp_path / "guard-corpus.jsonl"
     monkeypatch.setattr(rgc, "_CACHE", path)
-    monkeypatch.setattr(rgc, "_extract_commands", lambda: list(_ROWS))
+    monkeypatch.setattr(rgc, "_extract_commands", lambda: rgc.ExtractedCommands(list(_ROWS)))
     return path
 
 
@@ -998,6 +998,29 @@ def test_rebuild_alone_is_a_reachable_path(rgc, monkeypatch, capsys, cache):
     assert "corpus rebuilt" in capsys.readouterr().err
 
 
+def test_rebuild_alone_with_an_incomplete_walk_exits_nonzero(rgc, monkeypatch, tmp_path, capsys):
+    """`--rebuild` alone must not report success when it published nothing.
+
+    With no previous cache, an incomplete walk leaves no cache at all, so a
+    status-only caller reading exit 0 was told a rebuild happened when none
+    did. Exit 2 matches this function's other refusals; a complete rebuild
+    still exits 0 (`test_rebuild_alone_is_a_reachable_path`).
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+    monkeypatch.setattr(sys, "argv", ["replay_guard_corpus.py", "--rebuild"])
+
+    assert rgc.main() == 2, "--rebuild alone reported success for an incomplete walk"
+
+    assert not cache_path.exists(), "an incomplete walk published a cache"
+    assert "corpus rebuild incomplete" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -1126,6 +1149,222 @@ def test_one_malformed_transcript_record_does_not_abort_the_whole_walk(rgc, monk
     monkeypatch.setattr(rgc, "_TRANSCRIPTS", t)
 
     assert rgc._extract_commands() == [("echo ok", "/tmp")]
+
+
+def _bash_line(command="echo ok", cwd="/tmp"):
+    return json.dumps(
+        {
+            "cwd": cwd,
+            "message": {
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}]
+            },
+        }
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
+def test_an_unreadable_transcript_file_is_reported_and_not_published(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """Issue #3824: a file the walk cannot open must not vanish silently.
+
+    The partial rows are still returned for the current run, but no cache is
+    published for them, so a later run cannot read a short corpus as complete
+    and report zero drift for a file it never saw.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    bad = tree / "bad.jsonl"
+    bad.write_text(_bash_line("echo bad") + "\n")
+    bad.chmod(0o000)
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    try:
+        rows = rgc.load_corpus(rebuild=True)
+    finally:
+        bad.chmod(0o644)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "skipped_files", None) == 1
+    assert getattr(rows, "incomplete", None) is True
+    err = capsys.readouterr().err
+    assert "1 unreadable file" in err
+    assert "skipped" in err
+    assert "incomplete" in err
+    assert not cache_path.exists(), "a partial corpus was published as a complete cache"
+
+
+def test_a_transcript_that_cannot_be_opened_counts_as_skipped(rgc, monkeypatch, tmp_path, capsys):
+    """The root-proof spelling of the same case: a dangling symlink.
+
+    `os.walk` lists it as a `.jsonl` file and `open` raises, whatever the uid,
+    so this pins the counting where a `chmod 000` test would be skipped.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+
+    rows = rgc._extract_commands()
+
+    assert rows == [("echo ok", "/tmp")]
+    assert rows.skipped_files == 1
+    assert rows.incomplete is True
+    err = capsys.readouterr().err
+    assert "1 unreadable file" in err and "incomplete" in err
+
+
+def test_a_partial_rebuild_tightens_a_retained_legacy_cache(rgc, monkeypatch, tmp_path, capsys):
+    """Retaining the old cache must not retain its world-readable mode.
+
+    `--rebuild` skips the load path where `_harden` runs, and the incomplete
+    return keeps the previous cache intact — contents included. A legacy
+    cache at 0644 holding verbatim commands (possibly secrets) must still be
+    tightened to 0600 on that return, without the partial rows being
+    published over it. The dangling symlink is the root-proof spelling of
+    the unreadable transcript that makes the walk incomplete.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    retained = '["echo stale", "/tmp"]\n'
+    cache_path.write_text(retained)
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "incomplete", None) is True
+    assert cache_path.read_text() == retained, "the partial walk overwrote the retained cache"
+    assert _mode(cache_path) == 0o600, (
+        "partial rebuild left the retained cache at "
+        f"{_mode(cache_path):04o}; it holds verbatim commands including secrets"
+    )
+    assert "tightened" in capsys.readouterr().err
+
+
+def test_a_partial_rebuild_that_cannot_tighten_removes_the_retained_cache(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """A failed tightening must not leave the retained cache readable.
+
+    The other-user spelling of the retained-cache case: `chmod` raises, so
+    `_harden` can only warn. Returning normally then would present as a
+    rebuild while a 0644 file of verbatim commands stays in place. The
+    cache is regenerable, so the incomplete branch removes it instead.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    cache_path.write_text('["echo stale", "/tmp"]\n')
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    def _denied(self, mode, **kw):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", _denied)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert getattr(rows, "incomplete", None) is True
+    assert not cache_path.exists(), (
+        "partial rebuild left a cache that could not be tightened to 0600 "
+        "in place, still readable beyond 0600"
+    )
+    err = capsys.readouterr().err
+    assert "could not tighten" in err and "removed" in err
+
+
+def test_a_partial_rebuild_raises_when_a_loose_cache_cannot_be_removed(rgc, monkeypatch, tmp_path):
+    """If the loose retained cache cannot be removed either, fail closed.
+
+    Removing is the repair for a failed tightening; when that also fails the
+    run must not finish as a normal rebuild with the readable file in place.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    cache_path.write_text('["echo stale", "/tmp"]\n')
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    def _denied_chmod(self, mode, **kw):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    def _denied_unlink(self, missing_ok=False):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", _denied_chmod)
+    monkeypatch.setattr(Path, "unlink", _denied_unlink)
+
+    with pytest.raises(RuntimeError, match="readable beyond 0600"):
+        rgc.load_corpus(rebuild=True)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
+def test_an_unreadable_subdirectory_is_reported_and_not_published(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """A directory the walk cannot list is the same shortfall as a bad file.
+
+    `rglob` swallowed this and shrank the denominator silently; the `os.walk`
+    `onerror` count makes the build incomplete instead.
+    """
+    tree = tmp_path / "projects"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "sub" / "hidden.jsonl").write_text(_bash_line("echo hidden") + "\n")
+    (tree / "sub").chmod(0o000)
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    try:
+        rows = rgc.load_corpus(rebuild=True)
+    finally:
+        (tree / "sub").chmod(0o755)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "skipped_dirs", None) == 1
+    assert getattr(rows, "incomplete", None) is True
+    err = capsys.readouterr().err
+    assert "1 unreadable directory" in err
+    assert "incomplete" in err
+    assert not cache_path.exists(), "a partial corpus was published as a complete cache"
+
+
+def test_a_complete_walk_still_publishes_the_cache(rgc, monkeypatch, tmp_path, capsys):
+    """The other side: with nothing skipped, the cache is written as before."""
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert cache_path.exists()
+    assert cache_path.read_text() == '["echo ok", "/tmp"]\n'
+    err = capsys.readouterr().err
+    assert "incomplete" not in err
+    assert "unreadable" not in err
 
 
 def test_a_run_with_no_valid_measurement_exits_2(rgc, monkeypatch, capsys):
@@ -2289,7 +2528,7 @@ def test_the_cache_is_stamped_with_the_walks_START_not_its_end(cache, rgc, monke
         # version of this test failed against a CORRECT fix.
         time.sleep(1.1)
         appended.write_text("{}\n{}\n")  # a live session appends during the walk
-        return list(_ROWS)
+        return rgc.ExtractedCommands(list(_ROWS))
 
     monkeypatch.setattr(rgc, "_extract_commands", walk_that_takes_time)
     rgc.load_corpus(rebuild=True)
@@ -2310,9 +2549,9 @@ def test_the_provenance_population_matches_the_corpus_BUILD_population(
 ):
     """One parity test for two independent walks over the same tree.
 
-    `_extract_commands` uses `sorted(_TRANSCRIPTS.rglob("*.jsonl"))`;
-    `_cache_provenance` uses `os.walk` with an `endswith(".jsonl")` filter. Two
-    APIs, two filter spellings, two symlink policies — and a denominator that
+    `_extract_commands` and `_cache_provenance` both use `os.walk` with an
+    `endswith(".jsonl")` filter (the build walk switched from `rglob` so an
+    unreadable directory is counted, not swallowed). A denominator that
     means nothing unless they agree. Without this, dropping the `.jsonl` filter
     or flipping `followlinks` both keep the suite green while the reported total
     diverges from the corpus source (MEASURED on the real tree: 12,055 `.jsonl`
@@ -2539,7 +2778,9 @@ def test_the_rebuild_notice_keeps_the_cache_path_off_stdout(rgc, monkeypatch, ca
     rather than left as a counterexample sitting six hundred lines away.
     """
     monkeypatch.setattr(rgc, "_CACHE", tmp_path / "corpus.jsonl")
-    monkeypatch.setattr(rgc, "_extract_commands", lambda: [("echo hi", "/tmp")])
+    monkeypatch.setattr(
+        rgc, "_extract_commands", lambda: rgc.ExtractedCommands([("echo hi", "/tmp")])
+    )
     monkeypatch.setattr(sys, "argv", ["replay_guard_corpus.py", "--rebuild"])
 
     assert rgc.main() == 0

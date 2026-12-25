@@ -62,8 +62,14 @@ targets=(
 # so an in-class fixture value ships unseen; surfacing it as a warning closes
 # that blind spot without gating (exact install values are hard-gated by the
 # CI secret scan instead).
+# In advisory mode, which CI runs on a checkout it does not control, no ignore
+# file and no NUL byte removes a file from the sweep (see the email step in
+# scripts/ci/leak_scan.sh). The local gate keeps ripgrep's defaults, so a
+# developer's ignored build output is not read.
+read_flags=()
 if [ "$WARN" -eq 1 ]; then
     targets+=("$REPO_DIR/tests")
+    read_flags=(--no-config --no-ignore --text)
 fi
 
 # scripts/hooks/commit-msg is a scanner DEFINITION (its pattern string
@@ -107,7 +113,9 @@ trap 'rm -f "$SCAN_OUT"' EXIT
 status=0
 for pattern in "${patterns[@]}"; do
     rc=0
-    rg -n --hidden "${excludes[@]}" "$pattern" "${existing[@]}" >"$SCAN_OUT" || rc=$?
+    # The ${x[@]+...} form: an empty array is an unbound variable under `set -u`
+    # before bash 4.4.
+    rg -n --hidden ${read_flags[@]+"${read_flags[@]}"} "${excludes[@]}" "$pattern" "${existing[@]}" >"$SCAN_OUT" || rc=$?
     if [ "$rc" -eq 0 ]; then
         if [ "$WARN" -eq 1 ]; then
             # Advisory: emit the hits for the caller to annotate; never gate.

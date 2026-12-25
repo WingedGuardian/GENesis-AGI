@@ -477,6 +477,10 @@ class CCInvocation:
     no_session_persistence: bool = False
     # Server-only containment policy; never populated from a peer payload.
     peer_segment: object | None = field(default=None, repr=False)
+    # A same-owner managed peer turn (#5933): its span settings variant pins the
+    # helper caps and registers the wrap-up hook (cc/turn_deadline.py). Set only
+    # by the managed runner at launch; a contained segment refuses it.
+    managed_turn: bool = False
 
     def __post_init__(self) -> None:
         if self.peer_segment is not None:

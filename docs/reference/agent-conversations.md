@@ -262,6 +262,11 @@ acted, so it is never retried by itself: it is kept as `limited` (detail
 `interrupted`) with one alert, its conversation pauses behind it, and
 `peers collected release` runs it again (`drop` discards it). A turn the restart
 caught before it started (no child process ran) gets the ordinary retry. A
+turn cut off at its deadline after its child started is not retried either: its
+partial answer is the reply, and when that partial cannot be served the asker
+is told the request was cut off at its deadline and nothing could be returned,
+and the owner gets one alert (it says so when the partial was too large). One cut off at its
+deadline before its child started gets the ordinary retry. A
 canceled turn is not retried and gets no reply. Each state change and its owner
 alert are written together, so a held message always comes with its alert.
 
@@ -409,6 +414,21 @@ rechecks its existing breaker and ceiling before hooks or execution. Native
 profile/roster model selection still applies; interact currently pins Opus before
 normal roster handling, so a requested tier is not a guaranteed provider/model.
 
+A turn knows its deadline (#5933). At launch its system prompt names the deadline
+(receipt time plus `timeout_s`) and the wrap-up time: 25% of the time before the
+deadline and at least 10 minutes before it, or half the turn for a turn of 10
+minutes or less. The line is built after the provider readiness checks, as the
+last step before the launch; a time under two minutes away is given in seconds.
+A turn with
+tools also gets a research budget (at most 8 helpers at once, about 15 web calls
+each, foreground helpers, do not end the turn while one runs). A same-owner turn
+additionally runs with at most 8 helpers at once, no nested helpers, no Workflow
+tool and at most 120 WebSearch calls (per turn, in its injected settings), and a
+hook tells its main agent and each
+helper to stop gathering after the wrap-up time and again at 10 and 5 minutes
+left. A contained turn gets the deadline line only. None of this enters the
+request, so a retried message still matches its receipt.
+
 An enrolled same-owner voice integration with `owner_relay=allow` may set the
 send request's top-level `metadata.voiceProvenance` to `"owner_live_voice"`.
 Send one nonblank text part of at most 4,096 UTF-8 bytes, containing the live
@@ -512,8 +532,12 @@ messages are always summaries of native metadata, never labeled full results.
 
 Full result fetch checks the derived UUID artifact, file type, symlinks, UTF-8,
 a 2 MiB disclosure limit and the SHA-256 committed at finalization.
-Missing/partial/uncommitted/oversized or rewritten artifacts are explicitly
-unavailable; a truncated metadata head is never returned as full.
+Missing, uncommitted, oversized or rewritten artifacts are explicitly
+unavailable, and so is a partial one, with one exception: the partial answer a
+turn cut off at its deadline commits (metadata `deadline_partial`) is served
+under the same checks and marked `replyIsPartial` in the task metadata, which
+the client returns as `reply_is_partial`. A truncated metadata head is never
+returned as full.
 Whole result and summary disclosure use bounded credential/path scanning,
 including decoded and embedded JSON. Malformed plausible JSON and compound JSON
 mapping keys may be refused. This is the existing deterministic pattern policy,

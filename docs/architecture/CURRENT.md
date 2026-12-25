@@ -994,6 +994,17 @@ allowed/warning and explicitly usable overage are not refusals, and a later
 allowed event supersedes a rejection. Result and no-result streaming paths
 preserve usable answers, real refusal health and dropped-output replay guards.
 
+A managed peer turn knows its deadline (`cc/turn_deadline.py`, #5933): as the last
+step before the launch, after provider readiness, `managed_fallback.execute_selected`
+adds the stored deadline and wrap-up time to the launch system prompt (and the
+research budget when the turn has tools), never to the request, so its receipt
+fingerprint is unchanged. A same-owner turn
+also carries `CCInvocation.managed_turn`, whose span-settings variant pins at most
+8 helpers at once, no nesting, no Workflow tool and a 120-search WebSearch budget,
+and registers `scripts/hooks/turn_deadline_hook.py`
+(PostToolUse and PostToolUseFailure), which tells each agent to wrap up. A
+contained segment refuses the marker.
+
 
 ```yaml subsystem-map
 entry: execution-cc
@@ -2418,7 +2429,10 @@ the shared banner is not an assertion about all concurrent sessions.
   ACKing, and posts the disclosed full result back as the reply. `peer_collected`
   holds each message's state and texts; `peer_collect` in outreach.yaml sets the
   per-context and per-day loop brakes. A turn cut off by a restart after it started
-  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  is held for the owner (one that never started is retried). A turn cut off at its
+  deadline after it started replies with the partial answer it committed and is not
+  retried (`cc/turn_capture.py` builds it; one that never started is retried).
+  Owner levers: `peers remote` and
   `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:

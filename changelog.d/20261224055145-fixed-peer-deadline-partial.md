@@ -1,0 +1,1 @@
+- A peer request cut off at its deadline now returns the answer it had so far, marked as partial (`reply_is_partial`), instead of failing with nothing and running again. A request with nothing finished yet returns one line saying so.

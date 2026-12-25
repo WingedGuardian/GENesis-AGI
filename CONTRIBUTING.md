@@ -116,6 +116,10 @@ decides whether the change belongs.
 - **Keep your branch current by merging `main` into it.** Once a branch is
   pushed, don't rebase or force-push: that rewrites commits reviewers have
   already seen, and merging `main` also drops copied commits out of the diff.
+  Merge by branch name (`git merge upstream/main`), not by commit id
+  ([AGENTS.md](AGENTS.md) says why). Where GitHub offers it, keep
+  "Allow edits by maintainers" enabled, so a maintainer can push a fix or a
+  merge of `main` to your branch.
 - **One concern per PR.** No unrelated edits riding along.
 - **Keep about 5 to 8 PRs open at a time.** That applies to AI agents working
   on your behalf too.
