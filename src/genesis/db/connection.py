@@ -23,7 +23,7 @@ from aiosqlite.context import Result
 
 from genesis.db import lock_holders
 from genesis.db._slow_log import timed
-from genesis.db._txn_hold import TxnHoldTracker, total_changes
+from genesis.db._txn_hold import TxnHoldTracker, returns_written_rows, total_changes
 
 # BUSY_TIMEOUT_MS moved to genesis.env (it is an env-tunable default; env.py
 # sits below this module in the import graph) — re-exported here for the many
@@ -477,6 +477,8 @@ class SerializedConnection:
         # Long-held write transactions (genesis.db._txn_hold): who opened one
         # that kept the database's writer slot past the threshold.
         object.__setattr__(self, "_txn_hold", TxnHoldTracker())
+        # Rows this connection changed before it was wrapped are nobody's here.
+        self._txn_hold.changes = total_changes(conn)
         # Named in a lock-holder snapshot of its database (weakly held); the
         # site is the code that opened it (get_db's caller, for get_db).
         if db_path is not None:
@@ -496,7 +498,9 @@ class SerializedConnection:
     # -- Error tracking and recovery ----------------------------------------
 
     @asynccontextmanager
-    async def _locked_timed(self, sql: str) -> AsyncIterator[None]:
+    async def _locked_timed(
+        self, sql: str, *, many: bool = False, script: bool = False
+    ) -> AsyncIterator[None]:
         """Hold ``self._lock`` for one operation, timing the wait and the run.
 
         A slow operation is named in the log (``genesis.db._slow_log``) with
@@ -539,6 +543,8 @@ class SerializedConnection:
                         cancelled=cancelled,
                         changes=total_changes(self._conn),
                         failed=failed,
+                        many=many,
+                        script=script,
                     )
 
     def _capture_lock_holders(self, exc: Exception, *, attempts: int, backoff_s: float) -> str:
@@ -684,7 +690,7 @@ class SerializedConnection:
             # consumed by a failed first attempt, so the retry would silently
             # execute zero/partial rows and "succeed".
             params = list(parameters)
-            async with self._locked_timed(sql):
+            async with self._locked_timed(sql, many=True):
                 return await self._retry_locked(lambda: self._conn.executemany(sql, params))
 
         return Result(_locked())
@@ -730,7 +736,7 @@ class SerializedConnection:
         # partially apply before the lock error, so re-running it is not
         # idempotent. Keeps the pre-retry behavior: count + re-raise.
         async def _locked() -> aiosqlite.Cursor:
-            async with self._locked_timed(sql):
+            async with self._locked_timed(sql, script=True):
                 if self._db_path is not None:
                     from genesis.db.integrity import assert_not_quarantined
 
@@ -976,7 +982,7 @@ class _TimedCursor:
         object.__setattr__(self, "_cursor", cursor)
         object.__setattr__(self, "_sql", sql)
         object.__setattr__(self, "_owner", owner)
-        object.__setattr__(self, "_returning", "RETURNING" in str(sql).upper())
+        object.__setattr__(self, "_returning", returns_written_rows(sql))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)

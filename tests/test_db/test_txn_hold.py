@@ -371,6 +371,8 @@ async def test_a_plain_read_fetch_never_reads_the_change_counter(sconn, monkeypa
     await sconn.execute("INSERT INTO t VALUES (1)")
     cur = await sconn.execute("SELECT x FROM t")
     assert await cur.fetchall() == [(1,)]
+    cur = await sconn.execute("SELECT 'RETURNING' AS returning_count")
+    assert await cur.fetchall() == [("RETURNING",)]
     assert credited == []
     cur = await sconn.execute("INSERT INTO t VALUES (2) RETURNING x")
     assert await cur.fetchall() == [(2,)]
@@ -441,17 +443,40 @@ async def test_a_reconnect_over_another_tasks_write_is_a_discard(
 
 
 async def test_an_ending_that_is_neither_commit_nor_rollback_says_unknown(sconn, caplog):
-    """``executescript`` commits what was pending and then runs: the line says
-    the outcome is unknown, never that the writes were discarded."""
+    """A statement SQLite answers by rolling the whole transaction back ends
+    it without a ROLLBACK: the line says so and names the statement."""
+    await sconn.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)")
+    await sconn.execute("INSERT INTO u VALUES (1)")
+    await sconn.commit()
 
-    async def runs_a_script(sc):
-        await sc.executescript("CREATE TABLE u (y INTEGER);")
+    async def conflict_rolls_everything_back(sc):
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.execute("INSERT OR ROLLBACK INTO u VALUES (1)")
+        assert not sc._conn.in_transaction, "the fixture's conflict left the transaction open"
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
         await _as_task("victim", victim_writes, sconn)
-        await _as_task("other", runs_a_script, sconn)
+        await _as_task("other", conflict_rolls_everything_back, sconn)
     (line,) = _write_records(caplog)
-    assert line.startswith(f"{WRITES}outcome=unknown by=CREATE TABLE u (y INTEGER); at ")
+    assert line.startswith(f"{WRITES}outcome=unknown by=INSERT OR ROLLBACK INTO u VALUES (1) at ")
+    assert "task=other; theirs: 1 row(s) task=victim " in line
+    assert await _count(sconn) == 0
+
+
+async def test_a_script_commits_what_was_pending_before_it_runs(sconn, caplog):
+    """``executescript`` commits a pending transaction first. A transaction the
+    script then leaves open is a new one: the committed rows are not carried
+    into it, so rolling it back reports nothing."""
+
+    async def runs_a_script_then_rolls_back(sc):
+        await sc.executescript("BEGIN;")
+        assert sc._conn.in_transaction, "the fixture's script left no transaction open"
+        await sc.rollback()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("other", runs_a_script_then_rolls_back, sconn)
+    assert _write_records(caplog) == []
     assert await _count(sconn) == 1, "the fixture's script did not commit the pending write"
 
 
@@ -551,7 +576,7 @@ async def test_writers_past_the_limit_are_counted_in_the_line(sconn, caplog, mon
     (line,) = _write_records(caplog)
     assert "theirs: 1 row(s) task=first " in line
     assert "task=second" not in line
-    assert line.endswith(" (+2 row(s) by writers past the first 1)")
+    assert line.endswith(" (+2 row(s) past the first 1 writers, by task second)")
 
 
 async def test_repeated_discards_drop_to_info_and_are_counted(sconn, clock, caplog):
@@ -566,7 +591,7 @@ async def test_repeated_discards_drop_to_info_and_are_counted(sconn, clock, capl
         await one_loss()
     warnings = _write_records(caplog)
     assert len(warnings) == 2, warnings
-    assert not warnings[0].endswith("warning)")
+    assert "more at INFO" not in warnings[0]
     assert warnings[1].endswith(" (+1 more at INFO since the last warning)")
     assert len(_write_records(caplog, logging.INFO)) == 1
 
@@ -606,3 +631,275 @@ async def test_a_broken_write_attribution_never_breaks_the_rollback(sconn, monke
         await _as_task("culprit", culprit_rolls_back, sconn)
     assert await _count(sconn) == 0
     assert not sconn._conn.in_transaction
+
+
+async def test_a_rollback_sent_as_a_statement_is_reported_too(sconn, caplog):
+    async def rolls_back_by_statement(sc):
+        await sc.execute("ROLLBACK")
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("culprit", rolls_back_by_statement, sconn)
+    (line,) = _write_records(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK at ")
+    assert "task=culprit; theirs: 1 row(s) task=victim " in line
+
+
+async def test_the_first_operation_on_a_connection_is_credited(tmp_path, clock, caplog):
+    """The counter is read when the connection is wrapped, so rows it changed
+    before that are nobody's and the first write through it is its writer's."""
+    raw = await aiosqlite.connect(str(tmp_path / "first.db"))
+    try:
+        await raw.execute("CREATE TABLE t (x INTEGER)")
+        await raw.execute("INSERT INTO t VALUES (0)")
+        await raw.commit()
+        sc = SerializedConnection(raw)
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            await _as_task("victim", victim_writes, sc)
+            await _as_task("culprit", culprit_rolls_back, sc)
+        (line,) = _write_records(caplog)
+        assert "theirs: 1 row(s) task=victim " in line
+    finally:
+        with contextlib.suppress(Exception):
+            await raw.close()
+
+
+async def test_a_failed_statement_sqlite_undid_is_not_credited(sconn, caplog):
+    """A single statement that fails is undone whole, but its trigger has
+    already moved the change counter: nothing of it is pending."""
+
+    async def fails_after_its_trigger_ran(sc):
+        await sc.execute("CREATE TABLE u (y INTEGER UNIQUE)")
+        await sc.execute("CREATE TABLE audit (y INTEGER)")
+        await sc.execute(
+            "CREATE TRIGGER u_ai AFTER INSERT ON u BEGIN INSERT INTO audit VALUES (new.y); END"
+        )
+        before = sc._conn.total_changes
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.execute("INSERT INTO u VALUES (1), (1)")
+        assert sc._conn.total_changes > before, "the fixture's trigger did not move the counter"
+        assert sc._conn.in_transaction
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", fails_after_its_trigger_ran, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    assert _write_records(caplog) == []
+
+
+async def test_rows_past_the_limit_are_reported_when_every_named_writer_is_the_closer(
+    sconn, caplog, monkeypatch
+):
+    """The named writers are all the closer's own, but rows past the limit may
+    be another task's: the line says so and does not stay silent."""
+    monkeypatch.setattr(_txn_hold, "_MAX_WRITERS", 1)
+    go = asyncio.Event()
+    wrote = asyncio.Event()
+
+    async def writes_waits_rolls_back(sc):
+        await sc.execute("INSERT INTO t VALUES (1)")
+        wrote.set()
+        await go.wait()
+        await sc.rollback()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        culprit = asyncio.create_task(writes_waits_rolls_back(sconn), name="culprit")
+        try:
+            await asyncio.wait_for(wrote.wait(), 30)
+            await _as_task("victim", victim_writes, sconn, 2)
+        finally:
+            go.set()
+            await culprit
+    (line,) = _write_records(caplog)
+    assert line.endswith(
+        "task=culprit; theirs: none of the first 1 writers "
+        "(+2 row(s) past the first 1 writers, by task victim)"
+    )
+
+
+async def test_a_cancelled_commit_that_did_not_end_the_transaction_keeps_the_writers(clock, caplog):
+    """A cancelled COMMIT ran, but running is not succeeding. A transaction
+    still open after a statement that cannot open one is the old one, so the
+    pending rows stay tracked and a later rollback over them is reported. Fed
+    to the tracker directly, like the other cancellation cases."""
+    tracker = _txn_hold.TxnHoldTracker()
+
+    async def writes():
+        tracker.observe(False, "SELECT 1", changes=0)
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=1)
+
+    async def commit_is_cancelled():
+        tracker.observe(True, "COMMIT", cancelled=True, changes=1)
+
+    async def reads_inside_the_same_transaction():
+        tracker.observe(True, "SELECT x FROM t", changes=1)
+
+    async def rolls_back():
+        tracker.observe(False, "ROLLBACK", changes=1)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes)
+        await _as_task("closer", commit_is_cancelled)
+        await _as_task("reader", reads_inside_the_same_transaction)
+        assert _write_records(caplog) == []
+        await _as_task("culprit", rolls_back)
+    (line,) = _write_records(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK at ")
+    assert "task=culprit; theirs: 1 row(s) task=victim " in line
+
+
+@pytest.mark.parametrize(
+    ("sql", "verb"),
+    [
+        ("  rollback;", "ROLLBACK"),
+        (";\n ; COMMIT", "COMMIT"),
+        ("/* a */ ; -- b\n ;rollback", "ROLLBACK"),
+        ("\f-- c\nINSERT INTO t VALUES (1)", "INSERT"),
+        ("/*c*/ INSERT INTO t VALUES (1)", "INSERT"),
+        ("-- why\n  /* and */update t set x = 1", "UPDATE"),
+        ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c", "WITH"),
+        ("-- only a comment", ""),
+        ("", ""),
+    ],
+)
+def test_the_first_word_is_read_past_leading_comments(sql, verb):
+    """The driver skips leading comments before it decides a statement opens a
+    transaction, so the tracker must too."""
+    assert _txn_hold._verb(sql) == verb
+
+
+async def test_a_comment_led_write_after_a_cancelled_commit_settles_it(clock, caplog):
+    """The cancelled COMMIT ran and ended the transaction; the comment-led
+    INSERT that follows opened a new one. The committed row is not carried
+    into it. Fed to the tracker directly, like the other cancellation cases."""
+    tracker = _txn_hold.TxnHoldTracker()
+
+    async def writes():
+        tracker.observe(False, "SELECT 1", changes=0)
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=1)
+
+    async def commit_is_cancelled():
+        tracker.observe(True, "COMMIT", cancelled=True, changes=1)
+
+    async def writes_its_own_and_rolls_back():
+        tracker.observe(True, "/* batch */ INSERT INTO t VALUES (2)", changes=2)
+        tracker.observe(False, "ROLLBACK", changes=2)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes)
+        await _as_task("closer", commit_is_cancelled)
+        await _as_task("bystander", writes_its_own_and_rolls_back)
+    assert _write_records(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "yields_written_rows"),
+    [
+        ("INSERT INTO t VALUES (1) RETURNING x", True),
+        ("/* c */ update t set x = 2 returning x", True),
+        ("INSERT INTO t VALUES (1)", False),
+        ("SELECT 'RETURNING'", False),
+        ("SELECT returning_count FROM t", False),
+        ("DELETE FROM t WHERE note = 'not_returning'", False),
+        ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c RETURNING x", False),
+        ("INSERT INTO t VALUES ('returning')", True),  # the stated false positive
+    ],
+)
+def test_only_a_write_with_a_returning_clause_has_its_fetch_credited(sql, yields_written_rows):
+    assert _txn_hold.returns_written_rows(sql) is yields_written_rows
+
+
+async def test_a_tasks_own_rows_past_the_limit_are_not_reported(sconn, caplog, monkeypatch):
+    """A writer past the limit keeps its task, so a task rolling back only its
+    own rows stays silent however many call sites it wrote from."""
+    monkeypatch.setattr(_txn_hold, "_MAX_WRITERS", 1)
+
+    async def from_another_site(sc):
+        await sc.execute("INSERT INTO t VALUES (2)")
+
+    async def writes_from_two_sites_then_rolls_back(sc):
+        await victim_writes(sc)
+        await from_another_site(sc)
+        assert sc._txn_hold.untracked, "the fixture wrote nothing past the limit"
+        await sc.rollback()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("alone", writes_from_two_sites_then_rolls_back, sconn)
+    assert _write_records(caplog) == []
+
+
+async def test_a_script_that_fails_has_still_committed_what_was_pending(sconn, caplog):
+    """The driver commits before it runs the script, so a script that then
+    fails has still settled the pending rows: no line, then or later."""
+
+    async def runs_a_script_that_fails(sc):
+        with pytest.raises(sqlite3.OperationalError):
+            await sc.executescript(
+                "BEGIN; INSERT INTO t VALUES (9); INSERT INTO nowhere VALUES (1);"
+            )
+        assert sc._conn.in_transaction, "the fixture's script left no transaction open"
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("scripter", runs_a_script_that_fails, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    lines = _write_records(caplog)
+    assert len(lines) == 1, lines  # only the script's own row, left pending, then rolled back
+    assert "theirs: 1 row(s) task=scripter first=BEGIN; INSERT INTO t VALUES (9); " in lines[0]
+    assert "task=victim" not in lines[0]
+    assert await _count(sconn) == 1, "the fixture's script did not commit the victim's row"
+
+
+async def test_a_cancelled_rollback_before_a_script_is_still_reported(clock, caplog):
+    """A script commits first, so a transaction open after it is never the old
+    one: a ROLLBACK cancelled before it ran is settled, and named, even though
+    the script's first word opens no transaction. Fed to the tracker directly."""
+    tracker = _txn_hold.TxnHoldTracker()
+
+    async def writes():
+        tracker.observe(False, "SELECT 1", changes=0)
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=1)
+
+    async def rollback_is_cancelled():
+        tracker.observe(True, "ROLLBACK", cancelled=True, changes=1)
+
+    async def runs_a_script():
+        tracker.observe(True, "CREATE TABLE z (a); BEGIN;", changes=1, script=True)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes)
+        await _as_task("closer", rollback_is_cancelled)
+        await _as_task("scripter", runs_a_script)
+    (line,) = _write_records(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK (cancelled) ")
+    assert "task=closer; theirs: 1 row(s) task=victim " in line
+
+
+def test_rows_past_both_limits_are_nobodys_even_for_a_closer_outside_any_task(
+    clock, caplog, monkeypatch
+):
+    """Past the task limit too, rows go into one bucket that is never taken for
+    the closer's own, also when the closer runs outside any task. Stand-in
+    tasks, fed to the tracker directly."""
+
+    class Task:
+        def __init__(self, name):
+            self.name = name
+
+        def get_name(self):
+            return self.name
+
+    monkeypatch.setattr(_txn_hold, "_MAX_WRITERS", 1)
+    tasks = [Task("a"), Task("b"), Task("c")]
+    running = [None]
+    monkeypatch.setattr(_txn_hold.asyncio, "current_task", lambda: running[0])
+    tracker = _txn_hold.TxnHoldTracker()
+    tracker.observe(False, "SELECT 1", changes=0)
+    for rows, task in enumerate(tasks, start=1):
+        running[0] = task
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=rows)
+    running[0] = None
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        tracker.observe(False, "ROLLBACK", changes=3)
+    (line,) = _write_records(caplog)
+    assert "theirs: 1 row(s) task=a " in line
+    assert line.endswith(" (+2 row(s) past the first 1 writers, by task b, others)")

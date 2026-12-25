@@ -6066,10 +6066,12 @@ logger or unrelated exceptions with copied text and no provenance.
   other tasks: outcome=…`, with no duration threshold: who ended it
   (statement, site, origin, task) and each other task's pending rows with the
   first statement that wrote them. `outcome` is `discarded` (ROLLBACK, close,
-  or a reconnect) or `unknown` (ended on another statement: `executescript`
-  commits what was pending, an error SQLite answered with a rollback discards
-  it). Tasks are told apart by weak reference, since a finished task's address
-  is reused. The first line per (who ended it, whose writes) is a WARNING,
+  or a reconnect) or `unknown` (ended on another statement, one SQLite
+  answered by rolling the transaction back). An `executescript` commits what
+  was pending before it runs, whether or not the script then fails, so those
+  rows are settled without a line. Tasks are told apart by weak reference,
+  since a finished task's address is reused. The first line per (who ended
+  it, whose writes) is a WARNING,
   then at most one per 60 s; the ones in between are logged at INFO.
   `GENESIS_SQLITE_TXN_HOLD_MS` does not switch it off. No line does not clear
   a rollback of a write made earlier in the same task, pending DDL, a
