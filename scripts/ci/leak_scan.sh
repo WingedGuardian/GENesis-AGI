@@ -59,11 +59,13 @@ _detect_secrets_scan() {
   # the working directory is not scanned at all and reports no results.
   local out="$1"
   shift
+  # One excluded directory, anchored: the vendored web assets, at the tip
+  # (src/...) and in the history tree (<commit12>/src/...). MEASURED with
+  # detect-secrets 1.5.0: the pattern is searched in the file's path relative to
+  # the working directory, so an unanchored 'vendor/' skipped every directory
+  # whose name ended so.
   detect-secrets scan --all-files \
-      --exclude-files '\.git/' \
-      --exclude-files '__pycache__/' \
-      --exclude-files '\.pyc$' \
-      --exclude-files 'vendor/' \
+      --exclude-files '^([0-9a-f]{12}/)?src/genesis/dashboard/webui/vendor/' \
       "$@" > "$out"
 }
 
@@ -230,25 +232,9 @@ step_class() {
   fi
 }
 
-# The address pattern and its allowlist, shared by the tip and history halves of
-# the email scan so the two cannot drift.
-EMAIL_RE='[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
-
-_email_allowlist() {
-  # stdin: "path:location:content" lines; stdout: the ones not allowlisted.
-  # -a: the tip scan reads files as text, so a matched line can hold a NUL
-  # byte or bytes that are not valid UTF-8, and without it grep prints no line
-  # at all for such input (MEASURED, GNU grep 3.11), which would read as a
-  # clean scan.
-  grep -avE '(^|[^a-zA-Z0-9._+-])(noreply|no-reply)@' | \
-    grep -avE 'backup@genesis\.local\b' | \
-    grep -avE 'feedback@anthropic\.com\b' | \
-    grep -avE 'support@anthropic\.com\b' | \
-    grep -avE '@(example|example\.com|example\.org|localhost|test|invalid)\b' | \
-    grep -avE '@(claude|github|gitlab|sentry|grafana|slack|discord)\.com\b' | \
-    grep -avE 'user@[0-9]+\.service'
-}
-
+# The address pattern, its allowlist and the excluded paths live in
+# scripts/ci/leak_scan_email_rows.py, which both halves of the email scan feed,
+# so the two cannot drift. It judges each address alone and each path exactly.
 step_email() {
   local hits hist_lines hist_hits root rc=0 roots=()
   # Only the roots that exist: a missing path makes ripgrep exit 2 even when it
@@ -261,22 +247,23 @@ step_email() {
   # reading a file at its first NUL byte (both MEASURED, ripgrep 14.1.0 and the
   # 15.1.0 CI installs); the history half below already reads every added line
   # as text. --no-config: no RIPGREP_CONFIG_PATH in the environment adds options.
-  # The subshell exits with ripgrep's status, or with the filter's when that one
-  # is the failure: for both, 0 and 1 are "lines" and "no lines".
+  # ripgrep only lists the lines holding an "@", as path<NUL>line<US>content: a
+  # path cannot hold a NUL, so no file or directory name can spell a second row
+  # or move its own end. The row filter decides. The subshell exits with
+  # ripgrep's status (0 and 1 are "lines" and "no lines"), or with 3 when the
+  # filter did not run.
   hits="$(
-    rg -n --no-config --hidden --no-ignore --text \
+    rg -n --null --no-config --hidden --no-ignore --text \
+      --field-match-separator $'\x1f' \
       --glob '!**/.git/**' \
-      --glob '!**/tests/**' \
-      --glob '!**/readme-legacy.md' \
-      --glob '!**/vendor/**' \
-      -e "$EMAIL_RE" \
-      "${roots[@]}" 2>/dev/null | _email_allowlist
+      -F -e '@' \
+      "${roots[@]}" 2>/dev/null | python3 scripts/ci/leak_scan_email_rows.py --tip
     st=("${PIPESTATUS[@]}")
-    if (( st[0] <= 1 && st[1] > 1 )); then exit "${st[1]}"; fi
+    if (( st[1] != 0 )); then exit 3; fi
     exit "${st[0]}"
   )" || rc=$?
-  # Anything above 1 means the scan did not run to the end (ripgrep or grep
-  # missing, an unreadable file), and that must never read as clean.
+  # Anything above 1 means the scan did not run to the end (ripgrep or the row
+  # filter missing, an unreadable file), and that must never read as clean.
   if (( rc > 1 )); then
     echo "::error::Email scan: the scan did not complete (exit $rc). Failing closed."
     exit 3
@@ -290,14 +277,13 @@ step_email() {
       echo "::error::email history scan: the branch range could not be read. Failing closed."
       exit 3
     fi
-    hist_hits=$(
-      printf '%s\n' "$hist_lines" | \
-        grep -aE '^((src|config|scripts|\.github)/|COMMIT_MESSAGE:)' | \
-        grep -avE '^([^:]*/)?(tests|vendor)/|^([^:]*/)?readme-legacy\.md:' | \
-        grep -aE "$EMAIL_RE" | _email_allowlist || true
-    )
-    # -a here too: a tip row can carry bytes that are not valid UTF-8.
-    hits="$(printf '%s\n%s\n' "$hits" "$hist_hits" | grep -av '^$' || true)"
+    if ! hist_hits="$(printf '%s\n' "$hist_lines" | python3 scripts/ci/leak_scan_email_rows.py --history)"; then
+      echo "::error::email history scan: the added lines could not be judged. Failing closed."
+      exit 3
+    fi
+    # sed, with no `|| true`: it deletes the empty lines whatever bytes a path
+    # carries, and a failure here stops the step instead of emptying the list.
+    hits="$(printf '%s\n%s\n' "$hits" "$hist_hits" | sed '/^$/d')"
   fi
   if [[ -n "$hits" ]]; then
     # path:line (tip) or path:commit (history) only: these logs are public, so
