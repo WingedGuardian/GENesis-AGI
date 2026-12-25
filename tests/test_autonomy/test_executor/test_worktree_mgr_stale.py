@@ -354,3 +354,37 @@ async def test_an_unreadable_admin_record_raises_rather_than_recreating(repo, mo
     monkeypatch.setattr(Path, "read_text", denied)
     with pytest.raises(worktree_mgr.StaleWorktreeError, match="could not be read"):
         await worktree_mgr.is_registered_worktree(wt, repo)
+
+
+@pytest.mark.asyncio
+async def test_an_unsearchable_live_worktree_raises_the_typed_refusal(repo):
+    """#4746: the initial ``.git`` lookup raised raw PermissionError.
+
+    mode 000 on a real linked worktree is EACCES for a normal user, so the
+    ``.git`` file cannot be stat'ed at all. It is a live worktree we cannot
+    read, not evidence that nothing is there, so it must reach the same typed
+    refusal as an unreadable admin record. Skipped as root, which bypasses
+    the permission bits.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permission bits")
+    base = repo / ".claude" / "worktrees"
+    wt = await worktree_mgr.create_worktree(TASK, repo, base)
+    original = wt.stat().st_mode & 0o777
+    os.chmod(wt, 0)
+    try:
+        with pytest.raises(worktree_mgr.StaleWorktreeError, match="could not be read"):
+            await worktree_mgr.is_registered_worktree(wt, repo)
+    finally:
+        os.chmod(wt, original)
+    # Restored, it reads as the live worktree it always was.
+    assert await worktree_mgr.is_registered_worktree(wt, repo) is True
+
+
+@pytest.mark.asyncio
+async def test_a_definite_missing_dot_git_stays_false(repo):
+    # A vanished path is a definite "nothing is there", never an unreadable.
+    assert await worktree_mgr.is_registered_worktree(repo / "absent", repo) is False
+    orphan = repo / ".claude" / "worktrees" / "task-orphan"
+    orphan.mkdir(parents=True)
+    assert await worktree_mgr.is_registered_worktree(orphan, repo) is False
