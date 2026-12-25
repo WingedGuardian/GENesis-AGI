@@ -1899,6 +1899,21 @@ for svc in genesis-bridge; do
     fi
 done
 
+# Determine the restart shape so the post-deploy check can emit shape-specific
+# tokens rather than a generic "no pid" for deployments where genesis-server is
+# not the unit that came up (bare-process, bridge-only, etc.).
+if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
+    if systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+        RESTART_SHAPE="systemd"
+    else
+        RESTART_SHAPE="bare-process"
+    fi
+elif [[ " ${WERE_RUNNING[*]} " == *" genesis-bridge "* ]]; then
+    RESTART_SHAPE="bridge-only"
+else
+    RESTART_SHAPE="none"
+fi
+
 # Now stop them. From here a SIG* runs _on_signal_prestop, which restarts
 # WERE_RUNNING (populated above) — so an interrupt mid-stop restores the server.
 #
@@ -3327,12 +3342,28 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         # precisely the defect being fixed here: the old code trusted a key that was
         # not there and therefore always said "clean".
         SERVER_PID="$(systemctl --user show genesis-server.service -p MainPID --value 2>/dev/null || true)"
+        # RESTART_SHAPE was captured BEFORE the stop from what was running then,
+        # but recovery detection can add genesis-server afterwards and
+        # _start_genesis_server tries the systemd unit first regardless — so a
+        # restored server is systemd even when the pre-stop shape said
+        # bridge-only or bare-process. Re-derive from what is serving NOW:
+        # an active unit is systemd (run the manifest check); an inactive unit
+        # with genesis-server among the restarted services is the direct-start
+        # fallback (bare-process); otherwise keep the pre-stop shape (e.g.
+        # bridge-only). ${RESTART_SHAPE:-} keeps set -u from aborting the
+        # check when the variable was never set.
+        _EFFECTIVE_RESTART_SHAPE="${RESTART_SHAPE:-}"
+        if systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+            _EFFECTIVE_RESTART_SHAPE="systemd"
+        elif [[ " ${WERE_RUNNING[*]:-} " == *" genesis-server "* ]]; then
+            _EFFECTIVE_RESTART_SHAPE="bare-process"
+        fi
         # The check lives in scripts/lib/manifest_delta.py, so every deploy path
         # judges a restart the same way. This run executes the copy it read at
         # startup (MANIFEST_DELTA_PY): the verifier must be the version this run
         # started with, never one the merge replaced under it.
         if ! DEGRADED=$(SERVER_PID="$SERVER_PID" SERVER_PID_BEFORE="$SERVER_PID_BEFORE" \
-                        MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
+                        RESTART_SHAPE="$_EFFECTIVE_RESTART_SHAPE" MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
 ); then
             # The interpreter itself failed (absent python3, OOM). Unknown, not clean.
             DEGRADED="check:manifest-interpreter-failed"
