@@ -74,9 +74,9 @@ _detect_secrets_count() {
 import json, sys
 data = json.load(open(sys.argv[1]))
 results = data.get('results', {})
-real = sum(len([f for f in v if 'CACHEDIR' not in fp])
-           for fp, v in results.items())
-print(real)
+# Every finding counts. A filter on the path's name here once dropped whatever
+# sat under a directory or file whose name contained one word.
+print(sum(len(v) for v in results.values()))
 " "$1"
 }
 
@@ -130,11 +130,24 @@ _gitleaks_bin() {
   printf '%s\n' "$WORK/gitleaks"
 }
 
+_refuse_gitleaks_ignore() {
+  # gitleaks drops every finding whose fingerprint a .gitleaksignore at the
+  # scanned root lists, in both of its modes, and no flag turns that off
+  # (MEASURED, 8.22.1: --gitleaks-ignore-path pointed elsewhere still loads it;
+  # one below the root is not read). This repository keeps no such file: a
+  # verified false positive is allowed in .gitleaks.toml, as a reviewed rule.
+  if [[ -e .gitleaksignore ]]; then
+    echo "::error::A .gitleaksignore at the repository root would drop findings from this scan. Remove it, and allow a verified false positive in .gitleaks.toml instead."
+    exit 1
+  fi
+}
+
 step_gitleaks() {
   # Blocking. Covers the whole TREE (incl. docs/) with the repo's
   # .gitleaks.toml PII/infrastructure rules — the detect-secrets step only
   # covers src/config/scripts/.github.
   local gl
+  _refuse_gitleaks_ignore
   gl="$(_gitleaks_bin)"
   "$gl" detect --no-git --redact -c .gitleaks.toml --source .
   echo "Leak scan (gitleaks): CLEAN"
@@ -148,6 +161,7 @@ step_gitleaks_history() {
   # step's own definition; it fails closed on an unresolvable range), so both
   # history scans cover the same commits.
   local gl range
+  _refuse_gitleaks_ignore
   gl="$(_gitleaks_bin)"
   range="$(python3 scripts/ci/leak_scan_added_lines.py --range)"
   if [[ -z "$range" ]]; then
@@ -193,7 +207,9 @@ step_class() {
   net="$(bash scripts/check_portability.sh --warn 2>/dev/null || true)"
   # Home-path + CC-slug classes (check_portability owns network only).
   # Exclude scanner-definition files that embed these patterns as data.
-  paths="$(rg -n --hidden \
+  # --no-ignore --text: as in the email step, no ignore file and no NUL byte
+  # removes a file from this scan.
+  paths="$(rg -n --no-config --hidden --no-ignore --text \
     --glob '!**/.git/**' \
     --glob '!**/src/genesis/contribution/sanitize.py' \
     --glob '!**/scripts/hooks/commit-msg' \
@@ -204,7 +220,7 @@ step_class() {
     -e '/home/[a-z_][a-z0-9_-]*/\.[A-Za-z]' \
     -e '-home-[a-z0-9-]+-genesis' \
     . 2>/dev/null || true)"
-  findings="$(printf '%s\n%s\n' "$net" "$paths" | grep -vE '^[[:space:]]*$' || true)"
+  findings="$(printf '%s\n%s\n' "$net" "$paths" | grep -avE '^[[:space:]]*$' || true)"
   if [[ -n "$findings" ]]; then
     # path:line only: these logs are public and outlive the branch, so the
     # matched text itself is never printed.
@@ -222,26 +238,51 @@ EMAIL_RE='[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
 
 _email_allowlist() {
   # stdin: "path:location:content" lines; stdout: the ones not allowlisted.
-  grep -vE '(^|[^a-zA-Z0-9._+-])(noreply|no-reply)@' | \
-    grep -vE 'backup@genesis\.local\b' | \
-    grep -vE 'feedback@anthropic\.com\b' | \
-    grep -vE 'support@anthropic\.com\b' | \
-    grep -vE '@(example|example\.com|example\.org|localhost|test|invalid)\b' | \
-    grep -vE '@(claude|github|gitlab|sentry|grafana|slack|discord)\.com\b' | \
-    grep -vE 'user@[0-9]+\.service'
+  # -a: the tip scan reads files as text, so a matched line can hold a NUL
+  # byte or bytes that are not valid UTF-8, and without it grep prints no line
+  # at all for such input (MEASURED, GNU grep 3.11), which would read as a
+  # clean scan.
+  grep -avE '(^|[^a-zA-Z0-9._+-])(noreply|no-reply)@' | \
+    grep -avE 'backup@genesis\.local\b' | \
+    grep -avE 'feedback@anthropic\.com\b' | \
+    grep -avE 'support@anthropic\.com\b' | \
+    grep -avE '@(example|example\.com|example\.org|localhost|test|invalid)\b' | \
+    grep -avE '@(claude|github|gitlab|sentry|grafana|slack|discord)\.com\b' | \
+    grep -avE 'user@[0-9]+\.service'
 }
 
 step_email() {
-  local hits hist_lines hist_hits
-  hits=$(
-    rg -n --hidden \
+  local hits hist_lines hist_hits root rc=0 roots=()
+  # Only the roots that exist: a missing path makes ripgrep exit 2 even when it
+  # found matches elsewhere.
+  for root in src config scripts .github; do
+    if [[ -e "$root" ]]; then roots+=("$root/"); fi
+  done
+  # --no-ignore: a .gitignore, .ignore or .rgignore anywhere in the checkout
+  # otherwise removes files from this scan. --text: without it ripgrep stops
+  # reading a file at its first NUL byte (both MEASURED, ripgrep 14.1.0 and the
+  # 15.1.0 CI installs); the history half below already reads every added line
+  # as text. --no-config: no RIPGREP_CONFIG_PATH in the environment adds options.
+  # The subshell exits with ripgrep's status, or with the filter's when that one
+  # is the failure: for both, 0 and 1 are "lines" and "no lines".
+  hits="$(
+    rg -n --no-config --hidden --no-ignore --text \
       --glob '!**/.git/**' \
       --glob '!**/tests/**' \
       --glob '!**/readme-legacy.md' \
       --glob '!**/vendor/**' \
       -e "$EMAIL_RE" \
-      src/ config/ scripts/ .github/ 2>/dev/null | _email_allowlist || true
-  )
+      "${roots[@]}" 2>/dev/null | _email_allowlist
+    st=("${PIPESTATUS[@]}")
+    if (( st[0] <= 1 && st[1] > 1 )); then exit "${st[1]}"; fi
+    exit "${st[0]}"
+  )" || rc=$?
+  # Anything above 1 means the scan did not run to the end (ripgrep or grep
+  # missing, an unreadable file), and that must never read as clean.
+  if (( rc > 1 )); then
+    echo "::error::Email scan: the scan did not complete (exit $rc). Failing closed."
+    exit 3
+  fi
   if [[ "${LEAK_SCAN_RANGE-}" == "branch" ]]; then
     # A branch push publishes its whole history, so an address added and then
     # removed before the push is still public. Read every line the branch's
@@ -253,11 +294,12 @@ step_email() {
     fi
     hist_hits=$(
       printf '%s\n' "$hist_lines" | \
-        grep -E '^((src|config|scripts|\.github)/|COMMIT_MESSAGE:)' | \
-        grep -vE '^([^:]*/)?(tests|vendor)/|^([^:]*/)?readme-legacy\.md:' | \
-        grep -E "$EMAIL_RE" | _email_allowlist || true
+        grep -aE '^((src|config|scripts|\.github)/|COMMIT_MESSAGE:)' | \
+        grep -avE '^([^:]*/)?(tests|vendor)/|^([^:]*/)?readme-legacy\.md:' | \
+        grep -aE "$EMAIL_RE" | _email_allowlist || true
     )
-    hits="$(printf '%s\n%s\n' "$hits" "$hist_hits" | grep -v '^$' || true)"
+    # -a here too: a tip row can carry bytes that are not valid UTF-8.
+    hits="$(printf '%s\n%s\n' "$hits" "$hist_hits" | grep -av '^$' || true)"
   fi
   if [[ -n "$hits" ]]; then
     # path:line (tip) or path:commit (history) only: these logs are public, so

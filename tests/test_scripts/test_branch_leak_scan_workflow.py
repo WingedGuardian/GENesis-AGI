@@ -457,3 +457,208 @@ def test_history_steps_fail_closed_without_a_range(tmp_path: Path):
     for step in ("email", "binary", "detect-secrets"):
         cp = _run_step(root, step, branch=True)
         assert cp.returncode == 3, (step, cp.stdout + cp.stderr)
+
+
+_ADDRESS_LINE = 'OWNER = "someone@personal-domain.org"\n'
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize(
+    ("ignore_file", "pattern"),
+    [
+        (None, ""),  # control: the address is found with no ignore file at all
+        (".gitignore", "a.py"),
+        ("src/.gitignore", "a.py"),
+        (".ignore", "a.py"),
+        ("src/.ignore", "*"),
+        (".rgignore", "a.py"),
+        ("src/.rgignore", "a.py"),
+    ],
+)
+def test_email_scan_reads_a_file_an_ignore_file_names(
+    tmp_path: Path, ignore_file: str | None, pattern: str
+):
+    """The tip scan reads every file under its roots, whatever ignore files the
+    checkout carries. MEASURED with ripgrep 14.1.0 and 15.1.0: without
+    --no-ignore each of these files hides src/a.py and the step reports a clean
+    scan."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    if ignore_file:
+        (root / ignore_file).write_text(pattern + "\n", encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "src/a.py:1" in cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize(
+    "content",
+    [
+        _ADDRESS_LINE.encode() + b"\x00\n",  # a NUL elsewhere in the file
+        b"\x00\n" + _ADDRESS_LINE.encode(),  # a NUL before the address
+        _ADDRESS_LINE.encode().rstrip(b"\n") + b"\x00\n",  # a NUL on the same line
+    ],
+)
+def test_email_scan_reads_a_file_holding_a_nul_byte(tmp_path: Path, content: bytes):
+    """ripgrep stops reading a file at its first NUL byte unless told to read it
+    as text (MEASURED, 14.1.0), so one byte hid every address in the file. The
+    history half already reads with --text; the tip half now matches it."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_bytes(content)
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert re.search(r"^src/a\.py:[12]$", cp.stdout, re.M), cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_scan_still_skips_its_excluded_paths(tmp_path: Path):
+    """Reading past ignore files does not widen the scan: tests/ and vendor/
+    stay excluded, and an allowlisted address stays allowed."""
+    root = _clean_history_repo(tmp_path)
+    for rel in ("src/tests/t.py", "scripts/vendor/v.py"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(_ADDRESS_LINE, encoding="utf-8")
+    (root / "src" / "ok.py").write_text('BOT = "noreply@personal-domain.org"\n', encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert "Email scan: CLEAN" in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize("branch", [False, True])
+def test_email_scan_reports_a_line_that_is_not_valid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: bool
+):
+    """Under a UTF-8 locale grep treats such a row as binary and prints no line
+    for it (MEASURED, GNU grep 3.11), so the address beside one Latin-1 letter
+    was dropped: by the allowlist filter, and again where a branch run joins the
+    tip rows to the history rows. The file is uncommitted, so only the tip half
+    can report it."""
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/ok.py": "X = 1\n"}, "add")
+    (root / "src" / "a.py").write_bytes(b'OWNER = "Jos\xe9 <someone@personal-domain.org>"\n')
+    cp = _run_step(root, "email", branch=branch)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert re.search(r"^src/a\.py:1$", cp.stdout, re.M), cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_scan_ignores_a_ripgrep_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """RIPGREP_CONFIG_PATH names a file of extra options; one glob there would
+    take every Python file out of the scan."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    config = tmp_path / "ripgreprc"
+    config.write_text("--glob=!*.py\n", encoding="utf-8")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "src/a.py:1" in cp.stdout
+
+
+@pytest.mark.parametrize(("tool", "status"), [("rg", 2), ("rg", 127), ("grep", 2), ("grep", 127)])
+def test_email_scan_fails_closed_when_a_tool_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, status: int
+):
+    """A ripgrep, or the grep filter after it, that errors (2) or is not there
+    (127) used to leave no rows, and the step printed a clean scan over a tree
+    it never read."""
+    import os
+
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / tool).write_text(f"#!/usr/bin/env bash\nexit {status}\n", encoding="utf-8")
+    (stubs / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    assert Path(shutil.which(tool) or "").parent == stubs, "the stand-in must be the one found"
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 3, cp.stdout + cp.stderr
+    assert "did not complete" in cp.stdout
+    assert "CLEAN" not in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize("ignore_file", [None, ".ignore", "src/.rgignore"])
+def test_class_scan_reads_a_file_an_ignore_file_names(tmp_path: Path, ignore_file: str | None):
+    """Both halves of the advisory step (its own path patterns and the network
+    classes it takes from the portability helper) read past ignore files too."""
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "c.py").write_text('HOST = "10.11.12.13"\n', encoding="utf-8")
+    if ignore_file:
+        (root / ignore_file).write_text("b.py\nc.py\n", encoding="utf-8")
+    cp = subprocess.run(
+        ["bash", str(root / "scripts" / "ci" / "leak_scan.sh"), "class"],
+        capture_output=True,
+        text=True,
+    )
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "src/b.py:1" in cp.stdout, cp.stdout
+    assert "src/c.py:1" in cp.stdout, cp.stdout
+    assert "10.11.12.13" not in cp.stdout + cp.stderr
+
+
+def _stub_gitleaks(tmp_path: Path) -> Path:
+    """A stand-in scanner at the script's download path, so no test reaches the
+    network. It finds nothing and records that it ran; returns that record."""
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    stub = work / "gitleaks"
+    stub.write_text('#!/usr/bin/env bash\necho ran >> "$0.ran"\nexit 0\n', encoding="utf-8")
+    stub.chmod(0o755)
+    return work / "gitleaks.ran"
+
+
+@pytest.mark.parametrize("step", ["gitleaks", "gitleaks-history"])
+def test_gitleaks_steps_refuse_an_ignore_file_at_the_scanned_root(tmp_path: Path, step: str):
+    """gitleaks drops every finding whose fingerprint a `.gitleaksignore` at the
+    scanned root lists, and no flag turns that off (MEASURED, 8.22.1: pointing
+    --gitleaks-ignore-path elsewhere still loads it). This repository keeps no
+    such file, so the steps refuse to scan beside one. Control: without the
+    file the scanner runs and the step is clean."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/ok.py": "X = 1\n"}, "add")
+    ran = _stub_gitleaks(tmp_path)
+    control = _run_step(root, step, branch=True)
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert ran.exists(), "the control must have run the stand-in scanner"
+    ran.unlink()
+    (root / ".gitleaksignore").write_text("src/ok.py:generic-api-key:1\n", encoding="utf-8")
+    cp = _run_step(root, step, branch=True)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert ".gitleaksignore" in cp.stdout
+    assert not ran.exists(), "the step must refuse before the scanner runs"
+
+
+def test_gitleaks_step_allows_an_ignore_file_below_the_root(tmp_path: Path):
+    """Only the scanned root's file is read (MEASURED, 8.22.1: a nested one
+    drops nothing), so only that one is refused."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/.gitleaksignore": "src/ok.py:generic-api-key:1\n"}, "add")
+    ran = _stub_gitleaks(tmp_path)
+    cp = _run_step(root, "gitleaks", branch=False)
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert ran.exists()
+
+
+@pytest.mark.parametrize("rel", ["src/CACHEDIR_notes/n.py", "scripts/CACHEDIR.TAG"])
+def test_detect_secrets_counts_a_finding_whatever_its_path_is_named(tmp_path: Path, rel: str):
+    """The count used to drop every finding whose path contained `CACHEDIR`,
+    so a directory or file name switched the step off for what it held."""
+    root = _clean_history_repo(tmp_path)
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(f'nonce = "{_HEX_VALUE}"\n', encoding="utf-8")
+    cp = _run_step(root, "detect-secrets", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "found 1 potential secret(s) at the tip" in cp.stdout
+    assert _HEX_VALUE not in cp.stdout + cp.stderr
