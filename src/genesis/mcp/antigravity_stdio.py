@@ -5,7 +5,6 @@ catalog but admit only preapproved calls, regardless of the terminal mode.
 The existing external middleware further limits unattended processes.
 """
 
-import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,30 +16,15 @@ from fastmcp.tools.function_tool import FunctionTool
 from genesis.caller_context import CallerContext
 from genesis.mcp.external_profiles import ExternalProfile, ExternalProfileMiddleware, profile_tools
 from genesis.mcp.shared_http._catalog import Catalog
+from genesis.mcp.tool_policy import SERVICES, preapproved
 from genesis.observability.client_call_log import ClientCallLogMiddleware
 from genesis.observability.mcp_middleware import StdioCaller
 
-_SERVICES = {"health", "memory", "outreach", "recon"}
-
-
-def preapproved(path: Path, service: str) -> frozenset[str]:
-    """The primary checkout owns the policy. Never interpret eager as permission."""
-    with path.open("rb") as handle:
-        policy = tomllib.load(handle)
-    if set(policy) != {f"genesis-{name}" for name in _SERVICES}:
-        raise ValueError("Invalid Genesis MCP policy services")
-    for section in policy.values():
-        if not isinstance(section, dict) or set(section) != {"preapproved", "eager"}:
-            raise ValueError("Invalid Genesis MCP policy section")
-        for names in section.values():
-            if (not isinstance(names, list) or not all(isinstance(n, str) and n.isidentifier() for n in names)
-                    or len(set(names)) != len(names)):
-                raise ValueError("Invalid Genesis MCP policy names")
-    return frozenset(policy[f"genesis-{service}"]["preapproved"])
-
 
 class Admission(Middleware):
-    def __init__(self, allowed: frozenset[str]):
+    def __init__(self, allowed: frozenset[str], policy: Path, service: str):
+        self.policy = policy
+        self.service = service
         self.allowed = allowed
         self.catalog: Catalog | None = None
 
@@ -61,12 +45,20 @@ class Admission(Middleware):
         if (self.catalog is None or name not in self.allowed or context.message.meta is not None
                 or not self.catalog.binds(name, await context.fastmcp_context.fastmcp.get_tool(name))):
             raise ToolError("Tool unavailable to Antigravity without verified Genesis approval")
+        # A long-lived server can survive an update or rollback. New grants
+        # require a restart, while revocations must apply to the next call.
+        try:
+            current = preapproved(self.policy, self.service)
+        except (OSError, ValueError, RecursionError):
+            raise ToolError("Antigravity policy unavailable") from None
+        if name not in current:
+            raise ToolError("Tool unavailable under current Antigravity policy")
         return await call_next(context)
 
 
 def install(server: FastMCP, service: str, role: str, policy: Path) -> None:
     """Qualify the final registry during real startup, before serving a request."""
-    if service not in _SERVICES or server.name != f"genesis-{service}" or role not in {"owner", "external"}:
+    if service not in SERVICES or server.name != f"genesis-{service}" or role not in {"owner", "external"}:
         raise ValueError("Invalid Antigravity stdio invocation")
     allowed = preapproved(policy, service)
     external = role == "external"
@@ -85,7 +77,7 @@ def install(server: FastMCP, service: str, role: str, policy: Path) -> None:
     original = server._lifespan
     # Install closed before startup, including the eager no-DB health path.
     # The other bootstraps install their call logger inside the lifespan.
-    gate = Admission(allowed)
+    gate = Admission(allowed, policy, service)
     chain = server.middleware
     logged = chain and isinstance(chain[0], ClientCallLogMiddleware)
     chain.insert(1 if logged else 0, gate)

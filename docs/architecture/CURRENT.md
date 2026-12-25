@@ -5684,11 +5684,15 @@ The marker is inert until the Codex project config forwards it to the Genesis
 MCP launcher; it exists so an unmarked Codex run can mean the owner's own
 client, as an unmarked Claude Code session does.
 
-For dedicated Antigravity stdio, `scripts/codex_owner_mcp.py` selects the
+For Antigravity workspace startup, `scripts/antigravity_workspace.py` runs
+the primary checkout's launch check. Only a qualified dedicated parent
+without dispatch markers can receive owner reads. For dedicated
+Antigravity stdio, `scripts/codex_owner_mcp.py` selects the
 role before clearing inherited identity. Both roles use the primary server,
 which installs `mcp/antigravity_stdio.py` before serving. Its request scope
 wraps the client log, then admission checks the preapproved pair and the
-captured tool binding before instrumentation. The external role also retains
+captured tool binding before instrumentation. It intersects startup grants
+with the current primary policy on each call. The external role also retains
 the existing restricted bootstrap and discovery filter. The shared catalog's
 registration checks apply here independently of HTTP routing. The
 [parity table](../reference/harness-parity.md) records activation limits.
