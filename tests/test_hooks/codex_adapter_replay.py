@@ -93,6 +93,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunVerdict",
     "_FixEvidence",
     "_InlineReportDetails",
+    "_MainUnreadable",
     "_ReworkUnreadable",
     "_WalkRaised",
     "_WithdrawalAdvisory",
@@ -185,7 +186,25 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # owner-only `# delivery-override` (on the owner-only list, with its delivery-read
 # waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
 # all run only on merge segments, so the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "e655648d5103e12f11a8f57386a12cb0a2823e76c6264f7c30be5cd7b729c626"
+# Re-pinned for #5026: the merge arm gains the blocking `main-settled` gate (main's
+# CI paces merges) and the owner-only `# main-batch-override` (on the owner-only
+# list, with its main-CI pacing waiver in _OWNER_DECISIONS), and the module-level
+# `_MainUnreadable` class body runs at import; all run only on merge segments, so the
+# push allowances are unchanged.
+# Re-pinned for #5028b-2: the stale-review override's freshness half is narrowed to
+# Codex's clean verdict on an earlier commit (a shared Codex-comment classifier, the
+# narrowing helpers, a per-merge commit-list cache) and every passing merge is bound;
+# all of it runs on merge segments only, so the push allowances are unchanged.
+# Re-pinned again for #5028b-2's owner ruling (2026-12-14): the narrowing also
+# accepts a clean verdict naming the head by its full id, with its own NOTE and log
+# label; merge segments only, so the push allowances are unchanged. Re-pinned for the
+# build review: that NOTE's wording, and a trailing boundary on the Reviewed-commit
+# regex; neither touches the push path.
+# Re-pinned for #5028b-2 over its merge with main (#5746, #5029, #5026): both
+# sides' merge-arm changes are kept (the narrowing's commit-list cache and the
+# base-change memo are both cleared in `main`); merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "e66ac30eb7a146cdb8bf519dc67f9e26fcceb767a634b42c86dfe7b5ad7042d4"
 
 
 def direct_publishing_allowance(request, guard):

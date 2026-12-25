@@ -1,0 +1,1 @@
+- Add deadline-bounded transcript pool seed batches and verified export of encrypted captures from a commissioned generation.

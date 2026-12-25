@@ -177,7 +177,7 @@ def test_session_persistence_can_be_disabled_without_changing_the_default(invoke
     assert "--no-session-persistence" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
 
-def test_disable_tools_is_explicit_and_probe_settings_keep_only_env(invoker, monkeypatch):
+def test_disable_tools_is_explicit_and_probe_settings_keep_env_and_fork_deny(invoker, monkeypatch):
     from genesis.cc.provider_readiness import isolated_provider
 
     hooks = MagicMock(return_value="/unused-hooks.json")
@@ -185,7 +185,9 @@ def test_disable_tools_is_explicit_and_probe_settings_keep_only_env(invoker, mon
     with isolated_provider(probe=True):
         args = invoker._build_args(CCInvocation(prompt="probe", disable_tools=True))
     assert args[args.index("--tools") + 1] == ""
-    assert set(json.loads(args[args.index("--settings") + 1])) == {"env"}
+    probe_settings = json.loads(args[args.index("--settings") + 1])
+    assert set(probe_settings) == {"env", "permissions"}
+    assert probe_settings["permissions"] == {"deny": ["Agent(fork)"]}
     hooks.assert_not_called()
     assert "--tools" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
@@ -206,13 +208,17 @@ def test_build_args_includes_span_settings(invoker, monkeypatch):
 
 def test_build_args_pins_inline_when_the_settings_file_is_unavailable(invoker, monkeypatch):
     """No settings FILE (launcher absent, unwritable ~/.genesis): the env pins
-    still reach the session, inline, so no dispatch launches unpinned."""
+    and the fork deny still reach the session, inline, so no dispatch launches
+    unpinned or able to fork."""
     import genesis.cc.invoker as inv_mod
 
     monkeypatch.setattr(inv_mod, "cc_span_settings_path", lambda *_a, **_k: None)
     args = invoker._build_args(CCInvocation(prompt="hi"))
     inline = json.loads(args[args.index("--settings") + 1])
-    assert inline == {"env": {var: "" for var in sorted(inv_mod._GH_CREDENTIAL_ENV)}}
+    assert inline == {
+        "env": {var: "" for var in sorted(inv_mod._GH_CREDENTIAL_ENV)},
+        "permissions": {"deny": ["Agent(fork)"]},
+    }
 
 
 def _fake_genesis_hook_repo(tmp_path):
@@ -6891,6 +6897,32 @@ def test_cc_span_settings_path_with_pins_writes_a_sibling_env_file(monkeypatch, 
     data = json.loads(Path(first).read_text())
     assert data["env"] == pins
     assert data["hooks"]["PostToolUse"], "the dispatch hooks must stay registered"
+
+
+def test_span_settings_deny_fork_subagents_and_nothing_else(monkeypatch, tmp_path):
+    """Every launched session carries the exact fork deny: never a bare "Agent",
+    which would remove every subagent."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    data = json.loads(Path(inv_mod.cc_span_settings_path({"GH_TOKEN": ""})).read_text())
+    assert data["permissions"] == {"deny": ["Agent(fork)"]}
+
+
+def test_span_settings_name_hashes_the_whole_payload(monkeypatch, tmp_path):
+    """Same pins, different payload: a different file, so a process on older
+    code (no fork deny) never rewrites the file this code hands to --settings."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    pins = {"GH_TOKEN": ""}
+    first = inv_mod.cc_span_settings_path(pins)
+    monkeypatch.setattr(inv_mod, "FORK_DENY", {"deny": []})
+    assert inv_mod.cc_span_settings_path(pins) != first
 
 
 def test_build_args_passes_the_pinned_settings_file(invoker, monkeypatch, tmp_path):

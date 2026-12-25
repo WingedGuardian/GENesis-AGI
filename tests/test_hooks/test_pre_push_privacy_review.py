@@ -177,6 +177,13 @@ def test_effective_cwd_git_dash_c():
     assert hook._effective_cwd("git -C /wt push -u origin br", "/main") == "/wt"
 
 
+def test_effective_cwd_cd_is_logical_and_dash_c_physical():
+    # bash's cd folds `..` before following a symlink; git chdir()s into a -C,
+    # so its `..` is left for the kernel (#5858).
+    assert hook._effective_cwd("cd /a/link/.. && git push", "/main") == "/a"
+    assert hook._effective_cwd("git -C /a/link/.. push", "/main") == "/a/link/.."
+
+
 def test_effective_cwd_chains_every_dash_c_as_git_does():
     # git applies each -C in turn (measured, git 2.43): a relative one joins the
     # previous -C, an absolute one replaces it, an empty one is a no-op (#5850).

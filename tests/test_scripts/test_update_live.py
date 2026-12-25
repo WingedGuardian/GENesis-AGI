@@ -1449,6 +1449,48 @@ def test_r3b_a_base_without_the_check_refuses(plain_live):
     assert "Nothing was changed." in r.stdout and "PEER=" not in r.stdout
 
 
+_PROGRESS_PATH = "src/genesis/util/startup_progress.py"
+
+
+def _live_shape_progress(plain_live, base_holds: str | None):
+    """`live` = a base (with peer_restore.py, and ``base_holds`` as the startup
+    progress reader, or none) and a candidate rewriting the reader on top."""
+    root, home, stub, env, log = plain_live
+    for path, text in ((_PEER_PATH, "print('base')"), (_PROGRESS_PATH, base_holds)):
+        if text is not None:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    (root / _PROGRESS_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (root / _PROGRESS_PATH).write_text("print('candidate')")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "candidate")
+    script = (
+        f'GENESIS_ROOT="{root}"\nSCRIPT_DIR="{stub}"\nON_LIVE=1\n'
+        f'_PEER_RESTORE_PY="$(cat "$GENESIS_ROOT/{_PEER_PATH}")"\n'
+        f'_STARTUP_PROGRESS_PY="$(cat "$GENESIS_ROOT/{_PROGRESS_PATH}")"\n'
+        'OLD_TAG=""\nOLD_COMMIT=""\nNEW_TAG=""\nNEW_COMMIT=""\nDEPLOY_HEAD=""\n'
+        + _block("live-shape")
+        + 'printf "PROGRESS=%s|\\n" "$_STARTUP_PROGRESS_PY"\n'
+    )
+    return _bash(script, {**env, "STUB_BASE": base})
+
+
+def test_5988_the_progress_reader_is_the_base_copy_not_the_candidate(plain_live):
+    """A candidate's reader must never decide the post-restart health verdict."""
+    r = _live_shape_progress(plain_live, "print('base')")
+    assert r.returncode == 0, _out(r)
+    assert "PROGRESS=print('base')|" in r.stdout, r.stdout
+
+
+def test_5988_a_base_without_the_reader_waits_as_before(plain_live):
+    r = _live_shape_progress(plain_live, None)
+    assert r.returncode == 0, _out(r)
+    assert "PROGRESS=|" in r.stdout, r.stdout
+
+
 def test_r3b_an_empty_check_fails_the_snapshot_closed(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

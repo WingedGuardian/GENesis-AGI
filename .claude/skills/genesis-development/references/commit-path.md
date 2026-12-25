@@ -117,13 +117,27 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
 
 **Ordering and lifetime rules that are not obvious:**
 
-- **Stage → mark → commit.** `mark` hashes `git diff --cached`. Re-staging or
-  amending after marking invalidates it, and the check fails CLOSED.
+- Foreground Codex sessions launched with `GENESIS_CODEX_COMMIT_REVIEW=1`
+  use the primary checkout's shared checker. Run the current primary
+  `scripts/review_state.py` in the target worktree with
+  `GENESIS_REQUIRE_REVIEW_EPOCH=1` when marking. Commit separately with
+  `git -C /absolute/canonical/worktree commit -m 'message'`. Use only the
+  staged index, with no paths, automatic staging or interactive selection.
+  Keep the worktree exclusive until Git finishes. PreToolUse cannot prevent
+  another writer from staging changes after the check. See
+  `docs/reference/codex-review-stop.md` for hook verification and owner handoff.
+- **Stage → mark → commit.** `mark` hashes `git diff --cached`. Repeat review
+  and marking after changing the index or amending. The ordinary shared
+  checker can only check marker validity for commit-time content selection.
 - **Evidence expires in 30 minutes.** The audit file must be recent when you
   `mark`, and the marker itself expires on the same clock. A long detour between
   audit and commit means re-marking.
 - **`evidence-path` and `mark` key off the PROCESS cwd**, not a flag. Run them
   from the same worktree as the commit or the key diverges silently.
+- If another writer is publishing a mark or the commit identity changes
+  during review marking, `mark` can refuse. Check HEAD, the staged changes
+  and the review evidence again before re-marking. Leave the worktree's
+  `.lock` file in place. The operating system releases the lock on exit.
 - **A successful commit WIPES the marker.** The next commit needs a fresh review;
   this is deliberate, not a bug.
 - **`--match-head-commit` is mechanically required**, not a nicety — the merge
@@ -162,6 +176,9 @@ gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>  
   outright; within one, later commits must be pure `--amend` with no intervening
   git command. `cd "$VAR" && git commit` fails closed with a *branch-verification*
   message, which reads like a branch problem and is not: use a literal path.
+- The shared checker accepts a named-file `source` or `.` in a case arm or a
+  separate `bash -c` invocation before a reviewed feature-branch commit. It
+  still applies the normal branch and review requirements to that commit.
 - **Worktree removal is not yours to do.** `git worktree remove` is blocked;
   `scripts/worktree_lifecycle.py` owns it: it archives stale worktrees on a
   daily timer and never deletes them (archive retention is off, #2504). Leave a dead worktree alone.

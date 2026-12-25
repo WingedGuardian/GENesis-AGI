@@ -2994,8 +2994,13 @@ async def _vnc_click_now(page) -> bool:
             _, move_err = await asyncio.wait_for(
                 move_proc.communicate(), timeout=8,
             )
+        except asyncio.CancelledError:
+            # Same leak class as the pointer probe: the wait is cancelled,
+            # the process is not. Reap it, then propagate (#1890).
+            await _kill_and_reap(move_proc)
+            raise
         except TimeoutError:
-            move_proc.kill()
+            await _kill_and_reap(move_proc)
             logger.warning("VNC move timed out")
             return False
         if move_proc.returncode != 0:
@@ -3068,8 +3073,11 @@ async def _vnc_click_now(page) -> bool:
             _, click_err = await asyncio.wait_for(
                 click_proc.communicate(), timeout=8,
             )
+        except asyncio.CancelledError:
+            await _kill_and_reap(click_proc)
+            raise
         except TimeoutError:
-            click_proc.kill()
+            await _kill_and_reap(click_proc)
             logger.warning("VNC click timed out")
             return False
         if click_proc.returncode != 0:

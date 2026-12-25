@@ -68,16 +68,19 @@ async def test_checkpoint_occurs_after_disconnect_and_preserves_cost(tmp_path, m
     import aiosqlite
 
     from genesis.db.crud.cc_sessions import register_terminal_session_sync
+    from genesis.db.schema import create_all_tables
     from genesis.live_agent.registration import update_session_row
 
     dbpath = tmp_path / "rows.db"
     async with aiosqlite.connect(dbpath) as db:
-        await db.execute("""CREATE TABLE cc_sessions (
-            id TEXT PRIMARY KEY, cc_session_id TEXT, session_type TEXT, model TEXT,
-            source_tag TEXT, status TEXT, cc_pid INTEGER, started_at TEXT,
-            last_heartbeat TEXT, completed_at TEXT, checkpointed_at TEXT,
-            cost_usd REAL DEFAULT 0, pid INTEGER, last_activity_at TEXT,
-            channel TEXT, effort TEXT)""")
+        # Production's own schema creation, not a hand-copied approximation: the
+        # scratch table this replaces had already drifted (nullable effort,
+        # non-production cc_pid/last_heartbeat columns), which let this test
+        # exercise a registration failure path production cannot reach (#5018).
+        # create_all_tables is unconditional and idempotent on a fresh database,
+        # so migration-added columns such as cost_usd are present too. Measured:
+        # ~0.3s on this suite's hardware.
+        await create_all_tables(db)
         await db.commit()
     register_terminal_session_sync(str(dbpath), "actual", pid=99999)
     async with aiosqlite.connect(dbpath) as db:
@@ -97,12 +100,16 @@ async def test_checkpoint_occurs_after_disconnect_and_preserves_cost(tmp_path, m
 
     h.client.disconnect = disconnect
     await h.agent.close()
+    assert not any(
+        e.kind == "error" and "registration" in e.text for e in drain(h.agent)
+    ), "init-time registration update failed — the fixture must mirror production closely enough for it to succeed"
     async with aiosqlite.connect(dbpath) as db:
         row = await (await db.execute(
-            "SELECT status, model, cost_usd, checkpointed_at FROM cc_sessions"
+            "SELECT status, model, cost_usd, checkpointed_at, effort FROM cc_sessions"
         )).fetchone()
     assert row[:3] == ("checkpointed", "model-v2", 1.25)
     assert row[3]
+    assert row[4] == "medium", "the production default must populate effort — no explicit test insert"
 
 
 async def test_result_without_init_still_checkpoints_actual_row(tmp_path):
