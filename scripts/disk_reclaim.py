@@ -26,7 +26,8 @@ Tiers, cleared in order until the disk is comfortable:
 
 NEVER touches: the git repo tree, .venv, data/, config/, secrets, browser
 profiles (they hold logins), ~/tau3-bench, embedding_cache (re-embedding costs
-API calls), or any user file. Every target is matched against a strict
+API calls), uv's cache (tools started with ``uv run``/``uvx`` execute from
+it), or any user file. Every target is matched against a strict
 allowlist and re-validated at delete time.
 
 Usage:
@@ -98,7 +99,6 @@ class CacheTarget:
 _CACHE_TARGETS: list[CacheTarget] = [
     CacheTarget("npm content cache", HOME / ".npm" / "_cacache", "cheap"),
     CacheTarget("npm logs", HOME / ".npm" / "_logs", "cheap"),
-    CacheTarget("uv download cache", HOME / ".cache" / "uv", "cheap"),
     CacheTarget("pip cache", HOME / ".cache" / "pip", "cheap"),
     CacheTarget("codebase-memory-mcp index (forces reindex)",
                 HOME / ".cache" / "codebase-memory-mcp", "last_resort"),
@@ -114,7 +114,11 @@ _CACHE_TARGETS: list[CacheTarget] = [
 
 def _log(msg: str) -> None:
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
-    line = f"{ts} {msg}"
+    # Raw-byte filenames arrive via os.fsdecode as lone surrogates, which
+    # neither a strict UTF-8 stdout nor the log file can encode. Escape them
+    # losslessly (backslashreplace) so a single odd name can never crash the
+    # logging path mid-reclaim; the escape is greppable and reversible (#4239).
+    line = f"{ts} {msg}".encode("utf-8", errors="backslashreplace").decode("utf-8")
     print(line, flush=True)
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)

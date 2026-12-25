@@ -13,6 +13,7 @@ into a pure function and is tested directly.
 from __future__ import annotations
 
 import asyncio
+import random
 
 import pytest
 
@@ -102,6 +103,7 @@ class _FakeProc:
         self.waiting.set()
         if self._hang:
             await asyncio.sleep(60)  # cancelled by wait_for; process lives on
+        self.returncode = 0
         return self._stdout, b""
 
     def kill(self):
@@ -215,3 +217,147 @@ async def test_kill_and_reap_tolerates_an_already_exited_process():
     proc = _Gone()
     await browser._kill_and_reap(proc)  # must not raise
     assert not proc.reaped
+
+
+# ---------------------------------------------------------------------------
+# VNC move/click subprocess lifecycle (#1890)
+#
+# The two ``vncdo`` subprocesses share the lifecycle defect the pointer probe
+# used to have: ``asyncio.wait_for`` cancels the WAIT, never the child, and
+# their timeout branches called ``kill()`` without awaiting the process.
+# These tests sequence the four subprocesses a click spawns — xdotool
+# geometry, ``vncdo move``, the readback probe, ``vncdo click`` — through the
+# same fake-process harness.
+# ---------------------------------------------------------------------------
+
+
+class _FakePage:
+    """Answers the two ``page.evaluate`` calls the VNC click path makes."""
+
+    async def evaluate(self, script):
+        if "innerH" in script:
+            return {"innerH": 700, "outerH": 734, "dpr": 1.0}
+        return {"left": 100.0, "top": 100.0, "matched": "iframe"}
+
+
+def _patch_spawn_sequence(monkeypatch, results):
+    """Install ``results`` as the spawned processes, in spawn order."""
+    queue = list(results)
+
+    async def _fake_exec(*args, **kwargs):
+        assert queue, "unexpected extra subprocess spawn"
+        result = queue.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+
+def _fast_clock(monkeypatch):
+    """Compress ``wait_for`` timeouts and the jitter sleeps.
+
+    The lifecycle under test — cancel the wait, kill, reap — is independent of
+    the timeout's length: shrinking the clock exercises the same cancellation
+    machinery without costing the production 8 seconds per timeout case.
+    """
+    real_wait_for = asyncio.wait_for
+
+    async def _clamped(coro, timeout, **kwargs):
+        return await real_wait_for(coro, timeout=min(timeout, 0.05))
+
+    monkeypatch.setattr(asyncio, "wait_for", _clamped)
+    monkeypatch.setattr(random, "uniform", lambda a, b: 0.0)
+
+
+# Click geometry used below: win (0,0) — the empty geometry output parses to
+# the fallback — page (100,100), chrome 34, dpr 1.0 → target (100, 134).
+_POINTER_AT_TARGET = b"X=100\nY=134\nSCREEN=0\n"
+
+
+async def test_a_timed_out_vnc_move_is_killed_and_reaped(monkeypatch):
+    """The #1890 defect at the move wait: killed but never awaited."""
+    move = _FakeProc(hang=True)
+    _patch_spawn_sequence(monkeypatch, [_FakeProc(), move])
+    _fast_clock(monkeypatch)
+
+    assert await browser._vnc_click_now(_FakePage()) is False
+    assert move.killed, "timed-out move was never killed — the process leaks"
+    assert move.reaped, "killed move was never awaited — it stays a zombie"
+
+
+async def test_a_timed_out_vnc_click_is_killed_and_reaped(monkeypatch):
+    """The symmetric defect at the click wait."""
+    click = _FakeProc(hang=True)
+    _patch_spawn_sequence(
+        monkeypatch,
+        [_FakeProc(), _FakeProc(), _FakeProc(stdout=_POINTER_AT_TARGET), click],
+    )
+    _fast_clock(monkeypatch)
+
+    assert await browser._vnc_click_now(_FakePage()) is False
+    assert click.killed, "timed-out click was never killed — the process leaks"
+    assert click.reaped, "killed click was never awaited — it stays a zombie"
+
+
+async def test_a_cancelled_vnc_move_is_killed_and_reaped_and_propagates(monkeypatch):
+    """Cancellation is the other way this wait ends — the same leak class.
+
+    ``browser_navigate`` cancels the whole click at its ceiling, and a wedged
+    VNC server is both what holds ``vncdo`` open and what drives the loop
+    there. The cancellation must still PROPAGATE — the outer ``except
+    Exception`` cannot catch it (BaseException) — but the child must not be
+    abandoned first.
+    """
+    move = _FakeProc(hang=True)
+    _patch_spawn_sequence(monkeypatch, [_FakeProc(), move])
+    _fast_clock(monkeypatch)
+
+    task = asyncio.create_task(browser._vnc_click_now(_FakePage()))
+    await move.waiting.wait()  # spawned and inside the move wait
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert move.killed, "cancelled move was never killed — the process leaks"
+    assert move.reaped, "killed move was never awaited — it stays a zombie"
+
+
+async def test_a_cancelled_vnc_click_is_killed_and_reaped_and_propagates(monkeypatch):
+    """The symmetric cancellation case at the click wait."""
+    click = _FakeProc(hang=True)
+    _patch_spawn_sequence(
+        monkeypatch,
+        [_FakeProc(), _FakeProc(), _FakeProc(stdout=_POINTER_AT_TARGET), click],
+    )
+    _fast_clock(monkeypatch)
+
+    task = asyncio.create_task(browser._vnc_click_now(_FakePage()))
+    await click.waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert click.killed, "cancelled click was never killed — the process leaks"
+    assert click.reaped, "killed click was never awaited — it stays a zombie"
+
+
+async def test_a_healthy_vnc_click_kills_nothing(monkeypatch):
+    """Negative control: lifecycle handling must not touch completed processes.
+
+    A kill on the success path would pass the failure-mode tests while
+    breaking every real click.
+    """
+    geometry, move, readback, click = (
+        _FakeProc(),
+        _FakeProc(),
+        _FakeProc(stdout=_POINTER_AT_TARGET),
+        _FakeProc(),
+    )
+    _patch_spawn_sequence(monkeypatch, [geometry, move, readback, click])
+    _fast_clock(monkeypatch)
+
+    assert await browser._vnc_click_now(_FakePage()) is True
+    for proc in (geometry, move, readback, click):
+        assert not proc.killed
+        assert not proc.reaped

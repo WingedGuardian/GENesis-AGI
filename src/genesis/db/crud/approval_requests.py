@@ -96,6 +96,34 @@ async def create(
     return id
 
 
+async def _chain_hashes(
+    db: aiosqlite.Connection,
+    *,
+    action_type: str,
+    action_class: str,
+    description: str,
+    context: str | None,
+) -> tuple[str, str | None, str]:
+    """``(content_hash, previous_hash, chain_hash)`` for a new chained row."""
+    from genesis.ego.integrity import canonical_json, chained_hash, content_hash
+
+    c_hash = content_hash(canonical_json({
+        "action_type": action_type,
+        "action_class": action_class,
+        "description": description,
+        "context": context or "",
+    }))
+
+    cursor = await db.execute(
+        "SELECT chain_hash FROM approval_requests "
+        "WHERE chain_hash IS NOT NULL "
+        "ORDER BY created_at DESC, id DESC LIMIT 1"
+    )
+    row = await cursor.fetchone()
+    prev_chain = row[0] if row else None
+    return c_hash, prev_chain, chained_hash(c_hash, prev_chain)
+
+
 async def create_chained(
     db: aiosqlite.Connection,
     *,
@@ -115,24 +143,10 @@ async def create_chained(
     and detectable: two records sharing the same previous_hash indicates
     a fork (concurrent write), not tampering. verify_chain() catches it.
     """
-    from genesis.ego.integrity import canonical_json, chained_hash, content_hash
-
-    c_hash = content_hash(canonical_json({
-        "action_type": action_type,
-        "action_class": action_class,
-        "description": description,
-        "context": context or "",
-    }))
-
-    cursor = await db.execute(
-        "SELECT chain_hash FROM approval_requests "
-        "WHERE chain_hash IS NOT NULL "
-        "ORDER BY created_at DESC, id DESC LIMIT 1"
+    c_hash, prev_chain, chain = await _chain_hashes(
+        db, action_type=action_type, action_class=action_class,
+        description=description, context=context,
     )
-    row = await cursor.fetchone()
-    prev_chain = row[0] if row else None
-
-    chain = chained_hash(c_hash, prev_chain)
 
     await db.execute(
         """INSERT INTO approval_requests
@@ -147,6 +161,66 @@ async def create_chained(
     )
     await db.commit()
     return id
+
+
+async def create_chained_unless_pending_block(
+    db: aiosqlite.Connection,
+    *,
+    id: str,
+    action_type: str,
+    action_class: str,
+    description: str,
+    context: str,
+    task_id: str,
+    blocked_at: str,
+    created_at: str,
+) -> bool:
+    """Insert a pending, never-expiring chained row unless one is already
+    pending for this block (``$.task_id`` + ``$.blocked_at``).
+
+    The check and the insert are ONE statement, so two producers racing on
+    the same block (the engine's inline send and the dispatcher's scan) make
+    one row, never two. True iff this call inserted.
+    """
+    c_hash, prev_chain, chain = await _chain_hashes(
+        db, action_type=action_type, action_class=action_class,
+        description=description, context=context,
+    )
+    cursor = await db.execute(
+        """INSERT INTO approval_requests
+           (id, action_type, action_class, description, context,
+            status, timeout_at, created_at,
+            content_hash, previous_hash, chain_hash)
+           SELECT ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM approval_requests
+                 WHERE status = 'pending'
+                   AND action_type = ?
+                   AND (CASE WHEN json_valid(context)
+                             THEN json_extract(context, '$.task_id') END) = ?
+                   AND (CASE WHEN json_valid(context)
+                             THEN json_extract(context, '$.blocked_at') END) = ?
+            )""",
+        (id, action_type, action_class, description, context, created_at,
+         c_hash, prev_chain, chain, action_type, task_id, blocked_at),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def list_for_task(
+    db: aiosqlite.Connection, *, task_id: str, action_type: str,
+) -> list[dict]:
+    """Every row of *action_type* for *task_id* (``$.task_id``), newest first."""
+    cursor = await db.execute(
+        """SELECT * FROM approval_requests
+           WHERE action_type = ?
+             AND (CASE WHEN json_valid(context)
+                       THEN json_extract(context, '$.task_id') END) = ?
+           ORDER BY created_at DESC, id DESC""",
+        (action_type, task_id),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
 
 
 async def get_by_id(db: aiosqlite.Connection, id: str) -> dict | None:
@@ -208,6 +282,37 @@ async def resolve(
            WHERE id = ?
              AND status = 'pending'""",
         (status, resolved_at, resolved_by, id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def approve_if_task_blocked(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    task_id: str,
+    blocked_at: str,
+    resolved_at: str,
+    resolved_by: str | None = None,
+) -> bool:
+    """Approve a pending request only while its task is still BLOCKED on that block.
+
+    One statement, so a Retry tap racing a Cancel tap on the same card never
+    approves a request for a task the Cancel has already cancelled
+    (``task_states.cancel_if_blocked(..., while_pending=)`` is the other half),
+    and an answer to an earlier block never releases a later one
+    (``blocked_at`` must match the task's blocker).
+    """
+    cursor = await db.execute(
+        """UPDATE approval_requests
+           SET status = 'approved', resolved_at = ?, resolved_by = ?
+           WHERE id = ?
+             AND status = 'pending'
+             AND EXISTS (SELECT 1 FROM task_states
+                         WHERE task_id = ? AND current_phase = 'blocked'
+                           AND (CASE WHEN json_valid(blockers) THEN json_extract(blockers, '$.blocked_at') END) = ?)""",
+        (resolved_at, resolved_by, id, task_id, blocked_at),
     )
     await db.commit()
     return cursor.rowcount > 0
@@ -358,6 +463,27 @@ async def claim_approved_for_task(
 
     now = datetime.now(UTC).isoformat()
 
+    # Read first, and write only when the newest answer is an approval. A
+    # zero-row UPDATE still opens a transaction, and ending it with ROLLBACK on
+    # the server's shared connection discards every write another coroutine has
+    # made and not yet committed (#4511). The dispatcher calls this each cycle
+    # for each blocked task, so a claim with nothing to claim must open no
+    # transaction at all. This read only says whether a claim is worth trying:
+    # the UPDATE below still selects its candidate and decides, indivisibly.
+    cursor = await db.execute(
+        f"""SELECT status FROM approval_requests
+             WHERE consumed_at IS NULL
+               AND resolved_at IS NOT NULL
+               AND action_type = ?
+               AND {_TASK_MATCH}
+             ORDER BY resolved_at DESC, id DESC
+             LIMIT 1""",
+        (action_type, task_id),
+    )
+    newest = await cursor.fetchall()
+    if not newest or newest[0][0] != "approved":
+        return None
+
     # Steps 1+2 in ONE statement: claim the newest RESOLVED row for this task,
     # but only when that row is 'approved'. Selecting the candidate INSIDE the
     # UPDATE makes the decision read and the claim indivisible — the subquery
@@ -390,7 +516,11 @@ async def claim_approved_for_task(
     )
     row = await cursor.fetchone()
     if row is None:
-        await db.rollback()
+        # The answer changed between the read above and this claim. COMMIT, not
+        # ROLLBACK, ends the empty transaction the UPDATE opened: this
+        # statement changed nothing, and a rollback would discard other
+        # coroutines' pending writes on the shared connection.
+        await db.commit()
         return None
     request_id = row["id"] if isinstance(row, aiosqlite.Row) else row[0]
 

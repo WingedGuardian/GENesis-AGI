@@ -637,13 +637,19 @@ gate works, its exemption categories, and the unit rules for size bounds:
   `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
   at the exact head whose name the gate prints (refused with no owner present).
   That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
+  `# stale-review-override` stands only on Codex's own clean verdict on an earlier
+  commit, or one naming the head by its full commit id, when that is Codex's newest
+  word on the PR; a usage-limit, failed or findings
+  Codex goes through the substitute or CLI route (on a non-default base, the substitute
+  beside the override).
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the
   user's `# floor-accept=<id>`; `# review-override` does not cover it. Findings on files
   outside the PR diff do not score; under the shipped `doc_findings: skip`,
   documentation findings do not score either. `codex-at-head: ok` is not "review is clear": read the
   `inline-findings` row, not just the Codex row.
-  **A review also comes before the PR.** `gh pr create` on the public repo is refused
+  **A review also comes before the PR.** `gh pr create` on the public repo, or on a repo proven not
+  Genesis's (a profile or scratch repo; its private fork and companion repos are exempt), is refused
   until a reviewer agent or `/code-review` of the branch has finished in this session;
   `# pr-review-waived` records the user's yes given in chat (build-session). Codex CLI
   sessions and normal dispatched sessions do not run this hook.
@@ -676,6 +682,10 @@ gate works, its exemption categories, and the unit rules for size bounds:
   The round-2 merge-or-abandon call is doctrine you keep. Gate-fix protocol:
   `.claude/skills/genesis-development/references/gate-fix-lane.md`.
 - **Commit continuously**: uncommitted = invisible = lost.
+- **Never rewrite a pushed PR branch** — no rebase, amend or force-push; update
+  it by merging `main` by branch name, never by commit id. The merge gate reads
+  the branch's history. Contributor rules: AGENTS.md, "Working on a pull request
+  branch".
 - **Bias toward closing open work before opening new — softly (≈51/49).** Not a
   gate: parallel work and multiple in-flight PRs are fine, and you needn't finish
   everything before starting the next thing. Just lean, gently, toward landing or
@@ -714,6 +724,17 @@ gate works, its exemption categories, and the unit rules for size bounds:
 - **Diagnosis before fixes.** Always pause to tell the user the diagnosis
   before rushing to fixes — unless they tell you not to, or the matter is
   time-urgent.
+- **Let data and evidence decide; do the homework before asking.** Before
+  bringing the user a question, consult the data: measure, read the code, logs
+  and prior rulings, research, and verify any agent claim the question rests
+  on, with depth scaled to the stakes ("Effort proportional to stakes"). Where
+  the evidence settles it, decide and say so in one line. Ask only what
+  evidence cannot settle (intent, priorities, values, and any approval a rule
+  or gate requires), and lead the question with what the evidence already
+  shows. A question the data could have answered is homework handed back to
+  the user. (Origin 2026-12-24: a session asked "upgrade the tool first?" on
+  a subagent's unverified summary of an upstream fix; reading the fix showed
+  it probably did not apply.)
 - **A question you need answered gets ASKED, and carries what it takes to
   answer it.** Prose questions in the body of a message get missed, so ask
   through `AskUserQuestion` — and RE-ASK when one goes unanswered and still

@@ -717,7 +717,8 @@ _latest_update_status() {
         echo "unreadable"
         return 0
     fi
-    GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" GH_HARNESS_RESULT="${2:-}" \
+    GH_PINS_CHECKED="${HARNESS_PINS_ALIGNED:-0}" \
+        GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" GH_PIN_ERROR="${HARNESS_PINS_DEGRADED:-}" \
         "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
 import os
 import sqlite3
@@ -744,21 +745,24 @@ try:
         print((row[0] or "") if row else "")
     elif row and row[0] == "success" and row[1] == commit:
         degraded = (row[2] or "").split(",")
-        retry_failed = os.environ["GH_HARNESS_RESULT"] == "failed"
-        if retry_failed or "harness_pins" in degraded:
-            # No-delta updates recheck backup, server health and the CC and
-            # Guardian sync targets. Preserve the activation-only findings
-            # from the manifest comparison, which they do not repeat.
-            rechecked = {
-                "", "harness_pins", "genesis-server-not-restarted",
-                "container_cc_sync", "cc_env_missing", "guardian_config_unreadable",
-                "guardian_host_unreachable", "guardian_host_node", "guardian_host_cc",
-            }
-            remaining = [
-                name for name in degraded
-                if name not in rechecked and not name.startswith(("backup:", "cc_updater_suppression_"))
-            ]
-            print("carry," + ",".join(remaining))
+        aligned = set()
+        if os.environ["GH_PINS_CHECKED"] == "1":
+            aligned.add("harness_pins")
+        # Failed checks already contribute their current marker in update.sh.
+        # Skipped checks must carry any previous marker into a replacement row.
+        rechecked = {
+            "", *aligned, "genesis-server-not-restarted",
+            "container_cc_sync", "cc_env_missing", "guardian_config_unreadable",
+            "guardian_host_unreachable", "guardian_host_node", "guardian_host_cc",
+        }
+        if os.environ["GH_PIN_ERROR"]:
+            rechecked.add("harness_pins")
+        remaining = [
+            name for name in degraded
+            if name not in rechecked and not name.startswith(("backup:", "cc_updater_suppression_"))
+        ]
+        prefix = "recovered," if aligned.intersection(degraded) else "carry,"
+        print(prefix + ",".join(remaining))
 except Exception:
     sys.exit(1)
 PYEOF

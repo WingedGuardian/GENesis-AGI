@@ -533,6 +533,7 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                         script = (
                             "set -Eeuo pipefail\n"
                             + helper
+                            + "_align_harness_pins() { echo ALIGNED; }\n"
                             + f"_server_health_ok() {{ {'return 0' if health else 'return 1'}; }}\n"
                             + f"_latest_update_status() {{ echo '{latest}'; }}\n"
                             + '_record_update_history() { echo "RECORD[$1|$3]"; }\n'
@@ -556,6 +557,7 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                         )
                         cases += 1
                         back = running and health
+                        assert r.stdout.splitlines().count("ALIGNED") == int(back)
                         records = re.findall(r"RECORD\[success\|([^]]*)\]", r.stdout)
                         if has_failure and back:
                             want_record = True
@@ -590,6 +592,9 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
         (False, True, "success", "abc123", "cc,harness_pins", "harness_pins,cc"),
         (False, False, "failed", "abc123", "cc", None),
         (False, True, "unreadable", "abc123", "", None),
+        (True, False, "success", "abc123", "harness_pins,check:pending",
+         "container_cc_sync,genesis-server-not-restarted,harness_pins,check:pending"),
+        (True, True, "success", "abc123", "check:pending", "container_cc_sync,check:pending"),
     ],
 )
 def test_harness_retry_supersedes_only_current_success(
@@ -616,7 +621,9 @@ def test_harness_retry_supersedes_only_current_success(
         + f"_server_health_ok() {{ return {0 if server_ok else 1}; }}\n"
         + '_record_update_history() { echo "RECORD[$1|$3]"; }\n'
         + "WERE_RUNNING=(genesis-server)\n"
-        + ("HARNESS_PINS_ALIGNED=1\n" if aligned else "HARNESS_PINS_DEGRADED=harness_pins\n")
+        + ("_align_harness_pins() { HARNESS_PINS_ALIGNED=1; }\n" if aligned else
+           "_align_harness_pins() { HARNESS_PINS_DEGRADED=harness_pins; }\n")
+        + ("HOST_CC_DEGRADED=container_cc_sync\n" if "check:pending" in prior_markers else "")
         + "PRE_UPDATE_DEGRADED=\nNEW_COMMIT=abc123\n"
         + _no_delta_block(text)
     )

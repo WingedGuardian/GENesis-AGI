@@ -1,6 +1,7 @@
 """The peer collector against a fake remote speaking the real wire shapes, over a real local runner."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -12,6 +13,8 @@ from uuid import uuid4
 import aiosqlite
 import httpx
 import pytest
+from a2a.utils.error_handlers import build_rest_error_payload
+from a2a.utils.errors import TaskNotFoundError
 
 from genesis.cc.direct_session import DirectSessionRunner
 from genesis.cc.session_manager import SessionManager
@@ -27,6 +30,9 @@ from genesis.peers.registry import PeerRegistry
 PEER = "genesis-b"
 URL = "https://genesis-b.example/v1/agent/a2a"
 REMOTE_TOKEN = "GENESIS_REMOTE_GENESIS_B_TOKEN"
+# The peer API's own not-found body, built as agent_api renders a handled
+# not_found refusal; a bare 404 ({}) is what a proxy or an unknown path returns.
+NOT_FOUND = build_rest_error_payload(TaskNotFoundError("Task is unavailable"))
 
 
 def _output(text):
@@ -57,6 +63,16 @@ class Remote:
         self.fail = None  # an exception raised for every request
         self.ack_fail = None  # an exception raised for ACKs only
         self.ack_body = None  # a 200 body that is not an ACK (a proxy's page)
+        self.ack_error_body = {}  # the body sent with a non-200 ACK status
+        self.headers = {}  # extra headers on every answer (e.g. a content encoding)
+
+    def encode(self, body: bytes) -> bytes:
+        """The outbox body as sent: gzip when the fake declares that encoding."""
+        if self.headers.get("content-encoding") == "gzip":
+            import gzip
+
+            return gzip.compress(body)
+        return body
 
     def queue(self, text="What is the status?", context=None, mid=None):
         message = {
@@ -93,14 +109,14 @@ class Remote:
             # ASCII-escaped, as a real server's JSON is: a lone surrogate arrives as \ud800.
             return httpx.Response(
                 200,
-                content=json.dumps(payload).encode(),
-                headers={"content-type": "application/json"},
+                content=self.encode(json.dumps(payload).encode()),
+                headers={"content-type": "application/json", **self.headers},
             )
         if path.startswith("/outbox/") and path.endswith(":ack"):
             if self.ack_fail:
                 raise self.ack_fail
             if self.ack_status != 200:
-                return httpx.Response(self.ack_status, json={})
+                return httpx.Response(self.ack_status, json=self.ack_error_body)
             if self.ack_body is not None:
                 return httpx.Response(200, json=self.ack_body)
             mid = path.removeprefix("/outbox/").removesuffix(":ack")
@@ -455,6 +471,118 @@ async def test_an_unavailable_result_takes_the_retry_path(a, tmp_path):
     assert row["state"] == "admitted" and row["attempt"] == 2
 
 
+async def _cut_off(install, *, partial=True):
+    """The turn's receipt as the managed runner leaves a deadline cut-off (#5933
+    D6): failed with deadline_exceeded, and a served partial when it had spawned."""
+    install.remote.queue()
+    await tick(install)
+    (row,) = await rows(install)
+    marks = "'$.result_partial',json('true'),'$.deadline_partial',json('true')," if partial else ""
+    async with install.registry.transaction() as db:
+        await db.execute(
+            "UPDATE cc_sessions SET status='failed', outcome='failed', "
+            "outcome_reason='deadline_exceeded', metadata=json_set(metadata,"
+            f"{marks}'$.native_state','failed','$.error','deadline_exceeded') WHERE id=?",
+            (row["local_session_id"],),
+        )
+    return row
+
+
+async def test_a_deadline_partial_is_posted_without_a_retry(a):
+    """D9: the partial answer is the reply; the turn is never re-run."""
+    a.invoker.run_streaming.return_value = _output("Stopped at the deadline; the answer so far")
+    await _cut_off(a)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["attempt"]) == ("replied", 1)
+    assert a.remote.posts[-1]["message"]["parts"] == [
+        {"text": "Stopped at the deadline; the answer so far"}
+    ]
+    assert a.invoker.run_streaming.await_count == runs
+    assert await alerts(a) == []
+
+
+@pytest.mark.parametrize("shape", ["rewritten", "oversize", "uncommitted", "too_large"])
+async def test_an_unservable_deadline_partial_gets_could_not_process_without_a_retry(
+    a, tmp_path, shape
+):
+    """D9: a deadline partial that cannot be served is answered, never re-run:
+    a rewritten artifact, one past the 2 MiB result limit, or one never committed
+    (the write, or building the partial, failed, or it was too large to serve).
+    The peer is told what happened, not that the turn failed twice (AM-15)."""
+    row = await _cut_off(a)
+    sid = row["local_session_id"]
+    artifact = tmp_path / ".genesis/output" / f"bg-session-{sid}.md"
+    if shape == "rewritten":
+        artifact.write_text("changed")
+    elif shape == "oversize":
+        from genesis.peers.results import MAX_RESULT
+
+        body = b"x" * (MAX_RESULT + 1)
+        artifact.write_bytes(body)
+        async with a.registry.transaction() as db:  # the digest matches: only the size refuses
+            await db.execute(
+                "UPDATE cc_sessions SET metadata=json_set(metadata,'$.result_sha256',?) WHERE id=?",
+                (hashlib.sha256(body).hexdigest(), sid),
+            )
+    else:
+        mark = "'$.partial_too_large',json('true')," if shape == "too_large" else ""
+        async with a.registry.transaction() as db:
+            await db.execute(
+                "UPDATE cc_sessions SET metadata=json_set(metadata,'$.result_committed',"
+                f"json('false'),{mark}'$.error','result_unavailable') WHERE id=?",
+                (sid,),
+            )
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["attempt"]) == ("replied", 1)
+    assert a.remote.posts[-1]["message"]["parts"] == [
+        {
+            "text": f"I could not process your message {row['remote_message_id']}; it was "
+            "cut off at its deadline and nothing could be returned."
+        }
+    ]
+    assert a.invoker.run_streaming.await_count == runs
+    (alert,) = await alerts(a)
+    assert "cut off at its deadline" in alert["message"] and "twice" not in alert["message"]
+    assert ("too large to send" in alert["message"]) is (shape == "too_large")
+
+
+@pytest.mark.parametrize("cut_off", [False, True])
+async def test_an_answer_the_disclosure_check_refuses_is_withheld_with_one_alert(a, cut_off):
+    """A finished answer and a deadline partial take the same path: nothing is
+    posted, nothing is re-run, and the owner gets the disclosure alert."""
+    hidden = "".join(f"\\u{ord(c):04x}" for c in "password")
+    a.invoker.run_streaming.return_value = _output(
+        'so far\n{"' + hidden + '": "syntheticcredential"}'
+    )
+    if cut_off:
+        await _cut_off(a)
+    else:
+        a.remote.queue()
+        await tick(a)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"], row["attempt"]) == ("failed", "disclosure_refused", 1)
+    assert a.remote.posts == [] and a.invoker.run_streaming.await_count == runs
+    (alert,) = await alerts(a)
+    assert "withheld by the disclosure check" in alert["message"]
+
+
+async def test_a_deadline_turn_that_never_spawned_is_retried(a):
+    """A-5: no partial was committed, so the failure takes the one retry."""
+    await _cut_off(a, partial=False)
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["state"] == "admitted" and row["attempt"] == 2
+
+
 @pytest.mark.parametrize("status", [401, 403])
 async def test_a_refused_reply_is_retried_and_alerts_once(a, status):
     a.remote.queue()
@@ -472,7 +600,7 @@ async def test_a_refused_reply_is_retried_and_alerts_once(a, status):
 @pytest.mark.parametrize(
     "refusal",
     [
-        (404, {}),
+        (404, NOT_FOUND),
         (409, {"code": "state_conflict", "reason": "message_id_conflict"}),
         (409, {"code": "state_conflict"}),
     ],
@@ -498,13 +626,56 @@ async def test_a_reply_the_remote_no_longer_takes_goes_as_a_fresh_turn(a, refusa
 async def test_an_undeliverable_fresh_turn_is_held_and_alerts(a):
     a.remote.queue()
     await tick(a)
-    a.remote.replies = [(404, {}), (404, {})]
+    a.remote.replies = [(404, NOT_FOUND), (404, NOT_FOUND)]
     await tick(a)
     await tick(a)
     (row,) = await rows(a)
     assert (row["state"], row["detail"]) == ("reply_held", "undeliverable")
     assert row["out_text"] == "The answer"
     assert len(await alerts(a)) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"error": {"code": 404, "status": "NOT_FOUND", "message": "Not found"}}],
+    ids=["bare", "unrouted_path"],
+)
+async def test_a_404_without_the_apis_not_found_body_is_retried_not_taken(a, body):
+    """A proxy's 404, or the API's own unrouted-path 404, says nothing about the
+    message: the reply keeps its form and is posted again; nothing is held."""
+    a.remote.queue()
+    await tick(a)
+    a.remote.replies = [(404, body)]
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"]) == ("reply_pending", None)
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["state"] == "replied"
+    assert "metadata" in a.remote.posts[-1]  # still the in-context reply, not the fresh form
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"error": {"code": 404, "status": "NOT_FOUND", "message": "Not found"}}],
+    ids=["bare", "unrouted_path"],
+)
+async def test_an_ack_404_without_the_apis_not_found_body_is_not_an_ack(a, body):
+    a.remote.queue()
+    a.remote.ack_status = 404
+    a.remote.ack_error_body = body
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["acked_at"] is None  # still listed there: retried next tick
+
+
+async def test_an_ack_404_with_the_apis_not_found_body_counts_as_done(a):
+    a.remote.queue()
+    a.remote.ack_status = 404
+    a.remote.ack_error_body = NOT_FOUND
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["acked_at"]
 
 
 async def test_already_received_counts_as_replied(a):
@@ -775,7 +946,7 @@ async def test_the_bearer_never_reaches_a_log_alert_or_row(a, caplog):
     a.remote.ack_status = 500
     await tick(a)
     a.remote.ack_status = 200
-    a.remote.replies = [(401, {}), (404, {}), (404, {})]
+    a.remote.replies = [(401, {}), (404, NOT_FOUND), (404, NOT_FOUND)]
     for _ in range(4):
         await tick(a)
     assert a.token not in caplog.text
@@ -788,21 +959,63 @@ async def test_the_bearer_never_reaches_a_log_alert_or_row(a, caplog):
 # ── retention ────────────────────────────────────────────────────────────────
 
 
-async def test_finished_rows_are_retired_after_30_days(a, monkeypatch):
+def _at(monkeypatch, start, days):
+    monkeypatch.setattr(collector, "_now", lambda: start + timedelta(days=days))
+
+
+async def test_finished_rows_are_retired_after_30_days(a, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="genesis.peers.collector")
+    start = datetime.now(UTC)
     first = a.remote.queue("one")
     await tick(a)
     a.remote.queue("two", context=first["contextId"])
+    a.remote.queue("three", context=first["contextId"])
     await tick(a)
     await tick(a)
-    assert [r["state"] for r in await rows(a)] == ["replied", "replied"]
-    later = datetime.now(UTC) + timedelta(days=31)
-    monkeypatch.setattr(collector, "_now", lambda: later)
     await tick(a)
-    # The conversation's first row holds its context mapping: kept, texts gone.
-    (kept,) = await rows(a)
-    assert kept["remote_message_id"] == first["messageId"]
-    assert (kept["in_text"], kept["out_text"]) == (None, None)
-    assert kept["local_context_id"]
+    assert [r["state"] for r in await rows(a)] == ["replied"] * 3
+    _at(monkeypatch, start, 31)
+    await tick(a)
+    # The middle row goes. The first holds the conversation's mapping and the
+    # last its latest activity: both kept, without texts.
+    kept = await rows(a)
+    assert [r["in_text"] for r in kept] == [None, None]
+    assert kept[0]["remote_message_id"] == first["messageId"] and kept[0]["local_context_id"]
+    assert all(r["out_text"] is None for r in kept)
+    assert "retention removed 1 finished row(s)" in caplog.text  # the real count, never -1
+    # A year with no activity: the mapping goes too (owner ruling, 1 year idle).
+    _at(monkeypatch, start, 367)
+    await tick(a)
+    assert await rows(a) == []
+    assert "retention removed 2 finished row(s)" in caplog.text
+
+
+async def test_activity_older_than_30_days_still_keeps_the_mapping(a, monkeypatch):
+    """The 30-day delete must not erase the evidence that keeps a mapping live."""
+    start = datetime.now(UTC)
+    first = a.remote.queue("one")
+    await tick(a)
+    await tick(a)
+    _at(monkeypatch, start, 200)
+    later = a.remote.queue("two", context=first["contextId"])
+    await tick(a)
+    await tick(a)
+    _at(monkeypatch, start, 300)  # the second row's own 30 days are long past
+    await tick(a)
+    _at(monkeypatch, start, 400)  # 400 days since the first, 200 since the last
+    await tick(a)
+    kept = await rows(a)
+    assert [r["remote_message_id"] for r in kept] == [first["messageId"], later["messageId"]]
+    third = a.remote.queue("three", context=first["contextId"])
+    await tick(a)
+    await tick(a)
+    (row,) = [r for r in await rows(a) if r["remote_message_id"] == third["messageId"]]
+    assert row["local_context_id"] == kept[0]["local_context_id"]  # history continues
+    assert row["state"] == "replied"
+    _at(monkeypatch, start, 800)
+    await tick(a)
+    await tick(a)
+    assert await rows(a) == []
 
 
 async def test_a_drop_written_mid_tick_survives_the_collectors_write(a, limits, monkeypatch):
@@ -1702,3 +1915,219 @@ async def test_a_drop_on_a_retry_whose_session_is_gone_is_carried_out(a):
     await tick(a)
     (row,) = await rows(a)
     assert (row["state"], row["detail"]) == ("failed", "dropped")
+
+
+# ── review round 4 (#5770) ───────────────────────────────────────────────────
+
+
+async def _direct_send(a, mid, text, context=None):
+    """A turn admitted under ``mid`` outside the collector (a direct send, or the
+    collector's own admission before a crash)."""
+    from genesis.peers.protocol import parse_send
+
+    peer = await a.registry.get(PEER)
+    body = collector._send_body(mid, text, context)
+    session = await ConversationService(a.registry, a.runtime).send(
+        PeerIdentity("", peer), parse_send(json.dumps(body).encode())
+    )
+    await settle(a)
+    return session
+
+
+async def test_a_receipt_holding_another_message_is_not_adopted(a):
+    """#5770 item 1: the remote reused an id between a direct send and its outbox."""
+    mid = str(uuid4())
+    other = await _direct_send(a, mid, "a different question")
+    a.remote.queue("the outbox question", mid=mid)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"]) == ("failed", "receipt_conflict")
+    assert row["local_session_id"] != other["id"]
+    assert row["in_text"] == "the outbox question"  # kept for the owner to read
+    assert mid in a.remote.acked  # recorded and alerted, not listed again
+    assert any("does not match" in x["message"] for x in await alerts(a))
+    assert len(a.remote.posts) == 0  # the other turn's answer is never sent as this reply
+
+
+async def test_a_genuine_receipt_with_no_context_is_adopted(a):
+    mid = str(uuid4())
+    session = await _direct_send(a, mid, "the question")
+    a.remote.queue("the question", mid=mid)
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["local_session_id"]) == ("admitted", session["id"])
+    assert await alerts(a) == []
+
+
+async def test_a_retry_receipt_holding_another_message_is_not_adopted(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("never")]
+    question = a.remote.queue("the question")
+    await tick(a)  # admitted, fails: the retry comes next
+    retry_id = collector._id("retry", PEER, question["messageId"])
+    await _direct_send(a, retry_id, "something else")
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"]) == ("failed", "receipt_conflict")
+    assert row["in_text"] == "the question"
+
+
+async def test_a_release_receipt_holding_another_message_is_not_adopted(a, limits, monkeypatch):
+    """The _readmit sibling: a kept message whose receipt id holds another message."""
+    limits(daily=1)
+    a.remote.queue("first")
+    kept = a.remote.queue("second")
+    await tick(a)
+    assert [r["detail"] for r in await rows(a)][-1] == "daily"
+    await _direct_send(a, kept["messageId"], "not the kept text")
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    monkeypatch.setattr(collector, "_now", lambda: tomorrow)
+    await tick(a)
+    (row,) = [r for r in await rows(a) if r["remote_message_id"] == kept["messageId"]]
+    assert (row["state"], row["detail"]) == ("failed", "receipt_conflict")
+    assert row["in_text"] == "second"
+
+
+async def test_a_drop_written_before_a_kept_message_starts_stops_it(a, limits, monkeypatch):
+    """#5770 item 7's sibling: local work reads its rows once; a drop written
+    before the turn starts wins, so no turn runs for a dropped message."""
+    limits(daily=1)
+    a.remote.queue("first")
+    kept = a.remote.queue("second")
+    await tick(a)
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    monkeypatch.setattr(collector, "_now", lambda: tomorrow)
+    real = collector.Collector._older_held
+
+    async def owner_drops_meanwhile(self, row):
+        async with a.registry.transaction() as db:  # the owner's CLI, mid-tick
+            await db.execute(
+                "UPDATE peer_collected SET owner_action='drop' WHERE remote_message_id=?",
+                (kept["messageId"],),
+            )
+        return await real(self, row)
+
+    monkeypatch.setattr(collector.Collector, "_older_held", owner_drops_meanwhile)
+    runs = a.invoker.run_streaming.await_count
+    await tick(a)
+    assert a.invoker.run_streaming.await_count == runs  # no turn for the dropped message
+    monkeypatch.setattr(collector.Collector, "_older_held", real)
+    await tick(a)
+    (row,) = [r for r in await rows(a) if r["remote_message_id"] == kept["messageId"]]
+    assert (row["state"], row["detail"]) == ("failed", "dropped")
+
+
+async def test_a_context_hold_from_before_a_re_registration_is_closed(a, limits):
+    """#5770 item 2: a context hold has no automatic path; it must not wait forever."""
+    limits(context=1)
+    first = a.remote.queue("first")
+    a.remote.queue("second", context=first["contextId"])
+    await tick(a)
+    assert [r["detail"] for r in await rows(a)] == [None, "context"]
+    async with a.registry.transaction() as db:  # re-registration renews the epoch
+        await db.execute("UPDATE peers SET epoch=? WHERE peer_id=?", ("f" * 32, PEER))
+    await tick(a)
+    held = [r for r in await rows(a) if r["in_text"] == "second"]
+    assert [(r["state"], r["detail"]) for r in held] == [("failed", "epoch_rotated")]
+
+
+async def test_old_epoch_rows_do_not_count_against_the_open_row_cap(a, monkeypatch):
+    monkeypatch.setattr(collector, "MAX_OPEN_ROWS", 2)
+    async with a.registry.transaction() as db:  # held replies of an earlier relationship
+        for _ in range(2):
+            await db.execute(
+                "INSERT INTO peer_collected(peer_id, epoch, remote_message_id, "
+                "remote_context_id, state, detail, out_text, attempt, collected_at) "
+                "VALUES(?,?,?,?,'reply_held','epoch_rotated','old',1,?)",
+                (PEER, "e" * 32, str(uuid4()), str(uuid4()), datetime.now(UTC).isoformat()),
+            )
+    a.remote.queue("new")
+    problems = await tick(a)
+    assert "open_rows" not in problems
+    assert [r["state"] for r in await rows(a) if r["in_text"] == "new"] == ["admitted"]
+
+
+async def test_a_compressed_answer_is_never_decompressed(a, monkeypatch):
+    """#5770 item 4: the byte cap bounds the raw body; nothing is decoded."""
+    decoded = []
+    real = httpx.Response.aiter_bytes
+
+    def spy(self, *args, **kw):
+        decoded.append(self.headers.get("content-encoding"))
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(httpx.Response, "aiter_bytes", spy)
+    a.remote.headers = {"content-encoding": "gzip"}
+    a.remote.queue()
+    await tick(a)
+    assert await rows(a) == []  # unreadable, so nothing taken
+    assert "gzip" not in decoded
+    assert all(r.headers["accept-encoding"] == "identity" for r in a.remote.requests)
+
+
+async def test_a_streamed_compressed_body_is_never_pulled(a):
+    """As on a real install, the body arrives as a stream (MockTransport reads a
+    content= body up front, so the test above cannot show this): not one chunk of
+    an encoded answer is pulled, so nothing can be decompressed."""
+    import gzip
+
+    pulled = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pulled.append(True)
+            yield gzip.compress(b'{"messages": [], "nextPageToken": ""}')
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+            stream=Stream(),
+        )
+
+    a.transport = httpx.MockTransport(handler)
+    problems = await tick(a)
+    assert pulled == []
+    assert await rows(a) == []
+    assert collector._poll_failures[PEER] == 1 and "poll_200" not in problems  # one blip
+
+
+async def test_failed_acks_in_one_tick_count_as_one_failed_tick(a):
+    """#5770 item 5: three failed ACKs in one tick are not three failed ticks."""
+    a.remote.ack_status = 500
+    for n in range(3):
+        a.remote.queue(f"q{n}", context=str(uuid4()))
+    problems = await tick(a)
+    assert collector._poll_failures[PEER] == 1
+    assert not any(p.startswith("ack") for p in problems)
+
+
+async def test_a_drop_written_while_an_earlier_reply_posts_is_honoured(a, monkeypatch):
+    """#5770 item 7: the reply loop reads its rows once; a later drop still wins."""
+    first = a.remote.queue("one", context=str(uuid4()))
+    second = a.remote.queue("two", context=str(uuid4()))
+    await tick(a)
+    await collector.Collector(a.runtime, a.registry).local_work()
+    assert [r["state"] for r in await rows(a)] == ["reply_pending", "reply_pending"]
+    real = collector.Collector._call
+
+    async def call_then_owner_drops(self, client, method, path, *args, **kw):
+        result = await real(self, client, method, path, *args, **kw)
+        if path == "/message:send":
+            async with a.registry.transaction() as db:  # the owner's CLI, mid-tick
+                await db.execute(
+                    "UPDATE peer_collected SET owner_action='drop' WHERE remote_message_id=?",
+                    (second["messageId"],),
+                )
+        return result
+
+    monkeypatch.setattr(collector.Collector, "_call", call_then_owner_drops)
+    await tick(a)
+    replied_to = [p["metadata"]["inReplyTo"] for p in a.remote.posts]
+    assert replied_to == [first["messageId"]]
+    monkeypatch.setattr(collector.Collector, "_call", real)
+    await tick(a)
+    by_id = {r["remote_message_id"]: r for r in await rows(a)}
+    assert (by_id[second["messageId"]]["state"], by_id[second["messageId"]]["detail"]) == (
+        "failed",
+        "dropped",
+    )

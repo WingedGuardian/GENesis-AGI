@@ -28,7 +28,9 @@ only when the command has no existing owner. Use the command under
 Unmanaged commands keep their own updater settings. Existing sessions and
 shared servers remain on the binaries they started with.
 
-Full update aligns the CLIs after its rollback-capable stages. A failure is
+Full update aligns the CLIs after its rollback-capable stages and server
+health verification. An unhealthy or operator-stopped server leaves the
+previous selection in place, including on a same-commit retry. A failure is
 reported as `harness_pins` degradation. A later update retries at the same
 commit and records recovery when the server is healthy. When this feature
 first arrives through a full update, bootstrap defers alignment because the

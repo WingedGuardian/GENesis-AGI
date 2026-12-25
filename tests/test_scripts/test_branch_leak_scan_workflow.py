@@ -31,6 +31,8 @@ _WORKFLOWS = _ROOT / ".github" / "workflows"
 _CI = _WORKFLOWS / "ci.yml"
 _BRANCH = _WORKFLOWS / "branch-leak-scan.yml"
 _SCRIPT = _ROOT / "scripts" / "ci" / "leak_scan.sh"
+#: The email step's row filter, which the script runs from its own checkout.
+_EMAIL_ROWS = _ROOT / "scripts" / "ci" / "leak_scan_email_rows.py"
 _CHECKS = _ROOT / ".github" / "rulesets" / "checks.json"
 
 _STEP_CALL = re.compile(r"^bash scripts/ci/leak_scan\.sh ([a-z-]+)$")
@@ -194,6 +196,7 @@ def _scratch_tree(tmp_path: Path) -> Path:
     (root / "scripts" / "ci").mkdir(parents=True)
     shutil.copy(_SCRIPT, root / "scripts" / "ci" / "leak_scan.sh")
     shutil.copy(_ROOT / "scripts" / "check_portability.sh", root / "scripts")
+    shutil.copy(_EMAIL_ROWS, root / "scripts" / "ci")
     (root / "src").mkdir()
     (root / "src" / "a.py").write_text('OWNER = "someone@personal-domain.org"\n', encoding="utf-8")
     (root / "src" / "b.py").write_text('P = "/home/somebody/genesis/data"\n', encoding="utf-8")
@@ -266,6 +269,7 @@ def _history_repo(tmp_path: Path) -> Path:
     shutil.copy(_SCRIPT, root / "scripts" / "ci" / "leak_scan.sh")
     shutil.copy(_ROOT / "scripts" / "ci" / "leak_scan_added_lines.py", root / "scripts" / "ci")
     shutil.copy(_ROOT / "scripts" / "ci" / "leak_history_allow.py", root / "scripts" / "ci")
+    shutil.copy(_EMAIL_ROWS, root / "scripts" / "ci")
     env = {**os.environ, **_GIT_ENV, "HOME": str(root)}
 
     def git(*args: str) -> str:
@@ -396,6 +400,7 @@ def _clean_history_repo(tmp_path: Path) -> Path:
     shutil.copy(_SCRIPT, root / "scripts" / "ci" / "leak_scan.sh")
     shutil.copy(_ROOT / "scripts" / "ci" / "leak_scan_added_lines.py", root / "scripts" / "ci")
     shutil.copy(_ROOT / "scripts" / "ci" / "leak_history_allow.py", root / "scripts" / "ci")
+    shutil.copy(_EMAIL_ROWS, root / "scripts" / "ci")
     env = {**os.environ, **_GIT_ENV, "HOME": str(root)}
     run = {"cwd": root, "env": env, "check": True, "capture_output": True}
     subprocess.run(["git", "init", "-q", "-b", "main"], **run)
@@ -457,3 +462,500 @@ def test_history_steps_fail_closed_without_a_range(tmp_path: Path):
     for step in ("email", "binary", "detect-secrets"):
         cp = _run_step(root, step, branch=True)
         assert cp.returncode == 3, (step, cp.stdout + cp.stderr)
+
+
+_ADDRESS_LINE = 'OWNER = "someone@personal-domain.org"\n'
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize(
+    ("ignore_file", "pattern"),
+    [
+        (None, ""),  # control: the address is found with no ignore file at all
+        (".gitignore", "a.py"),
+        ("src/.gitignore", "a.py"),
+        (".ignore", "a.py"),
+        ("src/.ignore", "*"),
+        (".rgignore", "a.py"),
+        ("src/.rgignore", "a.py"),
+    ],
+)
+def test_email_scan_reads_a_file_an_ignore_file_names(
+    tmp_path: Path, ignore_file: str | None, pattern: str
+):
+    """The tip scan reads every file under its roots, whatever ignore files the
+    checkout carries. MEASURED with ripgrep 14.1.0 and 15.1.0: without
+    --no-ignore each of these files hides src/a.py and the step reports a clean
+    scan."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    if ignore_file:
+        (root / ignore_file).write_text(pattern + "\n", encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "src/a.py:1" in cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize(
+    "content",
+    [
+        _ADDRESS_LINE.encode() + b"\x00\n",  # a NUL elsewhere in the file
+        b"\x00\n" + _ADDRESS_LINE.encode(),  # a NUL before the address
+        _ADDRESS_LINE.encode().rstrip(b"\n") + b"\x00\n",  # a NUL on the same line
+    ],
+)
+def test_email_scan_reads_a_file_holding_a_nul_byte(tmp_path: Path, content: bytes):
+    """ripgrep stops reading a file at its first NUL byte unless told to read it
+    as text (MEASURED, 14.1.0), so one byte hid every address in the file. The
+    history half already reads with --text; the tip half now matches it."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_bytes(content)
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert re.search(r"^src/a\.py:[12]$", cp.stdout, re.M), cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_scan_skips_exactly_its_listed_paths_and_addresses(tmp_path: Path):
+    """CONTROL for the tests below: the one listed directory stays excluded, and
+    an allowlisted address stays allowed, alone or beside another allowed one."""
+    root = _clean_history_repo(tmp_path)
+    rel = "src/genesis/dashboard/webui/vendor/lib.js"
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(_ADDRESS_LINE, encoding="utf-8")
+    (root / "src" / "ok.py").write_text(
+        'BOT = "noreply@personal-domain.org"\n'
+        'DOC = "someone@example.com"  # or git@github.com\n'
+        'UNIT = "user@1000.service"\n',
+        encoding="utf-8",
+    )
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert "Email scan: CLEAN" in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize(
+    ("rel", "line"),
+    [
+        # An allowed address on the same line used to clear the whole row.
+        ("src/a.py", 'A = "someone@personal-domain.org"  # see noreply@github.com\n'),
+        # So did a path that happened to read like an allowed address.
+        ("src/noreply@x/a.py", _ADDRESS_LINE),
+        ("src/x@test/a.py", _ADDRESS_LINE),
+        ("src/team@github.com/a.py", _ADDRESS_LINE),
+        # A directory merely NAMED tests or vendor is not one of the listed paths.
+        ("src/tests/t.py", _ADDRESS_LINE),
+        ("scripts/vendor/v.py", _ADDRESS_LINE),
+        ("src/genesis/dashboard/webui/myvendor/v.py", _ADDRESS_LINE),
+        # An address that only starts like an allowed one.
+        ("src/b.py", 'B = "someone@github.com.personal-domain.org"\n'),
+        ("src/c.py", 'C = "someone@test-personal-domain.org"\n'),
+        ("src/d.py", 'D = "xnoreply@personal-domain.org"\n'),
+    ],
+)
+def test_email_scan_judges_each_address_and_each_path_exactly(tmp_path: Path, rel: str, line: str):
+    """The allowlist is asked about one address at a time, and the excluded paths
+    are exact, so neither a neighbour on the row nor a name in the path hides a
+    personal address."""
+    root = _clean_history_repo(tmp_path)
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(line, encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert f"{rel}:1" in cp.stdout, cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_scan_is_not_steered_by_a_directory_name(tmp_path: Path):
+    """A directory whose name holds a newline and the row separator used to print
+    as two rows, the second one reading as a file under the excluded directory,
+    and the address in it was skipped. With a NUL ending each path the first
+    piece is not a row, and the step stops instead of reporting a clean scan."""
+    root = _clean_history_repo(tmp_path)
+    forged = root / "src" / "x\x1fy\x1fz\nsrc" / "genesis" / "dashboard" / "webui" / "vendor"
+    forged.mkdir(parents=True)
+    (forged / "q.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 3, cp.stdout + cp.stderr
+    assert "CLEAN" not in cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+def test_email_history_reports_a_file_named_after_an_address(tmp_path: Path):
+    """A path is published with its file. The history half reported one that
+    holds a personal address before the row filter existed, and still does."""
+    root = _clean_history_repo(tmp_path)
+    rel = "src/someone@personal-domain.org.md"
+    _commit_on_feature(root, {rel: "hello\n"}, "add")
+    subprocess.run(["git", "rm", "-q", rel], cwd=root, check=True)
+    _commit_on_feature(root, {}, "remove")
+    cp = _run_step(root, "email", branch=True)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "Email scan found" in cp.stdout
+
+
+@pytest.mark.parametrize(
+    ("rel", "line", "reported"),
+    [
+        ("src/a.py", 'A = "someone@personal-domain.org"  # see noreply@github.com\n', True),
+        ("src/tests/t.py", _ADDRESS_LINE, True),
+        ("src/genesis/dashboard/webui/vendor/lib.js", _ADDRESS_LINE, False),
+    ],
+)
+def test_email_history_judges_each_address_and_each_path_exactly(
+    tmp_path: Path, rel: str, line: str, reported: bool
+):
+    """The history half asks the same questions of each line a branch added."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {rel: line}, "add")
+    subprocess.run(["git", "rm", "-q", rel], cwd=root, check=True)
+    _commit_on_feature(root, {}, "remove")
+    cp = _run_step(root, "email", branch=True)
+    assert cp.returncode == (1 if reported else 0), cp.stdout + cp.stderr
+    assert bool(re.search(rf"^{re.escape(rel)}:[0-9a-f]{{12}}$", cp.stdout, re.M)) is reported
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.parametrize(
+    ("rel", "counted"),
+    [
+        ("src/vendor/n.py", True),
+        ("src/myvendor/n.py", True),
+        ("scripts/x.git/n.py", True),
+        ("src/genesis/dashboard/webui/vendor/n.py", False),
+    ],
+)
+@pytest.mark.parametrize("branch", [False, True])
+def test_detect_secrets_excludes_exactly_the_vendored_web_assets(
+    tmp_path: Path, rel: str, counted: bool, branch: bool
+):
+    """The secret step used to skip any path containing `vendor/` or `.git/`. It
+    skips one directory now, at the tip and in a branch's history."""
+    root = _clean_history_repo(tmp_path)
+    value = f'nonce = "{_HEX_VALUE}"\n'
+    if branch:
+        _commit_on_feature(root, {rel: value}, "add")
+        subprocess.run(["git", "rm", "-q", rel], cwd=root, check=True)
+        _commit_on_feature(root, {}, "remove")
+    else:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(value, encoding="utf-8")
+    cp = _run_step(root, "detect-secrets", branch=branch)
+    assert cp.returncode == (1 if counted else 0), cp.stdout + cp.stderr
+    assert _HEX_VALUE not in cp.stdout + cp.stderr
+
+
+def test_gitleaks_allowlist_paths_are_anchored():
+    """Each allowlisted path in .gitleaks.toml names one place: anchored at the
+    start, so `tests/` no longer allows every directory with that name."""
+    import tomllib
+
+    config = tomllib.loads((_ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+    paths = config["allowlist"]["paths"]
+    assert paths, "the allowlist is expected to list paths"
+    assert all(p.startswith("^") for p in paths), paths
+    assert "^tests/" in paths
+    files = [p for p in paths if not p.endswith("/")]
+    assert files and all(p.endswith("$") for p in files), paths
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize("branch", [False, True])
+def test_email_scan_reports_a_line_that_is_not_valid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: bool
+):
+    """Under a UTF-8 locale grep treats such a row as binary and prints no line
+    for it (MEASURED, GNU grep 3.11), so the address beside one Latin-1 letter
+    was dropped: by the allowlist filter, and again where a branch run joins the
+    tip rows to the history rows. The file is uncommitted, so only the tip half
+    can report it."""
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/ok.py": "X = 1\n"}, "add")
+    (root / "src" / "a.py").write_bytes(b'OWNER = "Jos\xe9 <someone@personal-domain.org>"\n')
+    cp = _run_step(root, "email", branch=branch)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert re.search(r"^src/a\.py:1$", cp.stdout, re.M), cp.stdout
+    assert "personal-domain" not in cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_scan_ignores_a_ripgrep_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """RIPGREP_CONFIG_PATH names a file of extra options; one glob there would
+    take every Python file out of the scan."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    config = tmp_path / "ripgreprc"
+    config.write_text("--glob=!*.py\n", encoding="utf-8")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "src/a.py:1" in cp.stdout
+
+
+@pytest.mark.parametrize("status", [2, 127])
+def test_email_scan_fails_closed_when_ripgrep_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+):
+    """A ripgrep that errors (2) or is not there (127) used to leave no rows, and
+    the step printed a clean scan over a tree it never read."""
+    import os
+
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(f"#!/usr/bin/env bash\nexit {status}\n", encoding="utf-8")
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    assert Path(shutil.which("rg") or "").parent == stubs, "the stand-in must be the one found"
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 3, cp.stdout + cp.stderr
+    assert "did not complete" in cp.stdout
+    assert "CLEAN" not in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize("broken", ["missing", "raises"])
+def test_email_scan_fails_closed_when_the_row_filter_does_not_run(tmp_path: Path, broken: str):
+    """The rows ripgrep lists are judged by the row filter. One that is not there,
+    or that dies, must stop the step: with no rows judged, an empty result is not
+    a clean scan."""
+    root = _clean_history_repo(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text(_ADDRESS_LINE, encoding="utf-8")
+    helper = root / "scripts" / "ci" / "leak_scan_email_rows.py"
+    if broken == "missing":
+        helper.unlink()
+    else:
+        helper.write_text("raise SystemExit(1)\n", encoding="utf-8")
+    cp = _run_step(root, "email", branch=False)
+    assert cp.returncode == 3, cp.stdout + cp.stderr
+    assert "did not complete" in cp.stdout
+    assert "CLEAN" not in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_email_history_fails_closed_when_the_row_filter_fails_there(tmp_path: Path):
+    """The history half has its own guard, and this reaches it: the stand-in
+    works for the tip rows and fails only when asked to judge history rows, as a
+    filter would on a row shape the tip never shows it. The address is only in
+    the history, so swallowing that failure would print a clean scan."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/a.py": _ADDRESS_LINE}, "add")
+    subprocess.run(["git", "rm", "-q", "src/a.py"], cwd=root, check=True)
+    _commit_on_feature(root, {}, "remove")
+    helper = root / "scripts" / "ci" / "leak_scan_email_rows.py"
+    helper.write_text(
+        "import sys\nsys.exit(1 if sys.argv[1:] == ['--history'] else 0)\n", encoding="utf-8"
+    )
+    cp = _run_step(root, "email", branch=True)
+    assert cp.returncode == 3, cp.stdout + cp.stderr
+    assert "added lines could not be judged" in cp.stdout
+    assert "CLEAN" not in cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+@pytest.mark.parametrize("ignore_file", [None, ".ignore", "src/.rgignore"])
+def test_class_scan_reads_a_file_an_ignore_file_names(tmp_path: Path, ignore_file: str | None):
+    """Both halves of the advisory step (its own path patterns and the network
+    classes it takes from the portability helper) read past ignore files too."""
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "c.py").write_text('HOST = "10.11.12.13"\n', encoding="utf-8")
+    if ignore_file:
+        (root / ignore_file).write_text("b.py\nc.py\n", encoding="utf-8")
+    cp = subprocess.run(
+        ["bash", str(root / "scripts" / "ci" / "leak_scan.sh"), "class"],
+        capture_output=True,
+        text=True,
+    )
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "src/b.py:1" in cp.stdout, cp.stdout
+    assert "src/c.py:1" in cp.stdout, cp.stdout
+    assert "10.11.12.13" not in cp.stdout + cp.stderr
+
+
+def _run_class(root: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(root / "scripts" / "ci" / "leak_scan.sh"), "class"],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("status", [2, 127])
+def test_class_scan_is_not_clean_when_ripgrep_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+):
+    """The advisory step never gates, but a sweep that did not run used to print
+    a clean scan over a tree it never read. It names each half that failed."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(f"#!/usr/bin/env bash\nexit {status}\n", encoding="utf-8")
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    assert Path(shutil.which("rg") or "").parent == stubs, "the stand-in must be the one found"
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "CLEAN" not in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert f"network classes (exit {status})" in cp.stdout, cp.stdout
+    assert f"path classes (exit {status})" in cp.stdout, cp.stdout
+    assert "::warning::class scan incomplete" in cp.stdout, cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_keeps_one_half_when_the_other_fails(tmp_path: Path):
+    """A failed network sweep does not drop the path findings, and the step still
+    says the scan is incomplete, naming only the half that failed."""
+    root = _scratch_tree(tmp_path)
+    (root / "scripts" / "check_portability.sh").write_text(
+        "#!/usr/bin/env bash\nexit 2\n", encoding="utf-8"
+    )
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "::warning::class match at ./src/b.py:1" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "network classes (exit 2)" in cp.stdout, cp.stdout
+    assert "path classes" not in cp.stdout, cp.stdout
+    assert "CLEAN" not in cp.stdout, cp.stdout
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_keeps_the_network_half_when_its_own_sweep_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The other direction: ripgrep fails only for the step's own path patterns."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "c.py").write_text('HOST = "10.11.12.13"\n', encoding="utf-8")
+    real = shutil.which("rg")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(
+        "#!/usr/bin/env bash\n"
+        f'case "$*" in *-home-*) echo hit > "{stubs}/hit"; exit 2 ;; esac\n'
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    cp = _run_class(root)
+    assert (stubs / "hit").exists(), "the stand-in no longer recognises the step's own sweep"
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "src/c.py:1" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "path classes (exit 2)" in cp.stdout, cp.stdout
+    assert "network classes" not in cp.stdout, cp.stdout
+
+
+def test_class_scan_keeps_what_a_failed_sweep_did_find_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ripgrep that prints a row and then fails: the row is still reported,
+    the scan is still incomplete, and the reason reaches the log (the helper's
+    and ripgrep's own messages are on stderr, which the step no longer drops)."""
+    import os
+
+    root = _scratch_tree(tmp_path)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(
+        "#!/usr/bin/env bash\necho './src/z.py:7:row'\necho 'rg: boom' >&2\nexit 2\n",
+        encoding="utf-8",
+    )
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    cp = _run_class(root)
+    assert cp.returncode == 0, "the class scan is advisory"
+    assert "::warning::class match at ./src/z.py:7" in cp.stdout, cp.stdout
+    assert "advisory finding(s)" in cp.stdout, cp.stdout
+    assert "Class scan: INCOMPLETE" in cp.stdout, cp.stdout
+    assert "CLEAN" not in cp.stdout, cp.stdout
+    assert "rg: boom" in cp.stderr, cp.stderr
+    assert "check_portability: rg error (exit 2)" in cp.stderr, cp.stderr
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_class_scan_with_nothing_to_report_still_says_clean(tmp_path: Path):
+    """The control for the three tests above: both halves ran and found nothing.
+    The network half is a stand-in that succeeds with no output, because the
+    real one reports the private-range example in this script's own comments."""
+    root = _scratch_tree(tmp_path)
+    (root / "src" / "b.py").write_text("P = 1\n", encoding="utf-8")
+    (root / "scripts" / "check_portability.sh").write_text(
+        "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+    )
+    cp = _run_class(root)
+    assert cp.returncode == 0
+    assert cp.stdout.strip().splitlines()[-1] == "Class scan: CLEAN", cp.stdout
+    assert "INCOMPLETE" not in cp.stdout
+
+
+def _stub_gitleaks(tmp_path: Path) -> Path:
+    """A stand-in scanner at the script's download path, so no test reaches the
+    network. It finds nothing and records that it ran; returns that record."""
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    stub = work / "gitleaks"
+    stub.write_text('#!/usr/bin/env bash\necho ran >> "$0.ran"\nexit 0\n', encoding="utf-8")
+    stub.chmod(0o755)
+    return work / "gitleaks.ran"
+
+
+@pytest.mark.parametrize("step", ["gitleaks", "gitleaks-history"])
+def test_gitleaks_steps_refuse_an_ignore_file_at_the_scanned_root(tmp_path: Path, step: str):
+    """gitleaks drops every finding whose fingerprint a `.gitleaksignore` at the
+    scanned root lists, and no flag turns that off (MEASURED, 8.22.1: pointing
+    --gitleaks-ignore-path elsewhere still loads it). This repository keeps no
+    such file, so the steps refuse to scan beside one. Control: without the
+    file the scanner runs and the step is clean."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/ok.py": "X = 1\n"}, "add")
+    ran = _stub_gitleaks(tmp_path)
+    control = _run_step(root, step, branch=True)
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert ran.exists(), "the control must have run the stand-in scanner"
+    ran.unlink()
+    (root / ".gitleaksignore").write_text("src/ok.py:generic-api-key:1\n", encoding="utf-8")
+    cp = _run_step(root, step, branch=True)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert ".gitleaksignore" in cp.stdout
+    assert not ran.exists(), "the step must refuse before the scanner runs"
+
+
+def test_gitleaks_step_allows_an_ignore_file_below_the_root(tmp_path: Path):
+    """Only the scanned root's file is read (MEASURED, 8.22.1: a nested one
+    drops nothing), so only that one is refused."""
+    root = _clean_history_repo(tmp_path)
+    _commit_on_feature(root, {"src/.gitleaksignore": "src/ok.py:generic-api-key:1\n"}, "add")
+    ran = _stub_gitleaks(tmp_path)
+    cp = _run_step(root, "gitleaks", branch=False)
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert ran.exists()
+
+
+@pytest.mark.parametrize("rel", ["src/CACHEDIR_notes/n.py", "scripts/CACHEDIR.TAG"])
+def test_detect_secrets_counts_a_finding_whatever_its_path_is_named(tmp_path: Path, rel: str):
+    """The count used to drop every finding whose path contained `CACHEDIR`,
+    so a directory or file name switched the step off for what it held."""
+    root = _clean_history_repo(tmp_path)
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(f'nonce = "{_HEX_VALUE}"\n', encoding="utf-8")
+    cp = _run_step(root, "detect-secrets", branch=False)
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert "found 1 potential secret(s) at the tip" in cp.stdout
+    assert _HEX_VALUE not in cp.stdout + cp.stderr

@@ -264,8 +264,10 @@ def test_update_aligns_after_rollback_boundary_and_retries_same_head(tmp_path):
     bootstrap = (repository / "scripts/bootstrap.sh").read_text(encoding="utf-8")
     fresh_install = (repository / "scripts/install.sh").read_text(encoding="utf-8")
     success = update.split("# ── Record success in update_history", 1)[0]
-    assert success.count("\n_align_harness_pins\n") == 1
-    assert success.rfind("trap - ERR INT TERM") < success.rfind("\n_align_harness_pins\n")
+    publish = success.rindex("trap - ERR INT TERM")
+    normal = success[publish:]
+    assert normal.count("\n    _align_harness_pins\n") == 1
+    assert 'if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then\n    _align_harness_pins\nfi' in normal
     no_delta = update.split("elif _nothing_new; then", 1)[1].split("# Transitional (settings.local.json", 1)[0]
     assert no_delta.index("_guardian_resume") < no_delta.index("_align_harness_pins")
     assert "HARNESS_PINS_DEGRADED" in no_delta

@@ -21,7 +21,7 @@ from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 
-from genesis.cc import final_status, oom, roster
+from genesis.cc import final_status, oom, roster, turn_deadline
 from genesis.cc.checkout_lock import CheckoutAdmission, admit_launch
 from genesis.cc.child_env import pin_dispatched_env
 from genesis.cc.exceptions import (
@@ -45,6 +45,7 @@ from genesis.cc.provider_readiness import (
     provider_status_isolated,
     rate_limit_rejected,
 )
+from genesis.cc.turn_deadline import MANAGED_TURN_PINS
 from genesis.cc.types import (
     PROBE_CALLER_TAG,
     CCInvocation,
@@ -473,6 +474,32 @@ def _main_checkout_guard_entry(genesis_hook: Path, matcher: str) -> dict[str, ob
             },
         ],
     }
+
+
+def _turn_deadline_hooks(env_pins: dict[str, str] | None) -> dict[str, list[dict[str, object]]]:
+    """The wrap-up hook's registrations (#5933, D3), exactly when ``env_pins`` are
+    the managed-turn variant's, so the hook is present wherever its limits are.
+    Empty when the launcher is absent: the hook could not run."""
+    if not turn_deadline.carries_managed_pins(env_pins):
+        return {}
+    from genesis import env
+
+    genesis_hook = env.repo_root() / ".claude" / "hooks" / "genesis-hook"
+    return turn_deadline.hook_registrations(genesis_hook) if genesis_hook.exists() else {}
+
+
+def _launch_pins(inv: CCInvocation, settings_pins: dict[str, str] | None) -> dict[str, str]:
+    """The settings ``env`` a launch pins: the credential and confinement pins
+    (computed by the async spawn paths, or here), plus the per-session helper caps
+    of a same-owner managed turn. One function for the launch and for the
+    allowlist check, so both name the same hash-named settings file."""
+    pins = (
+        settings_pins
+        if settings_pins is not None
+        else _settings_env_pins(tuple(inv.bash_allowlist))
+    )
+    # The confinement pins win any future key clash with the per-turn limits.
+    return {**MANAGED_TURN_PINS, **pins} if inv.managed_turn else pins
 
 
 # A sealed `gh` configuration for allowlisted sessions. Shared rather than
@@ -1548,23 +1575,37 @@ def _stderr_bg_truncated(stderr_text: str | None) -> bool:
 
 
 def _unreplayable_after_drop(
-    dropped: int, outcome: str, *, cc_session_id: str | None = None,
+    dropped: int,
+    outcome: str,
+    *,
+    cc_session_id: str | None = None,
+    over_limit: int | None = None,
+    depth_dropped: int | None = None,
 ) -> CCStreamTruncatedError:
     """The no-retry error for a run whose stream we could not fully read.
 
     A drop is not only a lost-ANSWER problem; it is a lost-EVIDENCE problem. The
-    over-limit line is typically a tool result, so the tool call behind it may
+    dropped line is typically a tool result, so the tool call behind it may
     already have run — an MCP write, an outreach send — and nothing downstream
     dedupes a second one. Whatever the result event then says about the run, a
     retry of it is unsafe, so every raise on a dropped stream carries the type
     the retry sites know to leave alone.
 
     ``outcome`` names what the run reported, so the message says which shape hit
-    it rather than inviting a guess.
+    it rather than inviting a guess. ``over_limit`` and ``depth_dropped`` name
+    the cause of each loss; callers that only have the total omit both.
     """
+    if over_limit is None and depth_dropped is None:
+        detail = f"{dropped} over-limit line(s) (limit={_STREAM_LINE_LIMIT} bytes)"
+    else:
+        reasons = []
+        if over_limit:
+            reasons.append(f"{over_limit} over-limit line(s) (limit={_STREAM_LINE_LIMIT} bytes)")
+        if depth_dropped:
+            reasons.append(f"{depth_dropped} JSON line(s) beyond the decoder recursion limit")
+        detail = " and ".join(reasons) or f"{dropped} line(s)"
     error = CCStreamTruncatedError(
-        f"CC stream dropped {dropped} over-limit line(s) "
-        f"(limit={_STREAM_LINE_LIMIT} bytes) and {outcome}. The run must not be "
+        f"CC stream dropped {detail} and {outcome}. The run must not be "
         "replayed: the tool calls behind the dropped line may already have run."
     )
     error.cc_session_id = cc_session_id
@@ -1969,11 +2010,14 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
     this file via ``--settings`` injects JUST these hooks; CC merges them with
     the user's settings, leaving every other hook untouched.
 
-    Three hooks, ALL registered UNCONDITIONALLY, which is what lets this stay a
-    single fixed path written idempotently, with no per-invocation content for
-    two concurrent dispatches to race over. The first two are documented no-ops
+    Three hooks are registered in every variant, which is what lets each variant
+    stay one path written idempotently, with no per-invocation content for two
+    concurrent dispatches to race over. The first two are documented no-ops
     unless an environment variable is set; the third is not a no-op — it is
-    always on, and is here precisely so dispatched sessions get it too:
+    always on, and is here precisely so dispatched sessions get it too. A fourth,
+    ``turn_deadline_hook``, belongs only to the variant whose pins carry
+    ``MANAGED_TURN_PINS`` (a same-owner managed peer turn, #5933); its content is
+    still fixed for that pin set (see ``_turn_deadline_hooks``):
 
     * ``cc_span_hook`` (PostToolUse) no-ops unless ``GENESIS_TRACE_ID`` is set.
       This is the *single* registration — the repo-level one was removed to
@@ -2097,6 +2141,9 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
             "PostToolUseFailure": [_main_checkout_guard_entry(genesis_hook, "^Bash$")],
         },
     }
+    # Appended after the entries above (the tests pin cc_span_hook at index 0).
+    for event, entries in _turn_deadline_hooks(env_pins).items():
+        payload["hooks"][event].extend(entries)  # type: ignore[index]
     path = _CC_SPAN_SETTINGS_PATH
     if env_pins:
         # Settings `env` is applied AFTER launch and outranks every lower
@@ -2328,7 +2375,14 @@ class CCInvoker:
         except Exception:
             logger.warning("CC empty-output callback failed", exc_info=True)
 
-    async def _observe_stream_limit(self, output: CCOutput, raw_event: dict | None) -> bool:
+    async def _observe_stream_limit(
+        self,
+        output: CCOutput,
+        raw_event: dict | None,
+        *,
+        over_limit: int | None = None,
+        depth_dropped: int | None = None,
+    ) -> bool:
         """Classify the final quota state without discarding a usable answer."""
         if not rate_limit_rejected(raw_event):
             return False
@@ -2340,6 +2394,8 @@ class CCInvoker:
             raise _unreplayable_after_drop(
                 output.stream_lines_dropped,
                 "the result carried no text under a rate-limit event",
+                over_limit=over_limit,
+                depth_dropped=depth_dropped,
             ) from err
         raise err
 
@@ -2448,12 +2504,7 @@ class CCInvoker:
         file if seal preparation failed on one of the two calls.
         """
         allowlist = ",".join(inv.bash_allowlist)
-        pins = (
-            settings_pins
-            if settings_pins is not None
-            else _settings_env_pins(tuple(inv.bash_allowlist))
-        )
-        span_settings = cc_span_settings_path(pins)
+        span_settings = cc_span_settings_path(_launch_pins(inv, settings_pins))
         if span_settings is None:
             raise RuntimeError(
                 f"Refusing to launch: this invocation restricts Bash to "
@@ -2712,18 +2763,17 @@ class CCInvoker:
         # _settings_env_pins.
         # The async run paths compute the pins in a worker thread (the seal
         # preparation behind them can block on a lock) and pass them in.
-        pins = (
-            settings_pins
-            if settings_pins is not None
-            else _settings_env_pins(tuple(inv.bash_allowlist))
-        )
+        pins = _launch_pins(inv, settings_pins)
         span_settings = None if probing_provider() else cc_span_settings_path(pins)
         self._refuse_unenforceable_allowlist(inv, span_settings)
-        # Preserve the environment pins and the fork deny when the hook file is
-        # unavailable.
-        return span_settings or json.dumps(
-            {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
-        )
+        if span_settings:
+            return span_settings
+        # Preserve the environment pins, the fork deny and a managed turn's
+        # wrap-up hook when the hook file is unavailable.
+        inline: dict[str, object] = {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
+        if hooks := _turn_deadline_hooks(pins):
+            inline["hooks"] = hooks
+        return json.dumps(inline)
 
     def _build_env(self, inv: CCInvocation | None = None) -> dict[str, str]:
         if inv is not None and inv.peer_segment is not None:
@@ -3809,6 +3859,7 @@ class CCInvoker:
         evidence = None
         line_count = 0
         oversized_dropped = 0
+        depth_dropped = 0
         # Buffer overruns, which is NOT the same number. A physical line much
         # larger than the limit makes `readline()` raise once per buffer fill:
         # MEASURED on Python 3.12, one 20,000,000-byte line raised 18 times
@@ -3887,6 +3938,23 @@ class CCInvoker:
                     line_count += 1
                     try:
                         event_raw = json.loads(line)
+                    except RecursionError:
+                        # A valid JSON record too deep for the decoder is a
+                        # lost event for the same reason an over-limit line is:
+                        # whatever tool call it carried may already have run.
+                        # Count it as a dropped line so the incomplete-stream
+                        # and no-replay guards cover it, and never log its
+                        # bytes — they are still tool output and may be private.
+                        depth_dropped += 1
+                        logger.warning(
+                            "CC stream JSON line exceeded the decoder recursion "
+                            "limit and was DROPPED (PID %s, depth drops=%d, "
+                            "<%d chars) — content withheld",
+                            proc.pid,
+                            depth_dropped,
+                            len(line),
+                        )
+                        continue
                     except json.JSONDecodeError:
                         if oversized_dropped:
                             # This is almost certainly the TAIL of the line we
@@ -4136,15 +4204,19 @@ class CCInvoker:
             terminated_after_result,
             elapsed / 1000,
         )
-        if oversized_dropped:
+        dropped_lines = oversized_dropped + depth_dropped
+        if dropped_lines:
             # Loud at the boundary: a dropped line is invisible degradation, and
             # a session that dropped lines AND produced no result deserves the
             # cause named rather than a bare "empty output".
             logger.warning(
-                "CC stream dropped %d over-limit line(s) (PID %s, limit=%d bytes)%s",
-                oversized_dropped,
+                "CC stream dropped %d line(s) (PID %s: over-limit=%d limit=%d "
+                "bytes, decoder-depth=%d)%s",
+                dropped_lines,
                 proc.pid,
+                oversized_dropped,
                 _STREAM_LINE_LIMIT,
+                depth_dropped,
                 "" if result_data is not None else " — and NO result event arrived",
             )
         if event_types:
@@ -4177,11 +4249,13 @@ class CCInvoker:
             # the prompt with full tools after the first peer already ran its
             # own. Enumerating two of three members of a set and writing "both"
             # is how a safety claim gets shipped without being checked.
-            if oversized_dropped:
+            if dropped_lines:
                 raise _unreplayable_after_drop(
-                    oversized_dropped,
+                    dropped_lines,
                     f"the stream then timed out after {invocation.timeout_s}s"
                     + (f" (partial: {len(partial)} chars)" if partial else ""),
+                    over_limit=oversized_dropped,
+                    depth_dropped=depth_dropped,
                 )
             raise CCTimeoutError(
                 f"Timeout after {invocation.timeout_s}s"
@@ -4208,13 +4282,13 @@ class CCInvoker:
             # turn (Codex P2, PR #1625).
             output = replace(
                 output,
-                tools_used=None if oversized_dropped else tuple(tools_seen),
+                tools_used=None if dropped_lines else tuple(tools_seen),
             )
             # When CC uses extended thinking, the result field can be empty
             # but the actual response was emitted as text events during streaming
             if not output.text and collected_text:
                 output = replace(output, text="".join(collected_text))
-            if oversized_dropped:
+            if dropped_lines:
                 # Stamp it BEFORE the branches below, so every exit of this
                 # block carries it — including the rate-limit-with-text branch,
                 # which RETURNS a perfectly good answer off an event stream we
@@ -4222,7 +4296,7 @@ class CCInvoker:
                 # inventory from the events it saw (direct_session's tool
                 # telemetry, and through it the protected-path auditor) has no
                 # other way to know its inventory has a hole in it.
-                output = replace(output, stream_lines_dropped=oversized_dropped)
+                output = replace(output, stream_lines_dropped=dropped_lines)
             if bg_truncated:
                 output = replace(output, bg_truncated=True)
                 await _emit_bg_truncation_event(output.session_id)
@@ -4249,15 +4323,21 @@ class CCInvoker:
                 # and turn count); error_text is prose, never parsed as JSON.
                 err = self._classify_error(error_text + "\n" + stderr_hint, result=result_data)
                 await self._notify_status_change(err)
-                if oversized_dropped:
+                if dropped_lines:
                     raise _unreplayable_after_drop(
-                        oversized_dropped, "CC reported an error result", cc_session_id=err.cc_session_id,
+                        dropped_lines,
+                        "CC reported an error result",
+                        cc_session_id=err.cc_session_id,
+                        over_limit=oversized_dropped,
+                        depth_dropped=depth_dropped,
                     ) from err
                 raise err
 
             # A later allowed state supersedes a rejection. A real final
             # refusal still updates health, while any valid answer is delivered.
-            if await self._observe_stream_limit(output, rate_limit_raw):
+            if await self._observe_stream_limit(
+                output, rate_limit_raw, over_limit=oversized_dropped, depth_dropped=depth_dropped
+            ):
                 await self._fire_downgrade_callback(output)
                 return output
 
@@ -4281,10 +4361,12 @@ class CCInvoker:
             # guard inert on exactly the callers it was written for. The harm is
             # not "the caller wanted output and got none", it is "an answer was
             # produced and we lost it", which is a failure either way.
-            if oversized_dropped and not output.text.strip():
+            if dropped_lines and not output.text.strip():
                 raise _unreplayable_after_drop(
-                    oversized_dropped,
+                    dropped_lines,
                     "the result carried no text — the answer was almost certainly one of them",
+                    over_limit=oversized_dropped,
+                    depth_dropped=depth_dropped,
                 )
 
             # Success — notify recovery if previously errored
@@ -4301,7 +4383,7 @@ class CCInvoker:
                 # Reporting it as the unexplained-empty signature would forge a
                 # silent-subscription-cap alert naming a cause that is not the
                 # cause (runtime/init/cc_relay.py aggregates these).
-                and not oversized_dropped
+                and not dropped_lines
             ):
                 await self._fire_empty_output_callback(invocation, output)
             return output
@@ -4329,10 +4411,12 @@ class CCInvoker:
         # detector below and forges the very alert this PR is careful not to
         # forge. Join and strip: the question is whether real text survived.
         partial_text = "".join(collected_text).strip()
-        if oversized_dropped and result_data is None and not (bg_truncated and partial_text):
+        if dropped_lines and result_data is None and not (bg_truncated and partial_text):
             raise _unreplayable_after_drop(
-                oversized_dropped,
+                dropped_lines,
                 "NO result event arrived — the result line was almost certainly one of them",
+                over_limit=oversized_dropped,
+                depth_dropped=depth_dropped,
             )
 
         if invocation.peer_segment is not None and proc.returncode != 0:
@@ -4352,12 +4436,14 @@ class CCInvoker:
             model_requested=str(invocation.model),
             via_proxy=bool(invocation.anthropic_base_url),
             bg_truncated=bg_truncated,
-            tools_used=None if oversized_dropped else tuple(tools_seen),
-            stream_lines_dropped=oversized_dropped,
+            tools_used=None if dropped_lines else tuple(tools_seen),
+            stream_lines_dropped=dropped_lines,
         )
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
-        if await self._observe_stream_limit(output, rate_limit_raw):
+        if await self._observe_stream_limit(
+                output, rate_limit_raw, over_limit=oversized_dropped, depth_dropped=depth_dropped
+            ):
             await self._fire_downgrade_callback(output)
             return output
         if self._last_was_error:
@@ -4375,7 +4461,7 @@ class CCInvoker:
             # this branch will find, so it cannot be empty AND dropped. An
             # earlier revision of this comment claimed drops were impossible
             # here, which the exemption had just made false.
-            and not oversized_dropped
+            and not dropped_lines
         ):
             await self._fire_empty_output_callback(invocation, output)
         return output

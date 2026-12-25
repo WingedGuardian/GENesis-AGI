@@ -237,6 +237,10 @@ _LIVE_CHECKOUT_PY="$(cat "$SCRIPT_DIR/lib/live_checkout.py")"
 # The DB snapshot's authority check (stdlib only), read now for the same reason
 # (on `live` it is replaced by the reviewed base's copy, in live-shape).
 _PEER_RESTORE_PY="$(cat "$GENESIS_ROOT/src/genesis/db/crud/peer_restore.py")"
+# The startup-progress reader (#5988, stdlib only), read now for the same reason,
+# from the checkout (not the self-copy's directory). Missing, it reads as "no
+# record", which is the health wait as it was before the module existed.
+_STARTUP_PROGRESS_PY="$(cat "$GENESIS_ROOT/src/genesis/util/startup_progress.py" 2>/dev/null || true)"
 # The deployable-checkout assertion, DEPLOY_BRANCH, and the tracked-dirty query,
 # shared with deploy_code_only.sh so the two deploy paths cannot disagree.
 # shellcheck source=lib/deploy_checkout.sh
@@ -831,6 +835,10 @@ if [ "${ON_LIVE:-0}" = 1 ]; then
         echo "ERROR: src/genesis/db/crud/peer_restore.py cannot be read from the base live was rebuilt on (${_LIVE_BASE:0:12}). Nothing was changed."
         exit 1
     fi
+    # The startup-progress reader (#5988) too: it decides whether the restarted
+    # server is still worth waiting for, so a candidate's copy must not. A base
+    # without it reads as "no record": the health wait as it was before.
+    _STARTUP_PROGRESS_PY="$(git -C "$GENESIS_ROOT" show "$_LIVE_BASE:src/genesis/util/startup_progress.py" 2>/dev/null || true)"
     DEPLOY_HEAD="$_LIVE_BASE"
     OLD_TAG=$(git -C "$GENESIS_ROOT" describe --tags --match 'v*' --abbrev=0 "$_LIVE_BASE" 2>/dev/null || echo "untagged")
     OLD_COMMIT=$(git -C "$GENESIS_ROOT" rev-parse --short "$_LIVE_BASE")
@@ -2727,7 +2735,6 @@ elif _nothing_new; then
     # pins): a pin bump pulled MANUALLY before this run, or an earlier failed
     # sync, must not leave drift in place just because the merge was a no-op.
     _sync_deploy_targets
-    _align_harness_pins
     _flush_deploy_summary "Changed outside the checkout:"
     # Clear stale recovery signals. If genesis-server was up when THIS run
     # started (present in WERE_RUNNING), any prior update failure was already
@@ -2753,6 +2760,7 @@ elif _nothing_new; then
     _nd_server_not_restarted=true
     if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]] && _server_health_ok; then
         _nd_server_not_restarted=false
+        _align_harness_pins
         # Back and answering: the restart this run owed (restart-owed) is paid.
         rm -f "$SERVER_RESTART_OWED"
     fi
@@ -2765,14 +2773,18 @@ elif _nothing_new; then
     fi
     _nd_harness_history=""
     _nd_harness_recovered=0
-    if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
-        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" failed)"
-    elif [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ] && [ "$_nd_server_not_restarted" = false ]; then
-        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" aligned)"
-        [[ "$_nd_harness_history" != carry,* ]] || _nd_harness_recovered=1
+    # A row written for an unrelated problem must retain unchecked findings.
+    # Only a verified retry can justify writing a row solely for recovery.
+    if [ -n "${NEW_COMMIT:-}" ] && { [ -n "$_nd_base_degraded" ] \
+        || [ -f "$HOME/.genesis/last_update_failure.json" ] \
+        || [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ]; }; then
+        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT")"
+        if [[ "$_nd_harness_history" == recovered,* && "$_nd_server_not_restarted" = false ]]; then
+            _nd_harness_recovered=1
+        fi
     fi
-    if [[ "$_nd_harness_history" == carry,* ]]; then
-        IFS=, read -r -a _nd_retained <<< "${_nd_harness_history#carry,}"
+    if [[ "$_nd_harness_history" == carry,* || "$_nd_harness_history" == recovered,* ]]; then
+        IFS=, read -r -a _nd_retained <<< "${_nd_harness_history#*,}"
         for _nd_marker in "${_nd_retained[@]}"; do
             if [[ ",$_nd_degraded,${PRE_UPDATE_DEGRADED:-}," != *",$_nd_marker,"* ]]; then
                 _nd_degraded="${_nd_degraded:+$_nd_degraded,}$_nd_marker"
@@ -3221,6 +3233,48 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
     # only bind if the clock stops advancing — exactly the case the hold above
     # creates on a broken /proc read.
     HEALTH_MAX_ATTEMPTS=$(( HEALTH_WINDOW_SECS / 15 + 2 ))
+    # A server still advancing its startup (the integrity check reads the whole
+    # database, minutes on a cold disk) is slow, not failed (#5988): rolling it
+    # back would discard a working deploy. The record is trusted only when the
+    # unit's current invocation and main process wrote it, while systemd has not
+    # restarted the unit, and while it was refreshed within the module's
+    # freshness bound. Prints "<phase> <steps>".
+    _health_startup_progress() {
+        local props restarts inv pid
+        [ -n "$_STARTUP_PROGRESS_PY" ] || return 1
+        # One read, so the three describe one moment of the unit.
+        props="$(systemctl --user show genesis-server.service -p NRestarts -p InvocationID -p MainPID 2>/dev/null || true)"
+        restarts="$(printf '%s\n' "$props" | sed -n 's/^NRestarts=//p')"
+        inv="$(printf '%s\n' "$props" | sed -n 's/^InvocationID=//p')"
+        pid="$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')"
+        [ "$restarts" = 0 ] || return 1
+        [ -n "$inv" ] && [ -n "$pid" ] || return 1
+        python3 -I -S -c "$_STARTUP_PROGRESS_PY" read "$inv" "$pid" 2>/dev/null
+    }
+    # On live progress the attempt is not counted, and the deadline moves to a
+    # full window from now, never past HEALTH_START + HEALTH_WINDOW_MAX (the
+    # Guardian's cover). Progressing ticks have their own clock-independent
+    # bound, like HEALTH_MAX_ATTEMPTS: a clock that stopped advancing would
+    # otherwise hold the wait as long as the record stays fresh. Counted
+    # attempts plus these ticks stay inside HEALTH_WINDOW_MAX, since on a
+    # stopped clock every poll is one or the other.
+    HEALTH_LAST_PHASE=""
+    HEALTH_PROGRESS_TICKS=0
+    HEALTH_PROGRESS_MAX_TICKS=$(( (HEALTH_WINDOW_MAX - HEALTH_WINDOW_SECS) / 15 + 2 ))
+    _health_progress_extends() {
+        local progress now waited
+        [ "$HEALTH_PROGRESS_TICKS" -lt "$HEALTH_PROGRESS_MAX_TICKS" ] || return 1
+        progress="$(_health_startup_progress)" || return 1
+        HEALTH_PROGRESS_TICKS=$(( HEALTH_PROGRESS_TICKS + 1 ))
+        now="$(_health_now)"
+        [ $(( now + HEALTH_WINDOW_SECS )) -gt "$HEALTH_DEADLINE" ] && HEALTH_DEADLINE=$(( now + HEALTH_WINDOW_SECS ))
+        [ "$HEALTH_DEADLINE" -gt $(( HEALTH_START + HEALTH_WINDOW_MAX )) ] && HEALTH_DEADLINE=$(( HEALTH_START + HEALTH_WINDOW_MAX ))
+        HEALTH_LAST_PHASE="${progress% *}"
+        waited=$(( now - HEALTH_START )); [ "$waited" -ge 0 ] || waited=0
+        echo "  still starting (${progress% *}, ${progress##* } steps), waited ${waited}s..."
+        attempt=$(( attempt - 1 ))
+        return 0
+    }
     HEALTH_UNIT_STATE=""
     attempt=0
     while [ "$attempt" -lt "$HEALTH_MAX_ATTEMPTS" ] && [ "$(_health_now)" -lt "$HEALTH_DEADLINE" ]; do
@@ -3254,7 +3308,8 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         HEALTH_UNIT_STATE=$(systemctl --user is-active genesis-server.service 2>/dev/null || true)
         case "$HEALTH_UNIT_STATE" in
             active|activating|reloading)
-                echo "  Attempt $attempt: health endpoint not responding (unit $HEALTH_UNIT_STATE - still booting, waiting)..."
+                _health_progress_extends \
+                    || echo "  Attempt $attempt: health endpoint not responding (unit $HEALTH_UNIT_STATE - still booting, waiting)..."
                 ;;
             '')
                 # Unreadable, not dead. `systemctl --help` documents is-active
@@ -3363,7 +3418,9 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         # written to last_update_failure.json, which the recovery path reads.
         HEALTH_ELAPSED=$(( $(_health_now) - HEALTH_START ))
         [ "$HEALTH_ELAPSED" -lt 0 ] && HEALTH_ELAPSED=0   # clock read failed mid-wait
-        _do_rollback "health endpoint did not respond after ${HEALTH_ELAPSED}s of a ${HEALTH_WINDOW_SECS}s window ($attempt attempts, final unit state: ${HEALTH_UNIT_STATE:-unknown})"
+        HEALTH_FAIL_REASON="health endpoint did not respond after ${HEALTH_ELAPSED}s of a ${HEALTH_WINDOW_SECS}s window ($attempt attempts, final unit state: ${HEALTH_UNIT_STATE:-unknown})"
+        [ -z "$HEALTH_LAST_PHASE" ] || HEALTH_FAIL_REASON="$HEALTH_FAIL_REASON; the window was extended $HEALTH_PROGRESS_TICKS times on startup progress up to the ${HEALTH_WINDOW_MAX}s cap; last reported startup phase: '$HEALTH_LAST_PHASE'"
+        _do_rollback "$HEALTH_FAIL_REASON"
         exit 1
     fi
     echo ""
@@ -3405,7 +3462,11 @@ fi
 _guardian_resume
 
 _sync_deploy_targets
-_align_harness_pins
+# P6 health-verified the restarted server. An operator-stopped server
+# skipped verification and must leave the previous selection in place.
+if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
+    _align_harness_pins
+fi
 
 # ── Refresh CLAUDE.md blocks (hoisted OUT of the downtime window) ──────────
 # Pure-local regeneration (local ifaces / a local yaml / the last-collected

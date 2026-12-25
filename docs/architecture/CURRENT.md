@@ -994,6 +994,17 @@ allowed/warning and explicitly usable overage are not refusals, and a later
 allowed event supersedes a rejection. Result and no-result streaming paths
 preserve usable answers, real refusal health and dropped-output replay guards.
 
+A managed peer turn knows its deadline (`cc/turn_deadline.py`, #5933): as the last
+step before the launch, after provider readiness, `managed_fallback.execute_selected`
+adds the stored deadline and wrap-up time to the launch system prompt (and the
+research budget when the turn has tools), never to the request, so its receipt
+fingerprint is unchanged. A same-owner turn
+also carries `CCInvocation.managed_turn`, whose span-settings variant pins at most
+8 helpers at once, no nesting, no Workflow tool and a 120-search WebSearch budget,
+and registers `scripts/hooks/turn_deadline_hook.py`
+(PostToolUse and PostToolUseFailure), which tells each agent to wrap up. A
+contained segment refuses the marker.
+
 
 ```yaml subsystem-map
 entry: execution-cc
@@ -1923,6 +1934,32 @@ verified: 0164dd1f0 2026-10-14
 - **`content/egress.py gate()` is LIVE** in the pipeline: anti-slop scrub +
   PII scan for EXTERNAL channels and `content`-category drafts only. Never
   applied to owner channels — don't add them.
+- **A blocked autonomy task gets an owner card** (`autonomy/task_unblock.py`).
+  When the executor blocks a task (`engine._persist_blocker`) it writes the
+  blocker's `kind` and sends a Telegram card in place of the old plain
+  "Blocked:" text; its short spoken line goes with the card's first delivery
+  only, never a reminder. The card goes only to a task whose phase is
+  `blocked`. The card is one `task_unblock`
+  approval row per block (`task_id` + `blocked_at`) with no timeout. Its
+  buttons follow the kind: `question` offers Retry (the step re-runs from its
+  start without an answer) and Cancel; `review_error` offers Resume and Cancel;
+  `gate`, `step_failed` and a blocker with no kind offer Cancel only. Retry and
+  Resume approve the row, and the dispatcher's Path 1b claims it and resumes
+  the task. Cancel moves the task BLOCKED -> CANCELLED and then rejects the row.
+  Each dispatcher cycle (Path 1c, and `recover_incomplete` at boot) makes a
+  missing card, re-sends an undelivered one, re-sends a delivered one after
+  4 h, and cancels the row of a task that left BLOCKED or blocked again
+  (`signal_type` `task_unblock` for the first delivery, `blocked_task_reminder`
+  for later sends, which is off the voice allowlist; both 0 h dedup windows).
+  A tap acts once: a second tap, or a tap on an old copy, answers "This card
+  is no longer open". No generic path resolves this type: per-item Approve,
+  approve-all, a quote-reply (`resolve_from_reply`; `hydrate_delivery_map`
+  skips it), a bare "approve" and voice all refuse it
+  (`approval_gate.GENERIC_REFUSED_ACTION_TYPES`), and the dashboard approval
+  queues do not list it. A run never overwrites a `cancelled` phase written
+  after it read the task (`TaskCancelledInStoreError`; it stops). MCP
+  `task_control cancel` and the dashboard cancel also cancel a BLOCKED task
+  (`CCSessionExecutor.cancel_blocked`), refused while a run of it is in flight.
 - `_NEVER_DISPATCH_ACTION_TYPES` lives in `ego/session.py`, not here.
 - **`DistributionManager` is not dead code** — instantiated by
   `modules/content_pipeline`, but its autonomous publish path is
@@ -2392,7 +2429,10 @@ the shared banner is not an assertion about all concurrent sessions.
   ACKing, and posts the disclosed full result back as the reply. `peer_collected`
   holds each message's state and texts; `peer_collect` in outreach.yaml sets the
   per-context and per-day loop brakes. A turn cut off by a restart after it started
-  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  is held for the owner (one that never started is retried). A turn cut off at its
+  deadline after it started replies with the partial answer it committed and is not
+  retried (`cc/turn_capture.py` builds it; one that never started is retried).
+  Owner levers: `peers remote` and
   `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:
@@ -2405,8 +2445,9 @@ the shared banner is not an assertion about all concurrent sessions.
   Guardian question, `guardian:<APPROVE|DENY|READ>:<nonce>`, is passed on to
   the Guardian, which cannot read Telegram while this bot does: it is appended
   to `~/.genesis/shared/guardian/taps.jsonl` (`telegram/_guardian_relay.py`;
-  lines older than 24 h or past 64 KiB pruned; the Guardian judges whether a
-  line answers its current question). When that write fails, or the owner taps
+  lines older than 24 h or past 64 KiB pruned; the host Guardian reads the
+  file each check, read-only, and judges whether a line answers its current
+  question: `guardian/gate_record.read_relay` and `decide`). When that write fails, or the owner taps
   the Guardian's "Let me read directly", the adapter stops polling for 15 min
   (`pause_polling`, serialised with the stall restart; the watchdog is stopped
   and restarted with it) and records each pause in
@@ -3137,6 +3178,66 @@ verified: 204c69c1f 2026-11-22
   (#5826 tracks the contract test).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
+- **Owner approval spans checks** (Gates 1 and 2, #5348): the Guardian no
+  longer waits for the owner inside one tick. A question is a record in the
+  host state (`StateData.open_gate`, shape in `guardian/gate_record.py`): stage
+  (`gate1`, `diagnosing`, `gate2`, `executing`), the outage it is about (its
+  `first_failure_at`), a 12-hex nonce carried by both buttons
+  (`guardian:APPROVE:<nonce>`), the message id, the numeric chat id Telegram
+  returned for that send, and the bot/chat it was sent through; for Gate 2
+  the proposal, its stored raw diagnosis and a digest of (action, drop
+  candidate, escalation). It is saved BEFORE its message is
+  sent, so a killed tick never loses it; a failed send is retried every tick.
+  Each later tick, before the state dispatch (`check._service_gate`): Genesis
+  paused, all signals alive, or another outage closes it (the message edited,
+  no buttons, one recovery message); otherwise one short getUpdates read
+  (2 s, no offset, `allowed_updates: []`) and a read of the relay file
+  Genesis's own bot writes (`~/.genesis/shared/guardian/taps.jsonl`, reopened
+  every read with no symlink followed, non-blocking, nothing but a regular
+  file read, a malformed line skipped on its own, never written by the host;
+  `gate_record.read_relay`), merged by update id: a tap counts only for the
+  current nonce and message in the chat it was sent to (a relayed line by that
+  saved numeric chat id, so an `@name` chat works; a record saved without one
+  falls back to the configured chat), and, when the creds bridge
+  carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
+  anyone else is answered "Not authorised."; a relayed one is ignored);
+  a DENY among one check's taps for the current nonce wins, relayed or
+  direct, even over a later APPROVE (owner ruling: a slip onto Approve after
+  a Deny never runs a recovery); a line for any other nonce never acts, so a
+  decision already acted on (its nonce rotated or the question closed)
+  stands; handled update ids are remembered so no tap acts twice; a tap on
+  a re-sent question's older message is answered "stale". Unanswered, it is
+  re-sent every 4 h with a fresh nonce; the older nonce is retired and its
+  message edited to point below only once the new one is delivered (a failed
+  send leaves the older question answerable). Each state save before a send,
+  an edit or a tap's answer is checked: a failed one skips that step and the
+  next check repeats it. Then the tick returns, so the heartbeat and post-cycle duties run.
+  Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
+  (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
+  Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
+  proposal, `hold_for_lock`, the spent budget) on the stored diagnosis: a
+  changed digest re-asks with the new proposal, an ESCALATE closes and
+  escalates, the same one is saved as `executing` before anything runs, and
+  the engine's pre-action checkpoint clears the record. A tick that wakes on
+  `executing` (killed before that checkpoint) runs nothing and asks Gate 1
+  again, unless the engine saved a wait for update.lock first: then the
+  question closes and the lock wait continues. DENY holds for the outage (`denied_incident` + `denied_signals`, the
+  signals recorded when Gate 1 opened, which Gate 2 carries, together with
+  those failing at the Deny tick, S8): no new question until every signal is alive again, a signal that
+  neither showed failing fails (a flapping signal the owner was told about
+  does not re-ask), or the host reboots. A pause and unpause (or a probe while
+  paused) is no recovery: with a Deny held, the outage resumes in
+  `confirmed_dead` (`state_machine.process`) instead of re-running the ladder
+  into a new diagnosis and question. A close that clears the alert latch
+  (stand-down, recovery, an earlier outage's question, a failed re-check)
+  clears it in the same state save as the close, before any Telegram call.
+  The confirmed_dead auto-reset is skipped while a question is
+  open or the outage was denied. A host reboot, maintenance or a gateway
+  pause closes an open question as stood down; one seen mid-check ends that
+  check. While a question is open, the storage-pool provisioning proposal
+  waits for the first check after it closes (one owner question at a time). Missing keys in an older
+  state file read as no question (today's behaviour). The frozen-lock gate
+  keeps its in-tick wait for now.
 - **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
   `cc.canary_interval_h` (24), on a tick whose probe found Genesis healthy, one
   minimal real `claude -p` call through the diagnosis's own credential path
@@ -3249,6 +3350,22 @@ verified: 204c69c1f 2026-11-22
   restarted, so a running start step (ExecStartPre) is never SIGTERMed; repeated restarts (flap) or max-restarts
   escalate to a durable owner/Telegram alert. This is why a wedged/dead surplus needs no
   `subsystem_stale` alert (§9): it is detected and self-healed here at 900s.
+  A boot still advancing is never restarted on a stale status file (#5988): the
+  server's startup integrity check reports SQLite progress to
+  `~/.genesis/startup_progress.json` (`util/startup_progress.py`, phase
+  `db_integrity_check`, then `post_check` until the first status.json publish clears
+  it, refreshed for at most 900 s). While that record belongs to the unit's current
+  InvocationID and MainPID, NRestarts is 0 and it was refreshed within 300 s, the stale
+  and zombie branches SKIP before the bootstrap grace, leaving its counter untouched, and queues one
+  advisory alert once the boot passes 2 h. A stalled check or a crash loop falls
+  through to the bounded grace as before. The post-restart health waits of
+  `deploy_code_only.sh` and `update.sh` read the same record: a live one does not
+  count the attempt and moves the deadline to a full window from now, capped at
+  `HEALTH_WINDOW_MAX`; such ticks have their own clock-independent bound, set so
+  counted attempts plus ticks stay inside the cap. A failure (update.sh: the
+  rollback reason) says how often progress extended the wait and names the last
+  phase. On `live` update.sh reads the reader from the reviewed base, never a
+  candidate.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
   logs, besides the pressure line, the top in-container processes by current
   I/O rate with their systemd units and, for a process under a Claude Code
@@ -3493,7 +3610,7 @@ verified: 204c69c1f 2026-11-22
   alert latch is cleared so the next check asks again, and one CRITICAL alert
   names the state file. The checkpoint is written with that latch clear (on
   disk only). A killed tick (systemd's stop or TimeoutStartSec) saves nothing
-  more, so the disk holds either that checkpoint (outcome unknown: the next
+  more (an open approval question is saved as it changes, above), so the disk holds either that checkpoint (outcome unknown: the next
   tick diagnoses afresh) or the previous tick's state; a RECOVERING read from disk goes on as RECOVERED. A cancelled
   `incus exec` client is killed and reaped. An approved action held back by a
   backoff of at most 900 s (one that ran out between two reads included) is
@@ -4425,7 +4542,8 @@ verified: 41c7343b3 2026-11-15
   alarm. Config `enabled: false` / `mode: off` is the real kill switch, and it
   is what `_subsystem_enabled` reads) and once a day by
   `disk_hygiene.sh` as the wall-clock floor, `scripts/zero_drop_worker.py`
-  detaches into `session_awareness/zero_drop_worker.py`: GLOBAL flock + 60-min
+  detaches into `session_awareness/zero_drop_worker.py` (run record in
+  `session_awareness/zero_drop_runrecord.py`): GLOBAL flock + 60-min
   silent debounce under `~/.genesis/zero_drop/`. It is a SIBLING of the pulse
   worker, deliberately not a lane inside it — the pulse holds ledger-absorb
   authority, and a detector must not live in a process that can rewrite what it
@@ -7108,7 +7226,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: f4b0f62fa 2026-12-16
+verified: dd9fda6e7 2026-12-21
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -7141,13 +7259,11 @@ verified: f4b0f62fa 2026-12-16
   explicit foreground lookup and the inventory remain available. Usage retains
   them as not nudge-eligible. Activation requires explicit catalog regeneration
   and restarting cached consumers; see `docs/reference/manual-only-skills.md`.
-  Cross-tool export: `scripts/export_agents_md.py` writes a body-scope
-  inventory (skills + action tools, never memory/brain) into a managed
-  `<!-- genesis:skills -->` block in `AGENTS.md` for Cursor/Codex/other
-  runtimes — on-demand and committed (re-run when skills/MCP tools change;
-  `update.sh` restores AGENTS.md to HEAD before its merge — saving any local
-  edits under `~/.genesis/premerge-backups/` first — so the block must live in
-  the commit).
+  Run `python3 scripts/export_agents_md.py` in a worktree when skills or MCP
+  tools change. Commit the [portable inventory](../reference/capability-surface.md)
+  of skills and action tools and any update to its lookup link in `AGENTS.md`.
+  The exporter excludes memory and cognitive tools. A plain link keeps the
+  inventory outside the [client instruction budgets](../reference/harness-parity.md).
   The skill LISTING Claude Code sends every session has its own budget,
   `skillListingBudgetFraction` in `.claude/settings.json` (0.02; CC's default is
   0.01). The budget in characters is the model's context window × the model's

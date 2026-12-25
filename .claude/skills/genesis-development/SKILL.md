@@ -136,7 +136,12 @@ then on; work already done stays done. A session whose mission still says
     session that needs to deploy may run `scripts/deploy_candidates rebuild`
     (it retires merged candidates and re-checks the rest) and `status` or
     `list`, never `add`, and never `drop` of another session's branch (owner,
-    2026-12-21).
+    2026-12-21). One exception: a foreground closing session may `add`, and
+    later `drop`, an own-repo branch the owner approved in its conversation as
+    a change to how sessions work, under the limits in closing-session,
+    "Working the queue", step 8 (owner, 2026-12-22, decisions 0132b3e2 and
+    4eb27e5d). Any session may drop a gate candidate that crashes the gate
+    or blocks falsely (step 8).
 - A multi-purpose session has the same routes and one more: it may drive the
   earlier PR through the merge gate instead. It asks the owner once which,
   unless the owner has already said. Choosing that route is not merge

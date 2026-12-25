@@ -15,6 +15,12 @@ before changing the project.
   primary checkout. Never start Genesis with `nohup` or a bare
   `python -m genesis serve`.
 
+## Pull request branches
+
+Follow [AGENTS.md](AGENTS.md), "Working on a pull request branch": never
+rebase, amend or force-push a pushed branch, and update it by merging `main`
+by branch name.
+
 ## Development checks
 
 - From the worktree, activate `~/genesis/.venv` and run `ruff check .`.
