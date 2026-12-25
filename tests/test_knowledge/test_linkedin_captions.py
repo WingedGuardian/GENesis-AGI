@@ -124,18 +124,18 @@ def page(monkeypatch):
 
     calls = []
 
-    async def impl(url, backend="auto", max_chars=50000):
+    async def impl(url, backend="auto", max_chars=50000, offset=0):
         calls.append(url)
         return {"url": url, "content": "the post text", "backend_used": "tinyfish", "error": None}
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {
             "results": [{"url": u, "text": "post " + u[-4:]} for u in urls],
             "errors": [],
             "backend_used": "tinyfish",
         }
 
-    async def no_video(url, max_chars):
+    async def no_video(url, max_chars, offset=0):
         return None, None
 
     monkeypatch.setattr(web_tools, "_impl_web_fetch", impl)
@@ -260,7 +260,7 @@ async def test_a_batch_post_with_no_page_keeps_the_page_error_and_the_video(page
     missing-page row lost the caption error."""
     from genesis.mcp.health import web_tools
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {"results": [], "errors": [{"url": u, "error": "page_not_found"} for u in urls],
                 "backend_used": "tinyfish"}
 
@@ -281,7 +281,7 @@ async def test_a_batch_with_a_youtube_video_and_a_post_keeps_each_result_on_its_
     """Class audit: the two overlays share one gather; results must not cross."""
     from genesis.mcp.health import youtube_route
 
-    async def video(url, max_chars):
+    async def video(url, max_chars, offset=0):
         return {"url": url, "content": "yt transcript", "backend_used": "yt-dlp"}, None
 
     monkeypatch.setattr(youtube_route, "fetch_youtube", video)
@@ -294,3 +294,43 @@ async def test_a_batch_with_a_youtube_video_and_a_post_keeps_each_result_on_its_
     assert _body(by_url[yt_url]["content"]) == "yt transcript"
     assert "video_transcript" not in by_url[yt_url]
     assert _body(by_url[_POST]["video_transcript"]) == "hello from the video"
+
+
+@pytest.mark.asyncio
+async def test_fetch_linkedin_captions_reports_full_transcript_length_and_survives_boundary(monkeypatch):
+    from types import SimpleNamespace
+
+    from genesis.mcp.health.linkedin_route import fetch_linkedin_captions
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    full = "0123456789abcdefghij"
+
+    async def fake_fetch(self, url):
+        return SimpleNamespace(
+            url=url,
+            transcript=full,
+            caption="en",
+            tls_verified=True,
+            metadata={"title": "Demo"},
+            errors=[],
+        )
+
+    monkeypatch.setattr(
+        "genesis.knowledge.processors.linkedin.LinkedInCaptionProcessor.fetch",
+        fake_fetch,
+    )
+    out = await fetch_linkedin_captions(
+        "https://www.linkedin.com/posts/demo_activity-1234567890",
+        max_chars=5,
+        offset=4,
+    )
+    assert out["video_transcript"] == "45678"
+    assert out["video_transcript_total_chars"] == len(full)
+    assert out["video_transcript_truncated"] is True
+
+    wrapped = _wrap_fetch_result(
+        {"results": [{"url": "https://www.linkedin.com/posts/demo_activity-1234567890", **out}]}
+    )
+    entry = wrapped["results"][0]
+    assert entry["video_transcript_total_chars"] == len(full)
+    assert "unrecognized_fields" not in entry
