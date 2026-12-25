@@ -341,7 +341,8 @@ Easy-to-forget mechanisms:
   off; P9) the server runs recall's embed-and-vector lane beside its keyword
   lane under a deadline taken from the route's clock and returns what finished,
   with a `[Recall partial — skipped: …]` notice line, instead of being cancelled
-  at the limit. Latency budget: 4.5s server / 4.75s client
+  at the limit; the embedding chain then gets the time left to that deadline
+  per attempt rather than each backend's fixed timeout (#1753). Latency budget: 4.5s server / 4.75s client
   (sized to the production engine's measured cold path — embed + a 1.0s
   rerank timebox + retrieval under load; see the #1169 timeout
   investigation), inside the hook wrapper's 10s ceiling. The hook keeps to

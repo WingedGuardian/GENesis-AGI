@@ -31,7 +31,11 @@ from genesis.db.request_database import (
     spawn_database_task,
 )
 from genesis.memory.activation import compute_activation
-from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableError
+from genesis.memory.embeddings import (
+    EmbeddingDeadlineExceeded,
+    EmbeddingProvider,
+    EmbeddingUnavailableError,
+)
 from genesis.memory.intent import (
     QueryIntent,
     _tokenize_query,
@@ -93,6 +97,16 @@ class RecallDeadlines:
 # feed the reranker's shared circuit breaker, turning reranking off for every
 # caller after three tight prompts.
 _RERANK_TAIL_S = 0.3
+
+# A budgeted recall embed slower than this logs a WARNING (#1753): the
+# observable whose absence let a slow embedding provider run unnoticed.
+_SLOW_RECALL_EMBED_S = 1.5
+
+# Under a deadline the embed's own limit sits this far ahead of the lanes
+# deadline, so an attempt cut by it is recorded against its backend before the
+# lane is abandoned (at the same instant the lane's cancel would win the race
+# and the attempt would vanish unrecorded).
+_EMBED_HEAD_START_S = 0.1
 
 
 def _reap_lane(task: asyncio.Task) -> None:
@@ -1023,7 +1037,17 @@ class HybridRetriever:
         lane_stats: dict = stats if stats is not None else {}
 
         async def _outbound_lane() -> tuple[bool, list[dict], dict[str, dict]]:
-            vector, embedding_available = await self._embed_query(recall_query)
+            if deadlines is None:
+                vector, embedding_available = await self._embed_query(recall_query)
+            else:
+                # The embed writes its sub-timers and a deadline cut straight
+                # into the stats, so a lane abandoned mid-embed still shows
+                # where its time went (cache read, provider, cache write).
+                vector, embedding_available = await self._embed_query(
+                    recall_query,
+                    deadline=deadlines.lanes - _EMBED_HEAD_START_S,
+                    sink=lane_stats,
+                )
             if stats is not None:
                 stats["reembed_ms"] = round((time.monotonic() - _ts_embed) * 1000, 1)
             if deadlines is not None:
@@ -1544,16 +1568,24 @@ class HybridRetriever:
     async def _embed_query(
         self,
         recall_query: RecallQuery,
+        *,
+        deadline: float | None = None,
+        sink: dict | None = None,
     ) -> tuple[list[float] | None, bool]:
         """Stage 1: embed the request's authorized query text, degrading to
         FTS5-only when it is withheld or embedding fails.
 
-        Returns ``(vector, embedding_available)``.
+        ``deadline`` bounds each embedding attempt (``EmbeddingProvider.embed``);
+        a cut sets ``sink["embed_deadline_hit"]``. ``sink`` also receives the
+        embed's sub-timers. Returns ``(vector, embedding_available)``.
         """
         embedding_available = True
         vector = None
+        started = time.monotonic()
         try:
-            vector = await embed_prepared(self._embeddings, recall_query)
+            vector = await embed_prepared(
+                self._embeddings, recall_query, deadline=deadline, sink=sink
+            )
             # Fire the call-site heartbeat OFF the hot path (ac27b693): it's
             # best-effort telemetry, and blocking embed_ms on this write — which
             # queues behind the whole server's writes under load — is pure
@@ -1576,9 +1608,30 @@ class HybridRetriever:
         except QueryEmbeddingWithheld as exc:
             embedding_available = False
             logger.debug("Recall query embedding withheld: %s", exc)
+        except EmbeddingDeadlineExceeded:
+            embedding_available = False
+            if sink is not None:
+                sink["embed_deadline_hit"] = True
+            logger.warning(
+                "Recall embed cut at its deadline after %.1f s, falling back to FTS5-only retrieval",
+                time.monotonic() - started,
+            )
         except EmbeddingUnavailableError:
             embedding_available = False
             logger.warning("Embedding unavailable, falling back to FTS5-only retrieval")
+        else:
+            took = time.monotonic() - started
+            # Only where the embed is timed in parts (a sink, so the budgeted
+            # path): without them a slow disk-cache read and a slow provider
+            # read the same, and the unbudgeted path is left as it was.
+            if sink is not None and took > _SLOW_RECALL_EMBED_S:
+                logger.warning(
+                    "Recall embed took %.1f s (cache read %s ms, provider %s ms, cache write %s ms)",
+                    took,
+                    sink.get("embed_cache_get_ms", 0.0),
+                    sink.get("embed_remote_ms", 0.0),
+                    sink.get("embed_cache_put_ms", 0.0),
+                )
         return vector, embedding_available
 
     async def _gather_vector_candidates(

@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from genesis.memory import retrieval
+from genesis.memory.embeddings import EmbeddingDeadlineExceeded
 from genesis.memory.retrieval import HybridRetriever, RecallDeadlines
 
 
@@ -74,12 +76,15 @@ class Harness:
         self.fts_gate.set()
         self.fts_started = asyncio.Event()
         self.embed_calls = 0
+        self.embed_kwargs: list[dict] = []
+        self.deadlines: RecallDeadlines | None = None
         self.vector_error: Exception | None = None
         self.fts_error: Exception | None = None
         self.embed_error: Exception | None = None
 
-        async def _embed(text):
+        async def _embed(text, **kwargs):
             self.embed_calls += 1
+            self.embed_kwargs.append(kwargs)
             self.order.append("embed")
             await self.embed_gate.wait()
             if self.embed_error is not None:
@@ -142,6 +147,7 @@ class Harness:
         if lanes_in is not None:
             now = time.monotonic()
             deadlines = RecallDeadlines(lanes=now + lanes_in, final=now + final_in)
+        self.deadlines = deadlines
         extra = {"deadlines": deadlines} if deadlines is not None else {}
         results = await self.retriever.recall(
             "test query",
@@ -450,6 +456,61 @@ async def test_when_both_lanes_fail_the_second_failure_is_not_reported_as_unretr
     finally:
         loop.set_exception_handler(old)
     assert not [c for c in seen if "never retrieved" in str(c.get("message", ""))]
+
+
+@_patched
+async def test_the_embed_gets_its_own_deadline_just_ahead_of_the_lanes_deadline(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    await h.recall(lanes_in=2.0)
+    kwargs = h.embed_kwargs[0]
+    assert kwargs["deadline"] == pytest.approx(
+        h.deadlines.lanes - retrieval._EMBED_HEAD_START_S, rel=0, abs=1e-6
+    )
+    assert isinstance(kwargs["sink"], dict)
+
+
+@_patched
+async def test_without_deadlines_the_embed_is_called_as_on_main(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    await h.recall()
+    assert h.embed_kwargs == [{}]
+
+
+@_patched
+async def test_an_embed_cut_by_its_deadline_is_reported_and_keyword_results_return(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    h.embed_error = EmbeddingDeadlineExceeded("deadline reached")
+    results, stats = await h.recall(lanes_in=2.0)
+    assert _ids(results) == {"kw-1"}
+    assert stats["embed_done"] is True and stats["embedding_available"] is False
+    assert stats["embed_deadline_hit"] is True
+    assert "vector_lane_missing" not in stats  # the lane finished; it was not abandoned
+    h.embed_error = None
+
+
+@_patched
+async def test_the_embeds_sub_timers_reach_stats_even_when_the_lane_is_abandoned(
+    mock_qdrant, mock_crud, mock_links, _e
+):
+    h = Harness(mock_qdrant, mock_crud, mock_links)
+    real_embed = h.retriever._embeddings.embed.side_effect
+
+    async def _embed(text, **kwargs):
+        kwargs["sink"]["embed_cache_get_ms"] = 12.0  # the cache read finished, then the stall
+        return await real_embed(text, **kwargs)
+
+    h.retriever._embeddings.embed.side_effect = _embed
+    h.embed_gate.clear()
+    results, stats = await h.recall(lanes_in=0.3)
+    assert stats["vector_lane_missing"] is True
+    assert stats["embed_cache_get_ms"] == 12.0
+    h.embed_gate.set()
 
 
 @_patched

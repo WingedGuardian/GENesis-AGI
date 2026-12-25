@@ -70,6 +70,10 @@ _RECALL_SUBSTAGE_KEYS: tuple[str, ...] = (
     "graph_emit_ms",
     # P9: wall time of the two candidate lanes when they run side by side.
     "lanes_wait_ms",
+    # P4: the lane's embed, split into cache read, provider call and cache write.
+    "embed_cache_get_ms",
+    "embed_remote_ms",
+    "embed_cache_put_ms",
 )
 # Counters, not times: where the vector searches and the graph metric write were
 # when the request ended. Written by ``retrieval._gather_vector_candidates`` /
@@ -294,7 +298,9 @@ def _degraded_reasons(
         # P9: the lanes report what happened. There is no pre-embed in this
         # mode, so a missing vector is not proof the embed failed.
         if engine_stats.get("embed_done"):
-            if not engine_stats.get("embedding_available"):
+            if engine_stats.get("embed_deadline_hit"):
+                reasons.append("embed_timed_out")  # the embed's own deadline cut it
+            elif not engine_stats.get("embedding_available"):
                 reasons.append("no_embedding")  # FTS-only retrieval
             elif engine_stats.get("vector_lane_missing"):
                 reasons.append("vector_timed_out")

@@ -84,7 +84,14 @@ counts against the budget. Then:
   embed, a search with no hits), recall waits for the keyword lane, and the route's own limit (and
   the hook fallback above) still applies: an empty answer at the deadline
   would take that fallback away. There is no separate pre-embed in this mode, so each
-  prompt makes one embedding call.
+  prompt makes one embedding call. That call has its own deadline, 0.1 s ahead
+  of the lanes': each embedding backend attempt gets the time that is left
+  instead of its client's fixed 30 s or 60 s. An attempt cut there is counted
+  by the recall embedder (its failure count and warning) and not in the shared
+  activity tracker the dashboard's embedding health reads. The lane then has no
+  candidates, so recall goes on with the keyword lane's results
+  (`embed_timed_out`). An embed slower than 1.5 s logs one WARNING from recall
+  with its cache-read, provider and cache-write times.
 - **Optional steps are cut 0.3 s before the limit**: the linked-memory lookup,
   hints and labels, and the procedure line. Reranking runs only if its whole
   1.0 s timebox still fits; otherwise it is skipped (`rerank_no_time`) rather
@@ -220,7 +227,10 @@ pressure files cannot be read) plus `proc_cpu_ms` (CPU the whole server process
 used meanwhile). With `partial_results` on: `lanes_wait` is the wall time of the
 two lanes, whose own stage times (`vector`, `fts`, …) now overlap; the embed
 runs inside recall, so its time is in `embed` and also inside `recall`, and
-`reembed` is folded into `embed`. The trace's `degraded_reasons` then also
+`reembed` is folded into `embed`; `embed_cache_get`, `embed_remote` and
+`embed_cache_put` split it into the cache read, the provider call and the cache
+write (each is written as its part ends, so a request cancelled mid-embed keeps
+the parts that finished). The trace's `degraded_reasons` then also
 carry `embed_timed_out`, `vector_timed_out`, `fts_timed_out`,
 `graph_timed_out`, `enrich_timed_out`, `procedure_timed_out`, `rerank_no_time`
 and `withheld:<reason code>` (beside `no_embedding`); `no_embedding` there
