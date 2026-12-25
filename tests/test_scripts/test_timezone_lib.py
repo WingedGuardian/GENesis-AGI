@@ -45,6 +45,22 @@ def _bash(script: str, *args: str, env: dict | None = None) -> subprocess.Comple
         ("timezone: Amrica/Chicago\n", ""),  # a typo the system cannot load
         ("timezone: ../../etc/passwd\n", ""),  # never a path outside the zone database
         ("timezone: /etc/localtime\n", ""),
+        # An explicit dashboard UTC choice (timezone_chosen: true, #4962) is
+        # authoritative; the untouched placeholder above stays unchosen.
+        ('timezone: UTC\ntimezone_chosen: true\n', "UTC"),
+        ("timezone: Etc/UTC\ntimezone_chosen: true\n", "Etc/UTC"),
+        ('timezone_chosen: true\ntimezone: "UTC"\n', "UTC"),  # order-independent
+        ('timezone: "UTC"\ntimezone_chosen: true # set from the dashboard\n', "UTC"),
+        ("timezone: UTC\ntimezone_chosen: true#pending\n", ""),  # no whitespace before #: YAML string, not a bool
+        ("timezone: UTC\ntimezone_chosen: True\n", "UTC"),  # YAML boolean spellings
+        ("timezone: UTC\ntimezone_chosen: yes\n", "UTC"),  # PyYAML reads this as True too
+        ("timezone: UTC\ntimezone_chosen: true\r\n", "UTC"),  # CRLF
+        ("timezone: UTC\ntimezone_chosen: false\n", ""),  # not chosen: placeholder again
+        ('timezone: UTC\ntimezone_chosen: "true"\n', ""),  # a quoted string chose nothing
+        ('timezone: UTC\ntimezone_chosen: "yes"\n', ""),
+        ("other:\n  timezone_chosen: true\ntimezone: UTC\n", ""),  # nested, not top-level
+        ("timezone: UTC\n# timezone_chosen: true\n", ""),  # commented out
+        ("timezone: Europe/Paris\ntimezone_chosen: false\n", "Europe/Paris"),
     ],
 )
 def test_genesis_config_timezone(tmp_path, content, expected):
@@ -131,6 +147,43 @@ def test_apply_warns_when_the_clock_does_not_read_back_the_zone(tmp_path):
     assert out.returncode == 1
     assert "+ System timezone" not in out.stdout
     assert "WARNING: the System clock reads 'Etc/UTC' after setting Europe/Paris" in out.stdout
+
+
+@pytest.mark.parametrize(
+    "cfg_content,expected_zone",
+    [
+        # Installer rerun (#4962): a saved dashboard UTC choice beats the stale
+        # non-UTC secrets.env fallback, is set on the (stub) clock, and reads back.
+        ('timezone: UTC\ntimezone_chosen: true\n', "UTC"),
+        # Fresh install: the untouched example placeholder is NOT authoritative,
+        # so the fallback below still supplies the zone.
+        ('timezone: "UTC"\n', "Europe/Paris"),
+    ],
+)
+def test_installer_rerun_precedence_with_stub_clock(tmp_path, cfg_content, expected_zone):
+    # Mirrors install.sh's precedence: genesis.yaml via the lib first, the
+    # deprecated secrets.env USER_TIMEZONE only when the lib prints nothing.
+    cfg = tmp_path / "genesis.yaml"
+    cfg.write_text(cfg_content)
+    secrets = tmp_path / "secrets.env"
+    secrets.write_text("USER_TIMEZONE=Europe/Paris\n")
+    env = _stub_env(tmp_path)
+    script = r"""
+GENESIS_TIMEZONE="$(genesis_config_timezone "$1")"
+if [ -z "$GENESIS_TIMEZONE" ]; then
+    GENESIS_TIMEZONE=$(grep -oP '^USER_TIMEZONE=\K.*' "$2" 2>/dev/null || true)
+fi
+apply_system_timezone "$GENESIS_TIMEZONE" System
+"""
+    out = _bash(script, str(cfg), str(secrets), env=env)
+    assert out.returncode == 0, out.stderr
+    assert f"+ System timezone: {expected_zone}" in out.stdout
+    calls = (tmp_path / "calls").read_text()
+    assert f"set-timezone {expected_zone}" in calls
+    # The stub clock reads back exactly the zone that was selected.
+    assert (tmp_path / "zone").read_text() == expected_zone
+    if expected_zone == "UTC":
+        assert "set-timezone Europe/Paris" not in calls
 
 
 def test_installers_use_the_library():
