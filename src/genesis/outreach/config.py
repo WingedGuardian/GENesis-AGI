@@ -91,6 +91,10 @@ class OutreachConfig:
         # progress pings go to Telegram only, never interrupt by voice.
         "task_complete",
         "task_alert",
+        # A blocked task's owner card (autonomy/task_unblock.py): its short
+        # line, on the card's first delivery only. Its 4 h reminders go out
+        # as blocked_task_reminder, which no entry here may prefix.
+        "task_unblock",
     )
     voice_hours: tuple[int, int] = (9, 2)  # 9am–2am local (wraps midnight)
     # Delivery routing: per-category target — "supergroup", "dm", or "both".

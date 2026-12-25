@@ -122,6 +122,11 @@ def _base(monkeypatch):
     monkeypatch.setenv("_TEST_GH_ROLLUP_WITH_HEAD", _rollup())
     monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", _facts())
     monkeypatch.setenv("_TEST_GH_PR_COMMITS", _commits())
+    # A readable file list touching no CI-defining path: the exemption needs one
+    # (see _fork_ci_edit).
+    monkeypatch.setenv(
+        "_TEST_GH_PR_FILES", json.dumps({"filename": "src/x.py", "previous_filename": None})
+    )
 
 
 def _gate(exempt_out=None):

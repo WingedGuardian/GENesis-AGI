@@ -204,7 +204,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # sides' merge-arm changes are kept (the narrowing's commit-list cache and the
 # base-change memo are both cleared in `main`); merge segments only, so the push
 # allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "e66ac30eb7a146cdb8bf519dc67f9e26fcceb767a634b42c86dfe7b5ad7042d4"
+# Re-pinned for #6034: `main`'s merge arm asks whether a fork pull request changes
+# a CI-defining file (before the CI block, and again once the head is bound), and
+# the override log names that condition; merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "9530869d56f22015ee392e09f5297a6ce222a64f0136cc323295c616a3861a08"
 
 
 def direct_publishing_allowance(request, guard):

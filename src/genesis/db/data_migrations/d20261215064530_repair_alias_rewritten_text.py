@@ -395,10 +395,30 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
+# Qdrant connection/HTTP errors — only genuine unavailability defers (#5914);
+# programming errors (TypeError, AttributeError, etc.) propagate unchanged.
+_QDRANT_ERRORS: tuple[type[Exception], ...] = (ConnectionError, TimeoutError, OSError)
+try:
+    from qdrant_client.http.exceptions import (
+        ResponseHandlingException,
+        UnexpectedResponse,
+    )
+
+    _QDRANT_ERRORS += (UnexpectedResponse, ResponseHandlingException)
+except ImportError:  # pragma: no cover — safety for minimal installs
+    pass
+try:
+    import httpx
+
+    _QDRANT_ERRORS += (httpx.HTTPError,)
+except ImportError:  # pragma: no cover — safety for minimal installs
+    pass
+
+
 def _client():
     try:
         return get_client(timeout=_QDRANT_TIMEOUT_S)
-    except Exception as exc:  # noqa: BLE001 - unreachable Qdrant is a retry, not a bug
+    except _QDRANT_ERRORS as exc:
         raise MigrationDependencyUnavailable(f"Qdrant unreachable: {exc}") from exc
 
 

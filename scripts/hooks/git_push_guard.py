@@ -13217,6 +13217,111 @@ def _pr_outside_facts(pr_num: str, repo: str | None = None) -> dict | None:
     return facts if isinstance(facts, dict) else None
 
 
+#: Paths that DEFINE what a pull request's CI run does: everything under ``.github/``
+#: (workflows, composite actions, the pinned test tools), the scripts a workflow step
+#: runs as a CHECK (``scripts/ci/``, ``scripts/check_*``, the changelog assembler), and
+#: the config and ignore files those steps' tools read (gitleaks reads
+#: ``.gitleaks.toml`` and, with no flag, a ``.gitleaksignore``: its README,
+#: ``--gitleaks-ignore-path``, default "."; ripgrep honours ``.gitignore``, ``.ignore``
+#: and ``.rgignore`` at any depth unless told ``--no-ignore``).
+#:
+#: THE LIST IS A FLOOR. A path on it ADDS a block; a path missing from it leaves a PR
+#: judged exactly as before this rule existed. It is not, and cannot be, a list of
+#: everything that can steer a run: a job runs the PR's own code by design, and any
+#: file in the checkout can be an input. Nothing is authorized on the strength of a
+#: path being absent from it. ``TestThePathListFollowsTheWorkflows`` fails when a
+#: ``pull_request`` workflow starts running a repo script that is neither listed
+#: here nor named there as the code under test.
+_CI_DEFINITION_PREFIXES = (".github/", "scripts/ci/", "scripts/check_")
+_CI_DEFINITION_FILES = frozenset(
+    {
+        ".gitleaks.toml",
+        ".gitleaksignore",
+        "scripts/assemble_changelog.py",
+        "config/mutation_gate.json",
+    }
+)
+_CI_DEFINITION_BASENAMES = frozenset({".gitignore", ".ignore", ".rgignore"})
+
+#: "Not read yet": lets a caller that already holds the PR facts pass them in
+#: (None there means the read failed), while every other caller reads lazily.
+_FACTS_UNREAD = object()
+
+
+def _defines_ci(path: str) -> bool:
+    return (
+        path in _CI_DEFINITION_FILES
+        or path.startswith(_CI_DEFINITION_PREFIXES)
+        or path.rsplit("/", 1)[-1] in _CI_DEFINITION_BASENAMES
+    )
+
+
+def _fork_ci_edit(
+    pr_num: str, repo: str | None, facts: object = _FACTS_UNREAD
+) -> tuple[str, list[str], str]:
+    """``(state, files, why)``: is PR ``pr_num`` a fork PR whose diff touches a
+    CI-defining path? ``state`` is ``"no"``, ``"yes"`` (``files`` names the paths) or
+    ``"unknown"`` (``why`` names the read that failed).
+
+    A ``pull_request`` run on a fork PR executes the PR's own copy of the workflow
+    and of what its steps run. When the PR changes one of the listed files, two
+    things follow on the canonical repo: the outside-contribution leaks exemption
+    is not granted, and the ``ci`` row blocks until the owner's CI override. Both
+    are additions; see the note on the list above for what a miss means.
+
+    The file list is read first: it is memoized and the lane has usually read it, so
+    a PR touching none of these paths is ``"no"`` at no extra cost. Only then is the
+    fork flag read (or taken from ``facts`` when the caller holds them). An
+    unreadable file list is ``"no"`` for a PR in this repository and ``"unknown"``
+    otherwise; an unreadable fork flag is ``"unknown"``. Callers treat
+    ``"unknown"`` as ``"yes"``.
+
+    The list is read at whatever head the PR has at that moment. A merge is bound to
+    one head by ``--match-head-commit``, so a list describing any other head belongs
+    to a merge GitHub refuses (see ``_bind_pr_files_cache_head``).
+    """
+    files = _pr_changed_files(pr_num, repo)
+    touched = sorted({f for f in files or () if _defines_ci(f)})
+    if files is not None and not touched:
+        return "no", [], ""
+    if facts is _FACTS_UNREAD:
+        facts = _pr_outside_facts(pr_num, repo)
+    fork = facts.get("isCrossRepository") if isinstance(facts, dict) else None
+    if fork is False:
+        return "no", [], ""
+    if fork is not True:
+        return "unknown", touched, "whether this is a fork PR could not be read"
+    if files is None:
+        return "unknown", [], "its changed-file list could not be read in full"
+    return "yes", touched, ""
+
+
+def _fork_ci_edit_text(state: str, files: list[str], why: str) -> str:
+    """The fact as one clause for a block message, or "" when ``state`` is ``"no"``.
+    A long file list states its full count and names the first six."""
+    if state == "no":
+        return ""
+    if state != "yes":
+        return (
+            "could not check whether this is a fork PR that changes files which "
+            f"define CI ({why})"
+        )
+    # A file name is the PR author's text: one safe line each, so a name holding a
+    # line break or a control character cannot forge a row of the report.
+    shown = ", ".join(_one_safe_line(f) for f in files[:6]) + (
+        f", +{len(files) - 6} more" if len(files) > 6 else ""
+    )
+    return f"this fork PR changes {len(files)} file(s) that define CI ({shown})"
+
+
+def _fork_ci_edit_when(state: str) -> str:
+    """The lead of the owner-decision line for a ``_fork_ci_edit`` block. A failed
+    read is retried before anything is waived; there are no changes to read then."""
+    if state == "yes":
+        return "To merge on this PR's CI results after reading those changes"
+    return "Retry first, since a read failed. To merge without this check"
+
+
 #: Review apps whose own edits to an outside PR's body (a summary, a badge) keep the
 #: leaks exemption. MEASURED 2026-10-05 over 7 exempt-shaped merged outside PRs: every
 #: one carried a ``coderabbitai`` edit and all but one a ``devin-ai-integration`` edit.
@@ -13380,10 +13485,13 @@ def _replaced_heads_why(oids: list[str], base: object, repo: str | None, me: str
     return ""
 
 
-def _outside_contribution(pr_num: str, repo: str | None, head: str) -> tuple[str | None, str]:
+def _outside_contribution(
+    pr_num: str, repo: str | None, head: str, facts: object = _FACTS_UNREAD
+) -> tuple[str | None, str]:
     """``(login, "")`` when PR ``pr_num`` at ``head`` is wholly an outside
     contribution, else ``(None, why)`` (``why`` is "" when the PR is not even a
-    fork PR, so a maintainer PR's block message stays unchanged).
+    fork PR, so a maintainer PR's block message stays unchanged). ``facts`` is the
+    PR facts when the caller already read them (None: that read failed).
 
     The leaks review exists to stop the OWNER's private data reaching the public repo,
     and an outsider's own text cannot hold it (owner ruling, 2026-10-05). So the
@@ -13428,8 +13536,9 @@ def _outside_contribution(pr_num: str, repo: str | None, head: str) -> tuple[str
     Not covered, as before this exemption existed: text a session writes into the
     squash commit itself at merge time (``gh pr merge --body``).
     """
-    facts = _pr_outside_facts(pr_num, repo)
-    if facts is None:
+    if facts is _FACTS_UNREAD:
+        facts = _pr_outside_facts(pr_num, repo)
+    if not isinstance(facts, dict):
         return None, "the PR facts could not be read"
     if facts.get("isCrossRepository") is not True:
         return None, ""
@@ -13552,7 +13661,9 @@ def _check_scheduled_claude_reviewed_head(
     judged by how big or how doc-like the change is. It trades a re-read of the
     inferential layer for a per-head guarantee about the literal layer — strictly
     more checking than the ``# scheduled-review-override`` it exists to retire,
-    which verifies nothing at all.
+    which verifies nothing at all. It is never applied on a fork PR, or when the
+    fork flag cannot be read: there the scanner's run is the PR's own copy of the
+    scan, so its green row is no per-head guarantee.
 
     SCOPE: this gate enforces ONLY for a merge targeting the configured PUBLIC repo
     (``_scheduled_gate_applies`` / ``_canonical_public_repo``). A merge to any other
@@ -13601,13 +13712,51 @@ def _check_scheduled_claude_reviewed_head(
     # not to ask, never a reason to overrule a finding. Read only when leaks is
     # actually missing, so a PR carrying its marker pays nothing.
     exempt_login, exempt_why = None, ""
-    if "leaks" in missing and _kind_has_blocking_evidence("leaks", rejected, residue) is None:
-        exempt_login, exempt_why = _outside_contribution(pr_num, repo, head)
+    # The two shortcuts below rest on this PR's own CI run (the leak-detector row),
+    # so both ask whether the PR is a fork. One read of the PR facts serves both, and
+    # it is made only when a kind that could use a shortcut is missing: a marker at
+    # this head passed above and pays nothing.
+    carriable = [
+        k
+        for k in missing
+        if k in _MECHANICAL_RESCAN_BY_KIND
+        and any(k in kinds for h, kinds in markers.items() if h != head)
+    ]
+    facts: object = _FACTS_UNREAD
+    if "leaks" in missing or carriable:
+        facts = _pr_outside_facts(pr_num, repo)
+    # A fork PR that changes a CI-defining file gets no exemption (_fork_ci_edit).
+    ci_edit = (
+        _fork_ci_edit_text(*_fork_ci_edit(pr_num, repo, facts)) if "leaks" in missing else ""
+    )
+    if (
+        not ci_edit
+        and "leaks" in missing
+        and _kind_has_blocking_evidence("leaks", rejected, residue) is None
+    ):
+        exempt_login, exempt_why = _outside_contribution(pr_num, repo, head, facts)
         if exempt_login:
             missing = [k for k in missing if k != "leaks"]
             if exempt_out is not None:
                 exempt_out.append(("leaks", exempt_login))
-    if missing:
+    relieved: list[tuple[str, str, str]] = []
+    relief_reasons: dict[str, str] = {}
+    # No review is carried forward on a fork PR. The relief trusts the leak-detector
+    # row at this head, and on a fork that run is the PR's own copy of the scan (and
+    # runs without the private-pattern step, which needs a secret forks do not get).
+    # A closed test, with no path list behind it: any fork, and an unreadable fork
+    # flag counts as one.
+    fork = facts.get("isCrossRepository") if isinstance(facts, dict) else None
+    relief_refused = ""
+    if fork is not False and any(k in missing for k in carriable):
+        relief_refused = (
+            "no earlier review is carried forward on a fork PR: its leak-detector run "
+            "is the PR's own copy of the scan"
+            if fork is True
+            else "could not read whether this is a fork PR, so no earlier review is "
+            "carried forward; retry"
+        )
+    elif missing:
         # A kind already ACCEPTED at an earlier head of this PR is satisfied when its
         # mechanical scanner is green at THIS head (see _MECHANICAL_RESCAN_BY_KIND).
         missing, relieved, relief_reasons = _relieve_kinds_by_mechanical_rescan(
@@ -13756,6 +13905,12 @@ def _check_scheduled_claude_reviewed_head(
             if exempt_why and "leaks" in missing
             else ""
         )
+        + (
+            f"  ({ci_edit}: no outside-contribution exemption.)\n"
+            if ci_edit and "leaks" in missing
+            else ""
+        )
+        + (f"  ({relief_refused}.)\n" if relief_refused else "")
         + "A marker is a comment/review by the repo OWNER carrying "
         f"'<!-- genesis-scheduled-review: head={head} kind=<name> -->' — the FULL 40-hex "
         "head, exactly as written here.\n"
@@ -17197,11 +17352,17 @@ _RECEIPT_ROWS = (
 )
 
 
-def _ci_receipt_outcome(ci_state: str, canonical: bool, override: bool) -> str:
+def _ci_receipt_outcome(
+    ci_state: str, canonical: bool, override: bool, *, fork_edit: bool = False
+) -> str:
     """The ``ci`` row for a CI state the arm let through. ``# ci-override`` is
     ``waived`` only where that state blocks without it: red and pending always,
     absent and incomplete on the canonical repo. Off it those two pass by policy
-    (``n/a``), and unknown passes fail-open, unjudged (``unverified``)."""
+    (``n/a``), and unknown passes fail-open, unjudged (``unverified``).
+    ``fork_edit`` (a fork PR that changes CI-defining files, ``_fork_ci_edit``)
+    blocks in every state, so a merge that got through carried the override."""
+    if fork_edit and override:
+        return "waived"
     if ci_state == "green":
         return "ok"
     if ci_state in ("red", "pending"):
@@ -21796,16 +21957,58 @@ def _run_merge_and_push_gates() -> int:
                 # or dropped pull_request trigger can't slip an un-CI'd merge through
                 # (handled just below).
                 ci_state, ci_bad = _pr_ci_status(pr_num, repo=merge_repo)
+                # A fork PR that changes CI-defining files blocks here in ANY CI state
+                # (see _fork_ci_edit), canonical repo only. Read before the state
+                # blocks below so one block names everything the single CI override
+                # would waive.
+                fork_state = (
+                    _fork_ci_edit(pr_num, merge_repo)
+                    if _scheduled_gate_applies(merge_repo)
+                    else ("no", [], "")
+                )
+                fork_ci = _fork_ci_edit_text(*fork_state)
                 # ci_override was detected and noted above, before any gate could
                 # return — see the note block after merge_head. Now that the CI
                 # verdict is known, record WHICH state was waived.
                 if ci_override:
-                    _amend_note("ci-override", waived=f"ci:{ci_state}")
+                    _amend_note(
+                        "ci-override",
+                        waived=f"ci:{ci_state}" + ("+fork-ci-edit" if fork_ci else ""),
+                    )
                 # Recorded before the blocks below: a state that blocks returns, so
                 # only an allowed state ever reaches the receipt.
                 _RECEIPT_OUTCOMES["ci"] = _ci_receipt_outcome(
-                    ci_state, _scheduled_gate_applies(merge_repo), ci_override
+                    ci_state,
+                    _scheduled_gate_applies(merge_repo),
+                    ci_override,
+                    fork_edit=bool(fork_ci),
                 )
+                if fork_ci and not ci_override:
+                    print(f"BLOCKED: PR #{pr_num} — {fork_ci}.", file=sys.stderr)
+                    also = ""
+                    if ci_state in ("red", "pending"):
+                        also = f"CI {ci_state.upper()} ({', '.join(ci_bad[:6])})"
+                    elif ci_state == "absent":
+                        also = "no CI checks having run"
+                    elif ci_state == "incomplete":
+                        also = f"required CI workflow(s) missing ({', '.join(ci_bad[:6])})"
+                    if also:
+                        print(f"Its CI state would block as well: {also}.", file=sys.stderr)
+                    print(
+                        _owner_decision_line(
+                            "ci-override",
+                            _fork_ci_edit_when(fork_state[0])
+                            + (f", and with {also}" if also else ""),
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 2
+                if fork_ci:
+                    print(
+                        f"NOTE: PR #{pr_num} — {fork_ci}. Merging under the owner's "
+                        "CI override (consciously accepted).",
+                        file=sys.stderr,
+                    )
                 if ci_state in ("red", "pending") and not ci_override:
                     print(
                         f"BLOCKED: PR #{pr_num} CI is {ci_state.upper()} "
@@ -22352,6 +22555,31 @@ def _run_merge_and_push_gates() -> int:
                         f"({_canonical_public_repo() or 'undetermined'}).",
                         file=sys.stderr,
                     )
+                # The ci row read the changed-file list BEFORE the head was bound
+                # (_bind_pr_files_cache_head runs in the freshness gate), so that
+                # list could describe an earlier head. Ask again now that it is
+                # bound: the list is memoized, so this costs a read only when a
+                # CI-defining path shows up here that did not show there.
+                if not fork_ci and _scheduled_gate_applies(merge_repo):
+                    late_state = _fork_ci_edit(pr_num, merge_repo)
+                    late_ci = _fork_ci_edit_text(*late_state)
+                    if late_ci and not ci_override:
+                        print(f"BLOCKED: PR #{pr_num} — {late_ci}.", file=sys.stderr)
+                        print(
+                            _owner_decision_line(
+                                "ci-override", _fork_ci_edit_when(late_state[0])
+                            ),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    if late_ci:
+                        _amend_note("ci-override", waived=f"ci:{ci_state}+fork-ci-edit")
+                        _RECEIPT_OUTCOMES["ci"] = "waived"
+                        print(
+                            f"NOTE: PR #{pr_num} — {late_ci}. Merging under the owner's "
+                            "CI override (consciously accepted).",
+                            file=sys.stderr,
+                        )
                 sched_msg = _check_scheduled_claude_reviewed_head(
                     pr_num,
                     verified_head,
@@ -22991,14 +23219,13 @@ def check_pr_report(
         failures += 1
     ci_state, ci_bad = _pr_ci_status(pr_num, repo=repo)
     print(f"ci             : {ci_state}{' (' + ', '.join(ci_bad[:6]) + ')' if ci_bad else ''}")
-    if ci_state in ("red", "pending"):
-        failures += 1
-    elif ci_state == "absent" and _scheduled_gate_applies(repo):
+    ci_blocked = ci_state in ("red", "pending")
+    if ci_state == "absent" and _scheduled_gate_applies(repo):
         # Mirror the enforcement arm so the report and gate never disagree: a readable
         # empty check set on the canonical repo blocks (CI never ran — likely a
         # conflicting branch or a dropped pull_request trigger).
         print("  ↳ BLOCK — no CI checks have run (empty check set); pull_request CI never fired.")
-        failures += 1
+        ci_blocked = True
     elif ci_state == "incomplete" and _scheduled_gate_applies(repo):
         # Mirror the enforcement arm: a partial rollup missing a required workflow
         # (merge_gate.required_ci_workflows, default CI) blocks on the canonical repo.
@@ -23006,7 +23233,18 @@ def check_pr_report(
             "  ↳ BLOCK — required CI workflow(s) missing from the check rollup "
             f"({', '.join(ci_bad[:6])}); the required suite never ran."
         )
-        failures += 1
+        ci_blocked = True
+    # Mirror the enforcement arm: a fork PR that changes CI-defining files blocks in
+    # every CI state on the canonical repo (see _fork_ci_edit).
+    fork_state = (
+        _fork_ci_edit(pr_num, repo) if _scheduled_gate_applies(repo) else ("no", [], "")
+    )
+    fork_ci = _fork_ci_edit_text(*fork_state)
+    if fork_ci:
+        print(f"  ↳ BLOCK — {fork_ci}.")
+        print("    " + _owner_decision_line("ci-override", _fork_ci_edit_when(fork_state[0])))
+        ci_blocked = True
+    failures += 1 if ci_blocked else 0
     # BLOCKING (#5026): main's own CI paces merges; the same function the merge arm runs.
     ms_text, ms_ok = _check_main_settled(pr_num, repo, None)
     print(f"main-settled   : {ms_text.splitlines()[0]}")
