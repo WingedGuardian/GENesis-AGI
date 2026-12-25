@@ -1887,11 +1887,14 @@ def _reflection_gate_mode() -> str:
 
 
 def _emit_advisories() -> None:
-    """Deliver queued advisories as context on an allow. Never raises."""
-    if not _ADVISORIES:
+    """Only the two completed allow paths may confirm an active Codex commit."""
+    explicit = sys.argv[1:] == ["--codex-commit-review"]
+    if not _ADVISORIES and not explicit:
         return
     text = "\n".join(_ADVISORIES)
     payload = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+    if explicit:
+        payload["hookSpecificOutput"]["permissionDecision"] = "allow"
     try:
         from hook_output import print_json_bounded  # noqa: PLC0415
 
@@ -2427,8 +2430,9 @@ def _commit_budget_reason(result: dict) -> str:
 
 
 def main() -> None:
-    # Parse tool input
-    payload = read_payload()
+    # The active adapter always supplies JSON. Never fall back to another
+    # command from a legacy environment when reading that pipe fails.
+    payload = json.load(sys.stdin) if sys.argv[1:] == ["--codex-commit-review"] else read_payload()
     command = field(payload, "command")
     # Hand the command over ONCE, here, where it is already extracted: stdin is
     # consumed by read_payload, so nothing further down can read it again.
@@ -2531,6 +2535,8 @@ def main() -> None:
             marker_content_current,
         )
     except Exception:  # noqa: BLE001 — ANY load failure, not just absence.
+        if os.environ.get("GENESIS_REQUIRE_REVIEW_EPOCH") == "1":
+            _deny("BLOCKED: Strict commit review could not load review_state. Stop and check the installation.")
         # If review_state cannot be loaded, fail open — don't block.
         #
         # WIDENED from `except ImportError` deliberately, and the wrapper below is
@@ -2895,9 +2901,13 @@ def main() -> None:
         # later substantial diff B that a '# review-override' then waives past Rule 2's
         # staleness block, when B was never audited (the integrity hole this gate closes).
         depth_level = staged_level
-        depth_is_adversarial = marker_adversarial and marker_content_current(
-            cwd=cwd, deadline=hook_deadline
-        )
+        try:
+            depth_is_adversarial = marker_adversarial and marker_content_current(
+                cwd=cwd, deadline=hook_deadline
+            )
+        except OSError:
+            _deny("BLOCKED: Could not read the staged diff. Check the worktree and retry.")
+            return
 
     if depth_level == "substantial" and not depth_is_adversarial:
         depth_acked = bool(commit_segs) and all(
@@ -2934,9 +2944,13 @@ def main() -> None:
         # a pathspec, …) — can't check the diff hash, so require a valid (unexpired) marker.
         rule2_blocks = not has_valid_review_marker(cwd=cwd, deadline=hook_deadline)
     else:
-        rule2_blocks = has_code_changes(cwd=cwd, deadline=hook_deadline) and not is_review_current(
-            cwd=cwd, deadline=hook_deadline
-        )
+        try:
+            rule2_blocks = has_code_changes(cwd=cwd, deadline=hook_deadline) and not is_review_current(
+                cwd=cwd, deadline=hook_deadline
+            )
+        except OSError:
+            _deny("BLOCKED: Could not read the staged diff. Check the worktree and retry.")
+            return
 
     if rule2_blocks:
         # A trailing '# review-override' comment (outside quotes) acknowledges

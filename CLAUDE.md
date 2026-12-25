@@ -176,11 +176,15 @@ components — invoke the `genesis-development` skill via the Skill tool
 immediately. Do NOT load it for Genesis-as-tool work (using
 Genesis to research, summarize, write content, or do non-Genesis tasks).
 
-A foreground development session whose type the owner has not stated is a
-**spec session**: load `spec-session` and write no code unless the change is on
-the spec skill's skip list; otherwise the build happens in a
-build session once a spec and an approved plan exist. The owner names the other
-three (build, closing, validating) when opening the session, or hands over a
+A foreground development session whose type the owner has not stated **asks
+the owner which type it is**, recommending one, in its first reply, and works
+as a multi-purpose session until the owner answers, loading the type skill for
+the work in hand, whose rules apply (owner rulings, 2026-12-21). The types are spec, build
+or rebuilder, closing or reviewer, validating, and multi-purpose. A spec session
+loads `spec-session` and must write no code unless the change is on the spec skill's skip
+list; otherwise the build happens in a build session once a spec and an
+approved plan exist. The owner names the type when opening the session, or
+hands over a
 handoff file whose `For:` line names the type, or a spec whose status is
 `approved`. A dispatched session takes its type from its dispatcher's prompt; a
 subagent and a channel conversation have none.
@@ -633,13 +637,19 @@ gate works, its exemption categories, and the unit rules for size bounds:
   `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
   at the exact head whose name the gate prints (refused with no owner present).
   That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
+  `# stale-review-override` stands only on Codex's own clean verdict on an earlier
+  commit, or one naming the head by its full commit id, when that is Codex's newest
+  word on the PR; a usage-limit, failed or findings
+  Codex goes through the substitute or CLI route (on a non-default base, the substitute
+  beside the override).
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the
   user's `# floor-accept=<id>`; `# review-override` does not cover it. Findings on files
   outside the PR diff do not score; under the shipped `doc_findings: skip`,
   documentation findings do not score either. `codex-at-head: ok` is not "review is clear": read the
   `inline-findings` row, not just the Codex row.
-  **A review also comes before the PR.** `gh pr create` on the public repo is refused
+  **A review also comes before the PR.** `gh pr create` on the public repo, or on a repo proven not
+  Genesis's (a profile or scratch repo; its private fork and companion repos are exempt), is refused
   until a reviewer agent or `/code-review` of the branch has finished in this session;
   `# pr-review-waived` records the user's yes given in chat (build-session). Codex CLI
   sessions and normal dispatched sessions do not run this hook.
@@ -672,6 +682,10 @@ gate works, its exemption categories, and the unit rules for size bounds:
   The round-2 merge-or-abandon call is doctrine you keep. Gate-fix protocol:
   `.claude/skills/genesis-development/references/gate-fix-lane.md`.
 - **Commit continuously**: uncommitted = invisible = lost.
+- **Never rewrite a pushed PR branch** — no rebase, amend or force-push; update
+  it by merging `main` by branch name, never by commit id. The merge gate reads
+  the branch's history. Contributor rules: AGENTS.md, "Working on a pull request
+  branch".
 - **Bias toward closing open work before opening new — softly (≈51/49).** Not a
   gate: parallel work and multiple in-flight PRs are fine, and you needn't finish
   everything before starting the next thing. Just lean, gently, toward landing or

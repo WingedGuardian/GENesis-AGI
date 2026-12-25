@@ -34,6 +34,7 @@
 #   backend_get_probe <remote-file> <local-file>   0 transferred, 3 absent, 1 unknown
 #   backend_check_atomic_new <remote-dir> <scratch>   0 create-only publish works, 4 unsupported, 1 unknown
 #   backend_put_atomic_new <local-file> <remote-file> <scratch>   verify stage, publish without replacement
+#   backend_fence_file <remote-file>   sync a Local file and its directory chain
 #   backend_exists <remote-path>             exit 0 if present, else 1
 #   backend_delete <remote-path-or-dir>      recursive delete
 #   backend_available                        exit 0 if the backend tool/config is usable
@@ -83,11 +84,39 @@ _BACKEND_DEL_TIMEOUT="${GENESIS_BACKUP_DEL_TIMEOUT:-600}"
 # until the kernel IO returns — no userland timeout can escape that; the -k
 # just bounds the SIGTERM-ignoring case.)
 _BACKEND_TIMEOUT_OPTIONS=()
-# Keep `-k 10` first: tests/test_scripts/test_gnu_timeout.py finds kill-after
-# callers by `timeout -k`, and an expansion before it hides this file from that guard.
-_t_ctl()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_CTL_TIMEOUT"  "$@"; }
-_t_xfer() { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_XFER_TIMEOUT" "$@"; }
-_t_del()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_DEL_TIMEOUT"  "$@"; }
+_BACKEND_DEADLINE=""
+
+# Seed/export supplies the supervisor's absolute monotonic deadline. Recompute
+# even for retries and probes. A zero duration disables GNU timeout, so never
+# pass it for an expired batch. Other callers keep their original arguments.
+_backend_timeout() {
+    local duration="$1"
+    shift
+    if [ -n "$_BACKEND_DEADLINE" ]; then
+        duration=$(python3 -IS -c '
+import math, sys, time
+deadline, value = sys.argv[1:]
+units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+suffix = value[-1:]
+try:
+    limit = float(value[:-1] if suffix in units else value) * units.get(suffix, 1)
+except ValueError:
+    sys.exit(125)
+if not math.isfinite(limit) or limit < 0 or "_" in value:
+    sys.exit(125)
+remaining = float(deadline) - time.monotonic()
+if remaining <= 0:
+    sys.exit(124)
+print(min(limit, remaining) if limit else remaining)
+' "$_BACKEND_DEADLINE" "$duration") || return "$?"
+    fi
+    # Keep -k first so the GNU timeout guard finds this call.
+    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$duration" "$@"
+}
+
+_t_ctl()  { _backend_timeout "$_BACKEND_CTL_TIMEOUT" "$@"; }
+_t_xfer() { _backend_timeout "$_BACKEND_XFER_TIMEOUT" "$@"; }
+_t_del()  { _backend_timeout "$_BACKEND_DEL_TIMEOUT" "$@"; }
 
 _backend_resolve() {
     local b="${GENESIS_BACKUP_TIER2_BACKEND:-}"
@@ -139,7 +168,7 @@ backend_available() {
 # _SMB_OP_TIMEOUT is dynamically scoped: put/get/delete override it per-call
 # (bash `local` in the caller is visible here); everything else gets ctl.
 _smb_run() {
-    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
+    _backend_timeout "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
         smbclient "$_BACKEND_NAS" -A "$_BACKEND_CREDS" "$@"
 }
 
@@ -600,6 +629,24 @@ backend_check_atomic_new() {
     esac
 }
 
+backend_fence_file() {
+    local relative="$1"
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        smb) return 0 ;;  # Samba retains the verified transfer contract.
+        local)
+            _local_generated_entry "$relative" file || return 1
+            local -a entries=("$_BACKEND_LOCAL_ROOT/$relative")
+            while [[ "$relative" = */* ]]; do
+                relative="${relative%/*}"
+                entries+=("$_BACKEND_LOCAL_ROOT/$relative")
+            done
+            _t_xfer sync -- "${entries[@]}" "$_BACKEND_LOCAL_ROOT"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 # Stage in the same directory. SMB PUT can replace files, so the caller must
 # hold the shared writer lock in the private namespace. Also require affirmative
 # absence at the randomly generated stage name before ever writing to it.
@@ -613,7 +660,9 @@ backend_put_atomic_new() {
                 stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$parent" .partial.XXXXXXXXXX); then
                 if _t_xfer cp -T -- "$source" "$stage" &&
                     _t_xfer cmp -s -- "$source" "$stage" &&
-                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target"; then
+                    _t_xfer sync -- "$stage" &&
+                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target" &&
+                    backend_fence_file "$target"; then
                     rc=0
                 fi
                 _t_ctl rm -f -- "$stage" || true

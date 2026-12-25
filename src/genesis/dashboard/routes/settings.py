@@ -9,6 +9,7 @@ from flask import jsonify, request
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
 from genesis.dashboard._gate_paths import on_gate_chain
+from genesis.dashboard.auth import has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -20,6 +21,9 @@ from genesis.mcp.health.settings import (
     _local_filename,
     _prepare_ego_settings_write,
     _settings_write_lock,
+    file_viewer_secrets_on,
+    file_viewer_secrets_turns_on,
+    file_viewer_secrets_visible,
     gate_disable_error,
 )
 
@@ -101,7 +105,11 @@ async def _send_gate_notice(topic: str, context: str) -> None:
 #: the overlay. For graphstore that pins `mode`: an unrelated save would make
 #: the shipped falkordb default an explicit choice, and an explicit choice is
 #: loud where the shipped default stays quiet (graphstore_config.selection).
-_CHANGED_KEYS_ONLY = frozenset({"graphstore"})
+#: For memory_recall it also keeps the echo of `proactive.enabled`/`profiles`
+#: away from the validator, which deliberately refuses to edit them: unchanged
+#: siblings are dropped key by key, while a genuinely edited one still reaches
+#: validation and is refused.
+_CHANGED_KEYS_ONLY = frozenset({"graphstore", "memory_recall"})
 
 _MISSING = object()
 
@@ -117,14 +125,30 @@ def _changed_keys(config_filename: str, submitted: dict, shown: dict | None = No
     the current merged config; to write a value equal to it, such a client sends
     ``__shown`` naming what it replaces (``{}`` writes every submitted key). A
     key the overlay already holds needs no special case: the write merges into
-    the existing overlay, so a dropped unchanged key keeps its value."""
+    the existing overlay, so a dropped unchanged key keeps its value.
+
+    Mappings are compared key by key, not as one blob: an editor that submits
+    the whole current config changes only the leaf the user touched, and its
+    unchanged siblings must not be revalidated as if they were edits (the
+    memory_recall validator refuses `proactive.enabled`/`profiles` precisely
+    because they are not editable there)."""
     current = shown if isinstance(shown, dict) else _load_yaml_merged(config_filename)
 
-    def unchanged(k, v):
-        cur = current.get(k, _MISSING)
-        return cur is not _MISSING and type(cur) is type(v) and cur == v
+    def diff(submitted: dict, current: dict) -> dict:
+        changed = {}
+        for k, v in submitted.items():
+            cur = current.get(k, _MISSING)
+            if cur is _MISSING or type(cur) is not type(v):
+                changed[k] = v
+            elif isinstance(v, dict):
+                nested = diff(v, cur)
+                if nested:  # a mapping with nothing edited is not a change
+                    changed[k] = nested
+            elif cur != v:
+                changed[k] = v
+        return changed
 
-    return {k: v for k, v in submitted.items() if not unchanged(k, v)}
+    return diff(submitted, current)
 
 
 def _strip_hidden(domain, data: dict) -> dict:
@@ -233,6 +257,18 @@ async def settings_update(domain_name: str):
             if errors:
                 return jsonify({"error": "Validation failed", "details": errors}), 422
 
+            # Turning the file-viewer secrets lever ON needs a caller that PROVED it is
+            # the operator (a signed-in session). The internal bearer a background
+            # session can hold does not; turning it OFF stays open to any caller.
+            if (
+                domain_name == "file_viewer_secrets"
+                and file_viewer_secrets_turns_on(_load_yaml_merged(domain.config_filename), changes)
+                and not has_verified_credential()
+            ):
+                return jsonify({
+                    "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
+                }), 403
+
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
             # silently), and a confirmed disable is announced via Telegram below.
@@ -253,23 +289,52 @@ async def settings_update(domain_name: str):
                     "manual_approval_required", True,
                 ) is False
             )
+            secrets_lever_was_on = domain_name == "file_viewer_secrets" and file_viewer_secrets_on(
+                _load_yaml_merged(domain.config_filename),
+            )
 
             # Write changes to the local overlay (not the base file)
             new_local = ego_overlay if ego_overlay is not None else _deep_merge(
                 _load_yaml_local(domain.config_filename), changes,
             )
             local_file = _local_filename(domain.config_filename)
+            # Refused before any side effect below (the secrets lever's period
+            # step included): nothing may run for a write that will not happen.
             if domain_name != "autonomous_cli_policy" and _replaces_a_gate_file(local_file):
                 return jsonify({
                     "error": "this setting's overlay file is the approval gate's policy file "
                     "(or on the path the gate loads it through); fix the link first",
                 }), 403
+            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
+            # The full merged view, returned below.
+            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # The secrets lever's alert steps run in the lock, around the
+                # publish (mcp/health/settings.py): the previous period ends
+                # before it, the new one is raised after it.
+                from genesis.mcp.health.settings import (
+                    apply_file_viewer_secrets_transition,
+                    end_file_viewer_secrets_period_before_enable,
+                )
+
+                await end_file_viewer_secrets_period_before_enable(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    will_be_on=file_viewer_secrets_on(merged),
+                )
             _atomic_yaml_write(
                 local_file, new_local, provenance="user via dashboard PUT",
             )
-            # Return the full merged view
-            base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
-            merged = _deep_merge(base, new_local)
+            if domain_name == "file_viewer_secrets":
+                # Announced through the same critical-observation page the MCP
+                # path uses (paged to Telegram by the server's
+                # critical-observations job).
+                await apply_file_viewer_secrets_transition(
+                    "user via dashboard PUT",
+                    was_on=secrets_lever_was_on,
+                    now_on=file_viewer_secrets_on(merged),
+                    now_effective=file_viewer_secrets_visible(),
+                )
         logger.info("Settings domain '%s' updated via dashboard (local overlay)", domain_name)
         if (
             domain_name == "autonomous_cli_policy"

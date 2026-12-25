@@ -280,12 +280,14 @@ names, so an overlay of a read-only file is editable (#2446).
 - **`~/.genesis/resource-budget.env`** — optional `KEY=VALUE` file for the resource-budget
   levers (`GENESIS_RB_*`), read by `genesis.hostmetrics`; the process environment wins over
   it. Details: `docs/reference/resource-budget.md`.
-- **`env.example`** — a template of deployment/topology env vars. Its header suggests
-  "`.env` at the repo root", but nothing in `src/` or `scripts/` loads a repo-root `.env`.
-  Runtime entries belong in `secrets.env` or the unit environment. Install-time entries
-  (`VENV_PATH`, `AZ_ROOT`) are read from the shell running `install.sh` / `bootstrap.sh`
-  while service templates are rendered, and neither script reads `secrets.env` first, so
-  export them before running the installer.
+- **`env.example`** — a template of deployment/topology env vars. Runtime entries belong
+  in `secrets.env` (the file `genesis.env.secrets_path()` resolves and systemd units load
+  via `EnvironmentFile=`) or the unit environment; nothing in `src/` or `scripts/` loads
+  a repo-root `.env`. Install-time entries
+  (`VENV_PATH`, `AZ_ROOT`) are taken from the shell environment by the installers while
+  service templates are rendered (not from `secrets.env`), so export them before running
+  the installer. `install.sh` honours both; `bootstrap.sh` always uses
+  `$GENESIS_ROOT/.venv` and honours only `AZ_ROOT`.
 - **Identity** — `src/genesis/identity/*.md`. Tracked prompts, plus gitignored per-install
   files: `USER.md` (user-edited, seeded from `USER.md.example`) and runtime-generated
   `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches each

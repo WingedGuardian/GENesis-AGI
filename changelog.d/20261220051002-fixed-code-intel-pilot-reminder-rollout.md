@@ -1,0 +1,1 @@
+- Keep the ordinary code discovery tip when the canonical hook launcher cannot start the opt-in pilot.

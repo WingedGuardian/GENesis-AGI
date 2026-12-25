@@ -804,6 +804,10 @@ def main(argv: list[str] | None = None) -> None:
         # memory server makes most traversals, so a secrets.env setting that never
         # reached it would leave the documented switch inert where it matters.
         "GENESIS_GRAPH_TELEMETRY_DISABLED",
+        # File-viewer secrets kill switch (dashboard/file_viewer_secrets_config.py):
+        # the settings tool decides whether an enable pages from it, so one set
+        # in secrets.env must reach this process as it reaches the server.
+        "GENESIS_FILE_VIEWER_SECRETS_DISABLED",
         "GENESIS_MCP_ENV_RECORDER",  # File-only opt-out must precede installation.
     }
     import os

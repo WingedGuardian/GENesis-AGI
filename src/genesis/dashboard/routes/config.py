@@ -485,7 +485,28 @@ _READONLY_CONFIGS = frozenset({
     "model_profiles.yaml",
     "model_routing.yaml",
     "recon_watchlist.yaml",
+    # readonly=True in the MCP settings registry too; the editor was missing it.
+    "autonomy_rules.yaml",
+    # Turning it on exposes every credential in secrets.env; it changes only
+    # through the settings routes, which demand a signed-in session and alert.
+    "file_viewer_secrets.yaml",
 })
+
+
+#: Overlays the editor refuses, by exact name. Only the secrets lever's: its
+#: overlay outranks the base, so leaving it writable would leave the lever
+#: writable. Other read-only configs' overlays stay editable here, as before.
+_READONLY_OVERLAYS = frozenset({"file_viewer_secrets.local.yaml"})
+
+
+def _readonly_config_name(basename: str) -> bool:
+    """Is *basename* a read-only config, or one of the refused overlays?
+
+    Case-folded: on a case-insensitive filesystem ``FILE_VIEWER_SECRETS.yaml``
+    opens the protected file, and ``resolve()`` can keep the caller's casing.
+    """
+    folded = basename.casefold()
+    return folded in _READONLY_CONFIGS or folded in _READONLY_OVERLAYS
 
 
 _GATE_POLICY = "autonomous_cli_policy.yaml"
@@ -653,11 +674,14 @@ def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:
         return candidate.is_file()
 
     if name.endswith(".yaml"):
-        basename = name.split("/")[-1]
-        if basename in _READONLY_CONFIGS:
+        if _readonly_config_name(name.split("/")[-1]):
             return None, None  # blocked — matches MCP settings readonly policy
         candidate = _CONFIG_DIR / name
         if existing(candidate):
+            # Judged by the file a symlink lands on too, so an alias with an
+            # ordinary name cannot reach a read-only config.
+            if _readonly_config_name(candidate.resolve().name):
+                return None, None
             return candidate, _CONFIG_DIR
         return None, None
 

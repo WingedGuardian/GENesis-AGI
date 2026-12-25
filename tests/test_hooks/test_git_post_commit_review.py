@@ -129,6 +129,16 @@ def test_rejected_commit_preserves_marker_and_cleanup_failure_is_visible(install
     assert list((Path(env["GENESIS_HOME"]) / "pending-offers").glob("*.json"))
 
 
+def test_pending_cleanup_failure_still_retires_published_marker(installed_repo):
+    repo, env, evidence = installed_repo
+    sync(repo, env)
+    marker = mark(repo, repo, env, evidence)
+    marker.with_suffix(".pending").mkdir()
+    result = git(repo, env, "commit", "--allow-empty", "-qm", "fixture cancellation failure")
+    assert "could not retire the worktree review marker" in result.stderr
+    assert not marker.exists()
+
+
 def test_custom_hook_survives_sync_and_can_forward_to_managed_hook(installed_repo, tmp_path):
     repo, env, evidence = installed_repo
     custom = tmp_path / "custom hooks"

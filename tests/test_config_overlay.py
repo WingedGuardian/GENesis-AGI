@@ -254,6 +254,8 @@ def test_no_unisolated_local_yaml_resolver():
         # _user_config_dir()/<name>) to refuse writes on them; reads go through
         # _resolve_overlay_path / load_autonomous_cli_policy.
         "dashboard/_gate_paths.py",
+        # Also names file_viewer_secrets.local.yaml, only to REFUSE writes to
+        # it in the config editor.
         "dashboard/routes/config.py",
     }
     # Files that merely MENTION ".local.yaml" in a message/help string.
