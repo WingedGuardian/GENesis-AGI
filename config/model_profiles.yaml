@@ -1767,3 +1767,546 @@ profiles:
       available: false
     last_reviewed: "2026-09-21"
     review_source: manual
+
+  # ── Added 2026-12-18 with the public routing refresh ──
+  # Catalog metadata (api_id, context_window, cost_per_mtok_*) comes from
+  # OpenRouter /api/v1/models and litellm 1.100.4; free-tier probe findings
+  # are from live probes on 2026-12-18. Capability ratings are provisional
+  # hand judgements carried from prior family entries, not new benchmarks.
+
+  gemini-4-helium:
+    display_name: "Gemini 4 Helium"
+    provider: google
+    api_id: "google/gemini-helium"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: C
+    context_window: 1048576
+    cost_tier: moderate
+    # Matches OpenRouter ~google/gemini-flash-latest -> google/gemini-helium
+    # and gemini-3.8-flash's post-2027-01-01 rate. Routed gemini-free is
+    # free: true so these rates are informational there.
+    cost_per_mtok_in: 1.50
+    cost_per_mtok_out: 7.50
+    latency: low
+    strengths:
+      - fast response with thinkingBudget=0 suppression verified live
+      - 1M token context window
+    weaknesses:
+      - free-tier daily quota unmeasured on unfunded keys
+      - ratings provisional (carried from gemini-3.8-flash)
+    best_for: [memory_consolidation, fact_extraction, tagging, surplus_brainstorm]
+    avoid_for: [deep_reflection, adversarial_counterargument, quality_calibration]
+    free_tier:
+      available: true
+      provider: google_ai
+      limits: "15 RPM; daily cap unmeasured"
+    last_reviewed: "2026-12-18"
+    review_source: live_probe_and_openrouter_catalog
+
+  qwen-3.8-27b:
+    display_name: "Qwen 3.8 27B (Groq)"
+    provider: alibaba
+    api_id: "qwen/qwen3.8-27b"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1024000
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - fast Groq inference (0.25s live probe, clean JSON)
+      - separate 100 RPD / 8,000 TPM free-tier bucket from gpt-oss-120b
+    weaknesses:
+      - 100 RPD per-org free-tier cap (measured 2026-12-18)
+      - ratings provisional
+    best_for: [triage, fact_extraction, memory_consolidation, surplus_brainstorm]
+    avoid_for: [deep_reflection, strategic_reflection, quality_calibration]
+    free_tier:
+      available: true
+      provider: groq
+      limits: "100 RPD, 8000 TPM (measured 2026-12-18)"
+    last_reviewed: "2026-12-18"
+    review_source: live_probe
+
+  nvidia-nim-qwen4-35b-a3b:
+    display_name: "Qwen 4 35B A3B (NIM)"
+    provider: nvidia_nim
+    api_id: "qwen/qwen4-35b-a3b"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1048576
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - fast free NIM inference (0.75s live probe, clean JSON)
+      - 1M context window
+    weaknesses:
+      - NVIDIA NIM free catalog churns without notice
+      - reasoning enabled by default (watch tight max_tokens)
+    best_for: [triage, extraction, fallback_reasoning, surplus_brainstorm]
+    avoid_for: [calibrated_judging, deep_reflection]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  nvidia-nim-nemotron-ultra:
+    display_name: "Nemotron 3 Ultra 550B A55B (NIM)"
+    provider: nvidia_nim
+    api_id: "nvidia/nemotron-3-ultra-550b-a55b"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1000000
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - large MoE free NIM model (1.06s live probe, clean JSON)
+      - 1M context window
+    weaknesses:
+      - NVIDIA NIM free catalog churns without notice
+      - reasoning enabled by default (watch tight max_tokens)
+    best_for: [fallback_reasoning, extraction, surplus_brainstorm]
+    avoid_for: [calibrated_judging, deep_reflection]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  gpt-6.2-sol:
+    display_name: "GPT-6.2 Sol"
+    provider: openai
+    api_id: "openai/gpt-6.2-sol"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1050000
+    cost_tier: moderate
+    cost_per_mtok_in: 2.00
+    cost_per_mtok_out: 10.00
+    latency: moderate
+    strengths:
+      - agentic work and multi-step tool calling
+      - lower cost than gpt-5.6-sol ($5/$30 on OpenRouter)
+    weaknesses:
+      - ratings provisional (carried from gpt-5.6-sol)
+    best_for: [task_execution, code_work, adversarial_counterargument, executor_review]
+    avoid_for: [surplus_brainstorm, micro_reflection]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  gpt-6.3-astra:
+    display_name: "GPT-6.3 Astra"
+    provider: openai
+    api_id: "openai/gpt-6.3-astra"
+    intelligence_tier: S
+    reasoning: S
+    instruction_following: S
+    anti_sycophancy: A
+    context_window: 1050000
+    cost_tier: expensive
+    cost_per_mtok_in: 8.00
+    cost_per_mtok_out: 40.00
+    latency: moderate
+    strengths:
+      - frontier reasoning and adversarial counterargument work
+      - lower cost than gpt-6-astra ($10/$50)
+    weaknesses:
+      - cost (4x the sol tier)
+      - ratings provisional (carried from gpt-6-astra)
+    best_for: [adversarial_counterargument, quality_calibration, judge]
+    avoid_for: [surplus_brainstorm, micro_reflection, tagging, fact_extraction, memory_consolidation]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  kimi-k3.1-pro:
+    display_name: "Kimi K3.1 Pro"
+    provider: moonshot
+    api_id: "moonshotai/kimi-k3.1-pro"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: A
+    context_window: 1048576
+    cost_tier: moderate
+    # OpenRouter pricing for ~moonshotai/kimi-pro-latest (live catalog 2026-12-18;
+    # still less than half Kimi K3's $15.90 output price).
+    cost_per_mtok_in: 1.35
+    cost_per_mtok_out: 6.75
+    latency: moderate
+    strengths:
+      - code auditing and long-context analysis
+      - nearly half the output cost of Kimi K3 on OpenRouter
+    weaknesses:
+      - ratings provisional (carried from kimi-k3)
+    best_for: [code_auditor, contingency_foreground, dream_cycle_synthesis_challenge]
+    avoid_for: [micro_reflection, tagging, surplus_brainstorm]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  glm-5.4:
+    display_name: "GLM 5.4"
+    provider: zenmux
+    api_id: "z-ai/glm-5.4"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1048576
+    cost_tier: moderate
+    cost_per_mtok_in: 1.40
+    cost_per_mtok_out: 4.40
+    latency: moderate
+    strengths:
+      - 1M token context window
+      - same list price as GLM 5.3 on ZenMux and OpenRouter
+    weaknesses:
+      - ratings provisional (carried from glm-5.3)
+    best_for: [cognitive_state, pre_execution_assessment, outcome_classification, desk_primary]
+    avoid_for: [adversarial_counterargument, quality_calibration]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  grok-4.7:
+    display_name: "Grok 4.7"
+    provider: xai
+    api_id: "x-ai/grok-4.7"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: B
+    anti_sycophancy: A
+    context_window: 500000
+    cost_tier: moderate
+    cost_per_mtok_in: 2.00
+    cost_per_mtok_out: 6.00
+    latency: moderate
+    strengths:
+      - blunt, low-sycophancy responses
+      - same price as Grok 4.6
+    weaknesses:
+      - smaller context than 1M tier peers (500k)
+      - wired to no call site
+    best_for: [adversarial_counterargument, contrarian_review]
+    avoid_for: [long_context_extraction]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  qwen4-max:
+    display_name: "Qwen 4 Max"
+    provider: alibaba
+    api_id: "qwen/qwen4-max"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1000000
+    cost_tier: moderate
+    cost_per_mtok_in: 1.425
+    cost_per_mtok_out: 4.275
+    latency: moderate
+    strengths:
+      - 1M token context window
+      - frontier Qwen generation
+    weaknesses:
+      - pricier than qwen3.6-plus (direct qwen-plus provider currently unused)
+      - ratings provisional
+    best_for: [code_work, task_retrospective, outcome_classification]
+    avoid_for: [micro_reflection, surplus_brainstorm]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  nvidia-nim-poolside-laguna-xs:
+    display_name: "Poolside Laguna XS 2.1 (NIM)"
+    provider: nvidia_nim
+    api_id: "poolside/laguna-xs-2.1"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 262144
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - fastest live NIM probe (0.32s, clean JSON, reasoning=False)
+    weaknesses:
+      - Poolside variants churn frequently on free endpoints
+      - not listed on OpenRouter
+    best_for: [triage, extraction, fallback_reasoning, surplus_brainstorm]
+    avoid_for: [calibrated_judging, deep_reflection]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  mistral-5-nano:
+    display_name: "Mistral 5 Nano"
+    provider: mistral
+    api_id: "mistralai/mistral-5-nano"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1048576
+    cost_tier: cheap
+    # Mistral direct API list pricing (litellm 1.100.4). Opt-in paid provider.
+    cost_per_mtok_in: 0.105
+    cost_per_mtok_out: 0.30
+    latency: low
+    strengths:
+      - 1M context window
+      - fast (0.58s live probe; litellm splits thinking into reasoning_content)
+    weaknesses:
+      - thinking runs by default (watch tight max_tokens budgets)
+      - free-tier entitlement unverified for unfunded public-repo accounts
+    best_for: [triage, extraction, tagging, micro_reflection]
+    avoid_for: [deep_reflection, calibrated_judging]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: live_probe_and_litellm_catalog
+
+  mistral-5-nano-openrouter:
+    display_name: "Mistral 5 Nano (OpenRouter)"
+    provider: openrouter
+    api_id: "mistralai/mistral-5-nano"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1048576
+    cost_tier: cheap
+    cost_per_mtok_in: 0.042
+    cost_per_mtok_out: 0.12
+    latency: low
+    strengths:
+      - 1M context window
+      - cheaper than Mistral direct list price ($0.105/$0.30)
+    weaknesses:
+      - ratings provisional
+    best_for: [triage, extraction, tagging, micro_reflection]
+    avoid_for: [deep_reflection, calibrated_judging]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  mistral-5-flash:
+    display_name: "Mistral 5 Flash"
+    provider: mistral
+    api_id: "mistralai/mistral-5-flash"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1048576
+    cost_tier: cheap
+    # Mistral direct API list pricing (litellm 1.100.4). Opt-in paid provider.
+    cost_per_mtok_in: 0.21
+    cost_per_mtok_out: 0.60
+    latency: low
+    strengths:
+      - 1M context window
+      - fast (0.76s live probe)
+    weaknesses:
+      - thinking runs by default (watch tight max_tokens budgets)
+      - free-tier entitlement unverified for unfunded public-repo accounts
+    best_for: [fact_extraction, triage, outcome_classification, fallback_reasoning]
+    avoid_for: [calibrated_judging]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: live_probe_and_litellm_catalog
+
+  qwen-3.7-plus:
+    display_name: "Qwen 3.7 Plus"
+    provider: alibaba
+    api_id: "qwen/qwen3.7-plus"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1000000
+    cost_tier: cheap
+    cost_per_mtok_in: 0.32
+    cost_per_mtok_out: 1.28
+    latency: moderate
+    strengths:
+      - 1M context window
+      - lower output cost than Qwen 3.6 Plus ($0.325/$1.95)
+    weaknesses:
+      - ratings provisional (carried from qwen-3.6-plus)
+    best_for: [task_retrospective, outcome_classification, structured_extraction]
+    avoid_for: [foreground_conversation, creative_writing]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  minimax-m3.1-flash:
+    display_name: "MiniMax M3.1 Flash"
+    provider: minimax
+    api_id: "MiniMax-M3.1-Flash"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: B
+    anti_sycophancy: C
+    context_window: 1048576
+    cost_tier: cheap
+    cost_per_mtok_in: 0.075
+    cost_per_mtok_out: 0.30
+    latency: low
+    strengths:
+      - 4x cheaper than MiniMax M3 ($0.30/$1.20)
+      - 1M context window, native multimodal
+    weaknesses:
+      - wired to no call site
+      - ratings provisional
+    best_for: [long_context_extraction, bulk_summarization]
+    avoid_for: [strategic_reflection, quality_calibration]
+    free_tier:
+      available: false
+    last_reviewed: "2026-12-18"
+    review_source: openrouter_catalog
+
+  nvidia-nim-nemotron-super-vl:
+    display_name: "Nemotron 3.5 Super VL 120B A12B (NIM)"
+    provider: nvidia_nim
+    api_id: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1000000
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - strong 120B MoE (0.91s, 46 tokens, clean JSON at max_tokens=512)
+      - 1M context window
+    weaknesses:
+      - reasoning enabled by default (needs >64 max_tokens)
+      - NVIDIA NIM free catalog churns without notice
+    best_for: [fallback_reasoning, extraction, surplus_brainstorm]
+    avoid_for: [calibrated_judging]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  nvidia-nim-nemotron-lightning:
+    display_name: "Nemotron 3.5 Lightning 30B A3B (NIM)"
+    provider: nvidia_nim
+    api_id: "nvidia/nemotron-3.5-lightning-30b-a3b"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 1000000
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - clean JSON at max_tokens=512 (1.93s live probe)
+      - 1M context window
+    weaknesses:
+      - higher reasoning-token overhead (186 tok on trivial JSON probe)
+      - NVIDIA NIM free catalog churns without notice
+    best_for: [fallback_reasoning, surplus_brainstorm]
+    avoid_for: [calibrated_judging]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  nvidia-nim-inkling-mini:
+    display_name: "Thinking Machines Inkling 2 Mini (NIM)"
+    provider: nvidia_nim
+    api_id: "thinkingmachines/inkling-2-mini"
+    intelligence_tier: B
+    reasoning: B
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 262144
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: low
+    strengths:
+      - sub-second live probe (0.80s, 67 tokens, clean JSON at max_tokens=512)
+    weaknesses:
+      - reasoning enabled by default (needs >64 max_tokens)
+      - NVIDIA NIM free catalog churns without notice
+    best_for: [triage, extraction, fallback_reasoning, surplus_brainstorm]
+    avoid_for: [calibrated_judging, deep_reflection]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe
+
+  nvidia-nim-inkling-small:
+    display_name: "Thinking Machines Inkling 2 Small (NIM)"
+    provider: nvidia_nim
+    api_id: "thinkingmachines/inkling-2-small"
+    intelligence_tier: A
+    reasoning: A
+    instruction_following: A
+    anti_sycophancy: B
+    context_window: 262144
+    cost_tier: free
+    cost_per_mtok_in: 0.0
+    cost_per_mtok_out: 0.0
+    latency: moderate
+    strengths:
+      - stronger Inkling 2 tier (48 tokens, clean JSON at max_tokens=512)
+    weaknesses:
+      - slower on live probe (9.09s)
+      - NVIDIA NIM free catalog churns without notice
+    best_for: [fallback_reasoning, surplus_brainstorm]
+    avoid_for: [calibrated_judging]
+    free_tier:
+      available: true
+      provider: nvidia_nim
+      limits: "NVIDIA trial access; account-dependent limits"
+    last_reviewed: "2026-12-18"
+    review_source: nvidia_nim_live_probe

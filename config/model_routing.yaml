@@ -132,6 +132,24 @@ providers:
     free: true
     rpm_limit: 30
     open_duration_s: 120
+  # Opt-in paid Mistral 5 preview providers (2026-12-18). Free-mode Mistral
+  # accounts share a monthly token pool at 1 RPS, so public free chains stay
+  # on mistral-{small,medium,large}-latest; these stay free: false and unchained
+  # unless an operator with a funded Mistral plan wires them in.
+  mistral-5-nano:
+    type: mistral
+    model: mistral-5-nano
+    profile: mistral-5-nano
+    free: false
+    rpm_limit: 30
+    open_duration_s: 120
+  mistral-5-flash:
+    type: mistral
+    model: mistral-5-flash
+    profile: mistral-5-flash
+    free: false
+    rpm_limit: 30
+    open_duration_s: 120
   groq-free:
     # Migrated 2026-08-06: Groq deprecated llama-3.3-70b-versatile (shutdown
     # 2026-08-16) → openai/gpt-oss-120b, Groq's recommended replacement on the
@@ -156,12 +174,25 @@ providers:
     # above). When spent, the router DESELECTS this provider until the next
     # UTC day instead of burning the rest of the day on 429s. NOTE: the real
     # budget is per ACCOUNT — keep one provider entry per Groq account.
-    rpd_limit: 1000
+    rpd_limit: 100
     tpd_limit: 200000
     open_duration_s: 120
     params:
       extra_body:
         reasoning_effort: low
+  # Second independent Groq free-tier bucket (100 RPD / 8,000 TPM per model,
+  # measured 2026-12-18 via live probe: 0.25s, clean JSON {"ok":true}).
+  # Appended behind groq-free in free chains so exhausting gpt-oss-120b's
+  # 100-RPD budget spills to qwen3.8-27b before leaving Groq.
+  groq-qwen-free:
+    type: groq
+    model: qwen/qwen3.8-27b
+    profile: qwen-3.8-27b
+    free: true
+    rpm_limit: 30
+    rpd_limit: 100
+    tpd_limit: 200000
+    open_duration_s: 120
   # NOTE (2026-08-07): the standalone groq-oss-120b GROUNDWORK alias was removed
   # here — its purpose (a free gpt-oss-120b reasoning hop) is now fulfilled by
   # groq-free itself, which serves openai/gpt-oss-120b after the 2026-08-06 llama
@@ -169,13 +200,13 @@ providers:
   # circuit breakers was a redundant footgun; consolidated to groq-free.
   gemini-free:
     type: google
-    # GA stable (was gemini-3-flash-preview; 3.5-flash replaced that preview to
-    # escape preview deprecation churn, and 3.8-flash is the current GA).
-    # Bumped 3.5 -> 3.8: live calls through the router's own delegate returned
-    # text (2026-09-27). That proves the model is CALLABLE on a free-tier key; it
-    # does not prove its free-tier limits, so re-check if quota behaviour changes.
-    model: gemini-3.8-flash
-    profile: gemini-3.8-flash
+    # Bumped gemini-3.8-flash -> gemini-4-helium (2026-12-18): live probe returned
+    # 200 in 2.28s (modelVersion=gemini-helium, finishReason=STOP, thoughts=None)
+    # with thinkingBudget=0 holding. gemini-4-helium is $1.50/$7.50 list (same as
+    # 3.8-flash's post-2027-01-01 rate). Free-tier daily quota for 4-helium is
+    # unmeasured on unfunded keys; the provider's own 429 remains the signal.
+    model: gemini-4-helium
+    profile: gemini-4-helium
     free: true
     rpm_limit: 15
     # NO rpd_limit, deliberately. MEASURED 2026-10-07: the free tier allows 20
@@ -236,7 +267,7 @@ providers:
     # Same key, quota rule and thinking suppression as gemini-free below it in
     # every chain; see that block for the measured facts. Only the model differs.
     model: gemini-flash-latest
-    profile: gemini-3.8-flash
+    profile: gemini-4-helium
     free: true
     rpm_limit: 15
     open_duration_s: 120
@@ -271,7 +302,7 @@ providers:
       extra_body:
         models:
           - google/gemma-4-26b-a4b-it:free
-          - nvidia/nemotron-3-super-120b-a12b:free
+          - ~recursive/flint-latest:free
   # OpenRouter's '~<vendor>/<family>-latest' ids always redirect to the newest
   # model in that family (owner ruling 2026-10-18: always the latest model). The
   # profile names the model the alias served when the route was last reviewed;
@@ -335,6 +366,58 @@ providers:
     free: true
     rpm_limit: 20  # Retained conservative local cap; current account quota not measured
     open_duration_s: 120
+  # Live-probed 2026-12-18 on NVIDIA NIM: returned clean JSON in ~0.3-2s.
+  # Wired only as late free fallbacks behind existing non-NIM providers
+  # (NIM's free catalog churns silently).
+  nvidia-nim-qwen4:
+    type: nvidia_nim
+    model: qwen/qwen4-35b-a3b
+    profile: nvidia-nim-qwen4-35b-a3b
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-nemotron-ultra:
+    type: nvidia_nim
+    model: nvidia/nemotron-3-ultra-550b-a55b
+    profile: nvidia-nim-nemotron-ultra
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-poolside-laguna-xs:
+    type: nvidia_nim
+    model: poolside/laguna-xs-2.1
+    profile: nvidia-nim-poolside-laguna-xs
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-nemotron-super-vl:
+    type: nvidia_nim
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    profile: nvidia-nim-nemotron-super-vl
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-nemotron-lightning:
+    type: nvidia_nim
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    profile: nvidia-nim-nemotron-lightning
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-inkling-mini:
+    type: nvidia_nim
+    model: thinkingmachines/inkling-2-mini
+    profile: nvidia-nim-inkling-mini
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
+  nvidia-nim-inkling-small:
+    type: nvidia_nim
+    model: thinkingmachines/inkling-2-small
+    profile: nvidia-nim-inkling-small
+    free: true
+    rpm_limit: 20
+    open_duration_s: 120
   # cerebras DISABLED — all models removed from Cerebras as of 2026-05.
   # Only reasoning-only models remain (gpt-oss-120b, zai-glm-4.7) which
   # return 'reasoning' field instead of 'content', incompatible with LiteLLM.
@@ -395,7 +478,7 @@ providers:
   openrouter-gpt-max:
     type: openrouter
     model: ~openai/gpt-astra-latest
-    profile: gpt-6-astra
+    profile: gpt-6.3-astra
     free: false
     rpm_limit: 20
     open_duration_s: 120
@@ -435,40 +518,42 @@ providers:
     open_duration_s: 120
   openai-gpt:
     type: openai
-    model: gpt-5.6-sol
-    profile: gpt-5.6-sol
+    model: gpt-6.2-sol
+    profile: gpt-6.2-sol
     free: false
     open_duration_s: 120
   xai-grok:
     type: xai
-    model: grok-4.6
-    profile: grok-4.6
+    model: grok-4.7
+    profile: grok-4.7
     free: false
     open_duration_s: 120
   qwen-plus:
     type: qwen
-    model: qwen3.6-plus
-    profile: qwen-3.6-plus
+    model: qwen4-max
+    profile: qwen4-max
     free: false
     open_duration_s: 120
   glm:
     type: zenmux
-    model: z-ai/glm-5.3
-    profile: glm-5.3
+    model: z-ai/glm-5.4
+    profile: glm-5.4
     base_url: https://zenmux.ai/api/v1
     free: false
     open_duration_s: 120
   minimax:
     type: minimax
-    model: MiniMax-M3
-    profile: minimax-m3
+    model: MiniMax-M3.1-Flash
+    profile: minimax-m3.1-flash
     base_url: https://api.minimaxi.com/v1
     free: false
     open_duration_s: 120
+  # Alias name kept stable for chain references; repointed 2026-12-18 from
+  # legacy mistral-nemo ($0.029/$0.030) to mistral-5-nano ($0.042/$0.12, 1M ctx).
   openrouter-nemo:
     type: openrouter
-    model: mistralai/mistral-nemo
-    profile: mistral-nemo
+    model: mistralai/mistral-5-nano
+    profile: mistral-5-nano-openrouter
     free: false
     rpm_limit: 20
     open_duration_s: 120
@@ -476,20 +561,22 @@ providers:
   openrouter-gpt:
     type: openrouter
     model: ~openai/gpt-sol-latest
-    profile: gpt-5.6-sol
+    profile: gpt-6.2-sol
     free: false
     open_duration_s: 120
   kimi:
     type: openrouter
-    model: ~moonshotai/kimi-latest
-    profile: kimi-k3
+    model: ~moonshotai/kimi-pro-latest
+    profile: kimi-k3.1-pro
     free: false
     rpm_limit: 20
     open_duration_s: 120
+  # Alias name kept stable for chain references; repointed 2026-12-18 from
+  # qwen3.6-plus ($0.325/$1.95) to qwen3.7-plus ($0.32/$1.28, 1M ctx).
   openrouter-qwen36plus:
     type: openrouter
-    model: qwen/qwen3.6-plus
-    profile: qwen-3.6-plus
+    model: qwen/qwen3.7-plus
+    profile: qwen-3.7-plus
     free: false
     rpm_limit: 20
     open_duration_s: 120
@@ -509,19 +596,32 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     # Additional free providers so an essential reflection (3_micro_reflection
     # is in degradation._L3_KEEP) survives a broad free-tier outage without
     # paid fallback. Healthy OpenRouter-free models first. (A free NIM rung
     # ended this chain until 2026-10-07; NVIDIA stopped answering it.)
     - openrouter-gemma4
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   4_light_reflection:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     default_paid: false
     never_pays: true
   5_deep_reflection:
@@ -546,6 +646,7 @@ call_sites:
   9_fact_extraction:
     chain:
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
@@ -562,6 +663,7 @@ call_sites:
     chain:
     - mistral-small-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - openrouter-free
     retry_profile: background
@@ -571,13 +673,20 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - groq-free
+    - groq-qwen-free
     - openrouter-free
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
   13_morning_report:
     chain:
     - mistral-large-free
     - mistral-medium-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - openrouter-free
   14_weekly_self_assessment:
@@ -622,6 +731,7 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - openrouter-free
     retry_profile: session_observer
@@ -631,6 +741,7 @@ call_sites:
     chain:
     - mistral-small-free
     - groq-free
+    - groq-qwen-free
     - openrouter-free
   # Dream cycle: cluster-merge synthesis for episodic memory consolidation.
   # Leads with paid V4.1 Flash (DeepSeek direct, then OpenRouter) since the
@@ -641,6 +752,7 @@ call_sites:
     - deepseek-flash
     - openrouter-deepseek-flash
     - groq-free
+    - groq-qwen-free
     default_paid: true
     retry_profile: background
   # Adversarial challenge of synthesis output. Must stay model-independent from
@@ -682,6 +794,7 @@ call_sites:
   dream_cycle_entity_check:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-small-free
     - openrouter-free
     # More free, NON-DeepSeek providers so the entity check stays independent
@@ -690,6 +803,11 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # MW-2 relationship classifier — coarse relationship judgment
   # (duplicate/contradicts/succeeded_by/distinct) between candidate memory pairs.
@@ -699,12 +817,19 @@ call_sites:
   dream_cycle_relationship_classify:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-small-free
     - openrouter-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of entity "duplicate" verdicts. Flipped pairing:
   # DeepSeek challenges the entity_check's judgments (which lead with groq-free).
@@ -719,12 +844,18 @@ call_sites:
   entity_adjudication:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-small-free
     - openrouter-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-small
+    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of an entity-node "merge" verdict. Flipped pairing
   # (DeepSeek challenges the groq-free-led adjudication) so a single model's
@@ -743,6 +874,7 @@ call_sites:
     chain:
     - deepseek-flash
     - groq-free
+    - groq-qwen-free
     - openrouter-deepseek-flash
     default_paid: true
     retry_profile: background
@@ -760,12 +892,14 @@ call_sites:
     - openrouter-deepseek-flash
     - glm
     - groq-free
+    - groq-qwen-free
     - gemini-free
     default_paid: true
     description: "Observation pipeline — batch classification and sweep (currently disabled)"
   29_retrospective_triage:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-nemo
@@ -794,6 +928,7 @@ call_sites:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     description: LLM-driven skill improvement proposals
@@ -801,6 +936,7 @@ call_sites:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     description: Synthesize research results into concise summaries
@@ -810,6 +946,7 @@ call_sites:
     - openrouter-deepseek-flash
     - openrouter-mimo
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     default_paid: true
@@ -846,6 +983,7 @@ call_sites:
   40_ego_focus_selection:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-small-free
     - gemini-free
     description: "Unified cognitive loop focus selector — picks ego attention direction from pending signals"
@@ -891,9 +1029,16 @@ call_sites:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-free
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "Intelligence intake — score uncurated recon findings for relevance and quality"
@@ -919,6 +1064,7 @@ call_sites:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-free
@@ -927,6 +1073,7 @@ call_sites:
     chain:
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     description: "Outreach pre-send cross-vendor review (free chain). Renamed from 23_fresh_eyes_review 2026-05-10 (disambiguates from executor Gate 2 at 17_executor_review)."
@@ -944,6 +1091,7 @@ call_sites:
   37_infrastructure_monitor:
     chain:
     - groq-free
+    - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-nemo
@@ -954,6 +1102,7 @@ call_sites:
     chain:
     - deepseek-flash
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
@@ -968,6 +1117,7 @@ call_sites:
     - mistral-medium-free
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - openrouter-free
     retry_profile: background
     description: "Resume review Pass 1 — native LLM structural analysis"
@@ -977,6 +1127,7 @@ call_sites:
     - mistral-medium-free
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - openrouter-free
     retry_profile: background
     description: "Resume review Pass 2 — knowledge-augmented critique"
@@ -993,7 +1144,14 @@ call_sites:
     - mistral-small-free
     - gemini-free
     - groq-free
+    - groq-qwen-free
     - openrouter-free
+    - nvidia-nim-nemotron-ultra
+    - nvidia-nim-nemotron-super-vl
+    - nvidia-nim-qwen4
+    - nvidia-nim-inkling-mini
+    - nvidia-nim-nemotron-lightning
+    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "CC contingency \u2014 Micro reflection via free API when CC unavailable\
@@ -1019,6 +1177,7 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     default_paid: true
     description: Analyze CC version changes for impact on Genesis
@@ -1027,6 +1186,7 @@ call_sites:
     - gemini-free
     - mistral-small-free
     - groq-free
+    - groq-qwen-free
     never_pays: true
     description: "Outreach email triage \u2014 Gemini-primary light filter for weekly\
       \ email batch. Renamed from email_triage 2026-05-10 (disambiguates triage\
@@ -1036,6 +1196,7 @@ call_sites:
     chain:
     - openrouter-haiku
     - groq-free
+    - groq-qwen-free
     - gemini-free
     default_paid: true
     description: "Contribution pipeline \u2014 evaluates whether a code change is\
@@ -1045,6 +1206,7 @@ call_sites:
     - openrouter-haiku
     - mistral-small-free
     - groq-free
+    - groq-qwen-free
     - gemini-free
     default_paid: true
     retry_profile: user_facing
@@ -1070,6 +1232,7 @@ call_sites:
   voice_conversation:
     chain:
     - groq-free
+    - groq-qwen-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
@@ -1097,6 +1260,7 @@ call_sites:
   desk_fast:
     chain:
     - groq-free
+    - groq-qwen-free
     - openrouter-deepseek-flash
     - gemini-free
     default_paid: true
