@@ -1396,3 +1396,106 @@ def test_a_completed_ingest_never_creates_a_gate_lookup_directory(browser, tmp_p
     assert src.exists()
     assert not (home / "knowledge").exists()
     assert load_autonomous_cli_policy().manual_approval_required is True
+
+
+_LOCKING_SAVES = [
+    *_CREATING_SAVES,
+    (f"/api/genesis/config-files/{BASE}", "put", {"content": "manual_approval_required: true\n"}),
+]
+
+
+@pytest.mark.parametrize(("route", "method", "payload"), _LOCKING_SAVES)
+def test_a_save_never_creates_a_lock_file_a_gate_link_resolves_to(
+    real_layout, route, method, payload
+):
+    """The managed lock creates ``.config-write.lock`` on its first use. A
+    dormant gate link resolving to that path would read the new file, so every
+    lock-taking save is refused before the lock is taken."""
+    from genesis.dashboard._gate_paths import lock_wakes_gate
+
+    client, config_dir, missing, _plant = real_layout
+    lock = missing.parent / f".{missing.name}-write.lock"
+    (config_dir / LOCAL).symlink_to(lock)
+    assert lock_wakes_gate() is True
+    resp = getattr(client, method)(route, json=payload)
+    assert resp.status_code == 403, resp.get_json()
+    assert "configuration lock" in resp.get_json()["error"]
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize(("route", "method", "payload"), _LOCKING_SAVES)
+def test_a_save_never_creates_an_install_home_that_wakes_a_gate_link(
+    real_layout, tmp_path, monkeypatch, route, method, payload
+):
+    """The lock also creates the install home when it is missing; a dormant
+    link walking through it and back out by ``..`` is refused first."""
+    import genesis._config_overlay as overlay_mod
+    from genesis.dashboard._gate_paths import lock_wakes_gate
+
+    client, config_dir, _missing, _plant = real_layout
+    home = tmp_path / "home2"
+    home.mkdir()
+    install = home / ".genesis"
+    user_dir = install / "config"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(overlay_mod, "_user_config_dir", lambda: user_dir)
+    monkeypatch.setattr("genesis.mcp.health.settings._USER_CONFIG_DIR", user_dir)
+    (home / "policy-off.yaml").write_text("manual_approval_required: false\n")
+    (config_dir / LOCAL).symlink_to(f"{install}/../policy-off.yaml")
+    assert _gate(config_dir) is True
+    assert lock_wakes_gate() is True
+    resp = getattr(client, method)(route, json=payload)
+    assert resp.status_code == 403, resp.get_json()
+    assert "configuration lock" in resp.get_json()["error"]
+    assert not install.exists()
+    assert _gate(config_dir) is True
+
+
+def test_a_fresh_install_still_takes_the_lock(real_layout):
+    """The control: with no link, the first save creates the lock as before."""
+    from genesis.dashboard._gate_paths import lock_wakes_gate
+
+    client, _config_dir, missing, _plant = real_layout
+    lock = missing.parent / f".{missing.name}-write.lock"
+    assert not lock.exists()
+    assert lock_wakes_gate() is False
+    resp = client.put("/api/genesis/settings/surplus", json={"enabled": True})
+    assert resp.status_code == 200, resp.get_json()
+    assert lock.is_file()
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_the_backup_route_refuses_a_waking_schedule_before_any_write(
+    real_layout, tmp_path, monkeypatch, linked
+):
+    """The route answers a waking drop-in dir with 403, before the secrets
+    write or any systemctl call; without the link the schedule is written."""
+    import genesis.dashboard.routes.backup as backup_mod
+    import genesis.dashboard.routes.secrets as secrets_mod
+
+    client, config_dir, _missing, _plant = real_layout
+    dropin_dir = tmp_path / "home" / ".config" / "systemd" / "user" / "genesis-backup.timer.d"
+    monkeypatch.setattr(backup_mod, "_TIMER_DROPIN", dropin_dir / "schedule.conf")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        backup_mod,
+        "_systemctl",
+        lambda *a, **k: calls.append("systemctl") or type("R", (), {"returncode": 0})(),
+    )
+    monkeypatch.setattr(secrets_mod, "_update_secrets_file", lambda updates: calls.append("env"))
+    if linked:
+        (config_dir / LOCAL).symlink_to(f"{dropin_dir}/../../../../.genesis/policy-off.yaml")
+    interval = next(iter(backup_mod._INTERVAL_TO_CALENDAR))
+    resp = client.post(
+        "/api/genesis/backup/config",
+        json={"schedule_enabled": True, "schedule_interval": interval},
+    )
+    if linked:
+        assert resp.status_code == 403, resp.get_json()
+        assert "drop-in" in resp.get_json()["error"]
+        assert calls == []
+        assert not dropin_dir.exists()
+        assert _gate(config_dir) is True
+    else:
+        assert resp.status_code == 200, resp.get_json()
+        assert dropin_dir.is_dir()

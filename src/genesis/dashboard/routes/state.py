@@ -371,11 +371,19 @@ async def settings_timezone():
     import tempfile
 
     from genesis._config_overlay import ConfigWriteLockError, config_write_lock
-    from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
+    from genesis.dashboard._gate_paths import (
+        LOCK_WAKES_GATE_ERROR,
+        created_by_mkdir,
+        lock_wakes_gate,
+        on_gate_chain,
+        wakes_gate,
+    )
 
     cfg_path = Path.home() / ".genesis" / "config" / "genesis.yaml"
     malformed_backup: str | None = None
     clock_change = True
+    if lock_wakes_gate():
+        return jsonify({"error": LOCK_WAKES_GATE_ERROR}), 403
     try:
         async with config_write_lock():
             # The same lock as the settings writers, so this read-modify-write

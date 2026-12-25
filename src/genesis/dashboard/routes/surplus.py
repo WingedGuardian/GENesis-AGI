@@ -240,6 +240,11 @@ async def update_surplus_config():
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 422
 
+    from genesis.dashboard._gate_paths import LOCK_WAKES_GATE_ERROR, lock_wakes_gate
+    from genesis.mcp.health import settings as mcp_settings
+
+    if lock_wakes_gate(mcp_settings._USER_CONFIG_DIR):
+        return jsonify({"error": LOCK_WAKES_GATE_ERROR}), 403
     try:
         async with _settings_write_lock():
             # Merge into local overlay — NEVER write to the base config

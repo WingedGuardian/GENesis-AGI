@@ -155,6 +155,38 @@ def wakes_gate(created: Path) -> bool:
     return False
 
 
+LOCK_WAKES_GATE_ERROR = (
+    "the configuration lock this save would create is on the path the approval gate "
+    "loads its policy through; fix that link first"
+)
+
+
+def lock_wakes_gate(user_dir: Path | None = None) -> bool:
+    """Taking the managed config lock (``config_write_lock``) for the first time
+    would change what the gate loads.
+
+    The lock creates its directory (the install home) and the lock file beside
+    the user config dir before any route's own check runs, so a route judges
+    them here, before acquiring it: a created directory by ``wakes_gate``, and
+    a missing lock file by ``on_gate_chain`` (a dormant gate link that resolves
+    to the lock path reads an empty file once it exists). Once both exist the
+    lock creates nothing and this is False. *user_dir* is the directory the
+    caller passes to the lock (None: the lock's own default). Unresolvable: True."""
+    from genesis._config_overlay import _user_config_dir
+
+    directory = _user_config_dir() if user_dir is None else user_dir
+    lock_path = directory.parent / f".{directory.name}-write.lock"
+    if any(wakes_gate(d) for d in created_by_mkdir(lock_path.parent)):
+        return True
+    if os.path.lexists(lock_path):
+        return False
+    try:
+        named = lock_path.parent.resolve() / lock_path.name
+    except (OSError, RuntimeError):
+        return True
+    return on_gate_chain(named)
+
+
 def on_gate_chain(entry: Path) -> bool:
     """Replacing or removing *entry* (the entry itself, a link as a link)
     would change what the gate loads: it, or the file it resolves to, is one

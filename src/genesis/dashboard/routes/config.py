@@ -22,7 +22,13 @@ from genesis._config_overlay import ConfigWriteLockError, config_write_lock
 from genesis.autonomy.cli_policy import evaluate_autonomous_cli_policy, policy_defaults
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard._blueprint import blueprint
-from genesis.dashboard._gate_paths import _gate_files, _resolve_or_none, on_gate_chain
+from genesis.dashboard._gate_paths import (
+    LOCK_WAKES_GATE_ERROR,
+    _gate_files,
+    _resolve_or_none,
+    lock_wakes_gate,
+    on_gate_chain,
+)
 from genesis.dashboard.routes.settings import (
     _notify_gate_disabled,
     _notify_gate_disabled_latent,
@@ -309,6 +315,10 @@ def _save_config_file(name: str, content: str, data: dict):
     if not gated:
         return _save_text(name, resolved, content)
 
+    # Taking the lock for the first time creates it; judged before, like any
+    # created entry.
+    if lock_wakes_gate():
+        return jsonify({"error": LOCK_WAKES_GATE_ERROR}), 403
     # Wait for managed writers on the Flask worker. Only post-commit alert
     # actions run on the shared runtime loop.
     try:

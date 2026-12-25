@@ -8,7 +8,13 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
-from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
+from genesis.dashboard._gate_paths import (
+    LOCK_WAKES_GATE_ERROR,
+    created_by_mkdir,
+    lock_wakes_gate,
+    on_gate_chain,
+    wakes_gate,
+)
 from genesis.dashboard.auth import get_dashboard_password, has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
@@ -253,6 +259,10 @@ async def settings_update(domain_name: str):
     if not changes or not isinstance(changes, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
+    from genesis.mcp.health import settings as mcp_settings
+
+    if lock_wakes_gate(mcp_settings._USER_CONFIG_DIR):
+        return jsonify({"error": LOCK_WAKES_GATE_ERROR}), 403
     try:
         async with _settings_write_lock():
             # Out-of-band confirmation flag — never merged into the config itself.
