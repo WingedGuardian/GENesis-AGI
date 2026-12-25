@@ -169,7 +169,7 @@ def test_no_delta_path_never_records_success_over_an_unresolved_failure() -> Non
     last_update_failure.json was never written that row is the only signal it has.
     """
     text = update_text()
-    start = text.index('elif [ -n "$_nd_base_degraded" ]; then')
+    start = text.index('elif [ -n "$_nd_base_degraded" ]')
     branch = text[start : text.index("Nothing to do.", start)]
     assert '_nd_last_status="$(_latest_update_status)"' in branch
     guard = branch[branch.index('case "$_nd_last_status" in') : branch.index("esac")]
@@ -184,7 +184,7 @@ def test_no_delta_path_never_records_success_over_an_unresolved_failure() -> Non
     assert re.findall(r"(\w+)=\"\$\(_latest_update_status\)\"", text) == ["_nd_last_status"]
     assert text.count('case "$(_latest_update_status)" in') == 1
     assert 'case "$(_latest_update_status)" in' in _block(text, "restart-owed")
-    assert text.count("SELECT status FROM update_history ORDER BY datetime(started_at) DESC") == 1
+    assert text.count("ORDER BY datetime(started_at) DESC, rowid DESC LIMIT 1") == 1
 
 
 def test_noop_history_does_not_duplicate_pre_update_degraded() -> None:

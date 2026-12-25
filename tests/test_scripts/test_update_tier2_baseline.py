@@ -200,6 +200,8 @@ def test_no_interpreter_for_the_reader_is_pending(genesis_root, tmp_path):
 
 
 @pytest.mark.parametrize("path", [
+    "scripts/setup_antigravity.py", "scripts/antigravity_json.py", "config/mcp_tool_classification.toml",
+    "src/genesis/mcp/tool_policy.py", ".agents/mcp_config.json",
     "scripts/lib/cc_version.sh", "scripts/cc_settings_align.sh",
     "scripts/setup_claude_config.py", "config/cc-global-settings.yaml", ".claude/settings.json",
 ])

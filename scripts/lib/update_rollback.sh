@@ -714,7 +714,9 @@ _latest_update_status() {
         echo "unreadable"
         return 0
     fi
-    GH_DB_PATH="$db_path" "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
+    GH_AGY_RESULT="${ANTIGRAVITY_RESULT:-}" GH_PINS_CHECKED="${HARNESS_PINS_ALIGNED:-0}" \
+        GH_DB_PATH="$db_path" GH_HARNESS_COMMIT="${1:-}" GH_PIN_ERROR="${HARNESS_PINS_DEGRADED:-}" \
+        "$py" - <<'PYEOF' 2>/dev/null || echo "unreadable"
 import os
 import sqlite3
 import sys
@@ -726,14 +728,42 @@ try:
         # started_at is `date -Iseconds` (LOCAL time plus offset): order by the
         # instant, not the text, or a DST fall-back puts a later run behind an
         # earlier one.
+        commit = os.environ["GH_HARNESS_COMMIT"]
+        columns = "status, new_commit, degraded_subsystems" if commit else "status"
         row = con.execute(
-            "SELECT status FROM update_history ORDER BY datetime(started_at) DESC LIMIT 1"
+            f"SELECT {columns} FROM update_history "
+            "ORDER BY datetime(started_at) DESC, rowid DESC LIMIT 1"
         ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc).lower():
             raise
         row = None
-    print((row[0] or "") if row else "")
+    if not commit:
+        print((row[0] or "") if row else "")
+    elif row and row[0] == "success" and row[1] == commit:
+        degraded = (row[2] or "").split(",")
+        aligned = set()
+        if os.environ["GH_PINS_CHECKED"] == "1":
+            aligned.add("harness_pins")
+        if os.environ["GH_AGY_RESULT"] == "aligned":
+            aligned.add("antigravity_setup")
+        # Failed checks already contribute their current marker in update.sh.
+        # Skipped checks must carry any previous marker into a replacement row.
+        rechecked = {
+            "", *aligned, "genesis-server-not-restarted",
+            "container_cc_sync", "cc_env_missing", "guardian_config_unreadable",
+            "guardian_host_unreachable", "guardian_host_node", "guardian_host_cc",
+        }
+        if os.environ["GH_PIN_ERROR"]:
+            rechecked.add("harness_pins")
+        if os.environ["GH_AGY_RESULT"] == "failed":
+            rechecked.add("antigravity_setup")
+        remaining = [
+            name for name in degraded
+            if name not in rechecked and not name.startswith(("backup:", "cc_updater_suppression_"))
+        ]
+        prefix = "recovered," if aligned.intersection(degraded) else "carry,"
+        print(prefix + ",".join(remaining))
 except Exception:
     sys.exit(1)
 PYEOF

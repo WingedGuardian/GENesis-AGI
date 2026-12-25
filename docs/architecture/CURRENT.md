@@ -5684,7 +5684,11 @@ The marker is inert until the Codex project config forwards it to the Genesis
 MCP launcher; it exists so an unmarked Codex run can mean the owner's own
 client, as an unmarked Claude Code session does.
 
-For Antigravity workspace startup, `scripts/antigravity_workspace.py` runs
+For Antigravity, `.agents/mcp_config.json` discovers the current Git root
+and launches a dedicated stdio process per server. The installer, standalone
+bootstrap and healthy update invoke `scripts/setup_antigravity.py` to
+reconcile native read permissions. Uninstall removes exact grants.
+The workspace entry `scripts/antigravity_workspace.py` runs
 the primary checkout's launch check. Only a qualified dedicated parent
 without dispatch markers can receive owner reads. For dedicated
 Antigravity stdio, `scripts/codex_owner_mcp.py` selects the

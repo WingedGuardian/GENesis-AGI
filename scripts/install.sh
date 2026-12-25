@@ -1201,6 +1201,12 @@ else
     echo "    - MCP template not found (skipping)"
 fi
 
+# BEGIN antigravity-install
+"$VENV_PYTHON" -I -S "$REPO_DIR/scripts/setup_antigravity.py" --if-installed \
+    || [ "$?" = 3 ] \
+    || setup_warn "Antigravity read permissions incomplete. A healthy full update will retry."
+# END antigravity-install
+
 # Register code intelligence tools as MCP servers
 if command -v claude &>/dev/null; then
     # Shared with bootstrap.sh: registers AND drift-heals user-scope entries

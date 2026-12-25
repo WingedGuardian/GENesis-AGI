@@ -541,6 +541,7 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
     echo "      - Vector DB: ~/.qdrant/ + qdrant binary"
     echo "      - Cron entries: backup.sh, inbox_sync.sh (if any)"
     echo "      - CC config: .claude/settings.json, .claude/settings.local.json, .mcp.json, .claude/hooks/"
+    echo "      - Antigravity user settings: exact tool allows for the four Genesis servers, if present"
     echo "      - bashrc: DISABLE_INSTALLATION_CHECKS line"
     echo ""
 fi
@@ -682,6 +683,12 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
 
         # Remove Genesis directories
         GENESIS_ROOT="$HOME/genesis"
+        # BEGIN antigravity-remove
+        if [ -f "$HOME/.gemini/antigravity-cli/settings.json" ] \
+            && ! "$GENESIS_ROOT/.venv/bin/python" -I -S "$GENESIS_ROOT/scripts/setup_antigravity.py" --remove; then
+            echo "WARNING: Check Antigravity permissions manually. Exact Genesis grants may remain." >&2
+        fi
+        # END antigravity-remove
         # Keep canonical coordination inodes: a stalled entrypoint can reopen
         # these names after it has already checked that the repository exists.
         if [ "$DRY_RUN" = true ]; then

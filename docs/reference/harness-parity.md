@@ -8,7 +8,7 @@ the working directory can affect which tools and instructions a session gets.
 | --- | --- | --- | --- |
 | Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
-| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Restricted stdio support available for qualification. Project activation and write approvals remain pending. |
+| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Four workspace servers with preapproved reads for qualified owners. Ambiguous and dispatched launches get 13 tools. Protected calls are blocked. |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
 
@@ -25,17 +25,16 @@ and Codex's explicit approval entries together when changing that policy. The
 [owner launcher tests](../../tests/test_scripts/test_codex_owner_mcp.py) check
 both directions and preserve the prompt default on all four Genesis servers.
 
-The file also records which tools Antigravity will load eagerly when its MCP
-wiring lands. Eager loading controls when tool schemas are available. Writes
-such as storing a memory or changing a session ledger still require their
-normal approvals.
+The file also records the five tools Antigravity loads eagerly. This controls
+schema availability. Even eager tools such as memory storage and ledger
+updates stay blocked when they need approval.
 
-### Antigravity stdio qualification
+### Antigravity workspace startup
 
-The project does not start these servers automatically or edit Antigravity
-settings. The [launcher](../../scripts/codex_owner_mcp.py) accepts
-`--antigravity --server <name>` for a dedicated embedded CLI session. Both
-roles use the primary checkout. An older server rejects this invocation.
+The [workspace manifest](../../.agents/mcp_config.json) starts four
+dedicated stdio entries in a trusted checkout. They discover the repository
+from the working directory. Both roles use the primary checkout. If it lacks
+the workspace entry, finish the full update and reopen the CLI.
 The shared launcher ignores inherited Git location overrides. A linked
 worktree whose common Git directory has a nonstandard name must launch
 from the primary checkout instead.
@@ -70,12 +69,23 @@ update retrieval metrics or audit records. This step registers no sessions.
 
 ### Antigravity read permissions
 
+On Linux x86-64, install, standalone bootstrap and healthy full updates
+reconcile permissions when `agy` is present or
+`GENESIS_INSTALL_ANTIGRAVITY=1` is set. This includes the managed launcher.
+An older updater defers setup on the first upgrade. Run `scripts/update.sh`
+again after it succeeds. A healthy same-commit run retries setup and clears
+an `antigravity_setup` degradation on recovery. Stopped services, failed
+health checks and code-only deployment do not publish new grants.
+Genesis uninstall attempts cleanup even if the CLI has already been removed.
+
 Run `python3 -I -S scripts/setup_antigravity.py --dry-run` with Python 3.11+
 to preview drift against the primary checkout. Omit `--dry-run` to apply.
 Use `--check` for a read-only
 comparison or `--remove` to withdraw exact Genesis grants. Exit 1 indicates
 drift in check mode or a global configuration conflict. Exit 2 indicates
-setup could not finish. Close the CLI while applying changes. The installer
+setup could not finish. The automatic `--if-installed` mode returns 3 when
+it skips an unsupported or absent CLI. A skip does not clear an earlier
+setup warning on a same-commit retry. Close the CLI while applying changes. The installer
 locks against other setup runs and rechecks inputs before replacement.
 An editor that ignores the lock can still race the last check.
 

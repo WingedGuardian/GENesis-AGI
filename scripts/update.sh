@@ -2027,6 +2027,20 @@ _success_degraded_subsystems() {
     fi
     printf '%s\n' "$degraded"
 }
+
+_reconcile_antigravity() {
+    local setup="${GENESIS_ROOT:-}/scripts/setup_antigravity.py" interpreter
+    ANTIGRAVITY_RESULT=""
+    [ -f "$setup" ] || return 0
+    if interpreter="$(_metadata_python 11)" && "$interpreter" -I -S "$setup" --if-installed; then
+        ANTIGRAVITY_RESULT=aligned
+    elif [ "$?" = 3 ]; then
+        return 0
+    else
+        ANTIGRAVITY_RESULT=failed
+        echo "  WARNING: Antigravity read permissions incomplete. A healthy update will retry."
+    fi
+}
 # END success-degraded-subsystems
 
 
@@ -2610,7 +2624,9 @@ _tier2_pending_since_baseline() {
     local _baseline="" _rc=0 _activated=""
     local -a _tier2=(scripts/systemd scripts/bootstrap.sh scripts/update.sh
         scripts/lib/cc_version.sh scripts/cc_settings_align.sh scripts/setup_claude_config.py
-        config/cc-global-settings.yaml .claude/settings.json scripts/hooks pyproject.toml)
+        config/cc-global-settings.yaml .claude/settings.json scripts/hooks pyproject.toml
+        scripts/setup_antigravity.py scripts/antigravity_json.py config/mcp_tool_classification.toml
+        src/genesis/mcp/tool_policy.py .agents/mcp_config.json)
     if [ "${ON_LIVE:-0}" = 1 ] \
         && _activated="$(git -C "$GENESIS_ROOT" rev-parse -q --verify 'refs/genesis/live-activated^{commit}' 2>/dev/null)" \
         && [ -n "$_activated" ] \
@@ -2734,24 +2750,53 @@ elif _nothing_new; then
     # verifies health and rolls back on failure, so entry-state membership is
     # enough there.)
     _nd_server_not_restarted=true
+    ANTIGRAVITY_RESULT=""
     if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]] && _server_health_ok; then
         _nd_server_not_restarted=false
+        _reconcile_antigravity
         # Back and answering: the restart this run owed (restart-owed) is paid.
         rm -f "$SERVER_RESTART_OWED"
     fi
     _nd_base_degraded="${HOST_CC_DEGRADED:-$PRE_UPDATE_DEGRADED}"
     _nd_degraded="$(_success_degraded_subsystems \
         "${HOST_CC_DEGRADED:-}" "$_nd_server_not_restarted")"
-    if [ -f "$HOME/.genesis/last_update_failure.json" ] \
+    if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
+        _nd_base_degraded="${_nd_base_degraded:+$_nd_base_degraded,}$HARNESS_PINS_DEGRADED"
+        _nd_degraded="${_nd_degraded:+$_nd_degraded,}$HARNESS_PINS_DEGRADED"
+    fi
+    if [ "${ANTIGRAVITY_RESULT:-}" = failed ]; then
+        _nd_base_degraded="${_nd_base_degraded:+$_nd_base_degraded,}antigravity_setup"
+        _nd_degraded="${_nd_degraded:+$_nd_degraded,}antigravity_setup"
+    fi
+    _nd_harness_history=""
+    _nd_harness_recovered=0
+    # A row written for an unrelated problem must retain unchecked findings.
+    # Only a verified retry can justify writing a row solely for recovery.
+    if [ -n "${NEW_COMMIT:-}" ] && { [ -n "$_nd_base_degraded" ] \
+        || [ -f "$HOME/.genesis/last_update_failure.json" ] \
+        || [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ] || [ -n "$ANTIGRAVITY_RESULT" ]; }; then
+        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT")"
+        if [[ "$_nd_harness_history" == recovered,* && "$_nd_server_not_restarted" = false ]]; then
+            _nd_harness_recovered=1
+        fi
+    fi
+    if [[ "$_nd_harness_history" == carry,* || "$_nd_harness_history" == recovered,* ]]; then
+        IFS=, read -r -a _nd_retained <<< "${_nd_harness_history#*,}"
+        for _nd_marker in "${_nd_retained[@]}"; do
+            if [[ ",$_nd_degraded,${PRE_UPDATE_DEGRADED:-}," != *",$_nd_marker,"* ]]; then
+                _nd_degraded="${_nd_degraded:+$_nd_degraded,}$_nd_marker"
+            fi
+        done
+    fi
+    if [ "$_nd_harness_history" = unreadable ]; then
+        echo "  NOTE: Update history was unreadable during harness alignment. Keeping the last recorded outcome."
+    elif [ -f "$HOME/.genesis/last_update_failure.json" ] \
         && [ "$_nd_server_not_restarted" = "false" ]; then
         rm -f "$HOME/.genesis/last_update_failure.json"
         _record_update_history "success" "" "$_nd_degraded"
         echo "  Cleared stale update-failure marker (server running, code current)."
-    elif [ -n "$_nd_base_degraded" ]; then
-        # A row is written here only to persist a degradation, as before: a
-        # no-change run with nothing degraded records nothing, whatever the
-        # server's state, because a success row names HEAD and every
-        # "what is deployed" reader counts it.
+    elif [ -n "$_nd_base_degraded" ] || [ "$_nd_harness_recovered" = 1 ]; then
+        # Record a degradation, or a verified harness retry for a healthy server.
         # With the server down, the latest record must stay the latest when it
         # is anything but a success: P6's recovery detection reads only the
         # newest status, and when last_update_failure.json was never written,
@@ -2764,7 +2809,12 @@ elif _nothing_new; then
         case "$_nd_last_status" in
             "" | success)
                 # The writer appends PRE_UPDATE_DEGRADED itself; show what the row carries.
-                echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
+                if [ "$_nd_harness_recovered" = 1 ]; then
+                    echo "  Harness alignment recovered."
+                fi
+                if [ -n "$_nd_degraded${PRE_UPDATE_DEGRADED:-}" ]; then
+                    echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
+                fi
                 _record_update_history "success" "" "$_nd_degraded"
                 ;;
             unreadable)
@@ -2857,6 +2907,7 @@ echo "--- Running bootstrap ---"
 # Bootstrap also takes its direct parent being that pid (how an update.sh from
 # before the token calls it), so the token is what keeps a call that is not a
 # direct child, a subshell or a wrapper, working.
+GENESIS_ANTIGRAVITY_SETUP_AFTER_HEALTH=1 \
 GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
 echo "  Bootstrap complete"
 echo ""
@@ -3442,6 +3493,14 @@ _p6_server_not_restarted=false
     || _p6_server_not_restarted=true
 _p6_degraded="$(_success_degraded_subsystems \
     "$HOST_CC_DEGRADED" "$_p6_server_not_restarted")"
+# BEGIN antigravity-post-health
+if [ "$_p6_server_not_restarted" = false ]; then
+    _reconcile_antigravity
+    if [ "$ANTIGRAVITY_RESULT" = failed ]; then
+        _p6_degraded="${_p6_degraded:+$_p6_degraded,}antigravity_setup"
+    fi
+fi
+# END antigravity-post-health
 if [ "${_OPERATOR_STOP:-false}" = "true" ]; then
     echo "  NOTE: server was not running at update start (operator-stopped) — not restarted."
 fi

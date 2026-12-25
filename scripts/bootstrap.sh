@@ -1218,6 +1218,19 @@ echo
 # --- Claude Code project config ---
 echo "--- Setting up Claude Code config ---"
 "$VENV_DIR/bin/python" "$GENESIS_ROOT/scripts/setup_claude_config.py"
+
+# BEGIN antigravity-bootstrap
+# A full update owns publication after health. An older updater has no
+# post-health hook, so the first upgrade deliberately defers setup.
+if [ -z "${GENESIS_BOOTSTRAP_UPDATE_PID:-}" ] && [ "${GENESIS_BOOTSTRAP_ALLOW_LIVE:-}" != 1 ]; then
+    "$VENV_DIR/bin/python" -I -S "$GENESIS_ROOT/scripts/setup_antigravity.py" --if-installed \
+        || [ "$?" = 3 ] \
+        || echo "WARNING: Antigravity read permissions incomplete. Run scripts/update.sh to retry."
+elif [ "${GENESIS_ANTIGRAVITY_SETUP_AFTER_HEALTH:-0}" != 1 ]; then
+    echo "Antigravity setup deferred. Run scripts/update.sh again after this update succeeds." \
+        >> "$GENESIS_DEPLOY_SUMMARY" || true
+fi
+# END antigravity-bootstrap
 echo
 
 # --- Launchers ---
