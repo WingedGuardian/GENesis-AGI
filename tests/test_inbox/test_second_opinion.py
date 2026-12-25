@@ -359,6 +359,51 @@ async def test_an_unmatched_entry_says_it_was_not_compared():
     assert "could not be matched" in so.render(opinion)
 
 
+_USER_TWIN = "\n## " + EVAL.split("## ", 1)[1].replace(
+    "action: IGNORE", "action: bookmark"
+).replace("scope: V4", "timeline: later")
+
+
+def _two_answers(*entries):
+    return json.dumps({"items": [dict(json.loads(_answer())["items"][0], **e) for e in entries]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("numbered", [True, False])
+async def test_same_titled_items_each_get_their_own_answer(numbered):
+    """Two items with one title, one of each class, answered in reverse order:
+    each answer reaches its own item (by number, else by the first unanswered
+    item whose vocabulary takes the recommendation)."""
+    first, second = {"recommendation": "explore"}, {"recommendation": "ADOPT"}
+    if numbered:
+        first["item"], second["item"] = 2, 1
+    router = FakeRouter(_two_answers(first, second))
+    opinion = await _run(router, text=EVAL + _USER_TWIN)
+    assert opinion.reason is None
+    assert all(o.matched for o in opinion.opinions)
+    assert opinion.unanswered == ()
+    assert sorted(o.recommendation for o in opinion.opinions) == ["ADOPT", "explore"]
+
+
+@pytest.mark.asyncio
+async def test_an_item_number_picks_its_item_over_title_order():
+    """Two same-titled items of one class; only the second lacks Evidence. An
+    answer that names item 2 reaches item 2, not the first item of that title."""
+    no_evidence = "\n## " + EVAL.split("## ", 1)[1].replace(
+        "### Evidence\n\nEVIDENCEMARK the readme says it batches widgets.\n", ""
+    )
+    router = FakeRouter(_answer(item=2))
+    opinion = await _run(router, text=EVAL + no_evidence)
+    assert opinion.opinions[0].matched and opinion.opinions[0].source_only
+
+
+@pytest.mark.asyncio
+async def test_the_prompt_asks_for_each_items_number():
+    router = FakeRouter()
+    await _run(router)
+    assert '"item": <the item number>' in router.sent()
+
+
 # --- rendering cannot disturb the parsers (A-6) ------------------------------
 
 HOSTILE = [
@@ -824,6 +869,10 @@ def test_a_lowercase_key_under_an_empty_parent_is_redacted(key, sep):
         "**Password:** TAILFAKE more words",
         "- **Access token:** `TAILFAKE`",
         "Use **secret key**: TAILFAKE here",
+        # A quoted key inside the bold must not hide from the quoted-key rule.
+        "**`SESSION_KEY`:** TAILFAKE",
+        "**`SESSION_KEY`**: TAILFAKE",
+        '**"DB_CREDENTIALS":** TAILFAKE',
     ],
 )
 def test_a_markdown_bold_credential_label_loses_its_value(line):
@@ -833,6 +882,17 @@ def test_a_markdown_bold_credential_label_loses_its_value(line):
 
     out = EgressScrub(values=_values(), bracket_budget=False).clean(f"Setup\n{line}\nafter")
     assert out is None or "TAILFAKE" not in out
+
+
+def test_bold_runs_of_whitespace_stay_linear():
+    import time
+
+    from genesis.security.prose_scrub import scrub_prose
+
+    started = time.perf_counter()
+    scrub_prose("**" + " " * 20_000)
+    scrub_prose(("** " + " " * 200) * 100)
+    assert time.perf_counter() - started < 0.5
 
 
 def test_a_bold_label_that_names_no_credential_is_untouched():

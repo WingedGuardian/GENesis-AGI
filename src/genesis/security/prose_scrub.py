@@ -99,15 +99,21 @@ _SIGNED_QUERY_RE = re.compile(
 # A member key whose value _redact_members withholds: quoted (any quote, any
 # escaping, an index bracket allowed: env["KEY"] = ...), or a bare identifier
 # where code puts one (line start, or after { , ( [), or an env-shaped name
-# (UPPER_CASE) anywhere after a space. Then : = or =>. Or a markdown bold
-# label with its colon inside or just after the bold (**API key:** v).
+# (UPPER_CASE) anywhere after a space. Then : = or =>.
 _PROSE_MEMBER_KEY_RE = re.compile(
-    r"\*\*[ \t]*(?P<md>[^*:\r\n]{1,64}?)[ \t]*(?::\*\*|\*\*[ \t]*:)"
-    r"|(?:\\{0,15}[\"'`](?P<key>[^\"'`\\\r\n]{1,512})\\{0,15}[\"'`]\]?"
+    r"(?:\\{0,15}[\"'`](?P<key>[^\"'`\\\r\n]{1,512})\\{0,15}[\"'`]\]?"
     r"|(?:^|(?<=[{,(\[]))[ \t]*(?P<bare>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r"|(?<=\s)(?P<env>[A-Z][A-Z0-9]*_[A-Z0-9_]{1,126}))"
     r"[ \t\r\n]{0,256}(?::|=>?)",
     re.MULTILINE,
+)
+# A markdown bold label, its colon inside or just after the bold
+# (**API key:** v). A separate pass, so it only adds: a label it does not
+# recognise never hides the text inside it from the rule above. Bounded and
+# anchored on non-space ends, so a run of spaces cannot backtrack.
+_BOLD_LABEL_RE = re.compile(
+    r"\*\*[ \t]{0,8}(?P<md>[^*:\s](?:[^*:\r\n]{0,62}[^*:\s])?)"
+    r"[ \t]{0,8}(?::[ \t]{0,8}\*\*|\*\*[ \t]{0,8}:)"
 )
 # The match stops at the separator, so a key on the next line (YAML nesting
 # under an empty "parent:") is still found; the gap is skipped here instead.
@@ -121,21 +127,33 @@ def _redact_members(text: str, label_kind) -> str:
     the shared policy's quoted-key rule does: from its first character to the
     end of the line, and on until the brackets it opened balance. Quoting is
     not read: a value parsed as a string literal ended early on a quote of the
-    other kind and let the rest leave (found by review, twice)."""
+    other kind and let the rest leave (found by review, twice). Bold labels
+    run as a second pass over the result."""
+    return _redact_pass(
+        _redact_pass(text, _PROSE_MEMBER_KEY_RE, label_kind), _BOLD_LABEL_RE, label_kind
+    )
+
+
+def _redact_pass(text: str, pattern: re.Pattern, label_kind) -> str:
     balance_of, structured_end = _STRUCTURE
     out: list[str] = []
     pos = 0
-    for m in _PROSE_MEMBER_KEY_RE.finditer(text):
+    for m in pattern.finditer(text):
         if m.start() < pos:
             continue  # inside a value already withheld
-        if label_kind(m.group("md") or m.group("key") or m.group("bare") or m.group("env")) is None:
+        groups = m.groupdict()
+        if groups.get("md"):
+            label = groups["md"].strip(" \t`\"'\\")
+        else:
+            label = groups.get("key") or groups.get("bare") or groups.get("env")
+        if not label or label_kind(label) is None:
             continue
         start = _GAP.match(text, m.end()).end()
         if start == len(text) or text[start] in "\r\n":
             # Nothing after the separator on this line. A quoted or code key
             # may put its value on the next line; a shell KEY= may not (its
             # next line was a closing code fence).
-            nxt = None if m.group("env") else _NEXT_LINE.match(text, start)
+            nxt = None if groups.get("env") else _NEXT_LINE.match(text, start)
             if nxt is None:
                 continue
             start = nxt.end()

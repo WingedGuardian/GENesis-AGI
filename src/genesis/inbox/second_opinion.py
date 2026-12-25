@@ -75,7 +75,8 @@ apart from the familiar category it seems to belong to, and say whether the
 reported facts misread the source.
 
 Reply with ONLY one JSON object:
-{"items": [{"item_title": "<the item title exactly as given>",
+{"items": [{"item": <the item number>,
+            "item_title": "<the item title exactly as given>",
             "recommendation": "<one word from that item's list>",
             "why": "<two to four sentences>",
             "distinctive_mechanism": "<one or two sentences>",
@@ -463,6 +464,21 @@ def _one_page(out: dict) -> tuple[str | None, str, bool]:
     return text, "", clipped
 
 
+def _match(entry: dict, title: str, items, by_title, answered: set[int], said: str):
+    """The unanswered item this entry answers: by the item number the prompt
+    gave, else the first item of that title whose vocabulary takes the word."""
+    number = entry.get("item")
+    if isinstance(number, int) and not isinstance(number, bool) and 1 <= number <= len(items):
+        item = items[number - 1]
+        if id(item) not in answered:
+            return item
+    candidates = [i for i in by_title.get(_title_key(title), []) if id(i) not in answered]
+    for item in candidates:
+        if said in {normalise_action(w) for w in _VOCABULARY[_class(item.rec)]}:
+            return item
+    return candidates[0] if candidates else None
+
+
 def _class(rec: Recommendation) -> str:
     return "user" if rec.classification == "user" else "genesis"
 
@@ -489,26 +505,26 @@ async def _parse(
         or not all(isinstance(e, dict) for e in entries)
     ):
         return "unparseable answer"
-    # The model saw each title as scrubbed, so it echoes that form: match on both.
-    by_title: dict[str, _Item] = {}
+    # The model saw each title as scrubbed, so it echoes that form: match on
+    # both. Titles need not be unique, so a title maps to every item it names.
+    by_title: dict[str, list[_Item]] = {}
     for item in items:
         sent = await _clean(egress, item.rec.item_title)
-        for title in (item.rec.item_title, *([sent] if sent else [])):
-            by_title.setdefault(_title_key(title), item)
+        for title in {item.rec.item_title, *([sent] if sent else [])}:
+            by_title.setdefault(_title_key(title), []).append(item)
     lone = len(items) == 1 and len(entries) == 1
     answered: set[int] = set()
     opinions = []
     for entry in entries:
         title = _string(entry.get("item_title"))
-        item = by_title.get(_title_key(title)) or (items[0] if lone else None)
-        if item is not None and id(item) in answered:
-            item = None
+        said = normalise_action(_string(entry.get("recommendation")))
+        item = _match(entry, title, items, by_title, answered, said) or (
+            items[0] if lone and not answered else None
+        )
         vocabulary = (
             _VOCABULARY[_class(item.rec)] if item else _VOCABULARY["genesis"] + _VOCABULARY["user"]
         )
-        word = {normalise_action(w): w for w in vocabulary}.get(
-            normalise_action(_string(entry.get("recommendation"))),
-        )
+        word = {normalise_action(w): w for w in vocabulary}.get(said)
         if word is None:
             return "recommendation outside the vocabulary"
         if item is not None:
