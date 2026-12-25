@@ -6415,8 +6415,18 @@ logger or unrelated exceptions with copied text and no provenance.
   require an explicit encoding choice.
   The standalone transcript capture helper reports an incomplete capture if
   inspection of a selected project fails. A missing optional project is an
-  empty input. Reader support precedes new-format capture;
-  persistent analytics settings recovery lands separately.
+  empty input. In opt-in verified mode, `scripts/backup.sh` captures all
+  projects locally and attempts the private Git backup before off-site
+  transfer. Publication checks each referenced final object, warns about
+  conflicting versions and excludes stale named settings and retired SSH
+  files from the new date. The selected COMPLETE record carries the fixed
+  settings names and the number of SSH omissions across fresh restores.
+  Restore reports them without changing an otherwise successful result.
+  When the config root is a symlink, verified publication requires a clean
+  extra archive of its real target and verifies that archive as core data.
+  Older flat config copies stay outside that date.
+  See [verified publication](../reference/transcript-restore.md#enable-verified-publication).
+  Persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),
   `process_lock` (the reason bare `python -m genesis serve` blocks systemd),
   tmp discipline (`~/tmp` for large temp — never override TMPDIR),
