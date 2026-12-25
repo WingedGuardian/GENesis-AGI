@@ -2682,7 +2682,14 @@ findings below, a gated `gh pr merge`:
   block. **An outside contribution needs no `leaks` marker** (owner ruling 2026-10-05):
   a fork PR opened by a human who is not OWNER, MEMBER or COLLABORATOR, at the current
   head, whose every commit they authored (committer them or `web-flow`, no
-  `Co-authored-by:` trailer), whose title only they renamed, whose body only they or a
+  `Co-authored-by:` trailer), on whose branch no commit that someone else committed
+  sat on any head a recorded force-push of that PR replaced (each such head is read: every commit's
+  committer must be them, or `web-flow` with them as author, with no
+  `Co-authored-by:` trailer; the force-pushes must be theirs, at most
+  `_OUTSIDE_FORCE_PUSH_MAX`, with no recorded deletion or restore of the branch, and the
+  PR never reopened; a copied
+  commit they committed themselves does not count against them),
+  whose title only they renamed, whose body only they or a
   named review app (`_BODY_EDIT_REVIEW_APPS`) edited, and with CI's `leak-detector`
   green at that head (on a fork it runs without its private-pattern step, which needs a
   secret forks do not get). The review guards the owner's private data, which an

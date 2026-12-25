@@ -78,12 +78,17 @@ def _files(*names, renamed_from=None):
 def _facts(**over):
     facts = {
         "headRefOid": HEAD,
+        "baseRefName": "main",
         "isCrossRepository": True,
         "authorAssociation": "CONTRIBUTOR",
         "author": {"__typename": "User", "login": WHO},
         "userContentEdits": {"totalCount": 0, "nodes": []},
         "timelineItems": {"filteredCount": 0, "nodes": []},
-        "forcePushes": {"filteredCount": 0},
+        # The history facts the outside-contribution exemption reads: a pull
+        # request that was never force-pushed, deleted, restored or reopened.
+        "forcePushes": {"filteredCount": 0, "nodes": []},
+        "headMoves": {"filteredCount": 0},
+        "reopens": {"filteredCount": 0},
     }
     facts.update(over)
     return json.dumps(facts)
