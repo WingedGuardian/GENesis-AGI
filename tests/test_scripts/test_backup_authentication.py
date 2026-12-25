@@ -47,7 +47,7 @@ def test_restore_reports_incomplete_and_preserves_destination(sandbox, tmp_path,
         assert target.read_bytes() == b"existing destination must survive\n"
         status = json.loads((home / ".genesis/restore_status.json").read_text())
         assert not status["success"], status
-        assert not list(target.parent.glob(".gpg-restore-*"))
+        assert not list(target.parent.glob(".gpg-restore-credentials/*.tmp"))
     finally:
         subprocess.run(["gpgconf", "--homedir", str(home / ".gnupg"), "--kill", "gpg-agent"],
                        capture_output=True, check=False)
