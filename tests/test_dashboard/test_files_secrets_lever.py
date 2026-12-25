@@ -2087,3 +2087,98 @@ def test_an_off_is_written_whatever_the_forms_snapshot_says(settings_dirs, put_c
     resp = client.put(_PUT, json={**switched_off, "__shown": switched_off}, headers=bearer)
     assert resp.status_code == 200
     assert resp.get_json()["config"]["enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        ("mode: on\n", {"enabled": True, "mode": "off"}),  # YAML reads it as True
+        ("mode: off\n", {"enabled": True, "mode": "off"}),  # and this as False
+        ("mode: live\n", {"enabled": True, "mode": "off"}),
+        ('enabled: "yes"\nmode: "on"\n', {"enabled": False, "mode": "on"}),
+    ],
+)
+def test_the_form_is_shown_off_for_a_stored_value_the_runtime_reads_as_off(
+    settings_dirs, put_client, stored, shown
+):
+    """A hand-edited overlay can hold a value the runtime keeps off. The form
+    is shown that off, never the stored value, and the stored file is left
+    alone by the read."""
+    from pathlib import Path
+
+    from genesis.mcp.health.settings import _load_yaml_merged, file_viewer_secrets_on
+
+    _, cfg, _, _ = settings_dirs
+    client, _ = put_client
+    shipped = Path(__file__).resolve().parents[2] / "config" / "file_viewer_secrets.yaml"
+    (cfg / "file_viewer_secrets.yaml").write_text(shipped.read_text())
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    overlay.write_text(stored)
+    assert not file_viewer_secrets_on(_load_yaml_merged("file_viewer_secrets.yaml"))
+
+    assert client.get(_PUT).get_json()["config"] == shown
+    assert overlay.read_text() == stored
+
+
+def test_a_save_from_the_form_repairs_an_unquoted_mode(settings_dirs, put_client):
+    """Unquoted ``mode: on`` is the boolean True: off at runtime. The form shows
+    off; saving it unchanged writes the string, and choosing on from it is an
+    ordinary signed-in enable that pages once."""
+    from pathlib import Path
+
+    import yaml
+
+    _, cfg, alert, _ = settings_dirs
+    client, _ = put_client
+    shipped = Path(__file__).resolve().parents[2] / "config" / "file_viewer_secrets.yaml"
+    (cfg / "file_viewer_secrets.yaml").write_text(shipped.read_text())
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    overlay.write_text("mode: on\n")
+    assert yaml.safe_load(overlay.read_text()) == {"mode": True}, "the fixture is not the boolean"
+    shown = client.get(_PUT).get_json()["config"]
+
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    assert client.put(_PUT, json={**shown, "__shown": shown}).status_code == 200
+    assert yaml.safe_load(overlay.read_text()) == {"mode": "off"}
+    alert.assert_not_awaited()
+
+    overlay.write_text("mode: on\n")
+    resp = client.put(_PUT, json={**shown, "mode": "on", "__shown": shown})
+    assert resp.status_code == 200
+    assert yaml.safe_load(overlay.read_text()) == {"mode": "on"}
+    alert.assert_awaited_once()
+
+
+def test_a_non_boolean_master_switch_is_shown_off_and_enabling_it_is_an_enable(settings_dirs, put_client):
+    """Stored ``enabled: "yes"`` with mode on is off at runtime and shown off.
+    Saving it unchanged writes False and pages nothing; switching it on from
+    the form is refused for a bearer alone and pages once for a signed-in save."""
+    from pathlib import Path
+
+    import yaml
+
+    _, cfg, alert, _ = settings_dirs
+    client, bearer = put_client
+    shipped = Path(__file__).resolve().parents[2] / "config" / "file_viewer_secrets.yaml"
+    (cfg / "file_viewer_secrets.yaml").write_text(shipped.read_text())
+    overlay = cfg / "file_viewer_secrets.local.yaml"
+    stored = 'enabled: "yes"\nmode: "on"\n'
+    overlay.write_text(stored)
+    shown = client.get(_PUT).get_json()["config"]
+    assert shown == {"enabled": False, "mode": "on"}
+
+    switch_on = {**shown, "enabled": True, "__shown": shown}
+    assert client.put(_PUT, json=switch_on, headers=bearer).status_code == 403
+    assert overlay.read_text() == stored
+
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    assert client.put(_PUT, json={**shown, "__shown": shown}).status_code == 200
+    assert yaml.safe_load(overlay.read_text()) == {"enabled": False, "mode": "on"}
+    alert.assert_not_awaited()
+
+    overlay.write_text(stored)
+    assert client.put(_PUT, json=switch_on).status_code == 200
+    assert yaml.safe_load(overlay.read_text()) == {"enabled": True, "mode": "on"}
+    alert.assert_awaited_once()

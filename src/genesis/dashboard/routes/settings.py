@@ -174,6 +174,13 @@ async def settings_get(domain_name: str):
         from genesis.cc.reflection_bridge.reflection_models_config import editor_view
 
         data = editor_view(data)
+    elif domain_name == "file_viewer_secrets":
+        # A stored value the runtime reads as off (an unquoted `mode: on` is the
+        # boolean True) is shown as off, so the form's controls apply to it and
+        # a save writes a valid value.
+        from genesis.dashboard.file_viewer_secrets_config import editor_view
+
+        data = editor_view(data)
     _strip_hidden(domain, data)
     return jsonify({"domain": domain_name, "config": data, "readonly": domain.readonly})
 
