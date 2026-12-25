@@ -84,6 +84,47 @@ async def test_approved_promotes_ask_cell(db):
     assert (await ego_crud.get_proposal(db, prop["id"]))["status"] == "executed"
 
 
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_cancel_competes_with_cell_promotion(db, monkeypatch, cancel_first):
+    await _promotable_cell(db)
+    proposal = await _make_proposal(db)
+    pid = proposal["id"]
+    original = cg.apply_event
+    revokes = []
+
+    async def apply(*args, **kwargs):
+        revokes.append(await ego_crud.revoke_proposal(db, pid))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cg, "apply_event", apply)
+    if cancel_first:
+        assert await ego_crud.revoke_proposal(db, pid)
+    assert await handle_cell_promotion_resolution(db, proposal, "approved") is not cancel_first
+    assert await handle_cell_promotion_resolution(db, proposal, "approved") is False
+    assert revokes == ([] if cancel_first else [False])
+    assert (await cg.get_cell(db, **_CELL))["state"] == (
+        CellState.ASK.value if cancel_first else CellState.GRANTED.value
+    )
+    assert (await ego_crud.get_proposal(db, pid))["status"] == ("rejected" if cancel_first else "executed")
+
+
+async def test_evidence_read_failure_finishes_the_claim(db, monkeypatch):
+    await _promotable_cell(db)
+    proposal = await _make_proposal(db)
+    original = cg.get_cell
+
+    async def fail(*args, **kwargs):
+        raise OSError("fixture read failure")
+
+    monkeypatch.setattr(cg, "get_cell", fail)
+    with pytest.raises(OSError, match="fixture read failure"):
+        await handle_cell_promotion_resolution(db, proposal, "approved")
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert "current evidence" in stored["user_response"]
+    assert (await original(db, **_CELL))["state"] == CellState.ASK.value
+
+
 async def test_rejected_sets_cooldown_no_promote(db):
     await _promotable_cell(db)
     prop = await _make_proposal(db, status="rejected")
