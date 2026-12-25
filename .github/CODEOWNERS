@@ -59,6 +59,7 @@
 /scripts/antigravity_workspace.py           @WingedGuardian
 /src/genesis/mcp/tool_policy.py             @WingedGuardian
 /scripts/antigravity_json.py                @WingedGuardian
+/scripts/setup_antigravity.py               @WingedGuardian
 /scripts/codex_owner_mcp.py             @WingedGuardian
 /scripts/genesis_mcp_server.py          @WingedGuardian
 /src/genesis/mcp/antigravity_stdio.py   @WingedGuardian
