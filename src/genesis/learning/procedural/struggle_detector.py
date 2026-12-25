@@ -121,6 +121,34 @@ def _content_text(content: object) -> str:
     return ""
 
 
+def _scrub_error_text(text: str) -> str:
+    """Scrub tool-error text before truncation so secrets never reach the judge prompt.
+
+    Runs the JSON-aware ``transcript_analytics.scrub.scrub_text`` first so
+    credentials nested inside escaped JSON error strings are decoded and
+    redacted, then applies ``learning/corrections._redacted`` for
+    provider-outbound redaction (credentials, cards, locations, and
+    control-split/escaped secrets, withholding anything the scanner still flags).
+    Oversized text or failures in either scrubber fail closed to
+    ``[redacted:withheld]`` rather than cutting mid-secret.
+    """
+    if not text:
+        return ""
+    if len(text) > _FAILURE_TEXT_CAP:
+        return "[redacted:withheld]"
+    try:
+        from genesis.learning.corrections import _redacted
+        from genesis.transcript_analytics.scrub import scrub_text
+
+        scrubbed, scrub_failed = scrub_text(text)
+        if scrub_failed or scrubbed is None:
+            return "[redacted:withheld]"
+        return _redacted(scrubbed)[:400]
+    except Exception:  # noqa: BLE001 - fail closed if scrubbing cannot run
+        logger.warning("error_text redaction failed; withholding error text", exc_info=True)
+        return "[redacted:withheld]"
+
+
 def _record_result(entry: dict, block: dict, content: object, rec: dict) -> None:
     """Classify a paired result with the shared transcript classifier.
 
@@ -132,11 +160,13 @@ def _record_result(entry: dict, block: dict, content: object, rec: dict) -> None
     flag = block.get("is_error")
     denial = rec.get("toolDenialKind")
     text = _content_text(content)
+    tool_name = entry.get("tool")
     try:
         cls, _source = classify(
             text,
             is_error=flag if isinstance(flag, bool) else None,
             denial_kind=denial if isinstance(denial, str) else None,
+            tool_name=tool_name if isinstance(tool_name, str) else None,
         )
     except Exception:  # noqa: BLE001 - never let the writer's fields cut the spine short
         logger.warning("tool-result classification failed; call left unrecorded", exc_info=True)
@@ -265,7 +295,10 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
 
                     elif block_type == "tool_result":
                         tool_id = block.get("tool_use_id", "")
-                        is_error = block.get("is_error", False)
+                        # Tri-state, never a False default: CC omits is_error on
+                        # ~31% of results and some of those are failures (#2849).
+                        flag = block.get("is_error")
+                        is_error = flag if isinstance(flag, bool) else None
                         raw_content = block.get("content", "")
                         result_content = raw_content
                         if isinstance(result_content, list):
@@ -279,8 +312,18 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
                             entry_ref = pending_tools.pop(tool_id)
                             if is_error:
                                 entry_ref["outcome"] = "error"
-                                entry_ref["error_text"] = str(result_content)[:400]
+                                entry_ref["error_text"] = _scrub_error_text(
+                                    _content_text(raw_content)
+                                )
                             _record_result(entry_ref, block, raw_content, entry)
+                            if entry_ref["failure_class"] is not None and not is_error:
+                                # An unflagged failure (strong text signature,
+                                # denial or JSON error object) counts in the
+                                # struggle score, not only for the writer.
+                                entry_ref["outcome"] = "error"
+                                entry_ref["error_text"] = _scrub_error_text(
+                                    _content_text(raw_content)
+                                )
 
                     elif block_type == "text" and msg_type == "user":
                         text = block.get("text", "")
