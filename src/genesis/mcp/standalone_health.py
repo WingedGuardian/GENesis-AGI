@@ -124,9 +124,10 @@ class StandaloneHealthDataService:
 
         # Add live service detection (works in standalone — calls systemctl --user)
         try:
+            from genesis.db.request_database import run_resource_thread
             from genesis.observability.service_status import collect_service_status
 
-            result["services"] = collect_service_status()
+            result["services"] = await run_resource_thread(self._db, collect_service_status)
         except Exception:
             logger.debug("Service status collection failed", exc_info=True)
             result["services"] = {}

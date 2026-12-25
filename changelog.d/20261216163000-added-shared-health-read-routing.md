@@ -1,0 +1,1 @@
+- Add an opt-in health frontend that shares five reads when the catalog and data paths match. Local tools stay available if the backend is full or startup times out. Shared routing remains off by default.

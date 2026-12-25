@@ -2354,8 +2354,13 @@ reading the caller file. The caller's resume file/text decision travels with
 the request. Task submission validates required input before path interpretation.
 Missing shared scope and invalid supplied hints refuse before file consumers.
 Ordinary stdio retains its defaults.
-This remains inert groundwork: the local/bookmark union, per-tool stages,
-native-client checks and matched measurements still gate registration changes. See
+The ordinary health frontend can host the full local health catalog and send
+the five eligible reads to `/mcp/health/v2` on the same shared service. The
+backend checks the catalog and the prepared HOME, database and status
+paths on every read before SDK dispatch. If the initial probe or first
+legacy negotiation fails, the session keeps all health tools locally. The
+rollout ceiling defaults to `off`. Memory and bookmark routing, writer and
+native-client checks and matched measurements still gate activation. See
 `docs/reference/mcp-shared-forwarder.md`.
 
 The neural monitor includes the non-routing **Fallback** observation, and the
