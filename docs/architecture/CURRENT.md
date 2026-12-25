@@ -994,6 +994,17 @@ allowed/warning and explicitly usable overage are not refusals, and a later
 allowed event supersedes a rejection. Result and no-result streaming paths
 preserve usable answers, real refusal health and dropped-output replay guards.
 
+A managed peer turn knows its deadline (`cc/turn_deadline.py`, #5933): as the last
+step before the launch, after provider readiness, `managed_fallback.execute_selected`
+adds the stored deadline and wrap-up time to the launch system prompt (and the
+research budget when the turn has tools), never to the request, so its receipt
+fingerprint is unchanged. A same-owner turn
+also carries `CCInvocation.managed_turn`, whose span-settings variant pins at most
+8 helpers at once, no nesting, no Workflow tool and a 120-search WebSearch budget,
+and registers `scripts/hooks/turn_deadline_hook.py`
+(PostToolUse and PostToolUseFailure), which tells each agent to wrap up. A
+contained segment refuses the marker.
+
 
 ```yaml subsystem-map
 entry: execution-cc
