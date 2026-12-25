@@ -141,7 +141,21 @@ def _negated(before: str) -> bool:
     return False
 
 
+def _operation(matched: str) -> str:
+    """The fixed name of a matched rewrite verb: the draft's own text never reaches a
+    refusal, since a matched push command can carry a credential-bearing remote URL."""
+    m = matched.lower()
+    if "push" in m or "force" in m:
+        return "force-push"
+    if "bas" in m:
+        return "rebase"
+    if m.startswith("squash"):
+        return "squash"
+    return "amend"
+
+
 def _rewrite_advice(body: str) -> list[str]:
+    """The operations a body advises, by fixed name only."""
     found: list[str] = []
     for clause in _clauses(body):
         for m in _REWRITE_VERB.finditer(clause):
@@ -151,7 +165,7 @@ def _rewrite_advice(body: str) -> list[str]:
             words = _WORD.findall(before)
             if words and words[-1].lower() in _DETERMINERS:
                 continue
-            found.append(m.group(0).strip())
+            found.append(_operation(m.group(0)))
     return found
 
 

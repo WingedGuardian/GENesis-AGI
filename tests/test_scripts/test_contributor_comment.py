@@ -148,6 +148,24 @@ def test_all_rules_are_reported_together():
     assert [p[:2] for p in found] == ["R1", "R2", "R3", "R4"]
 
 
+@pytest.mark.parametrize(
+    ("body", "named"),
+    [
+        ("Then git push https://user:SECRETVALUE@example.invalid/repo --force now.", "force-push"),
+        ("Run git push origin +SECRETVALUE afterwards.", "force-push"),
+        ("Use --force-with-lease when you push.", "force-push"),
+        ("A quick re-base would fix it.", "rebase"),
+        ("Please squash your commits.", "squash"),
+        ("Amend the last commit.", "amend"),
+    ],
+)
+def test_rewrite_refusal_names_the_operation_never_the_draft_text(env, body, named, capsys):
+    assert env.main(body) == 2
+    err = capsys.readouterr().err
+    assert f"({named})" in err
+    assert "SECRETVALUE" not in err and "example.invalid" not in err
+
+
 def test_sigil_list_is_the_push_guards_closed_list():
     sys.path.insert(0, str(ROOT / "scripts" / "hooks"))
     import git_push_guard
