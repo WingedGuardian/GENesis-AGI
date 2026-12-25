@@ -511,7 +511,7 @@ def main() -> None:
     # `mentions`, not the raw text: a line continuation is a bounds-type blind
     # spot too, and when it falls inside the word the raw text no longer spells the
     # name — the one case where this branch fires without it.
-    if blind is not None and blind.bounds_induced and mentions(cmd, "pytest"):
+    if blind is not None and blind.bounds_induced and mentions(cmd, _PYTEST_WORD):
         print(
             f"BLOCKED: this command {blind.cause}, so this guard cannot check whether "
             f"the pytest run inside it is targeted — and an untargeted full-suite run "
