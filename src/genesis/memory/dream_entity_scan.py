@@ -114,236 +114,140 @@ async def run_entity_resolution(
     # split into chunks and process each independently; cross-chunk pairs
     # are handled via a shared processed_pairs set and global Qdrant search.
     llm_checks_used = 0
+    wrote_graph_change = False
 
-    for (_wing, _room), points in buckets.items():
-        if len(points) < 2:
-            continue
-
-        # Split into chunks (single-element list for small buckets).
-        if len(points) <= DEDUP_CHUNK_SIZE:
-            chunks = [points]
-        else:
-            chunks = [
-                points[i : i + DEDUP_CHUNK_SIZE]
-                for i in range(0, len(points), DEDUP_CHUNK_SIZE)
-            ]
-            logger.info(
-                "Entity resolution: bucket (%s, %s) has %d points — "
-                "processing in %d chunks of ≤%d",
-                _wing, _room, len(points), len(chunks), DEDUP_CHUNK_SIZE,
-            )
-
-        # Track pairs already processed across chunks (Qdrant searches
-        # globally, so chunk N may re-find a pair from chunk M).
-        processed_pairs: set[tuple[str, str]] = set()
-        # Track IDs deprecated by earlier chunks in this bucket so we
-        # don't re-process them as search sources (in-memory payload
-        # is stale; Qdrant is updated but not re-scrolled).
-        deprecated_this_run: set[str] = set()
-
-        for _chunk_idx, chunk in enumerate(chunks):
-            # Filter out points deprecated by earlier chunks.
-            active_chunk = [
-                p for p in chunk if p["id"] not in deprecated_this_run
-            ]
-            if len(active_chunk) < 2:
+    try:
+        for (_wing, _room), points in buckets.items():
+            if len(points) < 2:
                 continue
 
-            # 2. Fetch vectors for this chunk
-            point_ids = [p["id"] for p in active_chunk]
-            vectors = qdrant_ops.batch_retrieve_vectors(
-                qdrant, point_ids, collection=COLLECTION, failures=failures,
-            )
-
-            # 3. Find dedup candidates (cosine ≥ 0.92)
-            started = time.monotonic()
-            try:
-                candidates = await find_dedup_candidates(
-                    qdrant, active_chunk, vectors, collection=COLLECTION,
+            # Split into chunks (single-element list for small buckets).
+            if len(points) <= DEDUP_CHUNK_SIZE:
+                chunks = [points]
+            else:
+                chunks = [
+                    points[i : i + DEDUP_CHUNK_SIZE]
+                    for i in range(0, len(points), DEDUP_CHUNK_SIZE)
+                ]
+                logger.info(
+                    "Entity resolution: bucket (%s, %s) has %d points — "
+                    "processing in %d chunks of ≤%d",
+                    _wing, _room, len(points), len(chunks), DEDUP_CHUNK_SIZE,
                 )
-            except Exception as exc:
-                logger.warning(
-                    "Dream entity candidate search failed after %.1fs (%s, %d points, %d vectors)",
-                    time.monotonic() - started, type(exc).__name__, len(active_chunk), len(vectors),
+
+            # Track pairs already processed across chunks (Qdrant searches
+            # globally, so chunk N may re-find a pair from chunk M).
+            processed_pairs: set[tuple[str, str]] = set()
+            # Track IDs deprecated by earlier chunks in this bucket so we
+            # don't re-process them as search sources (in-memory payload
+            # is stale; Qdrant is updated but not re-scrolled).
+            deprecated_this_run: set[str] = set()
+
+            for _chunk_idx, chunk in enumerate(chunks):
+                # Filter out points deprecated by earlier chunks.
+                active_chunk = [
+                    p for p in chunk if p["id"] not in deprecated_this_run
+                ]
+                if len(active_chunk) < 2:
+                    continue
+
+                # 2. Fetch vectors for this chunk
+                point_ids = [p["id"] for p in active_chunk]
+                vectors = qdrant_ops.batch_retrieve_vectors(
+                    qdrant, point_ids, collection=COLLECTION, failures=failures,
                 )
-                raise
 
-            new_candidates = 0
-            for point_a, point_b, score in candidates:
-                # Skip pairs already processed by earlier chunks.
-                pair_key = tuple(sorted((point_a["id"], point_b["id"])))
-                if pair_key in processed_pairs:
-                    continue
-                processed_pairs.add(pair_key)
-
-                # Skip if either point was deprecated by an earlier chunk.
-                # Qdrant global search still returns deprecated points (no
-                # payload filter); without this guard we'd re-deprecate and
-                # double-count.
-                if point_a["id"] in deprecated_this_run or point_b["id"] in deprecated_this_run:
-                    continue
-
-                new_candidates += 1
-
-                payload_a = point_a.get("payload", {})
-                payload_b = point_b.get("payload", {})
-                content_a = payload_a.get("content", "")
-                content_b = payload_b.get("content", "")
-
-                if dry_run:
-                    report.setdefault("sample_candidates", [])
-                    if len(report["sample_candidates"]) < 10:
-                        report["sample_candidates"].append({
-                            "score": round(score, 4),
-                            "id_a": point_a["id"][:12],
-                            "id_b": point_b["id"][:12],
-                            "preview_a": content_a[:80],
-                            "preview_b": content_b[:80],
-                        })
-                    continue
-
-                # Determine which memory is newer (survivor)
-                ts_a = payload_a.get("created_at", "")
-                ts_b = payload_b.get("created_at", "")
-                dt_a = _parse_ts(ts_a)
-                dt_b = _parse_ts(ts_b)
-                if dt_a >= dt_b:
-                    survivor_id, deprecated_id = point_a["id"], point_b["id"]
-                else:
-                    survivor_id, deprecated_id = point_b["id"], point_a["id"]
-
-                if score >= AUTO_MERGE_THRESHOLD:
-                    # Evidence gate (spec ③): high cosine alone is not enough.
-                    # A near-floor merge whose corroborating signals (temporal
-                    # distance, confidence, load-bearing) are jointly weak is
-                    # flagged for review instead of being silently deprecated.
-                    strength, evidence = compute_evidence_strength(
-                        payload_a, payload_b, score,
+                # 3. Find dedup candidates (cosine ≥ 0.92)
+                started = time.monotonic()
+                try:
+                    candidates = await find_dedup_candidates(
+                        qdrant, active_chunk, vectors, collection=COLLECTION,
                     )
-                    if strength < EVIDENCE_THRESHOLD:
-                        await record_audit(
-                            action="flagged",
-                            memory_id_a=point_a["id"],
-                            memory_id_b=point_b["id"],
-                            content_a=content_a,
-                            content_b=content_b,
-                            cosine_score=score,
-                            llm_verdict="low_evidence",
-                            llm_reasoning=json.dumps({
-                                "reason": "low_evidence_auto_merge",
-                                "strength": round(strength, 4),
-                                "threshold": EVIDENCE_THRESHOLD,
-                                "signals": evidence,
-                            }),
-                        )
-                        report["low_evidence_skipped"] += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Dream entity candidate search failed after %.1fs (%s, %d points, %d vectors)",
+                        time.monotonic() - started, type(exc).__name__, len(active_chunk), len(vectors),
+                    )
+                    raise
+
+                new_candidates = 0
+                for point_a, point_b, score in candidates:
+                    # Skip pairs already processed by earlier chunks.
+                    pair_key = tuple(sorted((point_a["id"], point_b["id"])))
+                    if pair_key in processed_pairs:
+                        continue
+                    processed_pairs.add(pair_key)
+
+                    # Skip if either point was deprecated by an earlier chunk.
+                    # Qdrant global search still returns deprecated points (no
+                    # payload filter); without this guard we'd re-deprecate and
+                    # double-count.
+                    if point_a["id"] in deprecated_this_run or point_b["id"] in deprecated_this_run:
                         continue
 
-                    # Confirmed duplicate: keep the load-bearing memory as
-                    # survivor (not merely the newer one — survivor fix).
-                    survivor_id, deprecated_id = pick_duplicate_survivor(
-                        point_a["id"], payload_a, dt_a,
-                        point_b["id"], payload_b, dt_b,
-                    )
-                    # Auto-merge: deprecate the non-survivor, keep the survivor
-                    try:
-                        retired = await _deprecate_memory(
-                            qdrant, db, deprecated_id,
-                            survivor_id=survivor_id,
-                            run_id=run_id,
-                        )
-                        if retired is not None:
-                            report["already_retired"] += 1
-                            deprecated_this_run.add(retired)
-                            continue
-                        await record_audit(
-                            action="auto_merge",
-                            memory_id_a=point_a["id"],
-                            memory_id_b=point_b["id"],
-                            content_a=content_a,
-                            content_b=content_b,
-                            cosine_score=score,
-                            survivor_id=survivor_id,
-                        )
-                        report["auto_merged"] += 1
-                        deprecated_this_run.add(deprecated_id)
-                    except Exception as exc:
-                        report["errors"].append({
-                            "action": "auto_merge",
-                            "ids": [point_a["id"][:12], point_b["id"][:12]],
-                            "error": str(exc),
-                        })
-                        logger.warning(
-                            "Entity auto-merge failed: %s", exc, exc_info=True,
-                        )
+                    new_candidates += 1
 
-                elif score >= LLM_CHECK_FLOOR and llm_checks_used < MAX_ENTITY_CHECKS_PER_RUN:
-                    # LLM semantic check
-                    llm_checks_used += 1
-                    report["llm_checked"] += 1
+                    payload_a = point_a.get("payload", {})
+                    payload_b = point_b.get("payload", {})
+                    content_a = payload_a.get("content", "")
+                    content_b = payload_b.get("content", "")
 
-                    verdict = await check_semantic_overlap(
-                        router, content_a, content_b,
-                    )
-                    if error := verdict.get("error"):
-                        report["errors"].append({"error": f"semantic_check/{error}"})
-                    rel = verdict.get("relationship", "distinct")
-                    reasoning = verdict.get("reasoning", "")
+                    if dry_run:
+                        report.setdefault("sample_candidates", [])
+                        if len(report["sample_candidates"]) < 10:
+                            report["sample_candidates"].append({
+                                "score": round(score, 4),
+                                "id_a": point_a["id"][:12],
+                                "id_b": point_b["id"][:12],
+                                "preview_a": content_a[:80],
+                                "preview_b": content_b[:80],
+                            })
+                        continue
 
-                    if rel == "duplicate":
-                        # Adversarial second opinion: different-provider
-                        # LLM challenges the "duplicate" verdict before
-                        # permanent deprecation. Both must agree.
-                        try:
-                            from genesis.memory.adversarial_review import (
-                                check_entity_duplicate,
-                            )
-                            second_opinion = await check_entity_duplicate(
-                                router=router,
+                    # Determine which memory is newer (survivor)
+                    ts_a = payload_a.get("created_at", "")
+                    ts_b = payload_b.get("created_at", "")
+                    dt_a = _parse_ts(ts_a)
+                    dt_b = _parse_ts(ts_b)
+                    if dt_a >= dt_b:
+                        survivor_id, deprecated_id = point_a["id"], point_b["id"]
+                    else:
+                        survivor_id, deprecated_id = point_b["id"], point_a["id"]
+
+                    if score >= AUTO_MERGE_THRESHOLD:
+                        # Evidence gate (spec ③): high cosine alone is not enough.
+                        # A near-floor merge whose corroborating signals (temporal
+                        # distance, confidence, load-bearing) are jointly weak is
+                        # flagged for review instead of being silently deprecated.
+                        strength, evidence = compute_evidence_strength(
+                            payload_a, payload_b, score,
+                        )
+                        if strength < EVIDENCE_THRESHOLD:
+                            await record_audit(
+                                action="flagged",
+                                memory_id_a=point_a["id"],
+                                memory_id_b=point_b["id"],
                                 content_a=content_a,
                                 content_b=content_b,
+                                cosine_score=score,
+                                llm_verdict="low_evidence",
+                                llm_reasoning=json.dumps({
+                                    "reason": "low_evidence_auto_merge",
+                                    "strength": round(strength, 4),
+                                    "threshold": EVIDENCE_THRESHOLD,
+                                    "signals": evidence,
+                                }),
                             )
-                            challenge_error = second_opinion.get("error")
-                            if challenge_error or second_opinion["relationship"] == "distinct":
-                                if challenge_error:
-                                    challenge_verdict = "challenge_unavailable"
-                                    challenge_reason = f"challenge/{challenge_error}"
-                                    report["errors"].append({"error": challenge_reason})
-                                else:
-                                    challenge_verdict = "challenge_override_to_distinct"
-                                    challenge_reason = second_opinion["reasoning"]
-                                    logger.info(
-                                        "Entity challenge override: %s vs %s — "
-                                        "primary=duplicate, challenge=distinct (%s). Keeping both.",
-                                        point_a["id"][:8], point_b["id"][:8], challenge_reason,
-                                    )
-                                    report["challenge_overrides"] = report.get("challenge_overrides", 0) + 1
-                                await record_audit(
-                                    action="flagged",
-                                    memory_id_a=point_a["id"],
-                                    memory_id_b=point_b["id"],
-                                    content_a=content_a,
-                                    content_b=content_b,
-                                    cosine_score=score,
-                                    llm_verdict=challenge_verdict,
-                                    llm_reasoning=challenge_reason,
-                                )
-                                continue  # Skip deprecation
-                        except Exception as exc:
-                            # Challenge call failed — fail-safe: skip deprecation
-                            report["errors"].append({"error": f"challenge/{type(exc).__name__}"})
-                            logger.debug(
-                                "Entity challenge call failed, preserving both",
-                                exc_info=True,
-                            )
+                            report["low_evidence_skipped"] += 1
                             continue
 
                         # Confirmed duplicate: keep the load-bearing memory as
-                        # survivor (consistent with the auto-merge path).
+                        # survivor (not merely the newer one — survivor fix).
                         survivor_id, deprecated_id = pick_duplicate_survivor(
                             point_a["id"], payload_a, dt_a,
                             point_b["id"], payload_b, dt_b,
                         )
+                        # Auto-merge: deprecate the non-survivor, keep the survivor
                         try:
                             retired = await _deprecate_memory(
                                 qdrant, db, deprecated_id,
@@ -354,8 +258,164 @@ async def run_entity_resolution(
                                 report["already_retired"] += 1
                                 deprecated_this_run.add(retired)
                                 continue
+                            wrote_graph_change = True
                             await record_audit(
-                                action="llm_merge",
+                                action="auto_merge",
+                                memory_id_a=point_a["id"],
+                                memory_id_b=point_b["id"],
+                                content_a=content_a,
+                                content_b=content_b,
+                                cosine_score=score,
+                                survivor_id=survivor_id,
+                            )
+                            report["auto_merged"] += 1
+                            deprecated_this_run.add(deprecated_id)
+                        except Exception as exc:
+                            report["errors"].append({
+                                "action": "auto_merge",
+                                "ids": [point_a["id"][:12], point_b["id"][:12]],
+                                "error": str(exc),
+                            })
+                            logger.warning(
+                                "Entity auto-merge failed: %s", exc, exc_info=True,
+                            )
+
+                    elif score >= LLM_CHECK_FLOOR and llm_checks_used < MAX_ENTITY_CHECKS_PER_RUN:
+                        # LLM semantic check
+                        llm_checks_used += 1
+                        report["llm_checked"] += 1
+
+                        verdict = await check_semantic_overlap(
+                            router, content_a, content_b,
+                        )
+                        if error := verdict.get("error"):
+                            report["errors"].append({"error": f"semantic_check/{error}"})
+                        rel = verdict.get("relationship", "distinct")
+                        reasoning = verdict.get("reasoning", "")
+
+                        if rel == "duplicate":
+                            # Adversarial second opinion: different-provider
+                            # LLM challenges the "duplicate" verdict before
+                            # permanent deprecation. Both must agree.
+                            try:
+                                from genesis.memory.adversarial_review import (
+                                    check_entity_duplicate,
+                                )
+                                second_opinion = await check_entity_duplicate(
+                                    router=router,
+                                    content_a=content_a,
+                                    content_b=content_b,
+                                )
+                                challenge_error = second_opinion.get("error")
+                                if challenge_error or second_opinion["relationship"] == "distinct":
+                                    if challenge_error:
+                                        challenge_verdict = "challenge_unavailable"
+                                        challenge_reason = f"challenge/{challenge_error}"
+                                        report["errors"].append({"error": challenge_reason})
+                                    else:
+                                        challenge_verdict = "challenge_override_to_distinct"
+                                        challenge_reason = second_opinion["reasoning"]
+                                        logger.info(
+                                            "Entity challenge override: %s vs %s — "
+                                            "primary=duplicate, challenge=distinct (%s). Keeping both.",
+                                            point_a["id"][:8], point_b["id"][:8], challenge_reason,
+                                        )
+                                        report["challenge_overrides"] = report.get("challenge_overrides", 0) + 1
+                                    await record_audit(
+                                        action="flagged",
+                                        memory_id_a=point_a["id"],
+                                        memory_id_b=point_b["id"],
+                                        content_a=content_a,
+                                        content_b=content_b,
+                                        cosine_score=score,
+                                        llm_verdict=challenge_verdict,
+                                        llm_reasoning=challenge_reason,
+                                    )
+                                    continue  # Skip deprecation
+                            except Exception as exc:
+                                # Challenge call failed — fail-safe: skip deprecation
+                                report["errors"].append({"error": f"challenge/{type(exc).__name__}"})
+                                logger.debug(
+                                    "Entity challenge call failed, preserving both",
+                                    exc_info=True,
+                                )
+                                continue
+
+                            # Confirmed duplicate: keep the load-bearing memory as
+                            # survivor (consistent with the auto-merge path).
+                            survivor_id, deprecated_id = pick_duplicate_survivor(
+                                point_a["id"], payload_a, dt_a,
+                                point_b["id"], payload_b, dt_b,
+                            )
+                            try:
+                                retired = await _deprecate_memory(
+                                    qdrant, db, deprecated_id,
+                                    survivor_id=survivor_id,
+                                    run_id=run_id,
+                                )
+                                if retired is not None:
+                                    report["already_retired"] += 1
+                                    deprecated_this_run.add(retired)
+                                    continue
+                                wrote_graph_change = True
+                                await record_audit(
+                                    action="llm_merge",
+                                    memory_id_a=point_a["id"],
+                                    memory_id_b=point_b["id"],
+                                    content_a=content_a,
+                                    content_b=content_b,
+                                    cosine_score=score,
+                                    llm_verdict=rel,
+                                    llm_reasoning=reasoning,
+                                    survivor_id=survivor_id,
+                                )
+                                report["llm_merged"] += 1
+                                deprecated_this_run.add(deprecated_id)
+                            except Exception as exc:
+                                report["errors"].append({
+                                    "action": "llm_merge",
+                                    "error": str(exc),
+                                })
+
+                        elif rel == "contradicts":
+                            # Create contradiction or succession link
+                            link_type = "contradicts"
+                            # Temporal contradiction: newer supersedes older
+                            if ts_a != ts_b:
+                                link_type = "succeeded_by"
+
+                            # Resolve link direction BEFORE the try so the error
+                            # handler below can never hit an unbound name if the
+                            # import or create() raises.
+                            # Older → newer for succeeded_by; either direction for contradicts
+                            if link_type == "succeeded_by":
+                                src, tgt = deprecated_id, survivor_id
+                            else:
+                                src, tgt = point_a["id"], point_b["id"]
+
+                            try:
+                                from genesis.db.crud import memory_links
+
+                                await memory_links.create(
+                                    db,
+                                    source_id=src,
+                                    target_id=tgt,
+                                    link_type=link_type,
+                                    strength=round(score, 4),
+                                    created_at=datetime.now(UTC).isoformat(),
+                                )
+                                wrote_graph_change = True
+                            except Exception as link_exc:
+                                # Only PK collision is expected; log unexpected errors
+                                if getattr(link_exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                                    report["errors"].append({"error": f"link/{type(link_exc).__name__}"})
+                                    logger.warning(
+                                        "Contradiction link %s→%s failed: %s",
+                                        src[:8], tgt[:8], link_exc,
+                                    )
+
+                            await record_audit(
+                                action="contradiction" if link_type == "contradicts" else "succeeded_by",
                                 memory_id_a=point_a["id"],
                                 memory_id_b=point_b["id"],
                                 content_a=content_a,
@@ -363,86 +423,32 @@ async def run_entity_resolution(
                                 cosine_score=score,
                                 llm_verdict=rel,
                                 llm_reasoning=reasoning,
-                                survivor_id=survivor_id,
                             )
-                            report["llm_merged"] += 1
-                            deprecated_this_run.add(deprecated_id)
-                        except Exception as exc:
-                            report["errors"].append({
-                                "action": "llm_merge",
-                                "error": str(exc),
-                            })
+                            report["contradictions"] += 1
 
-                    elif rel == "contradicts":
-                        # Create contradiction or succession link
-                        link_type = "contradicts"
-                        # Temporal contradiction: newer supersedes older
-                        if ts_a != ts_b:
-                            link_type = "succeeded_by"
-
-                        # Resolve link direction BEFORE the try so the error
-                        # handler below can never hit an unbound name if the
-                        # import or create() raises.
-                        # Older → newer for succeeded_by; either direction for contradicts
-                        if link_type == "succeeded_by":
-                            src, tgt = deprecated_id, survivor_id
                         else:
-                            src, tgt = point_a["id"], point_b["id"]
-
-                        try:
-                            from genesis.db.crud import memory_links
-
-                            await memory_links.create(
-                                db,
-                                source_id=src,
-                                target_id=tgt,
-                                link_type=link_type,
-                                strength=round(score, 4),
-                                created_at=datetime.now(UTC).isoformat(),
+                            # distinct — log and skip
+                            await record_audit(
+                                action="skipped",
+                                memory_id_a=point_a["id"],
+                                memory_id_b=point_b["id"],
+                                cosine_score=score,
+                                llm_verdict=rel,
+                                llm_reasoning=reasoning,
                             )
-                        except Exception as link_exc:
-                            # Only PK collision is expected; log unexpected errors
-                            if getattr(link_exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-                                report["errors"].append({"error": f"link/{type(link_exc).__name__}"})
-                                logger.warning(
-                                    "Contradiction link %s→%s failed: %s",
-                                    src[:8], tgt[:8], link_exc,
-                                )
+                            report["skipped"] += 1
 
-                        await record_audit(
-                            action="contradiction" if link_type == "contradicts" else "succeeded_by",
-                            memory_id_a=point_a["id"],
-                            memory_id_b=point_b["id"],
-                            content_a=content_a,
-                            content_b=content_b,
-                            cosine_score=score,
-                            llm_verdict=rel,
-                            llm_reasoning=reasoning,
-                        )
-                        report["contradictions"] += 1
+                report["candidates_found"] += new_candidates
+    finally:
+        # Invalidate graph cache if any merges or links were written, even when
+        # a later chunk or bucket aborts with an error.
+        if wrote_graph_change or report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
+            try:
+                from genesis.memory.graph import invalidate_graph_cache
 
-                    else:
-                        # distinct — log and skip
-                        await record_audit(
-                            action="skipped",
-                            memory_id_a=point_a["id"],
-                            memory_id_b=point_b["id"],
-                            cosine_score=score,
-                            llm_verdict=rel,
-                            llm_reasoning=reasoning,
-                        )
-                        report["skipped"] += 1
-
-            report["candidates_found"] += new_candidates
-
-    # Invalidate graph cache if any merges or links created
-    if report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
-        try:
-            from genesis.memory.graph import invalidate_graph_cache
-
-            invalidate_graph_cache()
-        except ImportError:
-            pass
+                invalidate_graph_cache()
+            except ImportError:
+                pass
 
     logger.info(
         "Entity resolution: %d candidates, %d auto-merged, "

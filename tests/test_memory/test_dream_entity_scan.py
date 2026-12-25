@@ -380,3 +380,80 @@ async def test_a_failed_qdrant_mirror_heals_on_the_next_pass(db):
     assert applied == "b"
     assert working.call_args.kwargs["payload"] == {"deprecated": True}
     assert (await _meta(db, "b"))["dream_cycle_run_id"] == "run-1"
+
+
+@pytest.mark.asyncio
+async def test_graph_cache_invalidated_when_later_chunk_aborts_after_merge(db, monkeypatch):
+    """If an earlier chunk writes a merge and a later chunk raises during search,
+    the in-memory graph cache must still be invalidated before the error propagates."""
+    a = _point("a", confidence=0.8, retrieved_count=0, created_at=NOW)
+    b = _point("b", confidence=0.8, retrieved_count=0, created_at=NOW)
+    c = _point("c", confidence=0.8, retrieved_count=0, created_at=NOW)
+    d = _point("d", confidence=0.8, retrieved_count=0, created_at=NOW)
+
+    monkeypatch.setattr(dream_entity_scan, "DEDUP_CHUNK_SIZE", 2)
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        MagicMock(side_effect=lambda _q, ids, **_k: {pid: [0.1] * 8 for pid in ids}),
+    )
+    monkeypatch.setattr("genesis.qdrant.collections.update_payload", MagicMock())
+    invalidate = MagicMock()
+    monkeypatch.setattr("genesis.memory.graph.invalidate_graph_cache", invalidate)
+
+    calls = 0
+
+    async def fake_find(*_a, **_k):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return [(a, b, 0.99)]
+        raise RuntimeError("qdrant search failed")
+
+    monkeypatch.setattr("genesis.memory.entity_resolution.find_dedup_candidates", fake_find)
+
+    with pytest.raises(RuntimeError, match="qdrant search failed"):
+        await dream_entity_scan.run_entity_resolution(
+            qdrant=MagicMock(),
+            db=db,
+            router=AsyncMock(),
+            store=MagicMock(),
+            run_id="test-run-abort",
+            dry_run=False,
+            buckets={("memory", "test"): [a, b, c, d]},
+        )
+
+    invalidate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_graph_cache_not_invalidated_when_aborted_without_writes(db, monkeypatch):
+    """If entity resolution aborts before writing any merge or link, the graph
+    cache is not needlessly invalidated."""
+    a = _point("a", confidence=0.8, retrieved_count=0, created_at=NOW)
+    b = _point("b", confidence=0.8, retrieved_count=0, created_at=NOW)
+
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        MagicMock(return_value={"a": [0.1] * 8, "b": [0.1] * 8}),
+    )
+    invalidate = MagicMock()
+    monkeypatch.setattr("genesis.memory.graph.invalidate_graph_cache", invalidate)
+
+    async def failing_find(*_a, **_k):
+        raise RuntimeError("qdrant search failed")
+
+    monkeypatch.setattr("genesis.memory.entity_resolution.find_dedup_candidates", failing_find)
+
+    with pytest.raises(RuntimeError, match="qdrant search failed"):
+        await dream_entity_scan.run_entity_resolution(
+            qdrant=MagicMock(),
+            db=db,
+            router=AsyncMock(),
+            store=MagicMock(),
+            run_id="test-run-abort-clean",
+            dry_run=False,
+            buckets={("memory", "test"): [a, b]},
+        )
+
+    invalidate.assert_not_called()
+
