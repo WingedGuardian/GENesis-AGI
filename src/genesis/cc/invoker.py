@@ -3868,7 +3868,7 @@ class CCInvoker:
                 while True:
                     try:
                         raw_line = await proc.stdout.readline()
-                    except ValueError:
+                    except ValueError as exc:
                         # Over-limit line. It is unusable either way (no JSON
                         # can be parsed from a truncated span), so the only
                         # question is whether losing it costs the LINE or the
@@ -3878,7 +3878,14 @@ class CCInvoker:
                             # FIRST overrun of this physical line — the only
                             # one that represents a lost event.
                             oversized_dropped += 1
-                            mid_oversized_line = True
+                        # StreamReader.readline() has two over-limit shapes:
+                        # when the separator was not found yet it clears the
+                        # partial buffer, so a later successful read is the
+                        # SAME line's tail. When the separator was already
+                        # buffered beyond the limit it consumes the complete
+                        # line including the newline, so no tail can follow and
+                        # the next read is a new physical line.
+                        mid_oversized_line = "Separator is not found" in str(exc)
                         # Yield explicitly: this branch has no other await, so
                         # without it a readline() that raises WITHOUT consuming
                         # would spin with the event loop locked out and
@@ -3900,12 +3907,12 @@ class CCInvoker:
                         continue
                     if not raw_line:
                         break  # EOF
-                    # A successful read means the over-limit line finally
-                    # ended (this is its unusable tail, which fails to parse
-                    # below like any other garbage). The NEXT raise starts a
-                    # new line and counts again. Remember whether this read is
-                    # that tail: if it is too deep for the decoder, it is still
-                    # the SAME physical line already counted above.
+                    # If a partial over-limit line was cleared, this successful
+                    # read may be its unusable tail. When the separator was
+                    # already buffered, the overrun consumed the whole line and
+                    # mid_oversized_line is false, so this is a new line. If
+                    # the read is that tail and is too deep for the decoder, it
+                    # is still the SAME physical line already counted above.
                     tail_of_oversized_line = mid_oversized_line
                     mid_oversized_line = False
                     line = raw_line.decode(errors="replace").strip()
