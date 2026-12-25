@@ -337,7 +337,11 @@ Easy-to-forget mechanisms:
   #1169 a **thin HTTP client** of `POST /api/genesis/hook/recall`
   (`dashboard/routes/proactive.py` → `memory/proactive.py::proactive_context`
   → the shared `_proactive_impl` engine), with a keyword-only FTS5 fallback
-  when the server can't answer. Latency budget: 4.5s server / 4.75s client
+  when the server can't answer. With `proactive.partial_results` on (default
+  off; P9) the server runs recall's embed-and-vector lane beside its keyword
+  lane under a deadline taken from the route's clock and returns what finished,
+  with a `[Recall partial — skipped: …]` notice line, instead of being cancelled
+  at the limit. Latency budget: 4.5s server / 4.75s client
   (sized to the production engine's measured cold path — embed + a 1.0s
   rerank timebox + retrieval under load; see the #1169 timeout
   investigation), inside the hook wrapper's 10s ceiling. The hook keeps to
