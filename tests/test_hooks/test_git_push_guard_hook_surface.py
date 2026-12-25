@@ -337,6 +337,16 @@ class TestWiredHooksFenceGuardrail:
         assert _mod._is_hook_surface_path(".codex/config.toml")
         assert _mod._is_hook_surface_path("scripts/codex_shared_guards.py")
 
+    def test_antigravity_stdio_policy_and_entry_points_are_gate_surface(self):
+        for path in (
+            "config/mcp_tool_classification.toml",
+            "scripts/codex_external_mcp.py",
+            "scripts/codex_owner_mcp.py",
+            "scripts/genesis_mcp_server.py",
+            "src/genesis/mcp/antigravity_stdio.py",
+        ):
+            assert _mod._is_hook_surface_path(path)
+
 
 class TestRound1P2Regressions:
     """Codex round-1 P2s: record validation, row-count cap, config fence."""

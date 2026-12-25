@@ -54,6 +54,11 @@
 # ── Named hook-surface files (mirrors _HOOK_SURFACE_FILES) ────────────────
 /.claude/settings.json              @WingedGuardian
 /.codex/config.toml                  @WingedGuardian
+/config/mcp_tool_classification.toml    @WingedGuardian
+/scripts/codex_external_mcp.py             @WingedGuardian
+/scripts/codex_owner_mcp.py             @WingedGuardian
+/scripts/genesis_mcp_server.py          @WingedGuardian
+/src/genesis/mcp/antigravity_stdio.py   @WingedGuardian
 /config/protected_paths.yaml        @WingedGuardian
 /config/repo_topology.yaml          @WingedGuardian
 /scripts/bash_safety_hook.sh        @WingedGuardian

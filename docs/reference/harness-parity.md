@@ -8,7 +8,7 @@ the working directory can affect which tools and instructions a session gets.
 | --- | --- | --- | --- |
 | Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
-| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
+| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Restricted stdio support available for qualification. Project activation and write approvals remain pending. |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
 
@@ -29,6 +29,33 @@ The file also records which tools Antigravity will load eagerly when its MCP
 wiring lands. Eager loading controls when tool schemas are available. Writes
 such as storing a memory or changing a session ledger still require their
 normal approvals.
+
+### Antigravity stdio qualification
+
+The project does not start these servers automatically or edit Antigravity
+settings. The [launcher](../../scripts/codex_owner_mcp.py) accepts
+`--antigravity --server <name>` for a dedicated embedded CLI session. Both
+roles use the primary checkout. An older server rejects this invocation.
+The shared launcher ignores inherited Git location overrides. A linked
+worktree whose common Git directory has a nonstandard name must launch
+from the primary checkout instead.
+Keep shared CLI attachment out of qualification until dispatch identity has
+been verified across sessions. The Genesis shared HTTP route is separate and
+does not accept this launch mode.
+
+An owner sees the four catalogs. Genesis admits only the exact preapproved
+server and tool pairs. It refuses all other calls before tool execution,
+including a direct request without prior discovery. This applies in both
+`request-review` and `always-proceed`, even if the client allows a call or
+a hook supplies no decision. In isolated terminal tests on 1.6.1 and 1.6.2,
+saved asks did not reliably prompt in `always-proceed`. Selecting a one-time
+Yes on a synthetic MCP form in `request-review` did not deliver a usable
+confirmation to the server. Approval-required writes remain unavailable.
+
+The launcher's dispatch markers select the existing five health and eight
+memory tools. Outreach and recon stay off for those runs. Audit labels are
+`antigravity` and `antigravity-external`. Preapproved operations can still
+update retrieval metrics or audit records. This step registers no sessions.
 
 ## Project instruction delivery
 

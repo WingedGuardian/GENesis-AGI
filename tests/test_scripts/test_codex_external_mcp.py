@@ -36,17 +36,45 @@ def test_sanitized_environment_preserves_unrelated_values() -> None:
 def test_runtime_root_uses_main_checkout_for_linked_worktree(monkeypatch, tmp_path) -> None:
     main = tmp_path / "main"
     checkout = main / ".claude" / "worktrees" / "feature"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: /placeholder\n")
     common = main / ".git"
     monkeypatch.setattr(
         subject.subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0,
-            stdout=f"{common}\n",
+            stdout=f"{common}\n{common}/worktrees/feature\n",
         ),
     )
 
     assert subject.runtime_root(checkout) == main.resolve()
+
+
+def test_inherited_git_directory_cannot_redirect_the_runtime(monkeypatch, tmp_path):
+    for name in ("primary", "other"):
+        subprocess.run(["git", "init", "-q", str(tmp_path / name)], env={}, check=True)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other/.git"))
+    assert subject.runtime_root(tmp_path / "primary") == tmp_path / "primary"
+    install = tmp_path / "other" / "install"
+    install.mkdir()
+    assert subject.runtime_root(install) == install
+
+
+def test_separate_git_dir_accepts_primary_but_refuses_unresolved_link(tmp_path, monkeypatch):
+    primary, linked, metadata = (tmp_path / name for name in ("primary", "linked", "metadata"))
+    subprocess.run(["git", "init", "-q", f"--separate-git-dir={metadata}", str(primary)], env={}, check=True)
+    assert subject.runtime_root(primary) == primary
+    # A linked worktree has its own git dir and shares the primary's metadata.
+    linked.mkdir()
+    admin = metadata / "worktrees/linked"
+    admin.mkdir(parents=True)
+    (admin / "commondir").write_text("../..\n")
+    (admin / "HEAD").write_text("ref: refs/heads/linked\n")
+    (linked / ".git").write_text(f"gitdir: {admin}\n")
+    monkeypatch.setenv("GIT_DIR", str(metadata))
+    with pytest.raises(SystemExit, match="linked worktree"):
+        subject.runtime_root(linked)
 
 
 def test_runtime_root_falls_back_when_git_is_unavailable(monkeypatch, tmp_path) -> None:

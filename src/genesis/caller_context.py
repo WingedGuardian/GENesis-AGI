@@ -66,7 +66,8 @@ implemented here):
   :attr:`CallerContext.session_id`. Readers that consult both put the
   in-process one first today; a shared service decides that order on purpose.
 
-In stdio and in-process mode, :func:`caller_context` returns exactly what the
+Dedicated Antigravity stdio binds a fixed caller for each request. Outside
+request scope in stdio and in-process mode, :func:`caller_context` returns what the
 environment held at the moment of the call. It is read on every call and never
 cached, because the same tool functions also run in-process in genesis-server.
 Values are kept raw (an empty string stays an empty string) so each reader
@@ -223,7 +224,8 @@ def caller_context_from_env() -> CallerContext:
 
 
 _CODEX_LABEL = "codex"
-_CLIENT_SESSION_NAMES = {_CODEX_LABEL: "Codex session"}
+_ANTIGRAVITY_KINDS = frozenset({"antigravity", "antigravity-external"})
+_CLIENT_SESSION_NAMES = {_CODEX_LABEL: "Codex session", **dict.fromkeys(_ANTIGRAVITY_KINDS, "Antigravity session")}
 # client_kind's label for each caller profile: owner-mode Codex's stdio label and
 # the external-client profiles a stdio server or a shared-service credential sets.
 _PROFILE_KINDS = {
@@ -237,8 +239,7 @@ _CODEX_KINDS = frozenset(kind for kind in _PROFILE_KINDS.values() if kind != "un
 
 
 def client_session_name() -> str:
-    """What to call the caller's session in a message: "Claude Code session"
-    unless the caller is a labelled client with its own name (owner-mode Codex).
+    """Use the labelled client's display name, defaulting to Claude Code.
     Messages that tell the reader to restart use it, so a Codex user is not told
     to restart a Claude Code session; Claude Code's wording stays unchanged.
     """
@@ -252,6 +253,8 @@ def client_kind(external_profile: str | None = None) -> str:
     force for the call, if any (``"validator"`` for the sealed Codex validator);
     a caller outside an MCP tool passes nothing. In order:
 
+    - Antigravity's stdio client label, including its external role. An
+      explicit validator profile still takes precedence.
     - the profile, *external_profile* or else :attr:`CallerContext.profile`:
       ``"codex-sealed"`` (validator), ``"codex-external"`` (external), ``"codex"``
       (owner-mode Codex: the ``codex`` stdio label or the ``interactive``
@@ -269,6 +272,8 @@ def client_kind(external_profile: str | None = None) -> str:
     This is a label for records. Nothing may grant or refuse anything on it.
     """
     ctx = caller_context()
+    if ctx.profile in _ANTIGRAVITY_KINDS and external_profile in (None, "external"):
+        return "antigravity-external" if external_profile else ctx.profile
     profile = external_profile or ctx.profile
     if profile:
         return _PROFILE_KINDS.get(profile, "unknown")
