@@ -505,7 +505,11 @@ def _apply_direct(pid_file: Path) -> tuple:
 _TIER1_PROMPT = """\
 You are supervising a Genesis update. Your role is WATCH AND ESCALATE.
 
-1. Run: bash {update_script} 2>&1
+1. Run, with the Bash tool's timeout set to 7200000: bash {update_script} 2>&1
+   It can run for well over 10 minutes (it first waits up to 10 minutes for
+   running sessions), so wait for it to exit, in the foreground. You are its
+   supervisor: never detach it or hand it to deploy_detached.sh, whatever an
+   advisory about deploys says.
    Capture the FULL output and the exit code.
 
 2. If exit 0 (success):
@@ -591,8 +595,9 @@ If MERGE CONFLICTS:
    - git checkout main
    - git merge update-merge-resolution --ff-only
    - git branch -d update-merge-resolution
-   - Run: bash {update_script} --post-merge 2>&1
-     (--post-merge skips fetch/merge, runs only bootstrap + health)
+   - Run, with the Bash tool's timeout set to 7200000: bash {update_script} --post-merge 2>&1
+     (--post-merge skips fetch/merge, runs only bootstrap + health). Wait for it
+     in the foreground; never detach it, whatever an advisory about deploys says.
    - --post-merge keeps a systemd unit that was edited by hand and names it at
      the end ("kept <unit>: edited by hand"); any update keeps an /etc file
      Genesis manages the same way ("kept-etc <path>: ..."). Never modify,
@@ -653,7 +658,9 @@ IMPORTANT: The main working tree is CLEAN. Work on a temporary branch.
 6. After resolving: git add, git commit --no-edit
 7. git checkout main && git merge update-merge-resolution-opus --ff-only
 8. git branch -d update-merge-resolution-opus
-9. Run: bash {update_script} --post-merge 2>&1
+9. Run, with the Bash tool's timeout set to 7200000: bash {update_script} --post-merge 2>&1
+   Wait for it in the foreground; never detach it, whatever an advisory about
+   deploys says.
 
 --post-merge keeps a systemd unit that was edited by hand and names it at the
 end ("kept <unit>: edited by hand"), and an /etc file Genesis manages the same
@@ -797,6 +804,7 @@ def _apply_supervised(pid_file: Path) -> tuple:
         # The invoker's own set, not a second list: see GH_CREDENTIAL_ENV in the
         # template.
         gh_credential_env=_GH_CREDENTIAL_ENV,
+        bash_max_timeout_ms=UPDATE_BASH_MAX_TIMEOUT_MS,
     )
 
     # Write orchestrator to a temp file (avoids arg-length limits with -c).
@@ -919,9 +927,23 @@ def _spawn_detached_cc(
 #: edits there and reports their Bash changes).
 UPDATE_TIER_ENV = "GENESIS_UPDATE_TIER"
 
+#: Claude Code's Bash tool leaves the foreground at its 2-minute default timeout
+#: and caps a requested timeout at its 10-minute maximum unless these raise them.
+#: update.sh first waits up to 10 minutes for running server sessions, then
+#: bootstraps and waits out the new server's health window, well past both.
+#: MEASURED with `claude -p`: a 150 s command passing no timeout finished in the
+#: foreground with BASH_DEFAULT_TIMEOUT_MS raised, and was moved to the background
+#: at 120 s without it; with BASH_MAX_TIMEOUT_MS raised, an 11 min 37 s
+#: foreground command finished. Both are set so the run does not depend on the
+#: model passing a timeout. 2 hours is the project's timeout floor; the prompts
+#: also ask for it.
+UPDATE_BASH_MAX_TIMEOUT_MS = "7200000"
+_UPDATE_BASH_TIMEOUT_ENV = ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS")
+
 
 def _update_tier_env(env: dict[str, str]) -> dict[str, str]:
     env[UPDATE_TIER_ENV] = "1"
+    env.update(dict.fromkeys(_UPDATE_BASH_TIMEOUT_ENV, UPDATE_BASH_MAX_TIMEOUT_MS))
     return env
 
 
@@ -948,6 +970,8 @@ SCRIPT_FILE = Path(sys.argv[0])
 # (genesis.cc.invoker._GH_CREDENTIAL_ENV), substituted when this script is
 # written, so a name added there reaches these sessions with no edit here.
 GH_CREDENTIAL_ENV = {gh_credential_env!r}
+# The Bash tool's default and ceiling for these sessions (UPDATE_BASH_MAX_TIMEOUT_MS).
+BASH_TIMEOUT_MS = {bash_max_timeout_ms!r}
 
 # The route that started us wrote OUR pid as the deploy marker while it held
 # update.lock (systemd-run --scope execs us, so its pid is ours), and we leave it
@@ -979,7 +1003,7 @@ def spawn_cc(prompt, model, effort=None):
         # genesis imports): function hooks stay off in dispatched sessions.
         # GENESIS_UPDATE_TIER mirrors _update_tier_env: these sessions resolve the
         # update's merge in the main checkout, which main_checkout_guard allows
-        # only for a session carrying it.
+        # only for a session carrying it. The Bash timeouts mirror it too.
         # The gh credential variables are set empty, last, so nothing inherited
         # survives: empty rather than removed, as the invoker pins them. This
         # script's own environment is left as it was started.
@@ -987,6 +1011,8 @@ def spawn_cc(prompt, model, effort=None):
             **os.environ,
             "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "0",
             "GENESIS_UPDATE_TIER": "1",
+            "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
+            "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
             **dict.fromkeys(GH_CREDENTIAL_ENV, ""),
         }}
         proc = subprocess.Popen(

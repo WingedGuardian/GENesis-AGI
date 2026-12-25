@@ -1060,7 +1060,8 @@ too but are NOT in this group; see the warning below before reaching for either.
   coupling to this session, which is what every remaining candidate runs through.
   It is not immunity in general: an OOM kill reaches a systemd unit just as readily.
 
-**Use the launcher:** `scripts/deploy_detached.sh update [--post-merge] [--take-template <x>]...`
+**Use the launcher:** `scripts/deploy_detached.sh update [--post-merge] [--no-wait] [--take-template <x>]...`
+(before it stops genesis-server, an update waits up to 10 minutes for the sessions the server launched; `--no-wait` skips that)
 or `scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items>]`,
 run from the main checkout. It does everything below in one command:
 - checks linger, and noninteractive sudo for an update;

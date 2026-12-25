@@ -145,6 +145,14 @@ def _no_launch(st: dict) -> None:
 # --- the launch itself -----------------------------------------------------
 
 
+def test_update_forwards_no_wait_to_the_script(station):
+    r = _run(station, "update", "--no-wait")
+    assert r.returncode == 0, r.stderr
+    argv = _launch(station)
+    payload = argv[argv.index("--") + 1 :]
+    assert payload == [str(station["repo"] / "scripts" / "update.sh"), "--no-wait"]
+
+
 def test_update_launches_the_script_itself_with_no_shell(station):
     r = _run(station, "update", "--post-merge")
     assert r.returncode == 0, r.stderr

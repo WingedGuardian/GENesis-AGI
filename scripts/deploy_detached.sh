@@ -2,7 +2,7 @@
 # deploy_detached.sh — launch a deploy as a transient systemd unit, detached
 # from the calling session, and confirm it started.
 #
-# Usage: scripts/deploy_detached.sh update [--post-merge] [--take-template <unit|/etc path|etc:*>]... [--take-templates]
+# Usage: scripts/deploy_detached.sh update [--post-merge] [--no-wait] [--take-template <unit|/etc path|etc:*>]... [--take-templates]
 #        scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items|all>]
 #
 # update.sh outlives any Bash tool call (MEASURED 2026-09-16: 1022s against a
@@ -101,6 +101,8 @@ case "$MODE" in
                 --post-merge)
                     [ "$post_merge" = 0 ] || usage "--post-merge given twice"
                     post_merge=1; ARGS+=("$1"); shift ;;
+                --no-wait)
+                    ARGS+=("$1"); shift ;;
                 --take-templates)
                     takes=1; ARGS+=("$1"); shift ;;
                 --take-template)
@@ -113,7 +115,7 @@ case "$MODE" in
                         usage "--take-template value is not a unit name, an /etc path or etc:* (got: $v)"
                     fi
                     takes=1; ARGS+=("$1" "$v"); shift 2 ;;
-                *) usage "update takes --post-merge, --take-template <x> and --take-templates (got: $1)" ;;
+                *) usage "update takes --post-merge, --no-wait, --take-template <x> and --take-templates (got: $1)" ;;
             esac
         done
         if [ "$takes" = 1 ] && [ "${GENESIS_UPDATE_TIER:-}" = "1" ]; then

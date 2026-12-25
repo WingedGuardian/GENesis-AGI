@@ -367,7 +367,7 @@ def _run_update_until_stop(
         f'GENESIS_ROOT="{tmp_path / "cwd"}"\n'
         + _owed_block(text)
         + _func(text, "_write_state")
-        + "_guardian_pause() { :; }\n_guardian_resume() { :; }\n"
+        + "_guardian_pause() { :; }\n_guardian_resume() { :; }\n_announce_ended_sessions() { :; }\n"
         "_drop_own_prestop_state() { :; }\n_flush_deploy_summary() { :; }\n"
         "_ensure_server_down() { return 0; }\n"
         "_stop_genesis_server() { kill -KILL $$; }\n"
