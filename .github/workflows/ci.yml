@@ -43,6 +43,82 @@ jobs:
       - name: Lint
         run: ruff check src/ tests/ scripts/
 
+  mypy:
+    runs-on: ubuntu-latest
+    # Non-blocking on day one: records per-package error counts before any
+    # gating decision. See: https://github.com/WingedGuardian/GENesis-AGI/issues/3926
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install mypy
+        # PINNED, like ruff in the lint job: an unpinned mypy release can
+        # change the strict flag set / diagnostics under this job with no
+        # change in this repo. Pinned to the version verified locally.
+        run: pip install 'mypy==2.4.1'
+      - name: Run mypy
+        # Run mypy on the src/ genesis packages; report errors per-package.
+        # The three packages below carry explicit per-module strict flags in
+        # pyproject.toml (`strict = true` in an override would spill globally).
+        # `--warn-redundant-casts` adds the one global-only strict flag
+        # (`warn_redundant_casts`) for these targeted runs only; NOT
+        # `--strict`, which would re-enable every strict flag globally for
+        # imported non-target modules (silent only hides their diagnostics).
+        # All other packages use the permissive baseline (ignore_missing_imports).
+        run: |
+          # Collect per-package error counts. mypy takes filesystem paths,
+          # not dotted names: `mypy src.genesis.calibration` fails with
+          # "can't read file", so pass the src/genesis/... directories.
+          # --follow-imports=silent keeps imported packages' types for the
+          # analysis but suppresses their diagnostics, so each package's
+          # file counts only errors under that package (measured on cc:
+          # 450 in-package vs 7,315 imported, same in-package set).
+          # Each invocation's output is captured in mypy-results/ (and
+          # echoed to the log via tee) for the upload step below.
+          mkdir -p mypy-results
+          PACKAGES=(
+            "src/genesis/calibration"
+            "src/genesis/cc"
+            "src/genesis/knowledge"
+          )
+          for pkg in "${PACKAGES[@]}"; do
+            echo "=== mypy: $pkg ==="
+            { mypy --warn-redundant-casts --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
+          done
+      - name: Summarize mypy error counts
+        # Per-package counts together in one place (log + job summary), so
+        # they are readable without opening each artifact file. The count is
+        # mypy's own "Found N errors" total per package file; `Success` (or
+        # no Found line) counts as 0, and a missing Found line falls back to
+        # counting `: error:` lines.
+        run: |
+          {
+            echo "## mypy errors per package"
+            echo ""
+            echo "| Package | Errors |"
+            echo "| --- | ---: |"
+            for f in mypy-results/*.txt; do
+              [ -e "$f" ] || continue
+              count="$(grep -oE 'Found [0-9]+ errors?' "$f" | head -n 1 | awk '{print $2}' || true)"
+              if [ -z "$count" ]; then
+                if grep -q '^Success:' "$f"; then count=0; else count="$(grep -c ': error:' "$f" || true)"; fi
+              fi
+              echo "| $(basename "$f" .txt) | $count |"
+              echo "mypy: $(basename "$f" .txt): $count errors"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish mypy results
+        # Upload mypy output as an artifact for review; the job exits 0
+        # (continue-on-error) so it does not block merges until a follow-up
+        # decides which packages to gate on.
+        uses: actions/upload-artifact@v7
+        with:
+          name: mypy-results
+          path: mypy-results/
+          if-no-files-found: ignore
+
   dependency-audit:
     # REPORTS known-vulnerable dependencies in the resolved runtime tree. The audit
     # no longer FAILS — see the step-level continue-on-error below, which is the
