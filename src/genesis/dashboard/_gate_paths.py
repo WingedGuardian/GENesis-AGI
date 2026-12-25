@@ -46,14 +46,23 @@ def _lookup_entries(path: Path, hops: list[int] | None = None) -> set[Path] | No
     ``link`` in ``link/../x`` before going up, while a textual collapse drops
     ``link`` and the directory it points into. ``current`` is always fully
     resolved, so ``..`` is its parent, exactly as the kernel takes it."""
-    hops = hops if hops is not None else [0]
     entries: set[Path] = set()
+    if not _walk_lookup(path, hops if hops is not None else [0], entries, set()):
+        return None
+    return entries
+
+
+def _walk_lookup(path: Path, hops: list[int], entries: set[Path], exits: set[Path]) -> bool:
+    """The walk behind ``_lookup_entries``: adds each entry passed to
+    *entries*, and each directory the walk leaves through a ``..`` step to
+    *exits*. False when the chain cannot be followed (a loop)."""
     raw = path if path.is_absolute() else Path.cwd() / path
     current = Path(raw.anchor)
     for part in raw.parts[1:]:
         if part == ".":
             continue
         if part == "..":
+            exits.add(current)
             current = current.parent
             continue
         entry = current / part
@@ -65,16 +74,15 @@ def _lookup_entries(path: Path, hops: list[int] | None = None) -> set[Path] | No
         if link is not None:
             hops[0] += 1
             if hops[0] > _MAX_LINK_HOPS:
-                return None
-            followed = _lookup_entries(link, hops)
+                return False
+            followed = _walk_lookup(link, hops, entries, exits)
             resolved = _resolve_or_none(entry)
-            if followed is None or resolved is None:
-                return None
-            entries |= followed
+            if not followed or resolved is None:
+                return False
             current = resolved
         else:
             current = entry
-    return entries
+    return True
 
 
 def _touches_gate(path: Path) -> bool:
@@ -103,11 +111,12 @@ def _touches_gate(path: Path) -> bool:
 def created_by_mkdir(path: Path) -> list[Path]:
     """The directories ``path.mkdir(parents=True)`` would create, deepest first.
 
-    A write site judges each of them with ``_touches_gate``: creating a
-    missing ancestor (an uploads root, say) can make a dormant overlay link
-    that runs through it readable. The walk is on the resolved path, the one
+    A write site judges each of them (``_touches_gate`` for the uploads,
+    ``wakes_gate`` for the config writers): creating a missing ancestor (an
+    uploads root, say) can make a dormant overlay link that runs through it
+    readable. The walk is on the resolved path, the one
     mkdir acts on, so a dangling link's missing target is listed too; a path
-    that cannot be resolved is returned as is, which ``_touches_gate`` refuses."""
+    that cannot be resolved is returned as is, which both judges refuse."""
     resolved = _resolve_or_none(path)
     if resolved is None:
         return [path]
@@ -116,6 +125,34 @@ def created_by_mkdir(path: Path) -> list[Path]:
         created.append(resolved)
         resolved = resolved.parent
     return created
+
+
+def wakes_gate(created: Path) -> bool:
+    """Creating the missing directory *created* would make a gate lookup that
+    fails today succeed, changing what the gate loads with nobody asked.
+
+    A directory that is created is empty, so the only lookup it can complete
+    is one that walks INTO it and straight back OUT with ``..``: a link such
+    as ``config/autonomous_cli_policy.local.yaml -> <missing>/../evil.yaml``
+    fails while ``<missing>`` is absent and opens ``evil.yaml`` once it exists.
+    A lookup that ends inside it, or that merely passes through its parent
+    (the user overlay held in ``~/.genesis/config``), still finds nothing
+    after the mkdir, so it is not judged here; ``_touches_gate`` would refuse
+    every first write to a missing config directory for that reason alone.
+
+    *created* is judged by its resolved path against every directory a gate
+    file's lookup leaves by ``..``, recorded with the same walk, link hops and
+    loop limit as ``_lookup_entries``. Unresolvable: True, refuse rather than
+    guess. A gate file whose chain loops is skipped, as ``_touches_gate``
+    skips it: the loader cannot read it either."""
+    target = _resolve_or_none(created)
+    if target is None:
+        return True
+    for gate in _gate_files():
+        exits: set[Path] = set()
+        if _walk_lookup(gate, [0], set(), exits) and target in exits:
+            return True
+    return False
 
 
 def on_gate_chain(entry: Path) -> bool:

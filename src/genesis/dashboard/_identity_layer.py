@@ -15,13 +15,17 @@ import hashlib
 import logging
 from pathlib import Path
 
-from genesis.dashboard._gate_paths import on_gate_chain
+from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
 from genesis.identity import paths as identity_paths
 
 logger = logging.getLogger(__name__)
 
 GATE_REFUSAL = {
     "error": "the approval gate's policy files are changed on the settings page, not via an identity file save"
+}
+STAGING_REFUSAL = {
+    "error": "the missing staging directory this save would create is on the path the "
+    "approval gate loads its policy through; fix that link first"
 }
 
 
@@ -109,6 +113,11 @@ def save_layer(
         return dict(GATE_REFUSAL), 403
     try:
         with identity_paths.locked(identity_dir):
+            # The atomic writer stages in a directory it creates on first use;
+            # creating it can wake a dormant gate lookup link that walks through it.
+            staging = local.parent / identity_paths.STAGING_DIR
+            if any(wakes_gate(d) for d in created_by_mkdir(staging)):
+                return dict(STAGING_REFUSAL), 403
             # Regular-file reads first: a symlink or FIFO is refused before the
             # resolver opens it, so the lock is never held across a blocking read.
             existing = identity_paths.read_regular(local)

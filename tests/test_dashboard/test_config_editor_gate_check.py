@@ -9,6 +9,8 @@ with any falsy value counting as off.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from flask import Flask
 
@@ -1036,6 +1038,206 @@ def test_a_settings_save_never_replaces_a_file_the_overlay_links_to(
     assert resp.status_code == 403
     assert other.read_text() == "manual_approval_required: true\n"
     assert _gate(config_dir) is True
+
+
+@pytest.fixture()
+def real_layout(memory_editor, tmp_path, monkeypatch):
+    """The production layout: the dir the settings writers create IS the dir
+    the gate reads its user overlay from (``~/.genesis/config``), missing here,
+    under an install home that exists. ``plant`` puts a dormant repo-side
+    overlay link that walks into the missing dir and back out by ``..`` to a
+    policy that turns approval off."""
+    import genesis._config_overlay as overlay_mod
+    import genesis.util.tz as tz_mod
+    from genesis.env import _invalidate_local_config
+
+    client, config_dir, _user_dir, _memory_dir, _events = memory_editor
+    home = tmp_path / "home"
+    install = home / ".genesis"
+    install.mkdir(parents=True)
+    missing = install / "config"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(overlay_mod, "_user_config_dir", lambda: missing)
+    monkeypatch.setattr("genesis.mcp.health.settings._CONFIG_DIR", config_dir)
+    monkeypatch.setattr("genesis.mcp.health.settings._USER_CONFIG_DIR", missing)
+    # The timezone route: no real clock alignment, and its caches restored.
+    monkeypatch.setattr("genesis.dashboard.routes.state._start_clock_alignment", lambda: "started")
+    monkeypatch.delenv("USER_TIMEZONE", raising=False)
+    monkeypatch.setattr(tz_mod, "_USER_TZ", tz_mod._USER_TZ)
+    _invalidate_local_config()
+    (install / "policy-off.yaml").write_text("manual_approval_required: false\n")
+
+    def plant():
+        (config_dir / LOCAL).symlink_to(f"{missing}/../policy-off.yaml")
+
+    yield client, config_dir, missing, plant
+    _invalidate_local_config()
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_backup_schedule_change_never_creates_a_dir_that_wakes_a_gate_link(
+    real_layout, tmp_path, monkeypatch, linked
+):
+    """The backup page writes a systemd drop-in, creating its directory when
+    missing; a dormant gate link through that directory is refused first."""
+    import genesis.dashboard.routes.backup as backup_mod
+
+    _client, config_dir, _missing, _plant = real_layout
+    dropin_dir = tmp_path / "home" / ".config" / "systemd" / "user" / "genesis-backup.timer.d"
+    monkeypatch.setattr(backup_mod, "_TIMER_DROPIN", dropin_dir / "schedule.conf")
+    monkeypatch.setattr(backup_mod, "_systemctl", lambda *a, **k: type("R", (), {"returncode": 0})())
+    if linked:
+        (config_dir / LOCAL).symlink_to(f"{dropin_dir}/../../../../.genesis/policy-off.yaml")
+    assert _gate(config_dir) is True
+    interval = next(iter(backup_mod._INTERVAL_TO_CALENDAR))
+    assert backup_mod._set_timer_schedule(interval) is (not linked)
+    assert dropin_dir.exists() is (not linked)
+    if linked:
+        assert _gate(config_dir) is True
+        dropin_dir.mkdir(parents=True)
+        assert _gate(config_dir) is False  # the link was live: the refusal mattered
+
+
+_CREATING_SAVES = [
+    ("/api/genesis/settings/surplus", "put", {"enabled": True}),
+    ("/api/genesis/surplus/config", "put", {"enabled": True}),
+    ("/api/genesis/settings/autonomous_cli_policy", "put", {"manual_approval_required": True}),
+    ("/api/genesis/settings/timezone", "post", {"timezone": "America/New_York"}),
+]
+
+
+@pytest.mark.parametrize(("route", "method", "payload"), _CREATING_SAVES)
+def test_a_save_never_creates_a_config_dir_that_wakes_a_gate_link(
+    real_layout, route, method, payload
+):
+    """Every writer that creates a missing ``~/.genesis/config`` first is
+    refused while a dormant gate link walks through it: creating it would turn
+    approval off unasked. Judged for the gate's own domain too, since the woken
+    link is not what the confirmation step looks at."""
+    client, config_dir, missing, plant = real_layout
+    plant()
+    assert _gate(config_dir) is True
+    resp = getattr(client, method)(route, json=payload)
+    assert resp.status_code == 403, resp.get_json()
+    assert "missing config directory" in resp.get_json()["error"]
+    assert not missing.exists()
+    assert _gate(config_dir) is True
+
+
+@pytest.mark.parametrize(("route", "method", "payload"), _CREATING_SAVES)
+def test_a_save_still_creates_a_missing_config_dir(real_layout, route, method, payload):
+    """The control, and the regression the first form of this check had: the
+    user overlay lives in the missing dir, but with no link walking through it
+    nothing wakes, so the save creates the dir as it always has."""
+    client, config_dir, missing, _plant = real_layout
+    resp = getattr(client, method)(route, json=payload)
+    assert resp.status_code == 200, resp.get_json()
+    assert missing.is_dir()
+    assert _gate(config_dir) is True
+
+
+def test_the_planted_link_really_wakes(real_layout):
+    """The protection tests' fixture is live: creating the dir by hand turns
+    approval off, which is exactly what the refused saves would have done."""
+    _client, config_dir, missing, plant = real_layout
+    plant()
+    missing.mkdir(parents=True)
+    assert _gate(config_dir) is False
+
+
+def test_a_refused_secrets_lever_save_runs_no_lever_step(real_layout, monkeypatch):
+    """Refused before any side effect: the secrets lever's period step never
+    runs for a save the created-dir check refuses. The control half shows the
+    patched step is the one the route calls."""
+    client, config_dir, missing, plant = real_layout
+    calls = []
+
+    async def _end(*args, **kwargs):
+        calls.append("end")
+
+    async def _apply(*args, **kwargs):
+        calls.append("apply")
+
+    settings_mod = "genesis.mcp.health.settings"
+    route_mod = "genesis.dashboard.routes.settings"
+    monkeypatch.setattr(f"{settings_mod}.end_file_viewer_secrets_period_before_enable", _end)
+    monkeypatch.setattr(f"{settings_mod}.apply_file_viewer_secrets_transition", _apply)
+    monkeypatch.setattr(f"{route_mod}.has_verified_credential", lambda: True)
+    monkeypatch.setattr(f"{route_mod}.file_viewer_secrets_visible", lambda: False)
+    plant()
+    resp = client.put("/api/genesis/settings/file_viewer_secrets", json={"mode": "on"})
+    assert resp.status_code == 403, resp.get_json()
+    assert calls == [] and not missing.exists()
+    (config_dir / LOCAL).unlink()
+    resp = client.put("/api/genesis/settings/file_viewer_secrets", json={"mode": "on"})
+    assert resp.status_code == 200, resp.get_json()
+    assert calls == ["end", "apply"]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_identity_layer_save_never_creates_a_staging_dir_that_wakes_a_gate_link(
+    real_layout, tmp_path, linked
+):
+    """The layer writer stages in ``<identity>/.staging``, created on first use;
+    a dormant gate link walking through it is refused before it exists. With no
+    link, the save goes through."""
+    client, config_dir, _missing, _plant = real_layout
+    identity = tmp_path / "identity"
+    (identity / "STEERING.md").write_text("# Steering\n")
+    (identity / "policy-off.yaml").write_text("manual_approval_required: false\n")
+    if linked:
+        (config_dir / LOCAL).symlink_to(f"{identity}/.staging/../policy-off.yaml")
+    assert _gate(config_dir) is True
+    data = client.get("/api/genesis/config-files/STEERING.md").get_json()
+    resp = _put(client, "STEERING.md", "# Steering\n\nnew\n", version=data["version"])
+    if linked:
+        assert resp.status_code == 403, resp.get_json()
+        assert "missing staging directory" in resp.get_json()["error"]
+        assert not (identity / ".staging").exists()
+        assert not (identity / "STEERING.local.md").exists()
+        assert _gate(config_dir) is True
+        (identity / ".staging").mkdir()  # the link is live: this is what was refused
+        assert _gate(config_dir) is False
+    else:
+        assert resp.status_code == 200, resp.get_json()
+        assert "new" in (identity / "STEERING.local.md").read_text()
+        assert _gate(config_dir) is True
+
+
+def test_wakes_gate_judges_only_a_dir_a_lookup_leaves_by_dotdot(real_layout, tmp_path):
+    """A created dir is empty, so only a lookup that enters it and leaves by
+    ``..`` can change. The user config dir merely HOLDS the user overlay: it
+    touches the gate's lookup path, but creating it wakes nothing."""
+    from genesis.dashboard._gate_paths import _touches_gate, wakes_gate
+
+    _client, _config_dir, missing, plant = real_layout
+    assert _touches_gate(missing) is True
+    assert wakes_gate(missing) is False
+    assert wakes_gate(missing.parent) is False
+    plant()
+    assert wakes_gate(missing) is True
+    assert wakes_gate(missing / "deeper") is False
+
+
+def test_wakes_gate_follows_a_link_before_going_up(real_layout, tmp_path):
+    """A hop through a link is walked as the kernel walks it: the dir the
+    link's own target leaves by ``..`` is judged, not a textual collapse."""
+    from genesis.dashboard._gate_paths import wakes_gate
+
+    _client, config_dir, missing, _plant = real_layout
+    hop = tmp_path / "hop"
+    hop.symlink_to(f"{missing}/sub/../..")
+    (config_dir / LOCAL).symlink_to(f"{hop}/policy-off.yaml")
+    assert wakes_gate(missing / "sub") is True
+    assert wakes_gate(missing) is True
+
+
+def test_wakes_gate_refuses_what_it_cannot_resolve(real_layout, tmp_path):
+    from genesis.dashboard._gate_paths import wakes_gate
+
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    assert wakes_gate(tmp_path / "a" / "x") is True
 
 
 def test_other_settings_still_save(memory_editor, monkeypatch):

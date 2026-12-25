@@ -8,7 +8,7 @@ from flask import jsonify, request
 
 from genesis._config_overlay import ConfigWriteLockError
 from genesis.dashboard._blueprint import _async_route, blueprint
-from genesis.dashboard._gate_paths import on_gate_chain
+from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
 from genesis.dashboard.auth import has_verified_credential
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
@@ -213,6 +213,23 @@ def _replaces_a_gate_file(local_file: str) -> bool:
     return on_gate_chain(entry)
 
 
+CREATES_GATE_DIR_ERROR = (
+    "the missing config directory this save would create is on the path the approval "
+    "gate loads its policy through; fix that link first"
+)
+
+
+def _creates_gate_dirs() -> bool:
+    """The overlay writer creates the user config dir when it is missing, before
+    the entry exists; creating it can wake a dormant gate lookup link that walks
+    through it (``wakes_gate``). Judged for every domain, the gate's own
+    included: a woken link would change the policy without the confirmation
+    step seeing it."""
+    from genesis.mcp.health import settings as mcp_settings
+
+    return any(wakes_gate(d) for d in created_by_mkdir(mcp_settings._USER_CONFIG_DIR))
+
+
 @blueprint.route("/api/genesis/settings/<domain_name>", methods=["PUT"])
 @_async_route
 async def settings_update(domain_name: str):
@@ -268,6 +285,11 @@ async def settings_update(domain_name: str):
                 return jsonify({
                     "error": "Turning file_viewer_secrets on requires a signed-in dashboard session",
                 }), 403
+
+            # Before the confirmation below, so nobody is asked to confirm a save
+            # that is then refused, and before any side effect.
+            if _creates_gate_dirs():
+                return jsonify({"error": CREATES_GATE_DIR_ERROR}), 403
 
             # Protected key: disabling the mandatory approval gate requires explicit
             # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
