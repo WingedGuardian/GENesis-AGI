@@ -24,6 +24,7 @@ from genesis.recon.account_activity import (
     _event_hash,
     _parse_paged,
     _pending_hash,
+    thread_reply_facts,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -109,8 +110,21 @@ def _stub_gather(
     async def not_automation(login, denylist):
         return False
 
+    async def fake_reply_facts(ev, denylist=None):
+        return {
+            "maintainer_replied": None,
+            "last_maintainer_reply_at": None,
+            "maintainer_reply_count": None,
+            "only_bot_replies_since_event": None,
+            "bot_reply_count": None,
+            "non_maintainer_human_reply_count": None,
+            "reply_count_since_event": None,
+            "engagement_status": "reply facts unavailable",
+        }
+
     mon._poll_repo = fake_poll
     mon._is_automation = not_automation
+    mon._reply_facts_for_event = fake_reply_facts
 
 
 def _mon(db, status: OutreachStatus = OutreachStatus.DELIVERED):
@@ -882,6 +896,424 @@ async def test_newest_human_wins_not_the_first_found(db, monkeypatch):
     )
     _, items = await mon._poll_notifications("me", _SINCE, _WM, _REASONS, set(), 100)
     assert items[0]["actor"] == "newest"
+
+
+def test_thread_reply_facts_fixture_bot_only_replies():
+    """Issue #4675 fixture: contributor comment, bot review, contributor reply to bot.
+
+    Only bot accounts replied; no maintainer replied. The digest must be able to
+    state that fact and must never infer "someone may be engaging".
+    """
+    rows = [
+        {
+            "user": {"login": "outside-contributor"},
+            "author_association": "NONE",
+            "created_at": "2026-11-14T10:00:00Z",
+            "body": "plan: I will fix this",
+        },
+        {
+            "user": {"login": "review-bot[bot]"},
+            "author_association": "NONE",
+            "created_at": "2026-11-14T11:00:00Z",
+            "body": "automated review feedback",
+        },
+        {
+            "user": {"login": "outside-contributor"},
+            "author_association": "NONE",
+            "created_at": "2026-11-14T12:00:00Z",
+            "body": "thanks, fixed",
+        },
+    ]
+    facts = thread_reply_facts(
+        rows,
+        since="2026-11-14T10:00:00Z",
+        contributor="outside-contributor",
+        owner="repo-owner",
+    )
+    assert facts["maintainer_replied"] is False
+    assert facts["last_maintainer_reply_at"] is None
+    assert facts["maintainer_reply_count"] == 0
+    assert facts["only_bot_replies_since_event"] is True
+    assert facts["bot_reply_count"] == 1
+    assert facts["non_maintainer_human_reply_count"] == 0
+    # The rendered status must be factual and must not guess engagement.
+    from genesis.recon.account_activity import _format_engagement_status
+
+    status = _format_engagement_status(facts).lower()
+    assert "no maintainer reply yet" in status
+    assert "1 bot reply" in status
+    assert "may be engaging" not in status
+    assert "someone may" not in status
+
+
+def test_thread_reply_facts_maintainer_reply_is_reported():
+    rows = [
+        {
+            "user": {"login": "outside-contributor"},
+            "author_association": "NONE",
+            "created_at": "2026-11-14T10:00:00Z",
+        },
+        {
+            "user": {"login": "maintainer"},
+            "author_association": "MEMBER",
+            "created_at": "2026-11-14T11:00:00Z",
+        },
+    ]
+    facts = thread_reply_facts(
+        rows,
+        since="2026-11-14T10:00:00Z",
+        contributor="outside-contributor",
+        owner="repo-owner",
+    )
+    assert facts["maintainer_replied"] is True
+    assert facts["maintainer_reply_count"] == 1
+    assert facts["last_maintainer_reply_at"] == "2026-11-14T11:00:00Z"
+    assert facts["only_bot_replies_since_event"] is False
+
+
+def test_thread_reply_facts_owner_counts_as_maintainer():
+    rows = [
+        {
+            "user": {"login": "owner-login"},
+            "author_association": "OWNER",
+            "created_at": "2026-11-14T11:00:00Z",
+        }
+    ]
+    facts = thread_reply_facts(rows, since="2026-11-14T10:00:00Z", contributor="someone", owner="owner-login")
+    assert facts["maintainer_replied"] is True
+
+
+async def test_gather_records_reply_facts_on_activity_observation(db, monkeypatch, tmp_path):
+    """Recorded github_account_activity includes reply facts, not engagement guesses."""
+    mon, _ = _mon(db)
+    wm = "2026-11-14T13:00:00Z"
+    ev = _ev(created_at="2026-11-14T10:00:00Z", num=4611, kind="issue")
+    _stub_gather(mon, monkeypatch, tmp_path, mode="observe", events_by_repo={"owner/repo": [ev]}, wm=wm)
+    # Pre-seed cursor so the repo is not baselined.
+    monkeypatch.setattr("genesis.recon.account_activity.genesis_home", lambda: tmp_path)
+    (tmp_path / "github_steward").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "github_steward" / "cursors.json").write_text(
+        json.dumps({"version": 1, "cursors": {"owner/repo": "2026-11-14T09:00:00Z"}})
+    )
+
+    async def fake_reply_facts(ev, denylist=None):
+        return {
+            "maintainer_replied": False,
+            "last_maintainer_reply_at": None,
+            "maintainer_reply_count": 0,
+            "only_bot_replies_since_event": True,
+            "bot_reply_count": 1,
+            "non_maintainer_human_reply_count": 0,
+            "reply_count_since_event": 1,
+            "engagement_status": "no maintainer reply yet; 1 bot reply",
+        }
+
+    monkeypatch.setattr(mon, "_reply_facts_for_event", fake_reply_facts)
+    res = await mon.gather()
+    assert res.new_events == 1
+    row = await (
+        await db.execute("SELECT content FROM observations WHERE type='github_account_activity'")
+    ).fetchone()
+    payload = json.loads(row["content"])
+    assert payload["maintainer_replied"] is False
+    assert payload["only_bot_replies_since_event"] is True
+    assert payload["bot_reply_count"] == 1
+    assert "no maintainer reply yet" in payload["engagement_status"].lower()
+    assert "may be engaging" not in payload["engagement_status"].lower()
+
+
+def test_thread_reply_facts_incomplete_read_preserves_unknown_for_absence():
+    """A partial read must not render 'no maintainer reply yet': the unread
+    surface might hold that reply. Positive maintainer evidence survives."""
+    from genesis.recon.account_activity import _format_engagement_status
+
+    bot_rows = [
+        {
+            "user": {"login": "review-bot[bot]"},
+            "author_association": "NONE",
+            "created_at": "2026-11-14T11:00:00Z",
+            "body": "automated review feedback",
+        }
+    ]
+    facts = thread_reply_facts(
+        bot_rows,
+        since="2026-11-14T10:00:00Z",
+        contributor="outside-contributor",
+        owner="repo-owner",
+        complete=False,
+    )
+    assert facts["maintainer_replied"] is None
+    assert facts["only_bot_replies_since_event"] is None
+    assert facts["bot_reply_count"] is None
+    assert _format_engagement_status(facts) == "reply facts unavailable"
+
+    maintainer_rows = bot_rows + [
+        {
+            "user": {"login": "maintainer"},
+            "author_association": "MEMBER",
+            "created_at": "2026-11-14T12:00:00Z",
+            "body": "thanks",
+        }
+    ]
+    facts = thread_reply_facts(
+        maintainer_rows,
+        since="2026-11-14T10:00:00Z",
+        contributor="outside-contributor",
+        owner="repo-owner",
+        complete=False,
+    )
+    assert facts["maintainer_replied"] is True
+    assert facts["maintainer_reply_count"] == 1
+
+
+async def test_gather_real_reply_facts_bot_only(db, monkeypatch, tmp_path):
+    """Real collection path (no _reply_facts_for_event stub): gather() reads
+    the thread surfaces, facts land in the github_account_activity content
+    the digest session summarizes, and a bot-only thread says so."""
+    mon, _ = _mon(db)
+    ev = _ev(actor="outside-contributor", kind="pr", num=1, created_at="2026-11-14T10:00:00Z")
+    _stub_gather(
+        mon,
+        monkeypatch,
+        tmp_path,
+        mode="observe",
+        events_by_repo={"owner/repo": [ev]},
+        wm="2026-11-14T13:00:00Z",
+    )
+    # Undo the shared helper's collector stub: exercise the real one.
+    del mon._reply_facts_for_event
+    subject = "https://api.github.com/repos/owner/repo/pulls/1"
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            [[]],
+            surfaces={
+                f"{subject}/reviews": [
+                    {
+                        "user": {"login": "review-bot[bot]"},
+                        "author_association": "NONE",
+                        "submitted_at": "2026-11-14T11:00:00Z",
+                        "body": "automated review feedback",
+                    }
+                ],
+                f"{subject}/comments": [
+                    {
+                        "user": {"login": "outside-contributor"},
+                        "author_association": "NONE",
+                        "created_at": "2026-11-14T12:00:00Z",
+                        "body": "thanks, fixed",
+                    }
+                ],
+            },
+            threads={
+                subject: {
+                    "user": {"login": "outside-contributor"},
+                    "author_association": "NONE",
+                    "created_at": "2026-11-14T10:00:00Z",
+                }
+            },
+        ),
+    )
+    (tmp_path / "github_steward").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "github_steward" / "cursors.json").write_text(
+        json.dumps({"version": 1, "cursors": {"owner/repo": "2026-11-14T09:00:00Z"}})
+    )
+
+    res = await mon.gather()
+    assert res.new_events == 1
+    row = await (
+        await db.execute("SELECT content FROM observations WHERE type='github_account_activity'")
+    ).fetchone()
+    payload = json.loads(row["content"])
+    assert payload["maintainer_replied"] is False
+    assert payload["only_bot_replies_since_event"] is True
+    assert payload["bot_reply_count"] == 1
+    assert payload["reply_facts_complete"] is True
+    assert payload["engagement_status"] == "no maintainer reply yet; 1 bot reply"
+
+
+async def test_reply_facts_denylisted_collaborator_is_bot_not_maintainer(db, monkeypatch):
+    """A denylisted user-account bot with COLLABORATOR association is a bot
+    reply, never maintainer engagement (the collector forwards the denylist
+    even when _is_automation is stubbed to a plain human verdict)."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    ev = _ev(actor="outside-contributor", kind="pr", num=1, created_at="2026-11-14T10:00:00Z")
+    subject = "https://api.github.com/repos/owner/repo/pulls/1"
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            [[]],
+            surfaces={
+                f"{subject}/reviews": [
+                    {
+                        "user": {"login": "review-bot-user"},
+                        "author_association": "COLLABORATOR",
+                        "submitted_at": "2026-11-14T11:00:00Z",
+                        "body": "automated review",
+                    }
+                ]
+            },
+            threads={subject: _rc("outside-contributor", "2026-11-14T10:00:00Z")},
+        ),
+    )
+    facts = await mon._reply_facts_for_event(ev, {"review-bot-user"})
+    assert facts["maintainer_replied"] is False
+    assert facts["bot_reply_count"] == 1
+    assert facts["only_bot_replies_since_event"] is True
+
+
+async def test_reply_facts_incomplete_read_is_unknown_not_bot_only(db, monkeypatch):
+    """Conversation comments fail to load while the bot review does: the
+    collector must report unknown, not 'no maintainer reply yet'."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    ev = _ev(actor="outside-contributor", kind="pr", num=1, created_at="2026-11-14T10:00:00Z")
+    subject = "https://api.github.com/repos/owner/repo/pulls/1"
+    inner = _fake_notif_gh(
+        [[]],
+        surfaces={
+            f"{subject}/reviews": [
+                {
+                    "user": {"login": "review-bot[bot]"},
+                    "author_association": "NONE",
+                    "submitted_at": "2026-11-14T11:00:00Z",
+                    "body": "automated review feedback",
+                }
+            ]
+        },
+        threads={subject: _rc("outside-contributor", "2026-11-14T10:00:00Z")},
+    )
+
+    async def fail_conversation(*args, **kwargs):
+        if "/issues/1/comments?" in args[2]:
+            return False, ""
+        return await inner(*args, **kwargs)
+
+    monkeypatch.setattr("genesis.recon.account_activity.run_gh_checked", fail_conversation)
+    facts = await mon._reply_facts_for_event(ev, set())
+    assert facts["maintainer_replied"] is None
+    assert facts["only_bot_replies_since_event"] is None
+    assert facts["engagement_status"] == "reply facts unavailable"
+    assert facts["reply_facts_complete"] is False
+
+
+async def test_reply_facts_unreadable_author_preserves_uncertainty(db, monkeypatch):
+    """A reply row with no readable login (e.g. deleted account) alongside a bot
+    reply must mark reply facts incomplete/unknown instead of bot-only."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    ev = _ev(actor="outside-contributor", kind="pr", num=1, created_at="2026-11-14T10:00:00Z")
+    subject = "https://api.github.com/repos/owner/repo/pulls/1"
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            [[]],
+            surfaces={
+                f"{subject}/reviews": [
+                    {
+                        "user": {"login": "review-bot[bot]"},
+                        "author_association": "NONE",
+                        "submitted_at": "2026-11-14T11:00:00Z",
+                        "body": "automated review feedback",
+                    }
+                ],
+                f"{subject}/comments": [
+                    {
+                        "user": None,
+                        "author_association": "NONE",
+                        "created_at": "2026-11-14T11:30:00Z",
+                        "body": "reply from deleted account",
+                    }
+                ],
+            },
+            threads={subject: _rc("outside-contributor", "2026-11-14T10:00:00Z")},
+        ),
+    )
+    facts = await mon._reply_facts_for_event(ev, set())
+    assert facts["maintainer_replied"] is None
+    assert facts["only_bot_replies_since_event"] is None
+    assert facts["engagement_status"] == "reply facts unavailable"
+    assert facts["reply_facts_complete"] is False
+
+
+async def test_subject_for_event_does_not_misclassify_repo_named_pull(db):
+    """An issue comment in a repo named 'pull' must map to the Issue endpoint,
+    not PullRequest, while a PR comment in that same repo maps to PullRequest."""
+    mon, _ = _mon(db)
+    issue_ev = ActivityEvent(
+        repo="owner/pull",
+        kind="comment",
+        node_id="IC_1",
+        actor="outside-contributor",
+        number=5,
+        title="Issue comment",
+        url="https://github.com/owner/pull/issues/5#issuecomment-1",
+        created_at="2026-11-14T10:00:00Z",
+    )
+    url, stype = await mon._subject_for_event(issue_ev, "owner", "pull")
+    assert url == "https://api.github.com/repos/owner/pull/issues/5"
+    assert stype == "Issue"
+
+    pr_ev = ActivityEvent(
+        repo="owner/pull",
+        kind="comment",
+        node_id="IC_2",
+        actor="outside-contributor",
+        number=5,
+        title="PR comment",
+        url="https://github.com/owner/pull/pull/5#issuecomment-2",
+        created_at="2026-11-14T10:00:00Z",
+    )
+    url_pr, stype_pr = await mon._subject_for_event(pr_ev, "owner", "pull")
+    assert url_pr == "https://api.github.com/repos/owner/pull/pulls/5"
+    assert stype_pr == "PullRequest"
+
+
+async def test_notification_items_carry_subject_and_reply_facts(db, monkeypatch):
+    """Items returned by _poll_notifications carry subject_url/subject_type,
+    so the notification collector works on the normal polling path."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    pages = [
+        [
+            _notif(
+                reason="mention", repo="me/myrepo", tid="pr", subject_url=_PULL, stype="PullRequest"
+            )
+        ]
+    ]
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            pages,
+            surfaces={
+                f"{_PULL}/comments": [_rc("outsider", "2026-08-06T02:00:00Z")],
+                f"{_PULL}/reviews": [
+                    {
+                        "user": {"login": "maintainer"},
+                        "author_association": "MEMBER",
+                        "submitted_at": "2026-08-06T04:45:00Z",
+                        "body": "lgtm",
+                    }
+                ],
+            },
+            threads={_PULL: _rc("me", "2026-08-01T00:00:00Z")},
+        ),
+    )
+    _, items = await mon._poll_notifications("me", _SINCE, _WM, _REASONS, set(), 100)
+    assert items[0]["subject_url"] == _PULL
+    assert items[0]["subject_type"] == "PullRequest"
+
+    facts = await mon._reply_facts_for_notification(items[0], set())
+    assert facts["maintainer_replied"] is True
+
+    await mon._record_notification(items[0], "observe", set())
+    row = await (
+        await db.execute("SELECT content FROM observations WHERE type='github_account_activity'")
+    ).fetchone()
+    payload = json.loads(row["content"])
+    assert payload["maintainer_replied"] is True
+    assert payload["engagement_status"].startswith("maintainer replied")
 
 
 async def test_an_edit_counts_as_acting(db, monkeypatch):
