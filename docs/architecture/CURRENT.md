@@ -2429,7 +2429,10 @@ the shared banner is not an assertion about all concurrent sessions.
   ACKing, and posts the disclosed full result back as the reply. `peer_collected`
   holds each message's state and texts; `peer_collect` in outreach.yaml sets the
   per-context and per-day loop brakes. A turn cut off by a restart after it started
-  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  is held for the owner (one that never started is retried). A turn cut off at its
+  deadline after it started replies with the partial answer it committed and is not
+  retried (`cc/turn_capture.py` builds it; one that never started is retried).
+  Owner levers: `peers remote` and
   `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:

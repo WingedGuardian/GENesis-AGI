@@ -7,6 +7,11 @@ per assistant ``message.id`` over the main agent and its helpers (lines split fr
 one message repeat its usage: MEASURED, 260 assistant lines over 134 message ids
 on 40 transcripts). It never raises and does no I/O: the callback is awaited
 inline by the stream reader, and an exception there kills the child.
+
+It also keeps what a turn cut off at its deadline returns as its partial answer
+(#5933, D6): the main agent's text since its last tool call, each helper's latest
+finding, and the files any agent wrote. The stream carries only finished
+messages, so a report still being written at the cut-off is not there.
 """
 
 from __future__ import annotations
@@ -18,7 +23,10 @@ import os
 import re
 import stat
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PurePath
+
+from genesis.peers.disclosure_scan import result_fits
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +44,36 @@ _USAGE_KEYS = (
 _MAX_COUNT = 2**53
 # CC session ids are UUIDs; the id names the transcript file, so nothing else is kept.
 _SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+# D6: the "Findings so far" section stays within this many UTF-8 bytes; the
+# newest finding is kept whole past it.
+FINDINGS_BUDGET = 64 * 1024
+_HELPER_TOOLS = frozenset({"Agent", "Task"})
+_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+_SEP = "\n\n"
+_FINDINGS_HEADING = "Findings so far:"
+# Room kept in the findings budget for the line that counts what was left out.
+_LEFT_OUT_RESERVE = 96
+
+
+def _clean(text: str) -> str:
+    """Text that always encodes: JSON can carry a lone surrogate, which would make
+    every later ``encode`` (and the artifact write) raise. It becomes ``?``."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _texts(content) -> list[str]:
+    """The text blocks of a message or tool-result content, as strings."""
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [
+        b["text"]
+        for b in content
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    ]
 
 
 def _count(value) -> int | None:
@@ -97,6 +135,20 @@ class TurnCapture:
     # Latest snapshot per message id; messages with no id are summed as they come.
     _by_message: dict[str, dict[str, int]] = field(default_factory=dict)
     _unkeyed: dict[str, int] = field(default_factory=dict)
+    # D6: when the stream started (the partial's "after N minutes"), the main
+    # agent's text since its last tool call, each helper's latest finding with its
+    # arrival number (latest wins, AM-4), and the paths any agent wrote.
+    started_at: datetime | None = None
+    _main_text: list[str] = field(default_factory=list)
+    _helpers: dict[str, tuple[int, str]] = field(default_factory=dict)
+    # The main agent's Agent calls: only their ids are helpers (a helper's own
+    # background Bash task also sends task notifications, under its own id).
+    _registered: set[str] = field(default_factory=set)
+    _arrivals: int = 0
+    # A write call's path waits under its tool_use id until its result arrives;
+    # only a write whose result is not an error is a file written.
+    _pending_writes: dict[str, str] = field(default_factory=dict)
+    _files: dict[str, None] = field(default_factory=dict)
 
     def observe(self, event) -> bool:
         """Record what this event shows. True only for the turn's FIRST init event."""
@@ -108,8 +160,18 @@ class TurnCapture:
 
     def _observe(self, event) -> bool:
         self.saw_stream = True
+        if self.started_at is None:
+            self.started_at = datetime.now(UTC)
         raw = getattr(event, "raw", None)
         kind = getattr(event, "event_type", None)
+        # A line the harness wrote itself (a usage-limit or API-error notice) is not
+        # an answer: it must not replace a finding or join the main text. The
+        # invoker's output collector skips it the same way.
+        if isinstance(raw, dict) and not getattr(event, "is_synthetic", False):
+            try:
+                self._observe_partial(raw)
+            except Exception:  # noqa: BLE001 - the partial never costs the usage record
+                logger.debug("Turn capture skipped an event's partial text", exc_info=True)
         if kind == "result":
             self.result_seen = True
             if isinstance(raw, dict):
@@ -153,6 +215,138 @@ class TurnCapture:
                 if value is not None:
                     self._unkeyed[name] = self._unkeyed.get(name, 0) + value
         return False
+
+    def _observe_partial(self, raw: dict) -> None:
+        kind = raw.get("type")
+        parent = raw.get("parent_tool_use_id")
+        message = raw.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if kind == "assistant" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    self._tool_use(block, main=not parent)
+            if not parent:
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        self._main_text = []  # text since the main agent's last tool call
+                    elif (
+                        isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and isinstance(block.get("text"), str)
+                    ):
+                        self._main_text.append(_clean(block["text"]))
+            elif parent in self._registered:
+                found = _SEP.join(t for t in _texts(content) if t.strip())
+                if found:
+                    self._note(parent, found)
+        elif kind == "user" and isinstance(content, list):
+            results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
+            for block in results:  # any agent's write: main and helpers alike
+                tid = block.get("tool_use_id")
+                path = self._pending_writes.pop(tid, None) if isinstance(tid, str) else None
+                if path is not None and not block.get("is_error"):
+                    self._files[path] = None
+            if parent:
+                return  # a helper's own tool results carry no finding
+            outcome = raw.get("tool_use_result")
+            for block in results:
+                tid = block.get("tool_use_id")
+                if tid not in self._registered:
+                    continue
+                if isinstance(outcome, dict) and len(results) == 1:
+                    if outcome.get("status") == "async_launched":
+                        continue  # a background helper's launch receipt, not a finding
+                    report = outcome.get("handbackReport")
+                    if isinstance(report, dict) and isinstance(report.get("text"), str):
+                        self._note(tid, report["text"])
+                        continue
+                    # The helper's own report. The block's text wraps it in the
+                    # harness's hand-back frame, agent id and usage figures.
+                    own = _SEP.join(_texts(outcome.get("content")))
+                    if own.strip():
+                        self._note(tid, own)
+                        continue
+                self._note(tid, _SEP.join(_texts(block.get("content"))))
+        elif kind == "system" and raw.get("subtype") == "task_notification":
+            tid = raw.get("tool_use_id")
+            if tid in self._registered and raw.get("status") == "completed":
+                report = raw.get("handback_report")
+                if isinstance(report, dict) and isinstance(report.get("text"), str):
+                    self._note(tid, report["text"])
+                elif isinstance(raw.get("summary"), str):
+                    self._note(tid, raw["summary"])
+
+    def _tool_use(self, block: dict, *, main: bool) -> None:
+        name, tid, args = block.get("name"), block.get("id"), block.get("input")
+        if main and name in _HELPER_TOOLS and isinstance(tid, str) and tid:
+            self._registered.add(tid)
+        if name in _WRITE_TOOLS and isinstance(args, dict) and isinstance(tid, str) and tid:
+            path = args.get("file_path") or args.get("notebook_path")
+            if isinstance(path, str) and path:
+                self._pending_writes[tid] = _clean(path)
+
+    def _note(self, tid: str, found: str) -> None:
+        if not found.strip():
+            return
+        self._arrivals += 1
+        self._helpers[tid] = (self._arrivals, _clean(found))
+
+    @staticmethod
+    def _findings_section(newest_first: list[str]) -> str:
+        """ "Findings so far", newest first: the newest whole, then each older one
+        that keeps the whole section (heading, separators and the left-out line)
+        within FINDINGS_BUDGET."""
+        if not newest_first:
+            return ""
+        kept, left_out = [], 0
+        used = len(_FINDINGS_HEADING) + _LEFT_OUT_RESERVE
+        for index, found in enumerate(newest_first):
+            cost = len(_SEP) + len(found.encode())
+            if index and used + cost > FINDINGS_BUDGET:
+                left_out += 1
+                continue
+            kept.append(found)
+            used += cost
+        section = _SEP.join([_FINDINGS_HEADING, *kept])
+        if left_out:
+            section += (
+                f"{_SEP}({left_out} earlier findings were left out to keep this "
+                "section within 64 KiB.)"
+            )
+        return section
+
+    def partial_text(self, now: datetime, session_root: Path) -> str:
+        """D6's output for a turn cut off at its deadline: the header, the main
+        agent's text, the helpers' findings newest first, and the files written
+        outside the session's temp directory (deleted before finalize)."""
+        minutes = 0
+        if self.started_at is not None:
+            minutes = max(0, int((now - self.started_at).total_seconds() // 60))
+        header = f"Stopped at the deadline after {minutes} minutes;"
+        main = _SEP.join(t for t in self._main_text if t.strip()).strip()
+        root = PurePath(session_root)
+        files = [f for f in self._files if not PurePath(f).is_relative_to(root)]
+        tail = "Files written:\n" + "\n".join(f"- {f}" for f in files) if files else ""
+        newest_first = [found for _, found in sorted(self._helpers.values(), reverse=True)]
+
+        def assembled() -> str:
+            parts = [p for p in (main, self._findings_section(newest_first), tail) if p]
+            if not parts:
+                # AM-13: say so when nothing had finished, rather than promise an answer.
+                return f"{header} nothing had finished, so there is no partial answer."
+            return _SEP.join([f"{header} this is the partial answer.", *parts])
+
+        out = assembled()
+        if newest_first and not result_fits(out):
+            # The newest finding is whole only while the output is within the
+            # result route's size limits. Nothing else gives way: the main text is
+            # never cut, so an output still too large is the caller's to refuse.
+            size = len(newest_first[0].encode())
+            newest_first[0] = (
+                f"(A finding of {size} bytes was left out: it would pass the size limit.)"
+            )
+            out = assembled()
+        return out
 
     def usage_totals(self) -> dict[str, int]:
         """The stream's sums. A LOWER BOUND: a streamed line carries the usage

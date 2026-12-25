@@ -17,6 +17,7 @@ from pathlib import Path
 from genesis.cc import turn_record
 from genesis.db.crud import cc_sessions
 from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+from genesis.peers.disclosure_scan import result_fits
 from genesis.util.atomic import atomic_write_text
 from genesis.util.execution_privacy import private_execution
 
@@ -374,6 +375,13 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
                 # Retrieve all exceptions without printing them.
                 if not worker.cancelled() and worker.exception() is None:
                     result = worker.result()
+                    if error == "deadline_exceeded" and not result.interrupted:
+                        # The worker finished on its own before the cancel took
+                        # effect: it keeps its own outcome, so a complete answer is
+                        # delivered and not retried (#5933, A-7c). Nothing here
+                        # awaits or can raise; the partial is built in _finalize.
+                        state = "succeeded" if result.success else "failed"
+                        error = None if result.success else "execution_failed"
             result.success = state == "succeeded"
             result.error = error
             # Cancellation cannot interrupt the receipt/artifact commit.
@@ -430,10 +438,13 @@ async def _execute(runner, request, sid, capture):
         error=error,
         tools_called=telemetry,
         duration_s=round(time.monotonic() - start, 1),
+        interrupted=error == "cancelled",
     )
 
 
 async def _finalize(runner, request, result, state, capture):
+    from genesis.cc.direct_session import _bg_session_root
+
     spawned = await turn_record.was_spawned(runner, result.session_id)
     try:
         await turn_record.settle_init_write(capture)
@@ -459,9 +470,33 @@ async def _finalize(runner, request, result, state, capture):
     path = Path.home() / ".genesis" / "output" / f"bg-session-{result.session_id}.md"
     committed = False
     try:
+        # Positive evidence only: the spawn record answers "spawned" when it cannot
+        # be read, which suits accounting and would cost a never-launched turn its
+        # retry here. The invoker adds the id to this set when the child spawns.
+        started = result.session_id in getattr(runner, "_spawned_sessions", ())
+        if result.interrupted and result.error == "deadline_exceeded" and started:
+            # D6: a turn cut off at its deadline after its child spawned commits the
+            # answer it had so far, which the peer API serves; one that never
+            # launched keeps the plain failure and its retry. Built here, inside the
+            # shielded finalize: a failure leaves the partial unavailable (D9: no
+            # retry, could-not-process) and never the receipt uncommitted.
+            result.partial = result.deadline_partial = True
+            text = capture.partial_text(datetime.now(UTC), _bg_session_root(result.session_id))
+            if not result_fits(text):
+                # The main text is never cut, so a partial still over the result
+                # route's size limits is not committed: the route would refuse it.
+                record["partial_too_large"] = True
+                raise ValueError("deadline partial over the result size limits")
+            result.output_text = text
         atomic_write_text(path, result.output_text, encoding="utf-8")
         committed = True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - the receipt must commit whatever this hits
+        if result.deadline_partial:
+            logger.warning(
+                "Deadline partial for %s was not committed (exception=%s)",
+                result.session_id[:8],
+                type(exc).__name__,
+            )
         state, result.success, result.error = "failed", False, "result_unavailable"
     # Read before _store_result rewrites the metadata: only a run whose child
     # launched can have stopped with part of its stream unread. execution_started is
@@ -485,6 +520,9 @@ async def _finalize(runner, request, result, state, capture):
                     else None,
                     "stream_lines_dropped": result.stream_lines_dropped,
                     "result_partial": result.partial,
+                    # D6: a partial committed for a turn cut off at its deadline,
+                    # which the peer API serves and the collector posts.
+                    **({"deadline_partial": True} if result.deadline_partial else {}),
                     # Written with the terminal state; reconcile_orphans reads
                     # it (the columns commit in this same statement).
                     # Mirrors the columns this statement writes: a figure it
