@@ -234,6 +234,45 @@ async def test_signal_weights_values(db):
     assert "Micro" in depths
 
 
+async def test_signal_weight_migration_preserves_operator_tuning(db):
+    """_migrate_add_columns runs on every create_all_tables/boot.
+
+    The 2026-04-14 critical_failure rewrite must apply once to a legacy
+    row (non-Micro feeds) and must not reset a weight an operator tuned
+    after that migration already landed (feeds already Micro).
+    """
+    from genesis.db.schema._migrations import _migrate_add_columns
+
+    await db.execute(
+        "UPDATE signal_weights SET current_weight = 0.93, initial_weight = 0.93 "
+        "WHERE signal_name = 'critical_failure'"
+    )
+    await db.commit()
+    await _migrate_add_columns(db)
+    await db.commit()
+    cursor = await db.execute(
+        "SELECT current_weight, initial_weight, feeds_depths FROM signal_weights "
+        "WHERE signal_name = 'critical_failure'"
+    )
+    row = await cursor.fetchone()
+    assert tuple(row) == (0.93, 0.93, '["Micro"]')
+
+    # Legacy row: feeds not yet Micro-only, so the one-time rewrite applies.
+    await db.execute(
+        "UPDATE signal_weights SET feeds_depths = '[\"Micro\",\"Light\"]' "
+        "WHERE signal_name = 'critical_failure'"
+    )
+    await db.commit()
+    await _migrate_add_columns(db)
+    await db.commit()
+    cursor = await db.execute(
+        "SELECT current_weight, initial_weight, feeds_depths FROM signal_weights "
+        "WHERE signal_name = 'critical_failure'"
+    )
+    row = await cursor.fetchone()
+    assert tuple(row) == (0.70, 0.70, '["Micro"]')
+
+
 async def test_unprocessed_memory_backlog_migration_removes_existing_row(db):
     """Migration must clear stale unprocessed_memory_backlog rows on upgrade.
 
