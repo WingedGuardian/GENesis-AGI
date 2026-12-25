@@ -1080,7 +1080,11 @@ if incus exec "$CONTAINER_NAME" --user "$UBUNTU_UID" --env "HOME=/home/ubuntu" -
     # created at a different size records a number that disagrees with it.
     # Tracked with the update-path reset in the same issue.
     _cctmp_size_env=()
-    if [ "${_cctmpvol_result:-}" = "applied" ] || [ "${_cctmpvol_result:-}" = "already-isolated" ]; then
+    # `lvm-ext4-fixed-inodes` also means the volume IS attached and verified (it
+    # survives only a successful attach+verify; every failure/live-cc path
+    # overwrites it), so its requested size is real too.
+    if [ "${_cctmpvol_result:-}" = "applied" ] || [ "${_cctmpvol_result:-}" = "already-isolated" ] \
+        || [ "${_cctmpvol_result:-}" = "lvm-ext4-fixed-inodes" ]; then
         _cctmp_size_env=(--env "CCTMPVOL_SIZE_GIB=$(_cctmpvol_size_gib)")
     fi
     incus exec "$CONTAINER_NAME" --user "$UBUNTU_UID" \

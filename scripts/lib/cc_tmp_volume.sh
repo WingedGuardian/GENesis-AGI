@@ -159,9 +159,32 @@ cc_tmp_volume_apply() {
     fi
 
     # Idempotency: the device already exists → cc-tmp is already isolated.
-    if incus config device get "$c" "$dev" source >/dev/null 2>&1; then
+    if vol="$(incus config device get "$c" "$dev" source 2>/dev/null)" && [[ -n "$vol" ]]; then
         _cctmpvol_result="already-isolated"
         echo "  cc-tmp already on a dedicated volume (device '$dev' on '$c')."
+
+        # Perform read-only filesystem classification on the already-attached path
+        # using the attached device's own pool and source (issue #2681: report ext4
+        # fixed-inode warning without detaching/recreating). A failed volume lookup
+        # is treated as unknown (leaves result as already-isolated); the ext4
+        # default applies only when the lookup succeeds with an empty value.
+        pool="$(incus config device get "$c" "$dev" pool 2>/dev/null)" || pool=""
+        if [[ -n "$pool" ]]; then
+            local driver
+            driver="$(incus storage show "$pool" 2>/dev/null | awk -F': *' '/^driver:/ {print $2; exit}')" || driver=""
+            if [[ "$driver" == "lvm" ]]; then
+                local vol_fs
+                if vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)"; then
+                    [[ -n "$vol_fs" ]] || vol_fs="ext4"
+                    if [[ "$vol_fs" == "ext4" ]]; then
+                        _cctmpvol_result="lvm-ext4-fixed-inodes"
+                        echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
+                        echo "    recreated; conversion belongs to the migration tooling (#2611)."
+                    fi
+                fi
+            fi
+        fi
+
         return 0
     fi
 
@@ -208,13 +231,43 @@ cc_tmp_volume_apply() {
     path="$(_cctmpvol_mount_path "$c")"
 
     # Create the volume if absent (thin — an empty create costs ~zero pool).
+    # On LVM the default filesystem is ext4, whose inode table is FIXED at
+    # creation: enough small files exhaust it while the volume is nearly empty by
+    # bytes, and every CC shell then fails on its next temp file (#2681). xfs
+    # allocates inodes on demand, so ask for it on LVM only — `block.filesystem`
+    # is an LVM-driver volume property, and zfs/btrfs/ceph manage their own
+    # metadata, so their create call stays exactly as it was.
     if ! incus storage volume show "$pool" "$vol" >/dev/null 2>&1; then
-        if ! incus storage volume create "$pool" "$vol" "size=${size}GiB" >/dev/null 2>&1; then
+        local create_args=("size=${size}GiB")
+        if [[ "$driver" == "lvm" ]]; then
+            # Positional key=value: `volume create` accepts only
+            # --target/--type/--description flags (no --property — that
+            # flag belongs to get/set/unset), so --property would be
+            # rejected outright and every LVM install would fail here.
+            create_args=(block.filesystem=xfs "${create_args[@]}")
+        fi
+        if ! incus storage volume create "$pool" "$vol" "${create_args[@]}" >/dev/null 2>&1; then
             _cctmpvol_result="volume-create-failed"
             echo "  WARNING: could not create storage volume '$pool/$vol' — cc-tmp NOT isolated."
             return 0
         fi
+        _cctmpvol_result="applied"
         echo "  + created storage volume '$pool/$vol' (${size}GiB)."
+    elif [[ "$driver" == "lvm" ]]; then
+        # An existing volume is NEVER recreated (that discards live session
+        # state). An LVM volume created before #2681 carries no
+        # block.filesystem property and is therefore ext4; report the named
+        # outcome for the guardian/health surface instead of converting.
+        # Conversion belongs to the migration tooling (#2611).
+        local vol_fs
+        if vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)"; then
+            [[ -n "$vol_fs" ]] || vol_fs="ext4"  # Incus LVM default when unset
+            if [[ "$vol_fs" == "ext4" ]]; then
+                _cctmpvol_result="lvm-ext4-fixed-inodes"
+                echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
+                echo "    recreated; conversion belongs to the migration tooling (#2611)."
+            fi
+        fi
     fi
 
     # Re-check for a live CC session IMMEDIATELY before the attach. The guard at
@@ -267,7 +320,9 @@ cc_tmp_volume_apply() {
     if [[ -n "$uid" && -n "$gid" ]] \
         && incus exec "$c" --user "$uid" --group "$gid" -- \
             sh -c "touch '$path/.cctmpvol-verify' && rm -f '$path/.cctmpvol-verify'" 2>/dev/null; then
-        _cctmpvol_result="applied"
+        if [[ "${_cctmpvol_result:-}" != "lvm-ext4-fixed-inodes" ]]; then
+            _cctmpvol_result="applied"
+        fi
         echo "  + cc-tmp now on dedicated volume '$pool/$vol' (${size}GiB) at $path on '$c'."
     else
         _cctmpvol_result="verify-failed-rolledback"
