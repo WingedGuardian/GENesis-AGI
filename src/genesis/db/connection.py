@@ -23,7 +23,7 @@ from aiosqlite.context import Result
 
 from genesis.db import lock_holders
 from genesis.db._slow_log import timed
-from genesis.db._txn_hold import TxnHoldTracker
+from genesis.db._txn_hold import TxnHoldTracker, total_changes
 
 # BUSY_TIMEOUT_MS moved to genesis.env (it is an env-tunable default; env.py
 # sits below this module in the import graph) — re-exported here for the many
@@ -518,12 +518,15 @@ class SerializedConnection:
                 t.acquired()
                 object.__setattr__(self, "_holder", sql)
                 object.__setattr__(self, "_cancelled_holder", None)
-                cancelled = False
+                cancelled = failed = False
                 try:
                     yield
                 except asyncio.CancelledError:
                     cancelled = True
                     object.__setattr__(self, "_cancelled_holder", sql)
+                    raise
+                except BaseException:
+                    failed = True
                     raise
                 finally:
                     # Still under the lock, so no other operation on this
@@ -531,7 +534,11 @@ class SerializedConnection:
                     # one this operation left. Read the way lock_holders reads it
                     # (MEASURED safe across threads); None leaves it untouched.
                     self._txn_hold.observe(
-                        lock_holders._in_transaction(self, "serialized"), sql, cancelled=cancelled
+                        lock_holders._in_transaction(self, "serialized"),
+                        sql,
+                        cancelled=cancelled,
+                        changes=total_changes(self._conn),
+                        failed=failed,
                     )
 
     def _capture_lock_holders(self, exc: Exception, *, attempts: int, backoff_s: float) -> str:
@@ -564,10 +571,17 @@ class SerializedConnection:
                 old_conn = self._conn
                 try:
                     await old_conn.close()
+                    # Its open transaction went with it, whether or not the
+                    # reconnect below succeeds: report the hold and whose
+                    # pending writes it took, as close() does.
+                    self._txn_hold.observe(False, "<reconnect>", changes=0)
                 except Exception:
                     logger.debug("Old connection close failed", exc_info=True)
                 new_conn = await self._reconnect_fn()
                 object.__setattr__(self, "_conn", new_conn)
+                # Again, for an old connection that would not close: it is
+                # replaced all the same. Nothing is pending if it was reported.
+                self._txn_hold.observe(False, "<reconnect>", changes=total_changes(new_conn))
                 object.__setattr__(self, "_consecutive_errors", 0)
                 logger.info("DB connection recovered after %d lock errors", count)
             except Exception:
@@ -956,12 +970,13 @@ class _TimedCursor:
     attributes alike, passes through to the aiosqlite cursor.
     """
 
-    __slots__ = ("_cursor", "_sql", "_owner")
+    __slots__ = ("_cursor", "_sql", "_owner", "_returning")
 
     def __init__(self, cursor: aiosqlite.Cursor, sql: str, owner: SerializedConnection) -> None:
         object.__setattr__(self, "_cursor", cursor)
         object.__setattr__(self, "_sql", sql)
         object.__setattr__(self, "_owner", owner)
+        object.__setattr__(self, "_returning", "RETURNING" in str(sql).upper())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
@@ -984,6 +999,15 @@ class _TimedCursor:
                 raise
             finally:
                 owner._inflight.pop(token, None)
+                # A `... RETURNING` statement's rows are counted only once its
+                # cursor is exhausted, which is in this fetch. Any other fetch
+                # must not read the counter: it would take another task's rows.
+                if self._returning:
+                    owner._txn_hold.credit_fetch(
+                        lock_holders._in_transaction(owner, "serialized"),
+                        self._sql,
+                        total_changes(owner._conn),
+                    )
 
     async def fetchone(self) -> Any:
         return await self._timed_fetch(self._cursor.fetchone)

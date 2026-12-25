@@ -44,6 +44,61 @@ How to read it:
   carrying how many were suppressed; a hold at least twice as long as the last
   one logged is never suppressed.
 
+WHOSE WRITES A ROLLBACK TOOK. The same connection is shared by every
+coroutine in the process and locked per STATEMENT, so one task's ROLLBACK
+between another task's write and its COMMIT discards that write, and the
+other task's COMMIT then returns normally (#4511). The tracker therefore also
+credits row changes (the move of the connection's ``total_changes``) to the
+task and code that made them, and when the transaction ends by anything but a
+COMMIT while it holds ANOTHER task's changes, it logs one line, with no
+duration threshold:
+
+    sqlite pending writes of other tasks: outcome=<what> by=<label> at <site>
+    via <origin> task=<name>; theirs: <n> row(s) task=<name> first=<label> at
+    <site> via <origin>[; ...]
+
+How to read it:
+
+- ``outcome`` is ``discarded`` (a ROLLBACK, a close, or a reconnect that
+  replaced the connection) or ``unknown`` (it ended on some other statement:
+  an ``executescript`` commits what was pending, a statement SQLite rolled
+  back on an error discards it, and so does a COMMIT that failed that way).
+  COMMIT, END and a RELEASE that ends the transaction are commits: no line.
+- ``by`` names what ended it. ``theirs`` names each other task whose rows
+  were pending, with the first statement that wrote them.
+- ``(cancelled)`` after the label: a COMMIT, END or ROLLBACK was cancelled
+  while the transaction was still open. The worker thread runs operations in
+  order, so it ran before the next operation did; that next operation, read
+  or write, settles the rows that were pending (a commit: no line; a rollback:
+  ``discarded``) and is not itself named. One cancelled while it waited to
+  retry after a lock error never ran and is still treated as if it had.
+- A task undoing only its own writes is ordinary and is not logged. Tasks are
+  told apart by a weak reference, never by ``id()``: a finished task's address
+  is reused by later ones, which would make a finished writer's rows read as
+  the closer's own.
+- A ``... RETURNING`` statement's rows reach the counter only when its cursor
+  is exhausted or closed, which happens outside the connection's lock. A
+  fetch on such a cursor (and on no other) credits the counter's move to the
+  fetching task. That read is not exact: a statement of another task that
+  completes on the worker thread before the fetching coroutine resumes is
+  credited to the fetcher with them, so the line can name the fetcher for
+  that task's rows or miss their discard.
+- A statement cancelled mid-run finishes on the worker thread, so its rows
+  are credited to the next operation.
+- Level: WARNING for the first line per (who ended it, whose writes) and then
+  at most one per 60 s; the ones in between are logged at INFO, never dropped,
+  and the next WARNING says how many. At most 32 writers are named per
+  transaction; rows by any further writer are counted in the line.
+- ``GENESIS_SQLITE_TXN_HOLD_MS`` does not switch this line off.
+
+No line does not clear: a helper that rolls back a write made earlier in its
+own task; pending DDL (it moves no row counter); a ``ROLLBACK TO`` a savepoint
+(not followed: no runtime code runs one on a shared connection); a
+``... RETURNING`` cursor that is only partly fetched, or closed unfetched,
+when the rollback comes (its rows are not counted yet; a close credits them to
+whichever operation is observed next); the first operation ever observed on a
+connection (there is no earlier counter reading).
+
 COVERAGE: ``SerializedConnection`` only, which includes the server's shared
 connection. Owned ``get_raw_db`` / raw ``aiosqlite`` connections (for example
 the knowledge batch's own ``BEGIN IMMEDIATE`` envelope) are NOT observed, so
@@ -60,6 +115,7 @@ import asyncio
 import logging
 import sys
 import time
+import weakref
 
 from genesis.db._slow_log import sql_label
 from genesis.env import sqlite_txn_hold_ms
@@ -82,10 +138,34 @@ _SITE_SKIP = (
     "asyncio",
 )
 _ORIGIN_SKIP = ("genesis.db", "aiosqlite", "contextlib", "asyncio")
+# Distinct (task, site) writers named per open transaction; rows by any writer
+# past this are counted in the log line, never dropped silently.
+_MAX_WRITERS = 32
+# RELEASE: releasing the outermost savepoint commits (MEASURED, SQLite 3.45.1).
+_COMMITS = ("COMMIT", "END", "RELEASE")
+_DISCARDS = ("ROLLBACK", "<CLOSE>", "<RECONNECT>")
 
 _clock = time.monotonic  # test seam
 _last: dict[tuple[str, str], tuple[float, float]] = {}
 _suppressed: dict[tuple[str, str], int] = {}
+# The writes line's own rate-limit state, so filling one table never clears the other's.
+_last_writes: dict[tuple, float] = {}
+_suppressed_writes: dict[tuple, int] = {}
+
+
+def total_changes(conn: object) -> int | None:
+    """``conn.total_changes`` (rows changed since the connection opened), or
+    None when it cannot be read (closed, reconnecting).
+
+    Read across threads, the way ``in_transaction`` is. MEASURED 2026-12-25 on
+    aiosqlite 0.22.1 with SQLite 3.45.1: readable from the loop thread; it
+    moves only when rows really change (an UPDATE matching no row and a failed
+    INSERT leave it alone; rows of a multi-row statement that stand before a
+    later row fails are counted) and a ROLLBACK does not lower it."""
+    try:
+        return int(conn.total_changes)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - attribution is best-effort
+        return None
 
 
 def _callers() -> tuple[str, str]:
@@ -114,6 +194,46 @@ def _task_name() -> str:
     return task.get_name() if task is not None else "-"
 
 
+def _task() -> tuple[weakref.ref | None, str]:
+    """(a weak reference to the running task, its name); ``(None, "-")``
+    outside one. Not ``id()``: MEASURED, 20 tasks run one after another used 3
+    addresses, so a finished writer and a later closer can share one."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None, "-"
+    return (weakref.ref(task), task.get_name()) if task is not None else (None, "-")
+
+
+def _same_task(a: weakref.ref | None, b: weakref.ref | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    task = a()
+    return task is not None and task is b()
+
+
+def _verb(sql: object) -> str:
+    """The statement's first word, upper-cased, without copying a long one."""
+    words = str(sql)[:40].split(None, 1)
+    return words[0].rstrip(";").upper() if words else ""
+
+
+def _due(key: tuple) -> int | None:
+    """Rate limit for the other-tasks'-writes line: None when *key* had a
+    WARNING less than 60 s ago (the caller logs at INFO, and it is counted),
+    else how many were logged at INFO since that WARNING."""
+    now = _clock()
+    prev = _last_writes.get(key)
+    if prev is not None and now - prev < _LOG_INTERVAL_S:
+        _suppressed_writes[key] = _suppressed_writes.get(key, 0) + 1
+        return None
+    if prev is None and len(_last_writes) >= _MAX_KEYS:
+        _last_writes.clear()
+        _suppressed_writes.clear()
+    _last_writes[key] = now
+    return _suppressed_writes.pop(key, 0)
+
+
 def _loop_lagged(held_s: float) -> str:
     """Whether the loop-lag sampler recorded lag during the hold (``yes``/``no``)."""
     try:
@@ -126,16 +246,52 @@ def _loop_lagged(held_s: float) -> str:
 
 class TxnHoldTracker:
     """Per-connection open-transaction bookkeeping. Not thread-safe: it is fed
-    only while the owning connection's asyncio lock is held."""
+    on the event-loop thread only, under the owning connection's asyncio lock,
+    except :meth:`credit_fetch`, which a ``... RETURNING`` cursor's fetch calls
+    outside that lock."""
 
-    __slots__ = ("opened_at", "opener", "site", "origin", "task")
+    __slots__ = (
+        "opened_at",
+        "opener",
+        "site",
+        "origin",
+        "task",
+        "changes",
+        "writes",
+        "untracked",
+        "cancelled_closer",
+    )
 
     def __init__(self) -> None:
         self.opened_at: float | None = None
         self.opener = self.site = self.origin = self.task = ""
+        # The connection's change counter at the last reading.
+        self.changes: int | None = None
+        # (task, site) -> [rows, task name, first statement, origin], for the
+        # open transaction; rows by writers past _MAX_WRITERS are only counted.
+        self.writes: dict[tuple[weakref.ref | None, str], list] = {}
+        self.untracked = 0
+        # A COMMIT, END or ROLLBACK cancelled while the transaction was still
+        # open: (verb, label, task, task name). The next operation settles it.
+        self.cancelled_closer: tuple | None = None
 
-    def observe(self, in_transaction: bool | None, sql: object, *, cancelled: bool = False) -> None:
-        """Record the connection's state after one operation (``sql``)."""
+    def observe(
+        self,
+        in_transaction: bool | None,
+        sql: object,
+        *,
+        cancelled: bool = False,
+        changes: int | None = None,
+        failed: bool = False,
+    ) -> None:
+        """Record the connection's state after one operation (``sql``);
+        ``changes`` is its change counter then (:func:`total_changes`), and
+        ``failed`` says the operation raised."""
+        if in_transaction is not None:
+            try:
+                self._track_writes(in_transaction, sql, cancelled, changes, failed)
+            except Exception:  # noqa: BLE001 - observability must not break writes
+                logger.debug("write attribution failed", exc_info=True)
         try:
             if in_transaction is None:
                 return  # unreadable (closed, reconnecting): change nothing
@@ -168,6 +324,108 @@ class TxnHoldTracker:
         except Exception:  # noqa: BLE001 - observability must not break writes
             logger.debug("txn-hold tracking failed", exc_info=True)
 
+    def credit_fetch(self, in_transaction: bool | None, sql: object, changes: int | None) -> None:
+        """A row fetch on a ``... RETURNING`` cursor finished (``sql`` is its
+        statement): its rows reach the counter only when the cursor is
+        exhausted, which is here. Not exact, see the module docstring."""
+        try:
+            changed = self._moved(changes)
+            if changed and in_transaction:
+                self._credit(changed, sql, False)
+        except Exception:  # noqa: BLE001 - observability must not break reads
+            logger.debug("write attribution failed", exc_info=True)
+
+    def _moved(self, changes: int | None) -> int:
+        """Rows changed since the last reading of the counter."""
+        if changes is None:
+            return 0
+        moved = changes - self.changes if self.changes is not None and changes > self.changes else 0
+        self.changes = changes  # a reconnect starts the counter again
+        return moved
+
+    def _track_writes(
+        self,
+        in_transaction: bool,
+        sql: object,
+        cancelled: bool,
+        changes: int | None,
+        failed: bool,
+    ) -> None:
+        """Credit this operation's row changes to its task; when the pending
+        changes end without a COMMIT, name whose they were."""
+        earlier, self.cancelled_closer = self.cancelled_closer, None
+        if earlier is not None and (self.writes or self.untracked):
+            # The worker thread runs operations in order, so the cancelled
+            # COMMIT or ROLLBACK ran before this one did: what was pending then
+            # is settled, and this operation starts with nothing pending.
+            pending, untracked = self.writes, self.untracked
+            self.writes, self.untracked = {}, 0
+            if earlier[0] == "ROLLBACK":
+                closer = (earlier[2], earlier[3], "(cancelled)", "(cancelled)")
+                self._report(pending, "discarded", f"{earlier[1]} (cancelled)", closer, untracked)
+        changed = self._moved(changes)
+        if in_transaction:
+            if changed:
+                # Also when the operation raised: rows of a multi-row statement
+                # that stand before the failing one are pending like any other.
+                self._credit(changed, sql, cancelled)
+            if cancelled:
+                label = sql_label(sql)
+                verb = _verb(sql)
+                if verb in ("COMMIT", "END", "ROLLBACK") and not label.upper().startswith(
+                    "ROLLBACK TO"
+                ):
+                    self.cancelled_closer = (verb, label, *_task())
+            return
+        if not self.writes and not self.untracked:
+            return
+        # Out of a transaction: whatever was pending is settled, one way or the other.
+        pending, untracked = self.writes, self.untracked
+        self.writes, self.untracked = {}, 0
+        verb = _verb(sql)
+        if verb in _COMMITS and not failed:
+            return
+        outcome = "discarded" if verb in _DISCARDS else "unknown"
+        closer = (*_task(), *(("(cancelled)", "(cancelled)") if cancelled else _callers()))
+        self._report(pending, outcome, sql_label(sql), closer, untracked)
+
+    def _credit(self, rows: int, sql: object, cancelled: bool) -> None:
+        ref, task = _task()
+        site, origin = ("(cancelled)", "(cancelled)") if cancelled else _callers()
+        entry = self.writes.get((ref, site))
+        if entry is not None:
+            entry[0] += rows
+        elif len(self.writes) < _MAX_WRITERS:
+            self.writes[(ref, site)] = [rows, task, sql_label(sql), origin]
+        else:
+            self.untracked += rows
+
+    def _report(
+        self, writes: dict, outcome: str, label: str, closer: tuple, untracked: int
+    ) -> None:
+        ref, task, site, origin = closer
+        theirs = [(key, w) for key, w in writes.items() if not _same_task(key[0], ref)]
+        if not theirs:
+            return  # a task undoing only its own writes is ordinary
+        skipped = _due(
+            ("writes", site, origin, tuple(sorted({(key[1], w[3]) for key, w in theirs})))
+        )
+        (logger.info if skipped is None else logger.warning)(
+            "sqlite pending writes of other tasks: outcome=%s by=%s at %s via %s task=%s; "
+            "theirs: %s%s%s",
+            outcome,
+            label,
+            site,
+            origin,
+            task,
+            "; ".join(
+                f"{w[0]} row(s) task={w[1]} first={w[2]} at {key[1]} via {w[3]}"
+                for key, w in theirs
+            ),
+            f" (+{untracked} row(s) by writers past the first {_MAX_WRITERS})" if untracked else "",
+            f" (+{skipped} more at INFO since the last warning)" if skipped else "",
+        )
+
 
 def _emit(held_ms, opener, site, origin, task, closer, closer_site, loop_lag) -> None:
     now = _clock()
@@ -199,6 +457,8 @@ def _emit(held_ms, opener, site, origin, task, closer, closer_site, loop_lag) ->
 
 
 def _reset() -> None:
-    """Clear the rate-limit table (tests)."""
+    """Clear the rate-limit tables (tests)."""
     _last.clear()
     _suppressed.clear()
+    _last_writes.clear()
+    _suppressed_writes.clear()
