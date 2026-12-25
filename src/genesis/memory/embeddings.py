@@ -20,6 +20,7 @@ Embeddings are deterministic for a given model+text, so long TTLs are safe.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -102,6 +103,14 @@ def _build_embed_client(timeout: float, *, http2: bool = False) -> httpx.AsyncCl
 
 class EmbeddingUnavailableError(Exception):
     """Raised when all embedding backends are unavailable."""
+
+
+class EmbeddingDeadlineExceeded(EmbeddingUnavailableError):
+    """Raised when a caller's deadline ended the chain before a backend answered.
+
+    A subclass, so callers that fall back on ``EmbeddingUnavailableError`` do
+    the same here; it says the time ran out, not that the backends are down.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -816,9 +825,24 @@ class EmbeddingProvider:
                 continue
         return False
 
-    async def embed(self, text: str) -> list[float]:
-        """Embed single text, returns 1024-dim vector."""
+    async def embed(
+        self, text: str, *, deadline: float | None = None, sink: dict | None = None,
+    ) -> list[float]:
+        """Embed single text, returns 1024-dim vector.
+
+        ``deadline`` (a ``time.monotonic()`` value, #1753): each backend attempt
+        gets the time left to it instead of its client's fixed timeout, and the
+        chain raises ``EmbeddingDeadlineExceeded`` when it runs out. None keeps
+        the backends' own timeouts. ``sink`` receives ``embed_cache_get_ms``,
+        ``embed_remote_ms`` and ``embed_cache_put_ms`` for the parts that ran,
+        each written as soon as its part ends (so a caller cancelled mid-embed
+        still has the parts that finished).
+        """
+        t0 = time.monotonic()
         cached = await self._cache_get(text)
+        t1 = time.monotonic()
+        if sink is not None:
+            sink["embed_cache_get_ms"] = round((t1 - t0) * 1000, 1)
         if cached is not None:
             if self._tracker:
                 self._tracker.record(
@@ -826,12 +850,25 @@ class EmbeddingProvider:
                 )
             return cached
 
-        vec = await self._embed_remote(text)
+        try:
+            vec = await self._embed_remote(text, deadline=deadline)
+        finally:
+            t2 = time.monotonic()
+            if sink is not None:
+                sink["embed_remote_ms"] = round((t2 - t1) * 1000, 1)
         await self._cache_put(text, vec)
+        if sink is not None:
+            sink["embed_cache_put_ms"] = round((time.monotonic() - t2) * 1000, 1)
         return vec
 
-    async def _embed_remote(self, text: str) -> list[float]:
-        """Try each backend in chain order. First success wins."""
+    async def _embed_remote(self, text: str, *, deadline: float | None = None) -> list[float]:
+        """Try each backend in chain order. First success wins.
+
+        With a *deadline* an attempt cut by it counts as that backend's failure
+        in this provider's own count and warning (it did not answer in the time
+        there was) but not in the shared activity tracker, no later backend is
+        tried or blamed, and the chain raises ``EmbeddingDeadlineExceeded``.
+        """
         self._remote_calls += 1
         if self._remote_calls % 100 == 0:
             stats = self.cache_stats()
@@ -843,11 +880,23 @@ class EmbeddingProvider:
             )
 
         errors: list[tuple[str, Exception]] = []
+        cut = False
 
         for backend in self._backends:
+            bound = None
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    cut = True
+                    break
+                bound = asyncio.timeout(left)
             t0 = time.monotonic()
             try:
-                vec = await backend.embed(text)
+                if bound is None:
+                    vec = await backend.embed(text)
+                else:
+                    async with bound:
+                        vec = await backend.embed(text)
                 latency = (time.monotonic() - t0) * 1000
                 if self._tracker:
                     self._tracker.record(
@@ -871,7 +920,11 @@ class EmbeddingProvider:
                 return vec
             except Exception as exc:
                 latency = (time.monotonic() - t0) * 1000
-                if self._tracker:
+                was_cut = bound is not None and bound.expired()
+                # The tracker is shared by backend name with the storage
+                # embedder and feeds the dashboard's health display: a caller's
+                # deadline is counted here (below), not there.
+                if self._tracker and not was_cut:
                     self._tracker.record(
                         backend.name, latency_ms=latency, success=False,
                     )
@@ -896,6 +949,15 @@ class EmbeddingProvider:
                         backend.name, fails, exc_desc,
                     )
                 errors.append((backend.name, exc))
+                if was_cut:
+                    cut = True
+                    break
+
+        if cut:
+            # The time ran out; that is not evidence that every backend is down,
+            # so no ``embedding.failed`` event.
+            msg = f"Embedding deadline reached (tried: {[name for name, _ in errors]})"
+            raise EmbeddingDeadlineExceeded(msg)
 
         # All backends failed
         failed_names = [name for name, _ in errors]
