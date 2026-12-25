@@ -26,12 +26,23 @@ async def configure_tools(root, service, record):
         for name in ["ordinary-indices", "shared-indices"]:
             tree_index._INDICES_DIR = root / name
             tree_index.save_tree_index(str(cached_mismatch), "pi-retained-fixture", {})
+            seeded = tree_index.load_tree_index(str(cached_mismatch))
+            assert seeded and seeded["doc_id"] == "pi-retained-fixture"
         tree_index._INDICES_DIR = root / "ordinary-indices"
 
-        def observe_origin_check(*args, **kwargs):
+        open_pdf = tree_index._open_ingest_pdf
+
+        def observe_input(path, verified):
+            origin = verified.origin.relative_to(root.resolve()) if verified.origin is not None else None
+            record("ingest-input", origin=str(origin) if origin is not None else None, require_home=verified.require_home)
+            return open_pdf(path, verified)
+
+        tree_index._open_ingest_pdf = observe_input
+
+        def observe_origin_check(manifest, source, origin, **kwargs):
             if kwargs.get("legacy_read"):
-                record("cached-origin-check")
-            check_file_origin(*args, **kwargs)
+                record("cached-origin-check", source=Path(source).name)
+            check_file_origin(manifest, source, origin, **kwargs)
             if kwargs.get("reserve"):
                 record("origin-reserved")
 
@@ -40,8 +51,9 @@ async def configure_tools(root, service, record):
         class PageIndex:
             def submit_document(self, path):
                 staged = Path(path)
-                assert staged.is_relative_to(root / "pageindex-tmp"), staged
-                record("staged-upload", text=staged.read_text())
+                assert staged.parent.parent == root / "pageindex-tmp", staged
+                assert staged.parent.name.startswith("pageindex-"), staged
+                record("staged-upload", name=staged.name, text=staged.read_text())
                 return {"doc_id": "pi-caller-fixture"}
 
             def get_document(self, doc_id):
