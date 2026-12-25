@@ -246,17 +246,25 @@ class EgoSession:
         under it. Best-effort — a no-op when capture is disabled; never alters
         ego behavior. A gate-blocked cycle (CycleBlockedError) closes the span
         with error status and re-raises, unchanged.
+
+        The cycle's session ends with this call, however it ends: the failure
+        counts it still owes are flushed and the caller's session is restored
+        (#5141). The inner cycle sets its session with ``set_session_id``, so
+        without this scope it had no end to hook.
         """
+        from genesis.cc.invoker import flushing_session_failure_counts
+
         with start_span(
             "ego.cycle",
             SpanKind.OPERATION,
             attributes={"signals": len(signals)},
         ) as span:
-            result = await self._run_unified_cycle_inner(
-                signals,
-                model_override=model_override,
-                effort_override=effort_override,
-            )
+            async with flushing_session_failure_counts():
+                result = await self._run_unified_cycle_inner(
+                    signals,
+                    model_override=model_override,
+                    effort_override=effort_override,
+                )
             with contextlib.suppress(Exception):
                 span.set_attr("produced_cycle", result is not None)
             return result

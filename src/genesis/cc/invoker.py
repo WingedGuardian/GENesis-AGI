@@ -1684,28 +1684,55 @@ async def _emit_bg_truncation_event(cc_session_id: str) -> None:
 _FAILURE_EVENT_COALESCE_S = 60.0
 # (error_class, caller_tag, roster_model, session_id) -> [monotonic time of last
 # emit, suppressed since, monotonic time of the last failure (emitted or
-# suppressed)]. Session ids are an open set and most sessions are
-# one-shot (an inbox batch, an ego cycle), so a session's swallowed count usually
-# has no "next event" of its own to ride on. Each claim therefore retires every
-# entry whose window has passed, and any count it still owes is declared in an
-# event of its own, against its own session (or None)
-# (_declare_retired_counts). A session that goes quiet makes no further claim,
-# so a runtime-owned sweeper (run_failure_count_sweeper) does the same retiring
-# on a timer; without it a quiet session's count waited for an unrelated later
-# failure, or was lost at exit. A declared count is back-dated to its last
-# failure, so it never reads as a fresh error. Unscoped entries (session None,
-# a tagged call made outside any session scope) are retired the same way: a
-# tagged background caller that fails inside the window and then stops would
-# otherwise keep its count until a same-key failure that may never come.
+# suppressed), monotonic time of the first suppressed failure]. Session ids are
+# an open set and most sessions are one-shot (an inbox batch, an ego cycle), so
+# a session's swallowed count usually has no "next event" of its own to ride on.
+# Its owner therefore flushes it when the session ends (#5141): an awaited
+# flush_session_failure_counts, or the flushing_session_failure_counts scope,
+# declares every count the session still owes in an event of its own
+# (_declare_retired_counts). Every declaration is stamped when it is written,
+# never back-dated, so forward-paging readers (the dashboard's live stream pages
+# with ``since=<newest timestamp>``) see it; when the swallowed failures
+# happened rides in the payload (first_failure_at, last_failure_at, coalesced).
+# A count is never dropped:
+# - unscoped entries (session None, a tagged call outside any session scope)
+#   never end, so a runtime-owned timer (run_failure_count_sweeper) retires
+#   those alone once their window has passed;
+# - each claim also retires every expired entry, which reports the count of a
+#   session that crashed or never closed;
+# - runtime shutdown flushes everything still owed (flush_all_failure_counts).
 _FailureKey = tuple[str, str | None, str, str | None]
 _failure_event_state: dict[_FailureKey, list[float]] = {}
 
 
-def _sweep_failure_event_state(now: float) -> list[tuple[_FailureKey, list[float]]]:
-    """Retire expired coalescing entries; return the retired ones that owe a count."""
+def _sweep_failure_event_state(
+    now: float, *, unscoped_only: bool = False
+) -> list[tuple[_FailureKey, list[float]]]:
+    """Retire expired coalescing entries; return the retired ones that owe a count.
+
+    ``unscoped_only`` limits the sweep to entries with no session (the timer's
+    share: a session-scoped entry is flushed by its owner).
+    """
     owed: list[tuple[_FailureKey, list[float]]] = []
     for key, state in list(_failure_event_state.items()):
+        if unscoped_only and key[3] is not None:
+            continue
         if now - state[0] < _FAILURE_EVENT_COALESCE_S:
+            continue
+        del _failure_event_state[key]
+        if state[1]:
+            owed.append((key, state))
+    return owed
+
+
+def _take_failure_event_state(
+    session_id: str | None, *, every_session: bool = False
+) -> list[tuple[_FailureKey, list[float]]]:
+    """Remove a session's entries (or all of them), open window or not, and
+    return the ones that owe a count."""
+    owed: list[tuple[_FailureKey, list[float]]] = []
+    for key, state in list(_failure_event_state.items()):
+        if not every_session and key[3] != session_id:
             continue
         del _failure_event_state[key]
         if state[1]:
@@ -1723,6 +1750,8 @@ def _put_back_owed(key: _FailureKey, state: list[float]) -> None:
     if current is None:
         _failure_event_state[key] = state
     else:
+        # A live entry owing nothing has no first suppressed failure of its own.
+        current[3] = state[3] if not current[1] else min(current[3], state[3])
         current[1] += state[1]
         current[2] = max(current[2], state[2])
 
@@ -1757,9 +1786,9 @@ async def _declare_retired_counts(bus, owed: list[tuple[_FailureKey, list[float]
 async def _declare_retired_count(bus, key: _FailureKey, state: list[float]) -> None:
     """Emit one retired entry's owed count (see ``_declare_retired_counts``).
 
-    The event is back-dated to the entry's last failure: it reports failures
-    that already happened, and stamping it "now" would make a long-finished
-    session's error look active again to every recency consumer.
+    Stamped when it is written (#5141): a back-dated event lands behind the live
+    stream's cursor and is never shown. When the swallowed failures happened is
+    carried instead as ``first_failure_at`` / ``last_failure_at`` (UTC ISO).
     """
     from genesis.cc import exceptions as cc_exceptions
     from genesis.observability.session_context import session_scope
@@ -1785,39 +1814,105 @@ async def _declare_retired_count(bus, key: _FailureKey, state: list[float]) -> N
             Severity.WARNING if is_limit else Severity.ERROR,
             "cc.invocation_failed",
             message,
-            occurred_seconds_ago=max(0.0, time.monotonic() - state[2]),
             error_class=error_class,
             roster_model=roster_model,
             session_id=session_id,
             caller_tag=caller_tag,
             coalesced=count,
+            first_failure_at=_monotonic_to_utc_iso(state[3]),
+            last_failure_at=_monotonic_to_utc_iso(state[2]),
             retired=True,
         )
 
 
-async def declare_settled_failure_counts() -> int:
-    """Retire expired coalescing entries now and declare the counts they owe.
+def _monotonic_to_utc_iso(mono: float) -> str:
+    """Wall-clock UTC ISO time of a ``time.monotonic()`` reading taken earlier."""
+    from datetime import UTC, datetime, timedelta
 
-    The same retiring a claim does, without waiting for a claim: a session that
-    goes quiet after a swallowed failure makes none. Returns how many entries
-    were declared (or put back on a failed emit). No-ops without a bus, so
-    nothing is retired that could not be declared.
-    """
-    bus = _runtime_event_bus()
-    if bus is None:
-        return 0
-    owed = _sweep_failure_event_state(time.monotonic())
+    elapsed = max(0.0, time.monotonic() - mono)
+    return (datetime.now(UTC) - timedelta(seconds=elapsed)).isoformat()
+
+
+async def _declare_taken(owed: list[tuple[_FailureKey, list[float]]], bus) -> int:
     if owed:
         await _declare_retired_counts(bus, owed)
     return len(owed)
 
 
-async def run_failure_count_sweeper(interval_s: float = _FAILURE_EVENT_COALESCE_S) -> None:
-    """Runtime-owned loop: every ``interval_s``, declare settled failure counts.
+async def flush_session_failure_counts(session_id: str | None, *, bus=None) -> int:
+    """Declare every count ``session_id`` still owes, now: its session has ended.
 
-    Started at bootstrap and cancelled at shutdown (GenesisRuntime). A count is
-    declared at most one window plus one interval after its session's last
-    emitted event. Never exits on an ordinary error.
+    Called by the session's owner when it ends (#5141), whether its windows
+    have closed or not. Returns how many entries were declared (or put back on a
+    failed emit). A None session never ends, so it is not flushed here (the
+    timer covers it). No-ops without a bus, so nothing is taken that could not
+    be declared. Never raises an ordinary error.
+    """
+    if session_id is None:
+        return 0
+    bus = bus if bus is not None else _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(_take_failure_event_state(session_id), bus)
+
+
+async def flush_all_failure_counts(*, bus=None) -> int:
+    """Declare every count still owed, by any session or none (runtime shutdown)."""
+    bus = bus if bus is not None else _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(_take_failure_event_state(None, every_session=True), bus)
+
+
+@contextlib.asynccontextmanager
+async def flushing_session_failure_counts():
+    """Give a session-setting block an end that flushes its failure counts.
+
+    For owners that set the session with ``set_session_id`` rather than a
+    ``session_scope`` (an ego cycle, a conversation turn). On exit, normal,
+    raised or cancelled, it flushes whatever the session set inside the block
+    still owes, then restores the session that was current on entry. A block
+    that sets no new session flushes nothing, so an enclosing owner's session
+    is never flushed early.
+    """
+    from genesis.observability.session_context import get_session_id, session_scope
+
+    entered = get_session_id()
+    with session_scope(entered):
+        try:
+            yield
+        finally:
+            ended = get_session_id()
+            if ended is not None and ended != entered:
+                try:
+                    await flush_session_failure_counts(ended)
+                except Exception:
+                    logger.debug("cc.invocation_failed session flush failed", exc_info=True)
+
+
+async def declare_settled_failure_counts() -> int:
+    """Retire expired UNSCOPED coalescing entries now and declare what they owe.
+
+    A tagged call outside any session scope has no owner to flush it, and a
+    caller that goes quiet makes no further claim, so the timer retires those
+    entries. Session-scoped entries are left to their owner's flush (and to the
+    claim sweep and the shutdown flush). Returns how many entries were declared
+    (or put back on a failed emit). No-ops without a bus.
+    """
+    bus = _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(
+        _sweep_failure_event_state(time.monotonic(), unscoped_only=True), bus
+    )
+
+
+async def run_failure_count_sweeper(interval_s: float = _FAILURE_EVENT_COALESCE_S) -> None:
+    """Runtime-owned loop: every ``interval_s``, declare settled unscoped counts.
+
+    Started at bootstrap and cancelled at shutdown (GenesisRuntime). An
+    unscoped count is declared at most one window plus one interval after its
+    caller's last emitted event. Never exits on an ordinary error.
     """
     while True:
         await asyncio.sleep(interval_s)
@@ -1910,6 +2005,8 @@ async def _emit_invocation_failed_event(
             now = time.monotonic()
             prev_state = _failure_event_state.get(key)
             if prev_state is not None and now - prev_state[0] < _FAILURE_EVENT_COALESCE_S:
+                if not prev_state[1]:
+                    prev_state[3] = now  # first swallowed failure of this window
                 prev_state[1] += 1
                 prev_state[2] = now
                 key = None  # suppressed: nothing to roll back
@@ -1921,7 +2018,7 @@ async def _emit_invocation_failed_event(
             owed = [(k, st) for k, st in owed if k != key]
             # Claimed BEFORE the await so concurrent failures coalesce instead of
             # racing to emit; rolled back below if the emit itself fails.
-            _failure_event_state[key] = [now, 0, now]
+            _failure_event_state[key] = [now, 0, now, now]
 
         from genesis.observability.types import Severity, Subsystem
 

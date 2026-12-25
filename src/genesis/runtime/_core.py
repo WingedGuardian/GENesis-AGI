@@ -783,6 +783,17 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             logger.exception("Failed to shut down PDF extraction pool")
 
         if self._event_bus is not None:
+            # Every session and caller has stopped above: declare each coalesced
+            # failure count still owed before the bus drains, so none is lost at
+            # exit (#5141).
+            try:
+                from genesis.cc.invoker import flush_all_failure_counts
+
+                flushed = await flush_all_failure_counts(bus=self._event_bus)
+                if flushed:
+                    logger.info("Declared %d owed CC failure count(s) at shutdown", flushed)
+            except Exception:
+                logger.exception("Failed to flush owed CC failure counts")
             try:
                 await self._event_bus.stop()
             except Exception:
