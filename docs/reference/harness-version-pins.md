@@ -50,6 +50,11 @@ repository pin and verifies both executable hashes before running Codex
 locally with startup updates disabled. No download or repair runs during a
 review. The validator override does not apply to unattended reviews.
 
+Each review starts a new helper that reads the Codex pin from disk.
+Changing the helper or pin invalidates the deployment check. Neither
+change alone requires a server restart. Run the full updater to align
+the installed pair after changing the pin.
+
 Until alignment completes, or if verification fails, the Codex review is
 unavailable. Autonomy tries its remaining reviewers. The contribution flow
 keeps its consent step and reports an unavailable review if the chain is

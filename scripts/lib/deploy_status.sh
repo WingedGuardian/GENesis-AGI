@@ -38,6 +38,8 @@ _RUNTIME_RELOAD_SCRIPTS=(
 )
 # Read or run afresh on every use, so a new copy is live at once, no restart:
 _RUNTIME_FRESH_SCRIPTS=(
+    scripts/lib/harness_align.py            # run by util/codex_cli.py on every managed dispatch
+    scripts/ci/codex_qualification_pin.toml # read by that child before executing Codex
     scripts/disk_reclaim.py               # run by autonomy/remediation.py
     scripts/cc-slot.sh                    # run by board/launcher (a systemd-run unit per launch)
     scripts/premise_gate.py               # run by board/launcher/probes.py per Build move

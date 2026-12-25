@@ -424,6 +424,9 @@ def _named_by_listed(listed: list[str]) -> set[str]:
         source = (REPO / path).read_text(encoding="utf-8")
         if path.endswith(".py"):
             tree = ast.parse(source)
+            # Managed dispatch reads the pin from the scripts root on every exec.
+            if path == "scripts/lib/harness_align.py" and "ci/codex_qualification_pin.toml" in _chains(REPO / path):
+                named.add("scripts/ci/codex_qualification_pin.toml")
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     tops = [a.name.split(".")[0] for a in node.names]
@@ -686,6 +689,8 @@ _RELOAD = (
     "scripts/hooks/secret_scrub.py",
 )
 _FRESH = (
+    "scripts/lib/harness_align.py",
+    "scripts/ci/codex_qualification_pin.toml",
     "scripts/disk_reclaim.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
