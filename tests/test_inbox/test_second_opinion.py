@@ -1433,3 +1433,274 @@ def test_a_signed_link_keeps_its_closing_parenthesis():
         "see [the file](https://x.example/f?sig=abc123def456) here"
     )
     assert out is not None and "abc123def456" not in out and "?sig=[REDACTED]) here" in out
+
+
+# --- review round 2: lossy readers (AM-12, AM-13) ----------------------------
+
+
+def _table(header: str, *rows: str) -> str:
+    cut = EVAL.index("| Dimension")
+    end = EVAL.index("SYNTHMARK")
+    sep = "|---|---|---|---|" if header.count("|") == 5 else "|---|---|---|"
+    return EVAL[:cut] + "\n".join([header, sep, *rows]) + "\n\n" + EVAL[end:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    [
+        "| Dimension | Their approach (Widgetron) | Our approach | Gap |",
+        "| Dimension | Widgetron | Genesis | Gap |",
+        "| Area | Widgetron | Genesis | **Gap** |",
+        "| Gap | Dimension | Theirs | Ours |",
+    ],
+)
+async def test_a_table_is_sent_without_its_gap_column_whatever_the_headers(header):
+    """AM-12: the Gap column is withheld by its header; the rest go as written."""
+    cells = ["DIMMARK", "THEIRMARK", "OURMARK"]
+    at = [h.strip(" *").casefold() for h in header.strip("|").split("|")].index("gap")
+    cells.insert(at, "GAPMARK ahead")
+    router = FakeRouter()
+    await _run(router, text=_table(header, "| " + " | ".join(cells) + " |"))
+    sent = router.sent()
+    assert "DIMMARK | THEIRMARK | OURMARK" in sent
+    assert "GAPMARK" not in sent and "not sent" not in sent
+    assert "Widgetron" in sent or "Theirs" in sent  # the header row goes too
+
+
+@pytest.mark.asyncio
+async def test_an_escaped_pipe_stays_inside_its_cell():
+    """Codex round 2: `\\|` is a pipe in the cell, not a column boundary."""
+    row = r"| Batching | THEIRMARK cat a \| sort | OURMARK none | GAPMARK behind |"
+    router = FakeRouter()
+    await _run(router, text=_table("| Dimension | Their approach | Our approach | Gap |", row))
+    sent = router.sent()
+    assert r"Batching | THEIRMARK cat a \| sort | OURMARK none" in sent
+    assert "GAPMARK" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "row"),
+    [
+        # no Gap header: which column is judgement is unknown
+        ("| Dimension | Theirs | Ours | Verdict |", "| a | b | c | GAPMARK |"),
+        # two Gap headers
+        ("| Dimension | Gap now | Ours | Gap later |", "| a | GAPMARK | c | GAPMARK |"),
+        # five columns: a fifth could be judgement too
+        ("| Dimension | Theirs | Ours | Gap | Verdict |", "| a | b | c | GAPMARK | GAPMARK |"),
+        # three columns
+        ("| Dimension | Theirs | Gap |", "| a | b | GAPMARK |"),
+        # a row wider than the header would shift Gap text into a kept column
+        ("| Dimension | Theirs | Ours | Gap |", "| a | b | c | GAPMARK | GAPMARK |"),
+        # a row narrower than the header
+        ("| Dimension | Theirs | Ours | Gap |", "| a | b | GAPMARK |"),
+        # a second table whose Gap column sits elsewhere
+        (
+            "| Dimension | Theirs | Ours | Gap |",
+            "| a | b | c | d |\n\nMore:\n\n| Gap | X | Y | Z |\n|---|---|---|---|\n| GAPMARK | q | r | s |",
+        ),
+        # a second run of rows with no rule row of its own
+        (
+            "| Dimension | Theirs | Ours | Gap |",
+            "| a | b | c | d |\n\nAlso:\n\n| e | f | GAPMARK | g |",
+        ),
+        # the same with no line between the two tables
+        (
+            "| Dimension | Theirs | Ours | Gap |",
+            "| a | b | c | d |\n| Gap | X | Y | Z |\n|---|---|---|---|\n| GAPMARK | q | r | s |",
+        ),
+    ],
+)
+async def test_a_table_of_any_other_shape_is_not_sent(header, row):
+    router = FakeRouter()
+    await _run(router, text=_table(header, row))
+    sent = router.sent()
+    assert "GAPMARK" not in sent
+    assert "Overlap table: (unrecognised shape; not sent)" in sent
+
+
+CAPTIONS = {"video_transcript": "CAPTIONMARK spoken words", "video_caption": "en"}
+
+
+@pytest.mark.asyncio
+async def test_captions_survive_a_failed_page():
+    """Codex round 2, AM-13: a 403 page whose captions were read is sent as its
+    captions, labelled, and the challenge body is still not the source."""
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    async def one(urls, max_chars):
+        return _wrap_fetch_result(
+            {
+                "url": urls[0],
+                "content": "Just a moment...",
+                "error": "HTTP 403",
+                "status_code": 403,
+                **CAPTIONS,
+            }
+        )
+
+    router = FakeRouter()
+    opinion = await _run(router, fetch=one)
+    sent = router.sent()
+    assert "CAPTIONMARK spoken words" in sent and "Just a moment" not in sent
+    assert "video captions only; page HTTP 403" in sent
+    assert "Page 1: read (video captions only; page HTTP 403)" in so.render(opinion)
+
+
+@pytest.mark.asyncio
+async def test_captions_survive_on_a_batch_error_row_and_the_page_is_retried():
+    """A batch error row carrying captions is read, then retried alone; a full
+    page from the retry wins, captions-only stays when the retry fails too."""
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    calls = []
+
+    async def fetch(urls, max_chars):
+        calls.append(list(urls))
+        if len(urls) > 1:
+            return _wrap_fetch_result(
+                {
+                    "results": [{"url": urls[0], "text": "FIRSTMARK"}],
+                    "errors": [
+                        {"url": urls[1], "error": "blocked", **CAPTIONS},
+                        {"url": urls[2], "error": "blocked", "video_transcript": "CAP2MARK"},
+                    ],
+                }
+            )
+        if urls[0].endswith("p1"):
+            return _wrap_fetch_result({"url": urls[0], "error": "blocked again"})
+        return _wrap_fetch_result(
+            {"url": urls[0], "content": "FULLMARK", "video_transcript": "CAP2MARK"}
+        )
+
+    note = " ".join(f"https://example.com/p{i}" for i in range(3))
+    router = FakeRouter()
+    opinion = await _run(router, note=note, fetch=fetch)
+    assert calls[1:] == [["https://example.com/p1"], ["https://example.com/p2"]]
+    sent, section = router.sent(), so.render(opinion)
+    assert "CAPTIONMARK spoken words" in sent and "FULLMARK" in sent
+    assert "Page 2: read (video captions only; page failed)" in section
+    assert "Page 3: read\n" in section + "\n" or section.rstrip().endswith("Page 3: read")
+
+
+@pytest.mark.asyncio
+async def test_fetch_error_text_reaches_the_model_scrubbed_and_never_the_file():
+    """AM-13: the error text a result carries goes to the second model as a
+    labelled line through the per-page scrub; the response file keeps its
+    fixed wording."""
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    async def one(urls, max_chars):
+        return _wrap_fetch_result(
+            {
+                "url": urls[0],
+                "content": "PAGEMARK body",
+                "video_error": "DownloadError: ERRMARK no captions SECRETMARK",
+                "youtube_error": "YTERRMARK",
+            }
+        )
+
+    egress = SimpleNamespace(ready=True, clean=lambda t: t.replace("SECRETMARK", "[REDACTED]"))
+    router = FakeRouter()
+    opinion = await _run(router, fetch=one, egress=egress)
+    sent = router.sent()
+    assert "Video captions error: DownloadError: ERRMARK no captions [REDACTED]" in sent
+    assert "Video transcript error: YTERRMARK" in sent and "SECRETMARK" not in sent
+    assert "ERRMARK" not in so.render(opinion)
+
+    async def down(urls, max_chars):
+        return _wrap_fetch_result(
+            {"url": urls[0], "error": "DOWNMARK refused SECRETMARK", "status_code": 502}
+        )
+
+    router = FakeRouter()
+    opinion = await _run(router, fetch=down, egress=egress)
+    assert "Page error: DOWNMARK refused [REDACTED]" in router.sent()
+    assert "SECRETMARK" not in router.sent()
+    assert "Page 1: could not be fetched (HTTP 502)" in so.render(opinion)
+    assert "DOWNMARK" not in so.render(opinion)
+
+
+def test_every_declared_result_field_is_classed_for_page_text():
+    """The page reader lives beside the result shape: a field added to a
+    result must be classed as page text, video text, error text or not text."""
+    from genesis.mcp.health import page_text as pt
+    from genesis.mcp.health import web_tools as wt
+
+    groups = [
+        set(pt._PAGE_TEXT_FIELDS),
+        set(pt._VIDEO_TEXT_FIELDS),
+        {name for name, _ in pt._ERROR_TEXT_FIELDS},
+        set(pt._NOT_PAGE_TEXT),
+    ]
+    assert set().union(*groups) == set(wt._KNOWN_FIELDS)
+    assert sum(len(g) for g in groups) == len(wt._KNOWN_FIELDS)  # no field in two groups
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_error_line_costs_only_itself():
+    """An error line the scrub withholds must not take the page with it."""
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    async def one(urls, max_chars):
+        return _wrap_fetch_result(
+            {"url": urls[0], "content": "PAGEMARK body", "youtube_error": "SECRETERR"}
+        )
+
+    egress = SimpleNamespace(ready=True, clean=lambda t: None if "SECRETERR" in t else t)
+    router = FakeRouter()
+    opinion = await _run(router, fetch=one, egress=egress)
+    assert "PAGEMARK body" in router.sent() and "SECRETERR" not in router.sent()
+    assert "Page 1: read" in so.render(opinion)
+
+
+@pytest.mark.asyncio
+async def test_error_text_is_clipped_like_the_page_and_says_so():
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    async def one(urls, max_chars):
+        return _wrap_fetch_result(
+            {
+                "url": urls[0],
+                "content": "PAGEMARK body",
+                "video_error": "E" * 50_000,
+                "youtube_error": "YTERRMARK",
+            }
+        )
+
+    router = FakeRouter()
+    opinion = await _run(router, fetch=one)
+    assert router.sent().count("E" * 100) and "E" * (so.PAGE_CHARS + 1) not in router.sent()
+    assert "YTERRMARK" not in router.sent()  # no room left after the first line
+    assert "Page 1: read (clipped at 20,000 characters)" in so.render(opinion)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["403", 10**30, True])
+async def test_an_error_row_is_never_the_source_and_its_status_is_three_digits(status):
+    """An errors[] row carrying a body is still a failure; only a real HTTP
+    status is named in the response file."""
+    from genesis.mcp.health.web_tools import _wrap_fetch_result
+
+    async def fetch(urls, max_chars):
+        if len(urls) > 1:
+            return _wrap_fetch_result(
+                {
+                    "results": [{"url": urls[0], "text": "FIRSTMARK"}],
+                    "errors": [
+                        {
+                            "url": urls[1],
+                            "error": "x",
+                            "status_code": status,
+                            "content": "CHALLENGEMARK",
+                        }
+                    ],
+                }
+            )
+        return _wrap_fetch_result({"url": urls[0], "error": "x", "status_code": status})
+
+    router = FakeRouter()
+    opinion = await _run(router, note="https://example.com/a https://example.com/b", fetch=fetch)
+    assert "CHALLENGEMARK" not in router.sent()
+    assert "Page 2: could not be fetched (failed)" in so.render(opinion)

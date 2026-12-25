@@ -22,6 +22,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from genesis.inbox.recommendation import (
     _REC_HEADING_RE,
@@ -37,6 +38,9 @@ from genesis.inbox.url_coverage import (
     _coverage_url_occurrences,
     _extract_source_urls,
 )
+
+if TYPE_CHECKING:
+    from genesis.mcp.health.page_text import PageText
 
 logger = logging.getLogger("genesis.inbox.second_opinion")
 
@@ -280,29 +284,40 @@ def _facts(section: str) -> tuple[str, bool]:
     return f"Item title: {title}\n" + "\n\n".join(out), True
 
 
+_CELL_EDGE = re.compile(r"(?<!\\)\|")  # a pipe not escaped as \| (the Markdown table rule)
+
+
 def _overlap_columns(body: str) -> str:
-    """The table without its Gap column; the synthesis prose after it is dropped."""
-    rows = [
-        [cell.strip() for cell in line.strip().strip("|").split("|")]
-        for line in body.splitlines()
-        if line.lstrip().startswith("|")
-    ]
+    """The table without its Gap column; the synthesis prose after it is dropped.
+
+    AM-12: the judgement column is found by its header, and the others go as
+    written under their own header row, whatever they are called. A table is
+    sent only when its shape leaves no doubt which cells are the Gap column's:
+    one table, four columns, one header starting "Gap", every row as wide as
+    the header.
+    """
+    rows, runs, inside = [], 0, False
+    for line in body.splitlines():
+        if not line.lstrip().startswith("|"):
+            inside = False
+            continue
+        runs, inside = runs + (not inside), True
+        # An escaped pipe stays escaped in its cell: the row is sent as Markdown.
+        cells = [cell.strip() for cell in _CELL_EDGE.split(line.strip())]
+        rows.append(cells[1:-1] if cells[-1] == "" else cells[1:])
     if not rows:
         return "Overlap table: (none)"
-    header = [h.casefold() for h in rows[0]]
-    wanted = [
-        header.index(name)
-        for name in ("dimension", "their approach", "our approach")
-        if name in header
-    ]
-    if len(wanted) != 3:
-        return "Overlap table: (unrecognised columns; not sent)"
+    gap = [i for i, h in enumerate(rows[0]) if h.strip("*_` ").casefold().startswith("gap")]
+    rules = sum(all(cell and set(cell) <= set("-: ") for cell in row) for row in rows)
+    # A second table (or a second rule row) could hold its Gap column elsewhere.
+    if runs != 1 or rules > 1 or len(gap) != 1 or any(len(row) != 4 for row in rows):
+        return "Overlap table: (unrecognised shape; not sent)"
     kept = [
-        " | ".join(row[i] if i < len(row) else "" for i in wanted)
-        for row in rows[1:]
+        " | ".join(cell for i, cell in enumerate(row) if i != gap[0])
+        for row in rows
         if not all(set(cell) <= set("-: ") for cell in row)
     ]
-    return "Overlap table (Dimension | Their approach | Our approach):\n" + "\n".join(kept)
+    return "Overlap table, without its Gap column:\n" + "\n".join(kept)
 
 
 def _head(items: list[_Item], item_content: str) -> str:
@@ -329,50 +344,57 @@ async def _sources(item_content: str, fetch, egress) -> tuple[str, tuple[str, ..
     urls = list(by_key.values())
     if not urls:
         return "Source pages: none; the note is its own source.", ()
-    pages: list[tuple[str | None, str, bool]] = []
+    pages: list[PageText] = []
     started = time.monotonic()
     for at in range(0, len(urls), BATCH):
         asked = urls[at : at + BATCH]
         remaining = FETCH_BUDGET_S - (time.monotonic() - started)
         if remaining <= 0:
-            pages += [(None, "not reached in the time budget", False)] * len(asked)
+            pages += [_unread("not reached in the time budget")] * len(asked)
             continue
         got = await _fetch_batch(fetch, asked, remaining)
         if len(asked) > 1:
             # AM-10: a batch needs the TinyFish key, and a backend can drop one
             # page of it; one URL takes the full fallback chain, so each page
-            # the batch did not read is retried alone, inside the same budget.
+            # the batch did not read in full is retried alone, inside the same
+            # budget. Captions already read are kept unless the retry reads the
+            # page itself.
             for i, (url, page) in enumerate(zip(asked, got, strict=True)):
-                if page[0] is not None or page[1] == "timed out":
+                if not page.note or page.note == "timed out":
                     continue
                 remaining = FETCH_BUDGET_S - (time.monotonic() - started)
-                got[i] = (
-                    (await _fetch_batch(fetch, [url], remaining))[0]
-                    if remaining > 0
-                    else (None, "not reached in the time budget", False)
-                )
+                if remaining <= 0:
+                    again = _unread("not reached in the time budget")
+                else:
+                    again = (await _fetch_batch(fetch, [url], remaining))[0]
+                if page.text is None or (again.text is not None and not again.note):
+                    got[i] = again
         pages += got
     texts, notes = [], []
-    for n, (url, (text, why, clipped)) in enumerate(zip(urls, pages, strict=True), 1):
+    for n, (url, (text, why, clipped, errors)) in enumerate(zip(urls, pages, strict=True), 1):
         clip = " (clipped at 20,000 characters)" if clipped else ""
         label = await _clean(egress, f"Page {n} ({url})") or f"Page {n}"
+        # AM-13: the error text a result carries goes to the model, scrubbed
+        # like the page; the section's lines keep their fixed wording.
+        # Scrubbed apart from the page, so a withheld error line costs only itself.
+        said = "".join(f"{line}\n" for line in errors)
+        said = (await _clean(egress, said) or "") if said else ""
         if text is None:
-            texts.append(f"{label}: could not be fetched ({why}).")
+            texts.append(f"{label}: could not be fetched ({why}).{clip}\n{said}".rstrip())
             notes.append(f"Page {n}: could not be fetched ({why})")
             continue
-        cleaned = await _clean(egress, f"{label}{clip}:\n{text}")
+        how = f" ({why})" if why else ""
+        cleaned = await _clean(egress, text)
         if cleaned is None:
             texts.append(f"{label}: withheld by the outbound scan.")
             notes.append(f"Page {n}: withheld by the outbound scan")
         else:
-            texts.append(cleaned)
-            notes.append(f"Page {n}: read{clip}")
+            texts.append(f"{label}{how}{clip}:\n{said}{cleaned}")
+            notes.append(f"Page {n}: read{how}{clip}")
     return "Source pages:\n\n" + "\n\n".join(texts), tuple(notes)
 
 
-async def _fetch_batch(
-    fetch, asked: list[str], remaining: float
-) -> list[tuple[str | None, str, bool]]:
+async def _fetch_batch(fetch, asked: list[str], remaining: float) -> list[PageText]:
     budget = asyncio.timeout(remaining)
     try:
         # Never past the fetch budget, so the model call keeps its share.
@@ -381,35 +403,44 @@ async def _fetch_batch(
         return _pages(out, asked)
     except TimeoutError:
         if budget.expired():
-            return [(None, "timed out", False)] * len(asked)
+            return [_unread("timed out")] * len(asked)
         # A backend's own timeout is a failed page, which AM-10 retries.
         logger.warning("Inbox second opinion: page fetch failed (TimeoutError)")
-        return [(None, "failed", False)] * len(asked)
+        return [_unread("failed")] * len(asked)
     except Exception as exc:  # the type only: a message could carry page text
         logger.warning("Inbox second opinion: page fetch failed (%s)", type(exc).__name__)
-        return [(None, "failed", False)] * len(asked)
+        return [_unread("failed")] * len(asked)
 
 
-_PAGE_FIELDS = ("title", "description", "content", "text", "video_transcript")
+def _unread(why: str) -> PageText:
+    from genesis.mcp.health.page_text import PageText
+
+    return PageText(None, why, False, ())
 
 
-def _pages(out: dict, asked: list[str]) -> list[tuple[str | None, str, bool]]:
-    """(text or None, why it failed, clipped) for each asked URL, in order.
+def _pages(out: dict, asked: list[str]) -> list[PageText]:
+    """The page text for each asked URL, in order.
 
     A batch answers by the URL it echoes back, not by position (a backend
     that drops one URL must not shift the rest onto the wrong page), the way
     ``web_tools._overlay_video_batch`` matches. An echoed URL that matches no
     asked one (a redirect) takes the first unanswered position, in order.
     """
+    from genesis.mcp.health.page_text import page_text
+
     if not isinstance(out, dict):
-        return [(None, "failed", False)] * len(asked)
+        return [_unread("failed")] * len(asked)
     if len(asked) == 1 and "results" not in out:
-        return [_one_page(out)]
+        return [page_text(out, PAGE_CHARS)]
     why = "failed" if out.get("error") else "no result"
-    slots: list[tuple[str | None, str, bool] | None] = [None] * len(asked)
+    slots: list[PageText | None] = [None] * len(asked)
     want = [_url_key(u) for u in asked]
-    answers = [(e, _one_page(e)) for e in out.get("results") or [] if isinstance(e, dict)] + [
-        (e, (None, "failed", False)) for e in out.get("errors") or [] if isinstance(e, dict)
+    # An errors[] row is read like a result: a post's captions ride on it.
+    answers = [
+        (e, page_text(e, PAGE_CHARS, failed=failed))
+        for failed, key in ((False, "results"), (True, "errors"))
+        for e in out.get(key) or []
+        if isinstance(e, dict)
     ]
     strangers = []
     for entry, page in answers:
@@ -424,7 +455,7 @@ def _pages(out: dict, asked: list[str]) -> list[tuple[str | None, str, bool]]:
     gaps = [i for i, slot in enumerate(slots) if slot is None]
     if len(strangers) == 1 and len(gaps) == 1:
         slots[gaps[0]] = strangers[0]
-    return [s if s is not None else (None, why, False) for s in slots]
+    return [s if s is not None else _unread(why) for s in slots]
 
 
 def _url_key(url: str) -> str:
@@ -444,24 +475,6 @@ def _plain_url(value) -> str:
     from genesis.security.sanitizer import strip_boundary_markers
 
     return strip_boundary_markers(str(value or "")).strip()
-
-
-def _one_page(out: dict) -> tuple[str | None, str, bool]:
-    from genesis.security.sanitizer import strip_boundary_markers
-
-    # An error page with a body (a 403, a bot challenge) is not the source.
-    status = out.get("status_code")
-    if out.get("error") and isinstance(status, int) and status >= 400:
-        return None, f"HTTP {status}", False
-    # Fields arrive wrapped in boundary markers: judge emptiness inside them.
-    parts = [strip_boundary_markers(str(out.get(key) or "")).strip() for key in _PAGE_FIELDS]
-    text = "\n".join(p for p in parts if p)
-    if not text:
-        return None, "failed", False
-    clipped = bool(out.get("truncated") or out.get("video_transcript_truncated"))
-    if len(text) > PAGE_CHARS:
-        text, clipped = text[:PAGE_CHARS], True
-    return text, "", clipped
 
 
 def _match(entry: dict, title: str, items, by_title, answered: set[int], said: str):

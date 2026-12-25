@@ -81,8 +81,11 @@ section at the end of the response file. A second model (the
 `inbox_second_opinion` routing call site: a Gemini Helium provider with its
 default thinking, then the free Gemini default; API only, never paid) reads the
 item's source pages through the `web_fetch` path, the owner's note, and the
-evaluation's facts: the primer, `### Evidence`, and the Dimension, Their approach
-and Our approach columns of the overlap table. It never sees the evaluator's
+evaluation's facts: the primer, `### Evidence`, and the overlap table without
+its Gap column. The Gap column is found by its header, so the other columns go
+under whatever names the evaluator gave them; a section that does not hold one table with four
+columns, exactly one header starting "Gap" and rows as wide as the header is
+not sent, and the prompt says so. It never sees the evaluator's
 Summary, Recommendation, Gap column, synthesis line or lenses, nor USER.md,
 USER_KNOWLEDGE.md or memory. Opus's Evidence is sent as written, including
 any owner context it cites. Every URL in the note is fetched, in batches of at
@@ -90,7 +93,15 @@ most five, until a 150-second fetch budget runs out; a URL not reached is
 listed by its position. Several URLs at once go through web_fetch's batch
 path, which needs `API_KEY_TINYFISH`; a single URL takes the full fallback
 chain, and so does each page a batch did not read, retried one at a time
-inside the same budget. A URL at a private address is fetched like any
+inside the same budget. A page whose own fetch failed but whose video captions
+were read is sent as those captions, and its line in the section reads
+"read (video captions only; page HTTP 403)"; a batch page read that way is
+still retried alone, and the full page wins. The error text a fetch result
+carries for a page or its video goes to the second model as a labelled line,
+through the same scrub, apart from the page, so an error line the scrub
+withholds does not cost the page; a page's error lines are clipped together
+at 20,000 characters like its text. The response file shows only the fixed
+wording. A URL at a private address is fetched like any
 other; its address is redacted and its text is scrubbed like any page. The prompt passes the shared egress scrub (`genesis.security.egress_scrub`)
 in its redact-only form: the transcript scrubber's credential redaction is
 applied to the text as written, without the 64-bracket JSON budget that
