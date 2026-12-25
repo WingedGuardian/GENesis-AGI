@@ -543,30 +543,117 @@ async def test_healthy_with_no_db_does_nothing(_reset_cooldown_and_mock_create, 
     store.resolve.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_a_user_slice_filled_by_the_sessions_cap_is_a_note_not_a_page(
-    _reset_cooldown_and_mock_create, monkeypatch
-):
-    """The sessions filling their own cap is the design working: a 'high'
-    dashboard note naming that cap, never a critical page to raise the slice."""
-    create = _reset_cooldown_and_mock_create
-    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1700, 1800))
-    monkeypatch.setattr(loop, "_last_sessions_alert", 0.0)
-    # The who-holds-it snapshot is still taken: the hand-off comes after it.
+_SLICE_PATH = "/sys/fs/cgroup/user.slice/user-1000.slice"
+
+
+def _user_slice(current: int, maximum: int = 3200):
+    """The user slice as the collector reports it before the sessions are taken
+    into account."""
+    pct = round(current * 100.0 / maximum, 1)
+    status = "error" if pct >= 90 else "degraded" if pct >= 80 else "healthy"
+    budget = _budget(status, pct, current, maximum, scope="user-1000.slice")
+    budget["path"] = _SLICE_PATH
+    return budget
+
+
+@pytest.fixture()
+def no_snapshot(monkeypatch):
     from genesis.observability import pid_breakdown
 
-    snaps = []
-    monkeypatch.setattr(pid_breakdown, "snapshot_for", lambda b: snaps.append(b))
-    monkeypatch.setattr(loop.observations, "has_unresolved_matching", AsyncMock(return_value=False))
-    budget = _budget("error", 90.0, 2600, 3000, scope="user-1000.slice")
-    budget["path"] = "/sys/fs/cgroup/user.slice/user-1000.slice"
-    # Outside the sessions' slice: 2600 - 1700 = 900 of its 1200 share (75%).
-    await loop._check_pid_budget(object(), budget)
-    assert len(snaps) == 1
-    assert create.await_count == 1
+    taken = []
+    monkeypatch.setattr(pid_breakdown, "snapshot_for", lambda b: taken.append(b))
+    return taken
+
+
+@pytest.mark.asyncio
+async def test_a_user_slice_filled_by_the_sessions_cap_is_not_an_alert(
+    _reset_cooldown_and_mock_create, monkeypatch, store, no_snapshot
+):
+    """The sessions filling their own cap is the design working. With the tasks
+    outside their slice at 900 of a 1200 share, this check writes nothing: no
+    page to raise the slice, and no row. (The dashboard note for the cap itself
+    comes from `_check_sessions_budget`, which the tick calls on its own.)"""
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1700, 1800))
+    await loop._check_pid_budget(object(), _user_slice(2600, 3000))
+    create.assert_not_awaited()
+    assert no_snapshot == []
+    # 75% of the outside share is not under the resolve line: nothing is closed.
+    store.resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_fuller_outside_share_is_a_dashboard_alert_that_says_what_it_measured(
+    _reset_cooldown_and_mock_create, monkeypatch, no_snapshot
+):
+    """Sessions at their cap and 1200 of the 1400 outside share in use: a 'high'
+    row (dashboard, not a page) that names the share it judged and both counts."""
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1800, 1800))
+    await loop._check_pid_budget(object(), _user_slice(3000))
+    create.assert_awaited_once()
     kwargs = create.await_args.kwargs
-    assert kwargs["priority"] == "high"
-    assert "shared cap" in kwargs["content"]
+    assert kwargs["source"] == "pid_budget_monitor" and kwargs["priority"] == "high"
+    assert kwargs["content"].startswith(
+        "user-1000.slice PID budget at 86% of the share outside the Claude Code sessions' cap "
+        "(1200/1400 tasks; the whole slice holds 3000/3200). When it fills, new processes fail"
+    )
+    assert "it is judged on the rest" in kwargs["content"]
+    # The who-holds-it snapshot is still of the slice itself.
+    assert [(b["scope"], b["current"], b["max"]) for b in no_snapshot] == [("user-1000.slice", 3000, 3200)]
+
+
+@pytest.mark.asyncio
+async def test_a_squeezed_outside_share_pages(_reset_cooldown_and_mock_create, monkeypatch, no_snapshot):
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1800, 1800))
+    await loop._check_pid_budget(object(), _user_slice(3080))  # 1280 of 1400 outside
+    kwargs = create.await_args.kwargs
+    assert kwargs["priority"] == "critical"
+    assert kwargs["content"].startswith("user-1000.slice PID budget at 91% of the share outside")
+
+
+@pytest.mark.asyncio
+async def test_sessions_with_room_to_spare_change_nothing(
+    _reset_cooldown_and_mock_create, monkeypatch, no_snapshot
+):
+    """The slice is at 94% with the sessions well under their cap: the slice's
+    own fill is the lower reading, so the alert is the ordinary one."""
+    create = _reset_cooldown_and_mock_create
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1000, 1800))
+    await loop._check_pid_budget(object(), _user_slice(3000))  # 2000 of 1400 outside
+    kwargs = create.await_args.kwargs
+    assert kwargs["priority"] == "critical"
+    assert kwargs["content"].startswith("user-1000.slice PID budget at 94% (3000/3200 tasks).")
+    assert "judged on the rest" not in kwargs["content"]
+
+
+@pytest.mark.asyncio
+async def test_the_live_read_hands_the_sessions_reading_to_the_collector(
+    _reset_cooldown_and_mock_create, monkeypatch
+):
+    """Read in one pass, sessions first, with nothing awaited in between: the
+    collector ranks every level with that reading, so a slice the sessions
+    filled cannot hide another level that is low."""
+    import importlib
+
+    # The package also exports a function of this name, so take the module itself.
+    infrastructure = importlib.import_module("genesis.observability.snapshots.infrastructure")
+    order = []
+
+    def sessions(*a, **k):
+        order.append("sessions")
+        return (1800, 1800)
+
+    def collect(base_dir=None, *, sessions=None):
+        order.append(("collector", sessions))
+        return {"status": "healthy", "pct": 41.0}
+
+    monkeypatch.setattr(loop, "_sessions_budget", sessions)
+    monkeypatch.setattr(infrastructure, "_collect_pid_budget", collect)
+    monkeypatch.setattr(loop.observations, "has_unresolved_matching", AsyncMock(return_value=False))
+    await loop._check_pid_budget(object())
+    assert order == ["sessions", ("collector", (1800, 1800))]
 
 
 @pytest.mark.asyncio
@@ -586,3 +673,72 @@ async def test_squeezed_server_share_still_pages_while_sessions_are_full(
     kwargs = create.await_args.kwargs
     assert kwargs["priority"] == "critical"
     assert "shared cap" not in kwargs["content"]
+
+
+# The shipped writer, taken at import: the autouse fixture mocks it around every
+# test, and the real-database tests below need the real one back.
+_REAL_CREATE = loop.observations.create
+
+
+@pytest.fixture()
+def real_store(db, monkeypatch, no_snapshot):
+    """A real database under the check, the real writer, the sessions at their
+    cap, and a clock the test drives."""
+    monkeypatch.setattr(loop.observations, "create", _REAL_CREATE)
+    monkeypatch.setattr(loop, "_sessions_budget", lambda *a, **k: (1800, 1800))
+    clock = [1000.0]
+    monkeypatch.setattr(loop, "_pid_clock", lambda: clock[0])
+
+    async def rows():
+        cur = await db.execute(
+            "SELECT priority, resolved, content FROM observations "
+            "WHERE source = 'pid_budget_monitor' ORDER BY rowid"
+        )
+        return await cur.fetchall()
+
+    return db, clock, rows
+
+
+@pytest.mark.asyncio
+async def test_a_load_hovering_at_the_page_line_is_one_page_per_cooldown(real_store):
+    """The tasks outside the sessions' slice swing between 91% and 89% of their
+    share every tick. The ordinary per-scope cooldown applies, as for any level
+    (one page an hour at most): one critical page in forty minutes, still open."""
+    db, clock, rows = real_store
+    for _ in range(4):
+        await loop._check_pid_budget(db, _user_slice(3080))  # 1280/1400 outside
+        clock[0] += 300
+        await loop._check_pid_budget(db, _user_slice(3040))  # 1240/1400 outside
+        clock[0] += 300
+    found = await rows()
+    assert [(r[0], r[1]) for r in found] == [("critical", 0)]
+
+
+@pytest.mark.asyncio
+async def test_settling_under_the_page_line_never_pages_again(real_store):
+    """One burst over the line, then two hours at 89% of the outside share: the
+    page is not repeated. What follows is dashboard-only ('high'), at most
+    hourly, as for any level that stays degraded."""
+    db, clock, rows = real_store
+    await loop._check_pid_budget(db, _user_slice(3080))
+    for _ in range(24):
+        clock[0] += 300
+        await loop._check_pid_budget(db, _user_slice(3040))
+    found = await rows()
+    assert [r[0] for r in found].count("critical") == 1
+    assert {r[0] for r in found[1:]} == {"high"} and len(found) <= 3
+    # The page itself stays open: 89% is degraded, not recovered.
+    assert (found[0][0], found[0][1]) == ("critical", 0)
+
+
+@pytest.mark.asyncio
+async def test_rows_close_once_the_outside_share_is_clearly_free(real_store):
+    """Sessions still at their cap, the outside share back to 1000 of 1400 (71%):
+    the slice reads healthy under the resolve line, so its page is closed even
+    though the slice as a whole is still at 2800/3200."""
+    db, clock, rows = real_store
+    await loop._check_pid_budget(db, _user_slice(3080))
+    clock[0] += 300
+    await loop._check_pid_budget(db, _user_slice(2800))
+    found = await rows()
+    assert [(r[0], r[1]) for r in found] == [("critical", 1)]

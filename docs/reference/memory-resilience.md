@@ -332,7 +332,22 @@ Inside that share the budget is split so sessions cannot starve the server:
 
 When the slot sessions fill their 45% they get `Cannot fork` themselves while
 the server keeps the remaining 35%; the awareness loop records that as a
-dashboard note, not a page.
+dashboard note, not a page. For that, the PID-budget alert judges the user
+slice by the lower of two readings: the slice's own fill, and the fill of the
+share the sessions' cap leaves for everything else (`_outside_child_cap`). So a
+slice the sessions filled does not page while that outside share has room, a
+squeezed outside share still pages, and a slice filling while the sessions have
+room to spare is judged on its own fill as before. The adjusted reading takes
+part in the same ranking as every other level on the server's cgroup chain, so
+another level that is short of room (the server's own unit, the container) still alerts.
+The alert says which share it measured. The sessions' own note stays open,
+with its expiry and text refreshed hourly, until they fall below 80% of their
+cap.
+
+`scripts/uninstall.sh` removes the two `/etc` task-budget drop-ins only when
+Genesis wrote them (the managed-file stamp, or a body Genesis shipped before
+files were stamped). One an operator edited is kept and named, as
+`pid_budget_apply` keeps it on install.
 
 The server is only partly protected so far. It shares that 35% (1400 of 4000)
 with the background sessions it launches, which do not yet run under the 45%
