@@ -48,21 +48,22 @@ def _parse_ts(ts: str) -> datetime:
         return datetime.min.replace(tzinfo=UTC)
 
 
-async def run_entity_resolution(
+async def _scan_entity_buckets(
     *,
     qdrant: QdrantClient,
     db: aiosqlite.Connection,
     router: Router,
-    store: MemoryStore,
     run_id: str,
     dry_run: bool,
-    buckets: dict | None = None,
-) -> dict[str, Any]:
-    """Dedup + contradiction detection across episodic memories.
+    buckets: dict,
+    report: dict[str, Any],
+    failures: Counter[str],
+    record_audit: Any,
+) -> None:
+    """Scan buckets for near-duplicate memories and apply resolution.
 
-    Args:
-        buckets: Pre-scrolled (wing, room) → points dict from consolidation.
-            If None, scrolls Qdrant independently (slower, used in standalone).
+    A candidate-search stop raises out of this scan. The caller refreshes the
+    graph cache if this scan already wrote a merge or a contradiction link.
     """
     from genesis.memory.entity_resolution import (
         AUTO_MERGE_THRESHOLD,
@@ -72,42 +73,9 @@ async def run_entity_resolution(
         check_semantic_overlap,
         compute_evidence_strength,
         find_dedup_candidates,
-        log_resolution,
         pick_duplicate_survivor,
     )
     from genesis.qdrant import collections as qdrant_ops
-
-    report: dict[str, Any] = {
-        "candidates_found": 0,
-        "auto_merged": 0,
-        "low_evidence_skipped": 0,
-        "llm_checked": 0,
-        "llm_merged": 0,
-        "contradictions": 0,
-        "skipped": 0,
-        # Merges not applied: SQLite had already retired the loser or the
-        # survivor.
-        "already_retired": 0,
-        "errors": [],
-    }
-
-    failures: Counter[str] = Counter()
-    report["failure_counts"] = failures
-
-    async def record_audit(**fields: Any) -> None:
-        if not await log_resolution(db, run_id=run_id, **fields):
-            failures["audit/write"] += 1
-
-    # 1. Use pre-scrolled buckets if available, otherwise scroll independently
-    if buckets is None:
-        from genesis.memory.dream_cycle import _scroll_and_group
-
-        buckets = await _scroll_and_group(qdrant)
-    total_points = sum(len(pts) for pts in buckets.values())
-    report["total_points"] = total_points
-
-    if total_points < 2:
-        return report
 
     # Process each bucket in chunks to bound memory.  For buckets within
     # DEDUP_CHUNK_SIZE, single-pass (no overhead).  For larger buckets,
@@ -440,14 +408,80 @@ async def run_entity_resolution(
 
             report["candidates_found"] += new_candidates
 
-    # Invalidate graph cache if any merges or links created
-    if report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
-        try:
-            from genesis.memory.graph import invalidate_graph_cache
 
-            invalidate_graph_cache()
-        except ImportError:
-            pass
+async def run_entity_resolution(
+    *,
+    qdrant: QdrantClient,
+    db: aiosqlite.Connection,
+    router: Router,
+    store: MemoryStore,
+    run_id: str,
+    dry_run: bool,
+    buckets: dict | None = None,
+) -> dict[str, Any]:
+    """Dedup + contradiction detection across episodic memories.
+
+    Args:
+        buckets: Pre-scrolled (wing, room) → points dict from consolidation.
+            If None, scrolls Qdrant independently (slower, used in standalone).
+    """
+    from genesis.memory.entity_resolution import log_resolution
+
+    report: dict[str, Any] = {
+        "candidates_found": 0,
+        "auto_merged": 0,
+        "low_evidence_skipped": 0,
+        "llm_checked": 0,
+        "llm_merged": 0,
+        "contradictions": 0,
+        "skipped": 0,
+        # Merges not applied: SQLite had already retired the loser or the
+        # survivor.
+        "already_retired": 0,
+        "errors": [],
+    }
+
+    failures: Counter[str] = Counter()
+    report["failure_counts"] = failures
+
+    async def record_audit(**fields: Any) -> None:
+        if not await log_resolution(db, run_id=run_id, **fields):
+            failures["audit/write"] += 1
+
+    # 1. Use pre-scrolled buckets if available, otherwise scroll independently
+    if buckets is None:
+        from genesis.memory.dream_cycle import _scroll_and_group
+
+        buckets = await _scroll_and_group(qdrant)
+    total_points = sum(len(pts) for pts in buckets.values())
+    report["total_points"] = total_points
+
+    if total_points < 2:
+        return report
+
+    try:
+        await _scan_entity_buckets(
+            qdrant=qdrant,
+            db=db,
+            router=router,
+            run_id=run_id,
+            dry_run=dry_run,
+            buckets=buckets,
+            report=report,
+            failures=failures,
+            record_audit=record_audit,
+        )
+    finally:
+        # Invalidate graph cache if any merges or links created.
+        # The finally covers a search error that aborts the scan after an
+        # earlier chunk already committed a merge or a contradiction link.
+        if report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
+            try:
+                from genesis.memory.graph import invalidate_graph_cache
+
+                invalidate_graph_cache()
+            except ImportError:
+                pass
 
     logger.info(
         "Entity resolution: %d candidates, %d auto-merged, "
