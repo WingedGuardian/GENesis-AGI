@@ -532,6 +532,9 @@ def main() -> int:
             if args.device_auth:
                 login_argv.append("--device-auth")
             os.execve(binary, login_argv, env)  # noqa: S606 - resolved client, fixed argv
+        # Sources may change or a deployment may start during hashing or --version.
+        check_qualification(runtime, args.qualified_commit)
+        check_no_deploy()
         asyncio.run(inspect(binary, runtime, home, env, trusted=True))
         check_qualification(runtime, args.qualified_commit)
         profile_bytes(home, runtime, trusted=True)

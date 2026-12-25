@@ -2035,7 +2035,9 @@ _align_harness_pins() {
     fi
     if [ "${1:-}" = deferred ]; then
         echo "  NOTE: Harness alignment deferred until a healthy update."
-    elif ! interpreter="$(_metadata_python 11)" || ! "$interpreter" -I -S "$aligner"; then
+    # Bound both packages and the aligner lock together. A socket timeout
+    # alone does not limit a download that keeps making slow progress.
+    elif ! interpreter="$(_metadata_python 11)" || ! timeout -k 10 300 "$interpreter" -I -S "$aligner"; then
         echo "  WARNING: Harness alignment incomplete. The next healthy update will retry."
     elif ! rmdir "$pending"; then
         echo "  WARNING: Harnesses aligned but the pending marker could not be cleared."

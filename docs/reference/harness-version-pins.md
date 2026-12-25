@@ -14,8 +14,11 @@ keep their existing harness installations.
 The aligner verifies the archive and each executable, then publishes the
 complete release under `~/.local/share/genesis/harnesses`. A failed download
 or verification leaves the previous selector intact. Older releases remain
-available. A damaged managed release is quarantined after its replacement has
-been verified. Reverting a pin in a reviewed change and running the full updater
+available. Repair verifies the replacement and swaps both directories in
+one Linux `renameat2(RENAME_EXCHANGE)` operation. The damaged copy remains
+under `.damaged-*/<version>` next to the repaired release. If the system
+cannot exchange directories, the existing release stays in place and the
+repair reports a warning. Reverting a pin in a reviewed change and running the full updater
 selects the prior verified release again.
 
 Run `python3 -I -S scripts/lib/harness_align.py --status` to compare the pin,
@@ -29,6 +32,9 @@ Unmanaged commands keep their own updater settings. Existing sessions and
 shared servers remain on the binaries they started with.
 
 Full update finishes deployment bookkeeping before aligning the CLIs.
+It allows five minutes total for both packages, including time waiting
+for the aligner lock. After that it requests termination and allows ten
+seconds for cleanup before a forced stop. The next healthy update retries.
 On a same-commit retry it acknowledges the verified restart first.
 An unhealthy or operator-stopped server leaves the previous selection in
 place. Package work alone never writes a deployment success or clears a
