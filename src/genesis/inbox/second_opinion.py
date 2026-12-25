@@ -184,7 +184,8 @@ async def run(
 async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinion:
     egress = egress if egress is not None else _make_egress()
     if not egress.ready:
-        return SecondOpinion(reason="outbound scan")
+        # No known values, no scrubber, or a policy that changed since load.
+        return SecondOpinion(reason="egress scrub unavailable")
     # AM-2: the owner's note and the evaluation's facts are scrubbed together,
     # fail-closed; each page separately, so one bad page is left out and named.
     # The head goes first, so a withheld head costs no page fetch.

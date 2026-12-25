@@ -314,7 +314,7 @@ async def test_no_parsed_recommendation_means_no_second_opinion():
             "recommendation outside the vocabulary",
         ),
         (FakeRouter(), SimpleNamespace(ready=True, clean=lambda t: None), "outbound scan"),
-        (FakeRouter(), SimpleNamespace(ready=False, clean=lambda t: t), "outbound scan"),
+        (FakeRouter(), SimpleNamespace(ready=False, clean=lambda t: t), "egress scrub unavailable"),
     ],
 )
 async def test_every_failure_is_a_labelled_absence(router, egress, reason):
@@ -700,6 +700,118 @@ def test_without_the_bracket_budget_markdown_passes_and_credentials_are_redacted
     for name, (text, secret) in _CREDENTIAL_SHAPES.items():
         out = redact_only.clean(f"note: {text} end")
         assert out is None or secret not in out, name
+
+
+_MEMBER_KEYS = ("DB_CREDENTIALS", "SESSION_KEY", "STRIPE_API", "GITHUB_AUTH", "SIGNING_PRIVATE")
+_MEMBER_VALUE_SHAPES = {
+    "other_quote_inside": '{"@KEY@": "ab\'TAILFAKE"}',
+    "escaped_quote_inside": '{"@KEY@": "ab\\"TAILFAKE"}',
+    "object": '{"@KEY@": {"v": "TAILFAKE"}}',
+    "list": '{"@KEY@": ["TAILFAKE", "x"]}',
+    "next_line": '{"@KEY@":\n  "TAILFAKE"}',
+    "single_quoted_with_double_inside": "{'@KEY@': 'ab\"TAILFAKE'}",
+    "spaced": '{"@KEY@"  :  "TAILFAKE"}',
+    "unquoted_key": '{@KEY@: "TAILFAKE"}',
+    "comma_inside": '{"@KEY@": "ab\', TAILFAKE"}',
+    "object_two_members": '{"@KEY@": {"v": 1, "w": "TAILFAKE"}}',
+    "text_after_string": '{"@KEY@": "ab"TAILFAKE}',
+    "second_string": '{"@KEY@": "ab" "TAILFAKE"}',
+    # Third security pass: a placeholder or a ; ) inside a value, a fallback
+    # literal, multi-line code keys, assignments and index keys.
+    "placeholder_then_comma": '{"@KEY@": "zq7FAKEvalue000secret,TAILFAKE"}',
+    "placeholder_then_semicolon": '{"@KEY@": "[REDACTED];TAILFAKE"}',
+    "semicolon_in_token": '"@KEY@": abc;TAILFAKE',
+    "paren_in_token": '"@KEY@": abc)TAILFAKE',
+    "connection_string": '"@KEY@": Server=db;Database=x;AccountKey=TAILFAKE',
+    "fallback_literal": '{ @KEY@: process.env.X || "TAILFAKE" }',
+    "fallback_call": '{ @KEY@: env("X", "TAILFAKE") }',
+    "multiline_object": 'const c = {\n  @KEY@: "TAILFAKE",\n}',
+    "bare_key_next_line": '{@KEY@:\n "TAILFAKE"}',
+    "yaml": "@KEY@: TAILFAKE",
+    "call_argument": 'foo(@KEY@: "TAILFAKE")',
+    "template_literal": "{@KEY@: `abc TAILFAKE`}",
+    "arrow": '"@KEY@" => "TAILFAKE"',
+    "assignment": '"@KEY@" = "TAILFAKE"',
+    "index_assignment": 'env["@KEY@"] = "TAILFAKE"',
+    "space_before_colon_line": '{"@KEY@" \n: "TAILFAKE"}',
+    "list_over_lines": '{"@KEY@": [\n  "TAILFAKE"\n]}',
+    "object_over_lines": '{"@KEY@": {\n  "v": "TAILFAKE"\n}}',
+    # Fourth pass: a key under an empty parent (YAML nesting), Go and Ruby
+    # separators there, and a long gap after the separator.
+    "nested_under_parent": "environment:\n  @KEY@: TAILFAKE\n",
+    "nested_go_assign": "note:\n\t@KEY@ := \"TAILFAKE\"",
+    "nested_arrow": "x:\n  @KEY@ => TAILFAKE",
+    "long_gap": '"@KEY@":' + " " * 300 + "TAILFAKE",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_MEMBER_VALUE_SHAPES))
+@pytest.mark.parametrize("key", _MEMBER_KEYS)
+def test_a_credential_member_value_never_leaves_in_part(key, shape):
+    """A member whose key names a credential is redacted whole, or the text is
+    withheld: never a prefix cut with the rest of the value sent."""
+    from genesis.security.egress_scrub import EgressScrub
+
+    text = _MEMBER_VALUE_SHAPES[shape].replace("@KEY@", key)
+    assert key in text and "TAILFAKE" in text
+    out = EgressScrub(values=_values(), bracket_budget=False).clean(f"note: {text} end")
+    assert out is None or "TAILFAKE" not in out
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ('{"api_key": "your-key-here"}', '"api_key": '),
+        ("config = {SESSION_KEY: process.env.SESSION_KEY}", "config = {SESSION_KEY: "),
+        ("Token: the unit a model reads.\nNext line stays.", "Next line stays."),
+        # Ordinary docs a structure-or-withhold rule withheld (third pass, W4).
+        ("{ password: { minLength: 8, requireDigit: true } }\nafter", "after"),
+        ('{"AUTH_PROVIDERS": ["google", "github"]}\nafter', "after"),
+        ('{"PASSWORD_POLICY": {"min": 8}}\nafter', "after"),
+        ('{"API_KEY_HELP": "Don\'t share your key"}\nafter', "after"),
+        ('{ secret: process.env.SECRET ?? "dev" }\nafter', "after"),
+        ('{ token: req.headers.authorization?.split(" ")[1] }\nafter', "after"),
+        ("interface A {\n  token: string;\n  name: string;\n}", "name: string;"),
+    ],
+)
+def test_ordinary_setup_text_is_redacted_not_withheld(text, kept):
+    from genesis.security.egress_scrub import EgressScrub
+
+    out = EgressScrub(values=_values(), bracket_budget=False).clean(text)
+    assert out is not None and kept in out
+
+
+def test_an_empty_shell_assignment_does_not_take_the_next_line():
+    """The member step leaves KEY= with no value alone; the line after it (a
+    closing code fence) is not its value."""
+    from genesis.security.prose_scrub import scrub_prose
+
+    text = "```bash\nexport API_KEY=\n```\nafter"
+    assert scrub_prose(text) == (text, False)
+
+
+def test_a_policy_that_changed_since_load_makes_the_scrub_not_ready(monkeypatch):
+    """A pull without a restart can change the policy file between its two
+    reads: the redact-only scrub is then not ready (a named absence), never a
+    silent "outbound scan" on every item."""
+    from genesis.security import prose_scrub
+    from genesis.security.egress_scrub import EgressScrub
+
+    monkeypatch.setattr(prose_scrub, "_STRUCTURE", None)
+    assert EgressScrub(values=_values(), bracket_budget=False).ready is False
+    assert EgressScrub(values=_values()).ready is True
+
+
+@pytest.mark.parametrize("key", ["secret_key", "api_key", "password", "apiKey"])
+@pytest.mark.parametrize("sep", [": ", " := ", " => ", " = "])
+def test_a_lowercase_key_under_an_empty_parent_is_redacted(key, sep):
+    """A YAML or code key nested under "parent:" is found though the parent's
+    own line ends in a separator (fourth security pass, C1)."""
+    from genesis.security.egress_scrub import EgressScrub
+
+    text = f"environment:\n  {key}{sep}TAILFAKE\n"
+    out = EgressScrub(values=_values(), bracket_budget=False).clean(text)
+    assert out is None or "TAILFAKE" not in out
 
 
 def test_the_second_opinion_uses_the_redacting_chain():
@@ -1214,10 +1326,12 @@ def test_other_escapes_do_not_glue_a_label_either(escape):
 def test_the_member_pattern_is_linear_on_a_run_of_backslashes():
     import time
 
-    from genesis.transcript_analytics.scrub import _PROSE_MEMBER_RE
+    from genesis.security.prose_scrub import _redact_members
+    from genesis.transcript_analytics.scrub import _label_kind
 
     started = time.perf_counter()
-    _PROSE_MEMBER_RE.sub("", "\\" * 20_000)
+    _redact_members("\\" * 20_000, _label_kind)
+    _redact_members('"' + "\\" * 20_000 + '"', _label_kind)
     assert time.perf_counter() - started < 0.5
 
 

@@ -94,15 +94,19 @@ inside the same budget. A URL at a private address is fetched like any
 other; its address is redacted and its text is scrubbed like any page. The prompt passes the shared egress scrub (`genesis.security.egress_scrub`)
 in its redact-only form: the transcript scrubber's credential redaction is
 applied to the text as written, without the 64-bracket JSON budget that
-withheld ordinary markdown, plus quoted members named for a credential,
-signature and token values in URLs, and credential assignments in code samples
-(`api_key="..."`); then the final scans. It runs on the note and facts together
+withheld ordinary markdown (`genesis.security.prose_scrub`), plus three
+rules decoding would otherwise supply: a member or assignment whose key names
+a credential (quoted, a code key, or an `UPPER_CASE` name) loses its value to
+the end of the line, and on until any brackets it opened close, the same rule
+the shared policy uses for its own quoted keys; signature and token values in
+URLs; and credential assignments in code samples (`api_key="..."`); then the
+final scans. It runs on the note and facts together
 (withheld means no second opinion), then on each page alone (a withheld page is
 left out and named). A setup line such as `export OPENAI_API_KEY="..."` goes out
 with its value cut. Text whose escaped line breaks would reveal a credential
 once decoded is withheld. The shared scrubber still misses some shapes
-(standalone JWTs, non-English password labels, secrets nested under a YAML
-parent key), tracked in #6028.
+(standalone JWTs, non-English password labels, values that continue on later
+lines without a bracket, keys its vocabulary does not name), tracked in #6028.
 
 **What turning it on sends, and where.** It is on by default. Each completed
 evaluation sends the owner's note, the evaluation's facts and the fetched pages,
@@ -118,7 +122,8 @@ URL or create a follow-up. Its strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the
 recommendation parser and the Source-field reader; a section that would change
 either is replaced by "not available (render check)". Every failure (an
-outbound-scan hold, every provider failing, the five-minute bound, an
+outbound-scan hold, an egress scrub that could not load, every provider
+failing, the five-minute bound, an
 unparseable answer, a recommendation outside the item's vocabulary) is a
 labelled "not available (<reason>)", and the item completes. An item with no
 parsed recommendation gets no section. `second_opinion_enabled: false` in the

@@ -30,8 +30,8 @@ class EgressScrub:
     ) -> None:
         """``values`` and ``scrub`` replace the two loaders (tests only).
 
-        ``bracket_budget=False`` redacts credentials with the transcript
-        scrubber's plain-text policy (``scrub_prose``) instead of
+        ``bracket_budget=False`` redacts credentials with the shared
+        plain-text policy (``prose_scrub.scrub_prose``) instead of
         ``scrub_text``, whose budget of 64 brackets and quotes per text
         withholds ordinary markdown and web pages (the inbox second opinion,
         #2802: 39 of 120 real evaluations withheld on their facts alone, 1 of
@@ -54,6 +54,13 @@ class EgressScrub:
         self._bracket_budget = bracket_budget
         #: False means nothing may be sent this run: no known values, or no scrubber.
         self.ready = bool(pairs) and scrub.available()
+        if not bracket_budget:
+            from genesis.security import prose_scrub
+
+            # Its bracket helpers come from a second read of the policy file;
+            # a different file (a pull without a restart) withholds everything,
+            # so say so here rather than as an ordinary outbound-scan skip.
+            self.ready = self.ready and prose_scrub.available()
         names = "|".join(sorted({placeholder for _, placeholder in pairs}))
         # A change to any file of the egress chain re-checks withheld rows.
         mode = "" if bracket_budget else "|redact-only"
@@ -65,6 +72,7 @@ class EgressScrub:
         Locations become placeholders; any other finding left after the scrub
         withholds the text (plan S5), so the row is stored ``skipped_secret``.
         """
+        from genesis.security import prose_scrub
         from genesis.security.output_scanner import (
             LOCATION_FINDINGS,
             canonical_text,
@@ -105,7 +113,7 @@ class EgressScrub:
             scrubbed, failed = (
                 self._scrub.scrub_text(redacted)
                 if self._bracket_budget
-                else self._scrub.scrub_prose(redacted)
+                else prose_scrub.scrub_prose(redacted)
             )
             if failed or scrubbed is None:
                 return None
@@ -136,10 +144,18 @@ def _digest(text: str) -> str:
 def _egress_sources(values: Any) -> str:
     """A content hash of every source file the egress scrub runs, besides the
     transcript scrubber (whose own version is stamped): this module, the outbound
-    scanner and the shapes it imports, the marker stripper, the known-values loader."""
-    from genesis.security import card_shapes, credential_shapes, output_scanner, sanitizer
+    scanner and the shapes it imports, the marker stripper, the redact-only
+    prose scrub, the known-values loader."""
+    from genesis.security import (
+        card_shapes,
+        credential_shapes,
+        output_scanner,
+        prose_scrub,
+        sanitizer,
+    )
 
-    files = [Path(m.__file__) for m in (card_shapes, credential_shapes, output_scanner, sanitizer)]
+    modules = (card_shapes, credential_shapes, output_scanner, prose_scrub, sanitizer)
+    files = [Path(m.__file__) for m in modules]
     files.append(Path(__file__))
     if getattr(values, "__file__", None):
         files.append(Path(values.__file__))

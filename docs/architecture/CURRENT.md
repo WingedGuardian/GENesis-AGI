@@ -2091,7 +2091,8 @@ read against the code; other intake evidence keeps its dated basis.
   `### Second opinion` section the writer alone receives. The model reads the
   source pages, the owner's note and the evaluation's facts, never its
   recommendation, Summary or Gap column; the prompt passes the shared egress
-  scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget).
+  scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
+  its prose rules are in `security/prose_scrub.py`).
   Every failure is a labelled absence and
   the item completes. Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".

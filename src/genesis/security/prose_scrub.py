@@ -1,0 +1,145 @@
+"""The shared credential policy on text as written, for text that leaves.
+
+``EgressScrub(bracket_budget=False)`` uses this (the inbox second opinion,
+#2802). ``transcript_analytics.scrub.scrub_text`` decodes every bracket or quote
+it meets as possible JSON and withholds the whole text after 64 of them, which
+ordinary markdown and web pages exceed. This applies the same policy to the
+text as written, plus three rules that decoding would otherwise supply. It
+lives here, not beside ``scrub_text``, because that file's bytes are part of
+the transcript store's extraction fingerprint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+
+logger = logging.getLogger(__name__)
+
+
+def _load_structure():
+    """The policy's bracket helpers, from a read of the same policy file whose
+    hash must equal the one the transcript scrubber loaded (else None: the
+    text is withheld, never scrubbed by two different policies)."""
+    from genesis.transcript_analytics import scrub
+
+    try:
+        src = scrub._path().read_bytes()
+        if hashlib.sha256(src).hexdigest()[:12] != scrub._VERSION:
+            logger.warning(
+                "prose scrub: the credential policy changed since it was loaded; "
+                "redact-only egress withholds everything until a restart"
+            )
+            return None
+        namespace: dict = {"__name__": "_egress_secret_scrub", "__file__": str(scrub._path())}
+        exec(compile(src, str(scrub._path()), "exec"), namespace)  # noqa: S102 - trusted local Genesis file
+        return namespace["_bracket_balance"], namespace["_structured_value_end"]
+    except Exception:  # noqa: BLE001 - any failure means: do not send text
+        return None
+
+
+_STRUCTURE = _load_structure()
+
+
+def available() -> bool:
+    """False when the policy's bracket helpers could not be loaded."""
+    return _STRUCTURE is not None
+
+
+def scrub_prose(text: str | None) -> tuple[str | None, bool]:
+    """``(scrubbed, failed)``; a missing or failing policy withholds."""
+    from genesis.transcript_analytics import scrub
+
+    if not text:
+        return text, False
+    if scrub._scrub is None or scrub._label_kind is None or _STRUCTURE is None:
+        return None, True
+    try:
+        out = scrub._scrub(text)
+        if out is None or out == scrub._PLACEHOLDER:
+            return None, True
+        # scrub_json redacts a member by its key's name; without JSON decoding,
+        # do the same to members as written (escaped ones included).
+        out = _redact_members(out, scrub._label_kind)
+        # Signed and token-bearing URL query values (a presigned link pasted
+        # into a note): the address stays, the signature goes.
+        out = _SIGNED_QUERY_RE.sub(r"\g<name>[REDACTED]", out)
+        # JSON decoding turns an escaped line break into a real one, and a
+        # label right after it is then a label. Read as written, it is glued to
+        # the escape's letter and the policy cannot see it: withhold the text
+        # when decoding the escapes would let the policy find something.
+        decoded = out
+        for escape, char in (
+            ("\\n", "\n"),
+            ("\\t", "\t"),
+            ("\\r", "\r"),
+            ("\\f", "\f"),
+            ("\\b", "\b"),
+            ("\\v", "\v"),
+        ):
+            decoded = decoded.replace(escape, char)
+        if decoded != out and scrub._scrub(decoded) != decoded:
+            return None, True
+    except Exception:  # noqa: BLE001 - any failure means: do not send text
+        return None, True
+    return out, False
+
+
+_SIGNED_QUERY_RE = re.compile(
+    r"(?P<name>[?&](?:x-amz-signature|x-amz-credential|x-amz-security-token|"
+    r"x-goog-signature|x-goog-credential|sig|signature|token|access_token|"
+    r"id_token|refresh_token|auth|apikey|api_key|key|code|session|sid)=)"
+    r"[^&\s#\"'<>)]+",
+    re.IGNORECASE,
+)
+# A member key whose value _redact_members withholds: quoted (any quote, any
+# escaping, an index bracket allowed: env["KEY"] = ...), or a bare identifier
+# where code puts one (line start, or after { , ( [), or an env-shaped name
+# (UPPER_CASE) anywhere after a space. Then : = or =>.
+_PROSE_MEMBER_KEY_RE = re.compile(
+    r"(?:\\{0,15}[\"'`](?P<key>[^\"'`\\\r\n]{1,512})\\{0,15}[\"'`]\]?"
+    r"|(?:^|(?<=[{,(\[]))[ \t]*(?P<bare>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
+    r"|(?<=\s)(?P<env>[A-Z][A-Z0-9]*_[A-Z0-9_]{1,126}))"
+    r"[ \t\r\n]{0,256}(?::|=>?)",
+    re.MULTILINE,
+)
+# The match stops at the separator, so a key on the next line (YAML nesting
+# under an empty "parent:") is still found; the gap is skipped here instead.
+_GAP = re.compile(r"[ \t]*")
+_NEXT_LINE = re.compile(r"\r?\n[ \t]*(?=\S)")
+_LINE_END = re.compile(r"[\r\n]|\Z")
+
+
+def _redact_members(text: str, label_kind) -> str:
+    """Withhold the value of every member whose key names a credential, the way
+    the shared policy's quoted-key rule does: from its first character to the
+    end of the line, and on until the brackets it opened balance. Quoting is
+    not read: a value parsed as a string literal ended early on a quote of the
+    other kind and let the rest leave (found by review, twice)."""
+    balance_of, structured_end = _STRUCTURE
+    out: list[str] = []
+    pos = 0
+    for m in _PROSE_MEMBER_KEY_RE.finditer(text):
+        if m.start() < pos:
+            continue  # inside a value already withheld
+        if label_kind(m.group("key") or m.group("bare") or m.group("env")) is None:
+            continue
+        start = _GAP.match(text, m.end()).end()
+        if start == len(text) or text[start] in "\r\n":
+            # Nothing after the separator on this line. A quoted or code key
+            # may put its value on the next line; a shell KEY= may not (its
+            # next line was a closing code fence).
+            nxt = None if m.group("env") else _NEXT_LINE.match(text, start)
+            if nxt is None:
+                continue
+            start = nxt.end()
+        end = _LINE_END.search(text, start).start()
+        balance = balance_of(text[start:end])
+        if balance > 0:
+            end = structured_end(text, end, balance)
+        out.append(text[pos:start])
+        out.append("[REDACTED]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
