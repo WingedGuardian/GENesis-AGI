@@ -13616,7 +13616,8 @@ def _check_scheduled_claude_reviewed_head(
             print(
                 f"NOTE: scheduled 'leaks' review not required for PR #{pr_num}: it is "
                 f"an outside contribution by {exempt_login} (fork, every commit theirs, "
-                f"none committed by another account on any head a force-push replaced, "
+                f"none committed by another account on any head a recorded force-push "
+                f"of this PR replaced, "
                 f"no edit of ours, CI's leak-detector green at this "
                 f"head -- on a fork its pattern-class scan only, without the "
                 f"private-pattern step).",

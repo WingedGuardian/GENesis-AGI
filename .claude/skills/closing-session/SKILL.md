@@ -2684,7 +2684,7 @@ findings below, a gated `gh pr merge`:
   sat on any head a recorded force-push of that PR replaced (each such head is read: every commit's
   committer must be them, or `web-flow` with them as author, with no
   `Co-authored-by:` trailer; the force-pushes must be theirs, at most
-  `_OUTSIDE_FORCE_PUSH_MAX`, and the branch never deleted or restored; a copied
+  `_OUTSIDE_FORCE_PUSH_MAX`, with no recorded deletion or restore of the branch; a copied
   commit they committed themselves does not count against them),
   whose title only they renamed, whose body only they or a
   named review app (`_BODY_EDIT_REVIEW_APPS`) edited, and with CI's `leak-detector`

@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -581,6 +582,12 @@ class TestForcePushedBranch:
         assert _gate() is None
         assert read == []
 
+    def test_a_branch_never_force_pushed_needs_no_base_name(self, monkeypatch):
+        """The base name is only used to read a replaced head; with none to read,
+        an unusable one is not a reason to refuse."""
+        monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", _facts(baseRefName=None))
+        assert _gate() is None
+
 
 class TestReplacedHeadNetworkRead:
     """The reader's real path, which the seam above steps around: the command it
@@ -607,18 +614,36 @@ class TestReplacedHeadNetworkRead:
         ]
         ((args, capture_output, text, timeout),) = calls
         assert args[:3] == ["gh", "api", f"repos/{self.REPO}/compare/main...{BEFORE}"]
-        assert args[3] == "--jq" and "total_commits" in args[4] and len(args) == 5
+        assert args[3] == "--jq" and len(args) == 5
+        # Each field the checks read comes from the place GitHub puts it: the
+        # account logins, not the names inside the git commit object.
+        for field in (
+            "total_commits: .total_commits",
+            "sha: .sha",
+            "author: .author.login",
+            "committer: .committer.login",
+            "message: .commit.message",
+        ):
+            assert field in args[4], field
         assert capture_output is True and text is True and 0 < timeout <= 6
 
     @pytest.mark.parametrize(
         "outcome",
         [
             subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 404"),
+            # A failed call is unreadable even when it printed a well-formed answer.
+            subprocess.CompletedProcess([], 1, stdout=json.dumps(_theirs()), stderr=""),
             subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
             subprocess.TimeoutExpired(cmd="gh", timeout=6),
             OSError("gh is not installed"),
         ],
-        ids=["non-zero-exit", "unparseable-output", "timeout", "gh-missing"],
+        ids=[
+            "non-zero-exit",
+            "non-zero-exit-with-a-full-answer",
+            "unparseable-output",
+            "timeout",
+            "gh-missing",
+        ],
     )
     def test_a_failed_read_is_unreadable(self, monkeypatch, outcome):
         def fake(args, *, capture_output, text, timeout):
@@ -631,13 +656,16 @@ class TestReplacedHeadNetworkRead:
         assert "could not be read" in why
 
     def test_a_spent_deadline_is_unreadable_and_starts_no_process(self, monkeypatch):
-        def spent(cap):
-            raise TimeoutError("merge deadline spent")
+        """The real clamp, with the merge deadline already past: it raises its own
+        error type before the call, and the reader turns that into "unreadable"."""
+        started: list = []
 
-        def never(args, *, capture_output, text, timeout):
-            raise AssertionError("a process was started after the deadline was spent")
+        def fake(args, *, capture_output, text, timeout):
+            started.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(_theirs()), stderr="")
 
-        monkeypatch.setattr(_mod, "_gh_timeout", spent)
-        rows, why = self._run(monkeypatch, never)
+        monkeypatch.setattr(_mod, "_merge_deadline", time.monotonic() - 1)
+        rows, why = self._run(monkeypatch, fake)
         assert rows is None
         assert "could not be read" in why
+        assert started == []
