@@ -241,6 +241,8 @@ def main() -> int:
         print("Genesis harness pins require Linux x86-64. Existing CLI installs are unmanaged.")
         return 0
     home = Path.home().resolve()
+    if args.status and os.path.lexists(home / ".genesis/harness_pins_pending"):
+        print("Full-update harness check pending. Run the updater with a healthy server to retry.")
     agy_wanted = (args.antigravity or os.environ.get("GENESIS_INSTALL_ANTIGRAVITY") == "1"
                   or shutil.which("agy") or (home / ".local/bin/agy").exists()
                   or (managed_root(home) / "releases/agy").is_dir())

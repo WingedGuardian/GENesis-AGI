@@ -263,44 +263,69 @@ def test_update_aligns_after_rollback_boundary_and_retries_same_head(tmp_path):
     update = (repository / "scripts/update.sh").read_text(encoding="utf-8")
     bootstrap = (repository / "scripts/bootstrap.sh").read_text(encoding="utf-8")
     fresh_install = (repository / "scripts/install.sh").read_text(encoding="utf-8")
-    success = update.split("# ── Record success in update_history", 1)[0]
-    publish = success.rindex("trap - ERR INT TERM")
-    normal = success[publish:]
+    normal = update.split("\n_sync_deploy_targets\n", 1)[1]
     assert normal.count("\n    _align_harness_pins\n") == 1
-    gate = normal[normal.index('if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then\n    _align_harness_pins'):]
-    gate = gate.split("\nfi", 1)[0] + "\nfi\n"
+    done = normal.index('\n_write_state "done"\n')
+    assert normal.index('\n_record_update_history "success"') < done
+    assert done < normal.index("\n_clear_deploy_state\n") < normal.index("_align_harness_pins")
     no_delta = update.split("elif _nothing_new; then", 1)[1].split("# Transitional (settings.local.json", 1)[0]
     assert no_delta.index("_guardian_resume") < no_delta.index("_align_harness_pins")
-    assert "HARNESS_PINS_DEGRADED" in no_delta
+    assert no_delta.rindex('_record_update_history "success"') < no_delta.index("_align_harness_pins")
     assert "GENESIS_HARNESS_PINS_AFTER_HEALTH=1" in update
     for caller in (bootstrap, fresh_install):
         assert ' -I -S "$SCRIPT_DIR/lib/harness_align.py"' in caller
 
+
+def test_full_update_pending_survives_failure_stop_and_unsupported_host(tmp_path):
+    repository = Path(__file__).resolve().parents[2]
+    update = (repository / "scripts/update.sh").read_text()
+    normal = update.split("\n_sync_deploy_targets\n", 1)[1]
+    gate = normal[normal.index('if [ "$_p6_server_not_restarted" = false ]; then'):]
+    gate = gate.split("\nfi", 1)[0] + "\nfi\n"
     function = update.split("\n_align_harness_pins() {\n", 1)[1].split("\n}\n", 1)[0]
     fixture = tmp_path / "scripts/lib/harness_align.py"
     fixture.parent.mkdir(parents=True)
-    fixture.write_text('import os\nraise SystemExit(int(os.environ["PIN_TEST_RC"]))\n')
+    (tmp_path / ".genesis").mkdir()
+    fixture.write_text(
+        'import os, pathlib\n'
+        'assert (pathlib.Path.home()/".genesis/harness_pins_pending").is_dir()\n'
+        'pathlib.Path("called").touch()\n'
+        'raise SystemExit(int(os.environ["PIN_TEST_RC"]))\n'
+    )
     shell = '_metadata_python() { command -v python3; }\n_align_harness_pins() {\n' + function + """
 }
 uname() { echo "Linux x86_64"; }
-export PIN_TEST_RC=1
-_align_harness_pins
-test "$HARNESS_PINS_DEGRADED" = harness_pins
+pending="$HOME/.genesis/harness_pins_pending"
 export PIN_TEST_RC=0
-_align_harness_pins
-test -z "$HARNESS_PINS_DEGRADED"
-test "$HARNESS_PINS_ALIGNED" = 1
-WERE_RUNNING=()
+_p6_server_not_restarted=true
 """ + gate + """
-test "$HARNESS_PINS_ALIGNED" = 0
-test "$HARNESS_PINS_DEGRADED" = harness_pins
+test -d "$pending" && test ! -e called || exit 10
 uname() { echo "Linux aarch64"; }
 _align_harness_pins
-test "$HARNESS_PINS_ALIGNED" = 0
-test -z "$HARNESS_PINS_DEGRADED"
+test -d "$pending" && test ! -e called || exit 11
+uname() { echo "Linux x86_64"; }
+export PIN_TEST_RC=1
+_p6_server_not_restarted=false
+""" + gate + """
+test -d "$pending" && test -e called || exit 12
+export PIN_TEST_RC=0
+_align_harness_pins
+test ! -e "$pending"
 """
-    subprocess.run(["/bin/bash", "-e", "-c", shell], check=True,
-                   env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path)})
+    subprocess.run(["/bin/bash", "-eu", "-c", shell], check=True, cwd=tmp_path,
+                   env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path), "HOME": str(tmp_path)})
+
+
+def test_status_reports_pending_full_update_without_clearing_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(harness_align.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(harness_align.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(harness_align.sys, "argv", ["harness_align", "--status"])
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    pending = tmp_path / ".genesis/harness_pins_pending"
+    pending.mkdir(parents=True)
+    assert harness_align.main() == 0
+    assert "pending" in capsys.readouterr().out and pending.is_dir()
 
 
 @pytest.mark.parametrize("updater", ["standalone", "previous", "current"])
