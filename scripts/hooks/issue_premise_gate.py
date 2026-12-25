@@ -44,6 +44,18 @@ agent filing from the owner or a contributor, whom the bar exempts, so there is 
 server label behind it. It asks for work, never for approval, so the agent can
 satisfy it alone.
 
+IT ALSO NOTES, NEVER BLOCKS, A LIKELY GATE ISSUE FILED ELSEWHERE (owner, 2026-12-16).
+Review-gate work is maintainers-only, always, and ``area:gates``
+(``premise_gate.MAINTAINER_AREAS``) is how every filing path recognises it. When a
+create's title or body names a file on the enforcement-hook surface
+(``review_budget.HOOK_SURFACE_PREFIXES``/``HOOK_SURFACE_FILES``) and its labels carry
+no such area, an agent-facing NOTE (``additionalContext`` on the allow path, appended
+to a block's text otherwise) says to file it under ``area:gates`` if it is gate work.
+That surface is wider than the review gates, so the session decides; the exit code
+never changes for it, and anything it cannot read says nothing. The check is
+``issue_gates_note.gates_note``, which ``scripts/file_tracker_issue.py`` prints too, so a
+filing through that script, which this hook never sees, gets the same note.
+
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
 ``needs_user.is_dispatched`` reads) exits 0 before anything else runs, a broken
 hook tree included. Supervised relay conversations carry the same stamp and pass
@@ -248,6 +260,8 @@ sp = pg = plan_doc = discarded_write = pr_body_reader = issue_labels = issue_evi
 #: Parse seconds spent so far, and the creates the clock stopped (reset per call).
 _parse_spent = 0.0
 _unchecked: list[str] = []
+#: Agent-facing notes that never block (reset per call): the area:gates advisory.
+_advisories: list[str] = []
 
 
 class _ParseTimeout(BaseException):
@@ -502,6 +516,10 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             ]
     where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
     found = pr_body_reader.body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc)
+    titles = [v or "" for n, v in opts if n in _TITLE]
+    advisory = _gates_advisory(labels, "\n".join(titles), found[0] if found else "", where)
+    if advisory:
+        _advisories.append(advisory)
     label_reason = _label_reason(labels, found[0] if found else None, where)
     if found is None or plan_doc._parser() is None:
         # Without the body, or without markdown-it (the server reads the answers with
@@ -555,6 +573,18 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
     if label_reason:
         parts.append(label_reason)
     return "\n\n".join(parts)
+
+
+def _gates_advisory(labels: list[str], title: str, body: str, where: str) -> str | None:
+    """The area:gates NOTE for this create, never a block (``issue_gates_note.gates_note``,
+    shared with the filing script)."""
+    with contextlib.suppress(Exception):
+        import issue_gates_note  # noqa: PLC0415 - scripts/ is on sys.path after _load
+
+        note = issue_gates_note.gates_note(labels, title, body, pg.MAINTAINER_AREAS)
+        if note:
+            return f"NOTE (issue area): {where} {note}"
+    return None
 
 
 def _evidence_problems(issue: dict, body: str) -> list[str] | None:
@@ -671,15 +701,16 @@ def main() -> int:
     global _parse_spent  # noqa: PLW0603
     _parse_spent = 0.0
     _unchecked.clear()
+    _advisories.clear()
     try:
         reasons = _judge(command, payload.get("cwd"))
     except Exception:  # noqa: BLE001 — could not check: the server label is the backstop
         return 0
     if not reasons:
-        if _unchecked:
-            _say_unchecked("\n\n".join(_unchecked))
+        if _unchecked or _advisories:
+            _say_unchecked("\n\n".join(_advisories + _unchecked))
         return 0
-    print("\n\n".join(reasons + _unchecked), file=sys.stderr)
+    print("\n\n".join(reasons + _advisories + _unchecked), file=sys.stderr)
     if discarded_write is not None:
         with contextlib.suppress(Exception):
             discarded_write.warn()  # a compound's earlier steps did not run either

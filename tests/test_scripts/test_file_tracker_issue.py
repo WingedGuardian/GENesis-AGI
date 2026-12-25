@@ -388,6 +388,34 @@ def test_the_runtime_rule_names_the_premise_gates_labels():
     assert frozenset(pg.DESIGN_KINDS) == inv.DESIGN_KINDS
     assert inv.DESIGN_LABEL == pg.DESIGN_LABEL
     assert inv.WAITING_LABEL == pg.MAINTAINERS_ONLY_LABEL
+    assert frozenset(pg.MAINTAINER_AREAS) == inv.MAINTAINER_AREAS == fti.MAINTAINER_AREAS
+
+
+def test_the_maintainer_areas_are_real_area_labels():
+    """A renamed or misspelled area would switch the maintainers-only rule off in silence."""
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import issue_labels  # noqa: PLC0415
+
+    areas = {name.casefold() for name in issue_labels.load().values["area"]}
+    assert fti.MAINTAINER_AREAS and areas >= fti.MAINTAINER_AREAS
+
+
+def test_a_gates_filing_defaults_to_maintainers_only():
+    axes = ("kind:defect", "area:gates", "source:session", "priority:normal")
+    assert fti.validate_labels(*axes, None) == [*axes, "maintainers-only"]
+    assert fti.validate_labels(*axes, "maintainers-only") == [*axes, "maintainers-only"]
+
+
+@pytest.mark.parametrize("invite", sorted(fti.INVITATION_LABELS))
+@pytest.mark.parametrize("kind", ["kind:defect", "kind:docs", "kind:gap"])
+def test_a_gates_filing_refuses_every_invitation(invite, kind):
+    with pytest.raises(fti.Refused, match="review-gate work"):
+        fti.validate_labels(kind, "Area:Gates", "source:session", "priority:normal", invite)
+
+
+def test_another_area_still_takes_an_invitation():
+    axes = ("kind:defect", "area:tooling", "source:session", "priority:normal")
+    assert fti.validate_labels(*axes, "help wanted") == [*axes, "help wanted"]
 
 
 def test_a_gap_filing_without_difficulty_dry_runs_with_maintainers_only(tmp_path, capsys):
@@ -2581,3 +2609,75 @@ def test_evidence_only_an_issue_url_is_ever_promoted(posted, url, capsys, monkey
         err = capsys.readouterr().err
         assert "not completed, because the filing returned no issue URL" in err
         assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in err
+
+
+# -- area:gates note (owner, 2026-12-16): printed, never a refusal -------------------
+
+
+def _note_run(tmp_path, capsys, area, *, extra_body=""):
+    run = _label_runner(set(), [])
+    t, b = _drafts(tmp_path)
+    if extra_body:
+        Path(b).write_text(_GOOD_BODY.replace("\n", f" {extra_body}\n", 1), encoding="utf-8")
+    difficulty = [] if area == "area:gates" else ["--difficulty", "help wanted"]
+    rc = fti.main(
+        ["--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", area,
+         "--source", "source:session", "--priority", "priority:normal", *difficulty,
+         "--dry-run"],
+        run,
+    )
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+def test_a_gate_file_filed_under_another_area_prints_the_note(tmp_path, capsys):
+    rc, out, err = _note_run(
+        tmp_path, capsys, "area:tooling", extra_body="See scripts/hooks/git_push_guard.py."
+    )
+    assert rc == 0 and "DRY RUN ok" in out
+    assert "NOTE (issue area)" in err and "scripts/hooks/git_push_guard.py" in err
+
+
+def test_a_gate_file_under_area_gates_prints_no_note(tmp_path, capsys):
+    rc, _, err = _note_run(
+        tmp_path, capsys, "area:gates", extra_body="See scripts/hooks/git_push_guard.py."
+    )
+    assert rc == 0 and "NOTE (issue area)" not in err
+
+
+def test_a_body_naming_no_gate_file_prints_no_note(tmp_path, capsys):
+    rc, _, err = _note_run(tmp_path, capsys, "area:tooling")
+    assert rc == 0 and "NOTE (issue area)" not in err
+
+
+def test_the_hook_and_the_filer_share_one_note():
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import issue_gates_note  # noqa: PLC0415
+
+    body = "Touches scripts/review_state.py."
+    note = issue_gates_note.gates_note(["area:tooling"], "t", body, ["area:gates"])
+    assert note and "scripts/review_state.py" in note
+    assert issue_gates_note.gates_note(["Area:Gates"], "t", body, ["area:gates"]) is None
+    assert issue_gates_note.gates_note(["area:tooling"], "t", "scripts/x.py only", ["area:gates"]) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "./scripts/hooks/git_push_guard.py misreads it",
+        "in ~/genesis/scripts/review_state.py",
+        "(scripts/hooks/x.py).",
+    ],
+)
+def test_the_note_finds_a_surface_path_inside_a_longer_token(text):
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import issue_gates_note  # noqa: PLC0415
+
+    assert issue_gates_note.gates_note(["area:tooling"], "t", text, ["area:gates"])
+
+
+def test_the_note_ignores_a_surface_name_glued_to_another_word():
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import issue_gates_note  # noqa: PLC0415
+
+    assert issue_gates_note.gates_note(["area:tooling"], "t", "myscripts/hooks/x.py", ["area:gates"]) is None

@@ -89,6 +89,11 @@ DRAFT="$(mktemp -d)"                       # per-invocation, never a shared path
 # and design-decided on GitHub, removing maintainers-only in the same edit, once
 # answer 2 names where the decision is recorded ("Stated: nowhere" keeps the gate's
 # proposal label). The gate strips an invitation beside any hold label.
+# An area:gates issue (review, merge, push, commit, PR-open gates and review
+# tooling) also defaults to maintainers-only and never takes an invitation, with no
+# design-decided route back (owner, 2026-12-16). An issue that names a file on the
+# enforcement-hook surface under another area gets a NOTE on stderr (never a refusal),
+# as a direct `gh issue create` does from the issue hook.
 # A defect names its difficulty (e.g. "help wanted").
 # KEEP $DRAFT until the real filing reaches a known outcome — see below
 # rm -f "$DRAFT"/*.txt "$DRAFT"/*.md && rmdir "$DRAFT"
@@ -120,8 +125,9 @@ live in code with `tests/test_scripts/test_file_tracker_issue.py` pinning each o
   every filing path shares; see `.claude/docs/premise-check.md`, "Every issue
   carries four labels"), plus a difficulty label. `area:docs` and `area:infra` do
   not exist; a nonexistent mandatory label makes `gh issue create` fail. Use
-  `area:tooling` for hooks, gates, CI and review machinery, and `area:other` only
-  when nothing fits.
+  `area:gates` for the review, merge, push, commit and PR-open gates and the review
+  tooling (maintainers-only, always), `area:tooling` for other hooks, CI and dev
+  scripts, and `area:other` only when nothing fits.
 - **Records validator provenance.** Pass `--validation-pr N --validation-client
   codex` or use `claude-code` for a Claude Code validator. The draft is checked
   as written; the filer then adds the attribution just before the first section

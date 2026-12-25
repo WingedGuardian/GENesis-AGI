@@ -126,6 +126,8 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/issue_labels.py",
         # The Evidence-section rule (#5345), which the same hook imports.
         "scripts/issue_evidence.py",
+        # The area:gates note (owner 2026-12-16), which the same hook imports.
+        "scripts/issue_gates_note.py",
         "config/issue_labels.yaml",
         # The delivery marker's parser and selection: the --check-pr delivery row
         # imports them, so a change to either changes what that row reports.
