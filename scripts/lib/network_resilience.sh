@@ -98,16 +98,20 @@ _NETRES_LIB_DIR="${BASH_SOURCE[0]%/*}"
 . "$_NETRES_LIB_DIR/managed_etc.sh"
 
 # _netres_put_file <path> <content> <mode> [class] — write-if-different via
-# sudo. Bumps _NETRES_WROTE when the content changed and _NETRES_STAMPED when
-# only the stamp line was added (a daemon-reload, never a networkd reload); sets
-# _NETRES_FAILED + WARNS on failure. Never fails the caller (returns 0) so
-# `set -e` callers are safe even outside an if. Files outside $NETRES_ETC_ROOT
-# (the watchdog scripts under $NETRES_LIBEXEC_DIR) are copied as before,
-# unstamped: a stamp line would sit inside an executable.
+# sudo. Sets _NETRES_PUT_RESULT to this call's outcome: the GENESIS_ETC_RESULT
+# vocabulary for /etc paths, and written, unchanged, kept-nonregular or failed
+# for paths outside it. Bumps _NETRES_WROTE when the content changed and
+# _NETRES_STAMPED when only the stamp line was added (a daemon-reload, never a
+# networkd reload); sets _NETRES_FAILED + WARNS on failure. Never fails the
+# caller (returns 0) so `set -e` callers are safe even outside an if. Files
+# outside $NETRES_ETC_ROOT (the watchdog scripts under $NETRES_LIBEXEC_DIR) are
+# copied as before, unstamped: a stamp line would sit inside an executable.
 _netres_put_file() {
     local path="$1" content="$2" mode="$3" class="${4:-dropin}"
+    _NETRES_PUT_RESULT="failed"
     if [[ "$path" == "$NETRES_ETC_ROOT"/* ]]; then
         genesis_etc_put "$path" "$content" "$mode" "$class"
+        _NETRES_PUT_RESULT="$GENESIS_ETC_RESULT"
         case "$GENESIS_ETC_RESULT" in
             written|taken) _NETRES_WROTE=$((_NETRES_WROTE + 1)) ;;
             migrated) _NETRES_STAMPED=$((_NETRES_STAMPED + 1)) ;;
@@ -121,10 +125,12 @@ _netres_put_file() {
     # breaks every non-root process that writes to it.
     if sudo test -L "$path" 2>/dev/null; then
         echo "  WARNING: $path is a symlink (a masked unit?) — not writing through it; network resilience NOT fully applied."
+        _NETRES_PUT_RESULT="kept-nonregular"
         _NETRES_FAILED=1
         return 0
     fi
     if [[ "$(sudo cat "$path" 2>/dev/null)" == "$content" ]]; then
+        _NETRES_PUT_RESULT="unchanged"
         return 0
     fi
     if ! sudo mkdir -p "$(dirname "$path")" 2>/dev/null \
@@ -134,6 +140,7 @@ _netres_put_file() {
         return 0
     fi
     sudo chmod "$mode" "$path" 2>/dev/null || true
+    _NETRES_PUT_RESULT="written"
     _NETRES_WROTE=$((_NETRES_WROTE + 1))
     return 0
 }
@@ -282,13 +289,26 @@ _netres_install_tailscale_watchdog() {
         return 0
     fi
     local dst="$NETRES_LIBEXEC_DIR/tailscale-watchdog.py" before=$_NETRES_WROTE
-    _netres_put_file "$dst" "$(cat "$NETRES_TS_WATCHDOG_SRC")" "0755"
     local stamped_before=$_NETRES_STAMPED
+    local helper_result service_result timer_result _ts_complete=1 _ts_result
+    _netres_put_file "$dst" "$(cat "$NETRES_TS_WATCHDOG_SRC")" "0755"
+    helper_result="$_NETRES_PUT_RESULT"
     _netres_put_file "$NETRES_ETC_ROOT/systemd/system/genesis-tailscale-watchdog.service" "$(_netres_ts_service_content "$dst")" "0644" unit
+    service_result="$_NETRES_PUT_RESULT"
     _netres_put_file "$NETRES_ETC_ROOT/systemd/system/genesis-tailscale-watchdog.timer" "$_NETRES_TS_TIMER" "0644" unit
+    timer_result="$_NETRES_PUT_RESULT"
     if ((_NETRES_WROTE > before)); then
         sudo systemctl daemon-reload 2>/dev/null || true
-        echo "  Tailscale watchdog installed ($dst)."
+        for _ts_result in "$helper_result" "$service_result" "$timer_result"; do
+            case "$_ts_result" in
+                failed|uninspected|kept-nonregular) _ts_complete=0 ;;
+            esac
+        done
+        if ((_ts_complete)); then
+            echo "  Tailscale watchdog installed ($dst)."
+        else
+            echo "  WARNING: Tailscale watchdog NOT fully installed ($dst) — see warnings above."
+        fi
     elif ((_NETRES_STAMPED > stamped_before)); then
         sudo systemctl daemon-reload 2>/dev/null || true
     fi

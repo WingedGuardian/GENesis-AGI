@@ -1,0 +1,1 @@
+- The disk cleanup no longer deletes uv's cache. Tools launched with `uv run` or `uvx` execute from it, and deleting it under a running tool made that tool's next file load fail (#6030, #6001).

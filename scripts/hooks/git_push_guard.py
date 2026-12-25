@@ -13156,13 +13156,17 @@ def _relieve_kinds_by_mechanical_rescan(
 #: PR (and as what), where its head lives, and who edited its title or body.
 _OUTSIDE_PR_QUERY = (
     "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){"
-    "pullRequest(number:$num){headRefOid isCrossRepository authorAssociation "
+    "pullRequest(number:$num){headRefOid baseRefName isCrossRepository authorAssociation "
     "author{__typename login} "
     "userContentEdits(first:100){totalCount nodes{editor{__typename login}}} "
     "timelineItems(itemTypes:[RENAMED_TITLE_EVENT],first:100){filteredCount "
     "nodes{... on RenamedTitleEvent{actor{login}}}} "
-    "forcePushes: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:1)"
-    "{filteredCount}}}}"
+    "forcePushes: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:50)"
+    "{filteredCount nodes{... on HeadRefForcePushedEvent{actor{login} "
+    "beforeCommit{oid}}}} "
+    "headMoves: timelineItems(itemTypes:[HEAD_REF_DELETED_EVENT,"
+    "HEAD_REF_RESTORED_EVENT],first:1){filteredCount} "
+    "reopens: timelineItems(itemTypes:[REOPENED_EVENT],first:1){filteredCount}}}}"
 )
 
 
@@ -13328,6 +13332,158 @@ _BODY_EDIT_REVIEW_APPS = frozenset({"coderabbitai", "devin-ai-integration"})
 #: contributor made -- GitHub adds one when a review suggestion is committed.
 _CO_AUTHOR_TRAILER = re.compile(r"(?im)^co-authored-by:")
 
+#: How many force-pushes of one PR branch the exemption will check. Each costs one
+#: compare read under the shared merge deadline, so the number is a budget, not a
+#: guess at what is normal: MEASURED 2026-12-23 over the 55 force-pushed fork PRs of
+#: the previous 60 days (86 events), the most on one PR was 4. Twice that. A branch
+#: with more is simply not exempt; nothing is cut. A read that finds the deadline
+#: spent fails, which also refuses the exemption.
+_OUTSIDE_FORCE_PUSH_MAX = 8
+_FULL_OID_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+#: A base branch name that is safe to place in a compare path: one or more
+#: ``/``-separated parts of word characters, dots and dashes, with no ``..``.
+_COMPARE_BASE_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_][\w.-]*(?:/[A-Za-z0-9_][\w.-]*)*\Z")
+
+
+def _replaced_head_commits(
+    oid: str, base: str, repo: str | None
+) -> tuple[list[dict] | None, str]:
+    """``([{sha, author, committer, message}, ...], "")``: the commits reachable from
+    ``oid`` (a head a force-push replaced) and not from ``base``, or ``(None, why)``.
+
+    GitHub's compare answers for a commit that is no longer on any branch (MEASURED
+    2026-12-23: 86 of 86 replaced heads of fork PRs resolved, the oldest 40 days
+    old). The read is complete only when ``total_commits`` equals the rows
+    returned; compare returns at most 250, so a longer range is refused, never cut.
+
+    Tests inject via ``_TEST_GH_REPLACED_HEADS``: a JSON object mapping an oid to
+    ``{"total_commits": N, "commits": [...]}``; ``"__error__"`` as a value, or a
+    missing oid, simulates a failed read.
+    """
+    unreadable = f"the commits of replaced head {oid[:12]} could not be read"
+    raw = os.environ.get("_TEST_GH_REPLACED_HEADS")
+    if raw is not None:
+        try:
+            data = json.loads(raw).get(oid)
+        except Exception:
+            return None, unreadable
+    else:
+        try:
+            result = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo or ':owner/:repo'}/compare/{base}...{oid}",
+                    "--jq",
+                    "{total_commits: .total_commits, commits: [.commits[] | {sha: .sha, "
+                    "author: .author.login, committer: .committer.login, "
+                    "message: .commit.message}]}",
+                ],
+                capture_output=True,
+                text=True,
+                # Merge path, under the shared deadline; a failure means no exemption.
+                timeout=_gh_timeout(6),
+            )
+            data = json.loads(result.stdout) if result.returncode == 0 else None
+        except Exception:
+            return None, unreadable
+    commits = data.get("commits") if isinstance(data, dict) else None
+    total = data.get("total_commits") if isinstance(data, dict) else None
+    if not isinstance(commits, list) or not isinstance(total, int) or isinstance(total, bool):
+        return None, unreadable
+    if total != len(commits):
+        return None, f"{unreadable} in full ({len(commits)} of {total})"
+    rows: list[dict] = []
+    for c in commits:
+        sha = c.get("sha") if isinstance(c, dict) else None
+        if not isinstance(sha, str) or not sha:
+            return None, unreadable
+        author, committer, message = c.get("author"), c.get("committer"), c.get("message")
+        rows.append(
+            {
+                "sha": sha,
+                "author": author if isinstance(author, str) and author else None,
+                "committer": committer if isinstance(committer, str) and committer else None,
+                "message": message if isinstance(message, str) else None,
+            }
+        )
+    return rows, ""
+
+
+def _replaced_heads(facts: dict, me: str) -> tuple[list[str] | None, str]:
+    """``(oids, "")``: the distinct heads this PR's force-pushes replaced, or
+    ``(None, why)`` when the branch's history cannot be vouched for from the facts
+    alone. No network: the reads happen in ``_replaced_heads_why``."""
+
+    def count(key: str) -> int | None:
+        """The event count under ``key``, or None when it is not a plain integer
+        (a boolean equals 0 or 1 in Python and must not pass for one)."""
+        block = facts.get(key)
+        value = block.get("filteredCount") if isinstance(block, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    if count("headMoves") != 0:
+        return None, (
+            "the PR's head branch was deleted or restored (or that history could not "
+            "be read), so its earlier commits cannot be checked"
+        )
+    # While a pull request is closed its branch can be pushed to and rewritten,
+    # and nothing this check reads is known to record that. So one that was ever
+    # reopened keeps the leaks review.
+    if count("reopens") != 0:
+        return None, (
+            "the PR was closed and reopened (or that history could not be read), so "
+            "what its branch held while it was closed cannot be checked"
+        )
+    forced = facts.get("forcePushes")
+    nodes = forced.get("nodes") if isinstance(forced, dict) else None
+    if not isinstance(nodes, list) or count("forcePushes") != len(nodes):
+        return None, "the PR branch's force-push history could not be read in full"
+    if len(nodes) > _OUTSIDE_FORCE_PUSH_MAX:
+        return None, (
+            f"the PR branch was force-pushed {len(nodes)} times, more than the "
+            f"{_OUTSIDE_FORCE_PUSH_MAX} this check reads"
+        )
+    oids: list[str] = []
+    for node in nodes:
+        actor = node.get("actor") if isinstance(node, dict) else None
+        if not isinstance(actor, dict) or str(actor.get("login") or "").lower() != me:
+            return None, "the PR branch was force-pushed by another account"
+        before = node.get("beforeCommit")
+        oid = before.get("oid") if isinstance(before, dict) else None
+        oid = oid.lower() if isinstance(oid, str) else ""
+        if not _FULL_OID_RE.match(oid):
+            return None, (
+                "a head replaced by a force-push is no longer recorded, so its commits "
+                "cannot be checked"
+            )
+        if oid not in oids:
+            oids.append(oid)
+    return oids, ""
+
+
+def _replaced_heads_why(oids: list[str], base: object, repo: str | None, me: str) -> str:
+    """"" when no commit on a replaced head was committed by another account, else
+    why not. One compare read per replaced head."""
+    if not oids:
+        return ""
+    if not isinstance(base, str) or not _COMPARE_BASE_RE.match(base):
+        return "the PR's base branch could not be read"
+    for oid in oids:
+        rows, why = _replaced_head_commits(oid, base, repo)
+        if rows is None:
+            return why
+        for r in rows:
+            where = f"commit {r['sha'][:12]}, on the branch before a force-push,"
+            committer = (r["committer"] or "").lower()
+            if committer != me and not (
+                committer == "web-flow" and (r["author"] or "").lower() == me
+            ):
+                return f"{where} was committed by another account"
+            if r["message"] is None or _CO_AUTHOR_TRAILER.search(r["message"]):
+                return f"{where} names a co-author (or its message is unread)"
+    return ""
+
 
 def _outside_contribution(
     pr_num: str, repo: str | None, head: str, facts: object = _FACTS_UNREAD
@@ -13342,8 +13498,29 @@ def _outside_contribution(
     marker is not required when ALL of these hold, read live and bound to ``head``:
       * the PR was opened by a human account (a Bot never qualifies) whose
         association is not OWNER, MEMBER or COLLABORATOR;
-      * its head lives in a fork, and is ``head``, and the branch was never
-        force-pushed (a rewrite can fold a commit of ours into one of theirs);
+      * its head lives in a fork, and is ``head``;
+      * no commit that another account COMMITTED sat on any head that a recorded
+        force-push of THIS pull request replaced (its own timeline is the only
+        record read). A rewrite
+        can fold a commit of ours into one of theirs, so every such head
+        is read (``HeadRefForcePushedEvent.beforeCommit``, then the
+        commits it holds ahead of the base): each must be committed by the
+        contributor, or by ``web-flow`` with the contributor as author, and carry
+        no ``Co-authored-by:`` trailer. A commit we push carries our committer and
+        can leave the branch tip only through a force-push, whose replaced head
+        still holds it. Every force-push must be the contributor's own, at most
+        ``_OUTSIDE_FORCE_PUSH_MAX`` of them, and the head branch never deleted or
+        restored (that leaves no replaced head to read). Owner ruling 2026-12-23:
+        the test for a REPLACED commit is who committed it, so a copy of a main
+        commit that the contributor's own rebase carried does not count against
+        them. A pull request that was ever reopened is not exempt: while it was
+        closed a commit of ours could be pushed to its branch and folded into
+        one of theirs, and whether GitHub records a force-push of a closed pull
+        request's branch is not known (its reopen rule, quoted from GitHub
+        support in isaacs/github#361, only requires the new head to descend
+        from the head at close, which such a fold satisfies).
+        Assumed: each non-fast-forward push of an open pull request's branch is
+        recorded as its own event;
       * every commit's author is that account, and every committer is that account
         or ``web-flow`` (the committer GitHub records for the contributor's web
         edits, and for an Update-branch merge or UI rebase, which bring in only the
@@ -13377,12 +13554,12 @@ def _outside_contribution(
         return None, "the PR head moved"
     # The commit checks below read the CURRENT commit list. A force-push rewrites
     # it: a commit of ours could be squashed or rebased into one authored and
-    # committed by the contributor, leaving no trace in today's list. So any
-    # rewrite of the head branch, by anyone, ends the exemption (none of the
-    # outside PRs merged so far had one, MEASURED 2026-10-06 over 7).
-    forced = facts.get("forcePushes")
-    if not isinstance(forced, dict) or forced.get("filteredCount") != 0:
-        return None, "the PR branch was force-pushed, so its earlier commits cannot be checked"
+    # committed by the contributor, leaving no trace in today's list. So each
+    # head a force-push replaced is read too (at the end, after the cheaper
+    # checks); here only what the facts alone can refuse.
+    replaced, why = _replaced_heads(facts, me)
+    if replaced is None:
+        return None, why
     # The body's FULL edit history (``editor`` alone names only the last editor, so
     # an edit of ours followed by a review app's would hide). GitHub lists it
     # newest first; every node is checked, so the order does not matter.
@@ -13424,6 +13601,9 @@ def _outside_contribution(
     check_name, workflow = _MECHANICAL_RESCAN_BY_KIND["leaks"]
     if not _mechanical_scan_is_green(pr_num, head, check_name, workflow, repo=repo):
         return None, f"CI's {check_name} is not green at this head"
+    why = _replaced_heads_why(replaced, facts.get("baseRefName"), repo, me)
+    if why:
+        return None, why
     return login, ""
 
 
@@ -13601,8 +13781,10 @@ def _check_scheduled_claude_reviewed_head(
         if exempt_login:
             print(
                 f"NOTE: scheduled 'leaks' review not required for PR #{pr_num}: it is "
-                f"an outside contribution by {exempt_login} (fork, never force-pushed, "
-                f"every commit theirs, no edit of ours, CI's leak-detector green at this "
+                f"an outside contribution by {exempt_login} (fork, every commit theirs, "
+                f"none committed by another account on any head a recorded force-push "
+                f"of this PR replaced, "
+                f"no edit of ours, CI's leak-detector green at this "
                 f"head -- on a fork its pattern-class scan only, without the "
                 f"private-pattern step).",
                 file=sys.stderr,
