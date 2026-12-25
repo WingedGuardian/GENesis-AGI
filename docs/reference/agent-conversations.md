@@ -264,7 +264,8 @@ acted, so it is never retried by itself: it is kept as `limited` (detail
 caught before it started (no child process ran) gets the ordinary retry. A
 turn cut off at its deadline after its child started is not retried either: its
 partial answer is the reply, and when that partial cannot be served the asker
-gets the "could not process" reply and the owner one alert. One cut off at its
+is told the request was cut off at its deadline and nothing could be returned,
+and the owner gets one alert (it says so when the partial was too large). One cut off at its
 deadline before its child started gets the ordinary retry. A
 canceled turn is not retried and gets no reply. Each state change and its owner
 alert are written together, so a held message always comes with its alert.

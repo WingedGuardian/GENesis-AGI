@@ -17,6 +17,7 @@ from pathlib import Path
 from genesis.cc import turn_record
 from genesis.db.crud import cc_sessions
 from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+from genesis.peers.disclosure_scan import result_fits
 from genesis.util.atomic import atomic_write_text
 from genesis.util.execution_privacy import private_execution
 
@@ -469,16 +470,24 @@ async def _finalize(runner, request, result, state, capture):
     path = Path.home() / ".genesis" / "output" / f"bg-session-{result.session_id}.md"
     committed = False
     try:
-        if result.interrupted and result.error == "deadline_exceeded" and spawned:
+        # Positive evidence only: the spawn record answers "spawned" when it cannot
+        # be read, which suits accounting and would cost a never-launched turn its
+        # retry here. The invoker adds the id to this set when the child spawns.
+        started = result.session_id in getattr(runner, "_spawned_sessions", ())
+        if result.interrupted and result.error == "deadline_exceeded" and started:
             # D6: a turn cut off at its deadline after its child spawned commits the
             # answer it had so far, which the peer API serves; one that never
             # launched keeps the plain failure and its retry. Built here, inside the
             # shielded finalize: a failure leaves the partial unavailable (D9: no
             # retry, could-not-process) and never the receipt uncommitted.
             result.partial = result.deadline_partial = True
-            result.output_text = capture.partial_text(
-                datetime.now(UTC), _bg_session_root(result.session_id)
-            )
+            text = capture.partial_text(datetime.now(UTC), _bg_session_root(result.session_id))
+            if not result_fits(text):
+                # The main text is never cut, so a partial still over the result
+                # route's size limits is not committed: the route would refuse it.
+                record["partial_too_large"] = True
+                raise ValueError("deadline partial over the result size limits")
+            result.output_text = text
         atomic_write_text(path, result.output_text, encoding="utf-8")
         committed = True
     except Exception as exc:  # noqa: BLE001 - the receipt must commit whatever this hits

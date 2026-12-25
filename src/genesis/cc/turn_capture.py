@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
-from genesis.security.output_scanner import redact_credentials
+from genesis.peers.disclosure_scan import result_fits
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +49,6 @@ _SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 # D6: the "Findings so far" section stays within this many UTF-8 bytes; the
 # newest finding is kept whole past it.
 FINDINGS_BUDGET = 64 * 1024
-# The size `peers.results.full_result` serves (MAX_RESULT, 2 MiB, which is also
-# the disclosure check's serialised limit): a finding that would take the partial
-# past it is replaced by a line giving its size.
-MAX_PARTIAL = 2 * 1024 * 1024
 _HELPER_TOOLS = frozenset({"Agent", "Task"})
 _WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 _SEP = "\n\n"
@@ -65,13 +61,6 @@ def _clean(text: str) -> str:
     """Text that always encodes: JSON can carry a lone surrogate, which would make
     every later ``encode`` (and the artifact write) raise. It becomes ``?``."""
     return text.encode("utf-8", "replace").decode("utf-8")
-
-
-def _served_size(text: str) -> int:
-    """The size the result route's disclosure check counts: the text after
-    credential redaction (a redaction marker can be longer than what it replaces),
-    as JSON with every non-ASCII character escaped."""
-    return len(json.dumps(redact_credentials(text)[0]))
 
 
 def _texts(content) -> list[str]:
@@ -348,8 +337,10 @@ class TurnCapture:
             return _SEP.join([f"{header} this is the partial answer.", *parts])
 
         out = assembled()
-        if newest_first and _served_size(out) > MAX_PARTIAL:
-            # The newest finding is whole only while the output stays servable.
+        if newest_first and not result_fits(out):
+            # The newest finding is whole only while the output is within the
+            # result route's size limits. Nothing else gives way: the main text is
+            # never cut, so an output still too large is the caller's to refuse.
             size = len(newest_first[0].encode())
             newest_first[0] = (
                 f"(A finding of {size} bytes was left out: it would pass the size limit.)"

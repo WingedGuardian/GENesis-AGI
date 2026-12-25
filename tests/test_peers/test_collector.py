@@ -504,13 +504,14 @@ async def test_a_deadline_partial_is_posted_without_a_retry(a):
     assert await alerts(a) == []
 
 
-@pytest.mark.parametrize("shape", ["rewritten", "oversize", "uncommitted"])
+@pytest.mark.parametrize("shape", ["rewritten", "oversize", "uncommitted", "too_large"])
 async def test_an_unservable_deadline_partial_gets_could_not_process_without_a_retry(
     a, tmp_path, shape
 ):
     """D9: a deadline partial that cannot be served is answered, never re-run:
     a rewritten artifact, one past the 2 MiB result limit, or one never committed
-    (the write, or building the partial, failed)."""
+    (the write, or building the partial, failed, or it was too large to serve).
+    The peer is told what happened, not that the turn failed twice (AM-15)."""
     row = await _cut_off(a)
     sid = row["local_session_id"]
     artifact = tmp_path / ".genesis/output" / f"bg-session-{sid}.md"
@@ -527,10 +528,11 @@ async def test_an_unservable_deadline_partial_gets_could_not_process_without_a_r
                 (hashlib.sha256(body).hexdigest(), sid),
             )
     else:
+        mark = "'$.partial_too_large',json('true')," if shape == "too_large" else ""
         async with a.registry.transaction() as db:
             await db.execute(
                 "UPDATE cc_sessions SET metadata=json_set(metadata,'$.result_committed',"
-                "json('false'),'$.error','result_unavailable') WHERE id=?",
+                f"json('false'),{mark}'$.error','result_unavailable') WHERE id=?",
                 (sid,),
             )
     runs = a.invoker.run_streaming.await_count
@@ -539,11 +541,15 @@ async def test_an_unservable_deadline_partial_gets_could_not_process_without_a_r
     (row,) = await rows(a)
     assert (row["state"], row["attempt"]) == ("replied", 1)
     assert a.remote.posts[-1]["message"]["parts"] == [
-        {"text": collector.COULD_NOT.format(mid=row["remote_message_id"])}
+        {
+            "text": f"I could not process your message {row['remote_message_id']}; it was "
+            "cut off at its deadline and nothing could be returned."
+        }
     ]
     assert a.invoker.run_streaming.await_count == runs
     (alert,) = await alerts(a)
     assert "cut off at its deadline" in alert["message"] and "twice" not in alert["message"]
+    assert ("too large to send" in alert["message"]) is (shape == "too_large")
 
 
 @pytest.mark.parametrize("cut_off", [False, True])

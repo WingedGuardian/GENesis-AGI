@@ -10,11 +10,10 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from genesis.cc.managed_session import metadata
-from genesis.peers.disclosure_scan import json_strings_safe
+from genesis.peers.disclosure_scan import MAX_RESULT, json_strings_safe
 from genesis.peers.task_cursor import valid_stamp
 from genesis.security.output_scanner import redact_credentials
 
-MAX_RESULT = 2 * 1024 * 1024
 # Location-style findings a same-owner peer may read in a reply. Credentials
 # are redacted in place instead; anything else unsafe still withholds it.
 REPLY_ALLOW = frozenset({"rfc1918_ip", "internal_file_path", "localhost_port"})

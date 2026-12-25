@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from genesis.cc import turn_record
-from genesis.cc.turn_capture import FINDINGS_BUDGET, MAX_PARTIAL, TurnCapture
+from genesis.cc.turn_capture import FINDINGS_BUDGET, TurnCapture
 from genesis.cc.types import StreamEvent
+from genesis.peers.disclosure_scan import MAX_RESULT, result_fits
 from tests.test_cc.test_managed_session import output, prepare, request
 from tests.test_cc.test_turn_recording import (  # noqa: F401 - native_file is a fixture
     CC_ID,
@@ -272,7 +273,7 @@ def test_the_whole_findings_section_stays_within_the_budget(count, size):
 
 def _at_total(extra):
     """A partial whose whole output, newest finding kept whole, serialises to
-    MAX_PARTIAL + extra bytes: the size the result route's disclosure check counts."""
+    MAX_RESULT + extra bytes: the size the result route's disclosure check counts."""
 
     def build(size):
         cap = capture(main_msg(tool("Agent", "old"), tool("Agent", "new")))
@@ -283,16 +284,16 @@ def _at_total(extra):
 
     probe = 100_000
     overhead = len(json.dumps(partial(build(probe)))) - probe
-    return build(MAX_PARTIAL + extra - overhead)
+    return build(MAX_RESULT + extra - overhead)
 
 
 def test_the_size_ceiling_is_exact():
     """The newest finding is whole when the output is exactly at the ceiling, and a
     size line one byte past it, with every separator and line counted."""
     at = partial(_at_total(0))
-    assert len(json.dumps(at)) == MAX_PARTIAL and "n" * 1000 in at
+    assert len(json.dumps(at)) == MAX_RESULT and "n" * 1000 in at
     over = partial(_at_total(1))
-    assert len(json.dumps(over)) < MAX_PARTIAL and "n" * 1000 not in over
+    assert len(json.dumps(over)) < MAX_RESULT and "n" * 1000 not in over
     assert "bytes was left out: it would pass the size limit.)" in over
     assert "OLD FINDING" in over  # an older finding now fits
 
@@ -304,7 +305,7 @@ def test_the_newest_finding_is_kept_whole_past_the_budget():
 
 
 def test_a_finding_past_the_size_ceiling_becomes_a_size_line():
-    huge = "z" * (MAX_PARTIAL + 1)
+    huge = "z" * (MAX_RESULT + 1)
     cap = capture(main_msg(tool("Agent", "a")), notification("a", summary=huge))
     out = partial(cap)
     assert huge not in out
@@ -314,11 +315,37 @@ def test_a_finding_past_the_size_ceiling_becomes_a_size_line():
     )
 
 
-def test_the_ceiling_matches_what_full_result_serves():
-    from genesis.peers.disclosure_scan import _MAX_JSON_BYTES
-    from genesis.peers.results import MAX_RESULT
+def test_the_capture_asks_the_result_routes_own_size_check():
+    """One limit and one predicate: the route's byte limit is the object the
+    predicate reads, and the capture holds no size constant of its own."""
+    from genesis.cc import turn_capture
+    from genesis.peers import disclosure_scan, results
 
-    assert MAX_PARTIAL == MAX_RESULT == _MAX_JSON_BYTES
+    assert results.MAX_RESULT is disclosure_scan.MAX_RESULT == disclosure_scan._MAX_JSON_BYTES
+    assert turn_capture.result_fits is disclosure_scan.result_fits
+    assert not hasattr(turn_capture, "MAX_PARTIAL")
+
+
+def test_a_finding_that_redaction_shrinks_is_still_sized_as_stored():
+    """The result route refuses the stored file by its bytes before it redacts
+    anything: a finding whose credential value is huge is small once redacted, yet
+    kept whole it would make the artifact unservable. It becomes its size line."""
+    report = '{"password": "' + "s" * (MAX_RESULT + 1) + '"}'
+    cap = capture(main_msg(tool("Agent", "a")), notification("a", summary=report))
+    cap.observe(main_msg(text("MAIN TEXT")))
+    out = partial(cap)
+    assert "MAIN TEXT" in out and "s" * 1000 not in out
+    assert f"(A finding of {len(report.encode())} bytes was left out" in out
+    assert result_fits(out)
+
+
+@pytest.mark.parametrize("main", ["m" * (MAX_RESULT + 1), "\N{PARTY POPPER}" * 180_000])
+def test_main_text_over_the_limit_is_never_cut(main):
+    """Owner ruling: the main agent's text is whole or not served. Over either
+    limit (its stored bytes, or its serialised size) the capture returns it
+    uncut, and the size check says it cannot be served."""
+    out = partial(capture(main_msg(text(main))))
+    assert main in out and not result_fits(out)
 
 
 def test_a_non_ascii_finding_is_sized_as_the_disclosure_check_sizes_it():
@@ -337,6 +364,7 @@ def test_a_non_ascii_finding_is_sized_as_the_disclosure_check_sizes_it():
     assert report not in out and "MAIN TEXT" in out
     assert f"(A finding of {len(report.encode())} bytes was left out" in out
     assert json_strings_safe(out)
+    assert not json_strings_safe(report)  # the check itself still refuses it whole
 
 
 def test_the_ceiling_counts_the_text_as_it_is_served_after_redaction():
@@ -353,7 +381,7 @@ def test_the_ceiling_counts_the_text_as_it_is_served_after_redaction():
 
     probe = 100_000
     overhead = len(json.dumps(partial(build(probe)))) - probe
-    out = partial(build(MAX_PARTIAL - 1 - overhead))
+    out = partial(build(MAX_RESULT - 1 - overhead))
     served, redacted = disclosable_reply(out)
     assert redacted and served is not None  # servable, with the credential redacted
     assert "bytes was left out: it would pass the size limit.)" in out
@@ -500,6 +528,39 @@ async def test_a_partial_that_cannot_be_built_still_finalizes(managed, monkeypat
     assert meta["result_committed"] is False and meta["error"] == "result_unavailable"
     assert not runner._managed_slots
     assert "Deadline partial" in caplog.text and "RuntimeError" in caplog.text
+
+
+@pytest.mark.parametrize("main", ["m" * (MAX_RESULT + 1), "\N{PARTY POPPER}" * 180_000])
+async def test_a_partial_too_large_to_serve_is_recorded_unservable(managed, main, caplog):
+    """The main text is never cut, so a partial over either size limit is not
+    committed: the turn is a deadline partial whose answer is unavailable, marked
+    too large (D9: could-not-process, no retry), and the slot is released."""
+    with caplog.at_level("WARNING", logger="genesis.cc.managed_session"):
+        runner, row, meta = await _deadline_turn(managed, events=(main_msg(text(main)),))
+    assert row["status"] == "failed" and meta["error"] == "result_unavailable"
+    assert meta["deadline_partial"] is True and meta["result_partial"] is True
+    assert meta["result_committed"] is False and meta["partial_too_large"] is True
+    assert meta["result_path"] is None and not runner._managed_slots
+    assert "Deadline partial" in caplog.text
+
+
+async def test_a_servable_partial_is_not_marked_too_large(managed):
+    _, _, meta = await _deadline_turn(managed)
+    assert meta["result_committed"] is True and "partial_too_large" not in meta
+
+
+async def test_an_unreadable_spawn_record_does_not_make_a_partial(managed, monkeypatch):
+    """The spawn record answers "spawned" when it cannot be read, which is right
+    for accounting. The partial needs positive evidence: a turn that never
+    launched keeps its plain failure, and with it the collector's retry."""
+
+    async def unknown(runner, session_id):
+        return True
+
+    monkeypatch.setattr(turn_record, "was_spawned", unknown)
+    _, _, meta = await _deadline_turn(managed, spawn=False)
+    assert meta["error"] == "deadline_exceeded" and meta["result_partial"] is False
+    assert "deadline_partial" not in meta
 
 
 async def test_a_deadline_during_cleanup_after_the_answer_commits_that_answer(managed):

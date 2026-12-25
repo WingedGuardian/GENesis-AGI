@@ -4,9 +4,11 @@ import itertools
 import json
 import re
 
-from genesis.security.output_scanner import scan_outbound
+from genesis.security.output_scanner import redact_credentials, scan_outbound
 
 _MAX_JSON_BYTES = 2 * 1024 * 1024
+# A stored result's byte limit: the same number, so one result has one ceiling.
+MAX_RESULT = _MAX_JSON_BYTES
 _MAX_SCAN_WORK = 32 * _MAX_JSON_BYTES
 _MAX_NESTING = 1024
 _CONTAINER = re.compile(r'[\{\[]\s*(?=["\{\[\]\}\d-]|true\b|false\b|null\b)')
@@ -49,6 +51,23 @@ class _WorkBudget:
         return _safe(text, self.allow)
 
 
+def _serialized_fits(value):
+    size = 0
+    for chunk in json.JSONEncoder(allow_nan=False).iterencode(value):
+        size += len(chunk.encode("utf-8"))
+        if size > _MAX_JSON_BYTES:
+            return False
+    return True
+
+
+def result_fits(text):
+    """Whether the result route's two size limits admit ``text``: its bytes as
+    stored, and its serialised size after credential redaction, which is the form
+    ``json_strings_safe`` measures. Whoever sizes a result before committing it
+    asks here, so it is sized as the route will size it."""
+    return len(text.encode("utf-8")) <= MAX_RESULT and _serialized_fits(redact_credentials(text)[0])
+
+
 def json_strings_safe(value, *, allow=frozenset()):
     """Refuse unsafe original or decoded JSON; fail closed on invalid or excessive work.
 
@@ -71,11 +90,8 @@ def json_strings_safe(value, *, allow=frozenset()):
         preflight = _WorkBudget(_MAX_JSON_BYTES)
         for scalar, _ in _json_leaves(value, preflight, decode=False):
             preflight.charge(len(scalar))
-        size = 0
-        for chunk in json.JSONEncoder(allow_nan=False).iterencode(value):
-            size += len(chunk.encode("utf-8"))
-            if size > _MAX_JSON_BYTES:
-                return False
+        if not _serialized_fits(value):
+            return False
         for scalar, keys in _json_leaves(value, budget):
             if not budget.scan(scalar):
                 return False

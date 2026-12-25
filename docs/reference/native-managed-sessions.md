@@ -157,8 +157,12 @@ in flight at the cut-off, are not listed. Finalization builds the result from
 them: a header saying the turn stopped at its deadline after N minutes (counted
 from the first stream event), the main text, "Findings so far" with the newest
 first, the whole section within 64 KiB (the newest is kept whole while the result
-stays within the 2 MiB limit, else a line gives its size, and a line counts any
-left out), and "Files written" outside the session's own sandbox. The row stays
+is within the result route's size limits, else a line gives its size, and a line
+counts any left out), and "Files written" outside the session's own sandbox. The
+size is one check, `result_fits` in `peers/disclosure_scan.py`, which applies the
+route's two 2 MiB limits: the bytes as stored, and the serialised size after
+credential redaction. It is a size check only: the disclosure check's other
+refusals still apply when the result is served. The row stays
 failed with `deadline_exceeded`; metadata carries `result_partial` and
 `deadline_partial`.
 
@@ -167,13 +171,15 @@ the cut-off is not in it, and a main agent cut off between a tool call and its
 next text has none. When nothing had finished, the result is one line saying so,
 and a collected turn still posts it rather than running again for another full
 deadline. This capture cannot recover that case: a turn has to have written
-something before its deadline for there to be anything to return. If the partial
-cannot be built or
-written, the row keeps both flags with `result_committed` false and
-`result_unavailable`: a caller polling the task sees that failure, unmarked, and
-a collected turn's asker is told the request could not be processed.
+something before its deadline for there to be anything to return. The main agent's
+text is never cut. If the partial cannot be built or written, or is still over
+those limits (then also marked `partial_too_large`), the row keeps both flags
+with `result_committed` false and `result_unavailable`: a caller polling the
+task sees that failure, unmarked, and a collected turn's asker is told the
+request was cut off at its deadline and nothing could be returned.
 A turn whose child never spawned commits nothing new and keeps the ordinary
-failure. A worker that returned its own result after the timeout but before the
+failure; the evidence is the runner's own in-memory record of the spawn, so an
+unreadable spawn record never makes a partial. A worker that returned its own result after the timeout but before the
 cancel took effect keeps that result and its outcome.
 
 ## What the session row records

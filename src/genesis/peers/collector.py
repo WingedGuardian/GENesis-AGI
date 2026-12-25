@@ -57,6 +57,10 @@ RETENTION = timedelta(days=30)
 MAPPING_IDLE = timedelta(days=365)
 REPLY_ALERT_AFTER = timedelta(hours=24)
 COULD_NOT = "I could not process your message {mid}; it failed twice on my side."
+CUT_OFF = (
+    "I could not process your message {mid}; it was cut off at its deadline and nothing "
+    "could be returned."
+)
 TOO_LARGE = "My reply to {mid} is {kib} KiB, over your 256 KiB limit; it is held on my side."
 FRESH = "Reply to your message {mid}:\n\n{text}"
 
@@ -592,7 +596,12 @@ class Collector:
         elif state == "failed" and metadata(session).get("deadline_partial"):
             # D9: a turn cut off at its deadline replies with its partial answer and
             # is never retried; a partial that cannot be served gets could-not-process.
-            await self._reply(row, session, unavailable=self._partial_unavailable)
+            too_large = bool(metadata(session).get("partial_too_large"))
+            await self._reply(
+                row,
+                session,
+                unavailable=lambda row: self._partial_unavailable(row, too_large=too_large),
+            )
         elif (
             session.get("outcome_reason") == "outcome_unknown"
             or metadata(session).get("error") == "outcome_unknown"
@@ -651,19 +660,21 @@ class Collector:
             return
         await self._could_not(row, "failed_twice", "failed twice here")
 
-    async def _partial_unavailable(self, row: dict) -> None:
+    async def _partial_unavailable(self, row: dict, *, too_large: bool) -> None:
+        how = "was too large to send" if too_large else "could not be served"
         await self._could_not(
             row,
             "partial_unavailable",
-            "was cut off at its deadline and its partial answer could not be served",
+            f"was cut off at its deadline and its partial answer {how}",
+            text=CUT_OFF,
         )
 
-    async def _could_not(self, row: dict, key: str, why: str) -> None:
+    async def _could_not(self, row: dict, key: str, why: str, text: str = COULD_NOT) -> None:
         await self._update(
             row,
             state="reply_pending",
             detail=None,
-            out_text=COULD_NOT.format(mid=row["remote_message_id"]),
+            out_text=text.format(mid=row["remote_message_id"]),
             alert=(
                 f"{key}:{row['peer_id']}:{row['remote_message_id']}",
                 f"Peer {row['peer_id']}: message {row['remote_message_id']} {why}; "
