@@ -39,6 +39,21 @@ that first update succeeds. A code-only deploy leaves packages alone. See the
 [validator launcher](codex-validator-launcher.md) for its binary checks and
 one-launch owner override.
 
+## Unattended Codex reviews
+
+On Linux x86-64 the executor and contribution reviewer use the selected
+managed release, independent of the interactive command on PATH. The child
+requires the dispatched marker, checks that the selection matches the
+repository pin and verifies both executable hashes before running Codex
+locally with startup updates disabled. No download or repair runs during a
+review. The validator override does not apply to unattended reviews.
+
+Until alignment completes, or if verification fails, the Codex review is
+unavailable. Autonomy tries its remaining reviewers. The contribution flow
+keeps its consent step and reports an unavailable review if the chain is
+exhausted. Run a healthy full update to reconcile the release. Other
+platforms retain PATH selection.
+
 ## Bumping a pin
 
 1. Select an exact vendor Linux x64 archive. Check the version and publisher

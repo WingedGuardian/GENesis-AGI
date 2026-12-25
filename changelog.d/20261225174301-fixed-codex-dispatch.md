@@ -1,0 +1,1 @@
+- Verify the selected managed Codex executable pair before unattended reviews on Linux x86-64.

@@ -5790,7 +5790,9 @@ tool-disabled CC probe without changing its schedule or routing authority.
 `util/codex_cli.py` is the only place under `src/genesis` that names the Codex
 CLI. Its `codex_exec_argv`/`codex_child_env` give every Codex run Genesis
 starts unattended (the executor's adversarial verifier, the contribution
-reviewer) a child environment from `caller_context.dispatched_child_env`:
+reviewer) a child environment from `caller_context.dispatched_child_env`.
+On Linux x86-64 the child uses the [verified managed Codex release](../reference/harness-version-pins.md)
+and refuses a missing or mismatched pin. The dispatch environment carries
 `GENESIS_CC_SESSION=1`, supervised marker dropped, origin kept.
 `tests/test_codex_dispatch_marker.py` checks other `codex` literals and allows
 known read-only references, including the inventory socket path and event

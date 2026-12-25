@@ -484,7 +484,7 @@ class TaskReviewer:
         worktree so it can read the actual changed files rather than main.
         """
         if not codex_available():
-            logger.info("review: codex not on PATH -- skipping codex link")
+            logger.info("review: codex unavailable -- skipping codex link")
             return None
 
         prompt = self._build_active_verify_prompt(deliverable, requirements)
