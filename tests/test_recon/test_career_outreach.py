@@ -256,9 +256,11 @@ class _FakePipeline:
     def __init__(self, status: OutreachStatus = OutreachStatus.DELIVERED) -> None:
         self.sent: list = []
         self.status = status
+        self.best_effort_flags: list[bool] = []
 
-    async def submit_raw(self, text, request):
+    async def submit_raw(self, text, request, *, best_effort=False):
         self.sent.append((text, request))
+        self.best_effort_flags.append(best_effort)
         return OutreachResult(
             outreach_id="fake", status=self.status, channel="telegram", message_content=text
         )
@@ -1778,6 +1780,181 @@ async def test_bite_nudge_escapes_company_name_html(db, monkeypatch):
     body = pipe.sent[0][0]
     assert "<a href" not in body  # no raw tag survives
     assert "&lt;a href" in body  # escaped form present (content preserved)
+
+
+# ── bite nudge delivery policy (best effort, no deferred retry) ───────────────
+#
+# The career nudge's source record is durable and its permanent marker is written
+# only after confirmed delivery, so the NEXT TICK is the retry. These tests drive
+# the OWNED pipeline (real OutreachPipeline + SQLite + a fake telegram adapter and
+# deferred queue), so "no background retry work" is asserted at the actual
+# deferral boundary rather than through a stub's opinion of it.
+
+
+class _RecordingDeferredQueue:
+    def __init__(self) -> None:
+        self.enqueued: list[dict] = []
+
+    async def has_open(self, work_type, topic, category, signal_type):
+        return False
+
+    async def enqueue(self, **kwargs):
+        self.enqueued.append(kwargs)
+
+
+class _OwnedTelegramAdapter:
+    """The notification boundary: records sends, or raises a transient failure."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.sent: list[tuple[str, str]] = []
+
+    async def send_message(self, recipient, text, **kwargs):
+        if self.error is not None:
+            raise self.error
+        self.sent.append((recipient, text))
+        return "owned-delivery-1"
+
+
+def _owned_pipeline(db, adapter, *, recipients=None, deferred=None):
+    from genesis.content.formatter import ContentFormatter
+    from genesis.outreach.config import OutreachConfig, QuietHours
+    from genesis.outreach.governance import GovernanceGate
+    from genesis.outreach.pipeline import OutreachPipeline
+
+    config = OutreachConfig(
+        quiet_hours=QuietHours(start="00:00", end="00:00"),
+        channel_preferences={"default": "telegram"},
+        thresholds={"blocker": 0.0, "alert": 0.3, "surplus": 0.7, "digest": 0.0},
+        max_daily=5,
+        surplus_daily=1,
+        content_daily=3,
+        notification_daily=10,
+        morning_report_time="07:00",
+        engagement_timeout_hours=24,
+        engagement_poll_minutes=60,
+    )
+    return OutreachPipeline(
+        governance=GovernanceGate(config, db),
+        drafter=None,
+        formatter=ContentFormatter(),
+        channels={"telegram": adapter} if adapter is not None else {},
+        deferred_queue=deferred,
+        db=db,
+        config=config,
+        recipients={"telegram": "owner-chat"} if recipients is None else recipients,
+    )
+
+
+def _mon_owned(db, pipeline, data_module=None):
+    mon = CareerOutreachMonitor(db)
+    mon._pipeline = lambda: pipeline
+    if data_module is not None:
+        mon._module_registry = lambda: _FakeMultiRegistry({"data-module": data_module})
+    return mon
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_requests_best_effort(db, monkeypatch):
+    # The call site opts into the shared no-retry mode (the follow-up PR #1590 declared).
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    data = _FakeDataModule(pipeline={"offer": [_entry(9, "Hooli")]})
+    mon, pipe = _mon_bite(db, data)
+    await mon.gather()
+    assert pipe.best_effort_flags == [True]
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_owned_delivery_marks_after_send_and_does_not_repeat(db, monkeypatch):
+    # Successful delivery: the adapter gets exactly one message, the permanent marker
+    # is written, and a later tick does not nudge the same (company, stage) again.
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    data = _FakeDataModule(pipeline={"offer": [_entry(9, "Hooli")]})
+    deferred = _RecordingDeferredQueue()
+    adapter = _OwnedTelegramAdapter()
+    mon = _mon_owned(db, _owned_pipeline(db, adapter, deferred=deferred), data)
+
+    first = await mon.gather()
+    assert first.bites == 1 and len(adapter.sent) == 1
+    assert "Hooli" in adapter.sent[0][1]
+    assert await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "offer"), unresolved_only=False
+    )
+    assert deferred.enqueued == []
+
+    second = await mon.gather()
+    assert second.bites == 0 and len(adapter.sent) == 1  # marker suppresses a repeat
+    assert deferred.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_transient_failure_is_best_effort_no_deferred_retry(db):
+    # A transient adapter failure returns FAILED WITHOUT enqueueing deferred work:
+    # the unmarked advance is retried by the next tick, not by a recovery queue.
+    deferred = _RecordingDeferredQueue()
+    adapter = _OwnedTelegramAdapter(error=RuntimeError("telegram temporarily unavailable"))
+    mon = _mon_owned(db, _owned_pipeline(db, adapter, deferred=deferred))
+
+    status = await mon._bite_nudge("Hooli", "offer", _bite_hash(9, "offer"))
+
+    assert status == OutreachStatus.FAILED
+    assert deferred.enqueued == []  # no background retry work
+    assert adapter.sent == []
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_unavailable_recipient_is_best_effort_no_deferred_retry(db):
+    # A missing recipient is the transient case submit_raw would otherwise DEFER;
+    # best_effort drops it instead, so no deferred row is created.
+    deferred = _RecordingDeferredQueue()
+    adapter = _OwnedTelegramAdapter()
+    mon = _mon_owned(
+        db, _owned_pipeline(db, adapter, recipients={}, deferred=deferred)
+    )
+
+    status = await mon._bite_nudge("Hooli", "offer", _bite_hash(9, "offer"))
+
+    assert status == OutreachStatus.FAILED
+    assert adapter.sent == []
+    assert deferred.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_unavailable_channel_is_ignored_without_retry(db):
+    # No adapter for the channel is terminal (IGNORED), never deferred.
+    deferred = _RecordingDeferredQueue()
+    mon = _mon_owned(db, _owned_pipeline(db, None, deferred=deferred))
+
+    status = await mon._bite_nudge("Hooli", "offer", _bite_hash(9, "offer"))
+
+    assert status == OutreachStatus.IGNORED
+    assert deferred.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_bite_nudge_failure_retries_on_next_tick_not_deferred(db, monkeypatch):
+    # The marker is the retry mechanism: a failed send writes nothing, so the next
+    # tick re-nudges once the adapter recovers. No deferred retry exists to race it.
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    data = _FakeDataModule(pipeline={"offer": [_entry(9, "Hooli")]})
+    deferred = _RecordingDeferredQueue()
+    adapter = _OwnedTelegramAdapter(error=RuntimeError("transient"))
+    mon = _mon_owned(db, _owned_pipeline(db, adapter, deferred=deferred), data)
+
+    first = await mon.gather()
+    assert first.errors == 1 and first.bites == 0
+    assert not await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "offer"), unresolved_only=False
+    )
+    assert deferred.enqueued == []
+
+    adapter.error = None
+    second = await mon.gather()
+    assert second.bites == 1 and len(adapter.sent) == 1
+    assert await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "offer"), unresolved_only=False
+    )
+    assert deferred.enqueued == []
 
 
 @pytest.mark.asyncio
