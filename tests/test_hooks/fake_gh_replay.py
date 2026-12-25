@@ -236,13 +236,15 @@ GRAPHQL_DOCUMENTS = {
     ),
     "outside_pr": (
         "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$"
-        "name){pullRequest(number:$num){headRefOid"
+        "name){pullRequest(number:$num){headRefOid baseRefName"
         " isCrossRepository authorAssociation author{__typename login}"
         " userContentEdits(first:100){totalCount nodes{editor{__typename login}}}"
         " timelineItems(itemTypes:[RENAMED_TITLE_EVENT],first:100){filteredCount"
         " nodes{... on RenamedTitleEvent{actor{login}}}} forcePushes:"
-        " timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:1){filteredCoun"
-        "t}}}}"
+        " timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:50){filteredCount"
+        " nodes{... on HeadRefForcePushedEvent{actor{login} beforeCommit{oid}}}}"
+        " headMoves: timelineItems(itemTypes:[HEAD_REF_DELETED_EVENT,"
+        "HEAD_REF_RESTORED_EVENT],first:1){filteredCount}}}}"
     ),
     "review_budget": (
         "query($owner: String!, $name: String!, $number: Int!, $after_reviews:"
