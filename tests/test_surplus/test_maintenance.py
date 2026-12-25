@@ -200,6 +200,45 @@ class TestDeadLetterReplay:
 
 class TestDbMaintenance:
     @pytest.mark.asyncio
+    async def test_check_does_not_hold_the_shared_connection(self, tmp_path, monkeypatch):
+        import asyncio
+        import threading
+
+        import aiosqlite
+
+        from genesis import env
+        from genesis.db import integrity
+
+        path = tmp_path / "test.db"
+        monkeypatch.setattr(env, "genesis_db_path", lambda: path)
+        started = threading.Event()
+        release = threading.Event()
+        check = integrity.quick_check
+
+        def slow_check(db_path):
+            assert db_path == path
+            started.set()
+            assert release.wait(5)
+            return check(db_path)
+
+        monkeypatch.setattr(integrity, "quick_check", slow_check)
+        async with aiosqlite.connect(path) as db:
+            await db.execute("CREATE TABLE observations (id INTEGER)")
+            await db.commit()
+            executor = DbMaintenanceExecutor(db=db)
+            task = asyncio.create_task(executor.execute(_make_task(TaskType.DB_MAINTENANCE)))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                rows = await asyncio.wait_for(db.execute_fetchall("SELECT 1"), timeout=1)
+                assert rows == [(1,)]
+                assert not task.done()
+            finally:
+                release.set()
+                result = await task
+            assert "Integrity: ok" in result.content
+
+
+    @pytest.mark.asyncio
     async def test_reports_stats(self, tmp_path):
         """Generates a DB health report."""
         import aiosqlite

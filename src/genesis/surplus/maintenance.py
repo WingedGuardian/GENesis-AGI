@@ -13,12 +13,14 @@ Task types handled:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.db import integrity
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
 if TYPE_CHECKING:
@@ -303,12 +305,11 @@ class DbMaintenanceExecutor:
                 # Table may not exist yet
                 pass
 
-        # Integrity check (quick)
+        # Keep the scan off both the event loop and the shared connection's
+        # worker so health checks can still query the database.
         try:
-            cursor = await self._db.execute("PRAGMA quick_check(1)")
-            result = await cursor.fetchone()
-            status = result[0] if result else "unknown"
-            lines.append(f"  Integrity: {status}")
+            result = await asyncio.to_thread(integrity.quick_check, db_path)
+            lines.append(f"  Integrity: {result.detail}")
         except Exception as e:
             lines.append(f"  Integrity check failed: {e}")
 
