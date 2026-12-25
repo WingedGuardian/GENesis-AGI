@@ -6078,8 +6078,9 @@ logger or unrelated exceptions with copied text and no provenance.
   `GENESIS_SQLITE_TXN_HOLD_MS` does not switch it off. No line does not clear
   a rollback of a write made earlier in the same task, pending DDL, a
   `ROLLBACK TO` a savepoint, or a `... RETURNING` cursor not yet fetched to
-  its end; and the fetch-time credit can name the fetcher for a row another
-  task wrote meanwhile.
+  its end. A fetch is credited only what its own cursor's row count grew by,
+  so a row another task wrote meanwhile stays that task's; the module
+  docstring lists the remaining limits.
   When a lock outlives the retry budget (`DB lock persisted through N attempts
   … giving up`, or a lock error on the unretried `executescript`),
   `db/lock_holders.py` records local failure context, then samples the kernel

@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+import types
 
 import aiosqlite
 import pytest
@@ -360,23 +361,33 @@ async def test_returning_rows_read_by_a_later_fetch_are_credited_to_their_writer
     ) in line
 
 
-async def test_a_plain_read_fetch_never_reads_the_change_counter(sconn, monkeypatch):
+async def test_only_a_fetch_that_counted_written_rows_reads_the_change_counter(sconn, monkeypatch):
     """A fetch runs outside the connection's lock. Reading the counter there
     would take the rows of a statement another task ran meanwhile, so only a
-    ``... RETURNING`` cursor's fetch does."""
+    fetch that made its own cursor's row count grow does: a read never, a
+    plain write never (its rows were counted when it ran), whatever its text."""
     credited = []
     monkeypatch.setattr(
-        _txn_hold.TxnHoldTracker, "credit_fetch", lambda _self, *args: credited.append(args[1])
+        _txn_hold.TxnHoldTracker,
+        "credit_fetch",
+        lambda _self, *args: credited.append((args[1], args[3])),
     )
     await sconn.execute("INSERT INTO t VALUES (1)")
     cur = await sconn.execute("SELECT x FROM t")
     assert await cur.fetchall() == [(1,)]
     cur = await sconn.execute("SELECT 'RETURNING' AS returning_count")
     assert await cur.fetchall() == [("RETURNING",)]
+    cur = await sconn.execute("INSERT INTO t VALUES (-1) /* RETURNING x */")
+    assert await cur.fetchall() == []
+    cur = await sconn.execute("UPDATE t SET x = x WHERE x = -2 RETURNING x")
+    assert await cur.fetchall() == []
     assert credited == []
-    cur = await sconn.execute("INSERT INTO t VALUES (2) RETURNING x")
-    assert await cur.fetchall() == [(2,)]
-    assert credited == ["INSERT INTO t VALUES (2) RETURNING x"]
+    cur = await sconn.execute("INSERT INTO t VALUES (2), (3) RETURNING x")
+    assert await cur.fetchone() == (2,)
+    assert credited == []  # not exhausted yet: nothing is counted
+    assert await cur.fetchall() == [(3,)]
+    assert await cur.fetchall() == []
+    assert credited == [("INSERT INTO t VALUES (2), (3) RETURNING x", 2)]
     await sconn.rollback()
 
 
@@ -791,33 +802,6 @@ async def test_a_comment_led_write_after_a_cancelled_commit_settles_it(clock, ca
     assert _write_records(caplog) == []
 
 
-@pytest.mark.parametrize(
-    ("sql", "yields_written_rows"),
-    [
-        ("INSERT INTO t VALUES (1) RETURNING x", True),
-        ("/* c */ update t set x = 2 returning x", True),
-        ("INSERT INTO t VALUES (1)", False),
-        ("SELECT 'RETURNING'", False),
-        ("SELECT returning_count FROM t", False),
-        ("DELETE FROM t WHERE note = 'not_returning'", False),
-        ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c RETURNING x", False),
-        ("INSERT INTO t VALUES ('returning')", False),
-        ("INSERT INTO t VALUES ('it''s returning') -- returning\n", False),
-        ('/* returning */ INSERT INTO t ("returning", [returning], `returning`) VALUES (1)', False),
-        ("INSERT INTO t VALUES ('it''s returning') RETURNING x", True),
-        ("INSERT INTO t VALUES ('a -- b', '/* c') RETURNING x", True),
-        ("INSERT INTO [a 'b] VALUES (1) /* 'c */ RETURNING x", True),
-        pytest.param(
-            "INSERT INTO t VALUES ('" + "x" * 100_000 + " returning')",
-            True,
-            id="past-the-strip-limit",
-        ),
-    ],
-)
-def test_only_a_write_with_a_returning_clause_has_its_fetch_credited(sql, yields_written_rows):
-    assert _txn_hold.returns_written_rows(sql) is yields_written_rows
-
-
 async def test_a_tasks_own_rows_past_the_limit_are_not_reported(sconn, caplog, monkeypatch):
     """A writer past the limit keeps its task, so a task rolling back only its
     own rows stays silent however many call sites it wrote from."""
@@ -965,19 +949,6 @@ async def test_rows_credited_from_a_failed_executemany_are_an_upper_bound(sconn,
     assert "theirs: up to 1 row(s) task=victim first=INSERT INTO u VALUES (?), (?) " in line
 
 
-def test_a_read_or_the_word_in_a_literal_a_comment_or_a_quoted_name_is_no_returning_clause():
-    for sql in (
-        "SELECT x FROM t WHERE note = returning",
-        "INSERT INTO t VALUES (1) /* RETURNING x",
-        "INSERT INTO t VALUES ('a -- b', '/* c') -- returning x",
-        "INSERT INTO t VALUES ('returning')",
-        "UPDATE t SET x = 1 -- returning\n",
-        "/* returning */ DELETE FROM t",
-        'INSERT INTO t ("returning", [returning], `returning`) VALUES (1, 2, 3)',
-    ):
-        assert _txn_hold.returns_written_rows(sql) is False, sql
-
-
 async def test_a_commit_cancelled_while_it_waits_to_retry_keeps_the_writers(
     sconn, caplog, monkeypatch
 ):
@@ -1008,3 +979,216 @@ async def test_a_commit_cancelled_while_it_waits_to_retry_keeps_the_writers(
     (line,) = _write_records(caplog)
     assert "theirs: 1 row(s) task=victim " in line
     assert "1 row(s) task=bystander " in line
+
+
+async def _lands_inside_the_fetch(sc, cur, sql):
+    """Make ``cur``'s next fetch return only after ``sql`` ran on the worker
+    thread: the write a waiting task queued right behind the fetch."""
+    real = cur._cursor.fetchone
+
+    async def fetch_then_the_next_write():
+        row = await real()
+        await sc._conn.execute(sql)
+        return row
+
+    cur._cursor.fetchone = fetch_then_the_next_write
+
+
+async def _observed_as(name, sc, sql, in_transaction=True):
+    """The observation the operation of ``_lands_inside_the_fetch`` gets, from
+    its own task, once the loop reaches it."""
+
+    async def observed():
+        sc._txn_hold.observe(in_transaction, sql, changes=_txn_hold.total_changes(sc._conn))
+
+    await _as_task(name, observed)
+
+
+async def test_a_write_landing_inside_a_returning_fetch_is_credited_to_its_writer(sconn, caplog):
+    """A zero-row ``UPDATE ... RETURNING`` is fetched; another task's INSERT
+    runs on the worker before the fetch resumes. The fetch counted no row of
+    its own, so it takes none: the row is the writer's, and the fetcher's
+    rollback over it is reported."""
+    write = "INSERT INTO t VALUES (7)"
+
+    async def claims_nothing_and_rolls_back(sc):
+        cur = await sc.execute("UPDATE t SET x = x WHERE x = -1 RETURNING x")
+        await _lands_inside_the_fetch(sc, cur, write)
+        assert await cur.fetchone() is None
+        await _observed_as("writer", sc, write)
+        await sc.rollback()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("claimer", claims_nothing_and_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert f"task=claimer; theirs: 1 row(s) task=writer first={write} " in line
+    assert await _count(sconn) == 0
+
+
+async def test_a_returning_fetch_is_credited_its_own_rows_and_no_more(sconn, caplog):
+    """The fetch counted one row of its own while another task's row landed
+    with it: each task is credited its own, and the one credited after the
+    fetch says "up to", since the fetch left part of the move unexplained."""
+    write = "INSERT INTO t VALUES (7)"
+
+    async def claims_one_row(sc):
+        await sc.execute("INSERT INTO t VALUES (1)")
+        await sc.commit()
+        cur = await sc.execute("UPDATE t SET x = 2 WHERE x = 1 RETURNING x")
+        await _lands_inside_the_fetch(sc, cur, write)
+        assert await cur.fetchone() == (2,)
+        await _observed_as("writer", sc, write)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("claimer", claims_one_row, sconn)
+        await _as_task("later", victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "theirs: 1 row(s) task=claimer first=UPDATE t SET x = 2 WHERE x = 1 RETURNING x " in line
+    assert f"; up to 1 row(s) task=writer first={write} " in line
+    assert "; 1 row(s) task=later " in line  # the mark does not outlive the credit it was for
+
+
+async def test_a_returning_statements_trigger_rows_are_credited_when_it_runs(sconn, caplog):
+    """A trigger's rows reach the connection's counter while the statement
+    runs, under the lock; the statement's own rows reach it at the fetch.
+    Both are the writer's, and neither spills onto the next task."""
+    await sconn.execute("CREATE TABLE seen (x INTEGER)")
+    await sconn.execute(
+        "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO seen VALUES (new.x); END"
+    )
+    await sconn.commit()
+
+    async def writes_and_reads_back(sc):
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        assert await cur.fetchall() == [(7,)]
+
+    async def writes_one_row(sc):
+        await sc.execute("UPDATE seen SET x = 8 WHERE x = 7")
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes_and_reads_back, sconn)
+        await _as_task("bystander", writes_one_row, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "theirs: 2 row(s) task=victim first=INSERT INTO t VALUES (7) RETURNING x " in line
+    assert "; 1 row(s) task=bystander first=UPDATE seen SET x = 8 WHERE x = 7 " in line
+
+
+async def test_an_upper_bound_past_the_limit_is_still_an_upper_bound(sconn, caplog, monkeypatch):
+    """A failed executemany past the writer limit: its count is an upper
+    bound there too, and the sum past the limit says so."""
+    monkeypatch.setattr(_txn_hold, "_MAX_WRITERS", 1)
+    await sconn.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)")
+    await sconn.execute("CREATE TABLE seen (y INTEGER)")
+    await sconn.execute(
+        "CREATE TRIGGER u_ai AFTER INSERT ON u BEGIN INSERT INTO seen VALUES (new.y); END"
+    )
+    await sconn.commit()
+
+    async def first_execution_fails(sc):
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.executemany("INSERT INTO u VALUES (?), (?)", [(1, 1)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("first", victim_writes, sconn)
+        await _as_task("second", first_execution_fails, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "theirs: 1 row(s) task=first " in line
+    assert line.endswith(" (+up to 1 row(s) past the first 1 writers, by task second)")
+
+
+def test_a_cursor_without_a_positive_row_count_counts_as_none():
+    class Raises:
+        @property
+        def rowcount(self):
+            raise sqlite3.ProgrammingError("closed")
+
+    for cursor in (
+        types.SimpleNamespace(rowcount=-1),
+        types.SimpleNamespace(rowcount=0),
+        types.SimpleNamespace(rowcount=True),
+        types.SimpleNamespace(rowcount="3"),
+        types.SimpleNamespace(),
+        Raises(),
+    ):
+        assert _txn_hold.rowcount(cursor) == 0, cursor
+    assert _txn_hold.rowcount(types.SimpleNamespace(rowcount=3)) == 3
+
+
+async def test_a_rollback_landing_inside_a_returning_fetch_still_names_the_fetchers_rows(
+    sconn, caplog
+):
+    """Another task's ROLLBACK ran on the worker right behind the fetch that
+    counted the row, so no transaction is open when the fetch resumes. The row
+    was pending when it was counted: it is credited, and the rollback's own
+    observation, which follows, reports it."""
+
+    async def writes_and_reads_back(sc):
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        await _lands_inside_the_fetch(sc, cur, "ROLLBACK")
+        assert await cur.fetchone() == (7,)
+        assert not sc._conn.in_transaction, "the fixture's rollback did not run"
+        await _observed_as("culprit", sc, "ROLLBACK", in_transaction=False)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes_and_reads_back, sconn)
+    (line,) = _write_records(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK ")
+    assert (
+        "task=culprit; theirs: 1 row(s) task=victim first=INSERT INTO t VALUES (7) RETURNING x "
+        in line
+    )
+    assert await _count(sconn) == 0
+
+
+async def test_a_commit_landing_inside_a_returning_fetch_logs_nothing(sconn, caplog):
+    """The same order with a COMMIT: the row is credited and then settled as
+    committed, and nothing is carried into the next transaction."""
+
+    async def writes_and_reads_back(sc):
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        await _lands_inside_the_fetch(sc, cur, "COMMIT")
+        assert await cur.fetchone() == (7,)
+        await _observed_as("committer", sc, "COMMIT", in_transaction=False)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", writes_and_reads_back, sconn)
+        await _as_task("bystander", victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "task=victim" not in line
+    assert "theirs: 1 row(s) task=bystander " in line
+    assert await _count(sconn) == 1
+
+
+async def test_a_fetch_whose_rows_an_earlier_observation_took_credits_nothing(clock, caplog):
+    """Another task's operation was observed after the fetch's rows landed and
+    before the fetch resumed: it was credited them. What moved since is not
+    the fetch's own, so the fetch takes none of it and the next credit says
+    "up to". Fed to the tracker directly."""
+    tracker = _txn_hold.TxnHoldTracker()
+    tracker.observe(False, "SELECT 1", changes=0)
+
+    async def observed_first():
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=4)  # its 1 row and the fetch's 3
+
+    async def fetch_resumes():
+        tracker.credit_fetch(True, "INSERT INTO t VALUES (2), (3), (4) RETURNING x", 6, 3)
+
+    async def writes_two_rows():
+        tracker.observe(True, "INSERT INTO t VALUES (5), (6)", changes=6)
+
+    async def rolls_back():
+        tracker.observe(False, "ROLLBACK", changes=6)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("other", observed_first)
+        await _as_task("fetcher", fetch_resumes)
+        await _as_task("late", writes_two_rows)
+        await _as_task("culprit", rolls_back)
+    (line,) = _write_records(caplog)
+    assert "task=fetcher" not in line
+    assert "theirs: 4 row(s) task=other " in line
+    assert "; up to 2 row(s) task=late " in line

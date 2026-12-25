@@ -23,7 +23,7 @@ from aiosqlite.context import Result
 
 from genesis.db import lock_holders
 from genesis.db._slow_log import timed
-from genesis.db._txn_hold import TxnHoldTracker, returns_written_rows, total_changes
+from genesis.db._txn_hold import TxnHoldTracker, rowcount, total_changes
 
 # BUSY_TIMEOUT_MS moved to genesis.env (it is an env-tunable default; env.py
 # sits below this module in the import graph) — re-exported here for the many
@@ -988,13 +988,12 @@ class _TimedCursor:
     attributes alike, passes through to the aiosqlite cursor.
     """
 
-    __slots__ = ("_cursor", "_sql", "_owner", "_returning")
+    __slots__ = ("_cursor", "_sql", "_owner")
 
     def __init__(self, cursor: aiosqlite.Cursor, sql: str, owner: SerializedConnection) -> None:
         object.__setattr__(self, "_cursor", cursor)
         object.__setattr__(self, "_sql", sql)
         object.__setattr__(self, "_owner", owner)
-        object.__setattr__(self, "_returning", returns_written_rows(sql))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
@@ -1008,6 +1007,9 @@ class _TimedCursor:
         with timed(self._sql) as t:
             t.acquired()  # a fetch queues for no lock of ours: all of it is run time
             owner._inflight[token] = self._sql
+            # The statement's own row count so far: all of its rows for a plain
+            # write, none yet for one that returns rows.
+            before = rowcount(self._cursor)
             try:
                 return await fetch(*args)
             except asyncio.CancelledError:
@@ -1018,13 +1020,16 @@ class _TimedCursor:
             finally:
                 owner._inflight.pop(token, None)
                 # A `... RETURNING` statement's rows are counted only once its
-                # cursor is exhausted, which is in this fetch. Any other fetch
-                # must not read the counter: it would take another task's rows.
-                if self._returning:
+                # cursor is exhausted, which is in this fetch: its own row count
+                # grows then. A fetch that did not make it grow reads no
+                # counter: it would take another task's rows.
+                counted = rowcount(self._cursor) - before
+                if counted > 0:
                     owner._txn_hold.credit_fetch(
                         lock_holders._in_transaction(owner, "serialized"),
                         self._sql,
                         total_changes(owner._conn),
+                        counted,
                     )
 
     async def fetchone(self) -> Any:
