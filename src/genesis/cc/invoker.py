@@ -3868,7 +3868,7 @@ class CCInvoker:
                 while True:
                     try:
                         raw_line = await proc.stdout.readline()
-                    except ValueError as exc:
+                    except ValueError:
                         # Over-limit line. It is unusable either way (no JSON
                         # can be parsed from a truncated span), so the only
                         # question is whether losing it costs the LINE or the
@@ -3878,14 +3878,7 @@ class CCInvoker:
                             # FIRST overrun of this physical line — the only
                             # one that represents a lost event.
                             oversized_dropped += 1
-                        # StreamReader.readline() has two over-limit shapes:
-                        # when the separator was not found yet it clears the
-                        # partial buffer, so a later successful read is the
-                        # SAME line's tail. When the separator was already
-                        # buffered beyond the limit it consumes the complete
-                        # line including the newline, so no tail can follow and
-                        # the next read is a new physical line.
-                        mid_oversized_line = "Separator is not found" in str(exc)
+                            mid_oversized_line = True
                         # Yield explicitly: this branch has no other await, so
                         # without it a readline() that raises WITHOUT consuming
                         # would spin with the event loop locked out and
@@ -3907,13 +3900,10 @@ class CCInvoker:
                         continue
                     if not raw_line:
                         break  # EOF
-                    # If a partial over-limit line was cleared, this successful
-                    # read may be its unusable tail. When the separator was
-                    # already buffered, the overrun consumed the whole line and
-                    # mid_oversized_line is false, so this is a new line. If
-                    # the read is that tail and is too deep for the decoder, it
-                    # is still the SAME physical line already counted above.
-                    tail_of_oversized_line = mid_oversized_line
+                    # A successful read means the over-limit line finally
+                    # ended (this is its unusable tail, which fails to parse
+                    # below like any other garbage). The NEXT raise starts a
+                    # new line and counts again.
                     mid_oversized_line = False
                     line = raw_line.decode(errors="replace").strip()
                     if not line:
@@ -3922,17 +3912,6 @@ class CCInvoker:
                     try:
                         event_raw = json.loads(line)
                     except RecursionError:
-                        if tail_of_oversized_line:
-                            # The over-limit drop above already counted this
-                            # physical line; do not count its deep tail again.
-                            logger.warning(
-                                "CC stream tail of an over-limit line exceeded the "
-                                "decoder recursion limit and was DROPPED with it "
-                                "(PID %s, <%d chars) — content withheld",
-                                proc.pid,
-                                len(line),
-                            )
-                            continue
                         # A valid JSON record too deep for the decoder is a
                         # lost event for the same reason an over-limit line is:
                         # whatever tool call it carried may already have run.
