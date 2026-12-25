@@ -33,7 +33,9 @@ BLOCKED = FinalStatus("blocked", "a tool was denied")
 TRAILER = '\n\n```final_status\n{"status": "blocked", "reason": "a tool was denied"}\n```'
 
 
-def _out(*, report=None, is_error=False, bg_truncated=False, result_received=True):
+def _out(
+    *, report=None, is_error=False, bg_truncated=False, result_received=True, stop_reason=None
+):
     return CCOutput(
         session_id="cc-1",
         text="the answer",
@@ -48,6 +50,7 @@ def _out(*, report=None, is_error=False, bg_truncated=False, result_received=Tru
         bg_truncated=bg_truncated,
         result_received=result_received,
         final_status=report,
+        stop_reason=stop_reason,
     )
 
 
@@ -86,11 +89,28 @@ def test_parsers_read_the_same_result_with_or_without_the_contract(parse, payloa
         (_out(report=BLOCKED, bg_truncated=True), "partial", "bg_truncated"),
         (_out(report=BLOCKED, result_received=False), "partial", "no_result_event"),
         (_out(report=BLOCKED, is_error=True), None, None),
+        # A model refusal is its own outcome, wins over a completed report,
+        # and keeps the observed stop reason on the result for the metadata.
+        (
+            _out(report=FinalStatus("completed", "done"), stop_reason="refusal"),
+            "refused",
+            "model_refusal",
+        ),
+        (_out(stop_reason="end_turn"), "unreported", None),
     ],
 )
 def test_the_result_carries_the_judged_outcome(output, outcome, reason):
     result = DirectSessionRunner._result("s", output, [], 1.0)
     assert (result.outcome, result.outcome_reason) == (outcome, reason)
+
+
+def test_a_refusal_result_keeps_the_stop_reason():
+    result = DirectSessionRunner._result("s", _out(stop_reason="refusal"), [], 1.0)
+    assert result.outcome == "refused"
+    assert result.stop_reason == "refusal"
+    # The clean exit still reads success at the process level; the refused
+    # outcome is what the stop/report paths key on, as with blocked.
+    assert result.success is True
 
 
 def _runner(output):
@@ -124,6 +144,16 @@ async def test_an_owner_requested_session_that_stopped_pages_at_once():
     await runner._run_session(req, "s2")
     runner._notify.assert_awaited_once()
     runner._mark_paged.assert_awaited_once_with("s2", "sent")
+
+
+async def test_a_refused_session_records_refused_and_pages_at_once():
+    runner = _runner(_out(report=FinalStatus("completed", "done"), stop_reason="refusal"))
+    req = DirectSessionRequest(prompt="x", notify=True, caller_context="mcp_tool")
+    await runner._run_session(req, "s2r")
+    kwargs = runner._session_manager.complete.await_args.kwargs
+    assert (kwargs["outcome"], kwargs["outcome_reason"]) == ("refused", "model_refusal")
+    runner._notify.assert_awaited_once()
+    runner._mark_paged.assert_awaited_once_with("s2r", "sent")
 
 
 @pytest.mark.parametrize(
@@ -208,6 +238,10 @@ def test_inbox_passes_the_report_through():
         "outcome_reason": "a tool was denied",
     }
     assert _reported(_out()) == {"outcome": None, "outcome_reason": None}
+    assert _reported(_out(stop_reason="refusal")) == {
+        "outcome": "refused",
+        "outcome_reason": "model_refusal",
+    }
 
 
 # ── sentinel ───────────────────────────────────────────────────────────────

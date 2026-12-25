@@ -148,3 +148,109 @@ async def test_a_session_reading_outside_content_has_its_reason_labeled(invoker,
 async def test_a_first_party_session_reason_is_not_labeled(invoker):
     output = await _run(invoker, ANSWER + "\n\n" + BLOCK, report_status=True)
     assert output.final_status.reason == "a tool was denied"
+
+
+# ── the stop reason on both run paths ────────────────────────────────────────
+
+
+def _assistant(text, stop, *, model="claude-sonnet-4-6"):
+    return {
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "model": model,
+            "stop_reason": stop,
+            "content": [{"type": "text", "text": text}],
+        },
+    }
+
+
+async def _run_streaming_events(invoker, events, **kw):
+    proc = AsyncMock()
+    proc.stdout = _make_async_stdout(_make_stream_lines(*events))
+    proc.stdin = _make_mock_stdin()
+    proc.stderr = _make_mock_stderr()
+    proc.wait = AsyncMock()
+    proc.terminate = MagicMock()
+    proc.returncode = 0
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        return await invoker.run_streaming(CCInvocation(prompt="hi", **kw))
+
+
+async def _run_stdout(invoker, stdout: bytes, **kw):
+    proc = AsyncMock()
+    proc.communicate = AsyncMock(return_value=(stdout, b""))
+    proc.returncode = 0
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        return await invoker.run(CCInvocation(prompt="hi", **kw))
+
+
+@pytest.mark.parametrize("run", [_run, _run_streaming])
+async def test_a_stop_reason_on_the_result_line_is_captured(invoker, run):
+    result = _result("I cannot help with that.")
+    result["stop_reason"] = "refusal"
+    proc_events = [result]
+    if run is _run_streaming:
+        output = await _run_streaming_events(invoker, proc_events)
+    else:
+        output = await _run_stdout(invoker, (json.dumps(result) + "\n").encode())
+    assert output.stop_reason == "refusal"
+
+
+async def test_the_last_streamed_stop_reason_wins(invoker):
+    """Fragments carry null until the last one; an earlier tool_use turn must
+    not mask the final refusal."""
+    output = await _run_streaming_events(
+        invoker,
+        [
+            _assistant("", None),
+            _assistant("", "tool_use"),
+            _assistant("I cannot help with that.", "refusal"),
+            _result("I cannot help with that."),
+        ],
+    )
+    assert output.stop_reason == "refusal"
+
+
+async def test_no_stop_reason_on_the_wire_reads_as_none(invoker):
+    output = await _run_streaming_events(invoker, [_assistant("hello", None), _result("hello")])
+    assert output.stop_reason is None
+
+
+async def test_a_synthetic_stop_reason_is_not_the_sessions(invoker):
+    """CC's own usage-limit notice is not the model's answer (see CCOutput)."""
+    output = await _run_streaming_events(
+        invoker,
+        [
+            _assistant("You've hit your weekly limit", "refusal", model="<synthetic>"),
+            _result(""),
+        ],
+    )
+    assert output.stop_reason is None
+
+
+async def test_the_non_streaming_path_reads_an_assistant_line(invoker):
+    stdout = (
+        json.dumps(_assistant("I cannot help with that.", "refusal"))
+        + "\n"
+        + json.dumps(_result("I cannot help with that."))
+        + "\n"
+    ).encode()
+    output = await _run_stdout(invoker, stdout)
+    assert output.stop_reason == "refusal"
+    assert output.text == "I cannot help with that."
+
+
+def test_stop_reason_cleaning_and_shapes():
+    from genesis.cc.invoker import _clean_stop_reason, _event_stop_reason
+
+    assert _clean_stop_reason("refusal") == "refusal"
+    assert _clean_stop_reason("  refusal  ") == "refusal"
+    assert _clean_stop_reason("") is None
+    assert _clean_stop_reason(None) is None
+    assert _clean_stop_reason(7) is None
+    assert (
+        _event_stop_reason({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+        == "end_turn"
+    )
+    assert _event_stop_reason({"type": "message_delta", "delta": {}}) is None

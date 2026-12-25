@@ -280,6 +280,44 @@ async def run_one_batch(
         )
         return False
 
+    # A model refusal is not a thin evaluation: the refusal text must not be
+    # baselined as if the item were evaluated, and the session row must not
+    # read as a short success. Record the refusal as its own session outcome
+    # (cc/final_status.REFUSED_OUTCOME, via _reported) and fail the item so
+    # the retry lane re-runs it — spending retry budget like any failed
+    # evaluation, since re-asking the same prompt may refuse again. Checked
+    # before the empty-text path so an empty refusal is still a refusal.
+    from genesis.cc import final_status as _final_status
+
+    if _reported(output)["outcome"] == _final_status.REFUSED_OUTCOME:
+        err = "model_refusal: CC session refused the evaluation (stop_reason=refusal)"
+        errors.append(err)
+        logger.error(
+            "Inbox batch %s refused by the model — marking failed to retry",
+            batch_id[:8],
+        )
+        if session_id is not None:
+            await monitor._session_manager.complete(session_id, **_reported(output))
+        await inbox_items.update_status(
+            monitor._db,
+            item.id,
+            status="failed",
+            error_message=err,
+            processed_at=now_iso,
+        )
+        _bus = getattr(monitor, "_event_bus", None)
+        if _bus:
+            from genesis.observability.types import Severity, Subsystem
+
+            await _bus.emit(
+                Subsystem.INBOX,
+                Severity.ERROR,
+                "evaluation.refused",
+                f"Batch {batch_id[:8]} refused by the model",
+                batch_id=batch_id,
+            )
+        return False
+
     if not output.text or not output.text.strip():
         err = "CC invocation returned empty evaluation text"
         errors.append(err)

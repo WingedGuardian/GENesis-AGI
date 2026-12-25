@@ -1120,9 +1120,14 @@ class DirectSessionResult:
     partial: bool = False
     # How the run was recorded on its cc_sessions row (crud.cc_sessions.OUTCOMES).
     # A clean exit can still be a stop (partial, or self-reported blocked or
-    # failed), so the messages below read this, not ``success``.
+    # failed, or a model refusal), so the messages below read this, not
+    # ``success``.
     outcome: str | None = None
     outcome_reason: str | None = None
+    # The provider stop reason the invoker observed (CCOutput.stop_reason),
+    # kept so a refusal can be told apart from a short or failed result in
+    # the stored metadata even where the outcome alone is not read.
+    stop_reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1516,15 +1521,16 @@ class DirectSessionRunner:
     @staticmethod
     def _result(session_id, output: CCOutput, telemetry, elapsed) -> DirectSessionResult:
         # A truncated run, or one with no result event, did not finish even
-        # though it exited cleanly. Otherwise a clean exit is judged by the
-        # session's own report (cc/final_status.py); an error stays a failure.
+        # though it exited cleanly. Otherwise a clean exit is judged by
+        # outcome_of_output (cc/final_status.py): a provider refusal first,
+        # then the session's own report; an error stays a failure.
         partial = output.bg_truncated or not output.result_received
         outcome = reason = None
         if partial:
             outcome = "partial"
             reason = "bg_truncated" if output.bg_truncated else "no_result_event"
         elif not output.is_error:
-            outcome, reason = final_status.outcome_of(output.final_status)
+            outcome, reason = final_status.outcome_of_output(output)
             outcome = outcome or "unreported"
         return DirectSessionResult(
             session_id=session_id,
@@ -1545,6 +1551,7 @@ class DirectSessionRunner:
             partial=partial,
             outcome=outcome,
             outcome_reason=reason,
+            stop_reason=getattr(output, "stop_reason", None),
         )
 
     async def _run_session(
@@ -2427,6 +2434,11 @@ class DirectSessionRunner:
             )
             if payload:
                 existing["roster_endpoint"] = payload
+
+        # The observed stop reason, when there was one: this is what lets a
+        # stored result say "the model refused" rather than merely "short".
+        if getattr(result, "stop_reason", None):
+            existing["stop_reason"] = result.stop_reason
 
         if extra_metadata:
             existing.update(extra_metadata)
