@@ -12,7 +12,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from genesis.channels.base import ChannelNotConfiguredError
+from genesis.channels.base import ChannelMessageSkippedError, ChannelNotConfiguredError
 from genesis.content.drafter import SUBJECT_MAX_CHARS, ContentDrafter, clean_header
 from genesis.content.egress import gate
 from genesis.content.formatter import ContentFormatter
@@ -882,6 +882,17 @@ class OutreachPipeline:
                 **({"subject": email_subject} if email_subject else {}),
                 **({"peer_envelope": request.peer_envelope} if channel == "agent" else {}),
             )
+            if isinstance(delivery_id, str) and not delivery_id:
+                # An empty delivery id is a skipped send, never a delivered
+                # one: accepting it would write delivered_at history for
+                # speech/messages that never went out and suppress an
+                # identical resubmission as a delivered duplicate. Route it
+                # through the same terminal skipped outcome below. (The
+                # voice adapter raises ChannelMessageSkippedError itself;
+                # this guard covers adapters that still return "".)
+                raise ChannelMessageSkippedError(
+                    "Channel adapter returned no delivery id — message skipped"
+                )
             # Secondary DM copy for "both" mode (no buttons — primary only)
             if (routing == "both" and delivery_recipient != recipient
                     and self._forum_chat_id and thread_id is not None):
@@ -889,6 +900,25 @@ class OutreachPipeline:
                     await adapter.send_message(recipient, formatted.text)
                 except Exception:
                     logger.warning("DM copy failed for 'both' routing", exc_info=True)
+        except ChannelMessageSkippedError as exc:
+            # PERMANENT for this text (e.g. nothing speakable after speech
+            # shaping — fenced-code-only input), so retrying the same text
+            # cannot help. Must be caught BEFORE the generic handler below,
+            # which defers. IGNORED is terminal in the drain (see the
+            # ChannelNotConfiguredError handler), and returning here --
+            # before the delivery-history block below -- means no
+            # delivered_at row is written for a message never sent, so
+            # dedup is not blinded by a phantom delivery.
+            logger.warning(
+                "Delivery skipped on %s: %s", channel, exc,
+            )
+            return OutreachResult(
+                outreach_id=outreach_id,
+                status=OutreachStatus.IGNORED,
+                channel=channel,
+                message_content=formatted.text,
+                error=str(exc),
+            )
         except ChannelNotConfiguredError as exc:
             # PERMANENT: this install has no way to reach the named channel, so
             # retrying cannot help. Must be caught BEFORE the generic handler
@@ -1085,13 +1115,23 @@ class OutreachPipeline:
         if channel != "voice" and self._should_voice(request):
             voice = self._channels.get("voice")
             if voice:
+                from genesis.channels.tts_config import sanitize_for_speech
                 from genesis.util.tasks import tracked_task
-                spoken = request.voice_text or formatted.text
-                tracked_task(
-                    voice.send_message("", spoken),
-                    name=f"voice-chime-{outreach_id[:8]}",
-                )
-                logger.info("Voice chime queued for %s", outreach_id)
+                # Same speech rendering as the synthesis path: markdown
+                # stripped, symbols spoken ("$" -> "dollars"), truncation
+                # marked. The delivered text itself stays untouched.
+                spoken = sanitize_for_speech(request.voice_text or formatted.text)
+                if spoken:
+                    tracked_task(
+                        voice.send_message("", spoken),
+                        name=f"voice-chime-{outreach_id[:8]}",
+                    )
+                    logger.info("Voice chime queued for %s", outreach_id)
+                else:
+                    logger.debug(
+                        "Voice chime skipped for %s: nothing speakable after shaping",
+                        outreach_id,
+                    )
 
         logger.info("Outreach %s delivered via %s (delivery_id=%s)", outreach_id, channel, delivery_id)
         return OutreachResult(

@@ -153,17 +153,128 @@ class TestSanitizeForSpeech:
         result = sanitize_for_speech("## Hello World")
         assert result == "Hello World"
 
-    def test_strip_injection_chars(self):
+    def test_symbols_rendered_as_spoken_words_not_deleted(self):
         result = sanitize_for_speech("hello <script> $PATH {bad}")
+        # The symbol characters are gone (rendered), their meaning is not.
         assert "<" not in result
         assert ">" not in result
         assert "$" not in result
         assert "{" not in result
+        assert "less than" in result
+        assert "greater than" in result
+        assert "dollars" in result
+        assert "open brace" in result
+        assert "close brace" in result
+        assert "bad" in result
+
+    def test_dollar_amount_survives_with_meaning(self):
+        assert sanitize_for_speech("$3.15") == "3.15 dollars"
+        assert sanitize_for_speech("It cost $3.15 total.") == "It cost 3.15 dollars total."
+
+    def test_dollar_amount_sentence_comma_not_swallowed(self):
+        # A comma after an integer amount is sentence punctuation, not a
+        # thousands separator: it must stay after "dollars".
+        assert sanitize_for_speech("price $5, tax $1") == "price 5 dollars, tax 1 dollars"
+        assert sanitize_for_speech("Total: $1,234.56") == "Total: 1,234.56 dollars"
+
+    def test_adjacent_dollar_amounts_do_not_fuse(self):
+        assert sanitize_for_speech("$5$6") == "5 dollars 6 dollars"
+
+    def test_dollar_amount_magnitude_stays_with_amount(self):
+        # "dollars" goes after the magnitude, never between number and scale.
+        assert sanitize_for_speech("$100k") == "100k dollars"
+        assert sanitize_for_speech("$2.5M") == "2.5M dollars"
+        assert sanitize_for_speech("$5 million") == "5 million dollars"
+        assert sanitize_for_speech("raised $2.5M total") == "raised 2.5M dollars total"
+
+    def test_unary_sign_survives_double_sanitization(self):
+        # The proactive path sanitizes before the adapter sanitizes again;
+        # the rendered sign must not become a list marker on the second pass.
+        once = sanitize_for_speech("-[1, 2]")
+        assert once == "minus open bracket 1, 2 close bracket"
+        assert sanitize_for_speech(once) == once
+        assert sanitize_for_speech("+[1]") == "plus open bracket 1 close bracket"
+        # A real markdown list item is still stripped.
+        assert sanitize_for_speech("- [1, 2]") == "open bracket 1, 2 close bracket"
+
+    def test_signed_compound_operator_survives_double_sanitization(self):
+        # "-<=5": the compound rendering must speak the attached sign with
+        # the operator, or the first pass ("- less than or equal to 5")
+        # reads as a markdown list item on the adapter's second pass and
+        # the sign is deleted.
+        once = sanitize_for_speech("-<=5")
+        assert once == "minus less than or equal to 5"
+        assert sanitize_for_speech(once) == once
+        assert sanitize_for_speech("+>=5") == "plus greater than or equal to 5"
+        # Arrow handling and ordinary list stripping are unchanged.
+        assert sanitize_for_speech("a->b") == "a to b"
+        assert sanitize_for_speech("- item") == "item"
+
+    def test_currency_prefixed_amounts_are_not_announced_as_dollars(self):
+        # A prefix before "$" names the currency: R$ is Brazilian reals,
+        # never "R100 dollars" / "R dollars 100".
+        assert sanitize_for_speech("Price R$100") == "Price 100 reais"
+        assert sanitize_for_speech("R$ 100") == "100 reais"
+        assert sanitize_for_speech("R$1") == "1 real"
+        assert sanitize_for_speech("It cost R$3.15 total.") == "It cost 3.15 reais total."
+        assert sanitize_for_speech("US$5") == "5 US dollars"
+        assert sanitize_for_speech("CA$21.50") == "21.50 Canadian dollars"
+        # An unsupported prefix is named as a sign, not misassigned.
+        assert sanitize_for_speech("Z$100") == "Z dollar sign 100"
+        # Bare amounts keep the existing dollars rendering.
+        assert sanitize_for_speech("$3.15") == "3.15 dollars"
+
+    def test_symbols_rendered_when_strip_markdown_disabled(self):
+        # strip_markdown=False preserves markdown only; symbols are still
+        # rendered as spoken words (VoiceDeliveryHelper reaches synthesis
+        # with this setting).
+        settings = SanitizationSettings(strip_markdown=False, max_chars=5000)
+        assert sanitize_for_speech("$3.15 <5s a|b", settings) == (
+            "3.15 dollars less than 5s a or b"
+        )
+        assert sanitize_for_speech("**bold** $5", settings) == "**bold** 5 dollars"
+        once = sanitize_for_speech("$3.15 <5s a|b", settings)
+        assert sanitize_for_speech(once, settings) == once
+
+    def test_less_than_survives_with_meaning(self):
+        assert sanitize_for_speech("<5s") == "less than 5s"
+        assert sanitize_for_speech("latency <5s") == "latency less than 5s"
+
+    def test_pipe_survives_with_meaning(self):
+        assert sanitize_for_speech("a|b") == "a or b"
+
+    def test_greater_than_and_compound_operators(self):
+        assert sanitize_for_speech("a > b") == "a greater than b"
+        assert sanitize_for_speech("<=5") == "less than or equal to 5"
+        assert sanitize_for_speech(">=5") == "greater than or equal to 5"
+
+    def test_truncation_is_marked(self):
+        settings = SanitizationSettings(max_chars=50)
+        result = sanitize_for_speech("word " * 40, settings)
+        assert len(result) <= 50
+        assert result.endswith("truncated")
+        assert "..." in result
+
+    def test_truncation_marker_is_idempotent(self):
+        # Synthesis paths sanitize twice (delivery helper, then provider);
+        # a marked cut must not be re-marked or grown on the second pass.
+        settings = SanitizationSettings(max_chars=50)
+        once = sanitize_for_speech("word " * 40, settings)
+        assert sanitize_for_speech(once, settings) == once
 
     def test_truncation(self):
         settings = SanitizationSettings(max_chars=10)
         result = sanitize_for_speech("a" * 100, settings)
         assert len(result) == 10
+
+    def test_nonpositive_max_chars_means_no_limit(self):
+        # 0 is the "disable truncation" sentinel; a negative budget must
+        # not slice from the end of the text (either strip mode).
+        text = "hello world and more text here"
+        assert sanitize_for_speech(text, SanitizationSettings(max_chars=-5)) == text
+        assert sanitize_for_speech(
+            text, SanitizationSettings(strip_markdown=False, max_chars=-1)
+        ) == text
 
     def test_no_strip_when_disabled(self):
         settings = SanitizationSettings(strip_markdown=False, max_chars=5000)

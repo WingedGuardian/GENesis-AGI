@@ -30,7 +30,8 @@ import uuid
 
 import httpx
 
-from genesis.channels.base import ChannelAdapter
+from genesis.channels.base import ChannelAdapter, ChannelMessageSkippedError
+from genesis.channels.tts_config import sanitize_for_speech
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,24 @@ class VoiceChannelAdapter(ChannelAdapter):
                 "— skipping proactive voice delivery"
             )
             return ""
+
+        # Final speech-shaping gate for every caller (proactive alerts shaped
+        # in outreach/pipeline.py arrive already rendered; shaping is
+        # idempotent): symbols become spoken words, markdown is stripped,
+        # truncation is marked.
+        text = sanitize_for_speech(text)
+        if not text:
+            # Distinct non-delivery outcome, NOT a "" delivery id: returning
+            # "" here let OutreachPipeline._deliver record delivered_at for
+            # speech that was never sent and return DELIVERED, suppressing
+            # an identical resubmission as a delivered duplicate. This is
+            # permanent for this text (fenced-code-only input shapes to
+            # empty on every retry), so raise the skipped signal the
+            # pipeline maps to a terminal IGNORED before writing history.
+            logger.warning("Voice adapter: nothing speakable after speech shaping")
+            raise ChannelMessageSkippedError(
+                "Nothing speakable after speech shaping — message skipped"
+            )
 
         delivery_id = str(uuid.uuid4())
         headers = {
