@@ -127,6 +127,32 @@ async def test_adopt_registers_before_start_hook_and_keeps_receipt(db, native):
     assert invoker.run_streaming.await_count == 1
 
 
+async def test_launch_carries_the_stored_deadline_not_the_request(db, native):
+    """#5933 A-1/A-7: the LAUNCH prompt names the stored deadline and the budget,
+    a same-owner turn gets the wrap-up env and the managed-turn marker, and the
+    request (hence the receipt fingerprint) is untouched."""
+    from genesis.cc import turn_deadline as td
+    from genesis.cc.managed_session import fingerprint
+
+    runner, _manager, invoker = native
+    req = request(system_prompt="SAME-OWNER BASE")
+    sid = await prepare(db, req)
+    stored = json.loads((await cc_sessions.get_by_id(db, sid))["metadata"])
+    assert await runner.adopt(sid, req) == sid
+    await settled(runner, sid)
+    launched = invoker.run_streaming.await_args.args[0]
+    deadline = datetime.fromisoformat(stored["deadline_at"])
+    assert f"{deadline:%Y-%m-%d %H:%M} UTC" in launched.system_prompt
+    assert td.BUDGET_PARAGRAPH in launched.system_prompt
+    assert launched.managed_turn is True
+    assert datetime.fromisoformat(launched.env_overrides[td.DEADLINE_ENV]) == deadline
+    assert (
+        launched.env_overrides[td.WRAPUP_ENV] == td.wrapup_at(deadline, req.timeout_s).isoformat()
+    )
+    assert req.system_prompt == "SAME-OWNER BASE"
+    assert fingerprint(req) == stored["managed_fingerprint"]
+
+
 async def test_cancel_before_first_step_has_no_effects(db, native):
     runner, manager, invoker = native
     hook = AsyncMock()

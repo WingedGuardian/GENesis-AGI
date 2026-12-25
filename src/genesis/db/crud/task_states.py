@@ -93,6 +93,24 @@ async def update(
     return cursor.rowcount > 0
 
 
+async def set_phase_unless_cancelled(
+    db: aiosqlite.Connection, task_id: str, phase: str, now: str,
+) -> bool:
+    """Write ``current_phase`` unless the row is already ``cancelled``.
+
+    True iff a row was updated. False means the task does not exist or a
+    cancel landed first; the caller tells the two apart.
+    """
+    cursor = await db.execute(
+        """UPDATE task_states
+           SET current_phase = ?, updated_at = ?
+           WHERE task_id = ? AND current_phase != 'cancelled'""",
+        (phase, now, task_id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
 async def claim_for_dispatch(db: aiosqlite.Connection, task_id: str) -> bool:
     """Atomically claim a PENDING task for dispatch (at-most-once).
 
@@ -113,6 +131,44 @@ async def claim_for_dispatch(db: aiosqlite.Connection, task_id: str) -> bool:
            WHERE task_id = ? AND current_phase = 'pending'""",
         (now, task_id),
     )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def cancel_if_blocked(
+    db: aiosqlite.Connection,
+    task_id: str,
+    now: str,
+    *,
+    while_pending: str | None = None,
+    blocked_at: str | None = None,
+) -> bool:
+    """Move a BLOCKED task to ``cancelled``; True iff this call did it.
+
+    One guarded UPDATE, so a task a resume has already moved out of
+    ``blocked`` is left alone. BLOCKED -> CANCELLED is an allowed transition
+    (``executor/types.py``). The caller emits ``task.phase_changed``.
+
+    With ``while_pending`` (an approval request id), the same statement also
+    requires that request to be still pending: a Cancel tap on a card never
+    cancels a task whose Retry was approved a moment earlier. With
+    ``blocked_at``, the task's blocker must be that block, so an answer to an
+    earlier block never cancels a later one.
+    """
+    sql = """UPDATE task_states
+           SET current_phase = 'cancelled', updated_at = ?
+           WHERE task_id = ? AND current_phase = 'blocked'"""
+    params: tuple = (now, task_id)
+    if while_pending is not None:
+        sql += """
+             AND EXISTS (SELECT 1 FROM approval_requests
+                         WHERE id = ? AND status = 'pending')"""
+        params = (*params, while_pending)
+    if blocked_at is not None:
+        sql += """
+             AND (CASE WHEN json_valid(blockers) THEN json_extract(blockers, '$.blocked_at') END) = ?"""
+        params = (*params, blocked_at)
+    cursor = await db.execute(sql, params)
     await db.commit()
     return cursor.rowcount > 0
 

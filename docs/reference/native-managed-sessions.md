@@ -148,6 +148,10 @@ a connector must verify the artifact exists before promising a full result.
 
 ## What the session row records
 
+The code: `cc/turn_capture.py` reads the stream as it arrives and the
+transcript files, and `cc/turn_record.py` holds the launch write and the run
+record finalize writes.
+
 A managed turn records what actually ran (#5933). When the stream's first `init`
 event arrives, a background task writes the Claude Code session id to the
 `cc_session_id` column and the id and transcript path to metadata, in one

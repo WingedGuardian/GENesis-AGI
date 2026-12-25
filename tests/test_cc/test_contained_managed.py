@@ -95,7 +95,16 @@ async def test_outer_selection_execution_and_final_observers(managed, monkeypatc
         assert all(inv.peer_segment.deadline_at == deadline for inv in calls)
         assert len({inv.peer_segment.segment_id for inv in calls}) == 3
         assert all(inv.disable_tools and inv.mcp_config is None and not inv.safe_mode for inv in calls)
+        # #5933: the deadline line, never the wrap-up env or the managed-turn marker.
+        stamp = f"{datetime.fromisoformat(meta['deadline_at']):%Y-%m-%d %H:%M} UTC"
+        # (calls also holds the readiness probes, fresh invocations by design.)
+        assert stamp in actual[0].system_prompt
+        assert actual[0].env_overrides is None and not actual[0].managed_turn
     else:
+        # #5933 A-3: the launched invocation is the roster failover candidate
+        # ("backup"), and it keeps the marker and the wrap-up env.
+        assert actual[0].managed_turn
+        assert "GENESIS_TURN_DEADLINE_AT" in (actual[0].env_overrides or {})
         assert tuple(observed) == ("backup", 1)
         assert fallback_state.read().fallback == "backup"
         assert peer_availability.read_peer("backup").available
@@ -152,3 +161,39 @@ async def test_contained_finalization_faults_do_not_release_early_or_repeat_work
     assert row["status"] == ("failed" if failure == "artifact" else "completed")
     assert meta["result_committed"] is (failure != "artifact")
     assert meta["transcript_path"] == ""
+
+
+@pytest.mark.parametrize("contained", [False, True])
+async def test_the_deadline_line_is_built_at_the_launch_after_readiness(
+    managed, monkeypatch, contained
+):
+    """#5933 D1: readiness checks spend part of the turn (up to 90 s a candidate),
+    so the line is built on the selected invocation as the last step before the
+    launch, never before the checks."""
+    from genesis.cc import turn_deadline
+
+    b = managed
+    fallback_state.clear()
+    order = []
+    real = turn_deadline.for_launch
+
+    def for_launch(*args, **kwargs):
+        order.append("line")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(turn_deadline, "for_launch", for_launch)
+
+    async def execute(invocation, on_event=None):
+        if invocation.caller_tag == PROBE_CALLER_TAG:
+            order.append("probe")
+            return await readiness(on_event)
+        order.append("launch")
+        assert "This turn must finish by" in invocation.system_prompt
+        return answer()
+
+    b.invoker.run_streaming.side_effect = execute
+    req = request(contained)
+    sid = await prepare(b, req)
+    await b.runner.adopt(sid, req)
+    await asyncio.wait_for(asyncio.shield(b.runner._active[sid]), 5)
+    assert "probe" in order and order[-2:] == ["line", "launch"] and order.count("line") == 1

@@ -569,6 +569,73 @@ def test_the_repair_client_has_a_long_timeout(env, monkeypatch):
     assert seen == {"timeout": mig._QDRANT_TIMEOUT_S} and mig._QDRANT_TIMEOUT_S >= 30
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(TypeError("_Client() takes no arguments"), id="type_error"),
+        pytest.param(AttributeError("missing attribute"), id="attribute_error"),
+    ],
+)
+def test_client_programming_errors_propagate_unchanged(env, monkeypatch, exc):
+    """#5914: programming errors in get_client() must fail loudly, not defer."""
+
+    def broken(**_):
+        raise exc
+
+    monkeypatch.setattr(mig, "get_client", broken)
+    with pytest.raises(type(exc)) as client_exc:
+        mig._client()
+    assert client_exc.value is exc
+
+    with pytest.raises(type(exc)) as migrate_exc:
+        mig.migrate()
+    assert migrate_exc.value is exc
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: ConnectionError("refused"), id="connection_error"),
+        pytest.param(lambda: TimeoutError("timed out"), id="timeout_error"),
+        pytest.param(lambda: OSError("network unreachable"), id="os_error"),
+        pytest.param(
+            lambda: __import__("httpx").ConnectError("connect failed"),
+            id="httpx_connect_error",
+        ),
+        pytest.param(
+            lambda: __import__("httpx").TimeoutException("read timeout"),
+            id="httpx_timeout",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "qdrant_client.http.exceptions", fromlist=["ResponseHandlingException"]
+            ).ResponseHandlingException(RuntimeError("bad response")),
+            id="qdrant_response_handling",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "qdrant_client.http.exceptions", fromlist=["UnexpectedResponse"]
+            ).UnexpectedResponse(503, "Service Unavailable", b"down", {}),
+            id="qdrant_unexpected_response",
+        ),
+    ],
+)
+def test_client_unavailability_errors_defer(env, monkeypatch, exc_factory):
+    """#5914: genuine Qdrant connection/HTTP errors still defer via MigrationDependencyUnavailable."""
+    exc = exc_factory()
+
+    def down(**_):
+        raise exc
+
+    monkeypatch.setattr(mig, "get_client", down)
+    with pytest.raises(MigrationDependencyUnavailable, match="Qdrant unreachable"):
+        mig._client()
+
+    env["cutoff"].append((CUTOFF, "again"))
+    with pytest.raises(MigrationDependencyUnavailable, match="Qdrant unreachable"):
+        mig.migrate()
+
+
 def test_revert_restores_byte_for_byte_after_a_partial_then_a_second_attempt(env, monkeypatch):
     before = _texts(env["db"])
     snapshot = json.loads(json.dumps(env["client"].points))
