@@ -118,6 +118,16 @@ class InvalidTransitionError(Exception):
     """Raised when an invalid state transition is attempted."""
 
 
+class TaskCancelledInStoreError(InvalidTransitionError):
+    """The task is ``cancelled`` in the database, so a run must not move it.
+
+    A cancel written outside the run (a blocked task's card, the dashboard or
+    MCP cancel through ``cancel_blocked``) can land after a resume read the
+    task and before it entered ``_active_tasks``. The run stops instead of
+    overwriting the owner's cancel.
+    """
+
+
 def validate_transition(from_phase: TaskPhase, to_phase: TaskPhase) -> None:
     """Raise :class:`InvalidTransitionError` if the transition is not allowed."""
     allowed = VALID_TRANSITIONS.get(from_phase, set())
@@ -204,6 +214,10 @@ class StepResult:
     duration_s: float = 0.0
     artifacts: list[str] = field(default_factory=list)
     blocker_description: str | None = None
+    #: The blocker kind a ``blocked`` result asks for (``task_unblock``
+    #: choices); None means ``question``. ``step_failed`` when the session
+    #: reported failed, which the card offers Cancel only (owner ruling).
+    block_kind: str | None = None
 
 
 # ---------------------------------------------------------------------------

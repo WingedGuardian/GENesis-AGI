@@ -115,6 +115,8 @@ def neutralise(value: str | None) -> str | None:
 CLASS_UNPUSHED = "unpushed_branch"
 CLASS_PUSHED_NO_PR = "pushed_no_pr"
 CLASS_DIRTY = "dirty_worktree"
+BRANCH_CLASSES = (CLASS_UNPUSHED, CLASS_PUSHED_NO_PR)
+ALL_CLASSES = (*BRANCH_CLASSES, CLASS_DIRTY)
 
 # A detached worktree has no branch to key on, so its identity is its path.
 # ':' is forbidden in a git ref name (check-ref-format), so this prefix can

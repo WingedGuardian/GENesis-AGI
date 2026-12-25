@@ -677,7 +677,7 @@ GitHub failure by retargeting a PR that was fine.
 
 | Gate | Not-passing states | Move |
 |---|---|---|
-| `mergeable` | anything other than `MERGEABLE` — including `CONFLICTING`, `UNKNOWN`, and `unreadable` | Rebase/merge main and push for a conflict; re-read for the other two. **Check this FIRST when CI looks odd — a conflicting PR silently suppresses the whole suite.** `unreadable`/`UNKNOWN` mean the query failed: not "fine", never a pass. |
+| `mergeable` | anything other than `MERGEABLE` — including `CONFLICTING`, `UNKNOWN`, and `unreadable` | Merge `main` into the branch and push for a conflict (never rebase a pushed branch); re-read for the other two. **Check this FIRST when CI looks odd — a conflicting PR silently suppresses the whole suite.** `unreadable`/`UNKNOWN` mean the query failed: not "fine", never a pass. |
 | `ci` | `red` | Classify `introduced \| inherited \| environment` WITH evidence. Do §0 first — an inherited red is very often already fixed on main. |
 | `ci` | `pending` | Still running. Wait and re-read; never propose a merge on pending. |
 | `ci` | `absent` / `incomplete` | The suite never ran, or a required workflow is missing from the rollup. Usually a conflicting branch or a dropped trigger — check `mergeable` before anything else. **Counts as a failure ONLY in the canonical public repo** (`check_pr_report` increments on these two states only where `_scheduled_gate_applies(repo)` holds): a private fork, the voice repo and the backups repo run no such workflow, so `absent` there is the normal state and not a block. Read the repo before treating it as one. |
