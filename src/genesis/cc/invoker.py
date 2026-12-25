@@ -3903,7 +3903,10 @@ class CCInvoker:
                     # A successful read means the over-limit line finally
                     # ended (this is its unusable tail, which fails to parse
                     # below like any other garbage). The NEXT raise starts a
-                    # new line and counts again.
+                    # new line and counts again. Remember whether this read is
+                    # that tail: if it is too deep for the decoder, it is still
+                    # the SAME physical line already counted above.
+                    tail_of_oversized_line = mid_oversized_line
                     mid_oversized_line = False
                     line = raw_line.decode(errors="replace").strip()
                     if not line:
@@ -3912,6 +3915,17 @@ class CCInvoker:
                     try:
                         event_raw = json.loads(line)
                     except RecursionError:
+                        if tail_of_oversized_line:
+                            # The over-limit drop above already counted this
+                            # physical line; do not count its deep tail again.
+                            logger.warning(
+                                "CC stream tail of an over-limit line exceeded the "
+                                "decoder recursion limit and was DROPPED with it "
+                                "(PID %s, <%d chars) — content withheld",
+                                proc.pid,
+                                len(line),
+                            )
+                            continue
                         # A valid JSON record too deep for the decoder is a
                         # lost event for the same reason an over-limit line is:
                         # whatever tool call it carried may already have run.

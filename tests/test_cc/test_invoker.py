@@ -4653,6 +4653,69 @@ async def test_one_huge_line_counts_as_one_dropped_line_not_many(invoker):
 
 
 @pytest.mark.asyncio
+async def test_depth_drop_in_oversized_line_tail_counts_one_physical_line(invoker, monkeypatch):
+    """A deep tail returned after an over-limit raise is the same physical line.
+
+    CPython's StreamReader.readline() raises on an over-limit prefix, then can
+    return the record's tail. If that tail begins with a deeply nested value,
+    json.loads raises RecursionError before it notices the truncated framing;
+    counting both oversized_dropped and depth_dropped would report two lost
+    events for one physical line.
+    """
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    init = json.dumps({"type": "system", "subtype": "init", "session_id": "s1"}).encode() + b"\n"
+    deep_tail = b'[[[[{"__decoder_depth_failure__": 1}]]]]\n'
+    result = _make_stream_lines(_result_event("survived"))
+
+    class _OverLimitTailStdout:
+        def __init__(self) -> None:
+            self._lines = [init, deep_tail, result]
+            self._i = 0
+            self._raised = False
+            self.reads: list[int] = []
+
+        async def readline(self) -> bytes:
+            if self._i >= len(self._lines):
+                return b""
+            if self._i == 1 and not self._raised:
+                self._raised = True
+                self.reads.append(1)
+                raise ValueError("Separator is not found, and chunk exceed the limit")
+            raw = self._lines[self._i]
+            self.reads.append(self._i)
+            self._i += 1
+            return raw
+
+    proc = AsyncMock()
+    proc.stdout = _OverLimitTailStdout()
+    proc.stdin = _make_mock_stdin()
+    proc.stderr = _make_mock_stderr()
+    proc.wait = AsyncMock()
+    proc.terminate = MagicMock()
+    proc.returncode = 0
+    proc.pid = 424404
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert proc.stdout.reads[:3] == [0, 1, 1], proc.stdout.reads
+    assert output.text == "survived"
+    assert not output.is_error
+    assert output.stream_lines_dropped == 1, (
+        "an over-limit line and its deep tail were counted as "
+        f"{output.stream_lines_dropped} lost events instead of one physical line"
+    )
+
+
+@pytest.mark.asyncio
 async def test_two_separate_huge_lines_still_count_as_two(invoker):
     """CONTROL. Collapsing every overrun into a single count would satisfy the
     test above while under-reporting genuinely distinct losses — the opposite
