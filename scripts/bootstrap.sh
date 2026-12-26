@@ -49,6 +49,7 @@ bootstrap_refuse_if_server_live "$@" || exit 3
 
 # BEGIN crash-recovery
 UPDATE_STATE="$HOME/.genesis/update_state.json"
+BOOTSTRAP_FROM_UPDATE=0
 # A second argument "guard": the shared guard's message, printed just before,
 # is the remedy (a half-written checkout, which --post-merge refuses), so the
 # generic one is not added to it. "at-tag": the checkout is at the rollback tag,
@@ -180,6 +181,7 @@ PY
     # as held (0) or cannot open it (2); update.sh holds it either way.
     if [ "$_lock_rc" -ne 1 ] && [ -n "$STATE_PID" ] \
         && { [ "${GENESIS_BOOTSTRAP_UPDATE_PID:-}" = "$STATE_PID" ] || [ "$PPID" = "$STATE_PID" ]; }; then
+        BOOTSTRAP_FROM_UPDATE=1
         echo "  Update process (pid $STATE_PID) is running this bootstrap in phase '$STATE_PHASE' — not interfering."
     elif [ "$_lock_rc" -eq 2 ]; then
         echo "  REFUSE: ${GENESIS_HOME:-$HOME/.genesis}/locks/update.lock cannot be opened (check its owner and mode), so whether an update still holds it is unknown: bootstrap does not run." >&2
@@ -845,27 +847,27 @@ if ! command -v bwrap &>/dev/null; then
     install_pkg bubblewrap || echo "  WARNING: Could not install bubblewrap. Codex sandbox will use bypass mode."
 fi
 
-# Codex CLI (optional — cross-vendor adversarial verification)
-if _node_version_ok; then
-    if ! command -v codex &>/dev/null; then
-        echo "  Codex CLI not found — installing (optional)..."
-        npm install -g @openai/codex 2>/dev/null || echo "  WARNING: Could not install Codex CLI. Adversarial verification will use CC invoker fallback."
-    fi
-    if command -v codex &>/dev/null; then
-        echo "  Codex: $(codex --version 2>/dev/null || echo 'installed')"
-        # Create default config if not present
-        CODEX_CONFIG_DIR="$HOME/.codex"
-        CODEX_CONFIG="$CODEX_CONFIG_DIR/config.toml"
-        if [[ ! -f "$CODEX_CONFIG" ]]; then
-            mkdir -p "$CODEX_CONFIG_DIR"
-            cat > "$CODEX_CONFIG" <<'CODEXCFG'
+# Full update publishes the CLI pins after the rollback boundary. The old
+# updater also takes this path during the first update that brings this in.
+if [ "$BOOTSTRAP_FROM_UPDATE" = 0 ]; then
+    "$PYTHON_BIN" -I -S "$SCRIPT_DIR/lib/harness_align.py" \
+        || echo "  WARNING: Harness alignment incomplete. Any prior managed release remains available."
+elif [ "${GENESIS_HARNESS_PINS_AFTER_HEALTH:-0}" != 1 ]; then
+    echo "Harness alignment is deferred. Run scripts/update.sh again after this update succeeds." \
+        >> "$GENESIS_DEPLOY_SUMMARY" || true
+fi
+if command -v codex &>/dev/null; then
+    CODEX_CONFIG_DIR="$HOME/.codex"
+    CODEX_CONFIG="$CODEX_CONFIG_DIR/config.toml"
+    if [[ ! -e "$CODEX_CONFIG" && ! -L "$CODEX_CONFIG" ]]; then
+        mkdir -p "$CODEX_CONFIG_DIR"
+        (set -C; cat > "$CODEX_CONFIG" <<'CODEXCFG'
 model = "gpt-5.4"
 model_reasoning_effort = "medium"
 CODEXCFG
-            echo "  Created default Codex config at $CODEX_CONFIG"
-        fi
-        echo "  NOTE: Run 'codex auth login' to enable cross-vendor adversarial verification"
+        ) && echo "  Created default Codex config at $CODEX_CONFIG"
     fi
+    echo "  NOTE: Run 'codex login' to enable cross-vendor adversarial verification"
 fi
 echo
 

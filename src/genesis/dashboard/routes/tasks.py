@@ -202,8 +202,9 @@ def task_resume(task_id: str):
 
 
 @blueprint.route("/api/genesis/tasks/<task_id>/cancel", methods=["POST"])
-def task_cancel(task_id: str):
-    """Cancel a running task."""
+@_async_route
+async def task_cancel(task_id: str):
+    """Cancel a running task, or a BLOCKED one (which has no run to signal)."""
     from genesis.runtime import GenesisRuntime
 
     rt = GenesisRuntime.instance()
@@ -213,4 +214,6 @@ def task_cancel(task_id: str):
     success = rt.task_executor.cancel_task(task_id)
     if success:
         return jsonify({"status": "cancel_requested", "task_id": task_id})
+    if await rt.task_executor.cancel_blocked(task_id):
+        return jsonify({"status": "cancelled", "task_id": task_id})
     return jsonify({"error": "Task not found or not active"}), 404

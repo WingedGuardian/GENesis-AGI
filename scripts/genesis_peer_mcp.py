@@ -108,6 +108,10 @@ def _summary(task: dict) -> dict:
     if reply:
         out["reply"] = reply
         out["reply_is_summary"] = bool(meta.get("replyIsSummary"))
+    if meta.get("replyIsPartial"):
+        # Cut off at its deadline: the answer so far. Set apart from the head, so
+        # a reply that /result supplies later carries it too.
+        out["reply_is_partial"] = True
     for key in ("pendingOwnerActions", "replyError", "error"):
         if meta.get(key):
             out[key] = meta[key]

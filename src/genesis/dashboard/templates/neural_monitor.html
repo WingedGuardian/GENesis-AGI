@@ -548,6 +548,7 @@ const SITE_META = {
     'repo_pulse': { name: 'Repo Pulse', category: 'processing' },
     'ambient_ledger_extractor': { name: 'Ledger Extract', category: 'processing' },
     'correction_classify': { name: 'Corrections', category: 'classification' },
+    'inbox_second_opinion': { name: 'Inbox 2nd Opinion', category: 'classification' },
     'desk_primary': { name: 'Desk', category: 'core' },
     'desk_fast': { name: 'Desk Fast', category: 'core' },
     'voice_conversation': { name: 'Voice', category: 'core' },
@@ -2143,9 +2144,9 @@ const SUBSYSTEM_GROUPS = {
     },
     evaluation: {
         name: 'Evaluation', domId: 'sub-evaluation',
-        desc: 'Judging and gating \u2014 the eval judge, the upstream-contribution gate, and the /resume done-marker judges and auditor',
+        desc: 'Judging and gating \u2014 the eval judge, the upstream-contribution gate, the /resume done-marker judges and auditor, and the inbox second opinion',
         sites: ['judge', 'contribution_gate', 'resume_done_judge_a', 'resume_done_judge_b',
-                'resume_done_auditor'],
+                'resume_done_auditor', 'inbox_second_opinion'],
     },
 };
 

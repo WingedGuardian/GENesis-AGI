@@ -1661,6 +1661,8 @@ async def handle_callback_query(
       approve; resolves the triggering request first (for correct message
       edit) then calls ``approve_all_pending`` to clear every remaining
       pending ``autonomous_cli_fallback`` row.
+    - ``tunblock:{choice}:{request_id}`` — a blocked autonomy task's card
+      (Retry / Resume / Cancel); handled in ``_task_unblock_tap.py``.
     """
     query = update.callback_query
     if not query:
@@ -1687,6 +1689,13 @@ async def handle_callback_query(
         from genesis.channels.telegram._guardian_relay import handle_guardian_tap
 
         await handle_guardian_tap(ctx, update, query)
+        return
+
+    # A blocked autonomy task's card (autonomy/task_unblock.py).
+    if (query.data or "").startswith("tunblock:"):
+        from genesis.channels.telegram._task_unblock_tap import handle_task_unblock_tap
+
+        await handle_task_unblock_tap(ctx, query, user)
         return
 
     # Dismiss spinner — purely cosmetic.  Stale callbacks (>30s old, common
