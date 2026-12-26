@@ -249,6 +249,21 @@ providers:
     params:
       thinkingConfig:
         thinkingBudget: 0
+  gemini-helium:
+    type: google
+    # The inbox second opinion's first hop (#2802; the owner asked for "helium
+    # latest"), so the unversioned alias. MEASURED 2026-12-22 on a free-tier
+    # key: this alias and gemini-4-helium both answer with modelVersion
+    # "gemini-helium"; thinking is on by default and returned JSON in 2.5 s.
+    # NO params, deliberately: this is a judgement call site, so the model keeps
+    # its default thinking. tests/test_routing/test_gemini_thinking.py names it
+    # as the one google provider that sends no thinkingBudget. Same key, so the
+    # same per-model free daily quota rule as gemini-free (see that block).
+    model: gemini-helium
+    profile: gemini-4-helium
+    free: true
+    rpm_limit: 15
+    open_duration_s: 120
   openrouter-free:
     # Curated free-pool hop (2026-08-07): repointed off qwen/qwen-2.5-72b-instruct
     # — that BARE slug is PAID on OpenRouter (~$0.36/$0.40 per MTok, verified live)
@@ -877,6 +892,20 @@ call_sites:
     dispatch: api
     description: Classify the owner's typed turns as corrections and draft scoped
       learned rules (validated in code before storing)
+  # The inbox second opinion (#2802): a second model's recommendation on each
+  # evaluation that passes its URL checks, written into the response file only.
+  # API only and never paid (owner, 2026-12-21: Helium first, then the free
+  # Gemini default). Note: if gemini-free moves to Helium too, both hops share
+  # one model's free quota, and the second hop then covers only a timeout.
+  inbox_second_opinion:
+    chain:
+    - gemini-helium
+    - gemini-free
+    default_paid: false
+    never_pays: true
+    dispatch: api
+    description: Second, independent recommendation on each inbox evaluation, from
+      the item's source pages and the evaluation's facts
   44_task_premortem:
     chain:
     - deepseek-flash

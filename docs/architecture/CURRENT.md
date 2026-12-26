@@ -2062,7 +2062,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: f62608045437 2026-11-09
+verified: d141c68133cb 2026-12-22
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2070,6 +2070,8 @@ await has an advisory `inbox.evaluate` span linking observed child attempts by
 batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
 other intake evidence retains its dated basis.
+The 2026-12-22 refresh covers only the inbox second opinion below (#2802),
+read against the code; other intake evidence keeps its dated basis.
 
 - **knowledge/**: orchestrator + manifest + tree index. Content-hash gate
   (`has_unchanged_source`) makes re-ingest of changed sources re-distill;
@@ -2125,6 +2127,17 @@ other intake evidence retains its dated basis.
   ADAPT output requests an explicit `why_not_adopt` explanation; the parser
   preserves its optional string and warns on missing usable rationale without
   changing existing recommendation routing or build ownership.
+  **Second opinion** (`inbox/second_opinion.py`, #2802): an evaluation that
+  passes its URL checks gets a second model's recommendation (the
+  `inbox_second_opinion` call site, API only, never paid), rendered as a
+  `### Second opinion` section the writer alone receives. The model reads the
+  source pages, the owner's note and the evaluation's facts, never its
+  recommendation, Summary or Gap column; the prompt passes the shared egress
+  scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
+  its prose rules are in `security/prose_scrub.py`).
+  Every failure is a labelled absence and
+  the item completes. Lever: `second_opinion_enabled`. See
+  `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;
   `approval_key_stable=True` (ONE

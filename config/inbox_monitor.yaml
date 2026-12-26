@@ -33,6 +33,12 @@ inbox_monitor:
   # Turning it on makes watch_path match the vault: local files the vault lacks
   # move to the Genesis trash on the first run.
   sync_remote: ""
+  # second_opinion_enabled: after an evaluation passes its URL checks, a second
+  # model (the inbox_second_opinion routing call site) reads the item's pages
+  # and the evaluation's facts and gives its own recommendation, written as a
+  # "### Second opinion" section at the end of the response file. Nothing else
+  # reads that section. false = the response file is the evaluation alone.
+  second_opinion_enabled: true
   # max_retries: 3        # Max retry attempts before permanently excluding a failed item
   # recursive: false      # Set true to scan subdirectories recursively
   # timezone uses system setting from ~/.genesis/config/genesis.yaml

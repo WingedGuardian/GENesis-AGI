@@ -16,6 +16,7 @@ from genesis.cc.exceptions import (
     CCReplayUnsafeError,
 )
 from genesis.cc.transient_retry import run_with_overload_retry
+from genesis.inbox import second_opinion
 from genesis.inbox.scanner import extract_urls as _extract_urls
 from genesis.inbox.url_coverage import (
     _coverage_url_label,
@@ -353,6 +354,31 @@ async def run_one_batch(
     else:
         output_text = output.text
 
+    # Both URL checks are pure, and are decided here, before the write, so the
+    # second opinion runs only on an attempt that will complete (#2802): a
+    # failed or retried attempt never spends it. Their branches below are
+    # unchanged.
+    url_failed = _has_url_failures(output_text, item.content)
+    uncovered = _uncovered_urls(output_text, item.content)
+    completes = not url_failed and (
+        not uncovered or monitor._config.url_coverage_mode != "enforce"
+    )
+
+    # Only the writer receives the second opinion's section. Every reader
+    # after the write (both checks, follow-ups, the build lane, the baseline,
+    # triage, memory extraction) keeps reading output_text alone, so the second
+    # model's wording can never trigger a retry, hide an uncovered URL or
+    # create a follow-up.
+    evaluation_text = output_text
+    # No writer means no file to carry the section: spend nothing.
+    if completes and monitor._writer and monitor._config.second_opinion_enabled:
+        opinion = await second_opinion.run(
+            router=monitor._router,
+            output_text=output_text,
+            item_content=item.content,
+        )
+        evaluation_text = second_opinion.compose(output_text, opinion)
+
     # Response file: one per batch -> numbered Genesis-N sibling
     # (item_count=1 selects the sibling-naming path in the writer).
     response_path = None
@@ -361,7 +387,7 @@ async def run_one_batch(
             response_path = await monitor._writer.write_response(
                 batch_id=batch_id,
                 source_files=[item.file_path],
-                evaluation_text=output_text,
+                evaluation_text=evaluation_text,
                 item_count=1,
             )
         except Exception as exc:
@@ -370,7 +396,7 @@ async def run_one_batch(
             logger.error(err)
 
     # URL-fetch give-up -> mark failed (retry); do NOT baseline these lines.
-    if _has_url_failures(output_text, item.content):
+    if url_failed:
         logger.warning(
             "URL failures in batch %s — marking failed to retry (response kept)",
             batch_id[:8],
@@ -390,7 +416,6 @@ async def run_one_batch(
     # batch — re-queue through the same partial-failure retry path
     # (max_retries-capped), so silent omission is a retry, never a
     # permanent invisible loss.
-    uncovered = _uncovered_urls(output_text, item.content)
     if uncovered:
         # Stable opaque ids keep presigned query values and URL userinfo out
         # of the journal and inbox_items.error_message while leaving each
