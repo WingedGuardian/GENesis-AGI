@@ -191,6 +191,8 @@ def test_omit_and_custom_prefix_and_slice(shim):
         calls
     )
     assert "--unit=genesis-tmux-server-" in calls[1]
+    # The tmux server is not a session: it keeps no task cap of its own.
+    assert all("-p TasksMax=infinity" in c and "TasksMax=15%" not in c for c in calls), calls
 
 
 def test_unsafe_label_is_replaced_not_passed(shim):
@@ -265,11 +267,11 @@ def test_swap_cap_override_is_validated(shim, value, expected):
     assert all(f"-p MemorySwapMax={expected} " in c for c in _calls(shim.log)), _calls(shim.log)
 
 
-def test_no_task_cap_and_no_argv_in_the_description(shim):
+def test_slot_task_cap_and_no_argv_in_the_description(shim):
     r = shim("4", "--", "bash", "-c", "echo secret-prompt-text")
     assert r.returncode == 0, r.stderr
     probe, launch = _calls(shim.log)
-    assert "-p TasksMax=infinity" in probe and "-p TasksMax=infinity" in launch
+    assert "-p TasksMax=15%" in probe and "-p TasksMax=15%" in launch
     assert "--description=Genesis genesis-slot 4" in launch
     assert "secret-prompt-text" not in launch.split(" -- ", 1)[0], "argv leaked into the unit description"
 

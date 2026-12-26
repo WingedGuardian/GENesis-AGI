@@ -659,7 +659,7 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
 
         # Remove systemd unit files
         SYSTEMD_DIR="$HOME/.config/systemd/user"
-        for f in "$SYSTEMD_DIR"/genesis-*.service "$SYSTEMD_DIR"/genesis-*.timer "$SYSTEMD_DIR/genesis-workload.slice" "$SYSTEMD_DIR/qdrant.service"; do
+        for f in "$SYSTEMD_DIR"/genesis-*.service "$SYSTEMD_DIR"/genesis-*.timer "$SYSTEMD_DIR/genesis-workload.slice" "$SYSTEMD_DIR/genesis.slice" "$SYSTEMD_DIR/qdrant.service"; do
             { [ -e "$f" ] || [ -L "$f" ]; } && safe_remove "$f" "systemd/$(basename "$f")"
         done
         # The user-manager oomd drop-ins (lib/memory_resilience.sh) sit on
@@ -670,6 +670,55 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
             { [ -e "$f" ] || [ -L "$f" ]; } && safe_remove "$f" "systemd/$d/genesis-oomd.conf"
         done
         systemctl --user daemon-reload 2>/dev/null || true
+        # BEGIN task-budget-dropins
+        # The task-budget drop-ins (lib/memory_resilience.sh pid_budget_apply) are
+        # root-owned and apply to every user: left behind, each login session
+        # stays capped at 12% after Genesis is gone. Only these two names, and
+        # only when the file is Genesis's by the installer's own rule: it carries
+        # the managed-file stamp (lib/managed_units.py), or it is unstamped and
+        # holds exactly a body the installer writes or once shipped (the
+        # constants in lib/memory_resilience.sh, which pid_budget_apply stamps
+        # in place when it finds them; a test keeps the two lists in step).
+        # pid_budget_apply keeps a drop-in an operator edited, so
+        # uninstall does too: that file is their task limit for every user, not
+        # ours to delete. A symlink (a masked drop-in) or an unreadable file is
+        # kept the same way.
+        _tm_mu="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/managed_units.py"
+        _tm_ours() {
+            local f="$1" body state
+            [ -f "$f" ] && [ ! -L "$f" ] || return 1
+            state="$({ sudo -n cat -- "$f" 2>/dev/null || cat -- "$f" 2>/dev/null; } | python3 -I -S "$_tm_mu" verify 2>/dev/null)" || state=""
+            [ "$state" = stamped ] && return 0
+            body="$(sudo -n cat -- "$f" 2>/dev/null || cat -- "$f" 2>/dev/null)" || return 1
+            case "$body" in
+                $'[Slice]\nTasksMax=80%'|$'[Slice]\nTasksMax=60%'|$'[Scope]\nTasksMax=12%') return 0 ;;
+            esac
+            return 1
+        }
+        _tm_left=""
+        _tm_kept=""
+        _tm_removed=""
+        for f in "${MEMRES_ETC_ROOT:-/etc}/systemd/system/session-.scope.d/90-genesis-tasksmax.conf" \
+                 "${MEMRES_ETC_ROOT:-/etc}/systemd/system/user-.slice.d/90-genesis-tasksmax.conf"; do
+            { [ -e "$f" ] || [ -L "$f" ]; } || continue
+            if ! _tm_ours "$f"; then
+                _tm_kept="$_tm_kept $f"
+                continue
+            fi
+            if sudo -n rm -f -- "$f" 2>/dev/null || rm -f -- "$f" 2>/dev/null; then
+                _tm_removed=1
+                ok "Removed $f"
+                REMOVED+=("$f")
+            else
+                _tm_left="$_tm_left $f"
+            fi
+        done
+        [ -z "$_tm_kept" ] || warn "Kept, not written by Genesis (edited by hand, a symlink, or unreadable):$_tm_kept. It still limits tasks for every user; remove it yourself if you do not want that (then: sudo systemctl daemon-reload)"
+        [ -z "$_tm_left" ] || warn "Task-budget drop-ins need root to remove:$_tm_left (then: sudo systemctl daemon-reload)"
+        if [ -n "$_tm_removed" ]; then
+            sudo -n systemctl daemon-reload 2>/dev/null || systemctl daemon-reload 2>/dev/null || true
+        fi
+        # END task-budget-dropins
 
         # Remove cron entries (graceful — crontab may be empty or not installed)
         if command -v crontab &>/dev/null && crontab -l 2>/dev/null | grep -qE 'backup\.sh|inbox_sync\.sh'; then

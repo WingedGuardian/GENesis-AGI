@@ -388,11 +388,25 @@ memory_resilience_apply() {
 # On a single-user Genesis appliance running many concurrent Claude Code sessions
 # (each spawns MCP subprocess trees), 33% of the box's PID budget is exhausted
 # well before memory/CPU/disk, producing `Cannot fork` while every other axis
-# reads green. We raise it to 60% — a PERCENTAGE, so it self-calibrates to each
-# box's own budget — while deliberately RESERVING ~40% for system.slice so a
+# reads green. We raise it to 80% — a PERCENTAGE, so it self-calibrates to each
+# box's own budget — while deliberately RESERVING ~20% for system.slice so a
 # runaway in the user slice can never starve sshd/systemd/init (the container
-# stays recoverable). A fraction, never an absolute count.
-_MEMRES_TASKSMAX_CONF=$'[Slice]\nTasksMax=60%'
+# stays recoverable). A fraction, never an absolute count. MEASURED on a live
+# install: system.slice peaked at 287 of 4000 tasks (7%), so 20% is about 2.8
+# times its peak, while the user slice hit its old 60% cap. Inside the user
+# slice, scripts/systemd/genesis.slice.template caps the interactive Claude Code
+# sessions (slots) and indexing at 45%; the server, its services, the background
+# sessions it launches, login shells and tmux panes share the remaining 35%
+# (1400 of 4000). MEASURED: that group held at most 1319 tasks at once.
+_MEMRES_TASKSMAX_CONF=$'[Slice]\nTasksMax=80%'
+# The 60% drop-in shipped unstamped before managed files were stamped: upgrade it.
+_MEMRES_TASKSMAX_CONF_V1=$'[Slice]\nTasksMax=60%'
+# Each login session scope (session-N.scope: under the user slice, outside the
+# user manager) gets its own cap. An agent started by hand from a login shell
+# (MEASURED: a Codex session held 229 tasks) would otherwise eat the share the
+# session cap leaves for the server. 12% (480 of 4000) is above the measured
+# login-scope peak of 306.
+_MEMRES_SESSION_TASKSMAX_CONF=$'[Scope]\nTasksMax=12%'
 
 # pid_budget_apply — raise the per-user-slice TasksMax above systemd's stock 33%.
 # Same provision-or-surface contract as memory_resilience_apply: applies the
@@ -420,7 +434,10 @@ pid_budget_apply() {
     _MEMRES_FAILED=""
     # High-numbered so it wins over systemd's 10-defaults.conf (33%); the
     # user-.slice TEMPLATE dir applies to every per-user slice regardless of UID.
-    _memres_install_dropin "$MEMRES_ETC_ROOT/systemd/system/user-.slice.d/90-genesis-tasksmax.conf" "$_MEMRES_TASKSMAX_CONF"
+    _memres_install_dropin "$MEMRES_ETC_ROOT/systemd/system/user-.slice.d/90-genesis-tasksmax.conf" "$_MEMRES_TASKSMAX_CONF" "$_MEMRES_TASKSMAX_CONF_V1"
+    # session-.scope.d applies to every session-N.scope (systemd.unit(5): a unit
+    # name is truncated after each dash to find shared drop-in directories).
+    _memres_install_dropin "$MEMRES_ETC_ROOT/systemd/system/session-.scope.d/90-genesis-tasksmax.conf" "$_MEMRES_SESSION_TASKSMAX_CONF"
 
     if [[ -n "$_MEMRES_CHANGED$_MEMRES_RELOAD" ]]; then
         # daemon-reload re-reads unit config; TasksMax applies to an already-
@@ -434,9 +451,9 @@ pid_budget_apply() {
     elif [[ -n "$_MEMRES_KEPT" ]]; then
         echo "  TasksMax drop-in edited by hand was kept — see above."
     elif [[ -n "$_MEMRES_CHANGED" ]]; then
-        echo "  PID ceiling raised: user-.slice TasksMax=60% (was systemd's 33% default)."
+        echo "  PID ceiling set: user-.slice TasksMax=80%, each login session-.scope TasksMax=12%."
     else
-        echo "  PID ceiling already provisioned (user-.slice TasksMax=60%)."
+        echo "  PID ceiling already provisioned (user-.slice TasksMax=80%, session-.scope TasksMax=12%)."
     fi
     return 0
 }

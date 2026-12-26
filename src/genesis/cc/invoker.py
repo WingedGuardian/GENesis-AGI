@@ -264,7 +264,11 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
 # IOWeight takes effect only where the user manager has the io controller; it
 # is kept for hosts that delegate io, and the infrastructure posture check
 # (infra_profile/cgroup_io.py) names it on hosts where it is inert.
-_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%")
+# TasksMax: one runaway session cannot take the whole user budget. Background
+# sessions still run beside the server in app.slice; moving them under the
+# sessions' shared cap (genesis.slice) waits until a launch waits for room
+# instead of failing, so a full cap cannot fail an unattended job.
+_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%", "TasksMax=15%")
 _SCOPE_DESCRIPTION = "Genesis CC session"
 
 
