@@ -18,8 +18,8 @@ from antigravity_json import settings_object  # noqa: E402
 # Executable identities from the Linux x64 terminal qualification, independent
 # of installation location or filename. Requalify the process shape on upgrade.
 _QUALIFIED = {
-    "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",  # 1.6.1
-    "d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab",  # 1.6.2
+    "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",  # 1.6.1  # pragma: allowlist secret
+    "d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab",  # 1.6.2  # pragma: allowlist secret
 }
 
 

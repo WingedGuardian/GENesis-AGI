@@ -8,6 +8,7 @@ the working directory can affect which tools and instructions a session gets.
 | --- | --- | --- | --- |
 | Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
+| [Managed versions](harness-version-pins.md) | [Claude Code pin](../../scripts/lib/cc_version.sh) | Verified Linux x64 executable pair with startup checks disabled | Optional verified Linux x64 release with automatic updates disabled |
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Restricted stdio support available for qualification. Project activation and write approvals remain pending. |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
@@ -17,13 +18,19 @@ for approval behavior and the restricted unattended tool set. Neither external
 client has Claude Code's full transcript processing, compaction and end-of-session
 hooks, cross-session visibility, PR updates or code graph reminders.
 
+Existing commands on PATH can take precedence over managed versions. Run
+`python3 -I -S scripts/lib/harness_align.py --status` to check both. The
+opt-in Antigravity probes are being added with MCP and lifecycle support.
+Record manual results and any untested cases separately until the suite
+covers the full [version-change procedure](harness-version-pins.md#bumping-a-pin).
+
 ## MCP tool classification
 
 The [shared classification](../../config/mcp_tool_classification.toml) lists
-the existing Codex preapprovals by Genesis server and tool. Update the file
-and Codex's explicit approval entries together when changing that policy. The
-[owner launcher tests](../../tests/test_scripts/test_codex_owner_mcp.py) check
-both directions and preserve the prompt default on all four Genesis servers.
+the existing Codex preapprovals by Genesis server and tool. Update the file,
+the explicit Codex approvals and the [reviewed test expectations](../../tests/test_scripts/test_codex_owner_mcp.py)
+together when changing that policy. The tests compare the sets in both
+directions and preserve the prompt default on all four Genesis servers.
 
 The file also records which tools Antigravity will load eagerly when its MCP
 wiring lands. Eager loading controls when tool schemas are available. Writes

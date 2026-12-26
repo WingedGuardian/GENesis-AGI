@@ -315,6 +315,10 @@ class RecoveryEngine:
         # killed before this ever did (a drop's also passes on after_action).
         latch = st.down_alert_sent
         st.down_alert_sent = False
+        # The approved question is consumed from here on (check.py set it
+        # `executing` before this call): a tick killed during the action wakes
+        # in RECOVERED with no question, so the action is never run twice.
+        st.open_gate = None
         saved = self._sm.persist()
         st.down_alert_sent = latch
         if not saved:

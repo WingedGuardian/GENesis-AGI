@@ -26,7 +26,9 @@ fallback for when the server is unreachable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,7 +38,8 @@ from typing import Any
 from genesis.learning.procedural.lesson_shape import LIVE_LESSON_SQL
 from genesis.memory import graph_expansion
 from genesis.memory.intent import classify_intent, classify_stance
-from genesis.memory.query_embedding import prepare_recall_query
+from genesis.memory.query_embedding import _MAX_QUERY_CHARS, prepare_recall_query
+from genesis.memory.retrieval import RecallDeadlines
 from genesis.util.loop_diag import default_executor_pending
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,12 @@ _RECALL_SUBSTAGE_KEYS: tuple[str, ...] = (
     "graph_pairs_ms",
     "graph_ms",
     "graph_emit_ms",
+    # P9: wall time of the two candidate lanes when they run side by side.
+    "lanes_wait_ms",
+    # P4: the lane's embed, split into cache read, provider call and cache write.
+    "embed_cache_get_ms",
+    "embed_remote_ms",
+    "embed_cache_put_ms",
 )
 # Counters, not times: where the vector searches and the graph metric write were
 # when the request ended. Written by ``retrieval._gather_vector_candidates`` /
@@ -164,6 +173,15 @@ _DEFAULT_BUDGETS: dict[str, int] = {
 # User-set value (2026-07-21): 1.0s.
 _RERANK_TIMEOUT_S = 1.0
 
+# P9 reserves inside the route's budget (``proactive.partial_results`` on).
+# Lanes: the steps after the candidate lanes that cannot be skipped (expiry
+# filter, scoring, graph boost, assembly) measured p98 ~1.2 s on 661 completed
+# hook recalls (2026-12-16..24); rerank is bounded separately. Reply: what must
+# be left after the skippable steps to build the reply and hand it back to the
+# Flask thread; the unskippable steps after rerank measured p99 50 ms.
+_LANES_RESERVE_S = 1.2
+_REPLY_RESERVE_S = 0.3
+
 # Emit one INFO journal line with the stage breakdown when a call exceeds this
 # — slow calls become diagnosable from the journal without live probing.
 _SLOW_RECALL_LOG_MS = 2000.0
@@ -201,6 +219,73 @@ def _trace_enabled() -> bool:
     return True
 
 
+# P9 stats flags -> trace reason, in the order they are reported.
+_BUDGET_FLAG_REASONS: tuple[tuple[str, str], ...] = (
+    ("fts_lane_missing", "fts_timed_out"),
+    ("graph_timed_out", "graph_timed_out"),
+    ("enrich_timed_out", "enrich_timed_out"),
+    ("procedure_timed_out", "procedure_timed_out"),
+)
+_REASON_CODE_RE = re.compile(r"[a-z_]{1,40}")
+
+
+def _reason_code(code: object) -> str:
+    """A withheld-query reason as a trace token: the module's own codes pass,
+    anything else reads ``other`` (the trace never carries free text)."""
+    text = str(code)
+    return text if _REASON_CODE_RE.fullmatch(text) else "other"
+
+
+def _partial_notice(reasons: list[str]) -> str | None:
+    """The one line a session sees when a budgeted recall may be missing
+    memories (P9, AM-20/21): a search lane or the linked memories were skipped,
+    or the prompt was kept from semantic search. None otherwise. A skipped
+    rerank changes order only, and skipped hints or a skipped procedure line
+    remove no memory, so those are recorded in ``degraded_reasons`` and not
+    announced. Every withheld reason other than length reads "privacy check",
+    so the line never tells a stored-credential match apart from a busy or
+    timed-out check."""
+    parts: list[str] = []
+    withheld = next((r.split(":", 1)[1] for r in reasons if r.startswith("withheld:")), None)
+    if "embed_timed_out" in reasons or "vector_timed_out" in reasons:
+        parts.append("semantic search (ran out of time)")
+    elif withheld == "query_too_long":
+        parts.append(f"semantic search (prompt over {_MAX_QUERY_CHARS:,} characters)")
+    elif withheld:
+        parts.append("semantic search (privacy check)")
+    if "fts_timed_out" in reasons:
+        parts.append("keyword search (ran out of time)")
+    if "graph_timed_out" in reasons:
+        parts.append("linked memories (ran out of time)")
+    if not parts:
+        return None
+    return (
+        f"[Recall partial — skipped: {', '.join(parts)}; "
+        "use memory_recall if prior context matters]"
+    )
+
+
+def _bounded(final: float | None) -> Any:
+    """``asyncio.timeout_at`` at the budget's final instant (monotonic), or a
+    no-op when there is no budget."""
+    if final is None:
+        return contextlib.nullcontext()
+    loop = asyncio.get_running_loop()
+    return asyncio.timeout_at(loop.time() + (final - time.monotonic()))
+
+
+def _cut(bound: Any) -> bool:
+    """Whether a :func:`_bounded` window ran out (False for the no-op)."""
+    return isinstance(bound, asyncio.Timeout) and bound.expired()
+
+
+def _fold_lane_embed(timings: dict[str, Any]) -> None:
+    """In budget mode the embed runs inside recall's lane, so its time arrives
+    as ``reembed``; fold it into ``embed`` so the stage keeps its meaning."""
+    if "reembed" in timings:
+        timings["embed"] = round(timings.get("embed", 0.0) + timings.pop("reembed"), 1)
+
+
 def _degraded_reasons(
     engine_stats: dict[str, Any],
     vector: Any,
@@ -209,10 +294,37 @@ def _degraded_reasons(
 ) -> list[str]:
     """Why this recall ran below its full pipeline (empty = not degraded)."""
     reasons: list[str] = []
-    # Prefer recall's own verdict (it embeds independently); fall back to ours.
-    emb = (trace or {}).get("embedding_available")
-    if emb is False or (emb is None and vector is None):
-        reasons.append("no_embedding")  # FTS-only retrieval
+    if engine_stats.get("budget_mode"):
+        # P9: the lanes report what happened. There is no pre-embed in this
+        # mode, so a missing vector is not proof the embed failed.
+        if engine_stats.get("embed_done"):
+            if engine_stats.get("embed_deadline_hit"):
+                reasons.append("embed_timed_out")  # the embed's own deadline cut it
+            elif not engine_stats.get("embedding_available"):
+                reasons.append("no_embedding")  # FTS-only retrieval
+            elif engine_stats.get("vector_lane_missing"):
+                reasons.append("vector_timed_out")
+        elif engine_stats.get("vector_lane_missing") or str(
+            (trace or {}).get("outcome", "")
+        ).startswith("cancelled"):
+            reasons.append("embed_timed_out")
+        if engine_stats.get("withheld_reason"):
+            reasons.append(f"withheld:{_reason_code(engine_stats['withheld_reason'])}")
+        for flag, reason in _BUDGET_FLAG_REASONS:
+            if not engine_stats.get(flag):
+                continue
+            # A cut graph lookup only lost something when its neighbours are
+            # shown: in shadow mode none are, so it is not a degradation.
+            if flag == "graph_timed_out":
+                graph_mode = engine_stats.get("graph_mode") or graph_expansion.expansion_mode()
+                if graph_mode != "live":
+                    continue
+            reasons.append(reason)
+    else:
+        # Prefer recall's own verdict (it embeds independently); fall back to ours.
+        emb = (trace or {}).get("embedding_available")
+        if emb is False or (emb is None and vector is None):
+            reasons.append("no_embedding")  # FTS-only retrieval
     if engine_stats.get("rerank_timed_out"):
         reasons.append("rerank_timed_out")
     if engine_stats.get("rerank_skipped_breaker_open"):
@@ -221,6 +333,8 @@ def _degraded_reasons(
         reasons.append("rerank_ratelimited")
     if engine_stats.get("rerank_skipped_query_withheld"):
         reasons.append("rerank_query_withheld")
+    if engine_stats.get("rerank_no_time"):
+        reasons.append("rerank_no_time")
     rerank_specific = any(
         engine_stats.get(k)
         for k in (
@@ -228,6 +342,7 @@ def _degraded_reasons(
             "rerank_skipped_breaker_open",
             "rerank_skipped_ratelimited",
             "rerank_skipped_query_withheld",
+            "rerank_no_time",
         )
     )
     # Reranking runs on query TEXT + candidate content, not the vector, so a
@@ -269,6 +384,21 @@ def _proactive_config() -> dict[str, Any]:
 def proactive_enabled() -> bool:
     """Master on/off for the endpoint's engine — read live. Default on."""
     return bool(_proactive_config().get("enabled", True))
+
+
+def partial_results_enabled() -> bool:
+    """``proactive.partial_results`` (P9) — read live. Default OFF.
+
+    On: the endpoint passes its time budget, recall's lanes run side by side,
+    and a recall that runs short returns what it has with a notice line. Only an
+    explicit on/true/yes turns it on; anything else (a typo included) is off.
+    """
+    val = _proactive_config().get("partial_results", False)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in {"on", "true", "yes"}
+    return False
 
 
 def _profile_config(profile: str) -> dict[str, Any]:
@@ -890,8 +1020,19 @@ async def proactive_context(
     profile: str = DEFAULT_PROFILE,
     file_keywords: list[str] | None = None,
     suppress_ids: frozenset[str] | list[str] | None = None,
+    budget_s: float | None = None,
+    started_at: float | None = None,
 ) -> dict:
     """Build the proactive injection context for one prompt.
+
+    ``budget_s`` / ``started_at`` (P9, the route passes them only with
+    ``proactive.partial_results`` on): the route's limit and the monotonic
+    instant its clock started. With them recall runs its lanes side by side
+    against :class:`RecallDeadlines`, the steps after recall are cut at the
+    final deadline, and a recall that skipped a search lane or the linked
+    memories leads ``lines`` with a ``[Recall partial — skipped: …]`` notice
+    (see ``_partial_notice`` for what is trace-only). Without them, today's
+    behaviour (including the pre-embed below).
 
     Returns a JSON-serializable dict (see routes/proactive.py for the wire
     contract): ``lines`` (print-ready, server-owned), ``results`` (structured,
@@ -905,6 +1046,19 @@ async def proactive_context(
     # Read once here and again when the request ends (either way), so a slow or
     # cancelled recall says how stalled the box was while it ran.
     pressure0, cpu0 = _pressure_totals(), time.process_time()
+    deadlines: RecallDeadlines | None = None
+    if budget_s is not None:
+        # Count from the route's own clock when its stamp is plausible; a stamp
+        # from the future or older than the whole budget is ignored.
+        start = (
+            started_at
+            if started_at is not None and 0.0 <= t0 - started_at < budget_s
+            else t0
+        )
+        deadlines = RecallDeadlines(
+            lanes=start + budget_s - _LANES_RESERVE_S,
+            final=start + budget_s - _REPLY_RESERVE_S,
+        )
     if profile not in _PROFILES:
         profile = DEFAULT_PROFILE
     prof = _PROFILES[profile]
@@ -983,6 +1137,8 @@ async def proactive_context(
     phase_started_at = time.monotonic()
     vector: list[float] | None = None
     engine_stats: dict[str, Any] = {}
+    if deadlines is not None:
+        engine_stats["budget_mode"] = True
     rerank_live = False
     # Per-recall retrieval trace (recall_trace.py): a caller-owned sink the
     # engine drops references into; built + written OFF-path at the end.
@@ -1006,7 +1162,10 @@ async def proactive_context(
         recall_query = None  # recall decides for itself if this step fails
         try:
             recall_query = await prepare_recall_query(prompt, db)
-            vector, _available = await retriever._embed_query(recall_query)
+            if deadlines is None:
+                # With a budget the embed runs inside recall's outbound lane
+                # instead, beside the keyword lane (one embedding per request).
+                vector, _available = await retriever._embed_query(recall_query)
         except Exception:
             logger.debug("proactive embed failed — degrading", exc_info=True)
         timings["embed"] = round((time.monotonic() - t_embed) * 1000, 1)
@@ -1045,8 +1204,12 @@ async def proactive_context(
             defer_side_effects=True,
             trace=trace,
             prepared=recall_query,
+            **({"deadlines": deadlines} if deadlines is not None else {}),
         )
         timings["recall"] = round((time.monotonic() - t_recall) * 1000, 1)
+        if deadlines is not None:
+            # The lane's vector, for the procedure cosine and the ambient fold.
+            vector = engine_stats.pop("query_vector", None)
 
         phase = "enrich"
         t_enrich = time.monotonic()
@@ -1064,20 +1227,30 @@ async def proactive_context(
         # pre-pool best-effort contract). retriever is genesis.mcp.memory._retriever
         # (see CC memory two_retriever_wiring) — the same instance the pool was
         # wired into in PR-4.
+        # Under a budget the whole step is cut at the final deadline: the
+        # helpers write into the dicts only after their reads return, so a cut
+        # leaves rows with or without hints, never half-written ones.
+        bound = _bounded(deadlines.final if deadlines is not None else None)
         try:
-            await retriever._ro_read(_enrich, dicts)
-            await retriever._ro_read(_breadcrumbs, dicts)
-        except Exception:
-            logger.debug("post-recall enrichment/breadcrumbs failed", exc_info=True)
-        # Labels in their own try: a failure keeps the bare hint ids above.
-        qdrant = getattr(retriever, "_qdrant", None)
-        if qdrant is not None:
-            try:
-                # SQLite on the pool; the vector read after the slot is released.
-                plan = await retriever._ro_read(_breadcrumb_label_plan, dicts)
-                await _attach_breadcrumb_labels(db, dicts, qdrant, plan)
-            except Exception:
-                logger.debug("breadcrumb labels failed", exc_info=True)
+            async with bound:
+                try:
+                    await retriever._ro_read(_enrich, dicts)
+                    await retriever._ro_read(_breadcrumbs, dicts)
+                except Exception:
+                    logger.debug("post-recall enrichment/breadcrumbs failed", exc_info=True)
+                # Labels in their own try: a failure keeps the bare hint ids above.
+                qdrant = getattr(retriever, "_qdrant", None)
+                if qdrant is not None:
+                    try:
+                        # SQLite on the pool; the vector read after the slot is released.
+                        plan = await retriever._ro_read(_breadcrumb_label_plan, dicts)
+                        await _attach_breadcrumb_labels(db, dicts, qdrant, plan)
+                    except Exception:
+                        logger.debug("breadcrumb labels failed", exc_info=True)
+        except TimeoutError:
+            if not _cut(bound):
+                raise
+            engine_stats["enrich_timed_out"] = True
         timings["enrich"] = round((time.monotonic() - t_enrich) * 1000, 1)
 
         lines = prof.renderer(dicts)
@@ -1087,7 +1260,15 @@ async def proactive_context(
         phase_started_at = t_proc
         procedure = None
         if vector:
-            procedure = await _surface_procedure(db, vector)
+            bound = _bounded(deadlines.final if deadlines is not None else None)
+            try:
+                async with bound:
+                    procedure = await _surface_procedure(db, vector)
+            except TimeoutError:
+                if not _cut(bound):
+                    raise
+                engine_stats["procedure_timed_out"] = True
+                procedure = None
             if procedure:
                 lines.append(_render_procedure_line(procedure))
                 # HONEST funnel signal: bump surfaced_count (NOT invocation_count
@@ -1145,6 +1326,10 @@ async def proactive_context(
         # low loop-lag means `to_thread` (Qdrant/git) saturation, NOT loop starvation —
         # the alternative the lag sampler can't see. All best-effort, log-only.
         _fold_engine_substages(timings, engine_stats)
+        if deadlines is not None:
+            _fold_lane_embed(timings)
+            if vector is None:  # cancelled before recall returned it
+                vector = engine_stats.get("query_vector")
         timings["phase_wall_ms"] = round((time.monotonic() - phase_started_at) * 1000, 1)
         timings["cancelled_after_ms"] = round((time.monotonic() - t0) * 1000, 1)
         timings.update(_pressure_deltas(pressure0, cpu0))
@@ -1181,7 +1366,17 @@ async def proactive_context(
     # populated them. Same fold the cancellation path uses (PR-2c) so both the
     # success and 503 logs carry an identical sub-stage vocabulary.
     _fold_engine_substages(timings, engine_stats)
+    if deadlines is not None:
+        _fold_lane_embed(timings)
     timings.update(_pressure_deltas(pressure0, cpu0))
+    reasons = _degraded_reasons(engine_stats, vector, rerank_live, trace)
+    if deadlines is not None:
+        notice = _partial_notice(reasons)
+        if notice is not None:
+            lines.insert(0, notice)
+            # The notice, not the reasons: a withheld reason code can say the
+            # prompt matched a stored credential, which the journal need not.
+            logger.info("proactive recall partial: %s", notice)
     if total_ms > _SLOW_RECALL_LOG_MS:
         # One INFO line per slow call so a latency regression is diagnosable
         # from the journal alone (the 503 path discards timings_ms entirely —
@@ -1202,7 +1397,7 @@ async def proactive_context(
         trace["timings_ms"] = dict(timings)
         trace["delivered"] = [d.get("memory_id") for d in dicts if d.get("memory_id")]
         trace["hints"] = _shown_hints(dicts)
-        trace["degraded_reasons"] = _degraded_reasons(engine_stats, vector, rerank_live, trace)
+        trace["degraded_reasons"] = reasons
         _schedule_trace_write(db, trace, session_id)
     return {
         "status": "ok",

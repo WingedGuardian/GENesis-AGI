@@ -873,3 +873,180 @@ async def test_drain_logs_a_relay_alert_with_no_owner_channel_at_all(
     # Never the agent channel, which would fail its envelope decode every drain.
     assert pipeline.submit.call_args[0][0].channel == sent
     assert any("no configured owner channel" in r.getMessage() for r in caplog.records)
+
+
+# ── _critical_observations_job: a delivered page keeps its paged mark ───────
+
+
+def _paging_scheduler(config, db, status=OutreachStatus.DELIVERED):
+    scheduler = _make_scheduler(config, db)
+    scheduler._pipeline.submit_raw = AsyncMock(
+        return_value=OutreachResult(
+            outreach_id="o", status=status, channel="telegram", message_content=""
+        )
+    )
+    scheduler._record_job_result = AsyncMock()
+    return scheduler
+
+
+async def _critical_obs(db, obs_id="obs-1"):
+    from genesis.db.crud import observations as obs_crud
+
+    await obs_crud.create(
+        db,
+        id=obs_id,
+        source="test_guard",
+        type="infrastructure_alert",
+        content=f"something is on ({obs_id})",
+        priority="critical",
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+async def _surfaced(db, obs_id="obs-1"):
+    cur = await db.execute(
+        "SELECT surfaced_at, surfaced_count FROM observations WHERE id = ?", (obs_id,)
+    )
+    row = await cur.fetchone()
+    return row[0], row[1]
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_critical_page_is_marked_and_not_sent_again(config, db):
+    scheduler = _paging_scheduler(config, db)
+    await _critical_obs(db)
+
+    await scheduler._critical_observations_job()
+    at, count = await _surfaced(db)
+    assert at is not None and count == 1
+
+    await scheduler._critical_observations_job()
+    assert scheduler._pipeline.submit_raw.await_count == 1
+    assert scheduler._critical_obs_delivered == set(), "a marked page was still remembered"
+
+
+@pytest.mark.asyncio
+async def test_a_lost_paged_mark_is_written_again_and_the_page_is_never_repeated(config, db):
+    """The mark can return normally and not persist (a foreign rollback on the
+    shared connection). The next run marks the row again, and the page is not
+    sent twice even after the 30-minute window has expired."""
+    from genesis.db.crud import observations as obs_crud
+
+    scheduler = _paging_scheduler(config, db)
+    await _critical_obs(db)
+
+    real_mark = obs_crud.mark_surfaced
+    with patch.object(obs_crud, "mark_surfaced", AsyncMock(return_value=1)) as lost:
+        await scheduler._critical_observations_job()
+        assert lost.await_count == 1
+        assert await _surfaced(db) == (None, 0), "the fixture did not lose the mark"
+
+        # The window expires and the mark is still being lost: no second page.
+        scheduler._critical_obs_sent.clear()
+        await scheduler._critical_observations_job()
+        assert lost.await_count == 2, "the lost mark was not attempted again"
+    assert scheduler._pipeline.submit_raw.await_count == 1
+
+    assert obs_crud.mark_surfaced is real_mark
+    await scheduler._critical_observations_job()
+    at, count = await _surfaced(db)
+    assert at is not None and count == 1
+    assert scheduler._pipeline.submit_raw.await_count == 1
+
+    await scheduler._critical_observations_job()
+    assert scheduler._critical_obs_delivered == set()
+    assert scheduler._pipeline.submit_raw.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_row_listed_before_the_repair_forgot_it_is_not_sent_again(config, db):
+    """The listing is read before the repair. When the repair then reads the
+    mark as committed and forgets the id, the row from this run's listing is
+    still one this process delivered, and is not sent again."""
+    from genesis.db.crud import observations as obs_crud
+
+    scheduler = _paging_scheduler(config, db)
+    await _critical_obs(db)
+    with patch.object(obs_crud, "mark_surfaced", AsyncMock(return_value=1)):
+        await scheduler._critical_observations_job()
+    assert await _surfaced(db) == (None, 0), "the fixture did not leave the row listed"
+
+    scheduler._critical_obs_sent.clear()
+    with patch.object(obs_crud, "unsurfaced_among", AsyncMock(return_value=[])) as read:
+        await scheduler._critical_observations_job()
+    assert read.await_count == 1
+    assert scheduler._critical_obs_delivered == set(), "the repair did not forget the id"
+    assert scheduler._pipeline.submit_raw.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_forgotten_id_does_not_page_from_the_cached_listing(config, db):
+    """The listing can be older than a committed mark. Once the repair has read
+    the mark and forgotten the id, the cached copy of that listing must not
+    page it when the query of the next run fails."""
+    from genesis.db.crud import observations as obs_crud
+
+    scheduler = _paging_scheduler(config, db)
+    await _critical_obs(db)
+    with patch.object(obs_crud, "mark_surfaced", AsyncMock(return_value=1)):
+        await scheduler._critical_observations_job()
+    scheduler._critical_obs_sent.clear()
+    with patch.object(obs_crud, "unsurfaced_among", AsyncMock(return_value=[])):
+        await scheduler._critical_observations_job()
+    assert scheduler._critical_obs_delivered == set(), "the repair did not forget the id"
+
+    with patch.object(obs_crud, "get_unsurfaced", AsyncMock(side_effect=RuntimeError("locked"))) as failed:
+        await scheduler._critical_observations_job()
+    assert failed.await_count == 1
+    assert scheduler._pipeline.submit_raw.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_undelivered_critical_page_is_not_marked_by_the_repair(config, db):
+    """Only a DELIVERED page is remembered: a rejected one must stay unmarked,
+    so it can still page once its window expires."""
+    scheduler = _paging_scheduler(config, db, status=OutreachStatus.REJECTED)
+    await _critical_obs(db)
+
+    await scheduler._critical_observations_job()
+    assert scheduler._critical_obs_delivered == set()
+    scheduler._critical_obs_sent.clear()
+    await scheduler._critical_observations_job()
+    assert await _surfaced(db) == (None, 0)
+    assert scheduler._pipeline.submit_raw.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_lost_mark_is_repaired_on_a_row_dismissed_since(config, db):
+    """Dismissed before the repair ran: the row is still marked. Its writer's
+    ``resume_period`` then reads it as paged and does not reopen it, so the
+    owner's dismiss does not turn into a second page."""
+    from genesis.db.crud import observations as obs_crud
+
+    scheduler = _paging_scheduler(config, db)
+    await _critical_obs(db)
+    with patch.object(obs_crud, "mark_surfaced", AsyncMock(return_value=1)):
+        await scheduler._critical_observations_job()
+    assert await _surfaced(db) == (None, 0), "the fixture did not lose the mark"
+
+    await db.execute(
+        "UPDATE observations SET resolved = 1, resolved_at = ?, resolution_notes = 'dismissed' "
+        "WHERE id = 'obs-1'",
+        ("2026-01-01T00:10:00+00:00",),
+    )
+    await db.commit()
+
+    await scheduler._critical_observations_job()
+    at, count = await _surfaced(db)
+    assert at is not None and count == 1, "a dismissed row lost its paged mark for good"
+
+    cur = await db.execute("SELECT content_hash FROM observations WHERE id = 'obs-1'")
+    content_hash = (await cur.fetchone())[0]
+    assert await obs_crud.resume_period(
+        db, source="test_guard", type="infrastructure_alert", content_hash=content_hash
+    )
+    cur = await db.execute("SELECT resolved FROM observations WHERE id = 'obs-1'")
+    assert (await cur.fetchone())[0] == 1, "a row that paged was reopened to page again"
+    scheduler._critical_obs_sent.clear()
+    await scheduler._critical_observations_job()
+    assert scheduler._pipeline.submit_raw.await_count == 1

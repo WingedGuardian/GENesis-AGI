@@ -95,6 +95,10 @@ GH_CALLERS = {
     "_newest_pr_ci_run": "run list --commit",
     "_main_ci_runs": "run list --branch",
     "_run_failed_jobs": "run view --json jobs",
+    "_main_settled_runs": "run list --branch (the main-settled row; n/a in CI)",
+    "_run_attempt": "api actions/runs/<id>/attempts/<n> (the main-settled row; n/a in CI)",
+    "_main_unsettled": "api compare/<run head>...<default> (the main-settled row; n/a in CI)",
+    "_pr_ci_runs_at": "run list --commit (Main-fix, the main-settled row; n/a in CI)",
     "_pr_base_sha": "api graphql, stored document base_ref",
     "_codex_signal_evidence": "api graphql, stored document codex_signal",
     "_base_change_ready_at": "api graphql, stored document base_changes",
@@ -113,6 +117,9 @@ GH_CALLERS = {
     "_pr_contribution": "api compare/<a>...<b>",
     "_sha_is_ancestor": "api compare/<a>...<b>",
     "_compare_rows": "api compare/<finding head>...<head> (a floor fix is still there)",
+    "_replaced_head_commits": (
+        "api compare/<base>...<replaced head> (a force-pushed fork PR's leaks exemption)"
+    ),
     "_blob_oids": "api graphql, object(expression) blob oids (a capped or renamed floor fix)",
     "_base_commits_to_path": "api commits?sha=&path=&since=",
     "_path_in_base_history": "api commits -X GET path= sha=",
@@ -216,12 +223,15 @@ def _owner_pr_facts() -> dict:
             "repository": {
                 "pullRequest": {
                     "headRefOid": HEAD,
+                    "baseRefName": "main",
                     "isCrossRepository": False,
                     "authorAssociation": "OWNER",
                     "author": {"__typename": "User", "login": OWNER_LOGIN},
                     "userContentEdits": {"totalCount": 0, "nodes": []},
                     "timelineItems": {"filteredCount": 0, "nodes": []},
-                    "forcePushes": {"filteredCount": 0},
+                    "forcePushes": {"filteredCount": 0, "nodes": []},
+                    "headMoves": {"filteredCount": 0},
+                    "reopens": {"filteredCount": 0},
                 }
             }
         }

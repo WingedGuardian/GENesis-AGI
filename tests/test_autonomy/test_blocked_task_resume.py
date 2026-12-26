@@ -743,3 +743,164 @@ async def test_control_generic_resolve_still_works_for_ordinary_types():
     ok = await gate.resolve_request("r-2", decision="approved", resolved_by="user")
     assert ok is True
     gate._approval_manager.resolve.assert_awaited_once()
+
+
+# ── A claim with nothing to claim leaves the shared connection alone ─────────
+#
+# The server's connection is shared between coroutines and locks per statement,
+# so a ROLLBACK from one discards what another has written and not yet
+# committed (#4511). The dispatcher claims for every blocked task every cycle.
+
+
+async def _shared_db():
+    """The runtime's connection type, with one row of another coroutine's
+    work pending (written, not committed)."""
+    from genesis.db.connection import SerializedConnection
+
+    db = SerializedConnection(await _db())
+    await db.execute("CREATE TABLE other_work (x INTEGER)")
+    await db.commit()
+    return db
+
+
+async def _pending_write(db) -> None:
+    await db.execute("INSERT INTO other_work VALUES (1)")
+    assert db.in_transaction, "the fixture left no pending write"
+
+
+async def _other_work_rows(db) -> int:
+    cur = await db.execute("SELECT count(*) FROM other_work")
+    return (await cur.fetchone())[0]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_claim_discards_no_pending_write():
+    db = await _shared_db()
+    try:
+        await _pending_write(db)
+        claimed = await ar_crud.claim_approved_for_task(
+            db, task_id="t-quiet", action_type=TASK_UNBLOCK_ACTION_TYPE
+        )
+        assert claimed is None
+        await db.commit()  # the other coroutine's own commit
+        assert await _other_work_rows(db) == 1, "the claim discarded another writer's row"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_over_a_rejection_discards_no_pending_write():
+    db = await _shared_db()
+    try:
+        mgr = ApprovalManager(db=db)
+        rid = await mgr.request_approval(
+            action_type=TASK_UNBLOCK_ACTION_TYPE,
+            action_class="reversible",
+            description="Unblock task t-no",
+            context=json.dumps({"task_id": "t-no"}),
+        )
+        assert await mgr.resolve(rid, status="rejected", resolved_by="telegram:button:1")
+
+        await _pending_write(db)
+        claimed = await ar_crud.claim_approved_for_task(
+            db, task_id="t-no", action_type=TASK_UNBLOCK_ACTION_TYPE
+        )
+        assert claimed is None
+        await db.commit()
+        assert await _other_work_rows(db) == 1, "the claim discarded another writer's row"
+        assert (await _row(db, rid))["consumed_at"] is None, "a rejection was consumed"
+    finally:
+        await db.close()
+
+
+class _Rows:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def fetchall(self):
+        return self._rows
+
+    async def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _AnswerChangesAfterTheRead:
+    """The claim's first statement is its read. After it, the approval is
+    consumed by someone else and another coroutine leaves a write pending."""
+
+    def __init__(self, db, rid):
+        self._db, self._rid, self._calls = db, rid, 0
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    async def execute(self, sql, params=()):
+        cursor = await self._db.execute(sql, params)
+        self._calls += 1
+        if self._calls != 1:
+            return cursor
+        rows = await cursor.fetchall()
+        await self._db.execute(
+            "UPDATE approval_requests SET consumed_at = 'elsewhere' WHERE id = ?", (self._rid,)
+        )
+        await self._db.commit()
+        await _pending_write(self._db)
+        return _Rows(rows)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_loses_the_race_discards_no_pending_write():
+    db = await _shared_db()
+    try:
+        await _blocked_task(db, "t-race2")
+        rid = await _approved_resume_request(db, "t-race2", compact=False)
+
+        claimed = await ar_crud.claim_approved_for_task(
+            _AnswerChangesAfterTheRead(db, rid),
+            task_id="t-race2",
+            action_type=TASK_UNBLOCK_ACTION_TYPE,
+        )
+        assert claimed is None, "an approval consumed elsewhere was claimed again"
+        await db.commit()
+        assert await _other_work_rows(db) == 1, "the lost claim discarded another writer's row"
+    finally:
+        await db.close()
+
+
+class _RecordsStatements:
+    def __init__(self, db):
+        self._db, self.statements = db, []
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    async def execute(self, sql, params=()):
+        self.statements.append(sql.split()[0].upper())
+        return await self._db.execute(sql, params)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_with_nothing_to_claim_writes_nothing():
+    """No approval, or a newest answer that is a rejection: the claim reads and
+    stops. It takes no write lock and leaves no transaction to end."""
+    db = await _shared_db()
+    try:
+        mgr = ApprovalManager(db=db)
+        rid = await mgr.request_approval(
+            action_type=TASK_UNBLOCK_ACTION_TYPE,
+            action_class="reversible",
+            description="Unblock task t-no",
+            context=json.dumps({"task_id": "t-no"}),
+        )
+        assert await mgr.resolve(rid, status="rejected", resolved_by="telegram:button:1")
+
+        for task_id in ("t-quiet", "t-no"):
+            recorder = _RecordsStatements(db)
+            claimed = await ar_crud.claim_approved_for_task(
+                recorder, task_id=task_id, action_type=TASK_UNBLOCK_ACTION_TYPE
+            )
+            assert claimed is None
+            assert recorder.statements == ["SELECT"], f"{task_id}: {recorder.statements}"
+            assert not db.in_transaction
+    finally:
+        await db.close()
