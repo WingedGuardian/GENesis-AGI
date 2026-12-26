@@ -435,3 +435,18 @@ are not relabelled as adapter replays. Review the complete exception list rather
 than adding direct-suite passes to the replay count. Receipts contain local
 fixture paths and belong outside the repository. This is subprocess compatibility
 qualification, separate from the pinned native-client harness above.
+
+### Codex 0.180.0 qualification
+
+The candidate changes the default approval reviewer for eligible workspace
+sessions. Check the effective reviewer with explicit user policy, the owner
+profile and the dispatched profile. Preserve the previous release's evidence
+separately. Both contained workflows and their independent readbacks must
+pass on the candidate before promotion. A local version probe or successful
+validator startup cannot substitute for that evidence.
+
+Voice installations additionally need a matching full package and relay.
+Verify both native files against the pin, use the launcher's interpreter for
+bridge status, and test audio against an isolated server of the same build.
+Require an attended spoken exchange in the candidate terminal before adopting
+the new command. Keep the previous launcher if any check fails.
