@@ -104,6 +104,13 @@
       "type": "Hex High Entropy String",
       "sha1": "1ec91ec6824d6dbbb8323ad522b5103d26918aa1",
       "reason": "synthetic example value in a comment listing the query matcher's documented limits (#5527), not sensitive; the current source carries the inline pragma"
+    },
+    {
+      "commit": "625f0fbe67e3131226a8e82c333c68932653760c",
+      "path": "COMMIT_MESSAGE",
+      "type": "Hex High Entropy String",
+      "sha1": "df16d8974e785b2e9b391d48cb551bc4f0d49013",
+      "reason": "Public main Git commit ID in the generated merge message for PR 5983. Its SHA-1 matches the detector digest."
     }
   ]
 }

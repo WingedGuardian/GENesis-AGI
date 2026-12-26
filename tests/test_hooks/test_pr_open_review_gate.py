@@ -23,6 +23,10 @@ from tests.conftest import private_module
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "scripts" / "hooks" / "pr_open_review_gate.py"
 PUBLIC = "acme/widgets"
+# This install's own repositories besides the public one (genesis.yaml
+# companion_repos). A create on one stays out of scope; a create on a repository
+# proven not Genesis's is gated as the public repo's is (spec AM-3).
+OWN = "acme/widgets,acme/elsewhere,acme/other,me/fork,other/repo"
 CREATE = 'gh pr create --title "t" --body "b"'
 SIGIL = "# pr-review-waived"
 #: What a refusal names instead of the sigil (the gate's ``_OWNER_DECISIONS``).
@@ -37,13 +41,13 @@ def _git(cwd, *args):
     )
 
 
-
 @pytest.fixture(autouse=True)
 def _no_session_markers(monkeypatch):
     """The hook reads its own environment, which pytest inherits from the session
     running it: a Genesis session would otherwise change these verdicts."""
     for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
         monkeypatch.delenv(var, raising=False)
+
 
 @pytest.fixture
 def box(tmp_path):
@@ -118,10 +122,12 @@ def _run(
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": public,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
     env.pop("GH_REPO", None)
+    env.pop("GH_HOST", None)
     if dispatched:
         env["GENESIS_CC_SESSION"] = "1"
     env.update(extra_env or {})
@@ -342,6 +348,208 @@ class TestScope:
         assert _run(box, cmd).returncode == 0
 
 
+class TestOtherRepositories:
+    """AM-3: a create on a repository proven not Genesis's (a profile README, a
+    scratch repo) needs a review as the public repo's does; Genesis's own
+    repositories, a same-named fork and anything unprovable stay out of scope."""
+
+    STRANGER = "someone/profile"
+
+    def test_an_other_repo_named_by_repo_is_gated(self, box):
+        r = _run(box, f"{CREATE} --repo {self.STRANGER}")
+        assert r.returncode == 2 and "could not verify" not in r.stderr, r.stderr
+
+    def test_an_other_repo_is_allowed_after_a_review(self, box):
+        _agent(box)
+        assert _run(box, f"{CREATE} --repo {self.STRANGER}").returncode == 0
+
+    def test_an_other_checkout_is_gated(self, box):
+        _git(box.main, "remote", "set-url", "origin", f"https://github.com/{self.STRANGER}.git")
+        assert _run(box).returncode == 2
+
+    def test_an_other_repo_in_gh_repo_is_gated(self, box):
+        env = {"GH_REPO": self.STRANGER}
+        assert _run(box, cwd=box.tmp, extra_env=env).returncode == 2
+
+    def test_a_stored_default_on_an_other_repo_is_gated(self, box):
+        _git(box.main, "config", "remote.origin.gh-resolved", self.STRANGER)
+        assert _run(box).returncode == 2
+
+    def test_a_hostless_repo_on_an_enterprise_host_stays_out_of_scope(self, box):
+        env = {"GH_HOST": "ghe.example.com"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 0
+        env = {"GH_HOST": "ghe.example.com", "GH_REPO": self.STRANGER}
+        assert _run(box, cwd=box.tmp, extra_env=env).returncode == 0
+
+    def test_an_inline_gh_host_does_not_refuse_an_enterprise_checkout(self, box):
+        _git(box.main, "remote", "set-url", "origin", "https://ghe.example.com/corp/app.git")
+        assert _run(box, f"GH_HOST=ghe.example.com {CREATE}", cwd=box.main).returncode == 0
+        cmd = f"GH_HOST=ghe.example.com {CREATE} --repo https://ghe.example.com/corp/app"
+        assert _run(box, cmd, cwd=box.main).returncode == 0
+
+    def test_an_inline_gh_host_does_not_refuse_a_reviewed_public_create(self, box):
+        _agent(box)
+        assert _run(box, f"GH_HOST=github.com {CREATE}").returncode == 0
+        assert _run(box, f"GH_HOST=github.com {CREATE} --repo {PUBLIC}").returncode == 0
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "gh pr create --title t --body-file - <<'EOF'\nSet GH_HOST=ghe.example.com first.\nEOF",
+            'gh pr create --title "t" --body "GH_HOST=x is how to target GHE"',
+        ],
+    )
+    def test_gh_host_text_in_a_body_is_not_an_assignment(self, box, cmd):
+        _agent(box)
+        assert _run(box, cmd).returncode == 0
+
+    def test_a_hostless_repo_with_gh_host_github_is_still_gated(self, box):
+        env = {"GH_HOST": "github.com"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 2
+
+    def test_a_companion_repo_stays_out_of_scope(self, box):
+        assert _run(box, f"{CREATE} --repo acme/elsewhere", cwd=box.tmp).returncode == 0
+
+    def test_a_same_named_repo_under_another_owner_stays_out_of_scope(self, box):
+        # AM-4: the name match that makes a fork `public` for the classifier does
+        # not widen this gate, which names the public repo exactly.
+        assert _run(box, f"{CREATE} --repo someone/widgets", cwd=box.tmp).returncode == 0
+
+    def test_an_unprovable_repo_stays_out_of_scope(self, box):
+        # A malformed companion list makes every class `unknown`: today's scope.
+        env = {"_TEST_COMPANION_REPOS": "$X"}
+        cmd = f"{CREATE} --repo {self.STRANGER}"
+        assert _run(box, cmd, cwd=box.tmp, extra_env=env).returncode == 0
+
+    def test_a_cd_that_may_not_run_into_an_other_checkout_cannot_be_verified(self, box):
+        # If the conditional `cd` is skipped, gh runs in the public worktree, whose
+        # branch nobody reviewed: a review of the scratch checkout's branch must not
+        # let it through.
+        scratch = box.tmp / "scratch"
+        scratch.mkdir()
+        _git(scratch, "init", "-q", "-b", "feat/s")
+        _git(scratch, "remote", "add", "origin", f"https://github.com/{self.STRANGER}.git")
+        _git(scratch, "commit", "-q", "--allow-empty", "-m", "base")
+        _agent(box, branch="feat/s", cwd=scratch)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {scratch}; {CREATE}"
+        r = _run(box, cmd, cwd=box.wt)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_cd_that_may_not_run_out_of_an_other_checkout_cannot_be_verified(self, box):
+        # The mirror: started in an unreviewed scratch checkout, a skipped `cd` into
+        # the reviewed public worktree leaves gh opening a PR from the scratch branch.
+        scratch = box.tmp / "scratch"
+        scratch.mkdir()
+        _git(scratch, "init", "-q", "-b", "feat/s")
+        _git(scratch, "remote", "add", "origin", f"https://github.com/{self.STRANGER}.git")
+        _git(scratch, "commit", "-q", "--allow-empty", "-m", "base")
+        _agent(box)  # feat/x, the public worktree's branch
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=scratch)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_cd_that_may_not_run_between_public_worktrees_cannot_be_verified(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)  # feat/x only
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_an_opening_cd_then_a_skippable_one_cannot_be_verified(self, box):
+        # gh lands in the opening cd's unreviewed worktree if the second cd is skipped.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)  # feat/x only
+        cmd = f"cd {other}; test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_two_skippable_cds_cannot_be_verified(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"test -f {box.tmp}/a || cd {other}; test -f {box.tmp}/b && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_repeated_skippable_cd_cannot_be_verified(self, box):
+        # A repeated `cd` text is looked up at its first occurrence, which would put the
+        # directory before it outside any repo; with both conditional cds skipped gh
+        # runs in the unreviewed worktree.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        t = box.tmp
+        cmd = (
+            f"true; cd {t}; cd {box.wt}; cd {t}; cd {other}; "
+            f"test -f {t}/n && cd {t}; test -f {t}/m && cd {box.wt}; {CREATE}"
+        )
+        r = _run(box, cmd, cwd=t)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_a_relative_cd_after_a_skippable_one_cannot_be_verified(self, box):
+        _agent(box)
+        cmd = f"test -f {box.tmp}/n && cd {box.tmp}/worktrees; test -f {box.tmp}/m && cd gate-work; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_a_second_opening_cd_may_not_run(self, box):
+        # `cd /missing && cd <reviewed>; gh pr create`: the first cd fails, the second
+        # is skipped, and gh runs in the unreviewed worktree.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"cd {box.tmp}/missing && cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "could not verify" in r.stderr, r.stderr
+
+    def test_an_or_chained_opening_cd_may_not_run(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"cd {other} || cd {box.wt}; {CREATE}"
+        r = _run(box, cmd, cwd=box.tmp)
+        assert r.returncode == 2 and "may not have run" in r.stderr, r.stderr
+
+    def test_a_named_repo_does_not_pin_the_head_through_a_skippable_cd(self, box):
+        # #5971: --repo pins the target only; gh opens the branch it was left on.
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE} --repo {PUBLIC}"
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 2 and "--head" in r.stderr, r.stderr
+
+    def test_a_named_repo_and_head_pass_through_a_skippable_cd(self, box):
+        other = box.tmp / "worktrees" / "unreviewed"
+        _git(box.main, "worktree", "add", "-q", "-b", "feat/y", str(other))
+        _agent(box)
+        cmd = (
+            f"test -f {box.tmp}/nonexistent && cd {box.wt}; "
+            f"{CREATE} --repo {PUBLIC} --head feat/x"
+        )
+        r = _run(box, cmd, cwd=other)
+        assert r.returncode == 0, r.stderr
+
+    def test_a_cd_after_the_create_does_not_count(self, box):
+        _agent(box)
+        assert _run(box, f"{CREATE} --repo {PUBLIC} && cd {box.tmp}").returncode == 0
+        assert _run(box, f"{CREATE}; cd {box.tmp}; echo done").returncode == 0
+
+    def test_a_cd_that_may_not_run_from_outside_any_repo_still_passes(self, box):
+        _agent(box)
+        cmd = f"test -f {box.tmp}/nonexistent && cd {box.wt}; {CREATE}"
+        assert _run(box, cmd, cwd=box.tmp).returncode == 0
+
+    def test_a_dispatched_create_on_an_other_repo_cannot_be_waived(self, box):
+        cmd = f"{CREATE} --repo {self.STRANGER}  {SIGIL}"
+        r = _run(box, cmd, cwd=box.tmp, dispatched=True)
+        assert r.returncode == 2
+
+
 class TestUnreadableCommand:
     CMD = "gh pr \\\ncreate --title t --body b"
 
@@ -351,7 +559,7 @@ class TestUnreadableCommand:
     def test_the_push_guard_refuses_that_command(self, box):
         # The deferral above is only sound if this holds: otherwise the shape opens a PR
         # past both hooks.
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GENESIS_CC_SESSION", None)
         payload = {"tool_name": "Bash", "tool_input": {"command": self.CMD}, "cwd": str(box.wt)}
         done = subprocess.run(
@@ -547,7 +755,12 @@ class TestGitFailure:
         return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
 
     def _run_env(self, box, extra):
-        env = {**os.environ, **extra, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {
+            **os.environ,
+            **extra,
+            "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+            "_TEST_COMPANION_REPOS": OWN,
+        }
         env.pop("GENESIS_CC_SESSION", None)
         env.pop("GH_REPO", None)
         payload = {
@@ -990,7 +1203,7 @@ class TestSecurityReview:
         ],
     )
     def test_each_form_left_to_the_push_guard_is_refused_by_it(self, box, cmd):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GENESIS_CC_SESSION", None)
         payload = {
             "tool_name": "Bash",
@@ -1117,7 +1330,7 @@ class TestThirdReview:
         assert _could_not_verify(_run(box, f"{CREATE} -R {repo}"))
 
     def test_a_payload_with_no_directory_cannot_be_judged(self, box):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GH_REPO", None)
         payload = {
             "tool_name": "Bash",
@@ -1176,7 +1389,7 @@ class TestRefusalsSayWhatWorks:
         assert _run(box, cmd).returncode == 0
 
     def test_no_directory_with_a_named_repo_still_cannot_be_judged(self, box):
-        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC}
+        env = {**os.environ, "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC, "_TEST_COMPANION_REPOS": OWN}
         env.pop("GH_REPO", None)
         payload = {
             "tool_name": "Bash",
@@ -2224,6 +2437,7 @@ def test_a_read_past_the_budget_needs_the_departure_yes(box):
         env = {
             **os.environ,
             "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+            "_TEST_COMPANION_REPOS": OWN,
             "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
         }
         env.pop("GENESIS_CC_SESSION", None)
@@ -2267,6 +2481,7 @@ def test_a_read_that_blocks_past_the_budget_is_stopped(box):
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
@@ -2748,6 +2963,7 @@ def _driver(box, runner, cmd):
     env = {
         **os.environ,
         "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "_TEST_COMPANION_REPOS": OWN,
         "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
     }
     env.pop("GENESIS_CC_SESSION", None)
@@ -3142,3 +3358,58 @@ def test_an_out_of_range_stamp_reads_as_unfinished_not_an_error(tmp_path, monkey
     parent.write_text((filler + "\n") * 50)
     monkeypatch.setattr(gate, "_NOTICE_CHUNK", 200)
     assert gate._run_ended(run, {"stop_reason": None, "model": "m"}, str(parent)) is False
+
+
+class _BudgetSpentOnImport:
+    """A finder that raises the gate's budget error when the classifier is imported."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "repo_scope":
+            raise self.exc
+        return None
+
+
+def test_a_spent_budget_during_the_classifier_import_is_not_read_as_out(monkeypatch):
+    gate = _gate()
+    monkeypatch.delitem(sys.modules, "repo_scope", raising=False)
+    finder = _BudgetSpentOnImport(gate._BudgetSpent("the check ran past the hook's time budget"))
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    with pytest.raises(gate._BudgetSpent):
+        gate._other_scope(["someone/profile"])
+
+
+def test_an_unimportable_classifier_still_reads_as_out(monkeypatch):
+    gate = _gate()
+    monkeypatch.delitem(sys.modules, "repo_scope", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_BudgetSpentOnImport(ImportError("x")), *sys.meta_path])
+    assert gate._other_scope(["someone/profile"]) == "out"
+
+
+def test_no_classifier_read_starts_after_the_budget_is_spent(monkeypatch):
+    """The alarm fires once; a later config read would have no deadline at all."""
+    gate = _gate()
+    reads = []
+    fake = type(sys)("repo_scope")
+    fake.classify_slug = lambda slug: reads.append(slug) or "unknown"
+    monkeypatch.setitem(sys.modules, "repo_scope", fake)
+    monkeypatch.setattr(gate, "_deadline", time.monotonic() - 1)
+    with pytest.raises(gate._BudgetSpent):
+        gate._other_scope(["a/one", "b/two"])
+    assert reads == []
+
+
+def test_a_create_that_starts_past_the_budget_reads_nothing(monkeypatch):
+    """A later create in one command may start after the budget is spent."""
+    gate = _gate()
+    monkeypatch.setattr(gate, "_deadline", time.monotonic() - 1)
+
+    class Guard:
+        def _effective_cwd(self, *_a, **_k):
+            pytest.fail("a directory was read after the budget was spent")
+
+    seg = type("Seg", (), {"argv": ["gh", "pr", "create"], "raw": "gh pr create"})()
+    needs_yes, _head, why, *_rest = gate._judge(Guard(), [seg], seg, "gh pr create", {}, "o/r")
+    assert needs_yes and "time budget" in why

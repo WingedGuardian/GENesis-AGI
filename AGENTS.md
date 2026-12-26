@@ -16,6 +16,32 @@ register its transcript, create a charter for it, send its identifiers to
 session tools, or add lifecycle hooks; that is a later phase. See
 `.agents/skills/genesis-external-client/SKILL.md` when working through Codex.
 
+## Working on a pull request branch
+
+These rules apply to every PR branch, from a fork or from this repository, and
+to agents working on a contributor's behalf. The merge gate reads a PR's
+commit history, so a rewritten branch costs the PR its existing reviews and
+exemptions.
+
+- **Never rewrite a branch once it is pushed.** Do not rebase or amend it, do
+  not squash or reset its pushed commits, and do not force-push. (The squash a
+  maintainer applies at merge is separate, and so is work you have not pushed
+  yet.) Fix review findings with new commits on top.
+- **Do not delete or rename the branch while its pull request is open.**
+  GitHub closes a pull request whose head branch is renamed, and a replacement
+  pull request starts with none of the reviews.
+- **Update the branch by merging `main` into it, by branch name.** On a fork,
+  add this repository once as `upstream`
+  (`git remote add upstream <this repository's URL>`), then
+  `git fetch upstream && git merge upstream/main`. On a branch in this
+  repository, `git fetch origin && git merge origin/main`. Never merge a raw
+  commit id: the 40-character id lands in the merge commit's message, and on a
+  branch in this repository the history secret scan reads it as a possible
+  secret and keeps failing. If that has already happened, tell a maintainer,
+  who can allowlist that finding; do not rewrite the branch to remove it.
+- **Keep "Allow edits by maintainers" enabled** where GitHub offers it, so
+  maintainers can push a fix or a merge of `main` to the branch.
+
 ## Deploy and working-tree boundary
 
 The repository checkout you are working in is the tree the running server
@@ -24,14 +50,20 @@ deploys from. Do not mutate it in place.
 - **Never edit tracked files in the main checkout directly.** Make changes on a
   branch in a git worktree and open a PR; the checkout is advanced only by a
   deploy, never by hand.
-- **Deploy only through the scripts** — `scripts/update.sh` (full update) or
-  `scripts/deploy_code_only.sh` (locked code-only pull + restart). Do not run
+- **Deploy only through the scripts** — `scripts/update.sh` (full update),
+  `scripts/deploy_code_only.sh` (locked code-only pull + restart), or
+  `scripts/deploy_candidates` within the limits below. Do not run
   `git pull`, `git checkout <ref>`, `git reset`, or `pip install` against the
   checkout yourself: those bypass the deploy lock, the guardian pause, and the
   serving-commit record that the deploy path maintains.
-- **Never run `scripts/deploy_candidates`.** It is the operator tool for the
-  local `live` integration branch — running unmerged candidate branches on this
-  install before their PRs merge — not a development action.
+- **Run `scripts/deploy_candidates` only as the session router allows**
+  (`.claude/skills/genesis-development/SKILL.md`, "When a session is
+  finished"): a build, rebuilder or multi-purpose session may add its own
+  branch to the local `live` integration branch (`add`, then `rebuild`, then a
+  restart) when its next item needs that code running, and drops it afterwards.
+  A branch that changes a hook needs the owner's yes. A reviewer or validating
+  session may run `rebuild`, `status` and `list` to deploy while the install is
+  on `live`. Never build on `live` itself.
 
 ## Reading a merge record
 
@@ -73,8 +105,10 @@ not build it. When you build a rework:
   base completes it too, so never put it on a PR that merges into another PR.
 - **Follow the spec's split plan.** Each PR carries one concern and names the
   PRs it depends on. Open them in dependency order against main; a PR whose
-  dependency has not merged waits as a branch, or opens stacked with its base
-  named. Being a rework is not itself a reason to stay unsplit.
+  dependency has not merged waits as a branch, or opens against main too, built
+  on that dependency's branch and naming it in the body (never with its base
+  set to that branch: CI does not run there). Being a rework is not itself a
+  reason to stay unsplit.
 - **Size every PR in counted lines** (`python3 scripts/pr_shape.py --base origin/main`; the rule is in `.claude/docs/premise-check.md`, step 6).
   - Under 500 is the target.
   - From 500 to 1,000, add a `Shape:` line to the PR body saying why it cannot
@@ -82,7 +116,9 @@ not build it. When you build a rework:
   - Over 1,000 needs the owner's approval: ask in the acknowledgement or the
     PR body; the owner decides before merge.
 
-  Size a stacked PR against its parent branch, not main.
+  Size a PR built on another PR's branch against that branch, not main: that
+  is its own change. Until the earlier PR merges, a count against main includes
+  both.
 
   This is a guideline: from 500 to 1,000, a stated, legitimate reason is enough.
 - **Report against the spec** in each PR body:

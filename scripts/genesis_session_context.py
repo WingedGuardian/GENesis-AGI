@@ -2110,9 +2110,9 @@ _ORIGIN_CAP = 1_200
 # test_charter_part_overhead_fits_the_budget:
 #
 #   FLOOR   the tier-4 degrade (bare ids for a full ledger, the header carrying
-#           the longest post-compaction type line) is 7,192 chars at
+#           the longest post-compaction type line) is 7,211 chars at
 #           _LEDGER_FETCH_MAX rows (per test_charter_ceiling_stays_above_the_
-#           degrade_floor, 2026-12-13). Below that the chokepoint would cut ids —
+#           degrade_floor; MEASURED 2026-12-21, the multi-purpose line). Below that the chokepoint would cut ids —
 #           undoing the exact thing _shrink_charter_block exists to protect.
 #   CEILING the part's fixed overhead is 2,098 chars (session-config 660 worst
 #           case + onboarding pointer 607 + recovery header 200 + mis-wire
@@ -2430,6 +2430,23 @@ _SESSION_TYPE_SKILLS = {
     "closing": "closing-session",
     "validating": "validating-merges",
 }
+#: Other names the router gives a type (owner, 2026-12-21), plus `multipurpose`,
+#: a spelling of `multi-purpose` the router does not use but a session may write.
+_SESSION_TYPE_ALIASES = {
+    "rebuilder": "build",
+    "revival": "build",
+    "reviewer": "closing",
+    "multipurpose": "multi-purpose",
+}
+#: A skill a name loads on top of its type's: the router has a rebuilder load
+#: `revive-pr` as well as `build-session`.
+_SESSION_TYPE_EXTRA_SKILLS = {
+    "rebuilder": "revive-pr",
+    "revival": "revive-pr",
+}
+#: A multi-purpose session has no type skill of its own: it loads the one for the
+#: work in hand, which this hook cannot know.
+_MULTI_PURPOSE = "multi-purpose"
 
 
 def _session_type_line(mission: str, source: str) -> str:
@@ -2444,15 +2461,35 @@ def _session_type_line(mission: str, source: str) -> str:
 
     The type is the mission's first word with its colon (`Build:`), the form the
     router tells a session to write. A bare verb ("Build the seam") is a task,
-    not a type. With no type, a board builder slot reads as build (the key test
-    `scripts/hooks/builder_guard.py` uses). Otherwise the line says to record
-    one, conditionally: research and inbox sessions hold charters too.
+    not a type. The router's other names map to their type (`Rebuilder:` is
+    build, `Reviewer:` is closing; a rebuilder is also told to reload
+    `revive-pr`), and a multi-purpose session, which has no type skill of its
+    own, is told to reload the core and the skill for the work in hand.
+
+    With no type word the router knows, a board builder slot reads as build (the
+    key test `scripts/hooks/builder_guard.py` uses); a known type word outranks
+    the slot. Otherwise the line says to record a type, conditionally: research
+    and inbox sessions hold charters too.
     """
     if source not in ("compact", "resume"):
         return ""
     words = mission.split()
     head, colon, _ = words[0].partition(":") if words else ("", "", "")
-    type_word = head.lower() if colon else ""
+    name = head.lower() if colon else ""
+    type_word = _SESSION_TYPE_ALIASES.get(name, name)
+    extra = _SESSION_TYPE_EXTRA_SKILLS.get(name)
+    if type_word == _MULTI_PURPOSE:
+        if source == "compact":
+            return (
+                "_Session type: multi-purpose. Compaction cut long skills short: reload"
+                " `genesis-development` and the type skill for the work in hand with the"
+                " Skill tool before your next edit or decision._"
+            )
+        return (
+            "_Session type: multi-purpose. Unless `genesis-development` and the type"
+            " skill for the work in hand are whole in this window, load them with the"
+            " Skill tool before your next edit or decision._"
+        )
     if type_word not in _SESSION_TYPE_SKILLS and os.environ.get("GENESIS_BUILDER_KEY", "").strip():
         type_word = "build"
     skill = _SESSION_TYPE_SKILLS.get(type_word)
@@ -2462,16 +2499,19 @@ def _session_type_line(mission: str, source: str) -> str:
             " `genesis-development`, run its router, and start your mission with the"
             " type (e.g. `Build:`)._"
         )
+    skills = (
+        f"`genesis-development` and `{skill}`"
+        if extra is None
+        else f"`genesis-development`, `{skill}` and `{extra}`"
+    )
     if source == "compact":
         return (
             f"_Session type: {type_word}. Compaction cut long skills short: reload"
-            f" `genesis-development` and `{skill}` with the Skill tool before your"
-            " next edit or decision._"
+            f" {skills} with the Skill tool before your next edit or decision._"
         )
     return (
-        f"_Session type: {type_word}. Unless `genesis-development` and `{skill}` are"
-        " whole in this window, load them with the Skill tool before your next edit"
-        " or decision._"
+        f"_Session type: {type_word}. Unless {skills} are whole in this window, load"
+        " them with the Skill tool before your next edit or decision._"
     )
 
 
@@ -2512,8 +2552,8 @@ def _charter_emission_block(
     # was 7,419 against the 7,500 ceiling (margin 81); with a 200-char id it was
     # 7,747 — 247 OVER, which then eats the charter part's own margin and lets
     # the writer cut into the ledger ids that the tier ladder exists to protect.
-    # (Since #5635 the floor is 7,192 with a 36-char id and 7,248 at this 64-char
-    # cap, both with the longest type line; MEASURED 2026-12-13.) Reachability
+    # (The floor is 7,211 with a 36-char id and 7,267 at this 64-char cap, both
+    # with the longest type line, the multi-purpose one; MEASURED 2026-12-21.) Reachability
     # is low (CC sends a UUID), but "un-cuttable by construction" cannot rest on
     # an unvalidated input. The clamp is applied AFTER the lookups below, so a
     # long id still resolves to its real charter — this bounds what is RENDERED,

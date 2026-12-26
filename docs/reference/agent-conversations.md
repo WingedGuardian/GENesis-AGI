@@ -226,9 +226,13 @@ Those sessions run under "What a peer turn can reach" above.
 **Order and receipts.** A message is admitted, or kept as `limited`, before it
 is ACKed on the remote, so a crash or a refusal loses nothing: the admission
 receipt is deterministic per peer, epoch and message id, so a message admitted
-before a crash is adopted as it stands, never sent again. Only a real ACK (or a
-404, the message already gone there) counts; any other answer leaves the message
-listed and it is ACKed again next tick. Messages in one remote context are
+before a crash is adopted as it stands, never sent again. It is adopted only when
+the receipt holds this same message (its stored digest matches); a receipt
+holding a different message under that id ends the collected one as `failed`
+(detail `receipt_conflict`), text kept, with an alert. Only a real ACK (or the
+peer API's own not-found answer, the message already gone there) counts; any
+other answer, a bare 404 included, leaves the message listed and it is ACKed
+again next tick. Messages in one remote context are
 taken oldest first; a busy context waits for the next tick rather than letting a
 later message overtake it. While an older message in a context is kept (by the
 daily limit, or held after a restart), newer messages in that context stay on
@@ -236,7 +240,8 @@ the remote until it runs. An automatic release waits behind an older held messag
 in the same conversation; an explicit `peers collected release` runs at once.
 After a restore or re-registration of the peer, an unsent reply from the earlier
 relationship is held with an alert rather than sent: `release` sends it, `drop`
-discards it. The collector never sends a receipt through
+discards it; a message the earlier relationship kept as `limited` is closed with
+an alert. The collector never sends a receipt through
 `message:send` (#4855).
 
 **Loop brakes.** `peer_collect` in `config/outreach.yaml`:
@@ -257,6 +262,11 @@ acted, so it is never retried by itself: it is kept as `limited` (detail
 `interrupted`) with one alert, its conversation pauses behind it, and
 `peers collected release` runs it again (`drop` discards it). A turn the restart
 caught before it started (no child process ran) gets the ordinary retry. A
+turn cut off at its deadline after its child started is not retried either: its
+partial answer is the reply, and when that partial cannot be served the asker
+is told the request was cut off at its deadline and nothing could be returned,
+and the owner gets one alert (it says so when the partial was too large). One cut off at its
+deadline before its child started gets the ordinary retry. A
 canceled turn is not retried and gets no reply. Each state change and its owner
 alert are written together, so a held message always comes with its alert.
 
@@ -264,26 +274,36 @@ alert are written together, so a held message always comes with its alert.
 disclosure check the results route applies (credentials redacted; a reply that
 still cannot be disclosed is not sent, and the owner is alerted). It names the
 remote's `contextId` and `inReplyTo`, and no `profile`. When the remote no
-longer accepts a reply to that message (404 or a 409 other than "already
-received"), it is re-sent once as a fresh message that opens with "Reply to your
+longer accepts a reply to that message (its not-found answer, or a 409 other
+than "already received"), it is re-sent once as a fresh message that opens with "Reply to your
 message <id>:". A reply over 256 KiB is held whole, never cut, and the asker is
 told; the owner reads it with `peers collected show`. A 400/413 or an
 undeliverable fresh message is held with an alert. Network errors, 429, 5xx and
 a 2xx that carries no task (a proxy's page, say) retry each tick with the same
 message id, with one alert after 24 hours; a held reply the owner releases gets
-its own 24 hours.
+its own 24 hours. A 404 without the API's not-found body (a proxy, or a path the
+remote does not serve) retries the same way. A message or reply the owner drops
+while the tick is busy with earlier ones is not started or sent; a drop that
+lands after a turn's admission has begun stops its reply, not the turn.
 
 **HTTP.** 30 s per request in total; the first call a remote does not answer
 ends its turn for that tick, and three ticks in a row with a failed poll or ACK
-(no answer, a 5xx, or a body that is not the API's) mark the job failing; a
+(no answer, a 5xx, or a body that is not the API's; one tick counts once
+however many of its calls failed) mark the job failing; a
 401/403 alerts the owner. A remote disabled or peer mode switched off takes
 effect from the next remote's pass in the same tick. A finished row is kept for
 30 days; after that it is deleted once its ACK has landed (until then it stays,
 without its texts, so the remote's copy is never taken as new), and a
-conversation's first row stays, without texts, to keep its context mapping.
-No redirects are followed, a response body over 8 MiB is not read, a page is
+conversation's first row stays, without texts, to keep its context mapping while
+the conversation is active (a row unfinished, or finished within a year), and
+its latest finished row stays with it as the record of that activity (both count
+toward the per-context limit while kept). After a year with no activity both go
+once ACKed: the conversation's next message opens a new local context, and its
+per-context count starts again. The local history itself is never deleted.
+No redirects are followed, a response body over 8 MiB is not read, a compressed
+body is not read (requests ask for none), a page is
 taken to 20 messages, and the bearer is sent only to the configured origin. At 200
-unfinished messages from one remote, collection from it pauses (its messages wait
+unfinished messages from one remote in its current registration, collection from it pauses (its messages wait
 there) and the owner is alerted once a day. The
 bearer value is read from the environment and never stored, logged or alerted.
 With peer mode `disabled`, or a remote disabled, nothing is polled or posted
@@ -394,6 +414,21 @@ rechecks its existing breaker and ceiling before hooks or execution. Native
 profile/roster model selection still applies; interact currently pins Opus before
 normal roster handling, so a requested tier is not a guaranteed provider/model.
 
+A turn knows its deadline (#5933). At launch its system prompt names the deadline
+(receipt time plus `timeout_s`) and the wrap-up time: 25% of the time before the
+deadline and at least 10 minutes before it, or half the turn for a turn of 10
+minutes or less. The line is built after the provider readiness checks, as the
+last step before the launch; a time under two minutes away is given in seconds.
+A turn with
+tools also gets a research budget (at most 8 helpers at once, about 15 web calls
+each, foreground helpers, do not end the turn while one runs). A same-owner turn
+additionally runs with at most 8 helpers at once, no nested helpers, no Workflow
+tool and at most 120 WebSearch calls (per turn, in its injected settings), and a
+hook tells its main agent and each
+helper to stop gathering after the wrap-up time and again at 10 and 5 minutes
+left. A contained turn gets the deadline line only. None of this enters the
+request, so a retried message still matches its receipt.
+
 An enrolled same-owner voice integration with `owner_relay=allow` may set the
 send request's top-level `metadata.voiceProvenance` to `"owner_live_voice"`.
 Send one nonblank text part of at most 4,096 UTF-8 bytes, containing the live
@@ -497,8 +532,12 @@ messages are always summaries of native metadata, never labeled full results.
 
 Full result fetch checks the derived UUID artifact, file type, symlinks, UTF-8,
 a 2 MiB disclosure limit and the SHA-256 committed at finalization.
-Missing/partial/uncommitted/oversized or rewritten artifacts are explicitly
-unavailable; a truncated metadata head is never returned as full.
+Missing, uncommitted, oversized or rewritten artifacts are explicitly
+unavailable, and so is a partial one, with one exception: the partial answer a
+turn cut off at its deadline commits (metadata `deadline_partial`) is served
+under the same checks and marked `replyIsPartial` in the task metadata, which
+the client returns as `reply_is_partial`. A truncated metadata head is never
+returned as full.
 Whole result and summary disclosure use bounded credential/path scanning,
 including decoded and embedded JSON. Malformed plausible JSON and compound JSON
 mapping keys may be refused. This is the existing deterministic pattern policy,

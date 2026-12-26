@@ -3777,13 +3777,14 @@ class TestCiGateEndToEnd:
             lambda n, force=False, repo=None, uncounted_out=None, head=None: (False, ""),
         )
         # The Codex review-freshness gate (PR #1366) is a real network check —
-        # mock it pass-through (None verified_head also disengages the
-        # --match-head-commit binding) so this suite stays offline-hermetic.
+        # mock it pass-through so this suite stays offline-hermetic. Every pass
+        # names a head since #5028b-2; the binding to it has its own tests.
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (False, "", None),
+            lambda n, force=False, repo=None, **kw: (False, "", "h" * 40),
         )
+        monkeypatch.setattr(guard_module, "_require_match_head", lambda *a, **k: None)
         # Base-branch invariant (PR #1366) also makes real gh calls — mock it
         # pass-through so this suite stays offline-hermetic.
         monkeypatch.setattr(
@@ -3822,19 +3823,18 @@ class TestCiGateEndToEnd:
         [
             ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "gh pr merge 5 --squash --admin --match-head-commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             (
-                None,
+                "cccccccccccccccccccccccccccccccccccccccc",
                 "gh pr merge 5 --squash --admin --match-head-commit cccccccccccccccccccccccccccccccccccccccc  # stale-review-override",
                 "cccccccccccccccccccccccccccccccccccccccc",
             ),
-            (None, "gh pr merge 5 --squash --admin  # stale-review-override", None),
         ],
     )
     def test_the_floor_fix_check_gets_the_bound_head(
         self, guard_module, monkeypatch, verified, command, want
     ):
-        """#5000: the fix check runs against the head the merge is bound to: the
-        Codex-verified head, or the argv --match-head-commit, else None (then it reads
-        the current head of the PR itself)."""
+        """#5000: the fix check runs against the head the merge is bound to, which
+        since #5028b-2 is the verified head on every route, the stale-review
+        override included."""
         monkeypatch.setenv(
             "_TEST_GH_CI_ROLLUP",
             json.dumps([{"name": "test", "workflowName": "CI", "conclusion": "SUCCESS"}]),
@@ -3850,11 +3850,34 @@ class TestCiGateEndToEnd:
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (False, "", verified),
+            lambda n, force=False, repo=None, **kw: (False, "", verified),
         )
         monkeypatch.setattr(guard_module, "read_payload", lambda: self._payload(command))
         guard_module.main()
         assert seen == [want]
+
+    def test_a_freshness_pass_with_no_head_blocks_as_a_gate_defect(
+        self, guard_module, monkeypatch, capsys
+    ):
+        """#5028b-2: every passing route returns the head it judged, so the binder is
+        unconditional; a pass that names none blocks rather than merging unbound."""
+        monkeypatch.setenv(
+            "_TEST_GH_CI_ROLLUP",
+            json.dumps([{"name": "test", "workflowName": "CI", "conclusion": "SUCCESS"}]),
+        )
+        self._patch_merge_ok(guard_module, monkeypatch)
+        monkeypatch.setattr(
+            guard_module,
+            "_check_codex_reviewed_head",
+            lambda n, force=False, repo=None, **kw: (False, "", None),
+        )
+        monkeypatch.setattr(
+            guard_module,
+            "read_payload",
+            lambda: self._payload("gh pr merge 5 --squash --admin  # stale-review-override"),
+        )
+        assert guard_module.main() == 2
+        assert "a gate defect" in capsys.readouterr().err
 
     def test_red_ci_with_override_allowed(self, guard_module, monkeypatch):
         monkeypatch.setenv(
@@ -4037,11 +4060,13 @@ class TestMergeableAllowlist:
         monkeypatch.setattr(
             guard_module, "_check_base_is_default", lambda n, force=False, repo=None: (False, "")
         )
+        # Every freshness pass names a head (#5028b-2); the binding has its own tests.
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (False, "", None),
+            lambda n, force=False, repo=None, **kw: (False, "", "h" * 40),
         )
+        monkeypatch.setattr(guard_module, "_require_match_head", lambda *a, **k: None)
         monkeypatch.setattr(
             guard_module,
             "_check_scheduled_claude_reviewed_head",
@@ -4118,11 +4143,13 @@ class TestRepoDerivationGate:
         monkeypatch.setattr(
             guard_module, "_check_base_is_default", lambda n, force=False, repo=None: (False, "")
         )
+        # Every freshness pass names a head (#5028b-2); the binding has its own tests.
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (False, "", None),
+            lambda n, force=False, repo=None, **kw: (False, "", "h" * 40),
         )
+        monkeypatch.setattr(guard_module, "_require_match_head", lambda *a, **k: None)
         monkeypatch.setattr(
             guard_module,
             "_check_scheduled_claude_reviewed_head",
@@ -4334,7 +4361,10 @@ class TestGateOrdering:
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (calls.append("freshness"), (False, "", None))[1],
+            lambda n, force=False, repo=None, **kw: (
+                calls.append("freshness"),
+                (False, "", "h" * 40),
+            )[1],
         )
         monkeypatch.setattr(
             guard_module,
@@ -4360,7 +4390,7 @@ class TestGateOrdering:
         monkeypatch.setattr(
             guard_module,
             "read_payload",
-            lambda: self._payload("gh pr merge 5 --squash --admin"),
+            lambda: self._payload(f"gh pr merge 5 --squash --admin --match-head-commit {'h' * 40}"),
         )
         assert guard_module.main() == 0
         assert "freshness" in calls and "body" in calls and "inline" in calls
@@ -5124,11 +5154,13 @@ class TestReportRendersGateDetail:
             guard_module, "_check_base_is_default", lambda n, force=False, repo=None: (False, "")
         )
         monkeypatch.setattr(guard_module, "_check_pin_receipts", lambda n, repo=None: (False, ""))
+        # Every freshness pass names a head (#5028b-2); the binding has its own tests.
         monkeypatch.setattr(
             guard_module,
             "_check_codex_reviewed_head",
-            lambda n, force=False, repo=None: (False, "", None),
+            lambda n, force=False, repo=None, **kw: (False, "", "a" * 40),
         )
+        monkeypatch.setattr(guard_module, "_require_match_head", lambda *a, **k: None)
         monkeypatch.setattr(
             guard_module,
             "_check_scheduled_claude_reviewed_head",
@@ -5754,23 +5786,20 @@ class TestPerLaneThreshold:
         # …and the downstream consumers therefore re-read.
         assert guard_module._pr_changed_files("100") == ["src/new.py"]
 
-    def test_the_force_arm_DROPS_the_memo_rather_than_binding_it(
+    def test_the_force_arm_DROPS_the_memo_then_binds_it_to_the_head(
         self, guard_module, monkeypatch
     ):
-        """`# stale-review-override` returns before the binder, so it must DROP the
-        pin gate's cached file list instead of leaving it for the inline scan.
+        """`# stale-review-override` must DROP the pin gate's cached file list
+        instead of leaving it for the inline scan, and since #5028b-2 it then runs
+        the freshness check, which binds the memo to the head the merge is bound to.
 
-        The first version of this change left the memo intact and argued the risk
-        was covered because a later head's files are a SUPERSET, so the lane could
-        only tighten. A reviewer refuted that: a force-push, or a commit that
-        deletes or renames a path, yields a list that is not a superset — and this
-        arm takes no `--match-head-commit` bind, so nothing downstream catches the
-        mismatch either. A finding on a file only the new head touches would be
-        discarded as off-diff.
+        The first version of the drop left the memo intact and argued the risk was
+        covered because a later head's files are a SUPERSET, so the lane could only
+        tighten. A reviewer refuted that: a force-push, or a commit that deletes or
+        renames a path, yields a list that is not a superset. A finding on a file
+        only the new head touches would be discarded as off-diff.
 
-        Asserting the RE-READ, not just the absent bind: the earlier assertion
-        (`_PR_FILES_CACHE_HEAD is None`) passed both before and after the fix,
-        since the force arm never sets a head either way.
+        Asserting the RE-READ, not just the bind.
         """
         monkeypatch.delenv("_TEST_GH_PR_FILES", raising=False)
         guard_module._reset_pr_files_cache()
@@ -5782,12 +5811,15 @@ class TestPerLaneThreshold:
 
         monkeypatch.setattr(guard_module, "_pr_changed_files_uncached", _fake)
         monkeypatch.setattr(guard_module, "_hook_surface_override_check", lambda *a, **k: (False, ""))
+        monkeypatch.setattr(guard_module, "_pr_head_sha", lambda *a, **k: "b" * 40)
+        monkeypatch.setattr(guard_module, "_latest_codex_review", lambda *a, **k: ("b" * 40, None))
 
         # The pin-receipt gate's read, before the override arm runs.
         assert guard_module._pr_changed_files("100") == ["src/old.py"]
 
         blocked, _msg, head = guard_module._check_codex_reviewed_head("100", force=True)
-        assert (blocked, head) == (False, None), "the force arm still returns unbound"
+        assert (blocked, head) == (False, "b" * 40), "the force arm binds the head"
+        assert guard_module._PR_FILES_CACHE_HEAD == "b" * 40
 
         # The inline scan downstream must NOT see the pre-override list.
         assert guard_module._pr_changed_files("100") == ["src/new.py"], (

@@ -137,6 +137,9 @@ _KEY_MAP = {
     "TELEGRAM_FORUM_CHAT_ID": "TELEGRAM_CHAT_ID",  # Guardian uses CHAT_ID
     "TELEGRAM_CHAT_ID": "TELEGRAM_CHAT_ID",  # Also accept direct name
     "TELEGRAM_THREAD_ID": "TELEGRAM_THREAD_ID",
+    # The owner ids Genesis's bot accepts: the host Guardian counts a tap on its
+    # approval questions only from them (check._allowed_users).
+    "TELEGRAM_ALLOWED_USERS": "TELEGRAM_ALLOWED_USERS",
 }
 
 
@@ -187,15 +190,44 @@ def load_telegram_credentials(
     """
     creds_path = Path(state_dir).expanduser() / "shared" / _CREDS_SUBDIR / _CREDS_FILENAME
 
-    if not creds_path.exists():
-        logger.debug("Telegram credentials not found at %s", creds_path)
-        return {}
+    return _read_shared_dotenv(creds_path)
 
+
+#: The host reads at most this much of a file in the container-writable
+#: shared dir; anything larger is treated as unreadable.
+_SHARED_READ_CAP = 64 * 1024
+
+
+def _read_shared_dotenv(path: Path) -> dict[str, str]:
+    """A key=value file from the shared mount, read safely: the container can
+    write that dir, so a FIFO there must never hang the host tick (O_NONBLOCK,
+    then a regular-file check), a symlink must never redirect the read
+    (O_NOFOLLOW), and the size is bounded. Missing = {}; anything else that is
+    not a small regular file = {} plus a WARNING (the caller falls back)."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
-        return _read_dotenv(creds_path)
-    except OSError as exc:
-        logger.warning("Failed to read Telegram credentials: %s", exc)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        logger.debug("Telegram credentials not found at %s", path)
         return {}
+    except OSError as exc:
+        logger.warning("Telegram credentials unreadable at %s: %s", path, exc)
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("Telegram credentials at %s are not a regular file; ignored", path)
+            return {}
+        blob = os.read(fd, _SHARED_READ_CAP + 1)
+    except OSError as exc:
+        logger.warning("Telegram credentials unreadable at %s: %s", path, exc)
+        return {}
+    finally:
+        os.close(fd)
+    if len(blob) > _SHARED_READ_CAP:
+        logger.warning("Telegram credentials at %s exceed %d bytes; ignored", path, _SHARED_READ_CAP)
+        return {}
+    return _parse_dotenv(blob.decode("utf-8", errors="replace"))
 
 
 def propagate_provisioning_credentials(
@@ -642,9 +674,12 @@ def _read_dotenv(path: Path) -> dict[str, str]:
     """Parse a simple key=value file. Handles comments and optional quotes."""
     if not path.exists():
         return {}
+    return _parse_dotenv(path.read_text())
 
+
+def _parse_dotenv(text: str) -> dict[str, str]:
     result: dict[str, str] = {}
-    for line in path.read_text().split("\n"):
+    for line in text.split("\n"):
         line = line.strip(" \t\r\v\f")
         if not line or line.startswith("#"):
             continue
