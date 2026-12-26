@@ -83,7 +83,7 @@ async def test_cancellation_does_not_start_a_fallback(transport):
     transport.assert_awaited_once()
 
 
-async def test_both_parsers_fail_without_echoing_response_details(transport):
+async def test_both_parsers_fail_without_echoing_response_details(transport, caplog):
     transport.side_effect = [
         httpx.Response(200, json={"results": [{"score": "bad score from provider"}]}),
         httpx.Response(200, json={"web": {"results": None}}),
@@ -95,6 +95,8 @@ async def test_both_parsers_fail_without_echoing_response_details(transport):
     assert "brave: TypeError" in out["error"]
     assert "weather" not in out["error"]
     assert "bad score" not in out["error"]
+    failures = [r.exc_info for r in caplog.records if r.name == "genesis.web.search" and r.exc_info]
+    assert [info[0] for info in failures if info[2]] == [ValueError, TypeError]
 
 
 @pytest.fixture(
@@ -120,6 +122,32 @@ async def test_raised_adapter_failure_only_reports_the_type(adapter):
     assert out["backend_used"] is None
     assert out["backend_tried"] == backend
     assert out["error"] == f"{backend.title()} unavailable: RuntimeError"
+
+
+async def test_malformed_adapter_success_logs_a_traceback(adapter, caplog):
+    class BrokenResult:
+        def __repr__(self):
+            raise AttributeError("missing snippet")
+
+    backend, invoke = adapter
+    # Perplexity stringifies a list of results rather than reading a results key.
+    data = {
+        "tavily": {"results": None},
+        "exa": {"results": [{"text": None}]},
+        "perplexity": [BrokenResult()],
+    }[backend]
+    invoke.return_value = ProviderResult(success=True, data=data)
+    out = await web_tools._impl_web_search("weather", backend=backend)
+
+    invoke.assert_awaited_once()
+    assert out["backend_used"] is None
+    assert out["backend_tried"] == backend
+    error_type = AttributeError if backend == "perplexity" else TypeError
+    assert out["error"] == f"{backend.title()} unavailable: {error_type.__name__}"
+    (warning,) = [r for r in caplog.records if r.name == web_tools.__name__ and r.exc_info]
+    assert backend in warning.getMessage().lower()
+    assert warning.exc_info[0] is error_type
+    assert warning.exc_info[2] is not None
 
 
 async def test_adapter_cancellation_propagates(adapter):

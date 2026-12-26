@@ -96,7 +96,7 @@ class WebSearcher:
                 if isinstance(exc, httpx.HTTPStatusError):
                     reason += f": HTTP {exc.response.status_code}"
                 reasons.append(reason)
-                logger.warning("%s search failed (%s)", backend.value, exc)
+                logger.warning("%s search failed (%s)", backend.value, exc, exc_info=True)
                 if backend == SearchBackend.SEARXNG and self._event_bus:
                     await self._event_bus.emit(
                         Subsystem.WEB,
