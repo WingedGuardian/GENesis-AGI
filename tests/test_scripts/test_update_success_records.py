@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.test_scripts._update_source import update_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -531,6 +533,7 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                         script = (
                             "set -Eeuo pipefail\n"
                             + helper
+                            + "_align_harness_pins() { echo ALIGNED; }\n"
                             + f"_server_health_ok() {{ {'return 0' if health else 'return 1'}; }}\n"
                             + f"_latest_update_status() {{ echo '{latest}'; }}\n"
                             + '_record_update_history() { echo "RECORD[$1|$3]"; }\n'
@@ -554,6 +557,7 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                         )
                         cases += 1
                         back = running and health
+                        assert r.stdout.splitlines().count("ALIGNED") == int(back)
                         records = re.findall(r"RECORD\[success\|([^]]*)\]", r.stdout)
                         if has_failure and back:
                             want_record = True
@@ -570,3 +574,45 @@ def test_no_change_decision_matrix(tmp_path: Path) -> None:
                             )
                         assert failure.exists() is (has_failure and not back), (label, r.stdout)
     assert cases == 2 * 2 * 2 * 2 * 6
+
+
+@pytest.mark.parametrize("prior", [None, "success", "failed", "rolled_back", "unreadable"])
+@pytest.mark.parametrize("outcome", ["failed", "aligned", "interrupted"])
+def test_pin_retry_never_records_activation_or_leaves_restart_owed(tmp_path, prior, outcome):
+    text = update_text()
+    db = tmp_path / "data/genesis.db"
+    _history_db(db)
+    if prior == "unreadable":
+        db.write_bytes(b"unreadable")
+    elif prior:
+        with sqlite3.connect(db) as con:
+            con.execute(
+                "INSERT INTO update_history (status, new_commit, degraded_subsystems, started_at) "
+                "VALUES (?, 'abc123', 'other,harness_pins', '2026-01-01')", (prior,),
+            )
+    owed = tmp_path / ".genesis/server_restart_owed.json"
+    owed.parent.mkdir()
+    owed.write_text("{}")
+    # Exercise the former result flags too. Neither is evidence of deployment.
+    check = {"failed": "HARNESS_PINS_DEGRADED=harness_pins", "aligned": "HARNESS_PINS_ALIGNED=1",
+             "interrupted": "exit 77"}[outcome]
+    script = (
+        "set -Eeuo pipefail\n"
+        + _block(text, "deploy-outcome-probes")
+        + _block(text, "success-degraded-subsystems")
+        + f"_metadata_python() {{ echo '{sys.executable}'; }}\n"
+        + "_server_health_ok() { return 0; }\n"
+        + '_record_update_history() { echo "RECORD[$1|$3]"; }\n'
+        + "WERE_RUNNING=(genesis-server)\n"
+        + f"_align_harness_pins() {{ echo CHECK; {check}; }}\n"
+        + "PRE_UPDATE_DEGRADED=\nNEW_COMMIT=abc123\n"
+        + _no_delta_block(text)
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True,
+        env=_clean_env(GENESIS_ROOT=str(tmp_path), HOME=str(tmp_path)),
+    )
+    assert result.returncode == (77 if outcome == "interrupted" else 0), result.stderr
+    assert "CHECK" in result.stdout
+    assert "RECORD[" not in result.stdout
+    assert not owed.exists()

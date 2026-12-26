@@ -1438,6 +1438,23 @@ profiles:
     last_reviewed: "2026-09-21"
     review_source: manual
 
+  gemini-4-helium:
+    display_name: "Gemini 4 Helium"
+    provider: google
+    api_id: "google/gemini-4-helium"
+    # MEASURED 2026-12-22 (the model's own record on a free-tier key): 1,048,576
+    # input tokens, 65,536 output, thinking on. The routed gemini-helium alias
+    # answered with the same modelVersion. Capability tiers, cost and latency
+    # are NOT reviewed yet, so they stay at the registry defaults rather than a
+    # guess; the routed provider is free, so no rate is recorded as spend.
+    context_window: 1048576
+    free_tier:
+      available: true
+      provider: google_ai
+      limits: "15 RPM; per-model daily cap unmeasured (see gemini-free)"
+    last_reviewed: "2026-12-22"
+    review_source: manual
+
   claude-sonnet-5:
     display_name: "Claude Sonnet 5"
     provider: anthropic

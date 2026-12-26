@@ -192,41 +192,227 @@ async def test_a_malformed_policy_file_follows_what_the_gate_enforces(db, policy
     assert len(await _rows(db, resolved=False)) == 1
 
 
-def _record_order(monkeypatch, calls):
+# ── One settings write interleaved with one tick, at every statement boundary ──
+#
+# The tick and the settings writers run in different processes and each helper
+# commits after every statement, so what another process can do is land its own
+# statements between two of ours. The sweep below does exactly that on one
+# connection, for every boundary of every transition.
+
+_LIVE = settings_mod._GATE_DISABLE_ALERT_HASH
+
+
+class _Policy:
+    source = "env_defaults"
+
+    def __init__(self, gate_on: bool):
+        self.manual_approval_required = gate_on
+
+
+class _Boundary:
+    """A connection that lets one other writer in just before its *at*-th statement."""
+
+    def __init__(self, db, at, elsewhere):
+        self._db, self._at, self._elsewhere = db, at, elsewhere
+        self.seen = 0
+        self.fired = False
+
+    async def execute(self, sql, params=()):
+        if self.seen == self._at and not self.fired:
+            self.fired = True
+            await self._elsewhere()
+        self.seen += 1
+        return await self._db.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+async def _seed(db, state):
+    """One starting state for the gate-off alert's rows. Returns the id of a row
+    left open under the ended identity, when the state has one."""
+    from datetime import UTC, datetime
+
     from genesis.db.crud import observations
 
-    async def _rekey(*_a, to_hash, **_k):
-        calls.append(
-            "rekey:ended"
-            if to_hash == settings_mod._GATE_DISABLE_ALERT_ENDED_HASH
-            else "rekey:legacy"
+    await db.execute("DELETE FROM observations WHERE source = ?", (SOURCE,))
+    await db.commit()
+    if state == "nothing":
+        return None
+    await observations.create(
+        db,
+        id=f"seed-{state}",
+        source=SOURCE,
+        type=TYPE,
+        content="seeded",
+        priority="critical",
+        created_at=datetime.now(UTC).isoformat(),
+        content_hash=_ENDED if state == "stranded" else _LIVE,
+        origin_class="first_party",
+    )
+    if state in ("closed-surfaced", "ttl-closed"):
+        await observations.mark_surfaced(db, [f"seed-{state}"], datetime.now(UTC).isoformat())
+    if state != "open" and state != "stranded":
+        notes = "auto-expired (TTL)" if state == "ttl-closed" else "seen"
+        await db.execute(
+            "UPDATE observations SET resolved = 1, resolved_at = ?, resolution_notes = ? "
+            "WHERE id = ?",
+            (datetime.now(UTC).isoformat(), notes, f"seed-{state}"),
         )
-        return 0
-
-    async def _resolve(*_a, **_k):
-        calls.append("resolve")
-        return 0
-
-    monkeypatch.setattr(observations, "rekey", _rekey)
-    monkeypatch.setattr(observations, "resolve_by_source_and_type", _resolve)
+        await db.commit()
+    return f"seed-{state}" if state == "stranded" else None
 
 
-async def test_gate_on_resolves_before_it_ends_the_period(db, policy_dir, monkeypatch, tmp_path):
-    """Both gate-on paths resolve the open row FIRST and only then move the
-    period's rows to the ended identity, so nothing open is left under the live
-    identity and the next off period starts clean."""
-    calls: list[str] = []
-    _record_order(monkeypatch, calls)
-    tmp, _ = policy_dir
-    cfg = tmp / "autonomous_cli_policy.yaml"
-    cfg.write_text("manual_approval_required: true\n")
-    await settings_mod.reconcile_gate_disable_alert(db, policy_loader=_loader(cfg))
-    assert calls == ["rekey:legacy", "resolve", "rekey:ended"]
+_STATES = ("nothing", "open", "closed-unsurfaced", "closed-surfaced", "ttl-closed", "stranded")
+#: transition -> (how it is run, the gate state it believes in)
+_TRANSITIONS = {
+    "tick-sees-on": True,
+    "tick-sees-off": False,
+    "settings-re-enable": True,
+    "settings-confirmed-disable": False,
+}
+#: the concurrent settings write -> the gate state it leaves
+_ELSEWHERE = {"confirmed-disable": False, "re-enable": True}
 
-    calls.clear()
-    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "order.db")
-    await settings_mod.resolve_gate_disable_alert("test settings_update")
-    assert calls == ["resolve", "rekey:ended"]
+
+async def test_no_interleaving_strands_reopens_or_doubles_the_alert(db, monkeypatch, tmp_path):
+    """Issue #6026: after one settings write lands at any statement boundary of
+    a tick or of another settings write, no open row sits under the ended
+    identity, no ended row is reopened, and one condition has at most one open
+    row. One more tick in the final gate state then leaves the rows matching
+    the gate."""
+    from contextlib import asynccontextmanager
+
+    target = {"db": db}
+
+    @asynccontextmanager
+    async def _current(_path):
+        yield target["db"]
+
+    monkeypatch.setattr("genesis.db.connection.get_raw_db", _current)
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "unused.db")
+
+    async def _run(name, conn):
+        if name.startswith("tick"):
+            await settings_mod.reconcile_gate_disable_alert(
+                conn, policy_loader=lambda: _Policy(_TRANSITIONS[name])
+            )
+            return
+        target["db"] = conn
+        try:
+            if name == "settings-re-enable":
+                await settings_mod.resolve_gate_disable_alert("a settings writer")
+            else:
+                await settings_mod.write_gate_disable_alert("a settings writer")
+        finally:
+            target["db"] = db
+
+    async def _open_rows():
+        rows = await _rows(db, resolved=False)
+        return (
+            [r["id"] for r in rows if r["content_hash"] == _LIVE],
+            [r["id"] for r in rows if r["content_hash"] == _ENDED],
+        )
+
+    broken: list[str] = []
+    stale: set[tuple[str, str]] = set()
+    cells = 0
+    for state in _STATES:
+        for transition in _TRANSITIONS:
+            for elsewhere, leaves_gate_on in _ELSEWHERE.items():
+                # A tick read the policy before its first statement, so the
+                # write that lands inside it decides the final state. Two
+                # settings writes that disagree can have saved in either order.
+                if transition.startswith("tick"):
+                    finals = (leaves_gate_on,)
+                else:
+                    finals = tuple(sorted({_TRANSITIONS[transition], leaves_gate_on}))
+                at = 0
+                while True:
+                    for final_on in finals:
+                        cells += 1
+                        cell = f"{state} | {transition} | {elsewhere} at {at} | gate ends {'on' if final_on else 'off'}"
+                        stranded = await _seed(db, state)
+
+                        async def _other(name=elsewhere):
+                            other = (
+                                "settings-re-enable"
+                                if name == "re-enable"
+                                else "settings-confirmed-disable"
+                            )
+                            await _run(other, db)
+
+                        boundary = _Boundary(db, at, _other)
+                        await _run(transition, boundary)
+                        landed_inside = boundary.fired
+                        assert landed_inside or at, f"{transition} issued no statement"
+                        if not landed_inside:
+                            await _other()  # after the transition's last statement
+
+                        an_end_ran = _TRANSITIONS[transition] or leaves_gate_on
+                        live, ended = await _open_rows()
+                        allowed = set() if an_end_ran or not stranded else {stranded}
+                        if set(ended) - allowed:
+                            broken.append(f"open under the ended identity: {cell}: {ended}")
+                        if len(live) > 1:
+                            broken.append(f"two open rows for one condition: {cell}: {live}")
+                        if live and final_on:
+                            stale.add((transition, elsewhere))
+
+                        await settings_mod.reconcile_gate_disable_alert(
+                            db, policy_loader=lambda on=final_on: _Policy(on)
+                        )
+                        live, ended = await _open_rows()
+                        if final_on and (live or ended):
+                            broken.append(f"open after a gate-on tick: {cell}: {live + ended}")
+                        if not final_on and (len(live) > 1 or set(ended) - allowed):
+                            broken.append(f"wrong after a gate-off tick: {cell}: {live} {ended}")
+                    if not landed_inside:
+                        break
+                    at += 1
+                    assert at < 40, f"{transition} never finished issuing statements"
+
+    assert not broken, f"{len(broken)} of {cells} cells:\n" + "\n".join(broken)
+    # Not fixed here, and named so it is not mistaken for coverage: a writer
+    # that decided on a gate state the other write then changed still opens its
+    # row, which stays until the next tick. Only these pairs may do that.
+    assert ("tick-sees-off", "re-enable") in stale
+    assert stale <= {
+        ("tick-sees-off", "re-enable"),
+        ("settings-confirmed-disable", "re-enable"),
+        ("settings-re-enable", "confirmed-disable"),
+    }, stale
+
+
+async def test_a_disable_confirmed_inside_a_re_enable_keeps_its_alert_open(
+    db, monkeypatch, tmp_path
+):
+    """The re-enable path is two statements: the period end, then a close of
+    any other open row of the source. A confirmed disable that lands between
+    them belongs to the next off period, so the second statement must leave it
+    open: closed there, it would page a tick late at best."""
+    from contextlib import asynccontextmanager
+
+    target = {"db": db}
+
+    @asynccontextmanager
+    async def _current(_path):
+        yield target["db"]
+
+    monkeypatch.setattr("genesis.db.connection.get_raw_db", _current)
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "unused.db")
+
+    async def _confirmed_disable():
+        target["db"] = db
+        await settings_mod.write_gate_disable_alert("another settings writer")
+
+    boundary = _Boundary(db, 1, _confirmed_disable)
+    target["db"] = boundary
+    await settings_mod.resolve_gate_disable_alert("a settings writer")
+    assert boundary.fired and boundary.seen >= 2, "the re-enable issued fewer than two statements"
+
+    (row,) = await _rows(db, resolved=False)
+    assert row["content_hash"] == _LIVE
 
 
 async def test_shares_identity_with_the_settings_tool_writer(db, policy_dir, monkeypatch):

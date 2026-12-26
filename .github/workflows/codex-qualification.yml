@@ -13,6 +13,8 @@ on:
       - '.codex/config.toml'
       - 'scripts/review_*.py'
       - 'scripts/codex_shared_guards.py'
+      - 'scripts/codex_validator_launcher.py'
+      - 'scripts/lib/harness_align.py'
       - '.claude/hooks/**'
       - 'src/genesis/caller_context.py'
       - 'src/genesis/util/codex_cli.py'

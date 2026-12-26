@@ -2020,6 +2020,30 @@ _metadata_python() {
     return 1
 }
 
+# This optional work runs only after deployment bookkeeping is complete.
+# An interrupted download leaves a retry indicator, never a deployment row.
+_align_harness_pins() {
+    local aligner="$GENESIS_ROOT/scripts/lib/harness_align.py" interpreter
+    local pending="$HOME/.genesis/harness_pins_pending"
+    [ -f "$aligner" ] || return 0
+    [ "$(uname -sm)" = "Linux x86_64" ] || return 0
+    # The update lock serializes retries. Only remove an empty directory,
+    # and never follow a link or overwrite a file at the marker path.
+    if ! mkdir -m 700 "$pending" 2>/dev/null && { [ ! -d "$pending" ] || [ -L "$pending" ]; }; then
+        echo "  WARNING: Cannot mark harness alignment pending. Skipping until the next update."
+        return 0
+    fi
+    if [ "${1:-}" = deferred ]; then
+        echo "  NOTE: Harness alignment deferred until a healthy update."
+    # Bound both packages and the aligner lock together. A socket timeout
+    # alone does not limit a download that keeps making slow progress.
+    elif ! interpreter="$(_metadata_python 11)" || ! timeout -k 10 300 "$interpreter" -I -S "$aligner"; then
+        echo "  WARNING: Harness alignment incomplete. The next healthy update will retry."
+    elif ! rmdir "$pending"; then
+        echo "  WARNING: Harnesses aligned but the pending marker could not be cleared."
+    fi
+}
+
 # ── update_history helper ────────────────────────────────
 
 # BEGIN success-degraded-subsystems (extracted by tests/test_scripts/test_update_success_records.py)
@@ -2618,6 +2642,7 @@ _tier2_pending_since_baseline() {
     local _baseline="" _rc=0 _activated=""
     local -a _tier2=(scripts/systemd scripts/bootstrap.sh scripts/update.sh
         scripts/lib/cc_version.sh scripts/cc_settings_align.sh scripts/setup_claude_config.py
+        scripts/ci/codex_qualification_pin.toml scripts/lib/antigravity_pin.toml scripts/lib/harness_align.py
         config/cc-global-settings.yaml .claude/settings.json scripts/hooks pyproject.toml)
     if [ "${ON_LIVE:-0}" = 1 ] \
         && _activated="$(git -C "$GENESIS_ROOT" rev-parse -q --verify 'refs/genesis/live-activated^{commit}' 2>/dev/null)" \
@@ -2785,6 +2810,9 @@ elif _nothing_new; then
                 ;;
         esac
     fi
+    if [ "$_nd_server_not_restarted" = false ]; then
+        _align_harness_pins
+    fi
     _restart_tmp_watchgod_if_stale
     echo ""
     echo "  Nothing to do."
@@ -2865,6 +2893,7 @@ echo "--- Running bootstrap ---"
 # Bootstrap also takes its direct parent being that pid (how an update.sh from
 # before the token calls it), so the token is what keeps a call that is not a
 # direct child, a subshell or a wrapper, working.
+GENESIS_HARNESS_PINS_AFTER_HEALTH=1 \
 GENESIS_BOOTSTRAP_UPDATE_PID="$$" GENESIS_BOOTSTRAP_ALLOW_LIVE=1 "$GENESIS_ROOT/scripts/bootstrap.sh" 2>&1 | tail -10
 echo "  Bootstrap complete"
 echo ""
@@ -3522,6 +3551,13 @@ rm -f "$HOME/.genesis/update_conflicts.json"
 rm -f "$HOME/.genesis/last_update_summary.txt"
 # Clean up PID file
 _clear_deploy_state
+
+# A stopped server skipped health verification. Leave the selector alone.
+if [ "$_p6_server_not_restarted" = false ]; then
+    _align_harness_pins
+else
+    _align_harness_pins deferred
+fi
 
 # ── Done ──────────────────────────────────────────────────
 echo "  ──────────────────────────────────────"

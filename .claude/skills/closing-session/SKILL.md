@@ -1365,7 +1365,8 @@ on a change the project does not want in that form find defects and never say so
 
    A gate can judge (a) from labels; only the session can judge (b).
 2. **Reviewer.** A fresh-context `genesis-architect`, read-only. Outside code never
-   runs on this host: it never runs the PR's code, tests or scripts. It may fetch the
+   runs on this host (outside a rebuilt takeover's step 4; see "Finishing a taken-over
+   outside PR"): the reviewer never runs the PR's code, tests or scripts. It may fetch the
    head (`git fetch origin pull/<N>/head:<ref>`, then confirm the expected head SHA)
    and size it with `scripts/pr_shape.py`. It reads the issue and its maintainer
    comments, the full diff at that head, and the main-branch code the diff touches,
@@ -1431,6 +1432,61 @@ corrections; on more than 10 PRs the head moved between review and posting; abou
 - Request a Codex review of a rework PR after the contributor's changes land, not
   before, and count how many of a contributor's open PRs have had one rather than
   assume.
+
+### Finishing a taken-over outside PR: rebuild it as a maintainer PR (standing owner rule, 2026-12-25)
+
+When an outside PR stalls and maintainers take it over, finish it on a maintainer
+branch. Never push to the contributor's branch. GitHub lets a maintainer change a fork
+branch only by `git push` ("allow edits by maintainers"). Writes through the REST API
+(git-data commits and the contents endpoint) answer 404, because the maintainer account
+has read-only access to the fork. A push would mean checking out the fork's branch and
+committing on top of its unreviewed history on a maintainer host, which is not done (a
+read-only fetch for review is allowed, as the design pass does). #6108 records the measurement.
+
+**The takeover comment** says the work continues on a maintainer PR, with the
+contributor's credit kept. It never promises commits on the contributor's branch.
+
+**The rebuild:**
+1. **Read the diff as text.** Run `gh pr diff <N>` on its own and save it to a file
+   under `~/.genesis/output/`. Do not pipe it into `git apply`, `git am` or `patch`.
+2. **Review it statically** with a fresh-context reviewer before any of it runs on a
+   maintainer host. Fix what that review and the PR's open findings ask for.
+3. **Apply it to a fresh branch from main**, in a separate command, from the reviewed
+   file. If main has moved and the patch no longer applies, redo the change on current
+   main. For a move, check each moved definition against main's text.
+4. **Run its tests.** The one exception to "outside code never runs on this host"
+   (owner ruling, 2026-12-25): once the diff has had its fresh-context static review
+   and is applied on the maintainer branch, the code counts as maintainer code, and its
+   tests run locally and in CI. Re-read the whole applied diff, including any
+   `conftest.py`, pytest plugin or fixture it adds, before the first local run.
+5. **Credit the contributor** by `@handle` in the commit message and the PR body,
+   never with a `Co-authored-by` trailer (owner rule, 2026-12-07). The body says why
+   this is a rebuild and what changed from the contributor's head.
+6. **If the old PR was sent back,** the merge gate's rework contract applies (see
+   "Rework is a contract with two sides" in CLAUDE.md):
+   - The old PR carries a maintainer's `## Rework spec`. If it has none, post a
+     decision-complete one through `scripts/contributor_comment.py` before the rebuild
+     opens. Where the shape is not yet decided, get the owner's decision first. A spec
+     posted after the rebuild opens never counts: the rebuild would have to reopen
+     fresh.
+   - After that spec, and before the rebuild opens, a `## Rework acknowledgement` goes
+     on the old PR through `scripts/contributor_comment.py`. A maintainer's
+     acknowledgement counts. It states the reading, the split and any change of order.
+   - The rebuild's body carries `## Rework` with `Replaces:`, `Split:`,
+     `Kept / deleted / reshaped as the spec asked:`, `Deviations:` and
+     `Questions answered:`.
+
+   A PR that was never sent back needs none of this.
+7. **Retire the old PR only under "Never RETIRE a PR you are not the one reviving".**
+   The owner's authorization for the supersession must be on record. Map every file
+   of the old PR as covered (`file:line` in the rebuild or on main) or moot, with the
+   reason. A part dropped at a review's request is moot only if that review's ruling
+   is on record; otherwise ask the owner. If any part is neither covered nor moot, the
+   old PR stays open and the comment names that part. The authorization lives in the
+   decision log; the comment says "the maintainers", not "the owner", which the script
+   refuses. Post the mapping comment through
+   `scripts/contributor_comment.py` first, then close: the script refuses a PR that is
+   not open. A split rework's parent stays open until its last replacement opens.
 
 ## Ordering between PRs
 
@@ -2520,7 +2576,8 @@ Three things are never a reason to close an outside PR:
 - **A check only a live install can run.** When what remains is acceptance on a
   running Genesis that the contributor does not have, that run is maintainer
   work. A contributor's fork code never runs on a maintainer's machine before
-  merge (standing owner rule), so the run comes after merge. Before merging,
+  merge (standing owner rule; a rebuilt takeover is the one exception, see
+  "Finishing a taken-over outside PR"), so the run comes after merge. Before merging,
   write that acceptance into the PR body's `E2E:` line so the validating
   session takes it up (a run that writes live data still needs the owner's
   yes, per validating-merges). A failed run goes to the owner, and the change

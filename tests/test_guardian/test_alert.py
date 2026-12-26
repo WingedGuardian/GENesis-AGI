@@ -685,6 +685,25 @@ class TestTelegramNonceGates:
         assert "offset" not in captured["body"] and captured["body"]["allowed_updates"] == []
         assert captured["body"]["timeout"] == 2
 
+    def test_6007_a_full_page_warns_that_taps_and_replies_past_it_wait(
+        self, channel, caplog,
+    ) -> None:
+        """Telegram returns at most 100 updates and the Guardian sends no offset:
+        a tap OR a typed reply past the page is not read (#6005)."""
+        page = [{"update_id": i, "message": {"text": "hi", "chat": {"id": 9}}} for i in range(100)]
+        with (
+            patch.object(
+                urllib.request, "urlopen",
+                return_value=_urlopen_returning({"ok": True, "result": page}),
+            ),
+            caplog.at_level("WARNING"),
+        ):
+            channel._read_gate_updates_sync(2)
+        line = next(r.getMessage() for r in caplog.records if "100-update" in r.getMessage())
+        assert "tap or typed reply" in line
+        assert "not read until older updates are acknowledged or expire" in line
+        assert "still reaches" not in line
+
     def test_a_409_is_reported_as_a_conflict_not_an_error(self, channel) -> None:
         err = urllib.error.HTTPError("u", 409, "Conflict", {}, __import__("io").BytesIO(b""))
         with patch.object(urllib.request, "urlopen", side_effect=err):

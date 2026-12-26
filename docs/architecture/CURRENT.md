@@ -2067,7 +2067,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: f62608045437 2026-11-09
+verified: d141c68133cb 2026-12-22
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2075,6 +2075,8 @@ await has an advisory `inbox.evaluate` span linking observed child attempts by
 batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
 other intake evidence retains its dated basis.
+The 2026-12-22 refresh covers only the inbox second opinion below (#2802),
+read against the code; other intake evidence keeps its dated basis.
 
 - **knowledge/**: orchestrator + manifest + tree index. Content-hash gate
   (`has_unchanged_source`) makes re-ingest of changed sources re-distill;
@@ -2130,6 +2132,17 @@ other intake evidence retains its dated basis.
   ADAPT output requests an explicit `why_not_adopt` explanation; the parser
   preserves its optional string and warns on missing usable rationale without
   changing existing recommendation routing or build ownership.
+  **Second opinion** (`inbox/second_opinion.py`, #2802): an evaluation that
+  passes its URL checks gets a second model's recommendation (the
+  `inbox_second_opinion` call site, API only, never paid), rendered as a
+  `### Second opinion` section the writer alone receives. The model reads the
+  source pages, the owner's note and the evaluation's facts, never its
+  recommendation, Summary or Gap column; the prompt passes the shared egress
+  scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
+  its prose rules are in `security/prose_scrub.py`).
+  Every failure is a labelled absence and
+  the item completes. Lever: `second_opinion_enabled`. See
+  `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;
   `approval_key_stable=True` (ONE
@@ -3205,8 +3218,10 @@ verified: 204c69c1f 2026-11-22
   Genesis's own bot writes (`~/.genesis/shared/guardian/taps.jsonl`, reopened
   every read with no symlink followed, non-blocking, nothing but a regular
   file read, a malformed line skipped on its own, never written by the host;
-  `gate_record.read_relay`), merged by update id: a tap counts only for the
-  current nonce and message in the chat it was sent to (a relayed line by that
+  `gate_record.read_relay`), merged by update id: a button tap counts only for
+  the current nonce, on any message showing the question (a send whose id was
+  never saved, a retry, a reminder: #6007, owner ruling 2026-12-23; a typed
+  reply still only as a reply to the saved message), in the chat it was sent to (a relayed line by that
   saved numeric chat id, so an `@name` chat works; a record saved without one
   falls back to the configured chat), and, when the creds bridge
   carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
@@ -3214,14 +3229,21 @@ verified: 204c69c1f 2026-11-22
   a DENY among one check's taps for the current nonce wins, relayed or
   direct, even over a later APPROVE (owner ruling: a slip onto Approve after
   a Deny never runs a recovery); a line for any other nonce never acts, so a
-  decision already acted on (its nonce rotated or the question closed)
-  stands; handled update ids are remembered so no tap acts twice; a tap on
-  a re-sent question's older message is answered "stale". Unanswered, it is
-  re-sent every 4 h with a fresh nonce; the older nonce is retired and its
-  message edited to point below only once the new one is delivered (a failed
-  send leaves the older question answerable). Each state save before a send,
-  an edit or a tap's answer is checked: a failed one skips that step and the
-  next check repeats it. Then the tick returns, so the heartbeat and post-cycle duties run.
+  decision already acted on (a new question has a new nonce, or the question
+  closed) stands; handled update ids are remembered so no tap acts twice; a
+  tap carrying an older question's nonce (answered, replaced, or re-sent
+  through a changed bot or chat) is refused as "answered" or "stale".
+  Unanswered, it is re-sent every 4 h with the SAME nonce; the older message
+  is edited to point below once the reminder is saved (a failed send leaves
+  it as it was). Each state save before a send, an edit or a tap's answer is
+  checked: a failed one skips that step, puts back what it changed in memory
+  (so the end-of-check save cannot write the question or an unspent tap
+  away), and the next check repeats it; the one exception is a Gate 2
+  escalation into a wait on update.lock, which owns the episode from then on
+  (its alert promised a fresh question), so the old tap never runs. The prompts lead with the buttons; a
+  typed APPROVE/DENY is offered only for when the buttons do not show, and is
+  read only while Genesis's bot is down (its relay carries button taps only).
+  Then the tick returns, so the heartbeat and post-cycle duties run.
   Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
   (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
   Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
@@ -4553,7 +4575,8 @@ verified: 41c7343b3 2026-11-15
   is what `_subsystem_enabled` reads) and once a day by
   `disk_hygiene.sh` as the wall-clock floor, `scripts/zero_drop_worker.py`
   detaches into `session_awareness/zero_drop_worker.py` (run record in
-  `session_awareness/zero_drop_runrecord.py`): GLOBAL flock + 60-min
+  `session_awareness/zero_drop_runrecord.py`; DB-lock retry/evidence and the
+  heartbeat in `session_awareness/zero_drop_lock.py`): GLOBAL flock + 60-min
   silent debounce under `~/.genesis/zero_drop/`. It is a SIBLING of the pulse
   worker, deliberately not a lane inside it — the pulse holds ledger-absorb
   authority, and a detector must not live in a process that can rewrite what it
@@ -7453,9 +7476,11 @@ verified: dd9fda6e7 2026-12-21
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex CLI 0.177.4 reference binary.
-  The launcher warns on other recognizable versions and retains its startup
-  inspection/refusal checks; those inspect state, not actual tool denial.
+  The managed installer and native qualification share the Codex reference.
+  The validator verifies both executable digests before startup and requires
+  an explicit one-launch owner override for an unqualified binary. Startup
+  inspection checks configuration and discovery. Actual tool decisions are
+  exercised during release qualification.
   Release-time native allow/deny controls do not certify future clients.
   It supplies no service/timer wiring, copied credentials, deploy authority or
   lifecycle enrollment. See `docs/reference/codex-validator-launcher.md` for

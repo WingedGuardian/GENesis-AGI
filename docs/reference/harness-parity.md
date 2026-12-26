@@ -8,6 +8,7 @@ the working directory can affect which tools and instructions a session gets.
 | --- | --- | --- | --- |
 | Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
+| [Managed versions](harness-version-pins.md) | [Claude Code pin](../../scripts/lib/cc_version.sh) | Verified Linux x64 executable pair with startup checks disabled | Optional verified Linux x64 release with automatic updates disabled |
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
@@ -16,6 +17,12 @@ Native approval settings still matter. See the [Codex client contract](../../.ag
 for approval behavior and the restricted unattended tool set. Neither external
 client has Claude Code's full transcript processing, compaction and end-of-session
 hooks, cross-session visibility, PR updates or code graph reminders.
+
+Existing commands on PATH can take precedence over managed versions. Run
+`python3 -I -S scripts/lib/harness_align.py --status` to check both. The
+opt-in Antigravity probes are being added with MCP and lifecycle support.
+Record manual results and any untested cases separately until the suite
+covers the full [version-change procedure](harness-version-pins.md#bumping-a-pin).
 
 ## Project instruction delivery
 

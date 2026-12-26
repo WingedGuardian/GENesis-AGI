@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 STAGES = frozenset({"gate1", "diagnosing", "gate2", "executing"})
 _NONCE_RE = re.compile(r"[0-9a-f]{12}")
 _CALLBACK_RE = re.compile(r"guardian:(APPROVE|DENY):([0-9a-f]{12})")
-#: Superseded nonces kept so a tap on an older message is answered "stale".
+#: Superseded nonces (a question re-sent through a changed bot or chat) kept
+#: so a tap on the older message is answered "stale".
 MAX_STALE_NONCES = 8
 #: Update ids already acted on or answered (getUpdates returns at most 100).
 MAX_HANDLED_UPDATES = 128
@@ -294,14 +295,21 @@ def decide(
     still counts once. Direct taps are already filtered to the gate's chat by the
     channel. With ``allowed`` (TELEGRAM_ALLOWED_USERS), a tap or reply from
     anyone else is answered "Not authorised." and never counts; without it,
-    the chat alone decides (as before). Relayed lines (Genesis's own bot read
-    the tap) merge in by update id, so one tap seen by both routes is one
-    vote; one counts only for the current nonce, the gate's message, the chat
-    the message was sent to (the gate's ``chat_id``, from Telegram's answer to
-    the send, so an @name config works too; a record without one falls back to
-    ``chat_ok``, the configured chat) and, with ``allowed``, a listed sender. A line for any
-    other nonce never acts (an acted-on decision rotated or closed it) and is
-    skipped silently: the file keeps lines for a day and is read each check."""
+    the chat alone decides (as before).
+
+    A button tap is bound to the question by its nonce, not by the message it
+    sits on (owner ruling 2026-12-23): every message showing the open question
+    (a send whose id was never saved, a retry, a reminder) carries the open
+    nonce, so a tap on any of them is a vote on it. A nonce is 48 random bits,
+    new for every question; the chat and the allowed list remain the guards. A
+    typed reply carries no nonce, so it still counts only as a reply to the
+    saved message. Relayed lines (Genesis's own bot read the tap) count only
+    for the current nonce, from the chat the question was sent to (the gate's
+    ``chat_id``, from Telegram's answer to the send, so an @name config works
+    too; a record without one falls back to ``chat_ok``, the configured chat)
+    and, with ``allowed``, a listed sender. A line for any other nonce never
+    acts (an acted-on decision closed or replaced it) and is skipped silently:
+    the file keeps lines for a day and is read each check."""
     done = set(handled)
     out = Decision()
     votes: dict[int, str] = {}
@@ -327,7 +335,7 @@ def decide(
             continue  # not a nonce gate's button (the frozen gate's, a provisioning prompt)
         word, nonce = parsed
         qid = tap.get("query_id")
-        if nonce == gate["nonce"] and tap.get("message_id") == gate.get("message_id"):
+        if nonce == gate["nonce"]:
             votes[uid] = word
             if qid:
                 out.voted_queries.append(qid)
@@ -356,8 +364,8 @@ def decide(
             chat_matches = line["chat_id"] == sent_to
         else:  # a record saved before the send's chat id was kept
             chat_matches = chat_ok is not None and chat_ok(line["chat_id"])
-        if line["message_id"] != gate.get("message_id") or not chat_matches:
-            reason = "names another message or chat"
+        if not chat_matches:
+            reason = "comes from another chat"
         elif allowed is not None and line["from_id"] not in allowed:
             reason = "is from a user not on the allowed list"
         else:

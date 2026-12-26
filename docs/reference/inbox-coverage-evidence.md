@@ -30,6 +30,9 @@ uses those lines without reconstructing item boundaries or their original order.
 - Response presence, parsed `Source` coverage and incidental URL mentions are
   separate. Without a parsed Source field the label is `source_not_recorded`,
   even if the response mentions the URL. No date-based contract era is inferred.
+- A response's `### Second opinion` section never carries a Source field (its
+  model strings are quoted with asterisks escaped, and a section that would
+  parse as one is replaced), so a URL it mentions is never coverage evidence.
 - The selected completed row supplies its own coverage evidence; responses
   from different rows are never pooled to prove coverage. A URL match alone
   does not prove that a changed annotation was evaluated.
