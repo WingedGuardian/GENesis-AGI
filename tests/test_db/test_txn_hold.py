@@ -1170,12 +1170,13 @@ async def test_a_fetch_whose_rows_an_earlier_observation_took_credits_nothing(cl
     "up to". Fed to the tracker directly."""
     tracker = _txn_hold.TxnHoldTracker()
     tracker.observe(False, "SELECT 1", changes=0)
+    ended = tracker.ended  # the fetch's statement ran after this, in the same transaction
 
     async def observed_first():
         tracker.observe(True, "INSERT INTO t VALUES (1)", changes=4)  # its 1 row and the fetch's 3
 
     async def fetch_resumes():
-        tracker.credit_fetch(True, "INSERT INTO t VALUES (2), (3), (4) RETURNING x", 6, 3)
+        tracker.credit_fetch(True, "INSERT INTO t VALUES (2), (3), (4) RETURNING x", 6, 3, ended)
 
     async def writes_two_rows():
         tracker.observe(True, "INSERT INTO t VALUES (5), (6)", changes=6)
@@ -1192,3 +1193,204 @@ async def test_a_fetch_whose_rows_an_earlier_observation_took_credits_nothing(cl
     assert "task=fetcher" not in line
     assert "theirs: 4 row(s) task=other " in line
     assert "; up to 2 row(s) task=late " in line
+
+
+# A RETURNING statement's rows are counted only when its cursor is exhausted,
+# which can be long after the statement ran. A credit from that fetch belongs
+# to the transaction the statement ran in, and SQLite refuses every commit
+# while the statement is in progress (MEASURED: COMMIT, END, commit(), a
+# script's implicit commit and RELEASE), so that transaction can end before
+# the fetch only by a rollback (#6089).
+
+
+def _all_write_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(WRITES)]
+
+
+async def _fetch_after(sc, meanwhile):
+    """``original`` runs an ``INSERT ... RETURNING`` and waits before fetching
+    it, as a caller awaiting something else would; ``meanwhile`` runs as task
+    ``other`` in that pause. Returns the row the fetch got."""
+    ran, go = asyncio.Event(), asyncio.Event()
+
+    async def original():
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        ran.set()
+        await go.wait()
+        return await cur.fetchone()
+
+    fetch = asyncio.create_task(original(), name="original")
+    await ran.wait()
+    await _as_task("other", meanwhile, sc)
+    go.set()
+    return await fetch
+
+
+async def _rolls_back_then_writes(sc):
+    await sc.rollback()
+    await sc.execute("INSERT INTO t VALUES (8)")
+
+
+async def test_a_fetch_after_its_transaction_was_rolled_back_is_not_credited_to_the_next(
+    sconn, caplog
+):
+    """Another task rolled the statement's transaction back and opened a new
+    one while the caller waited. The row the late fetch counts was discarded
+    by that rollback; the new transaction's rollback must not name it."""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert await _fetch_after(sconn, _rolls_back_then_writes) == (7,)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _all_write_lines(caplog)
+    assert "task=original" not in line
+    assert "theirs: 1 row(s) task=other " in line
+    assert await _count(sconn) == 0
+
+
+async def test_a_fetch_after_its_transaction_was_rolled_back_reports_nothing_later(sconn, caplog):
+    """The same with no new transaction: the next operation finds nothing
+    pending, and reports nothing."""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert await _fetch_after(sconn, culprit_rolls_back) == (7,)
+        assert not sconn._conn.in_transaction, "the fixture's rollback did not end it"
+        await _as_task("bystander", _count, sconn)
+    assert _all_write_lines(caplog) == []
+
+
+async def test_a_write_after_a_stale_fetch_is_credited_its_own_rows_only(sconn, caplog):
+    """The stale fetch moved the change counter by its row. That move is
+    used up by the fetch, so the next write is credited its own two rows,
+    not three and not "up to"."""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _fetch_after(sconn, culprit_rolls_back)
+        await _as_task("late", victim_writes, sconn, 2)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _all_write_lines(caplog)
+    assert "task=original" not in line
+    assert "theirs: 2 row(s) task=late " in line
+    assert "up to" not in line
+
+
+@pytest.mark.parametrize(
+    ("closer", "fetcher_named"),
+    [("ROLLBACK", False), ("COMMIT", True)],
+)
+async def test_a_cancelled_closer_ends_a_fetchs_transaction_only_if_it_rolled_back(
+    clock, caplog, closer, fetcher_named
+):
+    """A closer cancelled mid-run is settled by the next operation, here a
+    write that leaves a transaction open. A cancelled ROLLBACK ended the
+    fetch's transaction, so the open one is new and the late fetch is not
+    credited to it. A cancelled COMMIT could not have ended it: SQLite refuses
+    a commit while the RETURNING statement is in progress, so the fetch's
+    transaction is still the open one and its row is credited. Fed to the
+    tracker directly: the cancellation has to land mid-run."""
+    tracker = _txn_hold.TxnHoldTracker()
+    returning = "INSERT INTO t VALUES (7) RETURNING x"
+    seen = {}
+
+    async def runs_the_statement():
+        tracker.observe(False, "SELECT 1", changes=0)
+        tracker.observe(True, returning, changes=0)  # its row is not counted yet
+        seen["ended"] = tracker.ended  # what the cursor remembers
+
+    async def is_cancelled():
+        tracker.observe(True, closer, cancelled=True, changes=0)
+
+    async def writes_next():
+        tracker.observe(True, "INSERT INTO t VALUES (8)", changes=1)
+
+    async def fetch_resumes():
+        tracker.credit_fetch(True, returning, 2, 1, seen["ended"])
+
+    async def rolls_back():
+        tracker.observe(False, "ROLLBACK", changes=2)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("fetcher", runs_the_statement)
+        await _as_task("closer", is_cancelled)
+        await _as_task("bystander", writes_next)
+        await _as_task("fetcher", fetch_resumes)
+        await _as_task("culprit", rolls_back)
+    (line,) = _write_records(caplog)
+    assert "theirs: 1 row(s) task=bystander " in line
+    assert ("1 row(s) task=fetcher " in line) is fetcher_named, line
+
+
+async def _script_refused(sc):
+    with pytest.raises(sqlite3.OperationalError, match="SQL statements in progress"):
+        await sc.executescript("BEGIN; INSERT INTO t VALUES (8);")
+
+
+async def _commit_refused(sc):
+    with pytest.raises(sqlite3.OperationalError, match="SQL statements in progress"):
+        await sc.commit()
+
+
+@pytest.mark.parametrize("refused", [_script_refused, _commit_refused])
+async def test_a_commit_refused_while_a_returning_fetch_is_pending_keeps_its_credit(
+    sconn, caplog, refused
+):
+    """A script's implicit commit, or a commit, cannot end the transaction
+    while the RETURNING statement is in progress: SQLite refuses it. The
+    transaction is still the fetch's own, so its row is credited and the
+    rollback that discards it names it."""
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert await _fetch_after(sconn, refused) == (7,)
+        assert sconn._conn.in_transaction, "the fixture's commit was not refused"
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _all_write_lines(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK ")
+    assert "theirs: 1 row(s) task=original first=INSERT INTO t VALUES (7) RETURNING x " in line
+    assert await _count(sconn) == 0
+
+
+async def test_a_rollback_queued_behind_a_returning_fetch_names_its_rows(sconn, caplog):
+    """The order the scheduler really produces: another task's rollback is
+    queued on the worker right behind the fetch, so it runs before the fetch
+    resumes, and the fetch's credit still comes before the rollback's own
+    observation. The rollback discards the fetcher's row and names it."""
+    queued = asyncio.Event()
+
+    async def fetcher(sc):
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        queued.set()  # the closer wakes only once the fetch is on the worker's queue
+        return await cur.fetchone()
+
+    async def closer(sc):
+        await queued.wait()
+        await sc.rollback()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        fetch = asyncio.create_task(fetcher(sconn), name="fetcher")
+        await _as_task("closer", closer, sconn)
+        assert await fetch == (7,)
+    (line,) = _all_write_lines(caplog)
+    assert line.startswith(f"{WRITES}outcome=discarded by=ROLLBACK ")
+    assert "task=closer; theirs: 1 row(s) task=fetcher " in line
+    assert await _count(sconn) == 0
+
+
+async def test_a_cursor_remembers_the_count_after_its_own_statement_is_observed(sconn, caplog):
+    """A ROLLBACK cancelled mid-run has already run on the worker; the next
+    operation, an ``INSERT ... RETURNING`` that opens a new transaction,
+    settles it, which counts an end. The cursor must remember the count after
+    that observation: taken before it, the statement's own fetch would look
+    stale, and the rollback that later discards its row would not name it."""
+
+    async def is_cancelled(sc):
+        await sc._conn.rollback()  # ran on the worker; its coroutine never resumed
+        sc._txn_hold.cancelled_closer = ("ROLLBACK", "ROLLBACK", *_txn_hold._task())
+
+    async def writes_and_reads_back(sc):
+        ended = sc._txn_hold.ended
+        cur = await sc.execute("INSERT INTO t VALUES (7) RETURNING x")
+        assert sc._txn_hold.ended == ended + 1, "the fixture's cancelled rollback was not settled"
+        assert await cur.fetchone() == (7,)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("closer", is_cancelled, sconn)
+        await _as_task("fetcher", writes_and_reads_back, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _all_write_lines(caplog)
+    assert "task=culprit; theirs: 1 row(s) task=fetcher " in line
+    assert await _count(sconn) == 0
