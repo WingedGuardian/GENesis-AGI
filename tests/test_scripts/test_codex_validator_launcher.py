@@ -821,6 +821,37 @@ def test_owner_branch_refusals_precede_profile_writes_or_inspection(branch_launc
     assert not home.exists() and not inspections and not executions
 
 
+@pytest.mark.parametrize("operation", ["check", "run"])
+def test_deploy_during_version_probe_stops_native_inspection(branch_launch, monkeypatch, operation):
+    module, _, _, _, _, inspections, executions, invoke, prepared, _ = branch_launch
+    prepared()
+    events = []
+
+    def guard():
+        events.append("guard")
+        if "version" in events:
+            raise ValueError("fixture deployment started")
+
+    monkeypatch.setattr(module, "check_no_deploy", guard)
+    monkeypatch.setattr(module, "check_binary", lambda *a, **kw: events.append("version"))
+    assert invoke(operation) != 0
+    assert events == ["guard", "version", "guard"]
+    assert not inspections and not executions
+
+
+@pytest.mark.parametrize("operation", ["check", "run"])
+def test_source_change_during_version_probe_stops_native_inspection(branch_launch, monkeypatch, operation):
+    module, runtime, _, _, _, inspections, executions, invoke, prepared, _ = branch_launch
+    prepared()
+
+    def changed(*args, **kwargs):
+        (runtime / "scripts/hooks/probe.py").write_bytes(b"changed during version probe\n")
+
+    monkeypatch.setattr(module, "check_binary", changed)
+    assert invoke(operation) == 2
+    assert not inspections and not executions
+
+
 def test_branch_rechecks_sources_after_inspection_before_trust_append(branch_launch, monkeypatch):
     module, runtime, branch, head, home, inspections, executions, invoke, _, _ = branch_launch
     original = module.inspect

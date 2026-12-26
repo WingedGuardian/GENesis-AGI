@@ -617,6 +617,7 @@ def test_the_no_delta_path_retires_it_only_when_the_server_answers_health(tmp_pa
             "set -Eeuo pipefail\n"
             + _block(text, "success-degraded-subsystems")
             + f"_server_health_ok() {{ {'return 0' if healthy else 'return 1'}; }}\n"
+            "_align_harness_pins() { :; }\n"
             "_latest_update_status() { echo success; }\n"
             "_record_update_history() { :; }\n"
             f"WERE_RUNNING=({'genesis-server' if running else ''})\n"

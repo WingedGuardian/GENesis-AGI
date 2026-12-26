@@ -250,6 +250,13 @@ def test_no_unisolated_local_yaml_resolver():
     shared_seam_users = {
         "security/immunity.py",  # _user_config_dir()/ws3_immunity.local.yaml + _resolve_overlay_path
         "ledger/learned_knobs.py",  # _user_config_dir()/<stem>.local.yaml (user-dir-always)
+        # Approval-gate guard: names the gate's overlay files (repo sibling and
+        # _user_config_dir()/<name>) to refuse writes on them; reads go through
+        # _resolve_overlay_path / load_autonomous_cli_policy.
+        "dashboard/_gate_paths.py",
+        # Also names file_viewer_secrets.local.yaml, only to REFUSE writes to
+        # it in the config editor.
+        "dashboard/routes/config.py",
     }
     # Files that merely MENTION ".local.yaml" in a message/help string.
     # cc/conversation.py: a WARNING emitted when CC failover finds no usable
@@ -265,10 +272,7 @@ def test_no_unisolated_local_yaml_resolver():
     # messages, including one inside the constant program it runs on a peer.
     # inbox/sync_health.py: reads the overlay through genesis.inbox.config, which
     # routes via merge_local_overlay; the path appears only in its alert text.
-    # dashboard/routes/config.py: names file_viewer_secrets.local.yaml only to
-    # REFUSE writes to it in the config editor; it never reads an overlay.
     prose_mentions = {
-        "dashboard/routes/config.py",
         "inbox/sync_health.py",
         "mcp/health/reflex_status.py",
         "cc/conversation.py",
