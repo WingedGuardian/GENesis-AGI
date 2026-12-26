@@ -75,6 +75,7 @@ async def campaigns_list():
     from datetime import UTC, datetime
 
     from genesis.db.crud import campaigns as crud
+    from genesis.env import user_timezone
 
     runner = getattr(rt, "_campaign_runner", None)
     today = datetime.now(UTC).isoformat()[:10]
@@ -91,11 +92,7 @@ async def campaigns_list():
             counts = counts_all.get(c["id"], {})
             today_cost = cost_all.get(c["id"], 0.0)
             latest = latest_all.get(c["id"])
-            last_tick = (
-                (latest.get("finished_at") or latest.get("started_at"))
-                if latest
-                else c.get("last_run_at")
-            )
+            last_tick = latest["started_at"] if latest else c.get("last_run_at")
             items.append({
                 "id": c["id"],
                 "name": c["name"],
@@ -118,7 +115,7 @@ async def campaigns_list():
                 "next_fire": _next_fire(runner, c["name"]),
                 "pending_session": bool(state.get("_pending_session_id")),
             })
-        return jsonify({"campaigns": items, "count": len(items)})
+        return jsonify({"campaigns": items, "count": len(items), "timezone": user_timezone()})
     except Exception:
         logger.exception("Campaigns list failed")
         return jsonify({"error": "Failed to list campaigns"}), 500

@@ -45,7 +45,7 @@
               <div><div style="font-size:.7rem; color:var(--color-text-secondary);">Next fire</div>
                 <div style="font-size:.85rem;" x-text="c.next_fire ? new Date(c.next_fire).toLocaleString() : (c.status==='paused' ? 'paused' : '—')"></div></div>
               <div><div style="font-size:.7rem; color:var(--color-text-secondary);">Last tick</div>
-                <div style="font-size:.85rem;" x-text="c.last_tick ? new Date(c.last_tick).toLocaleString() : '—'"></div>
+                <div style="font-size:.85rem;" x-text="c.last_tick ? $store.genesisDashboard.formatCampaignTime(c.last_tick) : '—'"></div>
                 <div x-show="c.last_outcome" style="font-size:.72rem; color:var(--color-text-secondary);"
                      x-text="c.last_outcome + (c.last_skip_reason ? ' (' + c.last_skip_reason + ')' : '')"></div></div>
               <div><div style="font-size:.7rem; color:var(--color-text-secondary);">Today / cap</div>
