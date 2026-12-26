@@ -4825,7 +4825,7 @@ Self-improvement loops and the instrumentation that keeps them honest.
 ```yaml subsystem-map
 entry: learning-evaluation
 modules: [learning, eval, experimentation, feedback, calibration, ledger, transcript_analytics]
-verified: 242ea4a32 2026-11-30
+verified: a07abcd 2026-12-26
 ```
 
 - **eval/ego_runtime**: opt-in canonical proposal-operation probes using fresh
@@ -4968,9 +4968,16 @@ verified: 242ea4a32 2026-11-30
 - **learning/** is the de-facto cron host: `rt._learning_scheduler` registers
   ~20+ jobs well beyond learning (recovery orchestrator, reapers, email-gate
   drain, retention sweeps, plus the eval/feedback jobs below). CronTrigger
-  discipline is load-bearing here. Loops that actually run: triage pipeline,
-  procedural extraction (extract → judge → promote hourly, novelty +
-  contradiction gates), weekly skill evolution, daily triage calibration.
+  discipline is load-bearing here. Loops that actually run: procedural
+  extraction (extract → judge → promote hourly, novelty + contradiction gates),
+  weekly skill evolution, daily triage calibration. The **triage pipeline**
+  (`learning/pipeline.py`) is wired into Genesis's own conversation loop
+  (Telegram, dashboard) rather than terminal Claude Code sessions; its
+  `retrospective_triage` job and downstream tables (`retrospective` /
+  `cc_debrief` observations, `speculative_claims`, `behavioral_corrections`,
+  `capability_gaps`) produce rows only when Genesis-hosted turns run (on a
+  terminal-only install, `retrospective_triage` has not run since 2026-05-08
+  and those stores hold 0 rows).
   Weekly skill evolution is **propose-only** (autonomous auto-apply retired
   2026-08-01, #1276): it STAGES every SKILL.md edit (MINOR and larger) as a
   `skill_proposal` observation for human/CC review and never writes a skill
@@ -5365,11 +5372,15 @@ verified: 242ea4a32 2026-11-30
   (calibration + bench both use it — don't add inline copies).
 - **feedback/**: the Outcome Bus (`outcome_events`) — **write-path LIVE
   (harvest 8:45/20:45 + the first real-time emits: task executor COMPLETED/
-  FAILED, WS-2 P1b); read-path PARTIAL** — the ego-ECE calibration consumer is
-  LIVE (`feedback/calibration.py::compute_ego_calibration` reads T1 ground-truth
-  rows via `outcome_events.calibration_pairs(tier=1)`, scheduled from
-  `runtime/init/learning.py` → one `ego_calibration_snapshots` row per run); the
-  broader grading/reinforcement read path stays DARK until the P2 grader lands.
+  FAILED, WS-2 P1b); read-path SCHEDULED / NO OUTPUT YET** — the ego-ECE
+  calibration consumer (`feedback/calibration.py::compute_ego_calibration`,
+  scheduled from `runtime/init/learning.py`) runs twice daily and reads Tier-1
+  ground-truth rows via `outcome_events.calibration_pairs(tier=1)`, but writes
+  a row to `ego_calibration_snapshots` only once Tier-1 ego outcomes exist;
+  because ego rows on the outcome bus are currently Tier 2 or Tier 3, it skips
+  with `no T1 rows yet — skipping snapshot` (283 runs, 0 snapshots written on
+  the measured install). The broader grading/reinforcement read path stays DARK
+  until the P2 grader lands.
   Tier taxonomy is load-bearing: Tier-1 ground truth outranks user approval.
   `record_outcome` must never raise. Deliberately "observation, not
   reinforcement" — don't rename toward RL.
