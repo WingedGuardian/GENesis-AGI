@@ -111,6 +111,20 @@
       "type": "Hex High Entropy String",
       "sha1": "df16d8974e785b2e9b391d48cb551bc4f0d49013",
       "reason": "Public main Git commit ID in the generated merge message for PR 5983. Its SHA-1 matches the detector digest."
+    },
+    {
+      "commit": "03c400d8ced723dea79d66cc0791fbc96733afa2",
+      "path": "scripts/antigravity_workspace.py",
+      "type": "Hex High Entropy String",
+      "sha1": "3faf38fdaaf9aab17cb5e6a4d15ebe325ba23457",
+      "reason": "Public Antigravity 1.6.1 Linux x64 executable SHA-256 in PR 6055, verified against the release pin in PR 5989."
+    },
+    {
+      "commit": "03c400d8ced723dea79d66cc0791fbc96733afa2",
+      "path": "scripts/antigravity_workspace.py",
+      "type": "Hex High Entropy String",
+      "sha1": "b29a7d93acdc1db9d252daef5fea2eabbfa9b721",
+      "reason": "Public Antigravity 1.6.2 Linux x64 executable SHA-256 in PR 6055, verified against the release pin in PR 6077."
     }
   ]
 }
