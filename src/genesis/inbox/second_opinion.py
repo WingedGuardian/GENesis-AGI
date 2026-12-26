@@ -105,6 +105,31 @@ class Opinion:
     #: True when the evaluation had no Evidence section, so the second model
     #: read the source only (D10).
     source_only: bool = False
+    #: The matched item's position among the evaluation's parsed
+    #: recommendations, and that item's own action as its vocabulary spells it
+    #: ("" when it is not a vocabulary word, a BUILD item included).
+    index: int = -1
+    first: str = ""
+
+
+@dataclass(frozen=True)
+class Split:
+    """One item the two evaluations recommend differently (D18)."""
+
+    index: int
+    title: str  # the first evaluation's item title
+    first: str  # its action
+    second: str  # the second model's; both are vocabulary words
+
+
+@dataclass(frozen=True)
+class Splits:
+    """What follow-up creation may take from the second opinion (D5, D20):
+    vocabulary words and the first evaluation's own titles, never model prose."""
+
+    items: tuple[Split, ...]
+    #: The response file both recommendations are in.
+    response_name: str
 
 
 @dataclass(frozen=True)
@@ -526,6 +551,7 @@ async def _parse(
         for title in {item.rec.item_title, *([sent] if sent else [])}:
             by_title.setdefault(_title_key(title), []).append(item)
     lone = len(items) == 1 and len(entries) == 1
+    position = {id(item): n for n, item in enumerate(items)}
     answered: set[int] = set()
     opinions = []
     for entry in entries:
@@ -552,10 +578,17 @@ async def _parse(
                 unverified=_strings(entry.get("unverified")),
                 matched=item is not None,
                 source_only=bool(item and not item.has_evidence),
+                index=position[id(item)] if item else -1,
+                first=_own_word(item.rec) if item else "",
             )
         )
     unanswered = tuple(i.rec.item_title for i in items if id(i) not in answered)
     return tuple(opinions), unanswered
+
+
+def _own_word(rec: Recommendation) -> str:
+    key = normalise_action(rec.action)
+    return {normalise_action(w): w for w in _VOCABULARY[_class(rec)]}.get(key, "")
 
 
 def _title_key(title: str) -> str:
@@ -644,19 +677,75 @@ def render(opinion: SecondOpinion) -> str:
 
 
 def compose(output_text: str, opinion: SecondOpinion | None) -> str:
-    """The text the writer receives: the evaluation untouched, then the section.
+    """The text the writer receives; see ``composed``."""
+    return composed(output_text, opinion)[0]
 
-    The section is checked against the parsers that read the evaluation; one it
-    would disturb is replaced by the "render check" absence (D16).
+
+def splits(output_text: str, opinion: SecondOpinion | None, response_name: str) -> Splits | None:
+    """The differing items of a response that shows both recommendations."""
+    found = composed(output_text, opinion)[1]
+    return Splits(found, response_name) if found is not None else None
+
+
+def composed(
+    output_text: str, opinion: SecondOpinion | None
+) -> tuple[str, tuple[Split, ...] | None]:
+    """The text the writer receives, and the items recommended differently.
+
+    The evaluation stays one untouched run, followed by the section; where
+    the two recommendations differ, one split line per item comes first (D4,
+    D18). The section is checked against the parsers that read the
+    evaluation; one that would disturb them is replaced by the "render check"
+    absence (D16). The split lines are checked the same way and left out
+    alone when they would (a recommendation before the first heading takes
+    its title from the first line).
+
+    The second value is None when the text does not show the second
+    recommendation (no pass, an absence, a replaced section): a follow-up
+    must never point at a recommendation the file does not hold.
     """
     if opinion is None:
-        return output_text
+        return output_text, None
     section = render(opinion)
-    composed = f"{output_text}\n\n{section}"
-    if _disturbs(section, composed, output_text):
+    text = f"{output_text}\n\n{section}"
+    if opinion.reason is not None:
+        return text, None
+    if _disturbs(section, text, output_text):
         logger.warning("Inbox second opinion: render check replaced the section")
-        composed = f"{output_text}\n\n{_absent('render check')}"
-    return composed
+        return f"{output_text}\n\n{_absent('render check')}", None
+    found = _differing(output_text, opinion)
+    lines = "".join(f"{_split_line(s, output_text)}\n" for s in found)
+    if lines and not _disturbs(section, f"{lines}\n{text}", output_text):
+        text = f"{lines}\n{text}"
+    elif lines:
+        logger.warning("Inbox second opinion: split lines left out (they would change a parse)")
+    return text, found
+
+
+def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
+    """Matched answers whose word differs from the item's own (D18).
+
+    A capability-build item is never compared (its ``first`` is ""), and an
+    answer is compared only with the recommendation at its own position, by
+    the same parse follow-up creation uses.
+    """
+    recs = parse_recommendations(output_text)
+    return tuple(
+        Split(o.index, o.title, o.first, o.recommendation)
+        for o in opinion.opinions
+        if o.matched
+        and o.first
+        and 0 <= o.index < len(recs)
+        and recs[o.index].item_title == o.title
+        and normalise_action(o.first) != normalise_action(o.recommendation)
+    )
+
+
+def _split_line(split: Split, output_text: str) -> str:
+    # Item numbers, never titles: the line carries no model- or page-written text.
+    one = len(parse_recommendations(output_text)) == 1
+    which = "" if one else f" (item {split.index + 1})"
+    return f"Split verdict{which}: Opus {split.first}, Gemini {split.second}"
 
 
 def _disturbs(section: str, composed: str, output_text: str) -> bool:

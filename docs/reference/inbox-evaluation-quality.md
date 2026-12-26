@@ -129,7 +129,22 @@ or point the call site at another provider, to change that.
 Only the response file carries the section. The URL checks, follow-ups, the
 build lane, the baseline, triage and memory extraction read the evaluation
 alone, so the second model's wording cannot trigger a retry, hide an uncovered
-URL or create a follow-up. Its strings are written as quoted lines with
+URL or create a follow-up.
+
+**When the two recommendations differ.** The file starts with one line,
+"Split verdict: Opus <X>, Gemini <Y>" (with several items, one line per
+differing item, "Split verdict (item N): ...", where N counts the
+evaluation's recommendations in order), then the evaluation unchanged.
+A capability-build item is never compared. Follow-up creation takes only the
+second model's recommendation word, never its text: the follow-up the
+evaluation creates for that item ends its reason with "Gemini recommends
+<Y>.", and when the evaluation would leave the item without a visible row
+(IGNORE or potential_skip, or WATCH and bookmark, whose rows are tabled) while
+the second model recommends adopt, adapt or explore, one low-priority,
+unpinned follow-up is created: "[SPLIT] <title>: Gemini recommends <Y>, Opus
+<X>. Both are in <response file>." It is created once per item and
+recommendation, and only when the response file was written and shows the
+second opinion. Its strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the
 recommendation parser and the Source-field reader; a section that would change
 either is replaced by "not available (render check)". Every failure (an

@@ -11,7 +11,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -56,6 +56,9 @@ from genesis.inbox.url_coverage import (
 from genesis.observability.failure_details import failure_details
 from genesis.security import ContentSanitizer, ContentSource
 from genesis.util.tz import parse_utc_iso
+
+if TYPE_CHECKING:
+    from genesis.inbox.second_opinion import Splits
 
 logger = logging.getLogger(__name__)
 
@@ -2678,14 +2681,72 @@ class InboxMonitor:
             retired += n
         return retired
 
+    #: Actions that mean "do something": a second model saying one of these
+    #: about an item this evaluation leaves without a visible row is a split
+    #: the owner should see (D19).
+    _ACTING = frozenset({"adopt", "adapt", "explore"})
+
+    async def _create_split_follow_up(
+        self, rec, split, response_name: str, batch_id: str, source_name: str, source_session
+    ) -> bool:
+        """One ``[SPLIT]`` row for an item this evaluation would leave unseen.
+
+        Only when this evaluation's action creates no visible follow-up (it is
+        skipped, or its row is ``tabled``) and the second model's is an acting
+        one. A real follow-up, never ``tabled``: tabled rows are not shown.
+        """
+        import hashlib
+        import sqlite3
+
+        from genesis.db.crud import follow_ups
+        from genesis.inbox.recommendation import normalise_action
+
+        mapping = self._ACTION_MAP.get(normalise_action(rec.action))
+        visible = mapping is not None and mapping[3] != "tabled"
+        second = normalise_action(split.second)
+        if visible or second not in self._ACTING:
+            return False
+        title = rec.item_title or "Untitled"
+        basis = f"inbox_second_opinion|{self._item_primary(title)}|{second}"
+        dedup_key = hashlib.sha256(basis.encode()).hexdigest()
+        if await follow_ups.exists_by_dedup_key(self._db, dedup_key):
+            return False
+        try:
+            await follow_ups.create(
+                self._db,
+                content=(
+                    f"[SPLIT] {title}: Gemini recommends {split.second}, Opus {split.first}. "
+                    f"Both are in {response_name}."
+                ),
+                source="inbox_evaluation",
+                reason=f"Inbox evaluation {batch_id[:8]}: {source_name}. The two evaluations disagree.",
+                strategy="user_input_needed",
+                priority="low",
+                pinned=False,
+                kind="follow_up",
+                domain=("internal" if rec.classification == "genesis" else "user_world"),
+                dedup_key=dedup_key,
+                source_session=source_session,
+            )
+        except sqlite3.IntegrityError:
+            return False  # another writer created this row first
+        return True
+
     async def _create_follow_ups_from_eval(
         self,
         evaluation_text: str,
         batch_id: str,
         source_files: list[str],
         source_session: str | None = None,
+        second_opinion: Splits | None = None,
     ) -> int:
         """Parse Recommendation blocks and create follow-ups for actionable items.
+
+        ``second_opinion`` names the items a second model recommended
+        differently (D18-D20): the row this evaluation creates for such an item
+        says so in its reason, and an item it would leave without a visible row
+        gets one ``[SPLIT]`` row when the second model recommends acting.
+        Without it, nothing changes.
 
         Returns the number of follow-ups created.
         """
@@ -2702,9 +2763,23 @@ class InboxMonitor:
 
         build_lane_live = self._build_lane_live()
 
-        for rec in recs:
+        splits = {s.index: s for s in second_opinion.items} if second_opinion else {}
+
+        for index, rec in enumerate(recs):
             action_key = normalise_action(rec.action)
             build_fallback = action_key == "build" and not build_lane_live
+            split = splits.get(index)
+            if split is not None and (split.title != rec.item_title or action_key == "build"):
+                split = None  # not this item's answer, or a build item (never compared)
+            if split is not None:
+                try:
+                    created += await self._create_split_follow_up(
+                        rec, split, second_opinion.response_name, batch_id, source_name,
+                        source_session,
+                    )
+                except Exception:
+                    # The evaluation's own rows must not depend on the split row.
+                    logger.warning("Inbox split follow-up failed", exc_info=True)
             if not rec.is_actionable and not build_fallback:
                 continue
 
@@ -2759,6 +2834,8 @@ class InboxMonitor:
                 f"Inbox evaluation {batch_id[:8]}: {source_name}. "
                 f"Confidence: {rec.confidence}. Effort: {rec.effort}."
             )
+            if split is not None:
+                reason += f" Gemini recommends {split.second}."
             if build_fallback:
                 reason += (
                     " Build lane not live — capability-build verdict recorded "
