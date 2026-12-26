@@ -2572,7 +2572,9 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
 2. **Follow the split.** If the spec has a `PR-shape: SPLIT` plan, open those PRs.
    Each one carries one concern and names the PRs it depends on. Open them in
    dependency order against main; a PR whose dependency has not merged waits as
-   a branch, or opens stacked with its base named. Being a rework is not itself
+   a branch, or opens against main too, built on that dependency's branch and
+   naming it in the body (never with its base set to that branch: #2035). Being
+   a rework is not itself
    a reason to stay unsplit, and a better split is a deviation (item 4), not a
    reason to skip splitting. If the spec has no split, size each PR by the rule
    in `.claude/docs/premise-check.md` step 6: under 500 counted lines is the

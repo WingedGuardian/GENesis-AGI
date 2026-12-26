@@ -105,8 +105,10 @@ not build it. When you build a rework:
   base completes it too, so never put it on a PR that merges into another PR.
 - **Follow the spec's split plan.** Each PR carries one concern and names the
   PRs it depends on. Open them in dependency order against main; a PR whose
-  dependency has not merged waits as a branch, or opens stacked with its base
-  named. Being a rework is not itself a reason to stay unsplit.
+  dependency has not merged waits as a branch, or opens against main too, built
+  on that dependency's branch and naming it in the body (never with its base
+  set to that branch: CI does not run there). Being a rework is not itself a
+  reason to stay unsplit.
 - **Size every PR in counted lines** (`python3 scripts/pr_shape.py --base origin/main`; the rule is in `.claude/docs/premise-check.md`, step 6).
   - Under 500 is the target.
   - From 500 to 1,000, add a `Shape:` line to the PR body saying why it cannot
@@ -114,7 +116,9 @@ not build it. When you build a rework:
   - Over 1,000 needs the owner's approval: ask in the acknowledgement or the
     PR body; the owner decides before merge.
 
-  Size a stacked PR against its parent branch, not main.
+  Size a PR built on another PR's branch against that branch, not main: that
+  is its own change. Until the earlier PR merges, a count against main includes
+  both.
 
   This is a guideline: from 500 to 1,000, a stated, legitimate reason is enough.
 - **Report against the spec** in each PR body:
