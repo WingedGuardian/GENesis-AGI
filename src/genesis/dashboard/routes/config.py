@@ -8,16 +8,37 @@ Serves three categories of editable files:
 
 from __future__ import annotations
 
+import asyncio
+import locale
 import logging
+import os
+import stat
 from pathlib import Path
 
 import yaml
 from flask import jsonify, request
 
+from genesis._config_overlay import ConfigWriteLockError, config_write_lock
+from genesis.autonomy.cli_policy import evaluate_autonomous_cli_policy, policy_defaults
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard._blueprint import blueprint
+from genesis.dashboard._gate_paths import (
+    LOCK_WAKES_GATE_ERROR,
+    _gate_files,
+    _resolve_or_none,
+    lock_wakes_gate,
+    on_gate_chain,
+)
+from genesis.dashboard.routes.settings import (
+    _notify_gate_disabled,
+    _notify_gate_disabled_latent,
+)
 from genesis.env import cc_project_dir
 from genesis.identity import paths as identity_paths
+from genesis.mcp.health.settings import (
+    resolve_gate_disable_alert as _resolve_gate_disable_alert,
+)
+from genesis.util.atomic import atomic_write_text
 from genesis.util.resolve import resolve_refusing_loops
 
 logger = logging.getLogger(__name__)
@@ -254,18 +275,31 @@ def config_file_update(name: str):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
     layer = _layer_name(name)
     if layer:
+        # save_layer refuses a local layer on the gate's lookup chain itself.
         body, status = identity_layer.save_layer(_IDENTITY_DIR, layer, content, data.get("version"))
         return jsonify(body), status
 
-    target, allowed_dir = _resolve_file_for_write(name)
+    return _save_config_file(name, content, data)
 
-    if target is None or allowed_dir is None:
-        return jsonify({"error": "file not found"}), 404
-    if not target.resolve().is_relative_to(allowed_dir.resolve()):
-        return jsonify({"error": "path traversal blocked"}), 403
+
+def _save_config_file(name: str, content: str, data: dict):
+    try:
+        target, allowed_dir = _resolve_file_for_write(name)
+        if target is None or allowed_dir is None:
+            return jsonify({"error": "file not found"}), 404
+        resolved = resolve_refusing_loops(target)
+        if not resolved.is_relative_to(allowed_dir.resolve()):
+            return jsonify({"error": "path traversal blocked"}), 403
+    except (OSError, RuntimeError, _GatePolicyUnavailable):
+        return jsonify({"error": "Could not inspect the file"}), 403
+
+    # The gate check is picked by the file the name resolves to, not by the
+    # name: a gate file reached through any other name (a memory file the
+    # user overlay links to) is judged and validated as the gate file it is.
+    gated = _is_gate_file(resolved)
 
     # YAML validation
-    if name.endswith(".yaml"):
+    if gated or name.endswith(".yaml"):
         try:
             yaml.safe_load(content)
         except yaml.YAMLError as exc:
@@ -275,13 +309,95 @@ def config_file_update(name: str):
             else:
                 detail = str(exc)
             return jsonify({"error": f"Invalid YAML: {detail}"}), 422
+        except (ValueError, OverflowError, RecursionError):
+            return jsonify({"error": "Invalid YAML"}), 422
 
+    if not gated:
+        return _save_text(name, resolved, content)
+
+    # Taking the lock for the first time creates it; judged before, like any
+    # created entry.
+    if lock_wakes_gate():
+        return jsonify({"error": LOCK_WAKES_GATE_ERROR}), 403
+    # Wait for managed writers on the Flask worker. Only post-commit alert
+    # actions run on the shared runtime loop.
+    try:
+        response, action = asyncio.run(_save_policy(name, target, resolved, content, data))
+    except ConfigWriteLockError:
+        return jsonify({"error": "Could not lock the local configuration directory"}), 503
+    except _InvalidPolicy:
+        return jsonify({"error": "Invalid approval policy"}), 422
+    except _GatePolicyUnavailable:
+        return jsonify({"error": "Could not safely read or modify the approval policy"}), 403
+    except OSError:
+        logger.exception("Failed to publish approval policy")
+        return jsonify({"error": "write failed"}), 500
+    if action is not None:
+        _on_runtime(_report_transition(*action))
+    return response
+
+
+def _save_text(name: str, target: Path, content: str):
     try:
         target.write_text(content, encoding="utf-8")
         return jsonify({"status": "ok", "name": name, "path": str(target.resolve())})
     except Exception as exc:
         logger.error("Failed to write config file %s: %s", name, exc, exc_info=True)
         return jsonify({"error": "write failed"}), 500
+
+
+async def _save_policy(name: str, target: Path, resolved: Path, content: str, data: dict):
+    async with config_write_lock():
+        if _resolve_or_none(target) != resolved:
+            raise _GatePolicyUnavailable
+        before, after, identity = _policy_states(resolved, content)
+        disabled = {key for key in before if before[key] and not after[key]}
+        if disabled and data.get("confirm_disable_approval_gate") is not True:
+            return (jsonify({
+                "error": "confirmation required: turn the approval gate off on the Settings page",
+                "details": (
+                    "This save disables mandatory approval for autonomous Claude Code "
+                    "sessions when the changed policy applies. Use Settings or repeat "
+                    "with confirm_disable_approval_gate=true."
+                ),
+            }), 409), None
+
+        _write_whole(resolved, content, identity)
+        action = None
+        restored = not before["active"] and after["active"]
+        if disabled or restored:
+            where = None
+            if disabled:
+                if "active" not in disabled:
+                    where = "the fallback overlay"
+                    if "base" in disabled:
+                        where = "the policy base file"
+                    elif "base" in before:
+                        where = "the policy base file with the fallback overlay"
+                logger.warning("Confirmed approval disable in %s via dashboard editor (%s)",
+                               where or "the active policy", name)
+            action = (resolved if where else None, where, disabled, restored)
+        return jsonify({"status": "ok", "name": name, "path": str(resolved)}), action
+
+
+async def _report_transition(
+    target: Path | None, where: str | None, disabled: set[str], restored: bool,
+):
+    # Another managed save may have superseded this action while it waited
+    # for the runtime loop. Never clear an alert on an uncertain reading.
+    async with config_write_lock():
+        current, _, _ = await asyncio.to_thread(_policy_states, target)
+        if restored and current["active"]:
+            await _resolve_gate_disable_alert("user via dashboard config editor")
+        # A later edit of the active overlay need not supersede a saved
+        # fallback. Check the affected sources and report the fresh state.
+        if not any(current.get(key) is False for key in disabled):
+            return
+    # Outreach can wait on external I/O. Keep it outside the write transaction.
+    if where is None:
+        await _notify_gate_disabled()
+    else:
+        await _notify_gate_disabled_latent(current["active"], where)
 
 
 @blueprint.route("/api/genesis/config-files/<path:name>", methods=["DELETE"])
@@ -313,6 +429,8 @@ def config_file_delete(name: str):
     index = _memory_index()
     if index is None or target.resolve() == index:
         return jsonify({"error": "MEMORY.md cannot be deleted"}), 403
+    if on_gate_chain(target):
+        return jsonify(_GATE_REFUSAL), 403
 
     from genesis.trash import TrashRefused, trash
 
@@ -401,13 +519,175 @@ def _readonly_config_name(basename: str) -> bool:
     return folded in _READONLY_CONFIGS or folded in _READONLY_OVERLAYS
 
 
+_GATE_POLICY = "autonomous_cli_policy.yaml"
+_GATE_REFUSAL = {
+    "error": "the approval gate's policy files are changed on the settings page, not via the config editor"
+}
+
+
+class _GatePolicyUnavailable(Exception):
+    """A required input or the prior policy cannot be established."""
+
+
+class _InvalidPolicy(Exception):
+    """The runtime could not evaluate a proposed policy."""
+
+
+def _regular(path: Path) -> os.stat_result | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _GatePolicyUnavailable from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise _GatePolicyUnavailable
+    return info
+
+
+def _text(path: Path) -> str | None:
+    """Mirror the loader's decoding defaults, without swallowing I/O failures."""
+    if (info := _regular(path)) is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise _GatePolicyUnavailable
+            with open(fd, closefd=False) as handle:
+                try:
+                    return handle.read()
+                except UnicodeDecodeError:
+                    return None
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as exc:
+        raise _GatePolicyUnavailable from exc
+
+
+def _is_gate_file(target: Path) -> bool:
+    """Match aliases even when the requested name is not YAML."""
+    base = _CONFIG_DIR / _GATE_POLICY
+    return any(_resolve_or_none(p) == target for p in (
+        base, base.with_suffix(".local.yaml"), *_gate_files(),
+    ))
+
+
+def _policy_states(target: Path | None, content: str | None = None):
+    """Evaluate the active policy first, then the fallbacks affected by target.
+
+    A delayed active notice needs only the effective state (target=None).
+    """
+    from genesis._config_overlay import _resolve_overlay_path, _user_config_dir
+
+    base = _CONFIG_DIR / _GATE_POLICY
+    sibling = base.with_suffix(".local.yaml")
+    # is_file() in the normal resolver can mask an inspection failure. Only
+    # an absent user overlay is safe to treat as missing during a save.
+    user = _user_config_dir() / sibling.name
+    user_present = _regular(user) is not None
+    overlay = _resolve_overlay_path(base)
+    if user_present and overlay != user:
+        raise _GatePolicyUnavailable
+    base_r, overlay_r, sibling_r = map(_resolve_or_none, (base, overlay, sibling))
+    if target is not None and target not in (base_r, overlay_r, sibling_r):
+        raise _GatePolicyUnavailable
+    identity = _regular(target) if target is not None else None
+    base_text = _text(base)
+    layers: dict[str, Path | None] = {"active": overlay}
+    if target is not None and target in (base_r, sibling_r) and sibling_r != overlay_r:
+        layers["sibling"] = sibling
+    if target is not None and target == base_r:
+        layers["base"] = None
+    inputs = {
+        key: (p is not None and target == _resolve_or_none(p), _text(p) if p else None)
+        for key, p in layers.items()
+    }
+    defaults = policy_defaults()
+
+    def states(candidate: str | None, replacing: bool) -> dict[str, bool]:
+        return {
+            key: evaluate_autonomous_cli_policy(
+                candidate if replacing and target == base_r else base_text,
+                candidate if replacing and changed else text,
+                defaults, base,
+            ).manual_approval_required
+            for key, (changed, text) in inputs.items()
+        }
+
+    try:
+        before = states(None, False)
+    except Exception as exc:
+        raise _GatePolicyUnavailable from exc
+    if content is None:
+        return before, before, identity
+    try:
+        try:
+            candidate = content.encode("utf-8").decode(locale.getpreferredencoding(False))
+        except UnicodeDecodeError:
+            candidate = None
+        return before, states(candidate, True), identity
+    except Exception as exc:
+        raise _InvalidPolicy from exc
+
+
+def _write_whole(target: Path, content: str, identity: os.stat_result | None) -> None:
+    """Require the same write access as a direct edit without truncating the file."""
+    if identity is None:
+        atomic_write_text(target, content, encoding="utf-8", overwrite=False)
+        return
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not os.path.samestat(info, identity):
+                raise _GatePolicyUnavailable
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise _GatePolicyUnavailable from exc
+    atomic_write_text(target, content, encoding="utf-8", mode=stat.S_IMODE(info.st_mode))
+
+
+def _log_notice_failure(future) -> None:
+    if not future.cancelled() and future.exception() is not None:
+        logger.error("Approval-gate notice failed", exc_info=future.exception())
+
+
+def _on_runtime(coro) -> None:
+    """Send a gate notice on the runtime loop without failing the save. With no
+    runtime configured (tests, a bare app) it runs here; with one configured but
+    not running (startup, shutdown) it is skipped and logged, since its outreach
+    objects belong to that loop."""
+    from flask import current_app
+
+    try:
+        loop = current_app.config.get("GENESIS_EVENT_LOOP")
+        if loop is None:
+            asyncio.run(coro)
+        elif loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            future.add_done_callback(_log_notice_failure)
+        else:
+            coro.close()
+            logger.error("Approval-gate notice not sent: the runtime loop is not running")
+    except Exception:
+        coro.close()
+        logger.error("Approval-gate notice not sent", exc_info=True)
+
+
 def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:
     """Resolve a file name to (target_path, allowed_directory) for write operations."""
+    def existing(candidate: Path) -> bool:
+        if _is_gate_file(resolve_refusing_loops(candidate)):
+            return _regular(candidate) is not None
+        return candidate.is_file()
+
     if name.endswith(".yaml"):
         if _readonly_config_name(name.split("/")[-1]):
             return None, None  # blocked — matches MCP settings readonly policy
         candidate = _CONFIG_DIR / name
-        if candidate.is_file():
+        if existing(candidate):
             # Judged by the file a symlink lands on too, so an alias with an
             # ordinary name cannot reach a read-only config.
             if _readonly_config_name(candidate.resolve().name):
@@ -418,7 +698,7 @@ def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:
     if name.startswith("memory/"):
         mem_name = name[len("memory/"):]
         candidate = _MEMORY_DIR / mem_name
-        if candidate.is_file():
+        if existing(candidate):
             return candidate, _MEMORY_DIR
         return None, None
 
@@ -431,7 +711,7 @@ def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:
     # ``is_relative_to`` on the resolved target, so this cannot escape the dir.
     basename = name.split("/")[-1]
     candidate = _IDENTITY_DIR / basename
-    if candidate.is_file():
+    if existing(candidate):
         return candidate, _IDENTITY_DIR
     example = _IDENTITY_DIR / f"{basename}.example"
     if example.is_file() and candidate.parent.resolve() == _IDENTITY_DIR.resolve():

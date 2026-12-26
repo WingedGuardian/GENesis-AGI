@@ -7,6 +7,7 @@ import logging
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,10 +93,9 @@ class AutonomousCliPolicy:
         return asdict(self)
 
 
-def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
-    """Load policy from YAML with env fallback defaults."""
-    cfg_path = path or _CONFIG_PATH
-    defaults = AutonomousCliPolicy(
+def policy_defaults() -> AutonomousCliPolicy:
+    """Snapshot the environment once for all evaluations of a change."""
+    return AutonomousCliPolicy(
         autonomous_cli_fallback_enabled=_env_bool(
             "GENESIS_AUTONOMOUS_CLI_FALLBACK_ENABLED", True,
         ),
@@ -116,14 +116,18 @@ def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
         source="env_defaults",
     )
 
+
+def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
+    """Read the live inputs, preserving the overlay loader's warning semantics."""
+    from genesis._config_overlay import merge_local_overlay
+
+    cfg_path = path or _CONFIG_PATH
+    defaults = policy_defaults()
     if not cfg_path.exists():
         return defaults
 
     try:
-        from genesis._config_overlay import merge_local_overlay
-
-        raw = yaml.safe_load(cfg_path.read_text()) or {}
-        raw = merge_local_overlay(raw, cfg_path)
+        text = cfg_path.read_text()
     except Exception:
         logger.warning(
             "Failed to load autonomous CLI policy from %s; using env defaults",
@@ -131,14 +135,54 @@ def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
             exc_info=True,
         )
         return defaults
+    return _evaluate(
+        text, lambda base: merge_local_overlay(base, cfg_path), defaults, cfg_path, logger.warning,
+    )
 
-    if not isinstance(raw, dict):
-        logger.warning(
-            "Autonomous CLI policy at %s is not a mapping; using env defaults",
-            cfg_path,
-        )
+
+def evaluate_autonomous_cli_policy(
+    base_text: str | None, overlay_text: str | None, defaults: AutonomousCliPolicy, path: Path,
+) -> AutonomousCliPolicy:
+    """Evaluate a snapshot without reading files, consulting the environment or logging.
+
+    None denotes an absent or undecodable input. Like merge_local_overlay in
+    non-strict mode, ignore malformed and non-mapping overlays.
+    """
+    from genesis._config_overlay import _deep_merge
+
+    def merge(base: dict) -> dict:
+        if overlay_text is None:
+            return base
+        try:
+            overlay = yaml.safe_load(overlay_text)
+        except Exception:
+            return base
+        return _deep_merge(base, overlay) if isinstance(overlay, dict) else base
+
+    return _evaluate(base_text, merge, defaults, path, None)
+
+
+def _evaluate(
+    base_text: str | None, merge: Callable[[dict], dict], defaults: AutonomousCliPolicy,
+    cfg_path: Path, warn: Callable | None,
+) -> AutonomousCliPolicy:
+    if base_text is None:
+        return defaults
+    try:
+        raw = merge(yaml.safe_load(base_text) or {})
+    except Exception:
+        if warn:
+            warn("Failed to load autonomous CLI policy from %s; using env defaults",
+                 cfg_path, exc_info=True)
         return defaults
 
+    if not isinstance(raw, dict):
+        if warn:
+            warn("Autonomous CLI policy at %s is not a mapping; using env defaults", cfg_path)
+        return defaults
+
+    # Only source loading falls back wholesale. Keep field conversions
+    # outside that handler so an unusable policy cannot look like defaults.
     # 0 = never re-ask is a LEGAL value: a plain `or 24` would swallow it and
     # max(1, …) would clamp it away, so parse None-aware and clamp only
     # negatives. (2026-08 storm follow-up: "no reminders" must be expressible.)
@@ -157,10 +201,8 @@ def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
             try:
                 _overrides[str(_pid)] = max(0, int(_hours))
             except (TypeError, ValueError):
-                logger.warning(
-                    "Ignoring non-integer reask_overrides entry %r: %r",
-                    _pid, _hours,
-                )
+                if warn:
+                    warn("Ignoring non-integer reask_overrides entry %r: %r", _pid, _hours)
 
     return AutonomousCliPolicy(
         autonomous_cli_fallback_enabled=bool(

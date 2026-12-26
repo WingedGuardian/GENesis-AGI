@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
+import time
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import wraps
 from pathlib import Path
@@ -11,6 +14,34 @@ from pathlib import Path
 from flask import Blueprint
 
 logger = logging.getLogger("genesis.dashboard")
+
+# The instant (``time.monotonic()``) _async_route handed the current handler's
+# coroutine to its loop: the same moment its own timeout starts. Set in the
+# Flask thread just before the hand-off; the coroutine sees it because the task
+# runs in a copy of that thread's context.
+_ROUTE_SUBMITTED_AT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "genesis_route_submitted_at", default=None
+)
+
+
+def route_submitted_at() -> float | None:
+    """When ``_async_route`` submitted this handler (monotonic), else None.
+
+    A handler with its own time budget counts from here, not from when the loop
+    got round to running it: under loop lag the difference is time the route's
+    timeout has already spent.
+    """
+    return _ROUTE_SUBMITTED_AT.get()
+
+
+@contextlib.contextmanager
+def _submit_stamp():
+    """Stamp the hand-off for the coroutine being submitted inside the block."""
+    token = _ROUTE_SUBMITTED_AT.set(time.monotonic())
+    try:
+        yield
+    finally:
+        _ROUTE_SUBMITTED_AT.reset(token)
 
 # Substrings that identify an asyncio *loop-binding* RuntimeError — a coroutine
 # or shared async object (aiosqlite connection, asyncio.Lock) reached on a loop
@@ -83,7 +114,8 @@ def _async_route(f=None, *, timeout: float | None = None):
 
             loop = current_app.config.get("GENESIS_EVENT_LOOP")
             if loop is not None and loop.is_running():
-                future = asyncio.run_coroutine_threadsafe(fn(*args, **kwargs), loop)
+                with _submit_stamp():
+                    future = asyncio.run_coroutine_threadsafe(fn(*args, **kwargs), loop)
                 try:
                     return future.result(timeout=timeout)
                 except FuturesTimeoutError:
@@ -118,7 +150,8 @@ def _async_route(f=None, *, timeout: float | None = None):
             # configured at all)
             loop = asyncio.new_event_loop()
             try:
-                return loop.run_until_complete(fn(*args, **kwargs))
+                with _submit_stamp():
+                    return loop.run_until_complete(fn(*args, **kwargs))
             except RuntimeError as exc:
                 # Only a loop-binding failure means "the handler touched a
                 # shared async object bound to the (absent) runtime loop" —

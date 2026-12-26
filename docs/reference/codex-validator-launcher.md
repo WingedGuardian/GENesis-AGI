@@ -81,7 +81,10 @@ hook-development selection do not reach the child environment.
 Pass the flag and qualified commit to every branch operation, including
 `prepare` and `login`. Those operations also require matching dependencies and
 absence of a detected deployment before creating profile state or launching a
-child. Source checks repeat around inspection and before foreground execution.
+child. For `check` and `run` the launcher rechecks sources and deployment after
+executable verification and immediately before native inspection. This
+is a point-in-time check. Source checks repeat around inspection and before
+foreground execution.
 The launcher prefers the qualified managed executable pair. If that release is
 absent, the executable pair resolved from PATH must pass the same check.
 `--allow-unqualified-binary` deliberately selects PATH and reports any drift.

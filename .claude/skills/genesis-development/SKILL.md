@@ -113,13 +113,14 @@ then on; work already done stays done. A session whose mission still says
   review. Unmerged PRs count against it only when its own remaining work cannot
   be built without them.
 - When a build or rebuilder session's next item depends on one of its own open
-  PRs, it bases the next branch on that PR's branch and opens a stacked PR that
-  names its base. When the next item needs the earlier code running, it adds the
-  earlier branch to this install's local integration branch with
-  `scripts/deploy_candidates add`, then `rebuild`, then a restart, and opens both
-  PRs with the order they must merge in. The script's header has the rules: a
-  stack goes on as its top branch, and `add --pr` refuses a PR whose base is not
-  main, so a stacked branch is added without `--pr`.
+  PRs, it bases the next branch on that PR's branch and opens the next PR
+  against main, naming that PR in the body. It never sets the base to that
+  PR's branch: no CI runs for that base, and on the public repo the branch's
+  next push is refused (#2035). When the next item needs the earlier code
+  running, it adds the earlier branch to this install's local integration
+  branch with `scripts/deploy_candidates add`, then `rebuild`, then a restart,
+  and opens both PRs with the order they must merge in. The script's header
+  has the rules: a stack goes on as its top branch.
   - This route is for building the next item, not for verifying the earlier one
     (build-session's "Verify BEFORE the PR" still governs that), and a branch on
     that skill's never-run list never goes on it.
