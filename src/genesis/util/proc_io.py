@@ -198,6 +198,69 @@ def held_kb(pid: int) -> int | str:
         return UNREADABLE
 
 
+def _pss_kb(text: str) -> int | None:
+    """Pss + SwapPss in kB from an ``smaps_rollup``, or None without a Pss line."""
+    pss = swap = None
+    for line in text.splitlines():
+        if line.startswith("Pss:"):
+            pss = int(line.split()[1])
+        elif line.startswith("SwapPss:"):
+            swap = int(line.split()[1])
+    return None if pss is None else pss + (swap or 0)
+
+
+def pss_swap_kb(pid: int) -> tuple[int | str, bool]:
+    """The process's proportional RAM + swap (Pss + SwapPss) in kB, ``GONE``
+    or ``UNREADABLE``, and whether that figure is the proportional one (False:
+    the RAM + swap stand-in described below).
+
+    Unlike ``held_kb`` (RSS + swap), a page shared by N processes counts 1/N in
+    each, so a sum over many copies of the same server is not inflated: on 103
+    MCP server processes MEASURED 2026-12-24, RSS + swap read 7,153 MB and
+    Pss + SwapPss 5,261 MB. Read like ``held_kb``: the process's own rollup,
+    else a live task's. When no rollup is readable but ``held_kb`` is, that
+    figure is returned instead, an upper bound, so a caller never reads less
+    than the process holds.
+    """
+    base = Path(_PROC) / str(pid)
+    text = ""
+    try:
+        text = (base / "smaps_rollup").read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        # A leader that exited while other threads run fails this read
+        # (MEASURED); the process is gone only if its task list is too.
+        pass
+    except OSError:
+        return held_kb(pid), False
+    try:
+        own = _pss_kb(text)
+        if own is not None:
+            return own, True
+        try:
+            tids = os.listdir(base / "task")
+        except (FileNotFoundError, ProcessLookupError):
+            return GONE, True
+        except OSError:
+            return held_kb(pid), False
+        for tid in sorted(tids):
+            if tid == str(pid):
+                continue
+            try:
+                task = (
+                    (base / "task" / tid / "smaps_rollup").read_bytes().decode("utf-8", "replace")
+                )
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return held_kb(pid), False
+            figure = _pss_kb(task)
+            if figure is not None:
+                return figure, True
+        return held_kb(pid), False
+    except (ValueError, IndexError):
+        return held_kb(pid), False
+
+
 def read_starttime(pid: int) -> int | None:
     """The pid's start time (field 22 of ``/proc/<pid>/stat``, in clock ticks), or None.
 

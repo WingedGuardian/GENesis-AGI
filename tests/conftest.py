@@ -799,6 +799,7 @@ def _reset_memory_alarm_breakdown():
     mp.setattr(errors, "_codex_mcp_cache", None)
     mp.setattr(errors, "_codex_mcp_blind_logged_at", None)
     mp.setattr(errors, "_codex_mcp_refresh_lock", None)
+    mp.setattr(errors, "_codex_mcp_row_unread_logged_at", None)
     # Same for the process_memory_high alarm: no real /proc scan by default.
     from genesis.sentinel.process_stop import Scan as _EmptyProcessScan
 

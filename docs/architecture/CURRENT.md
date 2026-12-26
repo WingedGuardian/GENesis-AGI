@@ -3864,8 +3864,21 @@ verified: 204c69c1f 2026-11-22
   `config/sentinel.yaml` (`propose_only` | `off`) +
   `GENESIS_CODEX_MCP_STOP_DISABLED=1`. Proposed early by the health alarm
   `infra:codex_mcp_held` (WARNING, tier 2 via `_TIER2_PATTERNS`), which fires
-  when that same `scan()` totals `codex_mcp_stop.propose_at_mb` (default 4096)
-  or more; the scan runs off-loop and is cached 60 s in `mcp/health/errors.py`.
+  when that same `scan()` totals `codex_mcp_stop.propose_at_mb` (default 3000)
+  or more of proportional memory (Pss + SwapPss per member,
+  `proc_io.pss_swap_kb`: a page shared by N processes counts 1/N in each, so
+  many copies of one server are not counted in full each; `Group.rss_kb` keeps
+  RAM+swap per process for the stop tool's report and the inventory, whose
+  `scan()` call skips the proportional read). While the alarm's `alert_events`
+  row is open it holds until the total falls below
+  `codex_mcp_stop.clear_below_mb` (default 80% of the line), so a reading at
+  the line raises one alarm, not one per crossing. No state is kept in memory:
+  the open row is read on each call inside the hold band, so every process
+  agrees with the awareness tick that writes it, and a restart there keeps the
+  alarm. A row read that fails inside the band reads unknown (the row stays
+  open), never "was not firing". A member whose `smaps_rollup` cannot be read
+  is counted at its RAM+swap, and the alert says how many were. The scan runs
+  off-loop and is cached 60 s in `mcp/health/errors.py`.
   Because that alarm does not clear by itself, `check_fire_alarms` lets a
   confirmed alarm that is stronger by the classifier's order (tier, then
   CRITICAL first) cancel (`resolved_by="superseded"`) a park whose triggering
@@ -3887,7 +3900,10 @@ verified: 204c69c1f 2026-11-22
   memory. See the [MCP process report](../reference/mcp-process-report.md) for
   limitations and the collection switch. Shadow evidence compares the
   scan-wide threshold with repeated post-unload growth on the verified
-  daemon. Sentinel's activation rule continues to use the raw threshold.
+  daemon. Both comparisons measure RAM+swap against their own 4096 MB line
+  (`codex_mcp_stop.SHADOW_RAM_SWAP_LINE_MB`), the alarm's rule before it moved
+  to proportional memory: `legacy_threshold_crossed` therefore no longer
+  mirrors the live alarm, which fires on `propose_at_mb` MB of Pss + SwapPss.
 - **sentinel/process_stop.py** (`python -m genesis.sentinel.process_stop`):
   the Failure Inventory remedy for ONE runaway process. Dry-run by default;
   `--execute` only inside an approved action. Resolves targets when it runs:
