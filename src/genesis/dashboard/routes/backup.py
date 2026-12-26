@@ -212,16 +212,25 @@ def _timer_state() -> dict:
 
 
 DROPIN_WAKES_GATE_ERROR = (
-    "the backup schedule's missing systemd drop-in directory is on the path the approval "
-    "gate loads its policy through; fix that link first"
+    "the backup schedule's systemd drop-in, or a directory it would create, is on the path "
+    "the approval gate loads its policy through; fix that link first"
 )
 
 
 def _dropin_wakes_gate() -> bool:
-    """Creating the drop-in's missing directories would wake a gate lookup link."""
-    from genesis.dashboard._gate_paths import created_by_mkdir, wakes_gate
+    """Writing the drop-in would change what the gate loads: creating its
+    missing directories wakes a gate lookup link, or the drop-in entry itself
+    is on the gate's chain (a link to it, or it a link into the policy).
+    Unresolvable: True."""
+    from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
 
-    return any(wakes_gate(d) for d in created_by_mkdir(_TIMER_DROPIN.parent))
+    if any(wakes_gate(d) for d in created_by_mkdir(_TIMER_DROPIN.parent)):
+        return True
+    try:
+        named = _TIMER_DROPIN.parent.resolve() / _TIMER_DROPIN.name
+    except (OSError, RuntimeError):
+        return True
+    return on_gate_chain(named)
 
 
 def _set_timer_schedule(interval_key: str) -> bool:

@@ -1486,10 +1486,13 @@ def test_the_backup_route_refuses_a_waking_schedule_before_any_write(
     if linked:
         (config_dir / LOCAL).symlink_to(f"{dropin_dir}/../../../../.genesis/policy-off.yaml")
     interval = next(iter(backup_mod._INTERVAL_TO_CALENDAR))
-    resp = client.post(
-        "/api/genesis/backup/config",
-        json={"schedule_enabled": True, "schedule_interval": interval},
-    )
+    payload = {"schedule_enabled": True, "schedule_interval": interval}
+    if linked:
+        # An env field, so a refusal moved below the secrets write would call
+        # the writer and fail ``calls == []``. The control stays env-free: the
+        # route sets os.environ on success and nothing here restores it.
+        payload["repo"] = "https://example.invalid/backups.git"
+    resp = client.post("/api/genesis/backup/config", json=payload)
     if linked:
         assert resp.status_code == 403, resp.get_json()
         assert "drop-in" in resp.get_json()["error"]
@@ -1499,3 +1502,50 @@ def test_the_backup_route_refuses_a_waking_schedule_before_any_write(
     else:
         assert resp.status_code == 200, resp.get_json()
         assert dropin_dir.is_dir()
+
+
+def test_the_backup_route_refuses_a_drop_in_the_gate_links_to(real_layout, tmp_path, monkeypatch):
+    """A gate link resolving to the drop-in file itself would read the schedule
+    once written; the route refuses it before any write."""
+    import genesis.dashboard.routes.backup as backup_mod
+
+    client, config_dir, _missing, _plant = real_layout
+    dropin_dir = tmp_path / "home" / ".config" / "systemd" / "user" / "genesis-backup.timer.d"
+    dropin_dir.mkdir(parents=True)
+    dropin = dropin_dir / "schedule.conf"
+    monkeypatch.setattr(backup_mod, "_TIMER_DROPIN", dropin)
+    monkeypatch.setattr(backup_mod, "_systemctl", lambda *a, **k: type("R", (), {"returncode": 0})())
+    (config_dir / LOCAL).symlink_to(dropin)
+    interval = next(iter(backup_mod._INTERVAL_TO_CALENDAR))
+    resp = client.post(
+        "/api/genesis/backup/config",
+        json={"schedule_enabled": True, "schedule_interval": interval},
+    )
+    assert resp.status_code == 403, resp.get_json()
+    assert not dropin.exists()
+    assert backup_mod._set_timer_schedule(interval) is False
+    assert not dropin.exists()
+
+
+def test_the_backup_route_refuses_a_drop_in_linked_into_the_policy(
+    real_layout, tmp_path, monkeypatch
+):
+    """A drop-in path that is itself a link to the gate's policy file would
+    have the schedule written over the policy; the route refuses it."""
+    import genesis.dashboard.routes.backup as backup_mod
+
+    client, config_dir, _missing, _plant = real_layout
+    dropin_dir = tmp_path / "home" / ".config" / "systemd" / "user" / "genesis-backup.timer.d"
+    dropin_dir.mkdir(parents=True)
+    dropin = dropin_dir / "schedule.conf"
+    dropin.symlink_to(config_dir / BASE)
+    before = (config_dir / BASE).read_text()
+    monkeypatch.setattr(backup_mod, "_TIMER_DROPIN", dropin)
+    monkeypatch.setattr(backup_mod, "_systemctl", lambda *a, **k: type("R", (), {"returncode": 0})())
+    interval = next(iter(backup_mod._INTERVAL_TO_CALENDAR))
+    resp = client.post(
+        "/api/genesis/backup/config",
+        json={"schedule_enabled": True, "schedule_interval": interval},
+    )
+    assert resp.status_code == 403, resp.get_json()
+    assert (config_dir / BASE).read_text() == before
