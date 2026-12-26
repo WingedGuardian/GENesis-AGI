@@ -1306,7 +1306,7 @@ def test_p2_a_failed_stop_on_live_has_moved_nothing(plain_live):
     script = (
         _plain_script(root, stub).split("trap _on_err ERR")[0]
         + "_take_db_snapshot() { :; }\n"
-        + "_guardian_pause() { :; }\n_guardian_resume() { :; }\n"
+        + "_guardian_pause() { :; }\n_guardian_resume() { :; }\n_announce_ended_sessions() { :; }\n"
         + "_drop_own_prestop_state() { :; }\n_flush_deploy_summary() { :; }\n"
         + '_SELF_COPY="$HOME/self-copy"\n'
         + 'systemctl() { [ "$2" = is-active ] && [ "${@: -1}" = genesis-server.service ]; }\n'
