@@ -583,7 +583,7 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
             return _explicit_search_failure(query, "tavily", f"Tavily unavailable: {type(exc).__name__}")
 
     elif backend == "exa":
@@ -622,7 +622,7 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
             return _explicit_search_failure(query, "exa", f"Exa unavailable: {type(exc).__name__}")
 
     elif backend == "perplexity":
@@ -645,7 +645,7 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
             return _explicit_search_failure(query, "perplexity", f"Perplexity unavailable: {type(exc).__name__}")
 
     else:
