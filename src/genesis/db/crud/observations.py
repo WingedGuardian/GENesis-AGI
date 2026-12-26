@@ -1622,9 +1622,9 @@ async def rekey(
 
     For a writer whose fixed identity changed. A period that ENDED goes through
     :func:`end_period`, never a resolve followed by this. Every moved row keeps
-    the rest of its state: resolution, surfacing and expiry. ``priority``, when given, moves only rows
-    of that priority; ``open_only`` moves only unresolved rows. Returns the
-    number of rows moved.
+    the rest of its state: resolution, surfacing and expiry. ``priority``, when
+    given, moves only rows of that priority; ``open_only`` moves only
+    unresolved rows. Returns the number of rows moved.
     """
     cursor = await db.execute(
         "UPDATE observations SET content_hash = ? "

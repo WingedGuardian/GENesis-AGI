@@ -200,7 +200,6 @@ async def test_a_malformed_policy_file_follows_what_the_gate_enforces(db, policy
 # connection, for every boundary of every transition.
 
 _LIVE = settings_mod._GATE_DISABLE_ALERT_HASH
-_ENDED_ID = settings_mod._GATE_DISABLE_ALERT_ENDED_HASH
 
 
 class _Policy:
@@ -248,7 +247,7 @@ async def _seed(db, state):
         content="seeded",
         priority="critical",
         created_at=datetime.now(UTC).isoformat(),
-        content_hash=_ENDED_ID if state == "stranded" else _LIVE,
+        content_hash=_ENDED if state == "stranded" else _LIVE,
         origin_class="first_party",
     )
     if state in ("closed-surfaced", "ttl-closed"):
@@ -312,7 +311,7 @@ async def test_no_interleaving_strands_reopens_or_doubles_the_alert(db, monkeypa
         rows = await _rows(db, resolved=False)
         return (
             [r["id"] for r in rows if r["content_hash"] == _LIVE],
-            [r["id"] for r in rows if r["content_hash"] == _ENDED_ID],
+            [r["id"] for r in rows if r["content_hash"] == _ENDED],
         )
 
     broken: list[str] = []
