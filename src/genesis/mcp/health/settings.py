@@ -2928,7 +2928,7 @@ async def apply_file_viewer_secrets_transition(
 #: It holds the rows of the CURRENT on period only.
 _FILE_VIEWER_SECRETS_ALERT_HASH = "alert:file-viewer-secrets-on"  # pragma: allowlist secret — an alert identity, not a value
 #: Where an on period's rows move once the lever is seen off
-#: (``observations.rekey``): history only, never read to decide a page.
+#: (``observations.end_period``): history only, never read to decide a page.
 _FILE_VIEWER_SECRETS_ALERT_ENDED_HASH = "alert:file-viewer-secrets-on:ended"  # pragma: allowlist secret — an alert identity, not a value
 
 
@@ -2996,22 +2996,31 @@ async def resolve_file_viewer_secrets_alert(actor: str, db=None) -> None:
         from genesis.db.crud import observations as _observations
 
         async def _resolve(conn) -> None:
+            now = _datetime.now(_UTC).isoformat()
+            notes = f"file_viewer_secrets off (seen via {actor})"
+            # End the on period in ONE statement: the open row closes and the
+            # period's rows move to the ended identity together, so a row
+            # another writer raises meanwhile is never moved while open (#6026)
+            # and the next on period starts clean and pages once.
+            await _observations.end_period(
+                conn,
+                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
+                type="infrastructure_alert",
+                content_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
+                ended_hash=_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH,
+                resolved_at=now,
+                resolution_notes=notes,
+            )
+            # Any other open row of this source closes as before. Never one
+            # under the live identity: that is the next period's (a row with no
+            # hash at all is skipped too; ``create`` always writes one).
             await _observations.resolve_by_source_and_type(
                 conn,
                 source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
                 type="infrastructure_alert",
-                resolved_at=_datetime.now(_UTC).isoformat(),
-                resolution_notes=f"file_viewer_secrets off (seen via {actor})",
-            )
-            # Then end the on period: its rows move to the ended identity, so
-            # the next on period starts with nothing under the live one and
-            # pages once. After the resolve, so no open row is left behind.
-            await _observations.rekey(
-                conn,
-                source=_FILE_VIEWER_SECRETS_ALERT_SOURCE,
-                type="infrastructure_alert",
-                from_hash=_FILE_VIEWER_SECRETS_ALERT_HASH,
-                to_hash=_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH,
+                resolved_at=now,
+                resolution_notes=notes,
+                exclude_content_hashes=[_FILE_VIEWER_SECRETS_ALERT_HASH],
             )
 
         if db is not None:
@@ -3045,10 +3054,11 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
     ever surfaced is reopened and still pages; a row closed after it paged, by
     anyone (the owner's dismiss, a reflection dedup, a session's
     ``observation_resolve``), silences the rest of the on period (owner ruling,
-    non-owner closes included). Only a new on period raises one. Off -> resolve
-    the open row, then move every row of the period to
-    ``_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH``, so the next on period pages once
-    again. Never raises.
+    non-owner closes included). Only a new on period raises one. Off -> close
+    the open row and move every row of the period to
+    ``_FILE_VIEWER_SECRETS_ALERT_ENDED_HASH`` in one statement
+    (``observations.end_period``), so the next on period pages once again.
+    Never raises.
 
     The inherent limit is what gets observed: an off-then-on cycle that no tick
     and no settings writer sees (made while the runtime is down, or between two
@@ -3166,22 +3176,32 @@ async def resolve_gate_disable_alert(actor: str) -> None:
         from genesis.env import genesis_db_path
 
         async with get_raw_db(genesis_db_path()) as db:
+            now = _datetime.now(_UTC).isoformat()
+            notes = f"gate re-enabled via {actor}"
+            # End the off period in ONE statement: the open row closes and the
+            # period's rows move to the ended identity together, so a row the
+            # tick or another writer raises meanwhile is never moved while open
+            # (#6026) and the next off period starts clean and pages once.
+            await _observations.end_period(
+                db,
+                source=_GATE_DISABLE_ALERT_SOURCE,
+                type=_GATE_DISABLE_ALERT_TYPE,
+                content_hash=_GATE_DISABLE_ALERT_HASH,
+                ended_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+                resolved_at=now,
+                resolution_notes=notes,
+            )
+            # Any other open row of this source (a legacy-identity one the tick
+            # has not moved yet) closes as before. Never one under the live
+            # identity: that is the next period's (a row with no hash at all is
+            # skipped too; ``create`` always writes one).
             await _observations.resolve_by_source_and_type(
                 db,
                 source=_GATE_DISABLE_ALERT_SOURCE,
                 type=_GATE_DISABLE_ALERT_TYPE,
-                resolved_at=_datetime.now(_UTC).isoformat(),
-                resolution_notes=f"gate re-enabled via {actor}",
-            )
-            # Then end the off period: its rows move to the ended identity, so
-            # the next off period starts with nothing under the live one and
-            # pages once. After the resolve, so no open row is left behind.
-            await _observations.rekey(
-                db,
-                source=_GATE_DISABLE_ALERT_SOURCE,
-                type=_GATE_DISABLE_ALERT_TYPE,
-                from_hash=_GATE_DISABLE_ALERT_HASH,
-                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
+                resolved_at=now,
+                resolution_notes=notes,
+                exclude_content_hashes=[_GATE_DISABLE_ALERT_HASH],
             )
     except Exception:
         logger.warning("Gate-disable alert resolve failed", exc_info=True)
@@ -3199,7 +3219,7 @@ _GATE_DISABLE_ALERT_TYPE = "infrastructure_alert"
 #: It holds the rows of the CURRENT off period only.
 _GATE_DISABLE_ALERT_HASH = "alert:approval-gate-off"
 #: Where an off period's rows move once the gate is seen on
-#: (``observations.rekey``): history only, never read to decide a page.
+#: (``observations.end_period``): history only, never read to decide a page.
 _GATE_DISABLE_ALERT_ENDED_HASH = "alert:approval-gate-off:ended"
 #: The identity rows written before this change carry. Each tick moves the
 #: OPEN critical ones to the current identity (``observations.rekey``), keeping
@@ -3279,9 +3299,17 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
     anyone (the owner's dismiss, a reflection dedup, a session's
     ``observation_resolve``), silences the rest of the off period (owner
     ruling, non-owner closes included). Seeing the gate on (here or in
-    :func:`resolve_gate_disable_alert`) resolves the open row, then moves every
-    row of the period to ``_GATE_DISABLE_ALERT_ENDED_HASH``; the next off
-    period opens, and pages, one new row.
+    :func:`resolve_gate_disable_alert`) closes the open row and moves every
+    row of the period to ``_GATE_DISABLE_ALERT_ENDED_HASH`` in one statement
+    (``observations.end_period``); the next off period opens, and pages, one
+    new row.
+
+    The period end and the reopen are each one conditional statement because
+    the settings tool writes this alert from another process. What that does
+    NOT cover: a tick that read "off" just before a re-enable still opens its
+    row, which the next tick closes (and the pager may send first); a
+    confirmed disable that a gate-on tick closes with the period pages one
+    tick late, or twice if the pager sent it before the tick closed it.
 
     A dashboard Settings disable still sends its own direct Telegram notice,
     so the owner gets that notice plus this alert.
@@ -3326,22 +3354,17 @@ async def reconcile_gate_disable_alert(db, *, policy_loader=None) -> None:
         )
         now = _datetime.now(_UTC).isoformat()
         if gate_on:
-            await _observations.resolve_by_source_and_type(
+            # End the off period in ONE statement, as resolve_gate_disable_alert
+            # does: a confirmed disable from the settings tool can land at any
+            # moment, and its row must never be moved while open (#6026).
+            await _observations.end_period(
                 db,
                 source=_GATE_DISABLE_ALERT_SOURCE,
                 type=_GATE_DISABLE_ALERT_TYPE,
+                content_hash=_GATE_DISABLE_ALERT_HASH,
+                ended_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
                 resolved_at=now,
                 resolution_notes="gate re-enabled (seen via its effective state)",
-                content_hashes=[_GATE_DISABLE_ALERT_HASH],
-            )
-            # Then end the off period, as in resolve_gate_disable_alert: its
-            # rows move to the ended identity, so the next off period pages once.
-            await _observations.rekey(
-                db,
-                source=_GATE_DISABLE_ALERT_SOURCE,
-                type=_GATE_DISABLE_ALERT_TYPE,
-                from_hash=_GATE_DISABLE_ALERT_HASH,
-                to_hash=_GATE_DISABLE_ALERT_ENDED_HASH,
             )
             return
         # Page ONCE per off period (owner ruling): while a row is open, each
