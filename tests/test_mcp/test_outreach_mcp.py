@@ -1,5 +1,6 @@
 """Tests for outreach-mcp server — verify all tools are registered."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1213,6 +1214,60 @@ async def test_unparseable_timing_rejected(
     assert await _pending_rows(pending_db) == []
     pipe.submit.assert_not_awaited()
     pipe.submit_urgent.assert_not_awaited()
+
+
+async def _send_via(entry, **kwargs):
+    """Call outreach_send through one entry point: the MCP tool, or the
+    dashboard tool API route (which registers the same function)."""
+    if entry == "mcp":
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        return json.loads(await tools["outreach_send"].fn(**kwargs))
+    from flask import Flask
+
+    from genesis.dashboard.api import blueprint
+    from genesis.dashboard.routes import tool_api
+
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)
+    app.config["TESTING"] = True
+    tool_api._registry = None
+    runtime = MagicMock()
+    runtime.is_bootstrapped = True
+    with patch("genesis.runtime.GenesisRuntime") as rt:
+        rt.instance.return_value = runtime
+        resp = await asyncio.to_thread(app.test_client().post, "/api/t/outreach_send", json=kwargs)
+    tool_api._registry = None
+    return resp.get_json()
+
+
+@pytest.mark.parametrize("entry", ["mcp", "tool_api"])
+@pytest.mark.parametrize("use_pipeline", [True, False])
+async def test_friday_at_5_timing_refused(
+    pending_db, frozen_clock, swap_runtime, use_pipeline, entry
+):
+    """preferred_timing='friday at 5' is refused with the resolver's own
+    message and stores nothing. A valid timing through the same entry point
+    queues, so the entry point itself is wired and working."""
+    from genesis.outreach.timing import TimingParseError, resolve_preferred_timing
+
+    with pytest.raises(TimingParseError) as refused:
+        resolve_preferred_timing("friday at 5")
+    pipe = AsyncMock()
+    swap_runtime(pipe if use_pipeline else None, pending_db)
+    send = {"message": "ping", "category": "notification", "channel": "telegram"}
+
+    out = await _send_via(entry, **send, preferred_timing="friday at 5")
+    assert out == {"error": str(refused.value)}
+    cur = await pending_db.execute("SELECT COUNT(*) FROM pending_outreach")
+    assert (await cur.fetchone())[0] == 0
+    pipe.submit.assert_not_awaited()
+    pipe.submit_urgent.assert_not_awaited()
+
+    ok = await _send_via(entry, **send, preferred_timing="tomorrow 9am")
+    assert "error" not in ok
+    cur = await pending_db.execute("SELECT COUNT(*) FROM pending_outreach")
+    assert (await cur.fetchone())[0] == 1
+    pipe.submit.assert_not_awaited()
 
 
 async def test_no_timing_in_process_still_delivers_now(
