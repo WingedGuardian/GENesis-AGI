@@ -28,7 +28,7 @@ async def test_actual_generated_policy_native_discovery_and_trust(tmp_path, monk
         "native_validator_launcher", ROOT / "scripts/codex_validator_launcher.py"
     )
     binary = os.environ["GENESIS_CODEX_CLI_BIN"]
-    assert subprocess.check_output([binary, "--version"], text=True).strip() == launcher.VERSION
+    launcher.check_binary(binary)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     for directory in launcher.HOOK_TREES:
@@ -109,6 +109,10 @@ async def test_actual_generated_policy_native_discovery_and_trust(tmp_path, monk
     after = await launcher.inspect(binary, runtime, home, env, trusted=True)
     assert after["trustStatus"] == "trusted"
     assert after["currentHash"] == before["currentHash"]
+    effective = [event["result"]["config"] for event in native_events
+                 if isinstance(event.get("result"), dict) and "config" in event["result"]]
+    assert len(effective) == 2
+    assert all(config["check_for_update_on_startup"] is False for config in effective)
     assert (home / "config.toml").read_bytes() == raw + suffix
     assert not (home / "auth.json").exists()
     if owner_branch:
