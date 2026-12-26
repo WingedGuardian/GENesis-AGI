@@ -149,6 +149,26 @@ def effective_mode() -> str:
     return mode
 
 
+def editor_view(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The stored config as the settings editor shows it.
+
+    A hand-edited overlay can hold a value the runtime reads as off: an unquoted
+    ``mode: on`` (the boolean True), any other non-mode value, or a non-boolean
+    ``enabled``. The editor is shown ``off``/False for those, so its controls
+    apply and a save writes a valid value. Never the other way: no stored value
+    the runtime reads as off is shown as on. This is about the stored values
+    only, not the effective state: the env kill switch and a layer the strict
+    loader cannot read turn the lever off without changing what is shown.
+    Pure view transform; the stored config is untouched.
+    """
+    view = dict(cfg)
+    if view.get("mode") not in MODES:
+        view["mode"] = "off"
+    if not isinstance(view.get("enabled", True), bool):
+        view["enabled"] = False
+    return view
+
+
 def secrets_visible() -> bool:
     """True only when the lever is exactly ``on``."""
     return effective_mode() == "on"

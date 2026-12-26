@@ -213,6 +213,164 @@ Seed batches are separate from dated backups. Continue ordinary backups during
 the migration and leave previously recoverable dates available. A successfully
 exported batch can recover its verified captures after local staging is lost.
 
+## Enable verified publication
+
+If you plan to enable the guarded writer, use a writable directory such as
+`$HOME/transcript-captures` in place of `/private/captures` in the seed
+example above. Keep each frozen copy separate and read-only.
+
+After commissioning and seeding, use the normal backup entry. Set
+`GENESIS_BACKUP_TRANSCRIPT_POOL=verified` and set
+`GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the absolute path of the writable
+working directory from which you prepared the frozen seed inputs. Use a
+dedicated directory under the home directory, outside the backup clone,
+the off-site root, and the
+directories included by backup producers such as `.claude` and `.genesis`.
+The directory must be owned by the backup account and use mode 0700.
+Transient writer files, including decrypted work, stay in a private
+subdirectory there. Allow room on that filesystem for transfer and
+verification scratch. The default `flat` setting remains available for
+rollback. Both modes refuse to reuse an existing snapshot date. During
+flat rollback, failure to initialize storage, create a payload directory
+or allocate the receipt leaves the off-site attempt partial. The private
+Git push can still succeed.
+
+Check the host label before the first backup. Flat publication now requires
+the same label that explicit dated restore accepts. Use ASCII letters, digits,
+periods, underscores or hyphens, excluding `.` and `..`. Verified mode also
+requires a leading letter or digit. An invalid label in either mode logs a
+warning and sets `tier2_status` to `not_configured`. Local collection and
+the private Git attempt still run. Each label names a separate snapshot
+history. To switch hosts on a pinned restore, set the original host label
+and use `--refresh-snapshot` with the requested date.
+
+With a valid passphrase and private working directory, each verified run
+captures all projects locally before checking SQLite, Qdrant or off-site
+availability. This also runs with the backend set to `none`. Keep the working
+directory intact through outages. The next successful publication includes
+retained captures even if the live transcripts have since expired. Local
+capture alone provides no off-site confirmation. Database checks still apply
+to the backup and the private Git attempt precedes off-site transfer.
+If local capture itself fails, check the working directory and backup log.
+The run reports a local failure and withholds the verified date. A storage
+outage alone leaves the local result independent.
+
+Before publication the writer compares retained flat transcripts with v2
+captures that map to the same path under the original main project. When
+their decoded bytes differ, backup warns and keeps both versions. A complete
+date can therefore require a choice during recovery. Rehearse a restore on
+an isolated machine with its own home directory, database and Qdrant instance.
+Use the original project path on that machine. Retry the pinned date
+with `--transcript-preference` for each reported conflict as described above.
+Off-site dry runs stop before comparing the transcript payloads.
+Include the local decryption time for matching pairs in capacity tests.
+
+An unverified capture, mismatched retained flat copy, unavailable
+generation or same-date collision leaves the off-site attempt unconfirmed.
+Existing dated snapshots stay in place. A new date is complete only after the
+writer verifies required payloads and reads every referenced final pool object
+back from storage. An unchanged repeat still verifies the referenced objects
+and uploads no new transcript objects when their bytes match.
+
+Direct overlap with a configured storage path or overlap with a protected
+local source stops collection before Git staging. For a mounted backend,
+the initial storage path comparison is lexical so a stalled drive cannot
+prevent local capture. Confirm the physical separation at setup. The writer
+resolves the mounted root before publication and withholds the date if
+resolution fails or exposes an alias. Local files may already have been
+written in the private working directory by then.
+
+A verified
+date also remains unconfirmed if a required core file cannot be produced,
+opened with the current backup passphrase where applicable, or listed by the
+backend under the name the restore reader selects. The payment vault's
+last-good copy retains its existing explicit gap reporting.
+
+If `~/.genesis/config` is a symlink, list its real directory under your
+home in `GENESIS_BACKUP_EXTRA_DIRS`, for example `~/cfg-real`. Check that
+your archive exclusions leave the settings you need. The verified writer
+requires this run's archive of that exact directory to pass readback,
+transfer and listing checks. A skipped, partial or changing archive blocks
+the date. Unrelated optional archives still report their own gaps.
+
+On a fresh restore, check the files at the original home-relative target
+before reconnecting the link. Restore does not recreate that symlink.
+Review any existing default configuration before changing it. A verified
+date using this archive leaves earlier flat user config copies in Git and
+on earlier dates so they cannot populate the default path on that restore.
+
+When a named optional credential or settings source is missing or no longer
+a regular file, the verified writer omits its retained ciphertext from the
+new date. Check the backup log for the affected names and
+`omitted_named_credentials` in `backup_status.json` for the count. Each
+`omitted creds/<name>.gpg` entry in the selected date's `COMPLETE` record
+also produces an informational warning during off-site restore. These
+warnings alone leave a successful exit unchanged.
+
+For SSH, a verified date includes only files encrypted from the current
+collection. If older encrypted files remain in the clone after removal of
+individual sources or the whole SSH directory, the backup log and the
+selected date's `omitted ssh <count>` record report how many were left out.
+Restore reports the count without printing the omitted filenames. It does
+not remove files already in the recovery staging directory. Use a fresh
+private staging directory when comparing dates. A source inspection error,
+a missing newly collected file or an unrecognized top-level credential
+prevents confirmation. Restore reserves the vault archive names at every
+depth. A current SSH file named `payment_vault.tar` or
+`payment_vault.last-good.tar` therefore prevents a verified date from
+completing. The top-level vault retains its separate last-good rule.
+
+A date can complete with intentional omissions. Earlier dates and the private Git copy
+remain available. An inspection error, such as permission denied, or a
+failure to encrypt a present file still blocks publication. Retained core
+files must pass the same authentication check used by restore.
+
+Qualify both scheduled and pre-update backup work before enabling verified mode
+on a live install. Confirm the first verified date with a fresh restore, and
+check that an earlier date remains recoverable.
+
+### Resume verified backups after a flat refresh
+
+The flat writer can refresh a transcript after seed preparation or during
+rollback. If a file in the clone differs from the same flat name in the
+verified directory, publication stops even when the decoded contents might
+match. This protects the earlier copy. A restore preference resolves a
+different case, where a flat file and a v2 file share a destination.
+
+Keep the prior directory and every frozen seed input intact. Check that the
+earlier flat versions can be recovered from their original dates or verified
+seed exports. Check the replacement versions against the rollback date.
+If any version lacks verified coverage, preserve its private copy and
+reconcile it before switching. Work with backup, seed and update jobs idle.
+
+In Bash, set `GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR` to the previous private
+working directory. Use a fresh location outside all backup sources and the
+off-site root. This example copies the hidden index and every retained
+capture, then replaces flat files only in the new directory.
+
+```bash
+set -eu
+prior=${GENESIS_BACKUP_TRANSCRIPT_CAPTURE_DIR:?}
+clone="$HOME/backups/genesis-backups/transcripts"
+next=$(mktemp -d "$HOME/verified-reentry.XXXXXXXX")
+cp -a --reflink=auto -- "$prior/." "$next/"
+for src in "$clone"/*.jsonl.gpg "$clone"/.*.jsonl.gpg; do
+    [ -e "$src" ] || continue
+    [ -f "$src" ] && [ ! -L "$src" ] || exit 1
+    staged=$(mktemp -p "$next" .replacement.XXXXXXXX)
+    cp -pT -- "$src" "$staged"
+    cmp -- "$src" "$staged"
+    mv -T -- "$staged" "$next/${src##*/}"
+done
+printf 'New working copy: %s\n' "$next"
+```
+
+Point a single verified run at the printed directory using the same host,
+generation and passphrase. The writer authenticates changed files before
+publication. Check the new date and rehearse recovery of it and the older
+dates before making the new path persistent. On failure, keep both
+directories and the earlier dates for investigation.
+
 ## Historical snapshot retention
 
 Backup retains existing dated off-site snapshots while historical transcript

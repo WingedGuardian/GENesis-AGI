@@ -1118,6 +1118,11 @@ class DirectSessionResult:
     roster_model: str = ""  # roster NAME the chokepoint selected (peer name or "claude")
     stream_lines_dropped: int = 0
     partial: bool = False
+    # #5933 D6: set only by the managed runner. `interrupted` marks the result
+    # a cancel produced (not the worker's own); `deadline_partial` marks a
+    # partial answer committed for a turn cut off at its deadline.
+    interrupted: bool = False
+    deadline_partial: bool = False
     # How the run was recorded on its cc_sessions row (crud.cc_sessions.OUTCOMES).
     # A clean exit can still be a stop (partial, or self-reported blocked or
     # failed), so the messages below read this, not ``success``.
@@ -1512,6 +1517,20 @@ class DirectSessionRunner:
             # A child may still be running: keep this runner slot with it.
             await hold_uncertain(self._session_manager.db, session_id)
             raise  # unreachable: hold_uncertain never returns
+
+    async def _with_turn_deadline(self, request, session_id, invocation):
+        """A managed turn's launch carries its stored deadline (#5933, D1-D5)."""
+        from datetime import UTC, datetime
+
+        from genesis.cc import turn_deadline
+        from genesis.cc.managed_session import metadata
+        from genesis.db.crud import cc_sessions
+
+        row = await cc_sessions.get_by_id(self._session_manager.db, session_id)
+        deadline = datetime.fromisoformat(metadata(row)["deadline_at"]) if row else None
+        if deadline is None or deadline.tzinfo is None:
+            raise ValueError("Managed receipt deadline is unavailable")
+        return turn_deadline.for_launch(invocation, deadline, request.timeout_s, datetime.now(UTC))
 
     @staticmethod
     def _result(session_id, output: CCOutput, telemetry, elapsed) -> DirectSessionResult:

@@ -98,19 +98,6 @@ refuse_if_test_fenced_live "$GENESIS_BIG_TMP" || exit 97
 mkdir -p -- "$GENESIS_BIG_TMP"
 _work="$(mktemp -d -p "$GENESIS_BIG_TMP" transcript-commission.XXXXXXXX)"
 
-read_generation() {
-    local generation record
-    backend_get_probe "$_locator" "$_work/locator-download" || return "$?"
-    generation=$(_pool_python pool-read-authority "$_work/locator-download" --record-kind locator \
-        --host "$_host" --backend-id "$_backend_id" --scratch "$_work") || return 1
-    backend_get_probe "$_family/$generation/generation.json.gpg" "$_work/record-download" || return 1
-    record=$(_pool_python pool-read-authority "$_work/record-download" --record-kind generation \
-        --host "$_host" --backend-id "$_backend_id" --generation "$generation" --scratch "$_work") || return 1
-    [ "$record" = "$generation" ] || return 1
-    backend_probe_directory "$_family/$generation/objects" || return 1
-    printf '%s\n' "$generation"
-}
-
 ensure_directory() {
     if backend_probe_directory "$1"; then return 0; else
         [ "$?" -eq 3 ] && backend_mkdir_exclusive "$1"
@@ -141,22 +128,10 @@ migrate() {
     if [ "$0" = transcript-pool-worker ]; then
         _BACKEND_DEADLINE="${_SEED_DEADLINE:?missing batch deadline}"
     fi
-    local action="$1" generation directory kind backend_identity _backend_id
-    case "$(backend_name)" in
-        smb) backend_identity="smb:$_BACKEND_NAS" ;;
-        local)
-            [[ "$_BACKEND_LOCAL_ROOT" == /* ]] || fail "a local backup root must be absolute"
-            IFS= read -r -d '' _BACKEND_LOCAL_ROOT < <(_t_ctl realpath -e -z -- "$_BACKEND_LOCAL_ROOT") \
-                || fail "local backup root unavailable"
-            refuse_if_test_fenced_live "$_BACKEND_LOCAL_ROOT" || exit 97
-            backend_identity="local:$_BACKEND_LOCAL_ROOT"
-            ;;
-        *) fail "backup backend is unsupported" ;;
-    esac
+    local action="$1" generation directory kind _backend_id
+    _pool_destination_identity || return "$?"
     backend_available || fail "backup backend unavailable"
-    _backend_id="$(printf '%s' "$backend_identity" | sha256sum)"
-    _backend_id="${_backend_id%% *}"
-    if generation="$(read_generation)"; then
+    if generation="$(_pool_read_generation "$_host" "$_work")"; then
         if [[ "$action" = commission || "$action" = seed ]]; then
             backend_fence_file "$_family/$generation/generation.json.gpg" &&
                 backend_fence_file "$_locator" || fail "generation authority could not be made durable"
@@ -214,7 +189,7 @@ migrate() {
         || fail "published generation record could not be authenticated"
     publish_record "$_work/locator.gpg" "$_locator" || fail "locator publication unconfirmed"
     local confirmed
-    confirmed="$(read_generation)" || fail "published generation authority could not be verified"
+    confirmed="$(_pool_read_generation "$_host" "$_work")" || fail "published generation authority could not be verified"
     [ "$confirmed" = "$generation" ] || fail "published generation differs from the commissioned generation"
     printf '%s\n' "$confirmed"
 }
