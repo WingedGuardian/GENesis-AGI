@@ -432,7 +432,10 @@ async def test_hostile_model_strings_change_no_parse(text, hostile, field):
     composed = so.compose(text, await _run(router, text=text))
     assert parse_recommendations(composed) == parse_recommendations(text)
     assert _extract_source_urls(composed) == _extract_source_urls(text)
-    assert text in composed and composed.index(text) == 0
+    # One contiguous unchanged run (D4); only split lines may come before it.
+    assert composed.count(text) == 1
+    head = composed[: composed.index(text)]
+    assert all(ln.startswith("Split verdict") for ln in head.splitlines() if ln)
     if text is EVAL:
         # Quoting neutralises every hostile string by itself: the render check
         # is the backstop, never the reason the parse stays the same.
@@ -452,7 +455,7 @@ async def test_the_render_check_replaces_a_section_that_would_parse(monkeypatch)
 @pytest.mark.asyncio
 async def test_the_section_has_one_heading():
     composed = so.compose(EVAL, await _run(FakeRouter(_answer(why="### Fake\n## Fake"))))
-    section = composed[len(EVAL) :]
+    section = composed.split(EVAL, 1)[1]
     assert [ln for ln in section.splitlines() if ln.startswith("#")] == [so.HEADING]
 
 
@@ -549,8 +552,8 @@ async def test_setting_on_appends_the_section_after_the_untouched_text(db, inbox
     mon, written = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
     (inbox_dir / "Note.md").write_text(NOTE)
     await mon.check_once()
-    assert len(written) == 1 and written[0].startswith(EVAL + "\n")
-    tail = written[0][len(EVAL) :]
+    assert len(written) == 1 and written[0].startswith(f"{SPLIT_LINE}\n\n{EVAL}\n")
+    tail = written[0].split(EVAL, 1)[1]
     assert so.HEADING in tail and "ADOPT" in tail and "gemini-helium-served" in tail
     rows = await (await db.execute("SELECT status, response_path FROM inbox_items")).fetchall()
     assert rows[0]["status"] == "completed"
@@ -1704,3 +1707,301 @@ async def test_an_error_row_is_never_the_source_and_its_status_is_three_digits(s
     opinion = await _run(router, note="https://example.com/a https://example.com/b", fetch=fetch)
     assert "CHALLENGEMARK" not in router.sent()
     assert "Page 2: could not be fetched (failed)" in so.render(opinion)
+
+
+# --- SO-1b: split verdicts (D18-D20, A-10, A-11) -----------------------------
+
+
+def _eval(action: str, text: str = EVAL) -> str:
+    return text.replace("action: IGNORE", f"action: {action}")
+
+
+USER_EVAL = _eval("potential_skip").replace("scope: V4", "timeline: later")
+SPLIT_LINE = "Split verdict: Opus IGNORE, Gemini ADOPT"
+
+
+async def _rows(db) -> list[dict]:
+    cur = await db.execute("SELECT * FROM follow_ups ORDER BY rowid")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def _check(db, inbox_dir, text, answer=None, **kw):
+    mon, written = _monitor(db, inbox_dir, text, router=FakeRouter(answer), **kw)
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    return mon, written, await _rows(db)
+
+
+@pytest.mark.asyncio
+async def test_a_split_puts_its_line_first_and_creates_one_split_row(db, inbox_dir):
+    """A-10, D19: Opus IGNORE, Gemini ADOPT."""
+    import hashlib
+
+    mon, written, rows = await _check(db, inbox_dir, EVAL)
+    assert written[0].startswith(f"{SPLIT_LINE}\n\n{EVAL}\n\n{so.HEADING}")
+    assert len(rows) == 1
+    row = rows[0]
+    response = Path(
+        (await (await db.execute("SELECT response_path FROM inbox_items")).fetchone())[0]
+    ).name
+    assert row["content"] == (
+        f"[SPLIT] {URL}: Gemini recommends ADOPT, Opus IGNORE. Both are in {response}."
+    )
+    assert (row["source"], row["strategy"], row["priority"], row["pinned"], row["kind"]) == (
+        "inbox_evaluation",
+        "user_input_needed",
+        "low",
+        0,
+        "follow_up",  # X7: never tabled
+    )
+    assert row["domain"] == "internal"
+    key = f"inbox_second_opinion|{mon._item_primary(URL)}|adopt"
+    assert row["dedup_key"] == hashlib.sha256(key.encode()).hexdigest()
+    # D5: nothing the second model wrote reaches the row.
+    assert not any("two-level" in str(v) or "batches widgets" in str(v) for v in row.values())
+
+
+@pytest.mark.asyncio
+async def test_agreeing_recommendations_add_no_line_and_no_row(db, inbox_dir):
+    _, written, rows = await _check(db, inbox_dir, EVAL, _answer(recommendation="IGNORE"))
+    assert written[0].startswith(f"{EVAL}\n\n{so.HEADING}") and rows == []
+
+
+@pytest.mark.asyncio
+async def test_a_split_on_an_item_opus_acts_on_only_marks_its_row(db, inbox_dir):
+    """A-10: Opus ADOPT, Gemini IGNORE: no [SPLIT] row, the reason says so."""
+    text = _eval("ADOPT")
+    _, written, rows = await _check(db, inbox_dir, text, _answer(recommendation="IGNORE"))
+    assert written[0].startswith(f"Split verdict: Opus ADOPT, Gemini IGNORE\n\n{text}")
+    assert len(rows) == 1 and rows[0]["content"].startswith("[ADOPT] ")
+    assert rows[0]["reason"].endswith(" Gemini recommends IGNORE.")
+
+
+@pytest.mark.asyncio
+async def test_a_tabled_row_is_not_a_visible_one(db, inbox_dir):
+    """D19: WATCH creates a tabled row nobody sees, so the split row is due,
+    and the tabled row carries the suffix (D18)."""
+    _, _, rows = await _check(db, inbox_dir, _eval("WATCH"))
+    kinds = {r["content"].split("]")[0] + "]": r for r in rows}
+    assert set(kinds) == {"[SPLIT]", "[WATCH]"}
+    assert kinds["[SPLIT]"]["kind"] == "follow_up" and kinds["[WATCH]"]["kind"] == "tabled"
+    assert kinds["[WATCH]"]["reason"].endswith(" Gemini recommends ADOPT.")
+    assert "Opus WATCH" in kinds["[SPLIT]"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_split_toward_not_acting_creates_no_row(db, inbox_dir):
+    _, written, rows = await _check(db, inbox_dir, EVAL, _answer(recommendation="WATCH"))
+    assert written[0].startswith("Split verdict: Opus IGNORE, Gemini WATCH\n\n") and rows == []
+
+
+@pytest.mark.asyncio
+async def test_a_build_item_is_never_compared(db, inbox_dir):
+    """A-10: BUILD belongs to the build lane."""
+    text = _eval("BUILD")
+    _, written, rows = await _check(db, inbox_dir, text)
+    assert written[0].startswith(f"{text}\n\n{so.HEADING}")
+    assert not any("[SPLIT]" in r["content"] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_the_users_vocabulary_splits_too(db, inbox_dir):
+    _, written, rows = await _check(db, inbox_dir, USER_EVAL, _answer(recommendation="explore"))
+    assert written[0].startswith("Split verdict: Opus potential_skip, Gemini explore\n\n")
+    assert len(rows) == 1 and rows[0]["domain"] == "user_world"
+    assert "Gemini recommends explore, Opus potential_skip." in rows[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_each_differing_item_gets_its_own_numbered_line(db, inbox_dir):
+    """Several items: lines name item numbers, never titles."""
+    text = EVAL + _USER_TWIN
+    answers = _two_answers(
+        {"item": 1, "recommendation": "IGNORE"}, {"item": 2, "recommendation": "explore"}
+    )
+    _, written, rows = await _check(db, inbox_dir, text, answers)
+    assert written[0].startswith(f"Split verdict (item 2): Opus bookmark, Gemini explore\n\n{text}")
+    assert [r["content"].split("]")[0] for r in rows] == ["[SPLIT", "[BOOKMARK"]
+
+    both = _two_answers(
+        {"item": 1, "recommendation": "ADAPT"}, {"item": 2, "recommendation": "adopt"}
+    )
+    composed = so.compose(text, await _run(FakeRouter(both), text=text))
+    assert composed.startswith(
+        "Split verdict (item 1): Opus IGNORE, Gemini ADAPT\n"
+        "Split verdict (item 2): Opus bookmark, Gemini adopt\n\n" + text
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_response_write_creates_no_split_row(db, inbox_dir):
+    """A-11: the row would point at a file that does not exist."""
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+
+    async def broken(**kwargs):
+        raise OSError("disk full")
+
+    mon._writer.write_response = broken
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    assert await _rows(db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_response_write_still_creates_the_evaluations_own_row(db, inbox_dir):
+    """Without the file, the row says nothing about a second recommendation."""
+    mon, _ = _monitor(
+        db, inbox_dir, _eval("ADOPT"), router=FakeRouter(_answer(recommendation="IGNORE"))
+    )
+
+    async def broken(**kwargs):
+        raise OSError("disk full")
+
+    mon._writer.write_response = broken
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    (row,) = await _rows(db)
+    assert row["content"].startswith("[ADOPT] ") and "Gemini" not in row["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_section_takes_its_split_with_it(db, inbox_dir, monkeypatch):
+    """A file that does not show the second recommendation claims no split."""
+    monkeypatch.setattr(so, "_disturbs", lambda *a: True)
+    _, written, rows = await _check(db, inbox_dir, EVAL)
+    assert written[0] == f"{EVAL}\n\n{so._absent('render check')}" and rows == []
+
+
+@pytest.mark.asyncio
+async def test_an_absent_second_opinion_claims_no_split(db, inbox_dir):
+    opinion = so.SecondOpinion(reason="timed out after 300 s")
+    assert so.splits(EVAL, opinion, "x.md") is None and so.splits(EVAL, None, "x.md") is None
+
+
+@pytest.mark.asyncio
+async def test_setting_off_creates_no_split(db, inbox_dir):
+    _, written, rows = await _check(db, inbox_dir, EVAL, enabled=False)
+    assert written == [EVAL] and rows == []
+
+
+async def _create(mon, text, splits=...):
+    kw = {} if splits is ... else {"second_opinion": splits}
+    return await mon._create_follow_ups_from_eval(
+        evaluation_text=text, batch_id="batch-1234", source_files=["Note.md"], **kw
+    )
+
+
+@pytest.mark.asyncio
+async def test_without_the_argument_nothing_changes(db, inbox_dir):
+    """D20."""
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    assert await _create(mon, EVAL) == 0 and await _create(mon, EVAL, None) == 0
+    assert await _create(mon, _eval("ADOPT")) == 1
+    (row,) = await _rows(db)
+    assert "Gemini" not in row["reason"] and row["content"].startswith("[ADOPT] ")
+
+
+@pytest.mark.asyncio
+async def test_a_second_identical_evaluation_creates_no_second_split_row(db, inbox_dir):
+    """A-10."""
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    splits = so.Splits((so.Split(0, URL, "IGNORE", "ADOPT"),), "Note.genesis.md")
+    assert await _create(mon, EVAL, splits) == 1 and await _create(mon, EVAL, splits) == 0
+    assert len(await _rows(db)) == 1
+    # a different recommendation for the same item is a new split
+    again = so.Splits((so.Split(0, URL, "IGNORE", "ADAPT"),), "Note.genesis.md")
+    assert await _create(mon, EVAL, again) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "split",
+    [
+        so.Split(0, "another title", "IGNORE", "ADOPT"),  # not this item's answer
+        so.Split(1, URL, "IGNORE", "ADOPT"),  # no such position
+    ],
+)
+async def test_a_split_that_is_not_this_items_is_ignored(db, inbox_dir, split):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    assert await _create(mon, EVAL, so.Splits((split,), "Note.genesis.md")) == 0
+    assert await _rows(db) == []
+
+
+@pytest.mark.asyncio
+async def test_two_acting_recommendations_that_differ_create_no_split_row(db, inbox_dir):
+    """Opus's own row is visible, so the split only marks it."""
+    text = _eval("ADOPT")
+    _, written, rows = await _check(db, inbox_dir, text, _answer(recommendation="ADAPT"))
+    assert written[0].startswith("Split verdict: Opus ADOPT, Gemini ADAPT\n\n")
+    assert len(rows) == 1 and rows[0]["reason"].endswith(" Gemini recommends ADAPT.")
+
+
+@pytest.mark.asyncio
+async def test_a_build_item_takes_no_split_even_when_handed_one(db, inbox_dir):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    splits = so.Splits((so.Split(0, URL, "BUILD", "ADOPT"),), "Note.genesis.md")
+    assert await _create(mon, _eval("BUILD"), splits) == 0 and await _rows(db) == []
+
+
+def test_an_answer_is_compared_only_with_its_own_item():
+    """The position and the title must both name the recommendation compared."""
+
+    def opinion(**over):
+        base = {
+            "title": URL,
+            "recommendation": "ADOPT",
+            "why": "",
+            "distinctive_mechanism": "",
+            "corrections": (),
+            "unverified": (),
+            "matched": True,
+            "index": 0,
+            "first": "IGNORE",
+        }
+        return so.SecondOpinion(opinions=(so.Opinion(**{**base, **over}),), route="API", model="m")
+
+    assert so.splits(EVAL, opinion(), "x.md").items == (so.Split(0, URL, "IGNORE", "ADOPT"),)
+    for other in (
+        {"title": "another"},
+        {"index": 1},
+        {"index": -1},
+        {"matched": False},
+        {"first": ""},
+    ):
+        assert so.splits(EVAL, opinion(**other), "x.md").items == (), other
+
+
+PREAMBLE_EVAL = EVAL.replace(f"## {URL}\n", f"{URL}\n")
+
+
+def test_a_split_line_that_would_retitle_an_item_is_left_out_alone():
+    """A recommendation before the first heading takes its title from the
+    first line: the lines are dropped, the section and the split are kept."""
+    assert [r.item_title for r in parse_recommendations(PREAMBLE_EVAL)] != [URL]
+    title = parse_recommendations(PREAMBLE_EVAL)[0].item_title
+    opinion = so.SecondOpinion(
+        opinions=(
+            so.Opinion(title, "ADOPT", "why", "", (), (), matched=True, index=0, first="IGNORE"),
+        ),
+        route="API",
+        model="m",
+    )
+    text, found = so.composed(PREAMBLE_EVAL, opinion)
+    assert text.startswith(PREAMBLE_EVAL) and so.HEADING in text and "render check" not in text
+    assert found == (so.Split(0, title, "IGNORE", "ADOPT"),)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_split_row_never_costs_the_evaluations_own_row(db, inbox_dir, monkeypatch):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+
+    async def boom(*a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(mon, "_create_split_follow_up", boom)
+    splits = so.Splits((so.Split(0, URL, "WATCH", "ADOPT"),), "Note.genesis.md")
+    assert await _create(mon, _eval("WATCH"), splits) == 1
+    (row,) = await _rows(db)
+    assert row["content"].startswith("[WATCH] ") and row["reason"].endswith(
+        "Gemini recommends ADOPT."
+    )
