@@ -25,6 +25,8 @@ from genesis.db.request_database import run_resource_thread
 from genesis.memory._locks import write_memory_ids
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import aiosqlite
     from qdrant_client import QdrantClient
 
@@ -59,11 +61,14 @@ async def _scan_entity_buckets(
     report: dict[str, Any],
     failures: Counter[str],
     record_audit: Any,
+    progress: Callable[[], None] | None = None,
 ) -> None:
     """Scan buckets for near-duplicate memories and apply resolution.
 
     A candidate-search stop raises out of this scan. The caller refreshes the
     graph cache if this scan already wrote a merge or a contradiction link.
+    ``progress`` is called after each chunk's candidate search in which more
+    searches answered than failed; it must not raise.
     """
     from genesis.memory.entity_resolution import (
         AUTO_MERGE_THRESHOLD,
@@ -74,6 +79,7 @@ async def _scan_entity_buckets(
         compute_evidence_strength,
         find_dedup_candidates,
         pick_duplicate_survivor,
+        searches_failed,
     )
     from genesis.qdrant import collections as qdrant_ops
 
@@ -125,6 +131,7 @@ async def _scan_entity_buckets(
 
             # 3. Find dedup candidates (cosine ≥ 0.92)
             started = time.monotonic()
+            failed_before = searches_failed(failures)
             try:
                 candidates = await find_dedup_candidates(
                     qdrant, active_chunk, vectors, collection=COLLECTION,
@@ -140,6 +147,12 @@ async def _scan_entity_buckets(
                     dict(failures),
                 )
                 raise
+            # The search skips points without a vector and counts each search
+            # that failed every try, so the difference is the searches that answered.
+            failed = searches_failed(failures) - failed_before
+            searched = sum(1 for p in active_chunk if vectors.get(p["id"]) is not None)
+            if progress is not None and searched - failed > failed:
+                progress()
 
             new_candidates = 0
             for point_a, point_b, score in candidates:
@@ -418,12 +431,15 @@ async def run_entity_resolution(
     run_id: str,
     dry_run: bool,
     buckets: dict | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Dedup + contradiction detection across episodic memories.
 
     Args:
         buckets: Pre-scrolled (wing, room) → points dict from consolidation.
             If None, scrolls Qdrant independently (slower, used in standalone).
+        progress: Called after each chunk in which more searches answered
+            than failed; must not raise.
     """
     from genesis.memory.entity_resolution import log_resolution
 
@@ -470,6 +486,7 @@ async def run_entity_resolution(
             report=report,
             failures=failures,
             record_audit=record_audit,
+            progress=progress,
         )
     finally:
         # Invalidate graph cache if any merges or links created.

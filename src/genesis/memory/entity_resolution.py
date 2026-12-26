@@ -60,8 +60,8 @@ EVIDENCE_THRESHOLD: float = 0.30
 # when SEARCH_FAILURE_STREAK_LIMIT such searches come in a row (the store is
 # down) or when SEARCH_FAILURE_TOTAL_LIMIT have been skipped in one run (the
 # store is failing on and off). The second bound is what keeps a degraded store
-# from stretching the phase by 20 s a point: ten skips add about three minutes,
-# and the cycle's heavy-workload flag expires after two hours.
+# from stretching the phase by 20 s a point: ten skips add about three minutes.
+# A search rescued by a retry counts toward neither bound (#6090).
 SEARCH_ATTEMPTS: int = 3
 SEARCH_RETRY_WAITS: tuple[float, ...] = (1.0, 3.0)
 SEARCH_FAILURE_STREAK_LIMIT: int = 3
@@ -198,6 +198,11 @@ def legacy_normalize_content(content: str, aliases: dict[str, str] | None = None
 # ── Dedup Candidate Discovery ────────────────────────────────────────────
 
 
+def searches_failed(failures: Counter[str]) -> int:
+    """How many vector searches ``failures`` has counted (``search/<error>`` keys)."""
+    return sum(n for key, n in failures.items() if key.startswith("search/"))
+
+
 async def find_dedup_candidates(
     qdrant: QdrantClient,
     points: list[dict],
@@ -288,7 +293,7 @@ def _find_dedup_candidates_sync(
             failed_in_a_row += 1
             # ``failures`` belongs to the caller and spans its whole run, so the
             # total holds across the per-chunk calls; the streak does not.
-            skipped = sum(n for key, n in failures.items() if key.startswith("search/"))
+            skipped = searches_failed(failures)
             if (
                 failed_in_a_row >= SEARCH_FAILURE_STREAK_LIMIT
                 or skipped >= SEARCH_FAILURE_TOTAL_LIMIT

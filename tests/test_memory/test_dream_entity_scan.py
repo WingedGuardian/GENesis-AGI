@@ -10,6 +10,7 @@ memory.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -494,3 +495,57 @@ async def test_finished_contradiction_invalidates_graph_cache_once(db, monkeypat
     assert calls["n"] == 2
     assert report["contradictions"] == 2
     assert invalidate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_entity_chunk_renews_only_when_most_of_its_searches_answered(db, monkeypatch):
+    """Real candidate search, fake vector store: progress follows the majority rule (#6092).
+
+    Chunks of two, so no chunk reaches the three-failures-in-a-row stop.
+    """
+    from genesis.memory import entity_resolution
+
+    order = ["a", "b", "c", "x", "d", "e", "y", "z", "n1", "n2"]
+    # a-e answer; x, y, z fail every try; n1, n2 have no vector, so no search.
+    vectors = {pid: [float(i), 0.0] for i, pid in enumerate(order) if not pid.startswith("n")}
+    by_vector = {v[0]: pid for pid, v in vectors.items()}
+    events: list[str] = []
+    on_loop_thread: list[bool] = []
+
+    def fake_search(_client, *, query_vector, **_kwargs):
+        pid = by_vector[query_vector[0]]
+        events.append(pid)
+        if pid in {"x", "y", "z"}:
+            raise TimeoutError("timed out")
+        return []
+
+    def progress():
+        on_loop_thread.append(threading.current_thread() is threading.main_thread())
+        events.append("progress")
+
+    monkeypatch.setattr(dream_entity_scan, "DEDUP_CHUNK_SIZE", 2)
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        lambda _q, point_ids, **_k: {pid: vectors[pid] for pid in point_ids if pid in vectors},
+    )
+    monkeypatch.setattr("genesis.qdrant.collections.search", fake_search)
+    points = [_point(pid, confidence=0.5, retrieved_count=0, created_at=NOW) for pid in order]
+
+    report = await dream_entity_scan.run_entity_resolution(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+        run_id="test-run", dry_run=True, buckets={("memory", "test"): points},
+        progress=progress,
+    )
+
+    tries = entity_resolution.SEARCH_ATTEMPTS
+    assert events == [
+        "a", "b", "progress",  # both answered
+        "c", *["x"] * tries,  # one answered, one failed: not a majority
+        "d", "e", "progress",
+        *["y"] * tries, *["z"] * tries,  # both failed
+        # n1, n2: no vectors, nothing searched, no progress
+    ]
+    assert on_loop_thread == [True, True]
+    assert report["failure_counts"] == {"search/TimeoutError": 3}
+

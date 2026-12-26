@@ -46,6 +46,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import aiosqlite
     from qdrant_client import QdrantClient
 
@@ -184,6 +186,7 @@ async def run(
     store: MemoryStore,
     dry_run: bool = True,
     similarity_threshold: float = SIMILARITY_THRESHOLD,
+    progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one WEEKLY dream cycle pass.
 
@@ -193,6 +196,11 @@ async def run(
     ``run_synthesis_drain`` (bounded daily slices). ``dry_run`` still gates the
     Sprint-2 destructive phases (link repair, entity resolution). Returns a
     report dict with cluster counts, worklist-enqueue count, and any errors.
+
+    ``progress`` is called on the event loop after each clustering and
+    entity-resolution chunk in which more searches answered than failed, so
+    the caller can tell a run that is working from one that is stuck or
+    failing (#6092). It must not raise.
     """
     run_id = str(uuid.uuid4())
     # Synthesis-outcome keys (clusters_merged, memories_deprecated, breaker
@@ -230,6 +238,8 @@ async def run(
     )
 
     # Phase 2 — Cluster within each bucket (chunked for safety)
+    from genesis.memory.entity_resolution import searches_failed
+
     all_clusters: list[list[dict]] = []
     clustering_failures: Counter[str] = Counter()
     bucket_sizes: dict[str, int] = {}
@@ -254,11 +264,17 @@ async def run(
             chunk = points[chunk_start:chunk_start + MAX_BUCKET_SIZE]
             if len(chunk) < 2:
                 continue
+            failed_before = searches_failed(clustering_failures)
+            answered: Counter[str] = Counter()
             clusters = await _cluster_bucket(
                 qdrant, chunk, wing, room,
                 threshold=similarity_threshold, failures=clustering_failures,
+                answered=answered,
             )
             all_clusters.extend(clusters)
+            failed = searches_failed(clustering_failures) - failed_before
+            if progress is not None and answered["search"] > failed:
+                progress()
 
     report["bucket_sizes"] = bucket_sizes
     report["clustering"] = {"failure_counts": dict(clustering_failures)}
@@ -429,7 +445,7 @@ async def run(
         from genesis.memory.dream_entity_scan import run_entity_resolution
 
         report["entity_resolution"] = await run_entity_resolution(
-            **phase_kwargs, buckets=buckets,
+            **phase_kwargs, buckets=buckets, progress=progress,
         )
     except Exception as exc:
         report["errors"].append({"phase": "entity_resolution", "error": error_summary(exc)})
@@ -1007,6 +1023,7 @@ def _cluster_bucket_sync(
     *,
     threshold: float,
     failures: Counter[str] | None = None,
+    answered: Counter[str] | None = None,
 ) -> list[list[dict]]:
     """Find connected components of similar memories within a (wing, room) bucket.
 
@@ -1014,7 +1031,9 @@ def _cluster_bucket_sync(
     blocking Qdrant search I/O never starves the async event loop.
 
     For each point, searches Qdrant for neighbors above threshold,
-    then extracts connected components via union-find.
+    then extracts connected components via union-find. ``answered["search"]``
+    counts the searches that returned, so the caller can tell a working chunk
+    from one whose searches failed.
     """
     from genesis.qdrant.collections import search
 
@@ -1046,6 +1065,8 @@ def _cluster_bucket_sync(
                 failures[f"search/{type(exc).__name__}"] += 1
             logger.debug("Could not search neighbors for %s", pid)
             continue
+        if answered is not None:
+            answered["search"] += 1
 
         for neighbor in neighbors:
             nid = neighbor["id"]
@@ -1086,10 +1107,12 @@ async def _cluster_bucket(
     *,
     threshold: float,
     failures: Counter[str] | None = None,
+    answered: Counter[str] | None = None,
 ) -> list[list[dict]]:
     """Async wrapper — offloads blocking Qdrant search I/O to thread pool."""
     return await asyncio.to_thread(
-        _cluster_bucket_sync, qdrant, points, wing, room, threshold=threshold, failures=failures,
+        _cluster_bucket_sync, qdrant, points, wing, room,
+        threshold=threshold, failures=failures, answered=answered,
     )
 
 
