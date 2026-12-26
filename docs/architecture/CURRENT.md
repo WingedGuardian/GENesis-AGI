@@ -503,6 +503,11 @@ weekly clustering (Sun 4am) persists a value-ranked worklist to
 change (#892). `_CapacityBreaker` aborts on consecutive provider exhaustion.
 `_cross_wing_scan` writes `memory_links` even under dry_run — intentional
 additive layer, not a leak. Weekly betweenness scoring also runs in dry runs.
+The weekly run holds the runtime's `heavy_workload` flag (the watchdog and
+Sentinel defer while it is set) and renews it after each clustering or
+entity-resolution chunk in which more searches answered than failed, for at
+most 6 h from the start (#6092): a stuck or mostly failing run loses it 2 h
+after its last good chunk.
 `dream_centrality_worker.py` snapshots the primary database in one admitted
 read-only transaction, closes it, then builds and scores the NetworkX graph
 in a separate user scope. The worker budget is 5% of effective memory and
@@ -3370,7 +3375,8 @@ verified: 204c69c1f 2026-11-22
   install where that unit file exists, NOT the deprecated relay — on status-file staleness, or a
   specific scheduler on a stale `scheduler_heartbeats` entry (`awareness`/`surplus`,
   `job_health.last_run` age > 900s) — the "zombie scheduler, alive but not dispatching"
-  case. Restart is deferred while `heavy_workload` is set (dream cycle), during a boot
+  case. Restart is deferred while `heavy_workload` is set (dream cycle; the flag expires 2 h
+  after it was set or last renewed, and the weekly run renews it for at most 6 h, #6092), during a boot
   stabilization window, or a network outage; a target in its first start attempt
   (a start step, no automatic restart yet, under 300 s) is left to systemd's own
   start timeout, so a start that times out every time still escalates, and a target that is activating, inactive or failed is STARTED, never
