@@ -305,6 +305,38 @@ class TestHarnessEnvelopeFiltering:
     def test_detects_with_leading_whitespace(self) -> None:
         assert _mod._is_harness_envelope("\n  <task-notification>x</task-notification>")
 
+    def test_detects_peer_message(self) -> None:
+        """A peer session's message is not the owner's pivot (turn_kind)."""
+        assert _mod._is_harness_envelope(
+            '<cross-session-message from="uds:x" from-name="b-7">hi</cross-session-message>'
+        )
+
+    def test_detects_cross_session_notices(self) -> None:
+        assert _mod._is_harness_envelope("[Cross-session idle notice] a peer went idle")
+        assert _mod._is_harness_envelope("[Cross-session delivery notice] delivered")
+
+    def test_owner_text_around_a_notification_is_not_an_envelope(self) -> None:
+        """Only a WHOLE notification is the harness's; typed text after it is the owner's."""
+        note = "<task-notification><task-id>abc</task-id></task-notification>"
+        assert not _mod._is_harness_envelope(note + "\nand fix the build")
+
+    def test_side_agent_note_is_still_recorded(self) -> None:
+        """Tracked separately (a relayed note is the owner's to forward)."""
+        assert not _mod._is_harness_envelope("Here is a note offered by a side agent:\n\nx")
+
+    def test_ambient_fold_skips_a_peer_message(self, monkeypatch) -> None:
+        """The fold uses the same predicate, so a peer turn is never folded."""
+        import genesis.session_awareness as sa
+
+        calls: list = []
+        monkeypatch.setattr(sa, "hook_fold", lambda **kw: calls.append(kw), raising=False)
+        monkeypatch.delenv("GENESIS_SESSION_AWARENESS_DISABLED", raising=False)
+        peer = '<cross-session-message from-name="b-7">recall reranker</cross-session-message>'
+        _mod._ambient_fold([0.1, 0.2], "sess-fold", peer, [])
+        assert calls == []
+        _mod._ambient_fold([0.1, 0.2], "sess-fold", "recall reranker decision", [])
+        assert len(calls) == 1
+
     def test_false_for_genuine_user_prompt(self) -> None:
         assert not _mod._is_harness_envelope("fix the executor pipeline bug")
         # A user prompt that merely mentions a tag mid-text is NOT an envelope
