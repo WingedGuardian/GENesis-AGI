@@ -1554,8 +1554,9 @@ async def _call_server(
 ) -> tuple[dict | None, str | None]:
     """POST the prompt to the genesis-server proactive recall endpoint.
 
-    ``trigger`` is the turn's kind; the server records it in the recall trace
-    (a server that predates the field ignores it: it reads named keys only).
+    ``trigger`` is the turn's kind, sent for the server's recall trace. The
+    route reads named keys only, so a server that does not read it yet ignores
+    it; until one does, the kind is recorded in this hook's phase line only.
 
     Returns ``(data, None)`` with the parsed JSON dict on a 200 (status ``ok`` or
     ``disabled``), or ``(None, reason)`` on ANY failure — where ``reason`` is a
@@ -2434,7 +2435,7 @@ async def _run_body(
         server_lines_landed = True
         server_lines = list(server_data.get("lines") or [])
         # Only when something was recalled (memories, or a surfaced procedure,
-        # which the server adds whenever it embedded the prompt): a reply whose
+        # which the server may add when it embedded the prompt): a reply whose
         # only line is the partial-results notice recalled nothing to label.
         recalled = server_data.get("results") or server_data.get("procedure")
         if kind == "peer_message" and recalled and server_lines:

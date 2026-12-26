@@ -42,6 +42,11 @@ _PEER = (
         (_NOTE.upper(), "human"),  # case-sensitive
         # Peer sessions, and the harness's own lines.
         (_PEER, "peer_message"),
+        (_PEER + "\n" + _PEER, "peer_message"),
+        (_PEER + "\n" + _REMINDER, "peer_message"),
+        (_PEER + "\nand what did we decide about the reranker?", "human"),
+        (_PEER[:-10], "human"),  # the closing tag is cut
+        ('<cross-session-message from-name="b" no closing bracket', "human"),
         ("<system-reminder>do the thing</system-reminder>", "harness"),
         ("<local-command-stdout>out</local-command-stdout>", "harness"),
         ("<local-command-caveat>note</local-command-caveat>", "harness"),
@@ -105,6 +110,24 @@ def test_many_whole_blocks_cost_one_search_each(monkeypatch: pytest.MonkeyPatch)
     block = "<task-notification></task-notification>"
     assert classify_turn(block * 5_000) == "task_notification"
     assert calls["n"] == 5_000
+
+
+def test_peer_blocks_cost_two_searches_each(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An attributed tag costs one search for its '>' and one for its close."""
+    calls = {"n": 0}
+    real = turn_kind._find
+
+    def _counting(text: str, sub: str, start: int) -> int:
+        calls["n"] += 1
+        return real(text, sub, start)
+
+    monkeypatch.setattr(turn_kind, "_find", _counting)
+    block = '<cross-session-message from-name="b">x</cross-session-message>'
+    assert classify_turn(block * 2_000) == "peer_message"
+    assert calls["n"] == 4_000
+    calls["n"] = 0
+    assert classify_turn('<cross-session-message from-name="b"' * 5_000) == "human"
+    assert calls["n"] == 1
 
 
 @pytest.mark.parametrize(
@@ -194,11 +217,72 @@ def test_existing_prefix_tables_are_all_accounted_for() -> None:
         (_PEER, "please look at the failing test"),
         ("  " + _PEER + "\n", "please look at the failing test"),
         ('<cross-session-message from-name="b">a > b</cross-session-message>', "a > b"),
-        ('<cross-session-message from-name="b">no closing tag', "no closing tag"),
-        ('<cross-session-message from-name="b">', ""),
+        # Not wholly peer blocks: unchanged, as for any owner prompt.
+        ('<cross-session-message from-name="b">no closing tag', '<cross-session-message from-name="b">no closing tag'),
+        ('<cross-session-message from-name="b">', '<cross-session-message from-name="b">'),
+        ('<cross-session-message from-name="b"></cross-session-message>', ""),
+        # Two peer blocks: both bodies, no wrapper attributes between them.
+        (
+            '<cross-session-message from="uds:/run/a.sock" from-name="a">first</cross-session-message>\n'
+            '<cross-session-message from="uds:/run/b.sock" from-name="b">second</cross-session-message>',
+            "first\nsecond",
+        ),
+        (_PEER + "\n" + _REMINDER, "please look at the failing test"),
         ('<cross-session-message from-name="b"', '<cross-session-message from-name="b"'),
         ("plain owner text", "plain owner text"),
     ],
 )
 def test_peer_body(prompt: str, body: str) -> None:
     assert peer_body(prompt) == body
+
+
+# ── The class lock: a kind that changes recall is judged on the whole prompt ──
+
+_HOOK = _REPO / "scripts" / "proactive_memory_hook.py"
+
+# One sample per whole-prompt kind: a complete block of that kind, which with
+# the owner's text after it must read as the owner's turn.
+_WHOLE_SAMPLES = {"task_notification": _NOTE, "peer_message": _PEER}
+
+
+def _strings(node: ast.AST) -> set[str]:
+    """String constants in a comparator: a literal, or a tuple/list/set of them."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return {e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    return set()
+
+
+def _kinds_the_hook_branches_on() -> set[str]:
+    """Every kind the hook compares `kind` against: `kind == "x"`, `"x" == kind`,
+    `kind in ("x", ...)` and `kind != "x"`. (Membership through a named set, such
+    as _ENVELOPE_KINDS, is outside this lock on purpose: those kinds only skip
+    the trail and the fold, which the plan accepts on the opening.)"""
+    tree = ast.parse(_HOOK.read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        sides = [node.left, *node.comparators]
+        if any(isinstance(side, ast.Name) and side.id == "kind" for side in sides):
+            for side in sides:
+                found |= _strings(side)
+    return found
+
+
+def test_every_kind_the_hook_acts_on_is_judged_on_the_whole_prompt() -> None:
+    """A kind the hook changes recall for must be one classify_turn judges on
+    the whole prompt, or owner text beside its block would lose recall."""
+    acted_on = _kinds_the_hook_branches_on()
+    assert acted_on, "the hook no longer compares `kind`: update this test"
+    assert acted_on <= turn_kind.WHOLE_PROMPT_KINDS, acted_on - turn_kind.WHOLE_PROMPT_KINDS
+
+
+@pytest.mark.parametrize("kind", sorted(turn_kind.WHOLE_PROMPT_KINDS))
+def test_a_whole_prompt_kind_with_owner_text_is_the_owners(kind: str) -> None:
+    assert set(_WHOLE_SAMPLES) == set(turn_kind.WHOLE_PROMPT_KINDS)
+    block = _WHOLE_SAMPLES[kind]
+    assert classify_turn(block) == kind
+    assert classify_turn(block + "\nwhat did we decide here?") == "human"
+    assert classify_turn("first, a question\n" + block) == "human"

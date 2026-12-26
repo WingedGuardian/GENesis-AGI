@@ -611,3 +611,21 @@ def test_peer_message_with_nothing_recalled_gets_no_label(fts_db: Path, tmp_path
         result = _run_hook(_PEER_PROMPT, _SESSION, _server_env(fts_db, base_url), home)
     assert result.returncode == 0, result.stderr[:2000]
     assert "Recall below" not in result.stdout
+
+
+def test_owner_text_after_a_peer_block_keeps_its_recall(fts_db: Path, tmp_path: Path):
+    """A peer note followed by the owner's own question is the owner's turn: the
+    question reaches recall, as a human turn, with no peer label."""
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    prompt = (
+        '<cross-session-message from="uds:/run/x.sock" from-name="build-7">hi</cross-session-message>\n'
+        "what did we decide about the recall reranker"
+    )
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(prompt, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert [r["trigger"] for r in requests] == ["human"]
+    assert "Recall below" not in result.stdout
+    assert _SERVER_LINE in result.stdout

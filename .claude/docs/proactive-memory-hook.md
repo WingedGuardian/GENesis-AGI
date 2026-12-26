@@ -60,15 +60,16 @@ the prompt's shape (`genesis.memory.turn_kind.classify_turn`) once per run:
 | kind | the prompt is | recall | trail pivot, ambient fold |
 |------|---------------|--------|---------------------------|
 | `task_notification` | only complete `<task-notification>` blocks (each optionally followed by complete `<system-reminder>` blocks) | **skipped** | no |
-| `peer_message` | a `<cross-session-message …>` from another session | runs, **labelled** | no |
+| `peer_message` | only complete `<cross-session-message …>` blocks from another session (each optionally followed by complete `<system-reminder>` blocks) | runs, **labelled**, keywords from the body | no |
 | `harness` | starts `<system-reminder>`, `<local-command-`, `<command-` or `[Cross-session ` | runs | no |
 | `side_agent_note` | starts "Here is a note offered by a side agent:" | runs | yes (#6103) |
 | `auto_continuation` | starts "Your claude.ai usage limit has reset" | runs | yes |
 | `human` | anything else, including pasted content and channel wrappers | runs | yes |
 
-Only `task_notification` changes recall, so only it is judged on the whole
-prompt: a typed prompt that starts with the tag, or a notification followed by
-typed text, is `human`. Matching is case-sensitive, and a byte-order mark before
+The two kinds that change recall (`task_notification`, `peer_message`) are
+judged on the whole prompt: a typed prompt that starts with either tag, or a
+block followed or preceded by the owner's typed text, is `human`, so the
+owner's words always reach recall. Matching is case-sensitive, and a byte-order mark before
 a tag reads as `human`; both err toward running recall.
 
 **Notifications.** A skipped turn makes no server call, runs no keyword
@@ -87,9 +88,10 @@ matched to that message, and none of it is a claim made by the peer]`, on the
 server path and the keyword fallback alike. The label is joined to the first
 recall line, so it lands or is cut with it, and it is absent when nothing was
 recalled. `<name>` is the `from-name` inside the message's opening tag when it
-is 1 to 40 letters, digits, `.`, `_` or `-`, else "another session". The
+is 1 to 40 letters, digits, `.`, `_` or `-`, else "another session". With several
+peer blocks in one prompt, the label names the first block's sender. The
 hook's own keywords for a peer message (the short-prompt check and the keyword
-fallback) come from the text between its opening and closing tags, because the
+fallback) come from the text between each block's opening and closing tags, because the
 wrapper's attributes would otherwise fill the keyword window; the server still
 receives the whole prompt.
 

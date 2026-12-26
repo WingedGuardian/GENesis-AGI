@@ -8,12 +8,14 @@ prompt text is the only evidence. Measured over 10,873 proactive recalls on one
 install (October to December 2026), every prompt opened with one of the forms
 below or was the owner's own text.
 
-Only ``task_notification`` changes behaviour (prompt-time recall is skipped for
-it), so it alone is judged on the WHOLE prompt: one or more complete
-``<task-notification>`` blocks, each optionally followed by complete
-``<system-reminder>`` blocks, and nothing else but whitespace. Anything else,
-including a typed prompt that starts with the tag, reads as ``human``. The
-other kinds only label and record a turn, so their opening is enough.
+A kind that changes what recall does (:data:`WHOLE_PROMPT_KINDS`: recall is
+skipped for a ``task_notification``, and a ``peer_message``'s keywords come
+from its body) is judged on the WHOLE prompt: one or more complete blocks of
+that kind, each optionally followed by complete ``<system-reminder>`` blocks,
+and nothing else but whitespace. Anything else, including the owner's text
+before or after such a block, reads as ``human``, so the owner's words always
+reach recall. The other kinds only label a turn (and ``harness`` also skips
+its trail pivot and ambient fold), so their opening is enough.
 
 STDLIB-ONLY and import-light: the prompt hook imports this on every prompt.
 """
@@ -29,9 +31,15 @@ KINDS = (
     "harness",
 )
 
+#: Kinds whose recall behaviour differs, so they are judged on the whole prompt.
+WHOLE_PROMPT_KINDS = frozenset({"task_notification", "peer_message"})
+
+# (opening, closing). An opening without its ">" takes attributes: the tag ends
+# at the first ">" after it.
 _NOTIFICATION = ("<task-notification>", "</task-notification>")
+_PEER = ("<cross-session-message", "</cross-session-message>")
 _REMINDER = ("<system-reminder>", "</system-reminder>")
-_PEER_OPEN = "<cross-session-message"
+_PEER_OPEN = _PEER[0]
 # Today's harness-envelope prefixes, plus the harness's own cross-session notices.
 _HARNESS_PREFIXES = (
     "<system-reminder>",
@@ -51,30 +59,38 @@ _UNNAMED_PEER = "another session"
 _find = str.find
 
 
-def _whole_notification(text: str) -> bool:
-    """True when ``text`` (leading whitespace already stripped) is only
-    notification blocks, each optionally followed by reminder blocks.
+def _whole_blocks(text: str, block: tuple[str, str]) -> list[str] | None:
+    """The bodies of ``block`` when ``text`` (leading whitespace already
+    stripped) is only such blocks, each optionally followed by reminder blocks;
+    None when anything else is there or a block never closes.
 
-    Each search starts where the previous block ended and either consumes what
-    it scanned or ends the walk, so the work is linear in the prompt's length.
+    Each search starts where the previous one ended and either consumes what it
+    scanned or ends the walk, so the work is linear in the prompt's length.
     """
     pos, n = 0, len(text)
-    seen_notification = False
+    bodies: list[str] = []
     while True:
         while pos < n and text[pos].isspace():
             pos += 1
         if pos == n:
-            return seen_notification
-        if text.startswith(_NOTIFICATION[0], pos):
-            opening, closing = _NOTIFICATION
-            seen_notification = True
-        elif seen_notification and text.startswith(_REMINDER[0], pos):
-            opening, closing = _REMINDER
+            return bodies or None
+        if text.startswith(block[0], pos):
+            opening, closing, keep = block[0], block[1], True
+        elif bodies and text.startswith(_REMINDER[0], pos):
+            opening, closing, keep = _REMINDER[0], _REMINDER[1], False
         else:
-            return False
-        end = _find(text, closing, pos + len(opening))
+            return None
+        start = pos + len(opening)
+        if not opening.endswith(">"):
+            gt = _find(text, ">", start)
+            if gt < 0:
+                return None
+            start = gt + 1
+        end = _find(text, closing, start)
         if end < 0:
-            return False
+            return None
+        if keep:
+            bodies.append(text[start:end])
         pos = end + len(closing)
 
 
@@ -82,9 +98,9 @@ def classify_turn(prompt: str) -> str:
     """The kind of turn ``prompt`` is; one of :data:`KINDS`."""
     text = prompt.lstrip()
     if text.startswith(_NOTIFICATION[0]):
-        return "task_notification" if _whole_notification(text) else "human"
+        return "task_notification" if _whole_blocks(text, _NOTIFICATION) is not None else "human"
     if text.startswith(_PEER_OPEN):
-        return "peer_message"
+        return "peer_message" if _whole_blocks(text, _PEER) is not None else "human"
     if text.startswith(_HARNESS_PREFIXES):
         return "harness"
     if text.startswith(_SIDE_AGENT_NOTE):
@@ -94,24 +110,16 @@ def classify_turn(prompt: str) -> str:
     return "human"
 
 
-_PEER_CLOSE = "</cross-session-message>"
-
-
 def peer_body(prompt: str) -> str:
-    """A peer message's text without its wrapper: what follows the opening tag's
-    first ``>``, up to the closing tag when there is one. A prompt that is not a
-    peer message, or whose opening tag never closes, is returned unchanged.
+    """A peer message's text without its wrappers: the body of each peer block,
+    joined by newlines. A prompt that is not wholly peer blocks (see
+    :func:`classify_turn`) is returned unchanged.
 
     The wrapper's attributes (a socket path, the sender's name and mode) are not
     what the peer wrote, so a keyword search over them matches the wrapper.
     """
-    text = prompt.lstrip()
-    end = text.find(">")
-    if not text.startswith(_PEER_OPEN) or end < 0:
-        return prompt
-    body = text[end + 1 :]
-    close = body.rfind(_PEER_CLOSE)
-    return body[:close] if close >= 0 else body
+    bodies = _whole_blocks(prompt.lstrip(), _PEER)
+    return prompt if bodies is None else "\n".join(bodies)
 
 
 def peer_name(prompt: str) -> str:
