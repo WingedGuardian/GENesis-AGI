@@ -3888,6 +3888,29 @@ verified: 204c69c1f 2026-11-22
   limitations and the collection switch. Shadow evidence compares the
   scan-wide threshold with repeated post-unload growth on the verified
   daemon. Sentinel's activation rule continues to use the raw threshold.
+- **sentinel/codex_helper_archive.py** archives Codex helper chats (chats a
+  Codex chat spawned) that have sat idle on the shared app-server, so a Codex
+  tool-server refresh has fewer loaded chats to start servers for (on a live
+  install the tool-server count rose with loaded chats at each refresh; that
+  link is a timing match, not measured directly). It runs every 10 minutes on the learning scheduler
+  (job `codex_helper_archive`, beside the inventory sampler; job health
+  recorded). It connects to the control socket with the inventory's client and
+  peer check (the inventory's last sample, or its own scan under the inventory's
+  one-scan guard), and sends Codex's `thread/archive` only for a helper that is
+  `idle`, whose `updatedAt` and chat file are both `idle_hours` old (default 6),
+  whose file is under `sessions/`, whose main chat is not running a turn, and
+  with no loaded chat below it: Codex archives a chat's whole spawn subtree,
+  a running one included. Each target is checked again just before its call. A
+  helper already under `archived_sessions/` (archived, then reloaded by a
+  follow-up) cannot be archived again and is left loaded. Lever
+  `codex_helper_archive.mode` in `config/sentinel.yaml` (`off` | `shadow`, the
+  shipped default | `live`) + `GENESIS_CODEX_HELPER_ARCHIVE_DISABLED=1`. One
+  `codex.helper_archive` event per run that archived, failed or saw a changed
+  set; its `sent` list names each chat an archive call was sent for, written
+  before the call (`codex unarchive <id>` undoes one). A chat that
+  fails three runs is skipped with one observation; two such chats leave the
+  server alone until Genesis restarts. State is in memory only. See the
+  [MCP process report](../reference/mcp-process-report.md).
 - **sentinel/process_stop.py** (`python -m genesis.sentinel.process_stop`):
   the Failure Inventory remedy for ONE runaway process. Dry-run by default;
   `--execute` only inside an approved action. Resolves targets when it runs:

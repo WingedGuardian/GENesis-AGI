@@ -7,9 +7,11 @@ import json
 import os
 import queue
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,8 +103,25 @@ class AppServer:
 @contextmanager
 def fixture_provider(item: dict, *, action_plan: dict[int, dict] | None = None):
     """Emit the selected request-index actions; default remains one then final."""
-    requests: list[dict] = []
     actions = {1: item} if action_plan is None else action_plan
+    with _provider(lambda _body, index: actions.get(index)) as served:
+        yield served
+
+
+@contextmanager
+def routing_provider(decide):
+    """Answer each request with the item ``decide(body)`` picks from its content.
+
+    For chats whose requests arrive in no fixed order, such as a main chat and the
+    helper chats it starts; ``None`` gives the default final message.
+    """
+    with _provider(lambda body, _index: decide(body)) as served:
+        yield served
+
+
+@contextmanager
+def _provider(choose):
+    requests: list[dict] = []
     request_lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -113,7 +132,8 @@ def fixture_provider(item: dict, *, action_plan: dict[int, dict] | None = None):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             with request_lock:
                 requests.append(body)
-                selected = actions.get(len(requests))
+                index = len(requests)
+            selected = choose(body, index)
             output = [selected] if selected is not None else [{
                 "type": "message", "id": "msg_fixture", "role": "assistant",
                 "content": [{"type": "output_text", "text": "fixture complete", "annotations": []}],
@@ -142,6 +162,47 @@ def fixture_provider(item: dict, *, action_plan: dict[int, dict] | None = None):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@contextmanager
+def unix_app_server(binary: str, root: Path, env: dict[str, str]):
+    """Start ``codex app-server --listen unix://…`` in its own process group; yield (process, socket).
+
+    The socket lives in a short directory of its own, because a unix socket path is limited
+    to about 108 bytes and a test's ``tmp_path`` can be longer.
+    """
+    sock_dir = Path(tempfile.mkdtemp(prefix="cxn-", dir="/tmp"))
+    sock = sock_dir / "app.sock"
+    stderr = None
+    process = None
+    try:
+        stderr = (root / "app-stderr.txt").open("a")
+        process = subprocess.Popen(  # noqa: S603
+            [binary, "app-server", "--listen", f"unix://{sock}"], cwd=root / "workspace",
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 30
+        while not sock.exists():
+            assert process.poll() is None, "app-server exited before creating its socket"
+            assert time.monotonic() < deadline, "app-server did not create its socket in 30 s"
+            time.sleep(0.2)
+        yield process, sock
+    finally:
+        # Only our own freshly created process group, never an inherited group, and never
+        # after the leader was reaped (its number could then belong to another group).
+        if process is not None and process.returncode is None and process.pid > 1:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+        if stderr is not None:
+            stderr.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def configure(root: Path, url: str, decision: str) -> dict[str, str]:

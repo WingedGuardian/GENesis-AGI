@@ -33,6 +33,29 @@ codex_mcp_stop:
   mode: propose_only
   propose_at_mb: 4096
 
+# codex_helper_archive: every 10 minutes the Genesis server archives Codex
+# helper chats (chats another Codex chat spawned) that have sat idle on the
+# shared Codex server for idle_hours, with Codex's own thread/archive.
+# Archiving unloads the chat (on a live install the tool-server count rose
+# with the number of loaded chats at each Codex refresh; a timing match),
+# moves its chat file to Codex's archived_sessions/ folder, and a later
+# follow-up from its main chat reloads it with its history. Nothing is
+# deleted; `codex unarchive <id>` undoes one. A helper is archived only when it
+# is idle, both its last update and its chat file are idle_hours old, its main
+# chat is not running a turn, and no loaded chat sits below it.
+#   mode: shadow (shipped) records what it would archive, as a
+#     codex.helper_archive event, and archives nothing; live archives; off
+#     does nothing. A missing section reads as shadow; any other mode, an
+#     idle_hours that is not a whole number of at least 1, or a config file
+#     that cannot be read or parsed reads as off. GENESIS_CODEX_HELPER_ARCHIVE_DISABLED=1 also
+#     turns it off. Set per install in config/sentinel.local.yaml.
+#   idle_hours: default 6 (owner's choice; about 4% of helper re-uses on a
+#     live install came after six or more idle hours, and a re-use after an
+#     archive still works).
+codex_helper_archive:
+  mode: shadow
+  idle_hours: 6
+
 # process_stop: the Sentinel's stop tool for ONE runaway process
 # (python -m genesis.sentinel.process_stop). The health alarm
 # infra:process_memory_high fires when any of this user's processes outside a
