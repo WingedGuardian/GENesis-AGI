@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -11,7 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from genesis.cc.direct_session import DirectSessionRequest, DirectSessionRunner
-from genesis.cc.managed_session import _HOLD_PARK_S, prepared_metadata, reconcile_orphans
+from genesis.cc.managed_session import (
+    _HOLD_PARK_S,
+    metadata,
+    prepared_metadata,
+    reconcile_orphans,
+)
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, CCOutput
 from genesis.db.crud import cc_sessions
@@ -89,14 +95,126 @@ async def prepare(db, req, sid=None, **changes):
     return sid
 
 
-async def settled(runner, sid):
+# The settlement cap is a qualification bound, not a product deadline: a hit is
+# evidence about the supervisor, never permission to wait longer. It stays 5 s;
+# a hit now reports what was still pending, so a repeat is attributable to an
+# implementation, fixture or resource cause instead of a bare TimeoutError.
+_SETTLE_CAP_S = 5
+
+
+async def settled(runner, sid, cap=_SETTLE_CAP_S):
     task = runner._active[sid]
-    await asyncio.wait_for(asyncio.shield(task), 5)
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), cap)
+    except TimeoutError:
+        if task.done() and not task.cancelled():
+            if (exc := task.exception()) is not None:
+                # The task's own error. Raise it, not the TimeoutError caught
+                # here: when the task failed as the cap fired, that is the cap's.
+                raise exc from None
+            # The task finished just as the cap fired (a loop stall can land
+            # both at once): it settled, so there is nothing to diagnose.
+            await asyncio.sleep(0)
+            return
+        frames = task.get_stack()
+        where = " | ".join(
+            f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}"
+            f" in {frame.f_code.co_name}"
+            for frame in frames
+        ) or ("no Python frame (task done)" if task.done() else "no Python frame")
+        row = None
+        # The stuck task may be holding the receipt connection: the diagnostic
+        # read must never turn the cap hit into a hang of its own.
+        with contextlib.suppress(Exception):
+            row = await asyncio.wait_for(cc_sessions.get_by_id(runner._session_manager.db, sid), 1)
+        meta = metadata(row) if row else {}
+        raise AssertionError(
+            f"managed receipt {sid[:8]} did not settle within {cap}s "
+            f"(elapsed {time.monotonic() - started:.2f}s); "
+            f"status={row['status'] if row else None} "
+            f"native_state={meta.get('native_state')} error={meta.get('error')} "
+            f"result_committed={meta.get('result_committed')} "
+            f"cleanup_unconfirmed={meta.get('cleanup_unconfirmed')}; pending at {where}"
+        ) from None
     await asyncio.sleep(0)
 
 
 async def reached(event):
     await asyncio.wait_for(event.wait(), 5)
+
+
+async def test_settled_cap_hit_reports_pending(db):
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(asyncio.sleep(30))
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=db),
+    )
+    try:
+        with pytest.raises(AssertionError, match="did not settle within 0.05s") as hit:
+            await settled(runner, sid, cap=0.05)
+        # The diagnostics, not just the prefix: where the task was still pending.
+        assert "pending at " in str(hit.value)
+        assert " in sleep" in str(hit.value)
+    finally:
+        task.cancel()
+
+
+async def test_settled_reraises_task_timeout():
+    async def task_timeout():
+        raise TimeoutError
+
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(task_timeout())
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+    with pytest.raises(TimeoutError):
+        await settled(runner, sid)
+
+
+async def test_settled_treats_a_task_done_as_the_cap_fires_as_settled(monkeypatch):
+    """A loop stall can land the cap's TimeoutError after the task already
+    finished successfully: that is a settled task, not a cap hit."""
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(asyncio.sleep(0))
+    await task
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+
+    async def cap_fires(aw, timeout):
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", cap_fires)
+    await settled(runner, sid)
+
+
+async def test_settled_raises_the_task_error_when_it_fails_as_the_cap_fires(monkeypatch):
+    """The same race with a failed task: its own error surfaces, not the cap's
+    TimeoutError."""
+
+    async def boom():
+        raise ValueError("the task's own failure")
+
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(boom())
+    with contextlib.suppress(ValueError):
+        await task
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+
+    async def cap_fires(aw, timeout):
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", cap_fires)
+    with pytest.raises(ValueError, match="the task's own failure"):
+        await settled(runner, sid)
 
 
 async def test_adopt_registers_before_start_hook_and_keeps_receipt(db, native):
