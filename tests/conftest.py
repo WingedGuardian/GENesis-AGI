@@ -969,7 +969,7 @@ def _isolate_user_config_dir(tmp_path):
         result = _orig_resolve(base_path)
         try:
             resolved = result.resolve()
-        except OSError:  # pragma: no cover - defensive (symlink loops)
+        except (OSError, RuntimeError):  # a symlink loop (3.12 raises RuntimeError)
             return result
         # Resolve the real config dir LAZILY (repo_root() reads GENESIS_REPO_ROOT
         # per call), so a test that re-points GENESIS_REPO_ROOT after fixture

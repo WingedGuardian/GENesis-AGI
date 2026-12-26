@@ -334,6 +334,16 @@ def _move_to_completed(file_path: str, upload_id: str) -> str:
         return file_path
 
     dest_dir = _COMPLETED_DIR / upload_id
+    from genesis.dashboard._gate_paths import _touches_gate, created_by_mkdir
+
+    # Creating a missing knowledge/ or completed/ can wake a dormant approval
+    # gate overlay link that runs through it; leave the file in the inbox.
+    if any(_touches_gate(path) for path in created_by_mkdir(dest_dir)):
+        logger.warning(
+            "Upload %s left in the inbox: creating %s would change the approval gate's files",
+            upload_id, dest_dir,
+        )
+        return file_path
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / src.name
     shutil.move(str(src), str(dest))
