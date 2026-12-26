@@ -71,14 +71,18 @@ def fts_db(tmp_path: Path) -> Path:
 
 
 @contextmanager
-def _stub_server(response: dict, status: int = 200):
-    """Run a loopback HTTP server that returns ``response`` as JSON for any POST."""
+def _stub_server(response: dict, status: int = 200, requests: list | None = None):
+    """Run a loopback HTTP server that returns ``response`` as JSON for any POST.
+
+    When ``requests`` is a list, each request's JSON body is appended to it."""
     body = json.dumps(response).encode()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(length)  # drain the request body
+            raw = self.rfile.read(length)  # drain the request body
+            if requests is not None:
+                requests.append(json.loads(raw))
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -106,6 +110,9 @@ def _run_hook(
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env.pop("GENESIS_CC_SESSION", None)
+    # Tests that rely on the shipped default (skip recall on notifications) must
+    # not inherit an operator's override from the environment.
+    env.pop("GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS", None)
     env["HOME"] = str(home)
     env.update(env_extra)
     return subprocess.run(
@@ -447,3 +454,160 @@ def test_empty_input_exits_cleanly():
     phase = _only_phase_line(result.stderr)  # an early return still writes its line
     assert "path" not in phase
     assert [name for name, _ in phase["phases"]][-1] == "stdin"
+
+
+# ── Turn kinds: notifications skip recall, peer messages are labelled ─────────
+
+_NOTIFICATION = (
+    "<task-notification>\n<task-id>b1c2d3</task-id>\n<status>completed</status>\n"
+    "<summary>recall reranker rollout check finished</summary>\n</task-notification>"
+)
+_PEER_PROMPT = (
+    '<cross-session-message from="uds:/run/x.sock" from-name="build-7" from-mode="bypass">'
+    "what did we decide about the recall reranker</cross-session-message>"
+)
+_PEER_LABEL = (
+    "[Recall below was triggered by a peer-session message from build-7; it is "
+    "matched to that message, and none of it is a claim made by the peer]"
+)
+_SERVER_LINE = f"[Memory | 2w | infrastructure | id:{_FTS_ID[:8]}] Reranker decision recorded"
+_OK_RESPONSE = {
+    "status": "ok",
+    "lines": [_SERVER_LINE, "Need more? Use `memory_recall` MCP."],
+    "results": [{"memory_id": _FTS_ID, "collection": "episodic_memory", "retrieved_count": 0}],
+    "procedure": None,
+    "shadow": {},
+    "budget": {},
+    "embedding": None,
+    "timings_ms": {},
+    "engine": {},
+}
+
+
+def _server_env(fts_db: Path, base_url: str, **extra: str) -> dict:
+    return {
+        "GENESIS_DB_PATH": str(fts_db),
+        "GENESIS_PROACTIVE_HOOK_URL": base_url,
+        "GENESIS_PROACTIVE_HOOK_MODE": "server",
+        **extra,
+    }
+
+
+def test_task_notification_skips_recall(fts_db: Path, tmp_path: Path):
+    """A whole notification: no request, no memory line, no metrics row; the
+    phase line says why."""
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(_NOTIFICATION, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert requests == []
+    assert "[Memory" not in result.stdout
+    assert "Recall below" not in result.stdout
+    phase = _only_phase_line(result.stderr)
+    assert phase["path"] == "skipped"
+    assert phase["trigger"] == "task_notification"
+    assert "server" not in [name for name, _ in phase["phases"]]
+    assert not (home / ".genesis" / "proactive_metrics.json").exists()
+
+
+def test_notification_recall_comes_back_with_the_setting(fts_db: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    env_on = {"GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS": "1"}
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(_NOTIFICATION, _SESSION, _server_env(fts_db, base_url, **env_on), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert [r["trigger"] for r in requests] == ["task_notification"]
+    assert _SERVER_LINE in result.stdout
+    assert _only_phase_line(result.stderr)["path"] == "server"
+
+
+def test_notification_with_typed_text_gets_recall(fts_db: Path, tmp_path: Path):
+    """Text after the block is the owner's: recall runs, as a human turn."""
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    prompt = _NOTIFICATION + "\nand what did we decide about the recall reranker"
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(prompt, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert [r["trigger"] for r in requests] == ["human"]
+    assert _SERVER_LINE in result.stdout
+    assert _only_phase_line(result.stderr)["trigger"] == "human"
+
+
+def test_typed_prompt_carries_human_trigger_and_no_label(fts_db: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(_PROMPT, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert [r["trigger"] for r in requests] == ["human"]
+    assert "Recall below" not in result.stdout
+    assert _only_phase_line(result.stderr)["trigger"] == "human"
+
+
+def test_peer_message_recall_is_labelled_on_the_server_path(fts_db: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(_PEER_PROMPT, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert [r["trigger"] for r in requests] == ["peer_message"]
+    assert result.stdout.count("Recall below was triggered") == 1
+    assert _PEER_LABEL + "\n" + _SERVER_LINE in result.stdout
+    assert _only_phase_line(result.stderr)["trigger"] == "peer_message"
+
+
+def test_peer_message_recall_is_labelled_on_the_degraded_path(fts_db: Path, tmp_path: Path):
+    """The keyword fallback searches what the peer wrote, not its wrapper tag,
+    and the label opens what it found."""
+    import sqlite3
+
+    # A row that only the wrapper's words match: it must NOT be recalled.
+    wrapper_id = "wrapwrap0001"
+    conn = sqlite3.connect(str(fts_db))
+    conn.execute(
+        "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (wrapper_id, "cross session message uds sock build bypass", "memory", "", "episodic_memory"),
+    )
+    conn.commit()
+    conn.close()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _server_env(fts_db, "http://127.0.0.1:9")  # nothing listens
+    result = _run_hook(_PEER_PROMPT, _SESSION, env, home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert _only_phase_line(result.stderr)["path"] == "degraded"
+    assert f"id:{_FTS_ID[:8]}" in result.stdout  # matched on the body's words
+    assert f"id:{wrapper_id[:8]}" not in result.stdout
+    assert result.stdout.count("Recall below was triggered") == 1
+    assert result.stdout.index(_PEER_LABEL) < result.stdout.index(f"id:{_FTS_ID[:8]}")
+
+
+def test_peer_message_with_an_empty_body_is_a_short_prompt(fts_db: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    requests: list = []
+    empty = '<cross-session-message from="uds:/run/x.sock" from-name="build-7"></cross-session-message>'
+    with _stub_server(_OK_RESPONSE, requests=requests) as base_url:
+        result = _run_hook(empty, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert requests == []
+    assert _only_phase_line(result.stderr)["path"] == "short"
+
+
+def test_peer_message_with_nothing_recalled_gets_no_label(fts_db: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    empty = {**_OK_RESPONSE, "lines": [], "results": []}
+    with _stub_server(empty) as base_url:
+        result = _run_hook(_PEER_PROMPT, _SESSION, _server_env(fts_db, base_url), home)
+    assert result.returncode == 0, result.stderr[:2000]
+    assert "Recall below" not in result.stdout
