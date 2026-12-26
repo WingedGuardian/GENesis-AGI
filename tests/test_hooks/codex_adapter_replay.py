@@ -396,6 +396,15 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _has_internal_symlink(path, root):
+    cur = root
+    for part in path.relative_to(root).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def fixture_manifest(guard):
     """Describe the actual fixture tree; never copy missing/poisoned helpers in."""
     hooks = guard.parent
@@ -404,7 +413,7 @@ def fixture_manifest(guard):
     canonical = ROOT / "scripts" if parent_layout else ROOT / "scripts/hooks"
     actual = {str(p.relative_to(root)): sha(p) for p in root.rglob("*")
               if p.is_file() and not p.is_symlink() and "__pycache__" not in p.parts
-              and not any(part.is_symlink() for part in p.parents if part != root)}
+              and not _has_internal_symlink(p, root)}
     expected = {str(p.relative_to(canonical)): sha(p) for p in canonical.rglob("*")
                 if p.is_file() and "__pycache__" not in p.parts and not p.is_symlink()}
     texts = [str((root / name).read_text()) for name in actual if name.endswith(".py")]
