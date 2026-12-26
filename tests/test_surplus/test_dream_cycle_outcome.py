@@ -1,6 +1,8 @@
 """The scheduled job's health reports whether weekly dream work completed."""
 
 import json
+import logging
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,8 +11,10 @@ from qdrant_client import QdrantClient, models
 
 from genesis.db.connection import SerializedConnection
 from genesis.memory import dream_cycle
+from genesis.memory.dream_entity_scan import run_entity_resolution as _real_entity_resolution
 from genesis.resilience.deferred_work import DeferredWorkQueue
 from genesis.runtime import GenesisRuntime
+from genesis.surplus.jobs import dream as dream_job
 from genesis.surplus.jobs.dream import run_dream_cycle, run_dream_synthesis_drain
 
 
@@ -466,3 +470,171 @@ async def test_a_message_less_phase_error_still_names_its_type(db, monkeypatch, 
 
     last_error = runtime.job_health["dream_cycle"]["last_error"]
     assert f"{phase} (failed: TimeoutError: )" in last_error, last_error
+
+
+# ── Restart protection renews while the run works (#6092) ─────────────────
+
+
+async def _run_job(db, monkeypatch, fake_run):
+    """Run the weekly job over ``fake_run`` with a real runtime; return it and the observation."""
+    runtime = _scheduled_runtime(db, MagicMock(), monkeypatch)
+    observed = AsyncMock()
+    monkeypatch.setattr("genesis.db.crud.observations.create", observed)
+    monkeypatch.setattr(dream_cycle, "run", fake_run)
+    await run_dream_cycle()
+    assert runtime.heavy_workload is None  # the job clears its flag at the end
+    return runtime, observed.call_args.kwargs["content"]
+
+
+async def _held_while_running(db, monkeypatch, gaps):
+    """Return the flag seen after each step of a fake run.
+
+    Each step ages the flag by its gap in seconds (time passing with no
+    progress), then reports progress the way the real run does. Nothing reads
+    the flag in between, so the renewal's own expiry check is what is tested.
+    """
+    held = []
+
+    async def fake_run(*, progress, **_kwargs):
+        runtime = GenesisRuntime.instance()
+        for seconds in gaps:
+            if runtime._heavy_workload_since is not None:  # None once expired
+                runtime._heavy_workload_since -= timedelta(seconds=seconds)
+            progress()
+            held.append(runtime.heavy_workload)
+        return {"errors": []}
+
+    await _run_job(db, monkeypatch, fake_run)
+    return held
+
+
+async def test_a_run_making_progress_keeps_restart_protection_past_two_hours(db, monkeypatch):
+    """Three 50-minute stretches with progress: 2.5 hours in all, protected throughout."""
+    assert await _held_while_running(db, monkeypatch, [3000] * 3) == ["dream_cycle"] * 3
+
+
+async def test_a_run_with_no_progress_for_two_hours_loses_restart_protection(db, monkeypatch):
+    """A run stuck for two hours loses the flag, and its next progress does not win it back."""
+    assert await _held_while_running(db, monkeypatch, [600, 7300, 60]) == ["dream_cycle", None, None]
+
+
+async def test_renewal_is_bounded_six_hours_after_the_flag_was_set(db, monkeypatch):
+    seen = {}
+
+    async def fake_run(*, progress, **_kwargs):
+        runtime = GenesisRuntime.instance()
+        seen["set_at"] = runtime._heavy_workload_since
+        real_renew = runtime.renew_heavy_workload
+
+        def spy(label, *, until):
+            seen["call"] = (label, until)
+            real_renew(label, until=until)
+
+        monkeypatch.setattr(runtime, "renew_heavy_workload", spy)
+        progress()
+        return {"errors": []}
+
+    await _run_job(db, monkeypatch, fake_run)
+
+    assert seen["call"] == ("dream_cycle", seen["set_at"] + timedelta(hours=6))
+
+
+async def test_past_the_ceiling_progress_stops_renewing_and_says_so(db, monkeypatch, caplog):
+    monkeypatch.setattr(dream_job, "_WEEKLY_PROTECTION_CEILING", timedelta(0))
+    clocks = []
+
+    async def fake_run(*, progress, **_kwargs):
+        runtime = GenesisRuntime.instance()
+        clocks.append(runtime._heavy_workload_since)  # when the flag was set
+        for _ in range(2):
+            progress()
+            clocks.append(runtime._heavy_workload_since)
+        return {"errors": []}
+
+    with caplog.at_level(logging.WARNING, logger="genesis.surplus.jobs.dream"):
+        runtime, content = await _run_job(db, monkeypatch, fake_run)
+
+    # Not renewed: the clock is still the moment the flag was set.
+    assert clocks[0] is not None and clocks == [clocks[0]] * 3
+    assert caplog.text.count("restart-protection ceiling") == 1
+    assert "restart protection never renewed (its ceiling was reached)" in content
+    assert runtime.job_health["dream_cycle"]["consecutive_failures"] == 0
+
+
+async def test_a_failing_renewal_is_logged_once_and_the_run_still_succeeds(db, monkeypatch, caplog):
+    async def fake_run(*, progress, **_kwargs):
+        runtime = GenesisRuntime.instance()
+        monkeypatch.setattr(
+            runtime, "renew_heavy_workload", MagicMock(side_effect=RuntimeError("boom")),
+        )
+        progress()
+        progress()
+        return {"errors": []}
+
+    with caplog.at_level(logging.WARNING, logger="genesis.surplus.jobs.dream"):
+        runtime, content = await _run_job(db, monkeypatch, fake_run)
+
+    assert caplog.text.count("could not renew its heavy-workload flag") == 1
+    assert "RuntimeError: boom" in caplog.text
+    assert "restart protection never renewed, " in content
+    health = runtime.job_health["dream_cycle"]
+    assert health["consecutive_failures"] == 0 and health.get("last_success")
+
+
+async def test_the_real_weekly_run_keeps_its_flag_through_five_hours_of_work(file_db, monkeypatch):
+    """End to end: the real job, run and entity resolution over a real (in-memory) store.
+
+    Both chunk loops renew the real runtime flag. Each renewal first ages the
+    flag by 50 minutes, as if the chunk had taken that long, so six renewals
+    cover five hours, far past the two-hour expiry. (The ceiling runs on the
+    real clock, so this test never nears it; other tests cover the ceiling.)
+    """
+    from genesis.memory import dream_entity_scan
+
+    qdrant = QdrantClient(location=":memory:", force_disable_check_same_thread=True)
+    try:
+        qdrant.create_collection(
+            dream_cycle.COLLECTION,
+            vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+        )
+        qdrant.upsert(dream_cycle.COLLECTION, points=[
+            models.PointStruct(
+                id=f"00000000-0000-4000-8000-{n:012d}",
+                vector=[1.0, n / 10],
+                payload={
+                    "wing": "memory", "room": "store", "content": f"fixture {n}",
+                    "confidence": 0.5, "created_at": "2026-12-01T00:00:00+00:00",
+                },
+            )
+            for n in range(6)
+        ])
+        monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
+        monkeypatch.delenv("GENESIS_DREAM_CYCLE_LIVE", raising=False)
+        runtime = _scheduled_runtime(file_db, qdrant, monkeypatch)
+        monkeypatch.setattr(
+            "genesis.memory.dream_entity_scan.run_entity_resolution", _real_entity_resolution,
+        )
+        monkeypatch.setattr(dream_cycle, "MAX_BUCKET_SIZE", 2)
+        monkeypatch.setattr(dream_entity_scan, "DEDUP_CHUNK_SIZE", 2)
+        held = []
+        real_renew = runtime.renew_heavy_workload
+
+        def renew_after_fifty_minutes(label, *, until):
+            runtime._heavy_workload_since -= timedelta(minutes=50)
+            real_renew(label, until=until)
+            held.append(runtime.heavy_workload)
+
+        monkeypatch.setattr(runtime, "renew_heavy_workload", renew_after_fifty_minutes)
+        observed = AsyncMock()
+        monkeypatch.setattr("genesis.db.crud.observations.create", observed)
+
+        await run_dream_cycle()
+
+        assert held == ["dream_cycle"] * 6  # 3 clustering chunks, 3 entity chunks
+        assert "restart protection renewed 6 times, last " in observed.call_args.kwargs["content"]
+        assert runtime.heavy_workload is None  # cleared when the run ended
+        health = runtime.job_health["dream_cycle"]
+        assert health["consecutive_failures"] == 0 and health.get("last_success")
+    finally:
+        qdrant.close()
+

@@ -13,13 +13,20 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
 _SUMMARY_CAP = 500
+
+# The longest the weekly run keeps its restart protection (#6092). Measured on a
+# live install: a complete run is projected at about 106 minutes and has grown
+# about 2 minutes a week, so 6 hours leaves years of headroom while bounding how
+# long a slow or failing run keeps the watchdog and Sentinel waiting (owner
+# ruling, 2026-12-25). A run past it keeps going; it is only no longer protected.
+_WEEKLY_PROTECTION_CEILING = timedelta(hours=6)
 
 
 def _weekly_outcome(report: dict[str, Any]) -> tuple[str, str]:
@@ -126,8 +133,36 @@ async def run_dream_cycle() -> None:
             return
 
         # Signal heavy workload so Sentinel and watchdog defer restarts.
+        flag_set_at = datetime.now(UTC)
         rt._heavy_workload = "dream_cycle"
-        rt._heavy_workload_since = datetime.now(UTC)
+        rt._heavy_workload_since = flag_set_at
+        protection_until = flag_set_at + _WEEKLY_PROTECTION_CEILING
+        warned: set[str] = set()
+        renewals: list[datetime] = []
+
+        def renew_flag() -> None:
+            # The run calls this after each chunk whose searches mostly answered,
+            # so the flag outlives the two-hour expiry while the run is working,
+            # and never past the ceiling (#6092).
+            if datetime.now(UTC) >= protection_until:
+                if "ceiling" not in warned:
+                    warned.add("ceiling")
+                    logger.warning(
+                        "Dream cycle passed its %s restart-protection ceiling; "
+                        "progress no longer renews the heavy-workload flag",
+                        _WEEKLY_PROTECTION_CEILING,
+                    )
+                return
+            try:
+                rt.renew_heavy_workload("dream_cycle", until=protection_until)
+                if rt.heavy_workload == "dream_cycle":
+                    renewals.append(datetime.now(UTC))
+            except Exception:
+                if "error" not in warned:
+                    warned.add("error")
+                    logger.warning(
+                        "Dream cycle could not renew its heavy-workload flag", exc_info=True,
+                    )
 
         # Default dry-run until user enables live mode.
         # Set GENESIS_DREAM_CYCLE_LIVE=1 to enable actual merges.
@@ -141,7 +176,20 @@ async def run_dream_cycle() -> None:
             router=rt.router,
             store=store,
             dry_run=dry_run,
+            progress=renew_flag,
         )
+        # How the run's restart protection went, kept in the report and the
+        # observation: a working renewal shows a recent last renewal even on a
+        # run too short to need it.
+        ended_at = datetime.now(UTC)
+        protection = (
+            f"restart protection renewed {len(renewals)} times, last "
+            f"{(ended_at - renewals[-1]).total_seconds():.0f}s before the end"
+            if renewals else "restart protection never renewed"
+        )
+        if ended_at >= protection_until:
+            protection += " (its ceiling was reached)"
+        report["restart_protection"] = protection
         outcome, detail = _weekly_outcome(report)
         report["outcome"] = outcome
         enqueued = report.get("worklist_enqueued", 0)
@@ -172,6 +220,7 @@ async def run_dream_cycle() -> None:
                     f"{report.get('oversize_flagged', 0)} oversize flagged, "
                     f"{report.get('shield', {}).get('members_shielded', 0)} "
                     f"members shielded, "
+                    f"{protection}, "
                     f"{detail or 'no phase failures'}"
                 ),
                 priority="low",
