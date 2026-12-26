@@ -1596,10 +1596,16 @@ async def refresh_open_expiry(
 # - while the condition holds, every row of the current period sits under the
 #   live identity, and :func:`resume_period` decides from its newest row
 #   whether the period has already paged;
-# - when the writer sees the condition clear, it resolves the open row and
-#   then moves every row under the live identity to the ended one
-#   (:func:`rekey`), so the next period starts with nothing under the live
+# - when the writer sees the condition clear, it closes the open row and moves
+#   every row under the live identity to the ended one in ONE statement
+#   (:func:`end_period`), so the next period starts with nothing under the live
 #   identity and pages once.
+#
+# The writers run in more than one process and every helper here saves after
+# each statement, so the statement that ends a period, and the reopen, are each
+# ONE statement whose WHERE names the state it decided on: a second statement
+# is a gap another writer's row lands in. Anything a writer runs after them
+# must leave the live identity alone.
 
 
 async def rekey(
@@ -1614,9 +1620,9 @@ async def rekey(
 ) -> int:
     """Move the ``source`` + ``type`` rows from one ``content_hash`` to another.
 
-    For a writer whose fixed identity changed, or whose period ended (see the
-    identity scheme above). Every moved row keeps the rest of its state:
-    resolution, surfacing and expiry. ``priority``, when given, moves only rows
+    For a writer whose fixed identity changed. A period that ENDED goes through
+    :func:`end_period`, never a resolve followed by this. Every moved row keeps
+    the rest of its state: resolution, surfacing and expiry. ``priority``, when given, moves only rows
     of that priority; ``open_only`` moves only unresolved rows. Returns the
     number of rows moved.
     """
@@ -1625,6 +1631,39 @@ async def rekey(
         "WHERE source = ? AND type = ? AND content_hash = ? "
         "AND (? IS NULL OR priority = ?) AND (? = 0 OR resolved = 0)",
         (to_hash, source, type, from_hash, priority, priority, int(open_only)),
+    )
+    await db.commit()
+    return cursor.rowcount
+
+
+async def end_period(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    content_hash: str,
+    ended_hash: str,
+    resolved_at: str,
+    resolution_notes: str,
+) -> int:
+    """End a period (see the identity scheme above) in ONE statement.
+
+    Closes the open rows under the live ``content_hash`` and moves every row
+    under it to ``ended_hash``. A row that was already closed keeps who closed
+    it and when; surfacing and expiry are untouched. As two statements (resolve,
+    then :func:`rekey`) a row another writer created in between was moved while
+    still open, to an identity nothing closes (#6026). An open row already under
+    ``ended_hash``, left there by that older sequence, is closed too. Returns
+    the number of rows changed.
+    """
+    cursor = await db.execute(
+        "UPDATE observations SET "
+        "resolved_at = CASE WHEN resolved = 0 THEN ? ELSE resolved_at END, "
+        "resolution_notes = CASE WHEN resolved = 0 THEN ? ELSE resolution_notes END, "
+        "resolved = 1, content_hash = ? "
+        "WHERE source = ? AND type = ? "
+        "AND (content_hash = ? OR (content_hash = ? AND resolved = 0))",
+        (resolved_at, resolution_notes, ended_hash, source, type, content_hash, ended_hash),
     )
     await db.commit()
     return cursor.rowcount
@@ -1663,6 +1702,12 @@ async def resume_period(
       paged and was closed, so it stays quiet until the writer sees the
       condition clear and moves its rows away.
 
+    The reopen is conditional on what another writer may have changed since
+    the read: the row is still closed and still under ``content_hash`` (a
+    period end moves it away), and no other row is open under it (a second
+    open row is a second page). When it changes nothing, the caller still
+    creates nothing: the next confirmation decides from the new state.
+
     Returns True whenever the caller must not create a row.
     """
     cursor = await db.execute(
@@ -1683,8 +1728,11 @@ async def resume_period(
         expires_at = (datetime.now(UTC) + ttl).isoformat() if ttl else None
         cursor = await db.execute(
             "UPDATE observations SET resolved = 0, resolved_at = NULL, "
-            "resolution_notes = NULL, expires_at = ? WHERE id = ? AND resolved = 1",
-            (expires_at, row_id),
+            "resolution_notes = NULL, expires_at = ? "
+            "WHERE id = ? AND resolved = 1 AND content_hash = ? "
+            "AND NOT EXISTS (SELECT 1 FROM observations WHERE source = ? AND type = ? "
+            "AND content_hash = ? AND resolved = 0)",
+            (expires_at, row_id, content_hash, source, type, content_hash),
         )
         await db.commit()
         if cursor.rowcount:
