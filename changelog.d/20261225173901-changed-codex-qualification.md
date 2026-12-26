@@ -1,0 +1,1 @@
+- Select the Codex 0.180.0 executable pair for managed Linux installations and the native validator.

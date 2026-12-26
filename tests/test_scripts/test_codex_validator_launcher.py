@@ -955,8 +955,8 @@ async def test_signal_callbacks_preserve_retirement_and_restore_handlers(
     ("codex-cli 0.164.0", True, True),
     ("codex-cli 0.165.0", True, True),
     ("codex-cli 0.173.0", True, True),
-    ("codex-cli 0.179.0", True, False),
-    ("codex-cli 0.179.0\n", True, False),
+    ("codex-cli {pin}", True, False),
+    ("codex-cli {pin}\n", True, False),
     ("codex-cli 1.0.0", True, True),
     ("codex-cli 0.177.4-alpha.1", True, True),
     ("codex-cli 0.177.4+build.1", True, True),
@@ -977,6 +977,7 @@ def test_binary_preflight_owner_override(launcher, monkeypatch, capsys, reported
 
     monkeypatch.setattr(launcher.subprocess, "run", version)
     tools = launcher._harness_tools(ROOT)
+    reported = reported.format(pin=tools["codex_pin"]().version)
     monkeypatch.setitem(tools, "verify_binaries", lambda *args: None)
     if accepted:
         launcher.check_binary("/owned/codex", allow_unqualified=True)
