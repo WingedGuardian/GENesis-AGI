@@ -249,8 +249,9 @@ async def test_one_ended_sse_request_does_not_cancel_pending_neighbor(monkeypatc
 @pytest.mark.parametrize("canonical", [False, True])
 @pytest.mark.parametrize("cancel_first", [False, True])
 @pytest.mark.parametrize("failure", ["sse", "http"])
-async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version, canonical, cancel_first, failure):
+async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, caplog, version, canonical, cancel_first, failure):
     posts, checks, started, deletions = [], [], [], []
+    offered = "2025-03-26"
     probe_entered = anyio.Event()
 
     async def backend(request):
@@ -258,6 +259,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
         session = request.headers.get("mcp-session-id")
         if request.method == "GET":
             assert request.headers["accept"] == "application/json"
+            assert request.headers["mcp-protocol-version"] == version
             checks.append(session)
             if cancel_first and len(checks) == 1:
                 probe_entered.set()
@@ -267,15 +269,22 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
                 "error": {"code": -32600, "message": "Session not found"},
             })
         if request.method == "DELETE":
-            deletions.append((session, request.headers.get("mcp-protocol-version")))
+            deletions.append((session, request.headers.get("mcp-protocol-version"),
+                              request.headers.get("authorization") == "Bearer fixture"))
+            # The expired session accepts 404. A refused final cleanup is
+            # the positive control for the warning capture in the same run.
+            if canonical:
+                return httpx2.Response(404 if session == "fixture-0" else 500)
             return httpx2.Response(204)
         body = json.loads(request.content)
         request_id = body["id"]
         if body["method"] == "initialize":
+            assert body["params"]["protocolVersion"] == offered
             started.append(f"fixture-{len(started)}")
             return httpx2.Response(200, headers={"mcp-session-id": started[-1]}, json={
                 "jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": version},
             })
+        assert request.headers["mcp-protocol-version"] == version
         posts.append((request_id, session))
         if request_id == "ended":
             if failure == "http":
@@ -285,7 +294,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
 
     with anyio.fail_after(5):
         async with mock_peer(monkeypatch, backend) as peer:
-            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": version})
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": offered})
             with pytest.raises(MCPError, match="Outcome unknown; not resent"):
                 await peer.request(SimpleNamespace(request_id="ended"), "tools/call", None)
             if cancel_first:
@@ -299,7 +308,10 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
                         await peer.request(SimpleNamespace(request_id="cancelled"), "tools/call", None)
                 assert scope.cancelled_caught
             assert await peer.request(SimpleNamespace(request_id="later"), "tools/call", None) == {"fixture": 7}
-            assert deletions == ([("fixture-0", version)] if canonical else [])
+            assert deletions == ([("fixture-0", version, True)] if canonical else [])
     assert checks == ["fixture-0"] * (2 if cancel_first else 1)
     assert posts == [("ended", "fixture-0"), ("later", "fixture-1" if canonical else "fixture-0")]
-    assert deletions == [(session, version) for session in started]
+    assert deletions == [(session, version, True) for session in started]
+    warnings = [record.getMessage() for record in caplog.records
+                if record.name == _connection.__name__ and "session cleanup" in record.getMessage()]
+    assert warnings == (["Shared MCP session cleanup refused (500)"] if canonical else [])
