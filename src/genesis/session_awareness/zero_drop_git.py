@@ -254,7 +254,7 @@ _GIT_ENV_UNSET = frozenset(
 #: the only place git reads `safe.directory` from, so removing any of them makes
 #: git refuse under a uid mismatch — and for THIS builder specifically they also
 #: carry `credential.helper`, `url.*.insteadOf` and `http.*`, which this env
-#: feeds to `git ls-remote` and to `gh` in `zero_drop_worker`. A local-read
+#: feeds to `git ls-remote` and to `_gh_runner` in this module. A local-read
 #: hardening must not quietly disarm a remote-auth path. The config routes
 #: measured to move a gate decision are closed by command flags instead; see the
 #: `review_state` copy for the measurements.
@@ -768,3 +768,73 @@ async def worktree_status(path: str, *, runner: Runner | None = None) -> dict:
         # porcelain stream reported a CLEAN worktree.
         return {"error": f"status: {unparsed} unparseable porcelain record(s)"}
     return {"entries": entries}
+
+
+# One GitHub round-trip. MEASURED 2026-09-05: the full 1651-PR listing returned
+# in ~6s, so this is 5x headroom; the failure mode is a hung call sitting on the
+# detector flock (the raw-subprocess carve-out in the timeout policy).
+_GH_TIMEOUT_S = 60
+
+
+def _gh_runner(repo_path: str):
+    """A gh runner whose cwd is the repository being SWEPT.
+
+    ``repo_pulse_gh``'s default runner pins cwd to ``genesis.env.repo_root()``,
+    which is right for the pulse and wrong here the moment ``--repo-path``
+    points elsewhere: the branches would come from one repository and the PR
+    history from another, and every branch would read "no PR". Binding the
+    runner to the same path keeps the two halves of the join talking about the
+    same repo.
+    """
+
+    async def _run(argv: list[str]) -> tuple[int, str, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=repo_path,
+                # Same reason as the git runner: `cwd` is how this runner binds
+                # gh to the repository being swept, and an inherited GIT_DIR
+                # overrides it — so the PR history could come from a different
+                # repository than the branches, which reads as "no PR" on every
+                # branch and turns the whole board into false positives.
+                env=scrubbed_git_env(),
+            )
+        except Exception as exc:
+            return 127, "", f"gh spawn failed: {exc}"
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_GH_TIMEOUT_S)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return 124, "", f"gh call timed out after {_GH_TIMEOUT_S}s"
+        return (
+            proc.returncode or 0,
+            stdout.decode(errors="replace"),
+            stderr.decode(errors="replace"),
+        )
+
+    return _run
+
+
+async def _resolve_base_ref(root: str, runner=None) -> str | None:
+    """The ref every branch's ahead-count is measured against, or None.
+
+    Read LOCALLY from ``refs/remotes/origin/HEAD`` (no network) so a fork whose
+    default branch is not ``main`` measures against its own.
+
+    Returns None on failure rather than the fallback itself: a wrong base
+    inflates every ahead-count, so the caller has to be able to SAY it guessed
+    — and it cannot, if "resolved to origin/main" and "fell back to
+    origin/main" arrive as the same string. The first version of this returned
+    the fallback, so every healthy run on a main-branch repo filed a fallback
+    note that had not happened.
+    """
+    run = runner or default_runner
+    rc, out, _err = await run(
+        ["git", "-C", root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        REF_SWEEP_TIMEOUT_S,
+    )
+    name = out.strip()
+    return name if rc == 0 and name else None
