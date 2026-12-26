@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import os
@@ -11,6 +12,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -140,6 +142,42 @@ def _selected_launch(launcher: Path, release_parent: Path) -> Path | None:
     return None
 
 
+def _exchange_directories(first: Path, second: Path) -> None:
+    """Exchange two existing directories atomically on Linux."""
+    try:
+        exchange = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise OSError("atomic harness repair requires renameat2") from exc
+    exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    at_fdcwd, rename_exchange = -100, 2
+    if exchange(at_fdcwd, os.fsencode(first), at_fdcwd, os.fsencode(second), rename_exchange):
+        code = ctypes.get_errno()
+        raise OSError(code, f"atomic harness repair failed: {os.strerror(code)}")
+
+
+def _publish_release(stage: Path, release: Path) -> None:
+    if not release.is_dir():
+        stage.rename(release)
+        return
+    # Keep both sides outside temporary cleanup before the exchange. Even
+    # termination immediately after it must preserve the damaged directory.
+    archive = release.parent / f".damaged-{uuid.uuid4().hex}"
+    archive.mkdir(mode=0o700)
+    other = archive / release.name
+    staged = stage.stat()
+    try:
+        stage.rename(other)
+        _exchange_directories(other, release)
+    except OSError:
+        # Only return our own unpublished copy to temporary cleanup.
+        if other.exists() and os.path.samestat(staged, other.lstat()):
+            other.rename(stage)
+        with suppress(OSError):
+            archive.rmdir()
+        raise
+
+
 def align(home: Path, pin: Pin) -> Path:
     root = managed_root(home)
     release = release_dir(home, pin)
@@ -167,20 +205,7 @@ def align(home: Path, pin: Pin) -> Path:
                 stage = _stage_release(pin, Path(temporary))
                 (stage / "launch").write_text(_launcher_text(pin, release), encoding="utf-8")
                 (stage / "launch").chmod(0o755)
-                # Only an already damaged release needs quarantine. Keep its
-                # files for inspection, and publish the verified directory whole.
-                quarantine = None
-                try:
-                    if release.is_dir():
-                        archive = release.parent / f".damaged-{uuid.uuid4().hex}"
-                        archive.mkdir(mode=0o700)
-                        quarantine = archive / release.name
-                        release.rename(quarantine)
-                    stage.rename(release)
-                except (OSError, KeyboardInterrupt):
-                    if quarantine is not None and quarantine.exists() and not release.exists():
-                        quarantine.rename(release)
-                    raise
+                _publish_release(stage, release)
         selected = release / "launch"
         if current != selected:
             with tempfile.TemporaryDirectory(dir=launcher.parent, prefix=".select-") as temporary:
@@ -264,6 +289,8 @@ def main() -> int:
         print("Genesis harness pins require Linux x86-64. Existing CLI installs are unmanaged.")
         return 0
     home = Path.home().resolve()
+    if args.status and os.path.lexists(home / ".genesis/harness_pins_pending"):
+        print("Full-update harness check pending. Run the updater with a healthy server to retry.")
     agy_wanted = (args.antigravity or os.environ.get("GENESIS_INSTALL_ANTIGRAVITY") == "1"
                   or shutil.which("agy") or (home / ".local/bin/agy").exists()
                   or (managed_root(home) / "releases/agy").is_dir())
@@ -287,4 +314,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Let the updater's timeout unwind temporary downloads on SIGTERM.
+    signal.signal(signal.SIGTERM, lambda signum, _: sys.exit(128 + signum))
     raise SystemExit(main())

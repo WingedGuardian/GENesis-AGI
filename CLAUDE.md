@@ -375,7 +375,10 @@ The UserPromptSubmit hook delegates recall to the genesis-server engine
 injection defense) and injects `[Memory | age | wing | id:xxx]` tags. If the
 server is unavailable (unreachable, over its 4.5s budget/503, timed out, or
 erroring) it degrades to a clearly-labelled keyword-only FTS5 search whose banner
-names the actual cause (`[Memory·degraded …]`) and self-heals next prompt;
+names the actual cause (`[Memory·degraded …]`) and self-heals next prompt; a
+`[Recall partial — skipped: …]` line means the server returned only part of a
+recall in time (or kept the prompt from semantic search), so recall with
+`memory_recall` when that context matters;
 `GENESIS_PROACTIVE_HOOK_MODE`
 (`server`/`local`/`off`) gates it. See `.claude/docs/proactive-memory-hook.md`.
 Check these first before doing explicit recall. Ranking comes from the server
@@ -727,14 +730,15 @@ gate works, its exemption categories, and the unit rules for size bounds:
 - **Let data and evidence decide; do the homework before asking.** Before
   bringing the user a question, consult the data: measure, read the code, logs
   and prior rulings, research, and verify any agent claim the question rests
-  on, with depth scaled to the stakes ("Effort proportional to stakes"). Where
-  the evidence settles it, decide and say so in one line. Ask only what
-  evidence cannot settle (intent, priorities, values, and any approval a rule
-  or gate requires), and lead the question with what the evidence already
-  shows. A question the data could have answered is homework handed back to
-  the user. (Origin 2026-12-24: a session asked "upgrade the tool first?" on
-  a subagent's unverified summary of an upstream fix; reading the fix showed
-  it probably did not apply.)
+  on. Stakes set how deep the check goes, never whether there is one: a
+  lookup that could answer the question always comes first, and "low stakes"
+  is no reason to ask without it. Where the evidence settles it, decide and
+  say so in one line. Ask only what evidence cannot settle (intent,
+  priorities, values, and any approval a rule or gate requires), and lead the
+  question with what the evidence already shows. A question the data could
+  have answered is homework handed back to the user. (Origin 2026-12-24: a
+  session asked "upgrade the tool first?" on a subagent's unverified summary
+  of an upstream fix; reading the fix showed it probably did not apply.)
 - **A question you need answered gets ASKED, and carries what it takes to
   answer it.** Prose questions in the body of a message get missed, so ask
   through `AskUserQuestion` — and RE-ASK when one goes unanswered and still

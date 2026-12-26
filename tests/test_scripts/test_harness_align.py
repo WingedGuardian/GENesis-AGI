@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import subprocess
+import sys
 import tarfile
 from dataclasses import replace
 from pathlib import Path
@@ -160,8 +161,41 @@ def test_alignment_preserves_unowned_selector(tmp_path, monkeypatch, download, r
     assert not retrieved
 
 
-@pytest.mark.parametrize("during", ["quarantine", "publish"])
-def test_interrupted_repair_restores_the_prior_directory(tmp_path, monkeypatch, download, during):
+@pytest.mark.parametrize("name", ["codex", "agy"])
+def test_abrupt_exit_during_repair_never_vacates_the_release(tmp_path, monkeypatch, download, name):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    pin, raw = package(name, "1.2.3")
+    download[0][pin.url] = raw
+    selector = harness_align.align(tmp_path, pin)
+    release = selector.readlink().parent
+    (release / "launch").write_text("damaged")
+    harness_align.verify_binaries(release, pin)
+    # Terminate at the publication syscall, without running Python cleanup.
+    program = """
+import io, os, sys
+from pathlib import Path
+from tests.test_scripts.test_harness_align import package, harness_align as h
+home = Path(sys.argv[1])
+pin, raw = package(sys.argv[2], "1.2.3")
+h.urllib.request.urlopen = lambda *a, **kw: io.BytesIO(raw)
+exchange = h._exchange_directories
+def stop_after_exchange(a, b):
+    exchange(a, b)
+    os._exit(71)
+h._exchange_directories = stop_after_exchange
+h.align(home, pin)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path), name], timeout=20,
+        cwd=Path(__file__).resolve().parents[2], env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    assert result.returncode == 71
+    assert selector.is_file()
+    harness_align._verify_release(release, pin)
+    assert [p.read_text() for p in release.parent.glob(".damaged-*/1.2.3/launch")] == ["damaged"]
+
+
+def test_unsupported_atomic_repair_preserves_the_prior_directory(tmp_path, monkeypatch, download):
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     pin, raw = package("codex", "0.179.0")
     download[0][pin.url] = raw
@@ -170,20 +204,14 @@ def test_interrupted_repair_restores_the_prior_directory(tmp_path, monkeypatch, 
     companion = original / "codex-code-mode-host"
     companion.write_text("damaged")
     saved_inode = (original / "codex").stat().st_ino
-    rename = Path.rename
 
-    def cannot_publish(source, destination):
-        if during == "quarantine" and source == original:
-            rename(source, destination)
-            raise KeyboardInterrupt("owned fixture: quarantine interrupted")
-        if during == "publish" and source.name == "release" and destination == original:
-            raise OSError("owned fixture: publish interrupted")
-        return rename(source, destination)
+    def unavailable(*args):
+        raise OSError("exchange unavailable")
 
-    monkeypatch.setattr(Path, "rename", cannot_publish)
-    exception = OSError if during == "publish" else KeyboardInterrupt
-    with pytest.raises(exception, match=f"{during} interrupted"):
+    monkeypatch.setattr(harness_align, "_exchange_directories", unavailable)
+    with pytest.raises(OSError, match="exchange unavailable"):
         harness_align.align(tmp_path, pin)
+    assert not list(original.parent.glob(".damaged-*"))
     assert selector.readlink() == original / "launch"
     assert companion.read_text() == "damaged"
     assert (original / "codex").stat().st_ino == saved_inode
@@ -263,44 +291,95 @@ def test_update_aligns_after_rollback_boundary_and_retries_same_head(tmp_path):
     update = (repository / "scripts/update.sh").read_text(encoding="utf-8")
     bootstrap = (repository / "scripts/bootstrap.sh").read_text(encoding="utf-8")
     fresh_install = (repository / "scripts/install.sh").read_text(encoding="utf-8")
-    success = update.split("# ── Record success in update_history", 1)[0]
-    publish = success.rindex("trap - ERR INT TERM")
-    normal = success[publish:]
+    normal = update.split("\n_sync_deploy_targets\n", 1)[1]
     assert normal.count("\n    _align_harness_pins\n") == 1
-    gate = normal[normal.index('if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then\n    _align_harness_pins'):]
-    gate = gate.split("\nfi", 1)[0] + "\nfi\n"
+    done = normal.index('\n_write_state "done"\n')
+    assert normal.index('\n_record_update_history "success"') < done
+    assert done < normal.index("\n_clear_deploy_state\n") < normal.index("_align_harness_pins")
     no_delta = update.split("elif _nothing_new; then", 1)[1].split("# Transitional (settings.local.json", 1)[0]
     assert no_delta.index("_guardian_resume") < no_delta.index("_align_harness_pins")
-    assert "HARNESS_PINS_DEGRADED" in no_delta
+    assert no_delta.rindex('_record_update_history "success"') < no_delta.index("_align_harness_pins")
     assert "GENESIS_HARNESS_PINS_AFTER_HEALTH=1" in update
     for caller in (bootstrap, fresh_install):
         assert ' -I -S "$SCRIPT_DIR/lib/harness_align.py"' in caller
 
+
+def test_full_update_pending_survives_failure_stop_and_unsupported_host(tmp_path):
+    repository = Path(__file__).resolve().parents[2]
+    update = (repository / "scripts/update.sh").read_text()
+    normal = update.split("\n_sync_deploy_targets\n", 1)[1]
+    gate = normal[normal.index('if [ "$_p6_server_not_restarted" = false ]; then'):]
+    gate = gate.split("\nfi", 1)[0] + "\nfi\n"
     function = update.split("\n_align_harness_pins() {\n", 1)[1].split("\n}\n", 1)[0]
     fixture = tmp_path / "scripts/lib/harness_align.py"
     fixture.parent.mkdir(parents=True)
-    fixture.write_text('import os\nraise SystemExit(int(os.environ["PIN_TEST_RC"]))\n')
+    (tmp_path / ".genesis").mkdir()
+    fixture.write_text(
+        'import os, pathlib\n'
+        'assert (pathlib.Path.home()/".genesis/harness_pins_pending").is_dir()\n'
+        'pathlib.Path("called").touch()\n'
+        'raise SystemExit(int(os.environ["PIN_TEST_RC"]))\n'
+    )
     shell = '_metadata_python() { command -v python3; }\n_align_harness_pins() {\n' + function + """
 }
 uname() { echo "Linux x86_64"; }
-export PIN_TEST_RC=1
-_align_harness_pins
-test "$HARNESS_PINS_DEGRADED" = harness_pins
+pending="$HOME/.genesis/harness_pins_pending"
 export PIN_TEST_RC=0
-_align_harness_pins
-test -z "$HARNESS_PINS_DEGRADED"
-test "$HARNESS_PINS_ALIGNED" = 1
-WERE_RUNNING=()
+_p6_server_not_restarted=true
 """ + gate + """
-test "$HARNESS_PINS_ALIGNED" = 0
-test "$HARNESS_PINS_DEGRADED" = harness_pins
+test -d "$pending" && test ! -e called || exit 10
 uname() { echo "Linux aarch64"; }
 _align_harness_pins
-test "$HARNESS_PINS_ALIGNED" = 0
-test -z "$HARNESS_PINS_DEGRADED"
+test -d "$pending" && test ! -e called || exit 11
+uname() { echo "Linux x86_64"; }
+export PIN_TEST_RC=1
+_p6_server_not_restarted=false
+""" + gate + """
+test -d "$pending" && test -e called || exit 12
+export PIN_TEST_RC=0
+_align_harness_pins
+test ! -e "$pending"
 """
-    subprocess.run(["/bin/bash", "-e", "-c", shell], check=True,
-                   env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path)})
+    subprocess.run(["/bin/bash", "-eu", "-c", shell], check=True, cwd=tmp_path,
+                   env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path), "HOME": str(tmp_path)})
+
+
+def test_updater_bounds_alignment_and_preserves_pending_on_timeout(tmp_path):
+    text = (Path(__file__).resolve().parents[2] / "scripts/update.sh").read_text()
+    helper = text.split("\n_align_harness_pins() {\n", 1)[1].split("\n}\n", 1)[0]
+    aligner = tmp_path / "scripts/lib/harness_align.py"
+    aligner.parent.mkdir(parents=True)
+    (tmp_path / ".genesis").mkdir()
+    aligner.write_text("import time, pathlib\npathlib.Path('started').touch()\ntime.sleep(3)\n")
+    shell = '_align_harness_pins() {\n' + helper + """
+}
+uname() { echo "Linux x86_64"; }
+_metadata_python() { command -v python3; }
+timeout() {
+    [ "$1 $2 $3" = "-k 10 300" ] || exit 2
+    shift 3
+    command timeout -k 1 1 "$@"
+}
+_align_harness_pins
+"""
+    result = subprocess.run(["bash", "-eu", "-c", shell], check=True, cwd=tmp_path, timeout=8,
+                            capture_output=True, text=True,
+                            env={"PATH": "/usr/bin:/bin", "GENESIS_ROOT": str(tmp_path), "HOME": str(tmp_path)})
+    assert (tmp_path / "started").exists()
+    assert (tmp_path / ".genesis/harness_pins_pending").is_dir()
+    assert "incomplete" in result.stdout
+
+
+def test_status_reports_pending_full_update_without_clearing_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(harness_align.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(harness_align.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(harness_align.sys, "argv", ["harness_align", "--status"])
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    pending = tmp_path / ".genesis/harness_pins_pending"
+    pending.mkdir(parents=True)
+    assert harness_align.main() == 0
+    assert "pending" in capsys.readouterr().out and pending.is_dir()
 
 
 @pytest.mark.parametrize("updater", ["standalone", "previous", "current"])

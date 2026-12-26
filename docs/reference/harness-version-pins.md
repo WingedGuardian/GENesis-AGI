@@ -14,8 +14,11 @@ keep their existing harness installations.
 The aligner verifies the archive and each executable, then publishes the
 complete release under `~/.local/share/genesis/harnesses`. A failed download
 or verification leaves the previous selector intact. Older releases remain
-available. A damaged managed release is quarantined after its replacement has
-been verified. Reverting a pin in a reviewed change and running the full updater
+available. Repair verifies the replacement and swaps both directories in
+one Linux `renameat2(RENAME_EXCHANGE)` operation. The damaged copy remains
+under `.damaged-*/<version>` next to the repaired release. If the system
+cannot exchange directories, the existing release stays in place and the
+repair reports a warning. Reverting a pin in a reviewed change and running the full updater
 selects the prior verified release again.
 
 Run `python3 -I -S scripts/lib/harness_align.py --status` to compare the pin,
@@ -28,13 +31,24 @@ only when the command has no existing owner. Use the command under
 Unmanaged commands keep their own updater settings. Existing sessions and
 shared servers remain on the binaries they started with.
 
-Full update aligns the CLIs after its rollback-capable stages and server
-health verification. An unhealthy or operator-stopped server leaves the
-previous selection in place, including on a same-commit retry. A failed
-alignment or an upgrade deferred by an operator stop on a supported host
-records `harness_pins` degradation. Skipping an unsupported platform cannot
-clear an earlier failure. A later update retries at the same
-commit and records recovery when the server is healthy. When this feature
+Full update finishes deployment bookkeeping before aligning the CLIs.
+It allows five minutes total for both packages, including time waiting
+for the aligner lock. After that it requests termination and allows ten
+seconds for cleanup before a forced stop. The next healthy update retries.
+On a same-commit retry it acknowledges the verified restart first.
+An unhealthy or operator-stopped server leaves the previous selection in
+place. Package work alone never writes a deployment success or clears a
+deployment failure.
+
+On supported hosts the updater creates the empty directory
+`~/.genesis/harness_pins_pending` before alignment or when a full upgrade
+defers it for a stopped server. A failed or interrupted check leaves the
+marker in place. The status command above reports it separately from the
+installed versions. Run the full updater again with a healthy server, even
+at the same commit. A successful check removes the marker. A standalone
+installation does not clear the full updater's pending check.
+
+When this feature
 first arrives through a full update, bootstrap defers alignment because the
 previous updater still owns the health check. Run the updater again after
 that first update succeeds. A code-only deploy leaves packages alone. See the

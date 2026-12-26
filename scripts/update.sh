@@ -2020,23 +2020,27 @@ _metadata_python() {
     return 1
 }
 
-# Called after rollback-capable stages, also on same-head updates so a
-# transient package failure can heal without a code change or another restart.
+# This optional work runs only after deployment bookkeeping is complete.
+# An interrupted download leaves a retry indicator, never a deployment row.
 _align_harness_pins() {
     local aligner="$GENESIS_ROOT/scripts/lib/harness_align.py" interpreter
-    HARNESS_PINS_DEGRADED=""
-    HARNESS_PINS_ALIGNED=0
+    local pending="$HOME/.genesis/harness_pins_pending"
     [ -f "$aligner" ] || return 0
-    # The standalone installer exits successfully on unsupported hosts.
-    # That is a skip, so it cannot discharge a previous failed check.
     [ "$(uname -sm)" = "Linux x86_64" ] || return 0
+    # The update lock serializes retries. Only remove an empty directory,
+    # and never follow a link or overwrite a file at the marker path.
+    if ! mkdir -m 700 "$pending" 2>/dev/null && { [ ! -d "$pending" ] || [ -L "$pending" ]; }; then
+        echo "  WARNING: Cannot mark harness alignment pending. Skipping until the next update."
+        return 0
+    fi
     if [ "${1:-}" = deferred ]; then
-        HARNESS_PINS_DEGRADED="harness_pins"
-    elif ! interpreter="$(_metadata_python 11)" || ! "$interpreter" -I -S "$aligner"; then
-        echo "  WARNING: Harness alignment incomplete. The next update will retry."
-        HARNESS_PINS_DEGRADED="harness_pins"
-    else
-        HARNESS_PINS_ALIGNED=1
+        echo "  NOTE: Harness alignment deferred until a healthy update."
+    # Bound both packages and the aligner lock together. A socket timeout
+    # alone does not limit a download that keeps making slow progress.
+    elif ! interpreter="$(_metadata_python 11)" || ! timeout -k 10 300 "$interpreter" -I -S "$aligner"; then
+        echo "  WARNING: Harness alignment incomplete. The next healthy update will retry."
+    elif ! rmdir "$pending"; then
+        echo "  WARNING: Harnesses aligned but the pending marker could not be cleared."
     fi
 }
 
@@ -2763,50 +2767,24 @@ elif _nothing_new; then
     # verifies health and rolls back on failure, so entry-state membership is
     # enough there.)
     _nd_server_not_restarted=true
-    HARNESS_PINS_ALIGNED=0
-    HARNESS_PINS_DEGRADED=""
     if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]] && _server_health_ok; then
         _nd_server_not_restarted=false
-        _align_harness_pins
         # Back and answering: the restart this run owed (restart-owed) is paid.
         rm -f "$SERVER_RESTART_OWED"
     fi
     _nd_base_degraded="${HOST_CC_DEGRADED:-$PRE_UPDATE_DEGRADED}"
     _nd_degraded="$(_success_degraded_subsystems \
         "${HOST_CC_DEGRADED:-}" "$_nd_server_not_restarted")"
-    if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
-        _nd_base_degraded="${_nd_base_degraded:+$_nd_base_degraded,}$HARNESS_PINS_DEGRADED"
-        _nd_degraded="${_nd_degraded:+$_nd_degraded,}$HARNESS_PINS_DEGRADED"
-    fi
-    _nd_harness_history=""
-    _nd_harness_recovered=0
-    # A row written for an unrelated problem must retain unchecked findings.
-    # Only a verified retry can justify writing a row solely for recovery.
-    if [ -n "${NEW_COMMIT:-}" ] && { [ -n "$_nd_base_degraded" ] \
-        || [ -f "$HOME/.genesis/last_update_failure.json" ] \
-        || [ "${HARNESS_PINS_ALIGNED:-0}" = 1 ]; }; then
-        _nd_harness_history="$(_latest_update_status "$NEW_COMMIT" "$HARNESS_PINS_ALIGNED" "$HARNESS_PINS_DEGRADED")"
-        if [[ "$_nd_harness_history" == recovered,* && "$_nd_server_not_restarted" = false ]]; then
-            _nd_harness_recovered=1
-        fi
-    fi
-    if [[ "$_nd_harness_history" == carry,* || "$_nd_harness_history" == recovered,* ]]; then
-        IFS=, read -r -a _nd_retained <<< "${_nd_harness_history#*,}"
-        for _nd_marker in "${_nd_retained[@]}"; do
-            if [[ ",$_nd_degraded,${PRE_UPDATE_DEGRADED:-}," != *",$_nd_marker,"* ]]; then
-                _nd_degraded="${_nd_degraded:+$_nd_degraded,}$_nd_marker"
-            fi
-        done
-    fi
-    if [ "$_nd_harness_history" = unreadable ]; then
-        echo "  NOTE: Update history was unreadable during harness alignment. Keeping the last recorded outcome."
-    elif [ -f "$HOME/.genesis/last_update_failure.json" ] \
+    if [ -f "$HOME/.genesis/last_update_failure.json" ] \
         && [ "$_nd_server_not_restarted" = "false" ]; then
         rm -f "$HOME/.genesis/last_update_failure.json"
         _record_update_history "success" "" "$_nd_degraded"
         echo "  Cleared stale update-failure marker (server running, code current)."
-    elif [ -n "$_nd_base_degraded" ] || [ "$_nd_harness_recovered" = 1 ]; then
-        # Record a degradation, or a verified harness retry for a healthy server.
+    elif [ -n "$_nd_base_degraded" ]; then
+        # A row is written here only to persist a degradation, as before: a
+        # no-change run with nothing degraded records nothing, whatever the
+        # server's state, because a success row names HEAD and every
+        # "what is deployed" reader counts it.
         # With the server down, the latest record must stay the latest when it
         # is anything but a success: P6's recovery detection reads only the
         # newest status, and when last_update_failure.json was never written,
@@ -2819,12 +2797,7 @@ elif _nothing_new; then
         case "$_nd_last_status" in
             "" | success)
                 # The writer appends PRE_UPDATE_DEGRADED itself; show what the row carries.
-                if [ "$_nd_harness_recovered" = 1 ]; then
-                    echo "  Harness alignment recovered."
-                fi
-                if [ -n "$_nd_degraded${PRE_UPDATE_DEGRADED:-}" ]; then
-                    echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
-                fi
+                echo "  NOTE: recording degraded subsystem: ${_nd_degraded}${PRE_UPDATE_DEGRADED:+${_nd_degraded:+,}$PRE_UPDATE_DEGRADED}"
                 _record_update_history "success" "" "$_nd_degraded"
                 ;;
             unreadable)
@@ -2836,6 +2809,9 @@ elif _nothing_new; then
                     "'$_nd_last_status' — not recording over it, so recovery still sees it."
                 ;;
         esac
+    fi
+    if [ "$_nd_server_not_restarted" = false ]; then
+        _align_harness_pins
     fi
     _restart_tmp_watchgod_if_stale
     echo ""
@@ -3469,13 +3445,6 @@ fi
 _guardian_resume
 
 _sync_deploy_targets
-# P6 health-verified the restarted server. An operator-stopped server
-# skipped verification and must leave the previous selection in place.
-if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
-    _align_harness_pins
-else
-    _align_harness_pins deferred
-fi
 
 # ── Refresh CLAUDE.md blocks (hoisted OUT of the downtime window) ──────────
 # Pure-local regeneration (local ifaces / a local yaml / the last-collected
@@ -3564,9 +3533,6 @@ fi
 if [ -n "${DEGRADED:-}" ]; then
     _p6_degraded="${_p6_degraded:+$_p6_degraded,}$DEGRADED"
 fi
-if [ -n "${HARNESS_PINS_DEGRADED:-}" ]; then
-    _p6_degraded="${_p6_degraded:+$_p6_degraded,}$HARNESS_PINS_DEGRADED"
-fi
 _record_update_history "success" "" "$_p6_degraded"
 # BEGIN live-activated-record (extracted by tests/test_scripts/test_update_live.py)
 # On `live` the history records the reviewed base, but what was activated is the
@@ -3585,6 +3551,13 @@ rm -f "$HOME/.genesis/update_conflicts.json"
 rm -f "$HOME/.genesis/last_update_summary.txt"
 # Clean up PID file
 _clear_deploy_state
+
+# A stopped server skipped health verification. Leave the selector alone.
+if [ "$_p6_server_not_restarted" = false ]; then
+    _align_harness_pins
+else
+    _align_harness_pins deferred
+fi
 
 # ── Done ──────────────────────────────────────────────────
 echo "  ──────────────────────────────────────"

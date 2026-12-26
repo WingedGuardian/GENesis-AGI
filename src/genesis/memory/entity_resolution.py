@@ -21,11 +21,14 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections import Counter
+
     import aiosqlite
     from qdrant_client import QdrantClient
 
@@ -48,6 +51,21 @@ CALL_SITE_ID: str = "dream_cycle_entity_check"
 # entirely within the 0.95–0.96 suspect band, and never blocks a ≥0.98
 # near-identical pair (see PR for the calibration replay).
 EVIDENCE_THRESHOLD: float = 0.30
+
+# Candidate search (#6021). The scan runs tens of thousands of searches back to
+# back on the shared client, whose request limit is 5 s; one stalled search used
+# to end the whole phase. Each search is tried SEARCH_ATTEMPTS times, waiting
+# SEARCH_RETRY_WAITS between tries (about 20 s at worst, limit included). A
+# search that still fails is counted and skipped. The scan stops, by raising,
+# when SEARCH_FAILURE_STREAK_LIMIT such searches come in a row (the store is
+# down) or when SEARCH_FAILURE_TOTAL_LIMIT have been skipped in one run (the
+# store is failing on and off). The second bound is what keeps a degraded store
+# from stretching the phase by 20 s a point: ten skips add about three minutes,
+# and the cycle's heavy-workload flag expires after two hours.
+SEARCH_ATTEMPTS: int = 3
+SEARCH_RETRY_WAITS: tuple[float, ...] = (1.0, 3.0)
+SEARCH_FAILURE_STREAK_LIMIT: int = 3
+SEARCH_FAILURE_TOTAL_LIMIT: int = 10
 
 _ALIAS_PATH = Path(
     os.environ.get(
@@ -188,11 +206,21 @@ async def find_dedup_candidates(
     threshold: float = DEDUP_THRESHOLD,
     max_candidates_per_point: int = 5,
     collection: str = "episodic_memory",
+    failures: Counter[str] | None = None,
 ) -> list[tuple[dict, dict, float]]:
     """Find near-duplicate pairs using Qdrant similarity search.
 
     Returns list of ``(point_a, point_b, cosine_score)`` tuples.
     Deduplicates pairs so ``(A, B)`` and ``(B, A)`` only appear once.
+
+    A search that fails every attempt is counted in ``failures`` (key
+    ``search/<exception class>``) and its point is skipped, so the result can
+    be incomplete exactly when ``failures`` gained a ``search/`` entry. With no
+    ``failures`` counter there is nowhere to record a skip, so the error
+    propagates instead. The scan stops by raising after
+    ``SEARCH_FAILURE_STREAK_LIMIT`` failed searches in a row, or once
+    ``failures`` holds ``SEARCH_FAILURE_TOTAL_LIMIT`` of them, which counts
+    every call that shares the counter.
 
     The inner loop is synchronous Qdrant I/O and runs via
     ``asyncio.to_thread`` to avoid blocking the event loop.
@@ -205,6 +233,7 @@ async def find_dedup_candidates(
         threshold=threshold,
         max_candidates_per_point=max_candidates_per_point,
         collection=collection,
+        failures=failures,
     )
 
 
@@ -216,12 +245,14 @@ def _find_dedup_candidates_sync(
     threshold: float,
     max_candidates_per_point: int,
     collection: str,
+    failures: Counter[str] | None = None,
 ) -> list[tuple[dict, dict, float]]:
     """Synchronous inner loop for dedup candidate discovery."""
     from genesis.qdrant import collections as qdrant_ops
 
     seen_pairs: set[tuple[str, str]] = set()
     candidates: list[tuple[dict, dict, float]] = []
+    failed_in_a_row = 0
 
     for point in points:
         pid = point["id"]
@@ -229,12 +260,46 @@ def _find_dedup_candidates_sync(
         if vec is None:
             continue
 
-        hits = qdrant_ops.search(
-            qdrant,
-            collection=collection,
-            query_vector=vec,
-            limit=max_candidates_per_point + 1,  # +1 for self-match
-        )
+        hits = None
+        error: Exception | None = None
+        for attempt in range(SEARCH_ATTEMPTS):
+            try:
+                hits = qdrant_ops.search(
+                    qdrant,
+                    collection=collection,
+                    query_vector=vec,
+                    limit=max_candidates_per_point + 1,  # +1 for self-match
+                )
+                error = None
+                break
+            except Exception as exc:
+                error = exc
+                if attempt + 1 < SEARCH_ATTEMPTS:
+                    # The only record of a search a retry rescued.
+                    logger.info(
+                        "Dedup candidate search for %s failed on try %d of %d (%s); retrying",
+                        pid, attempt + 1, SEARCH_ATTEMPTS, type(exc).__name__,
+                    )
+                    time.sleep(SEARCH_RETRY_WAITS[min(attempt, len(SEARCH_RETRY_WAITS) - 1)])
+        if error is not None:
+            if failures is None:
+                raise error
+            failures[f"search/{type(error).__name__}"] += 1
+            failed_in_a_row += 1
+            # ``failures`` belongs to the caller and spans its whole run, so the
+            # total holds across the per-chunk calls; the streak does not.
+            skipped = sum(n for key, n in failures.items() if key.startswith("search/"))
+            if (
+                failed_in_a_row >= SEARCH_FAILURE_STREAK_LIMIT
+                or skipped >= SEARCH_FAILURE_TOTAL_LIMIT
+            ):
+                raise error
+            logger.warning(
+                "Dedup candidate search for %s failed %d times; skipping this point",
+                pid, SEARCH_ATTEMPTS, exc_info=error,
+            )
+            continue
+        failed_in_a_row = 0
 
         for hit in hits:
             hid = hit["id"]
