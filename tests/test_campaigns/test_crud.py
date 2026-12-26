@@ -327,13 +327,13 @@ def test_campaigns_list_uses_started_at_for_last_tick_and_includes_timezone():
         patch("genesis.db.crud.campaigns.count_runs_by_outcome_all", AsyncMock(return_value={"c-tick": {"success": 1}})),
         patch("genesis.db.crud.campaigns.get_daily_cost_all", AsyncMock(return_value={"c-tick": 0.05})),
         patch("genesis.db.crud.campaigns.get_latest_runs_all", AsyncMock(return_value={"c-tick": latest_run})),
-        patch("genesis.env.user_timezone", return_value="America/New_York"),
+        patch("genesis.env.user_timezone", return_value="Asia/Tokyo"),
     ):
         resp = client.get("/api/genesis/campaigns/list")
 
     assert resp.status_code == 200
     body = resp.get_json()
-    assert body["timezone"] == "America/New_York"
+    assert body["timezone"] == "Asia/Tokyo"
     assert len(body["campaigns"]) == 1
     assert body["campaigns"][0]["last_tick"] == "2026-12-26T09:00:00Z"
     assert body["campaigns"][0]["last_outcome"] == "success"
