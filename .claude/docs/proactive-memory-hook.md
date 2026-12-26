@@ -68,6 +68,48 @@ write-backs, but it still re-applies the external-world provenance label
 blockable content it injects locally — the same injection-defense invariant the
 server path enforces. It self-heals on the next prompt once the server is back.
 
+### Partial results inside the budget (`proactive.partial_results`, default off)
+
+With `proactive.partial_results: on` in `memory_recall.yaml` (read live; any
+value but on/true/yes is off) the server stops being cancelled at 4.5 s and
+instead returns what it has. The route passes its budget and the instant the
+decorator handed the request to the loop (`route_submitted_at()`), so loop lag
+counts against the budget. Then:
+
+- **The two candidate lanes run side by side.** The outbound lane (the query
+  embed, then the vector search) and the local lane (event calendar, tag
+  expansion, keyword search) start together. Whatever is back 1.2 s before the
+  limit is used; a lane that is not is abandoned. If neither is back, or only
+  the outbound lane is and it has no candidates (a withheld prompt, a failed
+  embed, a search with no hits), recall waits for the keyword lane, and the route's own limit (and
+  the hook fallback above) still applies: an empty answer at the deadline
+  would take that fallback away. There is no separate pre-embed in this mode, so each
+  prompt makes one embedding call. That call has its own deadline, 0.1 s ahead
+  of the lanes': each embedding backend attempt gets the time that is left
+  instead of its client's fixed 30 s or 60 s. An attempt cut there is counted
+  by the recall embedder (its failure count and warning) and not in the shared
+  activity tracker the dashboard's embedding health reads. The lane then has no
+  candidates, so recall goes on with the keyword lane's results
+  (`embed_timed_out`). An embed slower than 1.5 s logs one WARNING from recall
+  with its cache-read, provider and cache-write times.
+- **Optional steps are cut 0.3 s before the limit**: the linked-memory lookup,
+  hints and labels, and the procedure line. Reranking runs only if its whole
+  1.0 s timebox still fits; otherwise it is skipped (`rerank_no_time`) rather
+  than shortened, because a shortened call that expires counts as a hang on the
+  reranker's shared circuit breaker. A cut linked-memory lookup is reported
+  only in `live` graph mode; in `shadow` nothing shown was lost.
+- **The session is told.** When a lane or the linked memories were skipped, the
+  first line is `[Recall partial — skipped: semantic search (ran out of time),
+  …; use memory_recall if prior context matters]`. The same line reports a
+  prompt the privacy check kept from the embedder: `semantic search (prompt over
+  4,096 characters)` for length, `semantic search (privacy check)` for every
+  other reason, so it never says which check matched. A cut to reranking, hints
+  or the procedure line removes no memory, so it is recorded in the trace's
+  `degraded_reasons` and not announced. The server writes this line; the hook
+  prints it like any other server line.
+- A recall that is still cut by the route (neither lane back, or the steps that
+  cannot be skipped ran too long) is a 503 exactly as before.
+
 ## Run budget — a soft deadline and a hard stop, both counted from process start
 
 Claude Code kills a UserPromptSubmit hook at its configured timeout (10s for
@@ -182,7 +224,19 @@ call); `graph` split into `graph_links`, `graph_hydrate` and `graph_pairs`, with
 `graph_emit_inline`; and `psi_cpu_ms`, `psi_io_ms`, `psi_io_full_ms`,
 `psi_mem_ms` (the container's stall time during the request, null when the
 pressure files cannot be read) plus `proc_cpu_ms` (CPU the whole server process
-used meanwhile). A missing key means that stage never started (the `graph*` keys are also absent when graph expansion is off). The read-stage timers
+used meanwhile). With `partial_results` on: `lanes_wait` is the wall time of the
+two lanes, whose own stage times (`vector`, `fts`, …) now overlap; the embed
+runs inside recall, so its time is in `embed` and also inside `recall`, and
+`reembed` is folded into `embed`; `embed_cache_get`, `embed_remote` and
+`embed_cache_put` split it into the cache read, the provider call and the cache
+write (each is written as its part ends, so a request cancelled mid-embed keeps
+the parts that finished). The trace's `degraded_reasons` then also
+carry `embed_timed_out`, `vector_timed_out`, `fts_timed_out`,
+`graph_timed_out`, `enrich_timed_out`, `procedure_timed_out`, `rerank_no_time`
+and `withheld:<reason code>` (beside `no_embedding`); `no_embedding` there
+means the embed finished with no vector, never that it ran out of time. A
+`recall_diagnostics` row with an empty vector or keyword pool belongs with its
+trace's reasons: the lane may have been skipped, not empty. A missing key means that stage never started (the `graph*` keys are also absent when graph expansion is off). The read-stage timers
 (`event`/`fts`/`expired`/`activation`/`breadcrumbs`) decompose the `recall`
 bucket so what used to be an unaccounted residual — read-lock contention on the
 shared connection — is now attributable to a stage. When a call exceeds the

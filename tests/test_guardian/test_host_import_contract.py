@@ -44,6 +44,7 @@ _HOST_MODULES = (
     "genesis.guardian.__main__",
     "genesis.guardian.check",
     "genesis.guardian.state_machine",
+    "genesis.guardian.gate_record",       # state_machine and check, every tick
     "genesis.guardian.recovery",
     "genesis.guardian.diagnosis",
     "genesis.guardian.collector",

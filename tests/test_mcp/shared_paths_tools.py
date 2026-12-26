@@ -1,6 +1,7 @@
 """Real file loaders and wrappers; synthetic provider/CC/PageIndex boundaries."""
 
 import importlib
+from pathlib import Path
 from types import SimpleNamespace
 
 
@@ -27,21 +28,30 @@ async def configure_tools(root, service, record):
             tree_index.save_tree_index(str(cached_mismatch), "pi-retained-fixture", {})
         tree_index._INDICES_DIR = root / "ordinary-indices"
 
+        def observe_origin_check(*args, **kwargs):
+            if kwargs.get("legacy_read"):
+                record("cached-origin-check")
+            check_file_origin(*args, **kwargs)
+            if kwargs.get("reserve"):
+                record("origin-reserved")
+
+        documents.check_file_origin = observe_origin_check
+
         class PageIndex:
-            async def upload_document(self, path, *, verified):
-                from pathlib import Path
+            def submit_document(self, path):
+                staged = Path(path)
+                assert staged.is_relative_to(root / "pageindex-tmp"), staged
+                record("staged-upload", text=staged.read_text())
+                return {"doc_id": "pi-caller-fixture"}
 
-                assert Path(path).resolve() == verified.origin
-                text = Path(path).read_text()
-                verified.reserve()
-                record("upload", text=text)
-                return "pi-caller-fixture"
+            def get_document(self, doc_id):
+                return {"status": "completed"}
 
-            async def get_tree(self, doc_id):
+            def get_tree(self, doc_id, *, node_summary):
                 return {"result": [{"title": "Synthetic", "page_index": 1}]}
 
-            async def query_document(self, doc_id, question):
-                record("query", doc_id=doc_id, question=question)
+            def chat_completions(self, *, messages, doc_id, enable_citations):
+                record("query", doc_id=doc_id, question=messages[0]["content"])
                 return {"choices": [{"message": {"content": "Synthetic answer"}}]}
 
         class Reviewer:
@@ -53,7 +63,9 @@ async def configure_tools(root, service, record):
                 return SimpleNamespace(pass1_analysis=text, pass2_augmented="synthetic",
                                        combined_output=text, knowledge_citations=[], error=None)
 
-        documents._get_tree_client = PageIndex
+        tree_client = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
+        tree_client._client = PageIndex()
+        documents._get_tree_client = lambda: tree_client
         # A record stored before origins were tracked, under the PDF's own canonical
         # path: the "index" case must bind it itself and upload, with no operator step.
         origin = (root / "caller/index.pdf").resolve()

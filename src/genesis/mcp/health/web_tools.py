@@ -776,6 +776,20 @@ _KNOWN_FIELDS = frozenset({
 })
 
 
+async def fetch_pages(urls: list[str], max_chars: int = 50000) -> dict:
+    """URLs through the ``web_fetch`` tool's own path and wrapping, in one call.
+
+    For in-process callers that need pages as the tool returns them (the inbox
+    second opinion, #2802), without importing this module's private names. One
+    URL takes the tool's single-URL fallback chain; several take its batch path
+    (at most 10, YouTube and LinkedIn transcripts overlaid), whose result holds
+    ``results[]`` and ``errors[]``.
+    """
+    if len(urls) == 1:
+        return _wrap_fetch_result(await _web_fetch_unwrapped(urls[0], None, "auto", max_chars))
+    return _wrap_fetch_result(await _web_fetch_unwrapped("", urls, "auto", max_chars))
+
+
 async def _web_fetch_unwrapped(url: str, urls: list[str] | None, backend: str, max_chars: int) -> dict:
     from genesis.mcp.health.youtube_route import fetch_youtube
 

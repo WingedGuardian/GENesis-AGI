@@ -134,6 +134,16 @@ def _parse(raw: dict) -> InboxConfig:
         )
         coverage_mode = "shadow"
 
+    # A hand-edited "false" is a truthy string: only a real boolean counts,
+    # and anything else keeps the default, loudly.
+    second_opinion = section.get("second_opinion_enabled", defaults["second_opinion_enabled"])
+    if not isinstance(second_opinion, bool):
+        logger.warning(
+            "inbox_monitor.second_opinion_enabled=%r is not true or false — using %r",
+            second_opinion, defaults["second_opinion_enabled"],
+        )
+        second_opinion = defaults["second_opinion_enabled"]
+
     return InboxConfig(
         watch_path=Path(
             os.environ.get("GENESIS_INBOX_PATH") or section["watch_path"],
@@ -161,4 +171,5 @@ def _parse(raw: dict) -> InboxConfig:
             if section.get("sync_remote") is not None
             else defaults["sync_remote"]
         ).strip(),
+        second_opinion_enabled=second_opinion,
     )

@@ -1029,3 +1029,51 @@ def test_is_separator_does_not_span_newline(sep):
     redacted, found = redact_credentials(text)
     assert redacted == text
     assert not found
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "export OPENAI_API_KEY=[REDACTED]",
+        'OPENAI_API_KEY="[REDACTED]"',
+        "DATABASE_PASSWORD=[secrets.env:DATABASE_PASSWORD]",
+        "SERVICE_TOKEN = [REDACTED]\nnext line",
+        "SERVICE_API_KEY=[redacted:env_variable_secret]",
+    ],
+)
+def test_an_env_assignment_already_redacted_is_not_a_finding(line):
+    """A value that is exactly a redaction placeholder is no secret: flagging
+    it withheld whole pages whose only "secret" the redactor had already cut."""
+    from genesis.security.output_scanner import scan_outbound_normalised
+
+    assert "env_variable_secret" not in scan_outbound_normalised(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "OPENAI_API_KEY=[REDACTED]realvalue123",
+        "OPENAI_API_KEY=sk-not-a-placeholder",
+        "OPENAI_API_KEY=[REDACTED-ish]",
+        # The policy cuts only the first word of an unquoted value: whatever
+        # follows the placeholder on its line is the rest of the value.
+        "APP_DB_PASSWORD=[REDACTED] horse battery staple",
+        'APP_DB_PASSWORD="[REDACTED]" x',
+        "APP_DB_PASSWORD=[REDACTED]\tx",
+        "APP_DB_PASSWORD=[secrets.env:N] x",
+        "APP_DB_PASSWORD=[redacted:credential_assignment] x",
+        "APP_DB_PASSWORD= [REDACTED] =x",
+        "APP_DB_PASSWORD=[REDACTED]\u00a0tail",
+        # A "# comment" after the placeholder is text too: in an env file it
+        # can be the rest of the value, and as a comment it can hold one.
+        "SERVICE_API_KEY=[REDACTED]   # set in the vault\nnext line",
+        "export APP_DB_PASSWORD=[REDACTED] # was hunterTwo9",
+        "APP_DB_PASSWORD=[REDACTED]#s3cr3t-tail",
+        "APP_DB_PASSWORD=\"[REDACTED]'#tail",
+        "APP_DB_PASSWORD=[REDACTED] # c\vhunterTwo9",
+    ],
+)
+def test_a_value_beside_or_shaped_like_a_placeholder_is_still_a_finding(line):
+    from genesis.security.output_scanner import scan_outbound_normalised
+
+    assert "env_variable_secret" in scan_outbound_normalised(line)
