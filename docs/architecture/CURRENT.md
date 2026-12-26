@@ -3213,8 +3213,10 @@ verified: 204c69c1f 2026-11-22
   Genesis's own bot writes (`~/.genesis/shared/guardian/taps.jsonl`, reopened
   every read with no symlink followed, non-blocking, nothing but a regular
   file read, a malformed line skipped on its own, never written by the host;
-  `gate_record.read_relay`), merged by update id: a tap counts only for the
-  current nonce and message in the chat it was sent to (a relayed line by that
+  `gate_record.read_relay`), merged by update id: a button tap counts only for
+  the current nonce, on any message showing the question (a send whose id was
+  never saved, a retry, a reminder: #6007, owner ruling 2026-12-23; a typed
+  reply still only as a reply to the saved message), in the chat it was sent to (a relayed line by that
   saved numeric chat id, so an `@name` chat works; a record saved without one
   falls back to the configured chat), and, when the creds bridge
   carries `TELEGRAM_ALLOWED_USERS`, only from a listed user (a direct tap from
@@ -3222,14 +3224,21 @@ verified: 204c69c1f 2026-11-22
   a DENY among one check's taps for the current nonce wins, relayed or
   direct, even over a later APPROVE (owner ruling: a slip onto Approve after
   a Deny never runs a recovery); a line for any other nonce never acts, so a
-  decision already acted on (its nonce rotated or the question closed)
-  stands; handled update ids are remembered so no tap acts twice; a tap on
-  a re-sent question's older message is answered "stale". Unanswered, it is
-  re-sent every 4 h with a fresh nonce; the older nonce is retired and its
-  message edited to point below only once the new one is delivered (a failed
-  send leaves the older question answerable). Each state save before a send,
-  an edit or a tap's answer is checked: a failed one skips that step and the
-  next check repeats it. Then the tick returns, so the heartbeat and post-cycle duties run.
+  decision already acted on (a new question has a new nonce, or the question
+  closed) stands; handled update ids are remembered so no tap acts twice; a
+  tap carrying an older question's nonce (answered, replaced, or re-sent
+  through a changed bot or chat) is refused as "answered" or "stale".
+  Unanswered, it is re-sent every 4 h with the SAME nonce; the older message
+  is edited to point below once the reminder is saved (a failed send leaves
+  it as it was). Each state save before a send, an edit or a tap's answer is
+  checked: a failed one skips that step, puts back what it changed in memory
+  (so the end-of-check save cannot write the question or an unspent tap
+  away), and the next check repeats it; the one exception is a Gate 2
+  escalation into a wait on update.lock, which owns the episode from then on
+  (its alert promised a fresh question), so the old tap never runs. The prompts lead with the buttons; a
+  typed APPROVE/DENY is offered only for when the buttons do not show, and is
+  read only while Genesis's bot is down (its relay carries button taps only).
+  Then the tick returns, so the heartbeat and post-cycle duties run.
   Gate 1 APPROVE saves `diagnosing`, runs the second diagnosis in the tick
   (a killed tick re-runs it without asking Gate 1 again) and opens Gate 2.
   Gate 2 APPROVE re-runs the cheap shaping (F.1 redirect, the `live`
