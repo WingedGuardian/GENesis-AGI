@@ -1,9 +1,8 @@
 # Code Intelligence — Deep Reference
 
-Detailed reference for Serena, GitNexus, and codebase-memory-mcp.
-For which tool to pick (the decision matrix), see:
-`.claude/docs/code-intelligence.md` — this file assumes you already
-chose and covers syntax, schema, and limitations.
+For current routes, freshness checks and operating constraints see
+[the decision guide](code-intelligence.md). The GitNexus appendix remains
+available for supervised rollback.
 
 ## Grep / Glob
 
@@ -22,32 +21,19 @@ Python-only. Type-aware symbol resolution. `mcp__serena__*` MCP tools.
 **Not for:** non-Python files, mocked code, config/YAML/SQL.
 
 Key tools:
-- `find_symbol(name_path, include_body=True)` — definition + body
-- `find_referencing_symbols(name_path)` — all callers/users
+- `find_symbol(name_path_pattern, include_body=True)` — definition + body
+- `find_referencing_symbols(name_path, relative_path)` — reference candidates
 - `get_symbols_overview(relative_path)` — file structure
 - `rename_symbol` / `replace_symbol_body` — safe refactoring
 
 Config: `.serena/project.yml`
 
-## GitNexus (Knowledge Graph)
+## GitNexus 1.6.12 rollback reference
 
-LadybugDB-backed graph pinned to GitNexus 1.6.12.
-Index: `.gitnexus/lbug` (LadybugDB). Refresh through the managed entrypoint:
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`.
-
-**Snapshot-based — reindex when freshness matters.** The index reflects the
-commit it was built at; its auto-reindex fires on local commit, NOT on
-`git pull` of merged PRs, so it drifts after merges. Run
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`
-before trusting `impact`/flows for a load-bearing decision; for live "who calls
-X" during active editing, Serena (LSP) is always current.
-
-The managed indexer deliberately skips linked worktrees. Do not interpret its
-successful skip as a refreshed branch graph; use Serena for live worktree truth.
-
-**Best for:** impact analysis, execution flows, coupling, routes, tools.
-Text search (`gitnexus query`) needs the LadybugDB FTS extension (see Known
-Limitations).
+These historical operations require a separately verified index and explicit
+operator action. Do not start a reader or request indexing for routine work.
+The rollback index can be stale. Confirm the revision and all relevant edges
+before drawing conclusions.
 
 ### Graph Structure
 

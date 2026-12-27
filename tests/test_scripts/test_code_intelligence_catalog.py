@@ -27,6 +27,13 @@ def test_checked_in_reference_matches_catalog():
     assert "ToolSearch select:mcp__ripwire__explore" in text
 
 
+def test_default_recipes_use_the_everyday_providers():
+    catalog = json.loads(CATALOG.read_text())
+    assert {r["provider"] for r in catalog["routes"]} == {"ripwire", "serena"}
+    assert {"gitnexus", "codebase-memory-mcp"} <= catalog["providers"].keys()
+    assert any(r["operation"] == "impact" for r in catalog["routes"])
+
+
 def test_ripwire_file_recipes_use_comma_separated_strings():
     routes = json.loads(CATALOG.read_text())["routes"]
     checked = set()

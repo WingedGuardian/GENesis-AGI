@@ -138,8 +138,9 @@ For a code question, use one relevant lookup early. If deferred, use
   check `mcp__ripwire__situational_awareness` for affected tests.
 - Find Python callers with `mcp__serena__find_referencing_symbols` using the
   definition file and name. Confirm the server is attached to the target checkout.
-- Trace graph edges with `mcp__codebase-memory-mcp__trace_path` or use
-  `mcp__gitnexus__impact` for upstream impact. Both use snapshots of main.
+- Check impact with `mcp__ripwire__impact` and `mcp__ripwire__uses`.
+  Reserve managed Codebase Memory for deep dependency traces on a verified
+  main snapshot. GitNexus is retired from routine use.
 
 Keep normal permissions. If a provider is absent, slow, stale or serving
 another tree, fall back immediately to local search. Follow import aliases and

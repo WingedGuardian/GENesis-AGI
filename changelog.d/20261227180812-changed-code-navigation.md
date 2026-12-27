@@ -1,0 +1,1 @@
+- Code navigation guidance now favors Ripwire for impact and regression checks and Serena for Python callers. The optional Claude pilot ignores generated task notifications.

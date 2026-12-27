@@ -169,7 +169,7 @@
         "codebase-memory-mcp/codex-connected": [],
         "codebase-memory-mcp/archon": null
       },
-      "notes": ["Managed analysis capture from the provider qualification run. The local Codex registration is disabled. Claude has the managed launcher registered and must establish connection.", "Qualify ambiguous names. Check coverage, revision, direction, edge types and pagination. Index and administration commands have separate operator procedures."],
+      "notes": ["Managed analysis capture from the provider qualification run. Use the managed reader on demand for deep dependency investigations on a verified main snapshot. This inventory records the qualified profile, independent of client registration.", "Qualify ambiguous names. Check coverage, revision, direction, edge types and pagination. Index and administration commands have separate operator procedures."],
       "resources": [],
       "cli": [
         "The Genesis wrapper exposes available and status for inspection, configure and enable/disable for provisioning, launch/client/serve/ready for managed entry, and remove/uninstall/verify-uninstall-locks for operator recovery.",
@@ -219,7 +219,7 @@
         "gitnexus/claude-effective": null,
         "gitnexus/archon": null
       },
-      "notes": ["Schema exported by the installed MCP module. Codex exposes 15 operations. Graph reads can have incidental cache or recovery effects.", "Verify the indexed revision and relevant local changes. Treat lower-bound or partial edges accordingly. Dependence queries need an index built with the corresponding data."],
+      "notes": ["Retired from routine use. The historical Codex capture exposed 15 operations. Graph reads can have incidental cache or recovery effects.", "Verify the indexed revision and relevant local changes. Treat lower-bound or partial edges accordingly. Dependence queries need an index built with the corresponding data."],
       "resources": [
         "`gitnexus://repos`",
         "`gitnexus://setup`",
@@ -234,7 +234,7 @@
       ],
       "cli": [
         "Graph CLI commands include list, status, doctor, query, context, impact, trace, cypher, detect-changes and check. Additional operational commands include setup, uninstall, auto-sync, watch, analyze, index, serve, mcp, update, embeddings, install, sync, clean, remove, wiki, augment, group, eval-server and help. The hidden __update-check is an internal helper. Publish is an explicit external action.",
-        "Use `.claude/mcp/run-gitnexus --help` for commands and `.claude/mcp/run-gitnexus status` to check the installed index. Request refreshes only through the managed queue. See [Codex GitNexus](codex-gitnexus.md)."
+        "Use `.claude/mcp/run-gitnexus --help` for commands and `.claude/mcp/run-gitnexus status` to check the installed index. Do not start a refresh for ordinary navigation. See [Codex GitNexus](codex-gitnexus.md)."
       ],
       "operations": {
         "list_repos": ["List known repositories and indexed revisions", "Read or analysis"],
@@ -317,7 +317,7 @@
         "name_path": "ready"
       },
       "verify": "Distinguish calls, bindings, aliases and tests. Follow indirect invocations in local source.",
-      "fallback": "Trace inbound CBM edges for a verified snapshot and check the source."
+      "fallback": "Check aliases and dynamic uses with local search."
     },
     {
       "id": "implementation",
@@ -343,45 +343,6 @@
       "fallback": "Run the repository’s type checker and lint checks."
     },
     {
-      "id": "dependencies",
-      "question": "What does this symbol call?",
-      "provider": "codebase-memory-mcp",
-      "operation": "trace_path",
-      "args": {
-        "project": "PROJECT",
-        "function_name": "launch",
-        "direction": "outbound",
-        "depth": 2,
-        "include_tests": true
-      },
-      "verify": "Substitute the project from list_projects. Qualify ambiguous names with search_graph and verify coverage.",
-      "fallback": "Use scoped Ripwire or inspect local callers and callees."
-    },
-    {
-      "id": "name",
-      "question": "Which non-Python symbols match this pattern?",
-      "provider": "codebase-memory-mcp",
-      "operation": "search_graph",
-      "args": {
-        "project": "PROJECT",
-        "name_pattern": "Handler",
-        "limit": 20
-      },
-      "verify": "Confirm the index covers the language and relevant files. Follow pagination.",
-      "fallback": "Use scoped Ripwire or local source search."
-    },
-    {
-      "id": "architecture",
-      "question": "What services or packages appear in the graph?",
-      "provider": "codebase-memory-mcp",
-      "operation": "get_architecture",
-      "args": {
-        "project": "PROJECT"
-      },
-      "verify": "Verify the index before relying on its edges. Consult the subsystem map for policy.",
-      "fallback": "Use Genesis codebase_navigate and the subsystem map."
-    },
-    {
       "id": "path",
       "question": "Does one symbol reach another?",
       "provider": "ripwire",
@@ -392,7 +353,7 @@
         "to": "send_message"
       },
       "verify": "Substitute qualified names and scope that contains both endpoints. Verify each load-bearing edge.",
-      "fallback": "Use GitNexus trace on a qualified snapshot or inspect local intermediate calls."
+      "fallback": "Follow intermediate calls in source. Consider managed CBM on demand for a longer path on a verified main snapshot."
     },
     {
       "id": "usage",
@@ -409,68 +370,14 @@
     {
       "id": "impact",
       "question": "What breaks if this symbol changes?",
-      "provider": "gitnexus",
+      "provider": "ripwire",
       "operation": "impact",
       "args": {
-        "repo": "REPOSITORY",
-        "target": "ready",
-        "file_path": "scripts/codebase_managed.py",
-        "direction": "upstream",
-        "maxDepth": 2
+        "path": "scripts",
+        "symbol": "ready"
       },
-      "verify": "Substitute the repository name from list_repos. Check the indexed revision and local changes. Review the bound and warnings.",
-      "fallback": "Use scoped Ripwire impact and verify directly against source."
-    },
-    {
-      "id": "execution",
-      "question": "How does this feature run end to end?",
-      "provider": "gitnexus",
-      "operation": "query",
-      "args": {
-        "repo": "REPOSITORY",
-        "search_query": "message dispatch",
-        "limit": 3
-      },
-      "verify": "Check index revision and inspect the relevant flow through context and source.",
-      "fallback": "Use a CBM trace from a known entry point."
-    },
-    {
-      "id": "api",
-      "question": "Who depends on this endpoint?",
-      "provider": "gitnexus",
-      "operation": "api_impact",
-      "args": {
-        "repo": "REPOSITORY",
-        "route": "/api/example",
-        "method": "GET"
-      },
-      "verify": "Verify handler, consumers and contract tests.",
-      "fallback": "Search for the route and handler locally."
-    },
-    {
-      "id": "tool",
-      "question": "Where is an MCP tool defined and handled?",
-      "provider": "gitnexus",
-      "operation": "tool_map",
-      "args": {
-        "repo": "REPOSITORY",
-        "tool": "codebase_navigate"
-      },
-      "verify": "Compare with the effective client tool menu and registration.",
-      "fallback": "Use the Genesis capability catalog and local source."
-    },
-    {
-      "id": "diff",
-      "question": "Which execution flows does this diff affect?",
-      "provider": "gitnexus",
-      "operation": "detect_changes",
-      "args": {
-        "repo": "REPOSITORY",
-        "scope": "compare",
-        "base_ref": "main"
-      },
-      "verify": "Use the actual base. Check worktree identity and whether local changes are covered.",
-      "fallback": "Use Git diff and scoped Ripwire impact."
+      "verify": "Confirm which definition matched. Inspect warnings, aliases and callers outside the selected directory.",
+      "fallback": "Use Serena references for Python and verify directly against source."
     },
     {
       "id": "tests",

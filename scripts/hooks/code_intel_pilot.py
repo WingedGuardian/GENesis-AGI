@@ -21,12 +21,12 @@ ROUTES = {
         "Use the Python definition's relative_path and name_path. Check aliases and dynamic tests.",
     ),
     "trace": (
-        "codebase-memory-mcp__trace_path",
-        "Qualify ambiguous names. Verify indexed edges against local files.",
+        "ripwire__find_symbol",
+        "Check outgoing calls in the definition. For deep paths consider managed CBM on verified main.",
     ),
     "impact": (
-        "gitnexus__impact",
-        "Use upstream impact for the target. Verify snapshot edges locally.",
+        "ripwire__impact",
+        "Scope the symbol to the relevant directory. Check aliases and callers outside that scope.",
     ),
     "orientation": (
         "ripwire__explore",
@@ -51,7 +51,7 @@ SEARCH = re.compile(
     rf"""(?:rg|grep)(?:\s+-[nwilFr]+)*\s+(['"]?)({NAME})\1"""
     r"(?:\s+((?:src|tests|scripts)(?:/[\w./-]*)?))?\s*"
 )
-PROVIDERS = ("serena", "gitnexus", "codebase-memory-mcp", "ripwire")
+PROVIDERS = ("serena", "ripwire")
 ROLES = {"Explore", "genesis-codebase-mapper"}
 
 
@@ -65,6 +65,8 @@ def choose(data: dict) -> tuple[str, str] | None:
         return "orientation", ""
     if event == "UserPromptSubmit":
         prompt = data.get("prompt", "")
+        if prompt.lstrip().startswith("<task-notification>"):
+            return None
         for route, pattern in PATTERNS.items():
             if match := re.search(pattern, prompt, re.I):
                 target = re.match(rf"\s+[\x60'\"]?({NAME}(?:\.{NAME})*)", prompt[match.end() :])
