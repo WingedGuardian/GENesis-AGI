@@ -727,6 +727,24 @@ def _no_systemd_run_option_probe():
     mp.undo()
 
 
+# ── Hermetic: the headless_background lever and what it pins (#5948) ─────────
+@pytest.fixture(autouse=True)
+def _no_inherited_one_turn_env():
+    """A session Genesis dispatches runs with the one-turn variables set
+    (``genesis.cc.child_env``), and so does any test run it starts; a run started
+    with ``GENESIS_HEADLESS_BACKGROUND`` set would choose the lever's mode for
+    every test. Neither is the test's own input, so each test starts without
+    them and sets what it needs. Fixture-owned ``MonkeyPatch``, as above."""
+    from genesis.cc.child_env import SINGLE_TURN_ENV, UPDATE_SHELL_ENV
+    from genesis.cc.headless_background_config import ENV_VAR
+
+    mp = pytest.MonkeyPatch()
+    for name in (ENV_VAR, *SINGLE_TURN_ENV, *UPDATE_SHELL_ENV):
+        mp.delenv(name, raising=False)
+    yield
+    mp.undo()
+
+
 # ── Safety: prevent tests from moving files into the REAL trash ─────────────
 @pytest.fixture(autouse=True)
 def _isolate_trash_root(tmp_path):

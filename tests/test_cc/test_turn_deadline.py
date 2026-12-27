@@ -236,7 +236,11 @@ def test_inline_fallback_when_the_file_cannot_be_written(invoker, span, monkeypa
     args = invoker._build_args(CCInvocation(prompt="p", managed_turn=True))
     inline = json.loads(args[args.index("--settings") + 1])
     assert inline["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] == "8"
-    assert inline["permissions"] == inv_mod.FORK_DENY
+    # The default mode is prevent: the pins carry the one-turn assignments, so
+    # the deny lists the future-turn tools too (#5948, AM-7).
+    from genesis.cc.child_env import FORK_DENY_ENTRY, NO_FUTURE_TURNS
+
+    assert inline["permissions"] == {"deny": [FORK_DENY_ENTRY, *NO_FUTURE_TURNS]}
     assert _turn_hook_commands(inline, "PostToolUse") == [f"{hook} hooks/turn_deadline_hook.py"]
     assert _turn_hook_commands(inline, "PostToolUseFailure") == [
         f"{hook} hooks/turn_deadline_hook.py"
@@ -252,6 +256,27 @@ def test_inline_fallback_in_the_probe_phase(invoker, span, monkeypatch):
     inline = json.loads(args[args.index("--settings") + 1])
     assert _turn_hook_commands(inline, "PostToolUseFailure")
     assert inline["env"]["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] == "1"
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_a_probe_phase_managed_launch_follows_the_lever(invoker, span, monkeypatch, mode):
+    """#5948 A3 for the probe phase: one turn in prevent; in allow the managed
+    turn keeps only its own workflow pin, and denies the fork entry alone."""
+    from genesis.cc.child_env import FORK_DENY_ENTRY, NO_FUTURE_TURNS, SINGLE_TURN_ENV
+    from genesis.cc.headless_background_config import ENV_VAR
+
+    inv_mod, _hook = span
+    monkeypatch.setenv(ENV_VAR, mode)
+    monkeypatch.setattr(inv_mod, "probing_provider", lambda: True)
+    args = invoker._build_args(CCInvocation(prompt="p", managed_turn=True))
+    inline = json.loads(args[args.index("--settings") + 1])
+    if mode == "prevent":
+        assert SINGLE_TURN_ENV.items() <= inline["env"].items()
+        assert inline["permissions"] == {"deny": [FORK_DENY_ENTRY, *NO_FUTURE_TURNS]}
+    else:
+        assert inline["env"]["CLAUDE_CODE_DISABLE_WORKFLOWS"] == "1"
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in inline["env"]
+        assert inline["permissions"] == {"deny": [FORK_DENY_ENTRY]}
 
 
 def test_inline_fallback_for_an_ordinary_dispatch_is_unchanged(invoker, span, monkeypatch):
