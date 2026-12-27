@@ -1,6 +1,7 @@
 """Exercise the actual SDK transport with a disposable stream-json child."""
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -9,7 +10,8 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
-from genesis.cc.invoker import CCInvoker
+from genesis.cc.child_env import NO_FUTURE_TURNS, SINGLE_TURN_ENV
+from genesis.cc.invoker import CCInvoker, _launch_pins, cc_span_settings_path
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, CCModel
 from genesis.cc.window_session import WindowSession
@@ -27,6 +29,9 @@ if sys.argv[1:] in (["-v"], ["--version"]):
     print("2.1.299 (Claude Code)")
     raise SystemExit
 
+if os.environ.get("STUB_LAUNCH_FILE"):
+    with open(os.environ["STUB_LAUNCH_FILE"], "w") as out:
+        json.dump({"argv": sys.argv, "env": dict(os.environ)}, out)
 assert "--strict-mcp-config" in sys.argv
 assert json.loads(sys.argv[sys.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
 assert not any(arg.startswith("--setting-sources") for arg in sys.argv)
@@ -116,6 +121,54 @@ async def test_sdk_launch_acknowledgement_scope_and_cleanup(tmp_path, stub_invok
         [row] = await (await db.execute("SELECT id, source_tag, status FROM cc_sessions")).fetchall()
         assert tuple(row) == (row_id, "user_ego_cycle", "completed" if approve_launch else "failed")
         assert not list(tmp_path.glob("ego-window-*"))
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+async def test_the_window_keeps_background_tasks_and_denies_future_turn_tools(
+    tmp_path, stub_invoker, monkeypatch, mode
+):
+    """#5948 A6: the window reads every turn, so in each mode of the lever its
+    launch env and its settings pins carry none of the one-turn names; it still
+    denies the six future-turn tools itself; and the settings file the allowlist
+    check is given is the one it launches with (deny: the fork entry alone, AM-7)."""
+    launch_file = tmp_path / "launch.json"
+    monkeypatch.setenv("STUB_LAUNCH_FILE", str(launch_file))
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
+    for name in SINGLE_TURN_ENV:
+        monkeypatch.delenv(name, raising=False)
+    checked: list[dict[str, str]] = []
+    verify = stub_invoker.verify_allowlist_enforceable
+
+    async def recording_verify(inv, *, settings_pins=None):
+        checked.append(dict(settings_pins))
+        return await verify(inv, settings_pins=settings_pins)
+
+    monkeypatch.setattr(stub_invoker, "verify_allowlist_enforceable", recording_verify)
+    inv = CCInvocation(prompt="", model=CCModel.HAIKU, safe_mode=True, disable_tools=True,
+                       system_prompt="fixture", append_system_prompt=True)
+    async with aiosqlite.connect(":memory:") as db:
+        db.row_factory = aiosqlite.Row
+        await create_all_tables(db)
+        driver = WindowSession(stub_invoker, inv)
+
+        async def bind(row_id, process):
+            return True
+
+        async with asyncio.timeout(10):
+            await driver.start(scratch=tmp_path, manager=SessionManager(db=db),
+                               source_tag="user_ego_cycle", on_process=bind)
+            await driver.close()
+
+    launch = json.loads(launch_file.read_text())
+    argv, env = launch["argv"], launch["env"]
+    assert not set(SINGLE_TURN_ENV) & set(env), env
+    [pins] = checked
+    assert not set(SINGLE_TURN_ENV) & set(pins), pins
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert set(NO_FUTURE_TURNS) <= set(denied), denied
+    settings = argv[argv.index("--settings") + 1]
+    assert settings == cc_span_settings_path(_launch_pins(inv, pins))
+    assert json.loads(Path(settings).read_text())["permissions"] == {"deny": ["Agent(fork)"]}
 
 
 async def test_close_during_registration_records_and_closes_the_row(tmp_path, stub_invoker):

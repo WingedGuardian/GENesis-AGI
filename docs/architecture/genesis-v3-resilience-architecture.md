@@ -152,8 +152,9 @@ When a degraded axis returns to a better state, recovery follows this sequence:
    queued embeddings at controlled pace.
 4. **Deferred work drain** — Process remaining deferred work items in priority
    order.
-5. **Dead-letter replay** — Replay items from `dead_letter` table (existing
-   infrastructure in `genesis.routing.dead_letter`).
+5. **Dead-letter count** — Report how many `dead_letter` rows are pending.
+   The rows are a record of failed calls and are not replayed: a replayed
+   call's answer had no route back to its caller. They expire by TTL.
 6. **Catch-up tick** — Fire an out-of-cycle awareness tick to re-assess signals
    with restored capabilities.
 
@@ -242,7 +243,7 @@ deferred work can be queued — this is a last-resort scenario.
 | File | Relationship |
 |------|-------------|
 | `src/genesis/routing/types.py` | `DegradationLevel` — legacy mapping target |
-| `src/genesis/routing/dead_letter.py` | Dead letter queue — replayed during recovery |
+| `src/genesis/routing/dead_letter.py` | Dead letter queue — counted during recovery, expired by TTL |
 | `src/genesis/memory/embeddings.py` | `EmbeddingProvider` — used by recovery worker |
 | `src/genesis/memory/linker.py` | `MemoryLinker` — optional auto-linking on embed recovery |
 | `src/genesis/qdrant/collections.py` | `upsert_point()` — vector storage target |

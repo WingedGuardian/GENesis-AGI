@@ -91,7 +91,7 @@ to the repository root.
 
 - Triggered when any resilience axis improves (detected via `should_recover()`)
 - Confirmation: runs N consecutive health probes at intervals before committing to recovery
-- Recovery sequence: expire stale deferred work, drain pending embeddings, drain deferred work by priority, replay dead letters
+- Recovery sequence: expire stale deferred work, drain pending embeddings, count pending dead letters (they are a failure record and are not replayed)
 - Queue overflow detection: emits `WARNING` event if deferred work exceeds threshold (default 1000)
 
 ### 2.5 Health Probes
@@ -255,7 +255,7 @@ The registry does not replace existing infrastructure. It wraps and extends it.
 - Category is `BLOCKER` for max-retry escalations, `ALERT` for degraded-but-functional signals.
 
 **RecoveryOrchestrator** (existing, `src/genesis/resilience/recovery.py`):
-- After a successful remediation (e.g., Qdrant restart), the orchestrator's `confirm_recovery()` + `run_recovery()` sequence handles draining deferred work and replaying dead letters.
+- After a successful remediation (e.g., Qdrant restart), the orchestrator's `confirm_recovery()` + `run_recovery()` sequence handles expiring stale deferred work and draining pending embeddings.
 - The remediation registry does NOT duplicate recovery logic — it triggers the condition, the orchestrator handles the aftermath.
 
 **HealthOutreachBridge** (existing, `src/genesis/outreach/health_outreach.py`):

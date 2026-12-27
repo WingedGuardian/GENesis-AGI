@@ -1,0 +1,1 @@
+- Ordinary Codex sessions can discover Genesis's shared development, spec, build and closing skills, with guidance for review and approval handoffs.

@@ -217,9 +217,12 @@ def _effective_cwd(cmd: str, payload_cwd: str | None) -> str | None:
             continue
         if not toks:
             continue
-        # A bare `cd <dir>` changes cwd for the following segments.
+        # A bare `cd <dir>` changes cwd for the following segments. bash's cd is
+        # logical (`cd link/..` returns beside the link), so `..` is folded here,
+        # before the kernel would resolve it through the symlink (#5858). A
+        # `-C` below stays a plain join: git chdir()s into it physically.
         if toks[0] == "cd" and len(toks) >= 2 and not toks[1].startswith("-"):
-            cwd = _resolve(cwd, toks[1])
+            cwd = os.path.normpath(_resolve(cwd, toks[1]))
             continue
         k = 0
         while k < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[k]):

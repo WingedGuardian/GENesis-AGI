@@ -328,6 +328,49 @@ def test_fixture_manifest_binds_public_import_in_sibling_without_healing(tmp_pat
     assert manifest["fixture_source_hashes"]["shell_parse.py"] == bridge.sha(sibling)
 
 
+def test_fixture_manifest_handles_symlinked_parent_and_rejects_internal_symlinks(tmp_path):
+    physical = tmp_path / "physical"
+    hooks = physical / "hooks"
+    hooks.mkdir(parents=True)
+    guard = hooks / "git_discard_guard.py"
+    guard.write_text("# modified guard\n")
+    sub = hooks / "sub"
+    sub.mkdir()
+    nested = sub / "helper.py"
+    nested.write_text("VALUE = 1\n")
+
+    external = tmp_path / "external"
+    external.mkdir()
+    outside_file = external / "outside.py"
+    outside_file.write_text("OUTSIDE = True\n")
+    (hooks / "linked_file.py").symlink_to(outside_file)
+    (hooks / "linked_dir").symlink_to(external, target_is_directory=True)
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(physical, target_is_directory=True)
+    alias_guard = alias / "hooks/git_discard_guard.py"
+
+    phys_manifest = bridge.fixture_manifest(guard)
+    alias_manifest = bridge.fixture_manifest(alias_guard)
+
+    for manifest in (phys_manifest, alias_manifest):
+        assert manifest["fixture_source_hashes"] == {
+            "git_discard_guard.py": bridge.sha(guard),
+            "sub/helper.py": bridge.sha(nested),
+        }
+        assert "linked_file.py" not in manifest["fixture_source_hashes"]
+        assert "linked_dir/outside.py" not in manifest["fixture_source_hashes"]
+        assert "git_discard_guard.py" in manifest["changed_fixture_sources"]
+        assert "shell_parse.py" in manifest["missing_fixture_sources"]
+
+    assert phys_manifest["fixture_root"] == str(hooks)
+    assert alias_manifest["fixture_root"] == str(alias / "hooks")
+    assert alias_manifest["fixture_source_hashes"]["git_discard_guard.py"] != bridge.sha(
+        bridge.ROOT / "scripts/hooks/git_discard_guard.py"
+    )
+
+
+
 @pytest.mark.parametrize("fault", [None, "empty", "deny", "digest-only", "mixed-empty", "mixed-digest"])
 @pytest.mark.parametrize(
     "phases,expected",

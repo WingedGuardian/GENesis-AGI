@@ -9,11 +9,11 @@ Invariants under test:
   * skills come from the repo-tracked tiers only (``.claude/skills`` +
     ``src/genesis/skills``) — the install-specific ``~/.genesis/skill-library``
     is NOT scanned (generalizability + privacy);
-  * the generated block lives between ``<!-- genesis:skills:start/end -->``
-    markers and update is IDEMPOTENT and PRESERVES all surrounding content
+  * the generated inventory lives in a separate document. Updating its
+    pointer is IDEMPOTENT and PRESERVES all surrounding content
     (hand-curated prose AND the GitNexus block are never touched).
 
-All fixtures are synthetic tmp_path trees — no dependence on the live repo.
+Synthetic migrations complement checks against the committed files.
 """
 
 from __future__ import annotations
@@ -374,6 +374,121 @@ def test_render_block_refuses_a_skill_with_no_path(tmp_path):
     """
     with pytest.raises(ValueError, match="has no path"):
         _exp.render_block([{"name": "orphan", "description": "d", "tier": 1}], [])
+
+
+@pytest.mark.parametrize(("name", "limit"), [("AGENTS.md", 24_000), ("GEMINI.md", 8_000)])
+def test_project_instruction_byte_budget(name, limit):
+    content = (_SCRIPT_PATH.parents[1] / name).read_bytes()
+    assert len(content) <= limit, f"{name} is {len(content)} bytes, limit {limit}"
+
+
+def test_portable_instructions_link_the_committed_inventory():
+    root = _SCRIPT_PATH.parents[1]
+    agents = (root / "AGENTS.md").read_bytes()
+    inventory = "docs/reference/capability-surface.md"
+    assert f"]({inventory})" in agents.decode()
+    assert "@[" not in agents.decode().split(_exp.START_MARKER)[1]
+    assert "### MCP Tools" not in agents.decode()
+    document = (root / inventory).read_text(encoding="utf-8")
+    assert "### Skills" in document and "### MCP Tools" in document
+
+
+def test_export_moves_inventory_without_expanding_it_again(tmp_path):
+    agents = tmp_path / "AGENTS.md"
+    document = tmp_path / "docs/reference/capability-surface.md"
+    skill = tmp_path / ".claude/skills/example"
+    _mk_skill(skill, "example")
+    block = _exp.render_block(_exp.collect_skills(tmp_path), [])
+    agents.write_text(f"before\n{block}after\n")
+    _exp.export(tmp_path)
+    assert document.read_text() == block
+    first = agents.read_text()
+    assert first.startswith("before\n") and first.endswith("after\n")
+    assert "](docs/reference/capability-surface.md)" in first
+    assert "@[" not in first and "### Skills" not in first
+    _exp.export(tmp_path)
+    assert agents.read_text() == first
+    assert document.read_text() == block
+    _mk_skill(skill, "example", "Updated description")
+    _exp.export(tmp_path)
+    assert "Updated description" in document.read_text()
+    assert agents.read_text() == first
+
+
+@pytest.mark.parametrize("location", ["AGENTS.md", "docs/reference", _exp.INVENTORY])
+def test_export_refuses_symlinks(tmp_path, location):
+    target = tmp_path / "other"
+    target.mkdir()
+    link = tmp_path / location
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        _exp.export(tmp_path)
+    assert link.is_symlink() and not list(target.iterdir())
+
+
+def test_export_refuses_ambiguous_generated_content(tmp_path):
+    _mk_skill(tmp_path / ".claude/skills/example", "example", _exp.END_MARKER)
+    with pytest.raises(ValueError, match="marker"):
+        _exp.export(tmp_path)
+    assert not (tmp_path / _exp.INVENTORY).exists()
+    assert not (tmp_path / "AGENTS.md").exists()
+
+
+@pytest.mark.parametrize("broken", [
+    "duplicate", "unrelated", "partial", "reversed", "inline-start", "inline-end", "inline-footer",
+])
+def test_invalid_migration_leaves_both_files_alone(tmp_path, broken):
+    agents = tmp_path / "AGENTS.md"
+    document = tmp_path / "docs/reference/capability-surface.md"
+    document.parent.mkdir(parents=True)
+    block = _exp.render_block([], [])
+    agents.write_text({
+        "duplicate": block * 2,
+        "inline-start": "Notes about " + block,
+        "inline-end": block.rstrip() + " in the reference",
+    }.get(broken, block))
+    document.write_text({
+        "unrelated": "Handwritten notes",
+        "partial": block.removesuffix(_exp.END_MARKER + "\n"),
+        "reversed": _exp.END_MARKER + "\n" + _exp.START_MARKER,
+        "inline-footer": block.replace(_exp.END_MARKER, "Note " + _exp.END_MARKER),
+    }.get(broken, block))
+    before = (agents.read_bytes(), document.read_bytes())
+    with pytest.raises(ValueError):
+        _exp.export(tmp_path)
+    assert (agents.read_bytes(), document.read_bytes()) == before
+
+
+def test_export_preserves_surrounding_crlf_and_unterminated_suffix(tmp_path):
+    agents = tmp_path / "AGENTS.md"
+    block = _exp.render_block([], []).replace("\n", "\r\n")
+    agents.write_bytes(f"before\r\n{block}after".encode())
+    _exp.export(tmp_path)
+    assert agents.read_bytes() == f"before\r\n{_exp.POINTER}\r\nafter".encode()
+
+
+def test_interrupted_migration_can_be_retried(tmp_path, monkeypatch):
+    agents = tmp_path / "AGENTS.md"
+    document = tmp_path / "docs/reference/capability-surface.md"
+    block = _exp.render_block([], [])
+    agents.write_text(block)
+    agents.chmod(0o600)
+    write = _exp.atomic_write_text
+
+    def fail_on_pointer(path, *args, **kwargs):
+        if path == agents:
+            raise OSError("interrupted")
+        write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_exp, "atomic_write_text", fail_on_pointer)
+        with pytest.raises(OSError, match="interrupted"):
+            _exp.export(tmp_path)
+    assert agents.read_text() == document.read_text() == block
+    _exp.export(tmp_path)
+    assert "](docs/reference/capability-surface.md)" in agents.read_text()
+    assert agents.stat().st_mode & 0o777 == 0o600
 
 
 def test_update_appends_block_when_markers_absent(tmp_path):

@@ -91,8 +91,13 @@ except Exception as _deadline_exc:  # noqa: BLE001 — a broken deadline can fai
 _DEGRADED_GATED = r"\bcommit\b"
 
 try:
+    # Same failure domain as shell_parse (it imports only shell_parse), so it
+    # degrades with it rather than through a fallback of its own.
+    from git_repo_selection import raw_sets_repo_env, seg_redirects_repo, seg_sets_repo_env  # noqa: E402
     from shell_parse import (  # noqa: E402
+        PolicySegment,
         analyze_checked,
+        analyze_policy,
         commit_skips_hooks,
         gh_pr_subcommand,
         git_subcommand,
@@ -100,6 +105,7 @@ try:
         mentions,
         split_segments,
         unresolved_verb_programs,
+        words_with_quoting,
     )
 except Exception as _exc:  # noqa: BLE001 — exit 1 is NON-blocking; see degraded_exit.
     if __name__ != "__main__":
@@ -246,8 +252,8 @@ def _is_docs_or_config(path: str) -> bool:
     return ext.lower() in _DOCS_CONFIG_EXTS
 
 
-def _seg_dash_C(argv) -> str | None:
-    """The dir named by a GLOBAL ``git -C <dir>`` in a segment's argv, else None.
+def _seg_dash_C_values(argv) -> list[str]:
+    """Every dir named by a GLOBAL ``git -C <dir>`` in a segment's argv, in order.
 
     Only the ``-C`` that precedes the git SUBCOMMAND is the "run as if started in
     <dir>" global option. A ``-C`` AFTER the subcommand is that subcommand's own
@@ -258,11 +264,14 @@ def _seg_dash_C(argv) -> str | None:
     bogus ``<cwd>/HEAD`` dir. So walk only the global-option prefix and stop at
     the first non-option token (the subcommand)."""
     argv = argv or []
+    values: list[str] = []
     i = 1  # argv[0] is the executable ("git")
     while i < len(argv):
         tok = argv[i]
         if tok == "-C" and i + 1 < len(argv):
-            return argv[i + 1]
+            values.append(argv[i + 1])
+            i += 2
+            continue
         if tok in _GIT_GLOBAL_VALUE_FLAGS:  # another global value-flag: skip flag+value
             i += 2
             continue
@@ -270,7 +279,192 @@ def _seg_dash_C(argv) -> str | None:
             i += 1
             continue
         break  # reached the subcommand — any later -C belongs to it, not to git
-    return None
+    return values
+
+
+def _seg_dash_C(argv) -> str | None:
+    """The dir named by the FIRST global ``git -C <dir>``, else None. A caller that
+    decides which repository a command acts in must also refuse more than one
+    (``_seg_dash_C_values``): git applies them one after another (#5830)."""
+    values = _seg_dash_C_values(argv)
+    return values[0] if values else None
+
+
+#: Shells whose `-c` script runs in a child process: an assignment in it never
+#: reaches the shell that runs the commit.
+_CHILD_SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "mksh", "ash"})
+#: Command and process substitution: bash runs the inside in a subshell.
+_SUBSTITUTION = re.compile(r"\$\((?!\()|`|[<>]\(")  # not `$((`: arithmetic runs here
+_REPO_VARIABLE = re.compile(r"\bGIT_(?:DIR|WORK_TREE|COMMON_DIR)\b")
+#: A keyword opens a body bash runs in the current shell (a case arm, a loop, a
+#: brace group), so a substitution beside it proves nothing about the assignment.
+_SHELL_KEYWORDS = frozenset(
+    {"case", "esac", "if", "then", "else", "elif", "fi", "for", "while", "until"}
+    | {"do", "done", "select", "function", "{", "}", "!", "time", "[[", "]]"}
+)
+
+
+def _defines_function(seg) -> bool:
+    """`f(){`, `f() {`, `f () {` or `function f`: the parser reads the body as words
+    of one command, so what it assigns is not seen."""
+    words = list(getattr(seg, "argv", None) or [])[:3]
+    return (
+        getattr(seg, "exe", "") == "function"
+        or any(w == "()" or w.endswith(("()", "(){")) or w.startswith("()") for w in words)
+        or any(a == "(" and b in (")", "){") for a, b in zip(words, words[1:], strict=False))
+    )
+
+
+#: An operand `source` reads through a file descriptor: a here-string or heredoc
+#: (`/dev/stdin`), an `exec 3<` (`/dev/fd/3`), a resolved process substitution.
+#: A leading run of `../` reaches /dev from anywhere below the root.
+_FD_PATH = re.compile(r"^(?:/+|(?:\.\./)+)(?:dev|proc)/")
+#: A `${name:-/dev/…}`-style default, assignment or alternate inside an operand.
+_FD_DEFAULT = re.compile(r"\$\{[^}]*?[-=+?](?:/+|(?:\.\./)+)(?:dev|proc)/")
+#: A bare `/dev` or `/proc` (no further component): `f=/dev; source $f/stdin`.
+_FD_DIR = re.compile(r"^(?:/+|(?:\.\./)+)(?:dev|proc)$")
+_SOURCE_WORDS = ("source", ".")
+_BRACED_FUNCTION_HEADER = re.compile(
+    r"^\s*(?:function\s+[A-Za-z_][A-Za-z_0-9]*\s*(?:\(\s*\)\s*)?"
+    r"|[A-Za-z_][A-Za-z_0-9]*\s*\(\s*\)\s*)\{"
+)
+
+
+def _is_fd_path(word: str) -> bool:
+    if not word:
+        return False
+    norm = os.path.normpath(os.path.expanduser(word))
+    return bool(_FD_PATH.match(norm) or _FD_DIR.match(norm))
+
+
+def _command_feeds_fd(command: str) -> bool:
+    """Whether any word of the command names a /dev or /proc path, assigns one
+    (`f=/dev/stdin`), or is a process substitution (an unquoted word opening with
+    `(`, where the segmenter dropped the `<`). A literal redirect target is not a
+    word (the parser drops it), so `2>/dev/null` does not count."""
+    for piece in split_segments(command):
+        words = words_with_quoting(piece)
+        if words is None:
+            if re.search(r"(?:^|\s)\(", piece):
+                return True
+            words = []
+        elif any(w.startswith("(") and not quoted for w, quoted in words):
+            return True
+        segs, _ = analyze_checked(piece)
+        texts = [w for w, _ in words] + [a for s in segs for a in (getattr(s, "argv", None) or [])]
+        for text in texts:
+            value = text.split("=", 1)[1] if re.match(r"^\w+\+?=", text) else text
+            if _is_fd_path(value):
+                return True
+    return False
+
+
+def _function_may_source(seg: PolicySegment) -> bool:
+    """Read the first command when the parser folds it into a function header."""
+    if not _defines_function(seg) or not any(word in _SOURCE_WORDS for word in seg.argv):
+        return False
+    header = _BRACED_FUNCTION_HEADER.match(seg.raw)
+    if header is None:
+        return True
+    body, blind = analyze_policy(seg.raw[header.end() :])
+    return blind is not None or any(command.exe in _SOURCE_WORDS for command in body)
+
+
+def _sources_generated_text(raw: str, segs: list[PolicySegment], fd_fed: bool = False) -> bool:
+    """Whether a `source`/`.` in this piece runs text another command generates.
+
+    Decided from the parsed piece, never from a character scan: a plain expansion
+    (`"$HOME/…/activate"`, `"$1"`, `2>$LOG`) only names a file, which a literal path
+    names as well. These forms feed generated text: a substitution the parser reads
+    as a nested command (`$(…)`, backticks); a process substitution, whose `<` the
+    segmenter drops, leaving a word that opens with an unquoted `(`; an operand under
+    /dev or /proc (or `../…/dev`), since the parser drops the literal redirection
+    that feeds it; and a `${f:-/dev/…}` default. Any operand holding a `$` also
+    counts when ``fd_fed``, i.e. the same command names a /dev or /proc word or a
+    process substitution anywhere (``_command_feeds_fd``): the variable may hold
+    that path or part of it (`f=/dev/stdin; source $f`, `f=/dev; source $f/stdin`,
+    a `for` loop over `<(…)`), and a later piece cannot tell.
+    """
+    # The parser can leave a function's first command in the definition's
+    # argv. A substitution in a function with no source is irrelevant here.
+    if not any(seg.exe in _SOURCE_WORDS or _function_may_source(seg) for seg in segs):
+        return False
+    if any(seg.scope_kind == "substitution" for seg in segs):
+        return True
+    words = words_with_quoting(raw)
+    if words is None:  # quoting unknown: any substitution or paren counts
+        if re.search(r"\$\(|`|\(", raw):
+            return True
+    else:
+        start = next((i for i, (w, _) in enumerate(words) if w in _SOURCE_WORDS), None)
+        if start is not None and any(
+            w.startswith("(") and not quoted for w, quoted in words[start + 1 :]
+        ):
+            return True
+    # The operand tests read the parsed argv: its quoting is already resolved
+    # (`"/de""v/stdin"` is `/dev/stdin` there, where the quote scan gives up).
+    for seg in segs:
+        argv = list(getattr(seg, "argv", None) or [])
+        start = next((i for i, a in enumerate(argv) if a in _SOURCE_WORDS), None)
+        if start is None:
+            continue
+        operands = argv[start + 1 :]
+        if operands[:1] == ["--"]:
+            operands = operands[1:]
+        if any(_is_fd_path(a) or _FD_DEFAULT.search(a) for a in operands):
+            return True
+        if fd_fed and any("$" in a for a in operands):
+            return True
+    return False
+
+
+def _runs_child_script(command: PolicySegment, segs: list[PolicySegment]) -> bool:
+    # The last two position components select a nested body and its command.
+    return command.exe in _CHILD_SHELLS and any(
+        seg.scope_kind == "shell" and seg.position[:-2] == command.position for seg in segs
+    )
+
+
+def _sets_repo_env_for_commit(raw: str, fd_fed: bool = False) -> bool:
+    """Whether a top-level piece before the commit leaves a GIT_DIR-family variable set
+    in the commit's own shell.
+
+    An assignment nested in a child shell (`bash -c '…'`, `coproc`, `$(…)`, backticks,
+    `<(…)`) cannot reach the commit, so for those only the command's own words count.
+    Everything else keeps the strict reading, where any assignment at any depth
+    counts: bash runs a case arm, a loop or a brace group in the current shell. A
+    function definition hides its body from the parser, so one that mentions a
+    repository variable counts as setting it, and what the parser cannot read counts
+    whenever it mentions one (``raw_sets_repo_env``). A `source`/`.` counts when it
+    runs generated text (``_sources_generated_text``); ``fd_fed`` is
+    ``_command_feeds_fd`` of the whole command.
+    """
+    segs, blind = analyze_policy(raw)
+    if blind is not None or not segs:
+        sources = re.search(r"(?:^|[\s;&|{(])(?:source|\.)\s", raw)
+        return raw_sets_repo_env(raw) or bool(sources and re.search(r"\$\(|`|\(", raw))
+    top = [seg for seg in segs if seg.scope_kind == "root" and seg.raw]
+    command = top[0] if len(top) == 1 else None
+    if command is not None and _runs_child_script(command, segs):
+        # The words invoking the child still execute in the commit's shell.
+        return seg_sets_repo_env(command)
+    # A function body, or text `source`/`.` runs in this shell: the parser cannot see
+    # what they assign, so naming a repository variable counts as setting it, and so
+    # does a `source`/`.` of generated text (the body's first command shares the
+    # definition's piece).
+    # A source from a case arm also counts. The parser nests that arm even
+    # though it runs in the same shell as the commit.
+    if any(_defines_function(seg) for seg in top) or any(seg.exe in _SOURCE_WORDS for seg in segs):
+        return (
+            bool(_REPO_VARIABLE.search(raw))
+            or raw_sets_repo_env(raw)
+            or _sources_generated_text(raw, segs, fd_fed)
+        )
+    if command is not None:
+        child = (command.exe in _CHILD_SHELLS and "-c" in command.argv) or command.exe == "coproc"
+        if command.exe not in _SHELL_KEYWORDS and (child or _SUBSTITUTION.search(raw)):
+            return seg_sets_repo_env(command)
+    return raw_sets_repo_env(raw)
 
 
 def _cd_target(raw: str):
@@ -406,18 +600,39 @@ def _effective_diff_cwd(command: str, payload: dict, segs: list, commit_seg=None
         ]
         occ = next((i for i, s in enumerate(same_raw) if s is commit_seg), 0)
         seen = 0
+        repo_env_set = False
+        fd_fed = _command_feeds_fd(command)
         for raw in split_segments(command):
             if raw == target_raw:
                 if seen == occ:
                     break
                 seen += 1
                 continue  # an earlier same-raw occurrence (a commit, never a cd)
+            if _sets_repo_env_for_commit(raw, fd_fed):
+                # An earlier `export GIT_DIR=…` points the commit at another
+                # repository without moving the shell, and a later absolute
+                # `cd` does not undo it, so it is remembered past the walk.
+                repo_env_set = True
             cd = _cd_target(raw)
             if cd is _CWD_UNKNOWN:
                 cur = _CWD_UNKNOWN
             elif cd is not None:
                 cur = _resolve_against(cur, cd)
+        if repo_env_set:
+            return _CWD_UNKNOWN
     if commit_seg is not None:
+        # `--git-dir`/`--work-tree`, or a GIT_DIR-family variable on this command,
+        # makes git commit in a repository the cwd does not name, so the branch
+        # read below would judge the wrong one (#5830). A variable inherited from
+        # the session's own environment is not visible here: genesis-hook unsets
+        # the family before running this gate.
+        if seg_redirects_repo(commit_seg):
+            return _CWD_UNKNOWN
+        if len(_seg_dash_C_values(getattr(commit_seg, "argv", None))) > 1:
+            # git applies every `-C` in turn (an absolute one replaces, a relative
+            # one joins), and reading only the first let `git -C / -C <repo>
+            # commit` be checked against `/` (#5830). More than one: unknown.
+            return _CWD_UNKNOWN
         dash_c = _seg_dash_C(getattr(commit_seg, "argv", None))
         if dash_c is not None:
             if dash_c.startswith("~") or any(ch in dash_c for ch in "$`\\*?[{()<>"):
@@ -1672,11 +1887,14 @@ def _reflection_gate_mode() -> str:
 
 
 def _emit_advisories() -> None:
-    """Deliver queued advisories as context on an allow. Never raises."""
-    if not _ADVISORIES:
+    """Only the two completed allow paths may confirm an active Codex commit."""
+    explicit = sys.argv[1:] == ["--codex-commit-review"]
+    if not _ADVISORIES and not explicit:
         return
     text = "\n".join(_ADVISORIES)
     payload = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+    if explicit:
+        payload["hookSpecificOutput"]["permissionDecision"] = "allow"
     try:
         from hook_output import print_json_bounded  # noqa: PLC0415
 
@@ -1853,7 +2071,7 @@ def _record_other_repo_main(outcome: str) -> None:
 #: Git GLOBAL options the exemption tolerates before the subcommand: ``-c`` sets a
 #: config value for that one invocation; ``-C`` changes directory. Neither can
 #: point git at a repository other than the one the effective cwd resolves to,
-#: provided ``-C`` appears at most once (``_effective_diff_cwd`` reads the first).
+#: provided ``-C`` appears at most once (``_effective_diff_cwd`` refuses more).
 #: (A ``-c core.hooksPath=…`` hook could itself commit elsewhere; so could a
 #: repository's own hooks, on the base code too. That is arbitrary code the
 #: operator installed, outside what a pre-command check can model.)
@@ -2212,8 +2430,9 @@ def _commit_budget_reason(result: dict) -> str:
 
 
 def main() -> None:
-    # Parse tool input
-    payload = read_payload()
+    # The active adapter always supplies JSON. Never fall back to another
+    # command from a legacy environment when reading that pipe fails.
+    payload = json.load(sys.stdin) if sys.argv[1:] == ["--codex-commit-review"] else read_payload()
     command = field(payload, "command")
     # Hand the command over ONCE, here, where it is already extracted: stdin is
     # consumed by read_payload, so nothing further down can read it again.
@@ -2316,6 +2535,8 @@ def main() -> None:
             marker_content_current,
         )
     except Exception:  # noqa: BLE001 — ANY load failure, not just absence.
+        if os.environ.get("GENESIS_REQUIRE_REVIEW_EPOCH") == "1":
+            _deny("BLOCKED: Strict commit review could not load review_state. Stop and check the installation.")
         # If review_state cannot be loaded, fail open — don't block.
         #
         # WIDENED from `except ImportError` deliberately, and the wrapper below is
@@ -2407,9 +2628,11 @@ def main() -> None:
             _deny(
                 "BLOCKED: cannot verify which branch this commit lands on — its "
                 "working directory comes from a shell variable, command "
-                "substitution, subshell, or unexpanded/nonexistent path that this "
-                "guard cannot safely evaluate, so it fails closed. Re-run with a "
-                "LITERAL absolute path: `cd /abs/path && git commit …` or "
+                "substitution, subshell, more than one `git -C`, or unexpanded/nonexistent path that this "
+                "guard cannot safely evaluate, or the repository is redirected by "
+                "`--git-dir`/`--work-tree` or a `GIT_DIR`-family variable, so it fails "
+                "closed. Re-run with a LITERAL absolute path and no redirect: "
+                "`cd /abs/path && git commit …` or "
                 '`git -C /abs/path commit …` (not `cd "$VAR"`).'
             )
             return
@@ -2678,9 +2901,13 @@ def main() -> None:
         # later substantial diff B that a '# review-override' then waives past Rule 2's
         # staleness block, when B was never audited (the integrity hole this gate closes).
         depth_level = staged_level
-        depth_is_adversarial = marker_adversarial and marker_content_current(
-            cwd=cwd, deadline=hook_deadline
-        )
+        try:
+            depth_is_adversarial = marker_adversarial and marker_content_current(
+                cwd=cwd, deadline=hook_deadline
+            )
+        except OSError:
+            _deny("BLOCKED: Could not read the staged diff. Check the worktree and retry.")
+            return
 
     if depth_level == "substantial" and not depth_is_adversarial:
         depth_acked = bool(commit_segs) and all(
@@ -2717,9 +2944,13 @@ def main() -> None:
         # a pathspec, …) — can't check the diff hash, so require a valid (unexpired) marker.
         rule2_blocks = not has_valid_review_marker(cwd=cwd, deadline=hook_deadline)
     else:
-        rule2_blocks = has_code_changes(cwd=cwd, deadline=hook_deadline) and not is_review_current(
-            cwd=cwd, deadline=hook_deadline
-        )
+        try:
+            rule2_blocks = has_code_changes(cwd=cwd, deadline=hook_deadline) and not is_review_current(
+                cwd=cwd, deadline=hook_deadline
+            )
+        except OSError:
+            _deny("BLOCKED: Could not read the staged diff. Check the worktree and retry.")
+            return
 
     if rule2_blocks:
         # A trailing '# review-override' comment (outside quotes) acknowledges

@@ -1,0 +1,1 @@
+- Shared Serena users can opt a Claude client into the provider SDK transport to keep idle sessions connected and correlate expired-session errors.
