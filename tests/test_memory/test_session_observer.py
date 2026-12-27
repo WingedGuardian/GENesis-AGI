@@ -938,7 +938,9 @@ async def test_the_forge_is_asked_with_the_real_command_and_owner_repo(sessions_
 @pytest.mark.asyncio
 async def test_a_claim_naming_another_repo_is_checked_there(sessions_root, monkeypatch):
     calls = _gh(monkeypatch, _merged_at())
-    await _store_one(sessions_root, monkeypatch, _merge_note(claims=[_claim(repo="other/voice")]))
+    note = _merge_note(claims=[_claim(repo="other/voice")]) | {
+        "title": "Merged PR #5391 in other/voice", "narrative": "n"}
+    await _store_one(sessions_root, monkeypatch, note)
     assert _repo_arg(calls[0]) == "--repo=other/voice"
 
 
@@ -1195,11 +1197,32 @@ async def test_each_claim_needs_its_own_action(sessions_root, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_confirmed_claim_in_its_own_repo_is_kept(sessions_root, monkeypatch):
     calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW, closed=_IN_WINDOW))
-    note = _merge_note(claims=[_claim(repo="other/voice")])
+    note = _merge_note(claims=[_claim(repo="other/voice")]) | {
+        "title": "Merged PR #5391 in other/voice", "narrative": "n"}
     kw = await _store_one(sessions_root, monkeypatch, note)
     assert _repo_arg(calls[0]) == "--repo=other/voice"
     assert "outcome:completed" in kw["tags"]
-    assert kw["content"].startswith("[feature] Merged PR #5391")
+    assert kw["content"].startswith("[feature] Merged PR #5391 in other/voice")
+
+
+@pytest.mark.asyncio
+async def test_a_claim_on_a_repo_the_note_does_not_name_does_not_cover_it(
+    sessions_root, monkeypatch
+):
+    # "Merged PR #5391" reads as this repository; a claim pointed at another
+    # repository's same-numbered PR must not confirm it
+    calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(claims=[_claim(repo="other/voice")]))
+    assert calls == []
+    assert "outcome:observed" in kw["tags"]
+    assert "[unconfirmed]" in kw["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_naming_the_configured_repo_covers_unnamed_prose(sessions_root, monkeypatch):
+    _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(claims=[_claim(repo="Owner/Repo")]))
+    assert "outcome:completed" in kw["tags"]
 
 
 @pytest.mark.asyncio

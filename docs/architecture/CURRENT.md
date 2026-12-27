@@ -410,7 +410,9 @@ Easy-to-forget mechanisms:
   word in the sentence when none comes before it): if any is
   "merged" ("merged", "landed", "shipped", a merge "completed" or "succeeded")
   it needs a `merged` claim, else a `merged` or `closed` claim; a state sentence
-  naming no number needs a claim of its kind. Negated or future wording ("not
+  naming no number needs a claim of its kind. A claim on a repository other
+  than the configured one covers a sentence only when the sentence names that
+  repository. Negated or future wording ("not
   merged", "never merged", "to be merged", "will be merged", "once merged",
   "until merged", for example) and a base branch merged into a PR branch
   ("merged main into", "merged upstream into") are not claims.

@@ -753,17 +753,27 @@ def _pr_numbers(sentence: str) -> list[tuple[int, int]]:
     return found
 
 
-def _unclaimed_in_prose(note: SessionNote) -> bool:
+def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> bool:
     """A sentence of the note says a pull request was merged or closed and the
     claims do not cover it. Each PR number is bound by every state word between
     it and its neighbouring PR numbers (a list member with no word of its own by
     every word before it, else by every word in the sentence): if any is "merged"
     it needs a ``merged`` claim, else a ``merged`` or ``closed`` claim (a merged
     PR is closed). A state sentence naming no number needs a claim of its
-    strictest kind."""
+    strictest kind. A claim on a repository other than ``default_repo`` covers a
+    sentence only when the sentence names that repository, so a claim cannot be
+    pointed at another repo's same-numbered pull request."""
     claims = note.claims or []
     for s in re.split(r"[.!?;]\s|\n", f"{note.title}\n{note.narrative}"):
         text = _NOT_A_CLAIM_RE.sub(" ", s)
+        named = text.lower()
+        here = [
+            (pr, action)
+            for pr, repo, action in claims
+            if repo is None
+            or (default_repo is not None and repo.lower() == default_repo.lower())
+            or repo.lower() in named
+        ]
         states = [(m.start(), "merged") for m in _MERGED_RE.finditer(text)]
         states += [(m.start(), "closed") for m in _CLOSED_RE.finditer(text)]
         if not states or not _PR_MENTION_RE.search(text):
@@ -772,7 +782,7 @@ def _unclaimed_in_prose(note: SessionNote) -> bool:
         if not numbers:
             strict = any(kind == "merged" for _at, kind in states)
             allowed = {"merged"} if strict else {"merged", "closed"}
-            if not any(action in allowed for _pr, _repo, action in claims):
+            if not any(action in allowed for _pr, action in here):
                 return True
             continue
         numbers.sort(key=lambda na: na[1])
@@ -785,7 +795,7 @@ def _unclaimed_in_prose(note: SessionNote) -> bool:
             if not kinds:
                 kinds = {kind for pos, kind in states if pos < at} or {kind for _p, kind in states}
             allowed = {"merged"} if "merged" in kinds else {"merged", "closed"}
-            if not any(pr == n and action in allowed for pr, _repo, action in claims):
+            if not any(pr == n and action in allowed for pr, action in here):
                 return True
     return False
 
@@ -830,20 +840,21 @@ async def _claims_confirmed(
     unreadable; no run budget left to ask (``deadline``, a ``time.monotonic()``
     value).
     """
+    from genesis.env import github_public_repo, github_user
+
+    default_repo = f"{github_user()}/{github_public_repo()}"
     if note.claims is None:
         if note.outcome == "completed":
             return False
-        return False if _unclaimed_in_prose(note) else None
-    if _unclaimed_in_prose(note):
+        return False if _unclaimed_in_prose(note, default_repo) else None
+    if _unclaimed_in_prose(note, default_repo):
         return False
     if not note.claims:
         return None
     if window is None:
         return False
-    from genesis.env import github_public_repo, github_user
     from genesis.recon.gh_cli import run_gh_checked
 
-    default_repo = f"{github_user()}/{github_public_repo()}"
     start, end = window
     for number, claim_repo, action in note.claims:
         timeout = 15.0
