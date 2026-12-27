@@ -114,6 +114,26 @@ matched as a field of the JSON body, not as words anywhere in the message, so a
 a daily quota is handled separately: the daily budget ledger deselects the
 provider until the reset the vendor gave, without a breaker record.
 
+A provider that keeps answering 429 is not retried on every call either. The
+same ledger holds it, in process memory, and the chain walk skips it with the
+reason `rate-limit hold`:
+
+- **By count:** 3 or more 429s in a row with no success between them, the
+  first at least 60 seconds ago, hold the provider for 15 minutes. The first
+  attempt after a hold decides, however long after it comes: a success clears
+  everything, another 429 holds again at once for twice as long, up to 6 hours.
+  A run of 429s only ends on a success, never with age, so three 429s inside a
+  minute start no hold by themselves, but they still count toward a later one.
+- **By the provider's word:** a 429 whose response headers carry `Retry-After`
+  (seconds), or a rate-limit header stating a limit of 0, holds at once for
+  that long, at most 6 hours.
+
+A success ends every hold. A 429 still never trips the circuit breaker. The
+hold is not persisted: a restart clears it, and each process keeps its own.
+`GENESIS_DAILY_BUDGET_DISABLED` turns it off with the rest of the ledger (the
+server reads its environment at startup, so the switch takes effect at the
+next restart).
+
 ---
 
 ## Rate Gate: Thundering Herd Prevention
