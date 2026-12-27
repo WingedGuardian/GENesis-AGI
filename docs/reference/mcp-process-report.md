@@ -101,6 +101,78 @@ an earlier higher confirmation.
 The sample can associate growth with a daemon's thread inventory. It cannot
 assign a process group to an individual conversation.
 
+## Archiving idle helper chats
+
+A helper chat (one a Codex chat started with its collaboration tools) stays
+loaded on its app-server until the terminal that opened it ends. On a
+long-lived shared server, finished helpers pile up, and Codex gives its model no
+tool to close one. On a live install the tool-server count rose with the number
+of loaded chats at each Codex refresh; that link is a timing match, not a direct
+measurement, and V-3 of the spec checks it after the job is live.
+
+`sentinel/codex_helper_archive.py` runs every 10 minutes in the Genesis server
+and uses Codex's own `thread/archive`. Archiving unloads the chat and moves its
+file from `sessions/` to `archived_sessions/` under the Codex home. A later
+follow-up from the main chat reloads the helper with its history, and
+`codex unarchive <id>` moves it back. Nothing is deleted.
+
+A helper is archived only when all of these hold:
+
+- its status is `idle`, and both its `updatedAt` and its chat file are at least
+  `idle_hours` old (default 6);
+- its chat file is under `sessions/`;
+- its main chat is not running a turn: not loaded, `idle`, or `active` only
+  while waiting on the owner (`waitingOnApproval`, `waitingOnUserInput`);
+- no loaded chat has it in its parent chain.
+
+The last rule matters because `thread/archive` also archives every chat the
+helper spawned, unloading one that is running a turn. The job therefore sends a
+call only for a helper with nothing loaded below it, and its parent becomes a
+candidate on a later run. Chats below it that are not loaded are archived with
+it and are not listed in the job's record; unarchiving the listed chat restores
+them. Each candidate is checked again just before its call, and a chat the job
+cannot read, or any loaded helper whose main chat it cannot find, stops archiving on
+that server for the run.
+
+A helper whose file is already under `archived_sessions/` was archived and then
+reloaded by a follow-up. Codex cannot archive it again ("no rollout found") and
+refuses to unarchive it while it is loaded, so it is left loaded and named in
+the record as woken. It unloads when its terminal ends or the server restarts.
+
+The job identifies the server as the inventory does: the socket peer must be
+this user's app-server, matched by process id and start time against the
+inventory's last sample when it is under three minutes old and names this peer,
+or else against its own process scan. It never starts a scan while the
+inventory's is running; that run is skipped.
+
+**Lever.** `codex_helper_archive` in `config/sentinel.yaml`, overridden in
+`config/sentinel.local.yaml`: `mode` is `off`, `shadow` (shipped) or `live`, and
+`idle_hours` a whole number of at least 1. `shadow` records what it would
+archive and archives nothing. A missing section reads as `shadow`; any other
+mode, an invalid `idle_hours` or a config that cannot be read reads as `off`.
+`GENESIS_CODEX_HELPER_ARCHIVE_DISABLED=1` turns it off.
+
+**Record.** One `codex.helper_archive` event (subsystem health, severity info)
+per run that sent an archive call, failed, or saw a would-archive or woken set
+different from the last one recorded: the mode, the server (boot id, pid, start
+time, socket path), `sent` (each chat an archive call was sent for, written
+before the call, so a run cut short still names it), `archived` (those confirmed
+gone from the loaded list), and the woken ids. The same ids also go to the
+server log, since the event bus drops events when its queue is full. Events are
+kept with ordinary event retention.
+An archive call answered with an error, or a chat still loaded after it, ends
+that run for the server; a chat that fails three runs in a row is skipped until
+Genesis restarts, with one observation, and once two chats on one server have
+been skipped the job leaves that server alone until Genesis restarts. A server
+that answers "method not found" is left alone the same way. Neither of those is a
+job failure. The following are recorded as job failures, with their reason as text: a server the job cannot
+identify three runs in a row, an exchange longer than 120 seconds, a dropped
+connection or a malformed reply, a failed process scan, and more than 256
+loaded chats. All of this state is held in memory.
+
+An archive shrinks the loaded-chat set that the shadow paging evidence follows,
+which resets that comparison's baseline.
+
 ## Stopping a shared Codex daemon's MCP servers
 
 The report observes; it never stops anything. The remedy is a separate tool

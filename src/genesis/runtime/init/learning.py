@@ -408,6 +408,46 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
     )
 
 
+def _wire_codex_helper_archive_job(scheduler, rt) -> None:
+    """Register the 10-minute Codex helper-archive job beside the inventory sampler.
+
+    Extracted as a testable seam (cf. ``_wire_ledger_escalation_job`` below) so the
+    registration and its job-health recording are covered without the whole learning
+    init. A run's own failure text (a server it cannot identify, a timeout) is recorded
+    without an exception, so it is not reported as a Genesis defect; an exception is.
+    """
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    from genesis.sentinel import codex_helper_archive
+
+    async def _codex_helper_archive() -> None:
+        try:
+            if rt.paused:
+                return
+        except Exception:
+            logger.warning("Pause check failed — skipping the Codex helper archive", exc_info=True)
+            return
+        try:
+            failure = await codex_helper_archive.run(rt._event_bus, rt._db)
+        except Exception as exc:
+            rt.record_job_failure(codex_helper_archive.JOB_ID, exc=exc)
+            logger.exception("Codex helper archive failed")
+            return
+        if failure:
+            rt.record_job_failure(codex_helper_archive.JOB_ID, failure, retry=False)
+            logger.warning("Codex helper archive: %s", failure)
+        else:
+            rt.record_job_success(codex_helper_archive.JOB_ID)
+
+    scheduler.add_job(
+        _codex_helper_archive,
+        IntervalTrigger(seconds=codex_helper_archive.INTERVAL_S),
+        id=codex_helper_archive.JOB_ID,
+        max_instances=1,
+        coalesce=True,
+    )
+
+
 def _wire_ledger_escalation_job(scheduler, rt) -> None:
     """Register the hourly ledger-escalation sweep on the learning scheduler.
 
@@ -751,6 +791,7 @@ async def init(rt: GenesisRuntime) -> None:
                 IntervalTrigger(seconds=codex_mcp_inventory.SAMPLE_INTERVAL_S),
                 args=[rt._event_bus], id="codex_mcp_inventory", max_instances=1, coalesce=True,
             )
+            _wire_codex_helper_archive_job(rt._learning_scheduler, rt)
 
         _original_calibration = calibrator.run_daily_calibration
 

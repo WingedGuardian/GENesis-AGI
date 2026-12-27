@@ -448,6 +448,8 @@ _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
         "research_evaluation",
         "memory_integrity_posture_monitor",
         "infra_protection_posture_monitor",
+        # The Codex helper-archive job: a chat id and a socket path it read itself.
+        "codex_helper_archive",
         "duplicate_session_monitor",
         "user_model_staleness_monitor",
         "cc_login_monitor",
