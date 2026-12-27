@@ -492,6 +492,9 @@
             if (resp && resp.ok) {
               const data = await resp.json();
               this.campaignsList = data.campaigns || [];
+              if (data.timezone) {
+                this.systemTimezone = data.timezone;
+              }
               this.finishFetch("campaigns");
             } else {
               this.failFetch("campaigns", "Campaigns endpoint returned an error");
@@ -499,6 +502,17 @@
           } catch (e) {
             console.warn("fetchCampaigns failed:", e);
             this.failFetch("campaigns", "Failed to fetch campaigns");
+          }
+        },
+        formatCampaignTime(iso) {
+          if (!iso) return "—";
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return String(iso);
+          const tz = this.systemTimezone;
+          try {
+            return tz ? d.toLocaleString(undefined, { timeZone: tz }) : d.toLocaleString();
+          } catch {
+            return d.toLocaleString();
           }
         },
         async openCampaignDetail(name) {

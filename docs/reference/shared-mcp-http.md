@@ -27,17 +27,24 @@ cancellation. It does not guarantee all HTTP handlers finish before resource
 shutdown; the resource-owner contract is a separate bootstrap obligation.
 
 An app-wide SDK-backed exact Host/Origin guard precedes bearer authentication.
-P3 authentication covers `/status` GET/HEAD and both `/mcp` and `/mcp/v1`
-GET/POST/DELETE. The versioned route binds the forwarder's caller-file contract;
-it points at the same transport and manager, with the same session cap and
-authenticated principal. Body limits
+P3 authentication covers `/status` GET/HEAD and the MCP routes
+`/mcp`, `/mcp/v1` and health-only `/mcp/health/v2` GET/POST/DELETE.
+The forwarder route binds the caller-file contract. The health-read route
+requires an unprofiled caller and exactly one each of `x-genesis-health-catalog`
+and `x-genesis-health-scope` on HEAD, GET and POST. They bind the catalog
+contract and the prepared HOME, DB and status paths. An incompatible binding
+returns 409 before dispatch. Only the five health-floor tools may run.
+A matching authenticated `HEAD` returns 204 without reserving capacity.
+Authenticated session owners can still DELETE after disablement or binding
+changes. The SDK checks session ownership. All routes use the same transport and
+manager for their service, with the same session cap and authentication. Body limits
 and raw-envelope admission follow authentication. Duplicate structural JSON
 fields, nonfinite constants, batches and IDs colliding under the qualified SDK's
 actual coercion helper are refused; admitted bytes are replayed unchanged.
 Task-augmented calls are explicitly refused: disabling the task extension alone
 does not prevent ordinary body execution on this stack.
 
-Both exact MCP routes pass through raw-envelope admission. Shared tool
+All exact MCP routes pass through raw-envelope admission. Shared tool
 middleware binds the actual request's path interpretation and public FastMCP
 request metadata for the tool continuation, then resets that scope. Ingestion
 identity hints cannot retarget a nested call's arguments. Caller-file intent

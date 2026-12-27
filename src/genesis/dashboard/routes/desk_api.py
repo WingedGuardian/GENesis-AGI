@@ -25,8 +25,8 @@ Deliberately NOT a recall path. The caller builds its own system prompt from its
 own vault, and Genesis memory reaches it through the explicit ask-Genesis tool,
 not by injection here — two context builders fighting over one prompt is how
 both end up wrong. That is also why ``suppress_dead_letter`` is set: a dead-letter
-row would persist the caller's vault-derived prompt in ``genesis.db`` for 72h and
-re-dispatch it against a paid chain, for a reply nobody will ever read.
+row would persist the caller's vault-derived prompt in ``genesis.db`` as a failure
+record until its TTL, for a reply nobody will ever read.
 
 KNOWN CONTRACT LIMITS, stated so they are a contract rather than a surprise:
 streaming is refused outright; ``role: "tool"`` and function/tool-call turns are

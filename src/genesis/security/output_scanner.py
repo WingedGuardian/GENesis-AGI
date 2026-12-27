@@ -113,7 +113,16 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "env_variable_secret",
-        re.compile(r"\b[A-Z_]{3,}_(KEY|SECRET|TOKEN|PASSWORD)\s*=\s*\S+"),
+        # A value that is exactly a redaction placeholder ([REDACTED],
+        # [redacted:<shape>], or a known value's [secrets.env:NAME]) is no secret: flagging it withheld
+        # whole web pages whose setup line the redactor had already cut
+        # (#2802). Only a placeholder alone on its line (nothing but spaces
+        # after it) is exempt: the rest of a multi-word value, or a "# ..."
+        # that may be one or may hold one, still matches.
+        re.compile(
+            r"\b[A-Z_]{3,}_(KEY|SECRET|TOKEN|PASSWORD)\s*=\s*"
+            r"(?!['\"]?\[(?:REDACTED|redacted:[a-z_]+|secrets\.env:[A-Za-z0-9_]+)\]['\"]?[ \t]*(?:\r?\n|$))\S+"
+        ),
     ),
     (
         "rfc1918_ip",

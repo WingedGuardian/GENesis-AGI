@@ -51,7 +51,14 @@ def test_the_shipped_config_has_gemini_providers():
     assert {"gemini-free", "gemini-free-latest"} <= set(_gemini_providers()[1])
 
 
-@pytest.mark.parametrize("provider", _gemini_providers()[1])
+#: Google providers that keep the model's default thinking, each on purpose.
+#: gemini-helium serves the inbox second opinion (#2802), a judgement call site.
+_THINKING_ON = {"gemini-helium"}
+
+
+@pytest.mark.parametrize(
+    "provider", [p for p in _gemini_providers()[1] if p not in _THINKING_ON],
+)
 async def test_a_routed_gemini_call_sends_thinking_budget_zero(provider, sent, monkeypatch):
     monkeypatch.setenv("API_KEY_GOOGLE", "test-key")
     cfg, _ = _gemini_providers()
@@ -64,6 +71,23 @@ async def test_a_routed_gemini_call_sends_thinking_budget_zero(provider, sent, m
     assert not result.success and len(sent) == 1
     assert sent[0]["generationConfig"]["thinkingConfig"] == _SUPPRESSED
 
+
+
+@pytest.mark.parametrize("provider", sorted(_THINKING_ON))
+async def test_a_thinking_on_provider_sends_no_thinking_config(provider, sent, monkeypatch):
+    # The exemption is real config, not a stale name: the provider exists and
+    # its body carries no thinkingConfig at all.
+    monkeypatch.setenv("API_KEY_GOOGLE", "test-key")
+    cfg, google = _gemini_providers()
+    assert provider in google
+    result = await LiteLLMDelegate(cfg).call(
+        provider,
+        cfg.providers[provider].model_id,
+        [{"role": "user", "content": "hi"}],
+        max_tokens=50,
+    )
+    assert not result.success and len(sent) == 1
+    assert "thinkingConfig" not in sent[0].get("generationConfig", {})
 
 def _direct_gemini_sites():
     sites = [

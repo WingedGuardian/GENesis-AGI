@@ -2,7 +2,7 @@
 
 A gate is a record saved BEFORE its message is sent. Each later tick re-tests
 the outage, reads Telegram once (and the relay file Genesis's own bot writes),
-reminds every 4 h with a fresh nonce, and returns, so the heartbeat and the
+reminds every 4 h with the same nonce, and returns, so the heartbeat and the
 post-cycle duties run on every tick. A tap acts at most once; a Deny holds for
 the outage; the gate closes (its message edited) when the outage ends, Genesis
 is paused, the Guardian stands down, or the host reboots.
@@ -427,7 +427,10 @@ async def test_c4947897663_a_close_killed_at_its_edit_never_leaves_the_latch_set
 # 5 ─────────────────────────────────────────────────────────────────────────
 
 
-async def test_the_4_h_reminder_rotates_the_nonce_and_the_old_one_is_stale(world: World):
+async def test_the_4_h_reminder_keeps_the_nonce_and_the_original_still_counts(world: World):
+    """#6007 (owner ruling 2026-12-23): no rotation. The original loses its
+    buttons once the reminder is saved; a tap made on it before then is a vote
+    on the same open question."""
     w = world
     await w.tick()
     old = w.on_disk()["open_gate"]
@@ -437,19 +440,14 @@ async def test_the_4_h_reminder_rotates_the_nonce_and_the_old_one_is_stale(world
     await w.tick()
     new = w.on_disk()["open_gate"]
     assert len(w.channel.sends) == 2
-    assert new["nonce"] != old["nonce"] and old["nonce"] in new["stale_nonces"]
+    assert new["nonce"] == old["nonce"] == w.channel.sends[1][1] and new["stale_nonces"] == []
     assert new["message_id"] != old["message_id"]
     assert any(m == old["message_id"] and "reminder" in t.lower() for m, t in w.channel.edits)
     assert "reminder" in w.channel.sends[1][0].lower()
     await w.tick()  # not due again
     assert len(w.channel.sends) == 2
     w.load()
-    w.channel.tap("APPROVE", nonce=old["nonce"], message_id=old["message_id"], query_id="old")
-    await w.tick()
-    assert w.diagnose.await_count == 1 and w.on_disk()["open_gate"]["stage"] == "gate1"
-    assert any(q == "old" and "newest" in t.lower() for q, t in w.channel.answers)
-    w.load()
-    w.channel.tap("APPROVE")
+    w.channel.tap("APPROVE", message_id=old["message_id"], query_id="old")
     await w.tick()
     assert w.on_disk()["open_gate"]["stage"] == "gate2"
 
@@ -921,7 +919,6 @@ async def test_relay_a_valid_relayed_approve_acts(world: World):
     "bad",
     [
         {"data": "guardian:APPROVE:0123456789ab"},  # another nonce
-        {"message_id": 1},
         {"chat_id": -100999},
         {"from_id": 7},  # not on the allowed list
         {"update_id": "9001"},  # wrong shape
@@ -1089,7 +1086,7 @@ async def test_relay_a_deny_wins_over_a_later_approve(world: World, route: str):
 
 
 async def test_relay_a_line_for_an_answered_nonce_never_acts(world: World):
-    """Once a decision acted (the nonce rotated), a later line for that nonce,
+    """Once a decision acted (a new question, a new nonce), a later line for that nonce,
     even with a higher update id, never acts: the decision stands."""
     w = world
     await w.tick()
@@ -1131,7 +1128,7 @@ async def test_relay_the_file_is_reopened_each_check_after_a_rename(world: World
     """The container prunes by an atomic rename: the next check reads the new file."""
     w = world
     await w.tick()
-    w.write_relay(w.relayed("APPROVE", update_id=20, message_id=1))  # wrong message
+    w.write_relay(w.relayed("APPROVE", update_id=20, chat_id=-100999))  # another chat
     await w.tick()
     assert w.on_disk()["open_gate"]["stage"] == "gate1"
     fresh = w.relay.with_name("taps.jsonl.new")
@@ -1461,3 +1458,234 @@ async def test_review_note1_a_failed_save_of_gate_1_approve_keeps_gate_1(world: 
         await w.tick()
     assert w.on_disk()["open_gate"]["stage"] == "gate1"
     assert w.diagnose.await_count == 1
+
+
+# ── #6007: a tap counts by the open question's nonce; failed saves restore ──
+
+
+@pytest.mark.parametrize("lost", [0, 1], ids=["first-send", "retry"])
+async def test_6007_a_tap_on_a_delivered_but_unrecorded_question_is_acted_on(
+    tmp_path: Path, lost: int,
+):
+    """Telegram delivered the question, but its message id never came back (a
+    timeout after delivery). The next check sends it again with the SAME nonce;
+    a tap on the first message is a vote on the same question."""
+    w = World(tmp_path)
+    w.channel = FakeGateChannel(fail_sends_at=(0,) if lost else (), lost_ids_at=(lost,))
+    for _ in range(lost + 1):
+        await w.tick()
+    lost_mid = w.channel.sends[lost][2]
+    assert lost_mid is not None and w.on_disk()["open_gate"]["message_id"] is None
+    await w.tick()  # sent again and recorded
+    gate = w.on_disk()["open_gate"]
+    assert gate["message_id"] not in (None, lost_mid)
+    assert w.channel.sends[lost][1] == gate["nonce"]
+    w.load()
+    w.channel.tap("APPROVE", message_id=lost_mid, query_id="lost")
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+    assert not any(q == "lost" and "no longer open" in t for q, t in w.channel.answers)
+
+
+async def test_6007_a_reminder_keeps_the_open_nonce_and_a_tap_on_it_counts(tmp_path: Path):
+    """The reminder carries the open nonce (no rotation), so a tap on it counts
+    even when its message id was never saved."""
+    w = World(tmp_path)
+    w.channel = FakeGateChannel(lost_ids_at=(1,))
+    await w.tick()
+    old = _reminder_due_on_disk(w)
+    await w.tick()  # the reminder is delivered; its id never comes back
+    _text, nonce, reminder_mid = w.channel.sends[1]
+    assert nonce == old["nonce"] and reminder_mid != old["message_id"]
+    w.load()
+    w.channel.tap("DENY", message_id=reminder_mid, query_id="rem")
+    await w.tick()
+    assert w.on_disk()["denied_incident"] is not None
+    assert not any(q == "rem" and "no longer open" in t for q, t in w.channel.answers)
+
+
+async def test_6007_a_tap_with_any_other_nonce_is_still_refused(world: World):
+    w = world
+    await w.tick()
+    w.load()
+    w.channel.tap("APPROVE", nonce="0123456789ab", query_id="other")
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1
+    assert any(q == "other" and "no longer open" in t for q, t in w.channel.answers)
+
+
+async def test_6007_gate_1_and_gate_2_never_share_a_nonce(world: World):
+    """The Gate 1 tap can never authorise Gate 2: each question has its own."""
+    w = world
+    await w.tick()
+    gate1 = w.on_disk()["open_gate"]
+    await _at_gate2_from_open(w)
+    gate2 = w.on_disk()["open_gate"]
+    assert gate2["nonce"] != gate1["nonce"] and gate1["nonce"] in gate2["answered_nonces"]
+    w.load()
+    w.channel.tap("APPROVE", nonce=gate1["nonce"], message_id=gate2["message_id"])
+    await w.tick()
+    w.engine.execute.assert_not_awaited()
+
+
+async def test_6007_a_relayed_tap_on_the_open_nonce_counts_from_any_message(world: World):
+    w = world
+    await w.tick()
+    w.write_relay(w.relayed("APPROVE", message_id=1))  # another message showing the question
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+
+
+async def test_6007_a_failed_save_after_a_gate_2_escalation_keeps_the_question_on_disk(
+    world: World,
+):
+    """The end-of-check save must not write the question away: the unspent tap
+    is read at the next check, which escalates again and closes the message.
+    (A wait on update.lock is the exception: see the next test.)"""
+    from dataclasses import replace
+
+    w = world
+    calls = {"n": 0}
+
+    async def hold(_config, diagnosis):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return diagnosis
+        return replace(diagnosis, recommended_action=RecoveryAction.ESCALATE, escalation="")
+
+    with patch("genesis.guardian.check.live_drop.hold_for_lock", hold):
+        await _at_gate2(w)
+        mid = w.on_disk()["open_gate"]["message_id"]
+        w.load()
+        w.channel.tap("APPROVE")
+        with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+            await w.tick()  # the end-of-check save still runs
+        assert w.on_disk()["open_gate"]["stage"] == "gate2"
+        await w.tick()
+    assert w.on_disk()["open_gate"] is None
+    assert any(m == mid and "Not run" in t for m, t in w.channel.edits)
+
+
+async def test_6007_a_failed_save_after_a_gate_2_wait_never_runs_the_old_tap(world: World):
+    """A wait on update.lock owns the episode once it is marked: its alert
+    promised a fresh diagnosis and question when the lock frees. A failed save
+    after it must not put the question back, or the old Approve tap would run
+    the action without that question."""
+    from dataclasses import replace
+
+    from genesis.guardian import live_drop
+
+    w = world
+    lock = {"held": False}
+
+    async def hold(_config, diagnosis):
+        if not lock["held"]:
+            return diagnosis
+        return replace(
+            diagnosis, recommended_action=RecoveryAction.ESCALATE,
+            escalation=live_drop.WAITING_ON_LOCK,
+        )
+
+    async def execute(diagnosis, **_kw):
+        if diagnosis.escalation in live_drop.WAITS:
+            w.sm.mark_waiting()  # as RecoveryEngine._mark_wait does
+        return ran_ok()
+
+    w.engine.execute.side_effect = execute
+    with patch("genesis.guardian.check.live_drop.hold_for_lock", hold):
+        await _at_gate2(w)
+        w.load()
+        w.channel.tap("APPROVE")
+        lock["held"] = True
+        with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+            await w.tick()  # the end-of-check save still runs
+        disk = w.on_disk()
+        assert disk["open_gate"] is None and disk["waiting_on_update_lock"] is True
+        lock["held"] = False
+        await w.tick()  # the lock is free
+    ran = [c.args[0].recommended_action for c in w.engine.execute.await_args_list]
+    assert RecoveryAction.RESTART_SERVICES not in ran
+
+
+async def test_6007_a_failed_save_after_a_failed_diagnosis_keeps_the_question_on_disk(
+    world: World,
+):
+    w = world
+    await w.tick()
+    disk = w.on_disk()
+    assert disk["down_alert_sent"] is True
+    disk["open_gate"]["stage"] = "diagnosing"
+    w.path.write_text(json.dumps(disk))
+    w.diagnose.side_effect = RuntimeError("diagnosis broke")
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()  # the end-of-check save still runs
+    disk = w.on_disk()
+    assert disk["open_gate"]["stage"] == "diagnosing" and disk["down_alert_sent"] is True
+    w.diagnose.side_effect = None
+    await w.tick()  # the diagnosis runs again; Gate 1 is not asked again
+    assert w.on_disk()["open_gate"]["stage"] == "gate2"
+
+
+async def test_6007_a_failed_save_of_answered_taps_leaves_them_unspent_on_disk(world: World):
+    w = world
+    _allow(w, "7")
+    await w.tick()
+    w.load()
+    tap = w.channel.tap("APPROVE")  # from an unlisted user
+    with patch.object(ConfirmationStateMachine, "persist", return_value=False):
+        await w.tick()  # the end-of-check save still runs
+    assert tap["update_id"] not in w.on_disk().get("handled_updates", [])
+    assert w.channel.answers == []
+    await w.tick()
+    assert any("Not authorised" in t for _q, t in w.channel.answers)
+
+
+@pytest.mark.parametrize("text", [
+    check._gate1_text("health_api", "a cause"),
+    check._gate2_text(_diag(), snapshot=False),
+], ids=["gate1", "gate2"])
+def test_6007_the_gate_prompts_lead_with_the_buttons_and_bound_the_typed_reply(text: str):
+    plain = check._display_text(text)
+    assert "or Deny. If the buttons do not show, reply APPROVE or DENY" in plain
+    assert "(read only while Genesis's bot is down)" in plain
+    assert "(or reply APPROVE or DENY" not in plain
+
+
+async def test_6007_a_tap_on_a_superseded_nonce_is_answered_stale_and_acts_nothing(
+    world: World,
+):
+    """Re-sent through a changed bot or chat, the question gets a new nonce: a
+    tap carrying the old one never acts, whatever message it names."""
+    w = world
+    await w.tick()
+    old = w.on_disk()["open_gate"]
+    w.channel.dest_fingerprint = "another-dest"
+    await w.tick()
+    new = w.on_disk()["open_gate"]
+    w.load()
+    w.channel.tap("APPROVE", nonce=old["nonce"], message_id=new["message_id"], query_id="old")
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1
+    assert any(q == "old" and "newest" in t.lower() for q, t in w.channel.answers)
+
+
+async def test_6007_a_changed_destination_rotates_the_nonce_even_before_an_id_is_saved(
+    tmp_path: Path,
+):
+    """The first send was delivered but its id never came back; the bot or chat
+    then changed. The question goes out again with a new nonce, so a tap on the
+    message sent through the old destination never acts."""
+    w = World(tmp_path)
+    w.channel = FakeGateChannel(lost_ids_at=(0,))
+    await w.tick()
+    old = w.on_disk()["open_gate"]
+    assert old["message_id"] is None
+    w.channel.dest_fingerprint = "another-dest"
+    await w.tick()
+    new = w.on_disk()["open_gate"]
+    assert new["nonce"] != old["nonce"] and old["nonce"] in new["stale_nonces"]
+    assert w.channel.sends[1][1] == new["nonce"]
+    w.load()
+    w.channel.tap("APPROVE", nonce=old["nonce"], message_id=w.channel.sends[0][2], query_id="old")
+    await w.tick()
+    assert w.on_disk()["open_gate"]["stage"] == "gate1" and w.diagnose.await_count == 1

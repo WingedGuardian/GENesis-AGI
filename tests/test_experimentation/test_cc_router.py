@@ -29,7 +29,9 @@ def test_model_normalization_and_validation():
         CCCliRouter("gpt-4")
 
 
-async def test_route_call_success(monkeypatch):
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+async def test_route_call_success(monkeypatch, mode):
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
     captured = {}
 
     async def fake_exec(*args, **kw):
@@ -54,6 +56,11 @@ async def test_route_call_success(monkeypatch):
     assert args[0] == "claude" and "-p" in args
     assert "--model" in args and "haiku" in args
     assert "--system-prompt" in args  # system message → --system-prompt
+    # Its own lockdown list plus the shared headless deny, one value (#5948).
+    denied = args[args.index("--disallowedTools") + 1].split(",")
+    assert {"Bash", "Agent", "Agent(fork)"} <= set(denied)
+    future = {"ScheduleWakeup", "CronCreate", "CronDelete", "RemoteTrigger", "Monitor", "PushNotification"}
+    assert (future <= set(denied)) is (mode == "prevent")
 
 
 async def test_route_call_failure_nonzero_exit(monkeypatch):
