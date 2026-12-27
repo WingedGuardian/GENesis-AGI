@@ -27,9 +27,9 @@
 #            above and does not restart. deploy stops the server first, as above,
 #            then rebuilds, then starts it with the same checks and health wait;
 #            on `live` it always restarts. A refused rebuild prints the engine's
-#            reason, starts a server deploy stopped again on the unchanged tree,
-#            and does nothing else (the excused files it reset stay reset, backed
-#            up). restart runs on `live` as it stands.
+#            reason, puts back the excused files it reset (their backups stay),
+#            starts a server deploy stopped again on the unchanged tree, and does
+#            nothing else. restart runs on `live` as it stands.
 #   status   read-only, takes no lock: the commit the server booted from, HEAD,
 #            the server's MainPID and invocation, and what runs beside the commit
 #            (runtime-edits, runtime-overrides), and the validation bracket's
@@ -368,6 +368,9 @@ _ALERT_DETAIL=""
 _PENDING_NEXT=""
 # Set by the pull on `live` whose rebuilt tree the venv cannot run.
 _PULL_VENV_MISMATCH=""
+# Set by the deploy on `live` whose rebuilt tree the venv cannot run: it still
+# restarts, then ends in its own alert.
+_VENV_MISMATCH=""
 _cleanup() {
     local rc=$?
     # A second signal during cleanup must not cut it short (skipping the marker
@@ -810,6 +813,42 @@ _apply_resets() {
     done
 }
 
+# A rebuild that refused moved nothing: each file _apply_resets reset gets its
+# edit back from its newest backup (late/ when the stop dirtied it again), the
+# index part first, then the file, under genesis-checkout.lock. A file that
+# changed again since its reset (a writer during the engine's run, which held
+# no lock of ours) is left as it is: the backup would overwrite newer content.
+# The lock wait is short: the server may still be stopped. Clears _RESET_NOTE
+# of each file put back; one that is not is named.
+_restore_resets() {
+    local f d note=""
+    [ -n "$_RESET_NOTE" ] || return 0
+    if ! GENESIS_CHECKOUT_LOCK_WAIT_S=30 genesis_checkout_lock "$GENESIS_ROOT"; then
+        echo "  The checkout is busy (genesis-checkout.lock): the reset files are left reset." >&2
+        return 0
+    fi
+    _retire_stale_index_lock
+    for f in $_RESET_NOTE; do
+        d="$EPHEMERAL_BACKUP_ROOT/late/$f"
+        [ -d "$d" ] || d="$EPHEMERAL_BACKUP_ROOT/$f"
+        if ! git -C "$GENESIS_ROOT" diff --quiet HEAD -- "$f" 2>/dev/null \
+            || ! git -C "$GENESIS_ROOT" diff --cached --quiet HEAD -- "$f" 2>/dev/null; then
+            echo "  $f changed again after its reset; left as it is (its earlier edits are under $EPHEMERAL_BACKUP_ROOT)." >&2
+            note="$note $f"
+            continue
+        fi
+        if { [ ! -s "$d/index.patch" ] \
+                || genesis_without_checkout_lock git -C "$GENESIS_ROOT" apply --cached --whitespace=nowarn "$d/index.patch"; } \
+            && if [ -e "$d/current" ]; then cp -p "$d/current" "$GENESIS_ROOT/$f"; else rm -f "$GENESIS_ROOT/$f"; fi; then
+            echo "  Put back the local edits to $f (a copy stays under $EPHEMERAL_BACKUP_ROOT)."
+        else
+            note="$note $f"
+        fi
+    done
+    genesis_checkout_unlock
+    _RESET_NOTE="$note"
+}
+
 # BEGIN stale-index-lock (#3792): a dead git's .git/index.lock would make every
 # index write that follows fail; retire it when no process holds it. Called with
 # genesis-checkout.lock held.
@@ -1022,6 +1061,9 @@ _queue_code_intel_index() {
 # engine writes its move's own row (what the boot repair reads after a crash)
 # and removes it when done, as for a rebuild run by hand. --expect-branch and
 # --expect-head name what this run checked: elsewhere, the engine moves nothing.
+# The branch goes over as `live`, not as _branch: the engine builds refs/heads/<it>,
+# and _branch keeps the --short spelling (heads/live beside a tag named live)
+# that _checkout_unmoved compares; the live predicate already proved the full ref.
 #
 # deploy stops the server first, exactly as on main (_stop_for_deploy: the
 # Guardian pause, the session scan last, the stop), so no request runs against
@@ -1038,8 +1080,20 @@ _queue_code_intel_index() {
 # refusal names update.sh. Sets _PULL_FROM, _CHECKED, _head and _upstream.
 _INSTALL_LOCAL=(.claude/settings.local.json .serena/project.yml src/genesis/identity/USER.md)
 _rebuild_live() {
-    local out rc=0 tip br left f
+    local out rc=0 tip br left f hidden line
     _PULL_FROM="$_CHECKED"
+    # An edit hidden by assume-unchanged or skip-worktree is invisible to the
+    # reset below (git diff shows nothing) and to the engine's own dirty check:
+    # refused by name, as main's pull refuses one in its range, before any stop.
+    hidden="$(_genesis_hidden_dirty_lines "$GENESIS_ROOT")" \
+        || die "cannot inspect files hidden by assume-unchanged or skip-worktree — nothing changed."
+    while IFS= read -r line; do
+        case "${line:3}" in
+            AGENTS.md|config/procedure_triggers.yaml)
+                die "${line:3} has local changes hidden by assume-unchanged or skip-worktree, and a rebuild of live may change it — clear the flag first (git update-index --no-assume-unchanged -- ${line:3}, or --no-skip-worktree), then rerun; nothing changed."
+                ;;
+        esac
+    done <<<"$hidden"
     # The boot repair kit from HEAD before readiness reads it (update.sh's order).
     python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME" {_UPDATE_LOCK_FD}>&- \
         || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
@@ -1056,14 +1110,14 @@ _rebuild_live() {
     _PHASE="resetting"
     _apply_resets rebuild
     [ -z "$_RESET_NOTE" ] \
-        || echo "  The reset files' local edits are NOT put back: restore them from $EPHEMERAL_BACKUP_ROOT by hand if they are still wanted."
+        || echo "  Once live is rebuilt, the reset files' local edits are NOT put back: restore them from $EPHEMERAL_BACKUP_ROOT by hand if they are still wanted (a refused rebuild puts them back)."
     # The engine takes genesis-checkout.lock itself for its move.
     genesis_checkout_unlock
     echo "  On live: rebuilding it from origin/main and the deploy manifest (never a fast-forward)…"
     _PHASE="rebuilding"
     # stdout is kept to name what the rebuild left out; stderr (its refusals) passes through.
     out="$(DEPLOY_CANDIDATES_LOCK_FD="$_UPDATE_LOCK_FD" DEPLOY_CANDIDATES_EPHEMERAL_RE="$EPHEMERAL_DIRTY_RE" \
-        python3 -I -S "$_ENGINE" rebuild --expect-branch "$_branch" --expect-head "$_CHECKED")" || rc=$?
+        python3 -I -S "$_ENGINE" rebuild --expect-branch live --expect-head "$_CHECKED")" || rc=$?
     [ -z "$out" ] || printf '%s\n' "$out"
     tip="$(git -C "$GENESIS_ROOT" rev-parse HEAD 2>/dev/null || echo unreadable)"
     br="$(git -C "$GENESIS_ROOT" symbolic-ref --short -q HEAD || true)"
@@ -1078,6 +1132,7 @@ _rebuild_live() {
                 _excused_edit "$f" \
                     && echo "NOTE: $f is edited locally; if the engine named it above, run scripts/update.sh, which carries it across." >&2
             done
+            _restore_resets
             # A server this run stopped goes back up on the same tree; only if
             # that fails does the exit still alert.
             if [ -n "$_STOPPED" ]; then
@@ -1085,9 +1140,14 @@ _rebuild_live() {
                 systemctl --user start genesis-server {_UPDATE_LOCK_FD}>&- && _STOPPED=""
             fi
             [ -n "$_STOPPED" ] || _PHASE="checks"
-            die "the rebuild of live refused (exit $rc; the engine's reason is above) — nothing else was done.${_RESET_NOTE:+ Local edits saved under $EPHEMERAL_BACKUP_ROOT for the reset files:$_RESET_NOTE.}"
+            die "the rebuild of live refused (exit $rc; the engine's reason is above) — nothing else was done.${_reset[0]:+ The local edits to the files reset for it were put back where they could be.}${_RESET_NOTE:+ NOT put back (copies under $EPHEMERAL_BACKUP_ROOT):$_RESET_NOTE.}"
         fi
-        _ALERT_DETAIL="The rebuild of live (scripts/deploy_candidates.py rebuild) exited $rc after it began moving the checkout (now ${br:-a detached HEAD} at $tip); scripts/deploy_candidates repair-move puts a half-written tree back."
+        # The engine's move row names its own pid, already gone. The server's
+        # boot repair heals or refuses that row under update.lock; still held by
+        # this shell, it would wait out its boot budget and refuse, failing the
+        # exit trap's start. So the lock goes first.
+        exec {_UPDATE_LOCK_FD}>&-
+        _ALERT_DETAIL="The rebuild of live (scripts/deploy_candidates.py rebuild) exited $rc after it began moving the checkout (now ${br:-a detached HEAD} at $tip); update.lock was released before any server start so its boot repair can heal or refuse the move, and scripts/deploy_candidates repair-move puts a half-written tree back."
         die "the rebuild of live failed after it began moving the checkout (exit $rc; now ${br:-a detached HEAD} at $tip). scripts/deploy_candidates repair-move puts a half-written tree back."
     fi
     [ "$br" = "$_branch" ] \
@@ -1105,7 +1165,7 @@ _rebuild_live() {
     _upstream="$tip"
     # The engine's own plan lines, restated: each candidate this tip does not hold.
     left="$(printf '%s\n' "$out" | sed -n \
-        -e 's/^  retiring: \(.*\)$/    retired: \1 (its PR is in origin\/main)/p' \
+        -e 's/^  retiring: \(.*\)$/    retiring: \1 (its PR is in origin\/main)/p' \
         -e 's/^  EXCLUDED: /    excluded: /p')"
     if [ -n "$left" ]; then
         echo "  Left out of live by this rebuild:"
@@ -1120,7 +1180,7 @@ _rebuild_live() {
         _activation_notes
     fi
     # The venv must match the rebuilt pyproject.toml, which only the rebuild
-    # could name. A restart would refuse it, so the next step is a reinstall
+    # could name. The restart mode would refuse it, so the next step is a reinstall
     # (update.sh --post-merge), or, when the rebuilt requires-python excludes this
     # venv's Python (exit 3), a venv no reinstall gives: said in its own alert,
     # since the generic one would name a restart.
@@ -1141,17 +1201,12 @@ _rebuild_live() {
                 "$why genesis-server still runs what it booted from; a restart refuses until then."
             return 0
         fi
-        # The server is stopped. As every deploy that ends after its stop, it is
-        # started again on the tree as it stands (never left down), here without
-        # the health window, and the alert says which.
-        local started="genesis-server, stopped for this deploy, was started again on the rebuilt tree without a health check; it may fail on the mismatched venv."
-        if ! systemctl --user start genesis-server {_UPDATE_LOCK_FD}>&-; then
-            started="genesis-server was stopped for this deploy and could NOT be started again: it is DOWN."
-        fi
-        _STOPPED=""
-        _ALERTED=1
-        queue_alert critical deploy-code-only "code-only deploy: live rebuilt, venv does not match ($tip)" "$why $started"
-        die "$why $started"
+        # The server is stopped: it goes through the normal restart and health
+        # window (never left down), and the run ends in this alert of its own.
+        _VENV_MISMATCH="$why"
+        _ALERT_DETAIL="$why"
+        echo "  WARNING: $why The stopped server is restarted on the rebuilt tree and health-checked anyway." >&2
+        return 0
     fi
     [ "$MODE" = pull ] || echo "  (The engine's next step above is this run's own: this deploy restarts genesis-server now.)"
 }
@@ -1421,10 +1476,17 @@ if [ "$_healthy" = true ]; then
         _ALERTED=1
         queue_alert critical deploy-code-only \
             "code-only deploy at $SHA: a shared MCP service did not come back" \
-            "genesis-server is healthy at $SHA, but restarting the shared MCP services failed: $(printf '%s' "$_mcp_out" | paste -sd ' ' -) Sessions attached to them have no tools from those servers, or old code, until it is fixed.${_UNVERIFIED:+ The server was also restarted on a tree this run did not check ($_CHECKED was checked): $_UNVERIFIED. Converge: find what changed the checkout, then scripts/deploy_code_only.sh restart.}"
+            "genesis-server is healthy at $SHA, but restarting the shared MCP services failed: $(printf '%s' "$_mcp_out" | paste -sd ' ' -) Sessions attached to them have no tools from those servers, or old code, until it is fixed.${_VENV_MISMATCH:+ $_VENV_MISMATCH}${_UNVERIFIED:+ The server was also restarted on a tree this run did not check ($_CHECKED was checked): $_UNVERIFIED. Converge: find what changed the checkout, then scripts/deploy_code_only.sh restart.}"
         die "a shared MCP service did not come back after the restart — alert queued."
     fi
     [ -z "$_mcp_out" ] || printf '%s\n' "$_mcp_out"
+    if [ -n "$_VENV_MISMATCH" ]; then
+        _ALERTED=1
+        queue_alert critical deploy-code-only \
+            "code-only deploy: live rebuilt, venv does not match ($SHA)" \
+            "$_VENV_MISMATCH genesis-server, stopped for this deploy, was restarted on the rebuilt tree and answered its health check, but its venv does not match that tree's pyproject.toml, so code that needs the new dependencies will fail.${_UNVERIFIED:+ It was also not the tree this run checked: $_UNVERIFIED.}"
+        die "$_VENV_MISMATCH — restarted and healthy, alert queued."
+    fi
     if [ -n "$_UNVERIFIED" ]; then
         _ALERTED=1
         queue_alert critical deploy-code-only \
@@ -1444,5 +1506,5 @@ fi
 _why="$_why$(_progress_note)"
 queue_alert critical deploy-code-only \
     "code-only deploy unhealthy at $SHA" \
-    "After a code-only deploy to $SHA, $_why.$_UNVERIFIED The tree was NOT reverted (by design). Check: journalctl --user -u genesis-server -n 50"
+    "After a code-only deploy to $SHA, $_why.$_UNVERIFIED${_VENV_MISMATCH:+ $_VENV_MISMATCH} The tree was NOT reverted (by design). Check: journalctl --user -u genesis-server -n 50"
 die "after the restart, $_why — tree left at $SHA, alert queued."

@@ -160,6 +160,9 @@ def git(*args):
 
 
 if mode == "refuse":
+    if os.environ.get("STUB_TOUCH"):
+        with open(os.path.join(root, "AGENTS.md"), "w") as fh:
+            fh.write(os.environ["STUB_TOUCH"])
     print("ERROR: this install is not ready to run candidates on `live`; nothing changed:\n"
           "  - stub readiness refusal", file=sys.stderr)
     sys.exit(1)
@@ -277,6 +280,8 @@ def test_pull_on_live_names_retired_and_excluded_candidates(station):
     assert r.returncode == 0, (r.stdout, r.stderr)
     summary = _left_out_summary(r.stdout)
     assert "feat/merged" in summary and "feat/gone — PR #8 is CLOSED" in summary
+    # The engine saves the manifest after its move: "retiring", never "retired".
+    assert "retiring: feat/merged" in summary and "retired:" not in summary
     assert "feat/kept" not in summary
 
 
@@ -434,21 +439,21 @@ def test_a_refusal_names_update_sh_for_an_edited_install_local_file(station):
     assert (root / ".serena" / "project.yml").read_text() == "local: 1\n"
 
 
-def test_deploy_on_live_with_an_unmet_venv_starts_the_server_again_and_alerts(station):
+def test_deploy_on_live_with_an_unmet_venv_restarts_through_the_health_check_and_alerts(station):
     """Only the rebuild can name its pyproject.toml, and the server is already
-    stopped: it is started again on the rebuilt tree (deploy never leaves it
-    down), and ONE specific alert names update.sh --post-merge."""
+    stopped: it goes through the normal restart and health window (deploy never
+    leaves it down), and ONE alert of its own names update.sh --post-merge."""
     _on_live(station)
     r = _run(station, "deploy", env=_stub(station, "unmet"))
-    assert r.returncode == 1
-    lines = _systemctl(station)
-    stop = next(i for i, c in enumerate(lines) if " stop genesis-server" in c)
-    assert any(" start genesis-server" in c for c in lines[stop:])
-    assert not _restarted(station)
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert _restarted(station), "the venv mismatch skipped the health-checked restart"
+    assert "Healthy — deployed" in r.stdout, "the health window did not run"
+    assert not any(" start genesis-server" in c for c in _systemctl(station))
     sent = _alerts(station)
     assert len(sent) == 1, [p.read_text() for p in sent]
     body = sent[0].read_text()
     assert "does not match its pyproject.toml" in body and "update.sh --post-merge" in body
+    assert "not the commit this run checked" not in body
     assert "Converge by hand" not in body
 
 
@@ -537,16 +542,88 @@ def test_a_failed_reset_on_a_live_pull_alerts(station):
     assert _alerts(station), "a reset that failed partway pages, as on main"
 
 
-def test_a_refused_rebuild_leaves_the_reset_file_reset_and_names_its_backup(station):
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_refused_rebuild_puts_the_reset_file_back(station, staged):
+    """A refused rebuild moved nothing, so the excused edit it reset goes back,
+    in the tree and, when it was staged, in the index; its backup stays."""
     head = _on_live(station)
     root = station["root"]
     (root / "AGENTS.md").write_text("install-local stats\n")
+    if staged:
+        _git(root, "add", "AGENTS.md")
     r = _run(station, "pull", env=_stub(station, "refuse"))
     _assert_untouched(station, head, r)
-    assert (root / "AGENTS.md").read_text() == "stats\n", "the reset is not undone"
+    assert (root / "AGENTS.md").read_text() == "install-local stats\n", "the reset was not undone"
+    cached = _git(root, "diff", "--cached", "--name-only")
+    assert ("AGENTS.md" in cached) == staged
     backup = _backup_root(station)
     assert (backup / "AGENTS.md" / "current").read_text() == "install-local stats\n"
-    assert f"Local edits saved under {backup} for the reset files: AGENTS.md." in r.stderr
+    assert "put back" in r.stderr and "NOT put back" not in r.stderr
+
+
+def test_a_file_rewritten_during_a_refused_rebuild_is_not_overwritten(station):
+    """A writer that changed the reset file while the engine ran (no lock of
+    this run held it) keeps its content: the older backup is not put over it."""
+    head = _on_live(station)
+    root = station["root"]
+    (root / "AGENTS.md").write_text("install-local stats\n")
+    r = _run(station, "pull", env=_stub(station, "refuse", STUB_TOUCH="indexer wrote this\n"))
+    _assert_untouched(station, head, r)
+    assert (root / "AGENTS.md").read_text() == "indexer wrote this\n"
+    assert "changed again after its reset" in r.stderr
+    assert "NOT put back" in r.stderr
+
+
+def test_a_refused_deploy_rebuild_puts_back_the_edit_made_during_the_stop(station):
+    head = _on_live(station)
+    root = station["root"]
+    (root / "AGENTS.md").write_text("install-local stats\n")
+    env = _stub(station, "refuse", ON_STOP=f'printf "written during stop\\n" > "{root}/AGENTS.md"')
+    r = _run(station, "deploy", env=env)
+    _assert_untouched(station, head, r)
+    assert (root / "AGENTS.md").read_text() == "written during stop\n"
+
+
+def test_the_engine_gets_the_branch_name_when_a_tag_shares_it(station):
+    """`symbolic-ref --short` prints heads/live when a tag is also named live; the
+    engine builds refs/heads/<name> from what it is given (Codex P2 on #6016)."""
+    root = station["root"]
+    _on_live(station)
+    _git(root, "tag", "live")
+    r = _run(station, "pull", env=_stub(station))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    argv = _engine_calls(station)[0]["argv"]
+    assert argv[argv.index("--expect-branch") + 1] == "live"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+@pytest.mark.parametrize("mode", ["deploy", "pull"])
+def test_a_hidden_edit_to_an_excused_file_refuses_before_anything(station, mode, flag):
+    """An edit git status cannot see is neither backed up nor reset: refused by
+    name with main's remedy, before the stop (CodeRabbit on #6016)."""
+    head = _on_live(station)
+    root = station["root"]
+    (root / "AGENTS.md").write_text("hidden stats\n")
+    _git(root, "update-index", flag, "AGENTS.md")
+    r = _run(station, mode, env=_stub(station))
+    _assert_untouched(station, head, r)
+    assert "hidden by assume-unchanged or skip-worktree" in r.stderr
+    assert _engine_calls(station) == []
+    assert not any(" stop genesis-server" in c for c in _systemctl(station))
+    assert (root / "AGENTS.md").read_text() == "hidden stats\n"
+
+
+def test_a_partial_move_frees_update_lock_before_the_exit_trap_starts_the_server(station):
+    """The boot repair takes update.lock to heal the engine's move row; held by
+    this shell, it waits out its boot budget and refuses, and the start fails."""
+    _on_live(station)
+    lock = station["home"] / ".genesis" / "locks" / "update.lock"
+    seen = station["tmp"] / "lock_at_start"
+    probe = f'if flock -n "{lock}" true; then echo free; else echo held; fi > "{seen}"'
+    r = _run(station, "deploy", env=_stub(station, "hand-row", ON_START=probe))
+    assert r.returncode == 1
+    assert seen.read_text().strip() == "free"
+    assert "repair-move" in r.stderr
 
 
 def test_an_inherited_pending_next_step_changes_nothing(station):
