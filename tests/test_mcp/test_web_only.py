@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 from genesis.mcp import web_only
@@ -35,6 +36,7 @@ async def test_fetch_goes_through_the_shared_path(monkeypatch):
         return {"url": urls[0], "content": "page"}
 
     monkeypatch.setattr(web_tools, "fetch_pages", fetch_pages)
+    monkeypatch.setenv("API_KEY_TINYFISH", "set")
     assert (await web_only.web_fetch(url="https://example.com", max_chars=9))["content"] == "page"
     await web_only.web_fetch(urls=["https://a.example", " ", "https://b.example"])
     assert calls == [
@@ -42,6 +44,29 @@ async def test_fetch_goes_through_the_shared_path(monkeypatch):
         (["https://a.example", "https://b.example"], 50000),
     ]
     assert "error" in await web_only.web_fetch() and len(calls) == 2
+
+
+async def test_several_urls_without_the_batch_key_go_one_at_a_time(monkeypatch):
+    """The batch path needs the TinyFish key; without it each URL takes the
+    single-page chain, which has keyless backends."""
+    from genesis.mcp.health import web_tools
+
+    calls = []
+
+    async def fetch_pages(urls, max_chars):
+        calls.append(urls)
+        if urls[0].endswith("bad"):
+            return {"url": urls[0], "error": "blocked"}
+        return {"url": urls[0], "content": "page"}
+
+    monkeypatch.setattr(web_tools, "fetch_pages", fetch_pages)
+    monkeypatch.delenv("API_KEY_TINYFISH", raising=False)
+    out = await web_only.web_fetch(urls=["https://a.example", "https://b.example/bad"])
+    assert calls == [["https://a.example"], ["https://b.example/bad"]]
+    assert out == {
+        "results": [{"url": "https://a.example", "content": "page"}],
+        "errors": [{"url": "https://b.example/bad", "error": "blocked"}],
+    }
 
 
 async def test_search_uses_the_automatic_chain_only(monkeypatch):
@@ -87,3 +112,27 @@ def test_only_the_four_names_are_loaded_from_the_secrets_file(tmp_path, monkeypa
         monkeypatch.delenv(name)
     assert loaded == {"API_KEY_TINYFISH", "API_KEY_BRAVE", "SEARXNG_URL", "BRAVE_API_URL"}
     assert loaded == web_only.SECRET_KEYS
+
+
+async def test_a_page_that_raises_loses_only_itself_and_fetches_are_capped(monkeypatch):
+    from genesis.mcp.health import web_tools
+
+    running = peak = 0
+
+    async def fetch_pages(urls, max_chars):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        if urls[0].endswith("boom"):
+            raise RuntimeError("backend crashed")
+        return {"url": urls[0], "content": "page"}
+
+    monkeypatch.setattr(web_tools, "fetch_pages", fetch_pages)
+    monkeypatch.delenv("API_KEY_TINYFISH", raising=False)
+    urls = [f"https://{n}.example" for n in "abcdef"] + ["https://g.example/boom"]
+    out = await web_only.web_fetch(urls=urls)
+    assert [r["url"] for r in out["results"]] == urls[:6]
+    assert out["errors"] == [{"url": urls[6], "error": "fetch failed (RuntimeError)"}]
+    assert peak == web_only.KEYLESS_FETCHES

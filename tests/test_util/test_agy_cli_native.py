@@ -6,7 +6,13 @@ It must pass on a version before that version becomes the qualified one
 signed-in account, so it never runs by default::
 
     GENESIS_AGY_NATIVE_TESTS=1 GENESIS_AGY_NATIVE_MODEL=<model id> \\
+        GENESIS_AGY_NATIVE_VERSION=<the version being qualified> \\
         pytest tests/test_util/test_agy_cli_native.py -v
+
+The cancel test goes through the launcher's version gate, so it skips without
+``GENESIS_AGY_NATIVE_VERSION``. On an install whose test runs are sandboxed
+away from the network and the real home, the file has to run outside that
+sandbox, with the owner's say-so.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import genesis
 from genesis.util import agy_cli
 
 MODEL = os.environ.get("GENESIS_AGY_NATIVE_MODEL", "")
+VERSION = os.environ.get("GENESIS_AGY_NATIVE_VERSION", "")
 pytestmark = pytest.mark.skipif(
     os.environ.get("GENESIS_AGY_NATIVE_TESTS") != "1" or not MODEL,
     reason="explicit installed-client qualification only (needs a model id)",
@@ -208,6 +215,8 @@ def _in_workspace(root: Path) -> list[int]:
 def test_cancelling_a_real_run_leaves_none_of_its_processes(tmp_path, interpreter, monkeypatch):
     """Cancel while the run's processes are up; none may survive (the recorded
     tree, then the group). Also records how many outlived the group kill."""
+    if not VERSION:
+        pytest.skip("needs GENESIS_AGY_NATIVE_VERSION: the run goes through the version gate")
     import asyncio
 
     outlived = []
@@ -248,9 +257,6 @@ def test_cancelling_a_real_run_leaves_none_of_its_processes(tmp_path, interprete
     assert started, "no process of the run was seen"
     alive = [(p, s) for p, s in started if (i := agy_cli._stat(p)) and i[1] == s]
     assert alive == []
-
-
-VERSION = os.environ.get("GENESIS_AGY_NATIVE_VERSION", "")
 
 
 def test_a_word_given_in_one_run_is_not_recalled_in_the_next(tmp_path, interpreter):

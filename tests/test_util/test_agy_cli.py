@@ -40,6 +40,8 @@ if "--version" in sys.argv:
 if sys.argv[1:3] == ["conversations", "clean"]:
     with open(os.path.join(here, "cleaned"), "a") as fh:
         fh.write(" ".join(sys.argv[3:]) + "\\n")
+    if os.path.exists(os.path.join(here, "clean-hang")):
+        time.sleep(600)
     sys.exit(0)
 if sys.argv[1:] == ["usage"]:
     code, _, message = open(os.path.join(here, "usage")).read().partition("|")
@@ -48,7 +50,25 @@ if sys.argv[1:] == ["usage"]:
 with open(os.path.join(here, "seen.json"), "w") as fh:
     json.dump({{"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(),
                "files": sorted(os.listdir(os.path.join(os.getcwd(), ".agents")))}}, fh)
-mode = open(os.path.join(here, "mode")).read().split("|")
+mode = open(os.path.join(here, "mode")).read().split("|", 1)
+if mode[0] == "detach":
+    # Start a child in its own session, then exit normally before it does.
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True,
+        stdout=subprocess.DEVNULL,  # like the real CLI's children: not the run's pipe
+    )
+    with open(os.path.join(here, "pids"), "w") as fh:
+        fh.write(f"{{child.pid}} {{child.pid}}")
+    time.sleep(0.5)  # alive for several samples, as a real run is
+    sys.stdout.write(mode[1])
+    sys.exit(0)
+if mode[0] == "named-hang":
+    # Name the conversation in the first record, then never finish.
+    sys.stdout.write(json.dumps({{"event": "init", "conversation_id": mode[1], "init": {{}}}}) + "\\n")
+    sys.stdout.flush()
+    with open(os.path.join(here, "pids"), "w") as fh:
+        fh.write(f"{{os.getpid()}} {{os.getpid()}}")
+    time.sleep(600)
 if mode[0] in ("hang", "escape"):
     # Like the real CLI, start the workspace's MCP server command line (here a
     # sleeper carrying the same arguments). "escape" puts it in its own session,
@@ -599,4 +619,114 @@ async def test_a_failed_run_is_forgotten_too(fake, interpreter, tmp_path):
     lines[-1]["result"].pop("structured_output")
     fake.replay("\n".join(json.dumps(line) for line in lines))
     assert (await _run(interpreter)).outcome == agy_cli.EMPTY_RESPONSE
+    assert (fake.dir / "cleaned").read_text() == f"--yes {CID}\n"
+
+
+# --- review round 1: the run is read as it arrives, and cleaned up on every way out
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+async def test_a_unicode_line_separator_inside_a_record_is_part_of_it(fake, interpreter, separator):
+    lines = [json.loads(line) for line in _stream("success").splitlines()]
+    lines[-1]["result"]["structured_output"]["title"] = f"Example{separator}Domain"
+    fake.replay("\n".join(json.dumps(line, ensure_ascii=False) for line in lines))
+    result = await _run(interpreter)
+    assert result.outcome == agy_cli.SUCCESS
+    assert result.output["title"] == f"Example{separator}Domain"
+
+
+async def test_a_child_left_by_a_normal_exit_is_killed(fake, interpreter, monkeypatch):
+    """The CLI can exit before a child that started its own session; the tree
+    sampled while it ran still names that child."""
+    monkeypatch.setattr(agy_cli, "TREE_SAMPLE_S", 0.05)
+    (fake.dir / "mode").write_text("detach|" + _stream("success"))
+    result = await _run(interpreter)
+    assert result.outcome == agy_cli.SUCCESS
+    pids = await _pids(fake)
+    assert await _gone(pids), "a detached child outlived a normal exit"
+
+
+@pytest.mark.parametrize("ending", ["cancel", "bound"])
+async def test_a_run_that_named_its_conversation_is_forgotten_however_it_ends(
+    fake, interpreter, tmp_path, monkeypatch, ending
+):
+    brain = tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain"
+    (brain / CID).mkdir(parents=True)
+    (fake.dir / "mode").write_text(f"named-hang|{CID}")
+    if ending == "bound":
+        monkeypatch.setattr(agy_cli, "STEP_BOUND_S", 2)
+        assert (await _run(interpreter)).outcome == agy_cli.HARD_KILL
+    else:
+        run = asyncio.create_task(_run(interpreter))
+        await _pids(fake)
+        await asyncio.sleep(0.3)  # the first record has been read
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert (fake.dir / "cleaned").read_text() == f"--yes {CID}\n"
+    assert not (brain / CID).exists()
+
+
+async def test_an_oversized_stream_stops_the_run(fake, interpreter, monkeypatch):
+    monkeypatch.setattr(agy_cli, "MAX_STREAM_BYTES", 1000)
+    fake.replay(_stream("success") + "\n" + "x" * 5000)
+    result = await _run(interpreter)
+    assert (result.outcome, result.detail) == (agy_cli.FAILED, "output too large")
+
+
+async def test_cleanup_after_the_bound_has_a_bound_of_its_own(
+    fake, interpreter, tmp_path, monkeypatch, caplog
+):
+    """AM-21: removing the run's saved copy may run past the step's deadline,
+    but only for ``CLEANUP_BOUND_S``, even when the CLI's clean hangs."""
+    (tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / CID).mkdir(parents=True)
+    (fake.dir / "mode").write_text(f"named-hang|{CID}")
+    (fake.dir / "clean-hang").write_text("")
+    monkeypatch.setattr(agy_cli, "STEP_BOUND_S", 2)
+    monkeypatch.setattr(agy_cli, "CLEANUP_BOUND_S", 1)
+    started = asyncio.get_running_loop().time()
+    assert (await _run(interpreter)).outcome == agy_cli.HARD_KILL
+    # The clean's own helper bound is 15 s; the cleanup bound stops it first.
+    assert asyncio.get_running_loop().time() - started < 8
+    assert "not fully cleaned up" in caplog.text
+
+
+async def test_each_byte_is_read_for_the_conversation_id_at_most_once(
+    fake, interpreter, monkeypatch
+):
+    """The id is looked for in new complete lines only, and only in the first
+    ``ID_SCAN_BYTES`` of the stream."""
+    parsed = []
+    real = agy_cli._conversation_in
+
+    def counting(data):
+        parsed.append(len(data))
+        return real(data)
+
+    monkeypatch.setattr(agy_cli, "_conversation_in", counting)
+    monkeypatch.setattr(agy_cli, "ID_SCAN_BYTES", 150_000)
+    filler = json.dumps({"event": "step_update", "step_update": {"text_delta": "x" * 1000}})
+    stream = "\n".join([filler] * 400) + "\n"
+    fake.replay(stream)
+    await _run(interpreter)
+    assert sum(parsed) <= len(stream)
+    assert sum(parsed) < 150_000 + 65536 + 2000
+
+
+async def test_an_id_in_a_last_line_with_no_newline_is_still_forgotten(fake, interpreter, tmp_path):
+    """The id scan reads complete lines as they arrive; what is left when the
+    stream ends is read too."""
+    (tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / CID).mkdir(parents=True)
+    fake.replay(json.dumps({"event": "init", "conversation_id": CID, "init": {}}))
+    await _run(interpreter)
+    assert (fake.dir / "cleaned").read_text() == f"--yes {CID}\n"
+
+
+async def test_a_deeply_nested_line_is_passed_over_not_raised(fake, interpreter, tmp_path):
+    """json.loads raises RecursionError, not ValueError, on deep nesting; the
+    line is skipped like any other unreadable one and the id after it is used."""
+    (tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / CID).mkdir(parents=True)
+    init = json.dumps({"event": "init", "conversation_id": CID, "init": {}})
+    fake.replay("[" * 100_000 + "\n" + init + "\n")
+    assert (await _run(interpreter)).outcome == agy_cli.FAILED
     assert (fake.dir / "cleaned").read_text() == f"--yes {CID}\n"

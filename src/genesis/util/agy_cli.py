@@ -43,8 +43,27 @@ KILL_GRACE_S = 30
 #: fails with E2BIG), and the prompt is one argument. Refuse well before it.
 MAX_PROMPT_BYTES = 120_000
 #: Bound on each short helper run (``--version``, the hook self-test, the
-#: account check), which do no model work; the slowest measured took 2.7 s.
+#: account check, removing the run's saved copy), which do no model work; the
+#: slowest measured took 2.7 s.
 HELPER_TIMEOUT_S = 15
+#: The run's output is kept up to this size. A real run's stream is tens of
+#: kilobytes (tool outputs are clipped at the fetch tool's own limit); beyond
+#: this the run is stopped rather than held in the server's memory.
+MAX_STREAM_BYTES = 16 * 1024 * 1024
+#: How often the run's process tree is sampled while it runs, so a child that
+#: outlives the CLI (one that started its own session) is still known.
+TREE_SAMPLE_S = 1.0
+#: The conversation id is looked for in this much of the stream and no more. It
+#: is in the first record (measured on 1.6.2); a stream that has not named it by
+#: then is not read for it again, so each byte is parsed for it at most once.
+ID_SCAN_BYTES = 1024 * 1024
+#: The cleanup after the run: reaping the killed CLI and removing its saved copy
+#: of the run. After the step bound or a cancellation it runs past the deadline,
+#: so it has a bound of its own (spec AM-21). Removing the copy measured 1 to 3 s.
+CLEANUP_BOUND_S = 10
+#: Of that, the reap. A process still there this long after SIGKILL is stuck in
+#: the kernel, and waiting longer would not change that.
+REAP_BOUND_S = 3
 #: The whole step, helpers included, ends within the run's own bound plus the
 #: kill grace (spec D6), so it never holds the item longer than a run could.
 STEP_BOUND_S = PRINT_TIMEOUT_S + KILL_GRACE_S
@@ -229,7 +248,7 @@ async def _helper(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int 
         return None, "", ""
     finally:
         kill_process_group(proc)
-        await reap_bounded(proc)
+        await reap_bounded(proc, REAP_BOUND_S)
 
 
 async def agy_version(path: str, env: dict[str, str], cwd: Path) -> str | None:
@@ -324,10 +343,7 @@ async def _step(path, prompt, model, version, schema, interpreter, root: Path) -
         return AgyResult(SELF_TEST_FAILED)
     if problem := await account_problem(path, env, root):
         return AgyResult(problem)
-    result = await _run(argv(path, prompt, model, schema_file, lock_file), env, root)
-    if result.conversation_id:
-        await forget(path, env, root, result.conversation_id)
-    return result
+    return await _run(argv(path, prompt, model, schema_file, lock_file), env, root, path)
 
 
 async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str) -> None:
@@ -343,11 +359,11 @@ async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str
             return
     except ValueError:
         return
-    await _helper([path, "conversations", "clean", "--yes", conversation_id], env, cwd)
     brain = Path(env.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli" / "brain"
     folder = brain / conversation_id
     if folder.is_dir() and not folder.is_symlink() and folder.parent.resolve() == brain.resolve():
         shutil.rmtree(folder, ignore_errors=True)
+    await _helper([path, "conversations", "clean", "--yes", conversation_id], env, cwd)
 
 
 def _stat(pid: int) -> tuple[int, str] | None:
@@ -397,7 +413,7 @@ def kill_survivors(tree: list[tuple[int, str]]) -> int:
     return killed
 
 
-async def _run(args: list[str], env: dict[str, str], cwd: Path) -> AgyResult:
+async def _run(args: list[str], env: dict[str, str], cwd: Path, path: str) -> AgyResult:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -405,29 +421,103 @@ async def _run(args: list[str], env: dict[str, str], cwd: Path) -> AgyResult:
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            # Read and dropped: it can name the account, and nothing here needs it.
-            stderr=asyncio.subprocess.PIPE,
+            # Dropped: it can name the account, and nothing here needs it.
+            stderr=asyncio.subprocess.DEVNULL,
             # Its own group, so the MCP server and hook children die with it.
             start_new_session=True,
         )
     except OSError as exc:
         logger.warning("Antigravity CLI could not be started (%s)", type(exc).__name__)
         return AgyResult(FAILED)
+    seen = {"conversation": ""}
+    tree: dict[int, str] = {}
+    sampler = asyncio.create_task(_sample_tree(proc, tree))
+    out = bytearray()
+    scanned = 0
     try:
-        # Bounded by the step's deadline in ``run``.
-        out, _ = await proc.communicate()
+        # Bounded by the step's deadline in ``run``. Read as it arrives, so the
+        # conversation id is known however the run ends. Only the complete
+        # lines that arrived since the last chunk are looked at for it.
+        while chunk := await proc.stdout.read(65536):
+            out += chunk
+            if (
+                not seen["conversation"]
+                and scanned < ID_SCAN_BYTES
+                and (newline := chunk.rfind(b"\n")) >= 0
+            ):
+                end = len(out) - len(chunk) + newline + 1
+                seen["conversation"] = _conversation_in(bytes(out[scanned:end]))
+                scanned = end
+            if len(out) > MAX_STREAM_BYTES:
+                return AgyResult(
+                    FAILED, detail="output too large", conversation_id=seen["conversation"]
+                )
+        await proc.wait()
     finally:
-        # Also on cancellation: no CLI or MCP child may outlive the pass (D27).
-        # The tree first, while the CLI is alive to anchor it; then the group.
-        # Only while the CLI is alive: once reaped, its pid may be anyone's.
-        try:
-            tree = descendants(proc.pid) if proc.returncode is None else []
-        except OSError:
-            tree = []  # no /proc to read: the group kill still runs
+        # On every way out, cancellation included: no CLI or MCP child may
+        # outlive the pass (D27), and the CLI's saved copy of the run goes
+        # (AM-18). The tree was sampled while the CLI was alive, because a
+        # child in its own session is outside the group and, once the CLI is
+        # gone, no longer findable through it.
+        sampler.cancel()
+        if proc.returncode is None:
+            _add_tree(proc.pid, tree)
         kill_process_group(proc)
-        kill_survivors(tree)
-        await reap_bounded(proc)
+        kill_survivors(list(tree.items()))
+        # After the kills: nothing read here may stop them.
+        if not seen["conversation"] and scanned < ID_SCAN_BYTES:
+            seen["conversation"] = _conversation_in(bytes(out[scanned:ID_SCAN_BYTES]))
+        await asyncio.wait({sampler})
+        if not sampler.cancelled() and sampler.exception():
+            logger.warning(
+                "Antigravity CLI process sampler failed (%s)", type(sampler.exception()).__name__
+            )
+        try:
+            async with asyncio.timeout(CLEANUP_BOUND_S):
+                await reap_bounded(proc, REAP_BOUND_S)
+                if seen["conversation"]:
+                    await forget(path, env, cwd, seen["conversation"])
+        except Exception as exc:
+            logger.warning(
+                "Antigravity CLI run not fully cleaned up (%s); its saved copy may remain",
+                type(exc).__name__,
+            )
     return read_stream(out.decode("utf-8", "replace"), proc.returncode)
+
+
+def _conversation_in(data: bytes) -> str:
+    """The conversation id from the first record in ``data`` that names one.
+    A cut line is not JSON, so it is passed over."""
+    for line in data.split(b"\n"):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        body = event.get(event.get("event")) if isinstance(event.get("event"), str) else None
+        for holder in (event, body if isinstance(body, dict) else {}):
+            found = holder.get("conversation_id")
+            if isinstance(found, str) and found:
+                return found
+    return ""
+
+
+def _add_tree(pid: int, tree: dict[int, str]) -> None:
+    # No /proc to read: the group kill still runs.
+    with contextlib.suppress(OSError):
+        tree.update(descendants(pid))
+
+
+async def _sample_tree(proc, tree: dict[int, str]) -> None:
+    """Record the CLI's descendants every ``TREE_SAMPLE_S`` while it runs. A
+    child that leaves the group and is started after the last sample before
+    the CLI exits is never seen, so it can outlive the run. The walk of /proc
+    runs in a thread: it took 43 ms on a busy box, too long for the loop."""
+    while proc.returncode is None:
+        with contextlib.suppress(OSError):
+            tree.update(await asyncio.to_thread(descendants, proc.pid))
+        await asyncio.sleep(TREE_SAMPLE_S)
 
 
 def read_stream(text: str, code: int | None) -> AgyResult:
@@ -435,10 +525,12 @@ def read_stream(text: str, code: int | None) -> AgyResult:
     result: dict = {}
     steps: dict[object, dict] = {}
     conversation = ""
-    for line in text.splitlines():
+    # Records end at a newline only: a line or paragraph separator inside a
+    # JSON string is part of its record.
+    for line in text.split("\n"):
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
