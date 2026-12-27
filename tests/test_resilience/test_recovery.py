@@ -35,6 +35,7 @@ def orchestrator(mocks):
     mocks["deferred_queue"].count_pending = AsyncMock(return_value=0)
     mocks["embedding_worker"].drain_pending = AsyncMock(return_value=0)
     mocks["dead_letter"].replay_pending = AsyncMock(return_value=0)
+    mocks["dead_letter"].expire_old = AsyncMock(return_value=0)
     return RecoveryOrchestrator(
         db=mocks["db"],
         state_machine=mocks["state_machine"],
@@ -178,3 +179,80 @@ class TestRunRecovery:
         report = await orchestrator.run_recovery()
         mocks["embedding_worker"].drain_pending.assert_awaited_once_with(limit=500)
         assert report.embeddings_recovered == 5
+
+
+class TestDeadLetterExpiry:
+    """Housekeeping expires dead letters past their per-type limit on every run.
+
+    The replay step is skipped while any axis is degraded, which is when
+    exhausted-provider items pile up; without this they stayed pending (and
+    counted as stuck) until the daily expiry job.
+    """
+
+    async def test_past_limit_items_expire_while_degraded(self, db):
+        from datetime import UTC, datetime, timedelta
+
+        from genesis.db.crud import dead_letter as dl_crud
+        from genesis.resilience.state import CloudStatus as _Cloud
+        from genesis.routing.dead_letter import DeadLetterQueue
+
+        now = datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC)
+
+        def queue_at(hours_ago: float) -> DeadLetterQueue:
+            return DeadLetterQueue(db, clock=lambda: now - timedelta(hours=hours_ago))
+
+        past_limit = await queue_at(7).enqueue("chain_exhausted:x", "{}", "p", "err")
+        in_limit = await queue_at(2).enqueue("chain_exhausted:x", "{}", "p", "err")
+        # No short limit for this type: 10 h is well inside the 72 h default.
+        default_limit = await queue_at(10).enqueue("llm_call", "{}", "p", "err")
+
+        state_machine = ResilienceStateMachine()
+        state_machine.update_cloud(_Cloud.FALLBACK)
+        deferred = AsyncMock()
+        deferred.expire_stale = AsyncMock(return_value=0)
+        deferred.count_pending = AsyncMock(return_value=0)
+        dispatched = []
+
+        async def dispatch(call_site_id, messages, **kwargs):
+            dispatched.append(call_site_id)
+
+        orchestrator = RecoveryOrchestrator(
+            db=None,
+            state_machine=state_machine,
+            deferred_queue=deferred,
+            embedding_worker=AsyncMock(),
+            dead_letter=queue_at(0),
+        )
+        orchestrator.set_dispatch_fn(dispatch)
+
+        report = await orchestrator.run_recovery()
+
+        assert report.dead_letters_expired == 1
+        assert (await dl_crud.get_by_id(db, past_limit))["status"] == "expired"
+        assert (await dl_crud.get_by_id(db, in_limit))["status"] == "pending"
+        assert (await dl_crud.get_by_id(db, default_limit))["status"] == "pending"
+        assert dispatched == []  # degraded: nothing is replayed
+
+    async def test_expiry_runs_before_the_replay(self, orchestrator, mocks):
+        order = []
+        mocks["dead_letter"].expire_old = AsyncMock(
+            side_effect=lambda: order.append("expire") or 2
+        )
+        mocks["dead_letter"].replay_pending = AsyncMock(
+            side_effect=lambda **_: order.append("replay") or 0
+        )
+
+        report = await orchestrator.run_recovery()
+
+        assert order == ["expire", "replay"]
+        assert report.dead_letters_expired == 2
+
+    async def test_a_failed_expiry_does_not_stop_recovery(self, orchestrator, mocks):
+        mocks["dead_letter"].expire_old = AsyncMock(side_effect=RuntimeError("db busy"))
+        mocks["embedding_worker"].drain_pending = AsyncMock(return_value=5)
+
+        report = await orchestrator.run_recovery()
+
+        assert report.dead_letters_expired == 0
+        assert report.embeddings_recovered == 5
+        mocks["dead_letter"].replay_pending.assert_awaited_once()

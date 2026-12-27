@@ -1,0 +1,1 @@
+- Dead-letter items now expire within about 30 minutes of passing their limit (6 hours for calls that exhausted every provider, 1 hour for judge calls), including while providers are still down. They used to stay pending until a once-a-day job, which raised repeated "stuck items" alerts during a provider outage.

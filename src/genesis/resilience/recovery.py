@@ -20,6 +20,7 @@ class RecoveryReport:
     embeddings_recovered: int = 0
     dead_letters_replayed: int = 0
     dead_letters_failed: int = 0
+    dead_letters_expired: int = 0
     duration_s: float = 0.0
 
 
@@ -88,7 +89,8 @@ class RecoveryOrchestrator:
         return True
 
     async def run_recovery(self) -> RecoveryReport:
-        """Execute recovery: expire stale -> drain embeddings -> drain work -> replay dead letters."""
+        """Execute recovery: expire stale work and past-limit dead letters -> drain
+        embeddings -> replay dead letters (the last two only when not degraded)."""
         start = time.monotonic()
         report = RecoveryReport()
 
@@ -97,6 +99,18 @@ class RecoveryOrchestrator:
 
         # 1. Expire stale deferred work
         report.items_expired = await self._deferred_queue.expire_stale()
+
+        # 1a. Expire dead letters past their per-type limit. This must not wait
+        # for the replay below: that is skipped while the system is degraded,
+        # which is when exhausted-provider items pile up and count as stuck.
+        try:
+            report.dead_letters_expired = await self._dead_letter.expire_old()
+            if report.dead_letters_expired:
+                logger.info(
+                    "Expired %d dead letters past their limit", report.dead_letters_expired,
+                )
+        except Exception:
+            logger.warning("Dead-letter expiry failed", exc_info=True)
 
         # 1b. Reset failed embeddings to pending so they can be retried
         if self._db is not None:
@@ -111,7 +125,8 @@ class RecoveryOrchestrator:
         # Re-dispatch (embedding drain + dead-letter replay) re-attempts work against
         # downstreams (Qdrant, providers). Gate it on a stable system — re-dispatching
         # into a still-degraded system just churns and re-fails (WS-6: AUTO-RECOV-02).
-        # Housekeeping above (expire stuck/stale, reset-failed) runs unconditionally.
+        # Housekeeping above (expire stuck/stale and past-limit dead letters,
+        # reset-failed) runs unconditionally.
         if self._state_machine is not None and self._state_machine.is_any_degraded(
             include_tmp_pressure=False
         ):

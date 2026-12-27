@@ -184,8 +184,15 @@ All providers exhausted
     ├── call_site_id no longer in config → status: "expired" (orphan cleanup)
     └── Still failing → retry_count++, stay "pending"
 
-After 72h → auto-expire (unbounded growth prevention)
+Past its limit → auto-expire (per type, below; unbounded growth prevention)
 ```
+
+**Expiry limits are per operation type** (`DeadLetterQueue._OPERATION_TTL_HOURS`):
+1 hour for `chain_exhausted:judge`, 6 hours for other `chain_exhausted:*` items,
+72 hours for everything else. The limits are applied by the recovery
+orchestrator's housekeeping on every run (every 30 minutes, including while the
+system is degraded and the replay is skipped), by the daily expiry job, and by
+the surplus maintenance pass.
 
 **Orphan cleanup** runs after `router.reload_config()`. If a call_site_id was
 removed from `model_routing.yaml`, its pending DLQ items expire immediately.
