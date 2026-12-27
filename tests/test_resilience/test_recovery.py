@@ -212,9 +212,9 @@ class TestRunRecovery:
         assert report.embeddings_recovered == 0
         assert report.dead_letters_pending == 7
 
-    async def test_tmp_pressure_does_not_gate_redispatch(self, orchestrator, mocks):
-        """WS-6: cc-tmp pressure (a monitoring signal) must NOT suppress re-dispatch —
-        it doesn't impair Qdrant or LLM providers."""
+    async def test_tmp_pressure_does_not_gate_the_embedding_drain(self, orchestrator, mocks):
+        """WS-6: cc-tmp pressure (a monitoring signal) must NOT suppress the
+        embedding drain — it doesn't impair Qdrant."""
         from genesis.resilience.state import TmpPressureStatus
         mocks["state_machine"].update_tmp_pressure(TmpPressureStatus.MODERATE)
         mocks["embedding_worker"].drain_pending = AsyncMock(return_value=5)
