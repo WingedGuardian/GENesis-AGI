@@ -473,9 +473,10 @@ async def test_start_and_stop(db):
     assert sched._scheduler.get_job("surplus_brainstorm_check") is not None
     assert sched._scheduler.get_job("surplus_dispatch") is not None
     # Brainstorm (3) + code index (1) + model_eval (1)
-    # + maintenance (4) + j9_eval_batch (1) + analytical (1: gap_clustering)
-    # + pipeline (2: prompt_effectiveness + anticipatory_research step 1) = 13
-    assert await sched._queue.pending_count() == 13
+    # + maintenance (3: dead_letter_replay is retired and no longer queued)
+    # + j9_eval_batch (1) + analytical (1: gap_clustering)
+    # + pipeline (2: prompt_effectiveness + anticipatory_research step 1) = 12
+    assert await sched._queue.pending_count() == 12
     # Stop should not raise
     await sched.stop()
 

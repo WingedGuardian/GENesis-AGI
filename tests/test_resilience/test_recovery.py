@@ -34,7 +34,7 @@ def orchestrator(mocks):
     mocks["deferred_queue"].drain_by_priority = AsyncMock(return_value=[])
     mocks["deferred_queue"].count_pending = AsyncMock(return_value=0)
     mocks["embedding_worker"].drain_pending = AsyncMock(return_value=0)
-    mocks["dead_letter"].replay_pending = AsyncMock(return_value=0)
+    mocks["dead_letter"].get_pending_count = AsyncMock(return_value=0)
     return RecoveryOrchestrator(
         db=mocks["db"],
         state_machine=mocks["state_machine"],
@@ -121,10 +121,29 @@ class TestRunRecovery:
         mocks["deferred_queue"].mark_completed.assert_not_awaited()
         assert report.items_pending == 2  # left pending, not completed
 
-    async def test_replays_dead_letters(self, orchestrator, mocks):
-        mocks["dead_letter"].replay_pending = AsyncMock(return_value=4)
+    async def test_reports_dead_letters_pending(self, orchestrator, mocks):
+        mocks["dead_letter"].get_pending_count = AsyncMock(return_value=4)
         report = await orchestrator.run_recovery()
-        assert report.dead_letters_replayed == 4
+        assert report.dead_letters_pending == 4
+
+    async def test_a_failed_dead_letter_count_does_not_fail_recovery(self, orchestrator, mocks):
+        mocks["dead_letter"].get_pending_count = AsyncMock(side_effect=RuntimeError("db"))
+        mocks["embedding_worker"].drain_pending = AsyncMock(return_value=5)
+        report = await orchestrator.run_recovery()
+        assert report.dead_letters_pending is None  # not counted, never a false 0
+        assert report.embeddings_recovered == 5
+
+    async def test_no_dead_letter_queue_reports_not_counted(self, mocks):
+        orchestrator = RecoveryOrchestrator(
+            db=None,
+            state_machine=mocks["state_machine"],
+            deferred_queue=mocks["deferred_queue"],
+            embedding_worker=mocks["embedding_worker"],
+            dead_letter=None,
+        )
+        mocks["deferred_queue"].count_pending = AsyncMock(return_value=0)
+        report = await orchestrator.run_recovery()
+        assert report.dead_letters_pending is None
 
     async def test_queue_overflow_emits_event(self, orchestrator, mocks):
         mocks["deferred_queue"].count_pending = AsyncMock(return_value=1500)
@@ -138,40 +157,64 @@ class TestRunRecovery:
         report = await orchestrator.run_recovery()
         assert report.duration_s >= 0.0
 
-    async def test_redispatch_when_dispatch_fn_set(self, orchestrator, mocks):
-        """With dispatch_fn set and redispatch available, uses redispatch."""
-        mocks["dead_letter"].redispatch = AsyncMock(return_value=(3, 1))
-        orchestrator.set_dispatch_fn(AsyncMock())
-        report = await orchestrator.run_recovery()
-        assert report.dead_letters_replayed == 3
-        assert report.dead_letters_failed == 1
-        mocks["dead_letter"].redispatch.assert_awaited_once()
+    async def test_recovery_makes_no_router_call_and_reports_the_pending_count(
+        self, db, mocks
+    ):
+        """#6119: recovery no longer re-runs failed model calls, whose answers
+        nothing received. With five rows in a real queue, a recovery run calls
+        no router, leaves the rows pending for the expiry job, and reports how
+        many there are."""
+        from genesis.routing.dead_letter import DeadLetterQueue
 
-    async def test_fallback_to_replay_without_dispatch_fn(self, orchestrator, mocks):
-        """Without dispatch_fn, falls back to replay_pending."""
-        orchestrator._dispatch_fn = None
-        mocks["dead_letter"].replay_pending = AsyncMock(return_value=2)
-        report = await orchestrator.run_recovery()
-        assert report.dead_letters_replayed == 2
-        mocks["dead_letter"].replay_pending.assert_awaited_once()
+        dlq = DeadLetterQueue(db)
+        for i in range(5):
+            await dlq.enqueue(
+                f"chain_exhausted:site_{i}",
+                {"call_site_id": f"site_{i}", "messages": []},
+                "all", "All providers exhausted",
+            )
+        mocks["deferred_queue"].expire_stale = AsyncMock(return_value=0)
+        mocks["deferred_queue"].count_pending = AsyncMock(return_value=0)
+        mocks["embedding_worker"].drain_pending = AsyncMock(return_value=0)
+        orchestrator = RecoveryOrchestrator(
+            db=db,
+            state_machine=mocks["state_machine"],
+            deferred_queue=mocks["deferred_queue"],
+            embedding_worker=mocks["embedding_worker"],
+            dead_letter=dlq,
+            event_bus=mocks["event_bus"],
+        )
+        router_call = AsyncMock()
+        if hasattr(orchestrator, "set_dispatch_fn"):  # the wiring this change removes
+            orchestrator.set_dispatch_fn(router_call)
 
-    async def test_redispatch_skipped_when_degraded(self, orchestrator, mocks):
-        """WS-6: while any axis is degraded, re-dispatch (embedding drain + dead-letter
-        replay) is skipped, but housekeeping (expire) still runs."""
+        report = await orchestrator.run_recovery()
+
+        router_call.assert_not_awaited()
+        assert not hasattr(RecoveryOrchestrator, "set_dispatch_fn")
+        assert report.dead_letters_pending == 5
+        assert not hasattr(report, "dead_letters_replayed")
+        assert not hasattr(report, "dead_letters_failed")
+        assert await dlq.get_pending_count() == 5
+
+    async def test_embedding_drain_skipped_when_degraded(self, orchestrator, mocks):
+        """WS-6: while any axis is degraded, the embedding drain is skipped, but
+        housekeeping (expire) still runs and the dead-letter count, a read, is
+        still reported."""
         from genesis.resilience.state import CloudStatus as _Cloud
         mocks["state_machine"].update_cloud(_Cloud.FALLBACK)  # degrade
+        mocks["dead_letter"].get_pending_count = AsyncMock(return_value=7)
         report = await orchestrator.run_recovery()
         mocks["embedding_worker"].drain_pending.assert_not_awaited()
-        mocks["dead_letter"].replay_pending.assert_not_awaited()
         # housekeeping still runs
         mocks["deferred_queue"].expire_stale.assert_awaited()
         mocks["deferred_queue"].expire_stuck_processing.assert_awaited()
         assert report.embeddings_recovered == 0
-        assert report.dead_letters_replayed == 0
+        assert report.dead_letters_pending == 7
 
-    async def test_tmp_pressure_does_not_gate_redispatch(self, orchestrator, mocks):
-        """WS-6: cc-tmp pressure (a monitoring signal) must NOT suppress re-dispatch —
-        it doesn't impair Qdrant or LLM providers."""
+    async def test_tmp_pressure_does_not_gate_the_embedding_drain(self, orchestrator, mocks):
+        """WS-6: cc-tmp pressure (a monitoring signal) must NOT suppress the
+        embedding drain — it doesn't impair Qdrant."""
         from genesis.resilience.state import TmpPressureStatus
         mocks["state_machine"].update_tmp_pressure(TmpPressureStatus.MODERATE)
         mocks["embedding_worker"].drain_pending = AsyncMock(return_value=5)

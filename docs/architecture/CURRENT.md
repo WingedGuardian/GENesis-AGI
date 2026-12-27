@@ -2020,8 +2020,9 @@ verified: a8fa35a358bc 2026-10-23
   `dispatch_once()` is **idle-gated** — surplus tasks only run when idle;
   follow-up dispatch is deliberately NOT idle-gated.
 - **Durability model:** no persistent jobstore — jobs are re-registered at
-  every boot + CronTrigger + `misfire_grace_time`, backed by three durable DB
-  queues (`surplus_tasks`, `dead_letter`, `deferred_work_queue`).
+  every boot + CronTrigger + `misfire_grace_time`, backed by two durable DB
+  queues (`surplus_tasks`, `deferred_work_queue`); `dead_letter` is a failure
+  record expired by TTL, not a queue anything drains.
   **IntervalTrigger resets on restart** — anything >1h must be a CronTrigger
   (documented bug class). Boot sweeps reclaim orphans immediately: the
   surplus scheduler resets `running` rows at start() without burning
@@ -6234,8 +6235,10 @@ logger or unrelated exceptions with copied text and no provenance.
   — dark), web-dd.
 - **resilience/**: RecoveryOrchestrator on a periodic tick (confirmation probes
   before draining); `DeferredWorkQueue` priorities + staleness policies;
-  dead-letter replay. The `dream_synthesis_slice` worklist is deliberately
-  excluded from the backlog alarm (drift-guard test pins it).
+  a dead-letter pending count (the queue is a failure record: rows expire by
+  TTL on an hourly job and nothing replays them). The `dream_synthesis_slice`
+  worklist is deliberately excluded from the backlog alarm (drift-guard test
+  pins it).
   `StatusFileWriter` gathers runtime/DB data on-loop, then publishes immutable
   JSON through one ordered executor job. Cancellation cannot release publication
   admission before the actual file worker finishes. Runtime shutdown cancels the
