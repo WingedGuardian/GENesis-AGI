@@ -1,6 +1,6 @@
 # LLM Routing: How It Works
 
-Multi-provider routing with circuit breakers, rate gates, and dead-letter recovery.
+Multi-provider routing with circuit breakers, rate gates, and a dead-letter record of failed calls.
 20+ providers. Zero single-provider dependency.
 
 ---
@@ -190,25 +190,31 @@ before dead-lettering.
 
 ## Dead-Letter Queue
 
-When every provider in a chain fails, the request is queued for later redispatch
-rather than dropped silently.
+When every provider in a chain fails, the failed call is recorded rather than
+dropped silently. The queue is a record of failures, not a retry mechanism:
+nothing re-dispatches a row. A replayed call's answer had no route back to the
+caller that wanted it, so a caller that needs a retry keeps its own and passes
+`suppress_dead_letter=True`.
 
 ```
 All providers exhausted
     │
     ▼
-[Enqueue] — operation_type, payload, failure_reason, status: "pending"
+[Enqueue] — operation_type "chain_exhausted:<call site>", payload,
+            failure_reason, status: "pending"
     │
-    ▼ (periodic redispatch)
-    ├── Success → status: "replayed"
-    ├── call_site_id no longer in config → status: "expired" (orphan cleanup)
-    └── Still failing → retry_count++, stay "pending"
-
-After 72h → auto-expire (unbounded growth prevention)
+    ▼ (hourly expiry job, `dead_letter_expiry`)
+    └── older than its TTL → status: "expired"
+        (1h for judge calls, 6h for other exhausted chains, 72h otherwise)
 ```
 
-**Orphan cleanup** runs after `router.reload_config()`. If a call_site_id was
-removed from `model_routing.yaml`, its pending DLQ items expire immediately.
+Pending rows feed the health snapshot: the queue depth, the "stuck" alert
+(rows pending past their TTL) and the enqueue-rate storm alert. The recovery
+orchestrator reports the pending count and does nothing else with the queue.
+
+**Orphan cleanup** runs after `router.reload_config()`. A pending item whose
+`target_provider` is no longer in `model_routing.yaml` expires immediately
+(exhausted-chain items carry the sentinel `all` and are kept).
 
 ---
 
@@ -257,7 +263,7 @@ work when the system is already under stress.
 | `src/genesis/routing/retry.py` | Error classification, backoff computation |
 | `src/genesis/routing/rate_gate.py` | Per-provider RPM enforcement |
 | `src/genesis/routing/cost_tracker.py` | Budget periods, cost recording |
-| `src/genesis/routing/dead_letter.py` | DLQ, redispatch, orphan cleanup |
+| `src/genesis/routing/dead_letter.py` | DLQ: enqueue, expiry, orphan cleanup |
 | `src/genesis/routing/degradation.py` | Degradation levels, call-site filtering |
 | `config/model_routing.yaml` | Provider config, call site chains, RPM limits |
 

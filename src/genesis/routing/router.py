@@ -45,11 +45,9 @@ class _AuthorizationStopped(Exception):
         self.error = error
 
 # Sentinel error prefix returned by route_call() when the call_site_id does
-# not exist in the current routing config. The dead-letter replay loop uses
-# this to distinguish "stale call_site_id after config reload" (expire)
-# from ordinary provider-exhaustion failures (retry). Tested to stay in sync
-# between router and dead_letter — changing this string requires updating
-# dead_letter.redispatch() and the matching test.
+# not exist in the current routing config (a stale id after a config reload,
+# or a caller's typo), as distinct from an ordinary provider-exhaustion
+# failure.
 UNKNOWN_CALL_SITE_ERROR_PREFIX = "Unknown call site:"
 
 # How many provider names an exhaustion line names before it summarises. A
@@ -217,11 +215,8 @@ class Router:
         Intended to be called immediately after ``reload_config()`` from
         async contexts (dashboard async routes, scheduled jobs).
 
-        Complements the reactive call_site_id cleanup that already runs
-        inside ``DeadLetterQueue.redispatch``: that one catches items
-        whose *call_site_id* was renamed/removed; this one catches items
-        whose *target_provider* was removed. Different orphan key,
-        different trigger — both are needed.
+        An item whose *call_site_id* was renamed or removed is not an orphan
+        here: nothing replays dead letters, so it simply expires by its TTL.
 
         Returns:
             Count of orphans expired, or 0 if no DLQ is wired.

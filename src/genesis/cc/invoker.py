@@ -23,7 +23,13 @@ from pathlib import Path
 
 from genesis.cc import final_status, oom, roster, turn_deadline
 from genesis.cc.checkout_lock import CheckoutAdmission, admit_launch
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import (
+    FORK_DENY_ENTRY,
+    deny_for,
+    headless_deny,
+    pin_dispatched_env,
+    single_turn_env,
+)
 from genesis.cc.exceptions import (
     CCError,
     CCMCPError,
@@ -1479,6 +1485,10 @@ def _settings_env_pins(bash_allowlist: tuple[str, ...]) -> dict[str, str]:
     binary needs hardening, so async callers run it in a worker thread.
     """
     pins = {var: "" for var in _GH_CREDENTIAL_ENV}
+    # One turn per run (#5948, genesis.cc.child_env): empty in the lever's
+    # ``allow`` mode. Pinned here too so a user or project settings file cannot
+    # turn background tasks back on after launch.
+    pins.update(single_turn_env())
     if bash_allowlist:
         pins["GENESIS_BASH_ALLOWLIST"] = ",".join(bash_allowlist)
     for entry in bash_allowlist:
@@ -1985,7 +1995,19 @@ async def _emit_invocation_failed_event(
 #: A permission deny holds in every permission mode, ``--dangerously-skip-
 #: permissions`` included, and matches only the fork type: named subagents run.
 #: Terminal sessions the owner starts are not launched here and keep forks.
-FORK_DENY: dict[str, list[str]] = {"deny": ["Agent(fork)"]}
+#: This is the settings deny in the ``headless_background`` lever's ``allow``
+#: mode; in ``prevent`` it also lists ``child_env.NO_FUTURE_TURNS``
+#: (``_settings_permissions``).
+FORK_DENY: dict[str, list[str]] = {"deny": [FORK_DENY_ENTRY]}
+
+
+def _settings_permissions(env_pins: dict[str, str] | None) -> dict[str, list[str]]:
+    """The settings ``permissions`` for a launch, derived from its env pins (#5948,
+    AM-7): the pins and the deny come from one read of the lever, so the file the
+    allowlist check verifies is the file that launches. The variant with no pins
+    (no production caller) reads the lever itself."""
+    deny = deny_for(env_pins) if env_pins is not None else headless_deny()
+    return {"deny": list(deny)}
 
 
 def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
@@ -1997,8 +2019,10 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
     writes it to a sibling file named for its WHOLE content; without it the
     legacy file is written.
 
-    It also carries ``permissions`` = :data:`FORK_DENY`, which CC merges with
-    every other settings level (a deny at any level wins).
+    It also carries ``permissions`` from ``_settings_permissions``: the fork deny,
+    plus ``child_env.NO_FUTURE_TURNS`` when the pins carry the one-turn
+    assignments (#5948). CC merges it with every other settings level (a deny
+    at any level wins).
 
     (The name is historical: the span hook was this file's first tenant. It now
     carries the small set of hooks a dispatch cannot otherwise receive.)
@@ -2071,7 +2095,7 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
         return None
 
     payload: dict[str, object] = {
-        "permissions": FORK_DENY,
+        "permissions": _settings_permissions(env_pins),
         "hooks": {
             "PreToolUse": [
                 {
@@ -2770,7 +2794,10 @@ class CCInvoker:
             return span_settings
         # Preserve the environment pins, the fork deny and a managed turn's
         # wrap-up hook when the hook file is unavailable.
-        inline: dict[str, object] = {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
+        inline: dict[str, object] = {
+            "env": dict(sorted(pins.items())),
+            "permissions": _settings_permissions(pins),
+        }
         if hooks := _turn_deadline_hooks(pins):
             inline["hooks"] = hooks
         return json.dumps(inline)
@@ -4096,6 +4123,10 @@ class CCInvoker:
                         # subprocess to prevent stale task_notification events
                         # from triggering a second CC turn (which would
                         # overwrite the real answer with a throwaway response).
+                        # A later turn is prevented at launch by default
+                        # (genesis.cc.child_env, #5948): a run carries no
+                        # background tasks and no tool that schedules one, so
+                        # its first result is its only one.
                         proc.terminate()
                         terminated_after_result = True
                         if on_event:

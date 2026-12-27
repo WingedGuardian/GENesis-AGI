@@ -486,6 +486,38 @@ def _wire_ledger_escalation_job(scheduler, rt) -> None:
     )
 
 
+def _wire_dead_letter_expiry_job(scheduler, rt) -> None:
+    """Register the hourly dead-letter expiry on the learning scheduler.
+
+    Expiry is the only way a dead-letter row leaves ``pending``: nothing
+    replays a row. It runs hourly so a row counts as stuck, and keeps the
+    queue's oldest-age warning lit, for at most an hour past its TTL rather
+    than until a once-a-day sweep. The TTLs themselves are unchanged
+    (``DeadLetterQueue._OPERATION_TTL_HOURS``, else 72 h). Extracted as a
+    testable seam (cf. ``_wire_ledger_escalation_job`` above).
+    """
+    from apscheduler.triggers.cron import CronTrigger
+
+    async def _expire_dead_letters() -> None:
+        if rt._dead_letter_queue is not None:
+            try:
+                expired = await rt._dead_letter_queue.expire_old(max_age_hours=72)
+                rt.record_job_success("dead_letter_expiry")
+                if expired:
+                    logger.info("Expired %d dead letter items past their TTL", expired)
+            except Exception as exc:
+                rt.record_job_failure("dead_letter_expiry", "expiry failed", exc=exc)
+                logger.exception("Dead letter expiry failed")
+
+    scheduler.add_job(
+        _expire_dead_letters,
+        CronTrigger(minute=30, timezone=user_timezone()),
+        id="dead_letter_expiry",
+        max_instances=1,
+        misfire_grace_time=1800,
+    )
+
+
 def build_learning_collectors(rt: GenesisRuntime) -> list:
     """Build the steady-state signal-collector set installed after learning init.
 
@@ -1056,11 +1088,11 @@ async def init(rt: GenesisRuntime) -> None:
                 try:
                     report = await rt._recovery_orchestrator.run_recovery()
                     rt.record_job_success("recovery_orchestrator")
-                    if report.dead_letters_replayed or report.embeddings_recovered:
+                    if report.embeddings_recovered:
                         logger.info(
-                            "Recovery: replayed=%d embeddings=%d pending=%d",
-                            report.dead_letters_replayed,
+                            "Recovery: embeddings=%d dead_letters_pending=%s pending=%d",
                             report.embeddings_recovered,
+                            report.dead_letters_pending,
                             report.items_pending,
                         )
                 except Exception as exc:
@@ -1094,30 +1126,13 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.util.tasks import tracked_task as _tt
 
         _tt(_validate_keys(), name="initial_api_key_validation")
-        # Boot kick: run recovery housekeeping (dead-letter replay, stuck-
-        # processing expiry, pending embeddings) immediately instead of
-        # waiting up to 30 min for the first interval fire. The expiry's own
-        # 2h age gate still applies to each row.
+        # Boot kick: run recovery housekeeping (stuck-processing expiry,
+        # pending embeddings) immediately instead of waiting up to 30 min for
+        # the first interval fire. The expiry's own 2h age gate still applies
+        # to each row.
         _tt(_run_recovery(), name="initial_recovery")
 
-        async def _expire_dead_letters() -> None:
-            if rt._dead_letter_queue is not None:
-                try:
-                    expired = await rt._dead_letter_queue.expire_old(max_age_hours=72)
-                    rt.record_job_success("dead_letter_expiry")
-                    if expired:
-                        logger.info("Expired %d dead letter items (>72h)", expired)
-                except Exception as exc:
-                    rt.record_job_failure("dead_letter_expiry", "expiry failed", exc=exc)
-                    logger.exception("Dead letter expiry failed")
-
-        rt._learning_scheduler.add_job(
-            _expire_dead_letters,
-            CronTrigger(hour=1, minute=30, timezone=user_timezone()),
-            id="dead_letter_expiry",
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
+        _wire_dead_letter_expiry_job(rt._learning_scheduler, rt)
 
         async def _expire_stale_messages() -> None:
             try:
@@ -1140,44 +1155,6 @@ async def init(rt: GenesisRuntime) -> None:
             _expire_stale_messages,
             CronTrigger(hour=2, minute=30, timezone=user_timezone()),
             id="message_queue_expiry",
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
-
-        async def _redispatch_dead_letters() -> None:
-            try:
-                if rt.paused:
-                    logger.debug("Dead letter redispatch skipped (Genesis paused)")
-                    return
-            except Exception:
-                logger.warning(
-                    "Pause check failed — skipping redispatch as precaution", exc_info=True
-                )
-                return
-            if rt._dead_letter_queue is not None and rt._router is not None:
-                try:
-                    ok, fail = await rt._dead_letter_queue.redispatch(
-                        rt._router.route_call,
-                    )
-                    rt.record_job_success("dead_letter_redispatch")
-                    if ok or fail:
-                        logger.info(
-                            "Dead letter redispatch: %d succeeded, %d failed",
-                            ok,
-                            fail,
-                        )
-                except Exception as exc:
-                    rt.record_job_failure(
-                        "dead_letter_redispatch",
-                        "redispatch failed",
-                        exc=exc,
-                    )
-                    logger.exception("Dead letter redispatch failed")
-
-        rt._learning_scheduler.add_job(
-            _redispatch_dead_letters,
-            CronTrigger(hour="0,6,12,18", minute=45, timezone=user_timezone()),
-            id="dead_letter_redispatch",
             max_instances=1,
             misfire_grace_time=3600,
         )

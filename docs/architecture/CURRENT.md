@@ -94,10 +94,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 65cb19e23 2026-12-10
+verified: b75c86d8f 2026-12-25
 ```
 
-The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -361,7 +361,12 @@ Easy-to-forget mechanisms:
   unreadable). Graph expansion's metric row is written after the response on
   this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
-  un-reranked.
+  un-reranked. The hook classifies each prompt's turn kind
+  (`memory/turn_kind.py`): a prompt that is only background-task notification
+  blocks gets no recall (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
+  it), recall fired by a peer session's message opens with a line saying so,
+  peer messages no longer become trail pivots or ambient folds, and the kind is
+  sent to the server as `trigger` and written to the phase line.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
   `FTS_MAX_TERMS`): the expanded query (`intent.expand_query`), the raw prompt
   when it becomes the file-keyword lane's base (`_expand_fts_query`), and the
@@ -388,7 +393,12 @@ Easy-to-forget mechanisms:
   stops after two failed sessions (provider down). Every unsent line goes
   to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
   so the hook's 500 KB gate on its own file never counts it), and lines a hook
-  appended after the snapshot are re-read under the hook's flock. Notes are
+  appended after the snapshot are re-read under the hook's flock. That backlog is
+  the only retry path: the call asks the router not to dead-letter an exhausted
+  chain. Each provider attempt is cut off after the `session_observer` settings
+  domain's `attempt_timeout_s` (default 60 s, 10 to 70;
+  `memory/session_observer_config.py`, read at the start of each run), or after
+  half of what is left of the run when that is less. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
@@ -1664,14 +1674,41 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (default 600s) SIGKILLs a dispatched
   Workflow/subagent mid-run with a partial result. `CCInvocation.bg_wait_ceiling_ms`
   now owns it, clamped below `timeout_s` so graceful truncation precedes the hard
-  kill; the background lane (direct_session) sets it to the full budget so long work
-  (deep-research) runs to completion. A hit sets `CCOutput.bg_truncated` → a visible
+  kill; the background lane (direct_session) sets it to the full budget. Since
+  #5948 a dispatched session has no background tasks and no `Workflow` tool by
+  default (next bullet), so research there runs its helpers in the foreground
+  inside the one turn, and the ceiling binds only in the lever's `allow` mode or
+  for a source the launch pins miss. A hit sets `CCOutput.bg_truncated` → a visible
   user notice + a `cc.bg_truncated` event. Foreground turns keep the 600s default so a
   conversational turn never lingers holding the per-session lock, and instead route long
   research to the background lane (`conversation._BG_RESEARCH_ROUTING`, gated on
   `origin_delivery_supported` = Telegram-only, matching the delivery resolver, via
   `direct_session_run(profile="research", deliver_to_origin=true)`).
   Origin: the 2026-07-20 silent-death of a Telegram deep-research run.
+- **One turn per headless run** (`cc/child_env.py`, lever
+  `cc/headless_background_config.py`, #5948): a `claude -p` run can take more
+  turns after its first answer (one per finished background task, Monitor event,
+  wakeup or workflow), and Genesis records one answer per run. In the
+  `headless_background` lever's `prevent` mode (default) every headless launch
+  Genesis makes carries `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
+  `CLAUDE_CODE_DISABLE_WORKFLOWS=1` and `BASH_MAX_TIMEOUT_MS=7200000`, and denies
+  `Agent(fork)` plus `child_env.NO_FUTURE_TURNS` (ScheduleWakeup, CronCreate,
+  CronDelete, RemoteTrigger, Monitor, PushNotification): through
+  `pin_dispatched_env` for every launcher, in the invoker's settings layer (env
+  and a `permissions.deny` derived from those pins, so one read of the lever
+  decides both and the allowlist check verifies the launched file), and as one
+  comma-joined `--disallowedTools` value at the six command sites (Guardian
+  diagnosis and canary, dashboard update launch and its generated script,
+  remote-module command, experimentation router). A shell command is then
+  stopped at its limit, 2 minutes unless the call asks for up to 2 hours; a
+  longer job runs with `nohup … &` and a foreground wait loop, and work longer
+  than a turn goes to `direct_session_run`. The two update launches also carry a
+  2-hour default limit in both modes (`child_env.UPDATE_SHELL_ENV`, #6124). The
+  Ego window session reads every turn and is exempt (`without_single_turn`).
+  `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
+  process outranks the config file; the host Guardian follows only its own
+  environment and overlay. The streaming path still takes the first result and
+  the non-streaming path the last (#6069 tracks reading every turn).
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
@@ -2015,8 +2052,9 @@ verified: a8fa35a358bc 2026-10-23
   `dispatch_once()` is **idle-gated** — surplus tasks only run when idle;
   follow-up dispatch is deliberately NOT idle-gated.
 - **Durability model:** no persistent jobstore — jobs are re-registered at
-  every boot + CronTrigger + `misfire_grace_time`, backed by three durable DB
-  queues (`surplus_tasks`, `dead_letter`, `deferred_work_queue`).
+  every boot + CronTrigger + `misfire_grace_time`, backed by two durable DB
+  queues (`surplus_tasks`, `deferred_work_queue`); `dead_letter` is a failure
+  record expired by TTL, not a queue anything drains.
   **IntervalTrigger resets on restart** — anything >1h must be a CronTrigger
   (documented bug class). Boot sweeps reclaim orphans immediately: the
   surplus scheduler resets `running` rows at start() without burning
@@ -6238,8 +6276,10 @@ logger or unrelated exceptions with copied text and no provenance.
   — dark), web-dd.
 - **resilience/**: RecoveryOrchestrator on a periodic tick (confirmation probes
   before draining); `DeferredWorkQueue` priorities + staleness policies;
-  dead-letter replay. The `dream_synthesis_slice` worklist is deliberately
-  excluded from the backlog alarm (drift-guard test pins it).
+  a dead-letter pending count (the queue is a failure record: rows expire by
+  TTL on an hourly job and nothing replays them). The `dream_synthesis_slice`
+  worklist is deliberately excluded from the backlog alarm (drift-guard test
+  pins it).
   `StatusFileWriter` gathers runtime/DB data on-loop, then publishes immutable
   JSON through one ordered executor job. Cancellation cannot release publication
   admission before the actual file worker finishes. Runtime shutdown cancels the
