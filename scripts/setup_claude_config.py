@@ -62,7 +62,7 @@ def render_mcp_text(template: str, genesis_root: Path) -> str:
 # them, so the merge below removes them from an existing .mcp.json; without this
 # list they would read as the user's own and stay forever. When you remove a
 # server from config/mcp.json.template, add its name here.
-RETIRED_SERVERS: frozenset[str] = frozenset()
+RETIRED_SERVERS = frozenset({"codebase-memory-mcp"})
 
 
 def _deploy_backup_dir() -> Path:
@@ -266,7 +266,9 @@ def _not_updated(reason: str) -> None:
     _summary(f"mcp.json NOT updated: {reason}")
 
 
-def render_mcp_config(genesis_root: Path, dry_run: bool) -> bool | None:
+def render_mcp_config(
+    genesis_root: Path, dry_run: bool, *, keep_existing: bool = False
+) -> bool | None:
     """Render .mcp.json from the template, keeping servers the template does not
     own (#2413). Returns True if the file changed (or would, on a dry run),
     False if it was already correct, None if it should have changed and could
@@ -314,6 +316,18 @@ def render_mcp_config(genesis_root: Path, dry_run: bool) -> bool | None:
             RecursionError,
         ):  # JSONDecodeError, UnicodeDecodeError, NaN/Infinity, absurd nesting
             existing = None
+        if keep_existing:
+            # Repeat install historically left existing project settings alone.
+            # Retire old template entries without changing other custom commands.
+            if not isinstance(existing, dict) or not isinstance(existing.get("mcpServers", {}), dict):
+                _not_updated("cannot identify retired servers in the existing file")
+                return None
+            servers = existing.get("mcpServers", {})
+            if not RETIRED_SERVERS.intersection(servers):
+                return False
+            rendered = {
+                "mcpServers": {k: v for k, v in servers.items() if k not in RETIRED_SERVERS}
+            }
         merged = merge_mcp(existing, rendered, template_servers)
         # Compared as objects: key order and formatting are not changes (serena's
         # registration writes the same JSON without a trailing newline).
@@ -515,12 +529,18 @@ def main():
     parser.add_argument(
         "--mcp-only", action="store_true", help="Only render .mcp.json (install.sh uses this)"
     )
+    parser.add_argument(
+        "--keep-existing", action="store_true",
+        help="With --mcp-only, limit changes to existing files to retiring obsolete servers",
+    )
     args = parser.parse_args()
+    if args.keep_existing and not args.mcp_only:
+        parser.error("--keep-existing requires --mcp-only")
 
     genesis_root = (args.genesis_root or find_genesis_root()).resolve()
 
     if args.mcp_only:
-        if render_mcp_config(genesis_root, args.dry_run) is None:
+        if render_mcp_config(genesis_root, args.dry_run, keep_existing=args.keep_existing) is None:
             # It should have rendered and could not: a stale file on disk is
             # not a success.
             sys.exit(1)

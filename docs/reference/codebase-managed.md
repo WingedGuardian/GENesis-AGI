@@ -4,8 +4,9 @@
 a pinned provider and publishes immutable settings; `status` diagnoses settings
 and native service state. The ordinary install/bootstrap loops render disabled
 query service/client slice templates on every install and do not automatically
-install, upgrade or version-probe a PATH Codebase binary. Registration always
-uses the managed launcher, including when no PATH provider exists. The existing
+install, upgrade or version-probe a PATH Codebase binary. They leave the
+managed backend separate from client startup. Use the managed launcher
+`.claude/mcp/run-codebase-memory` for an explicit investigation. The existing
 index queue now uses managed admission and the contained native worker described
 under "Queued indexing" below.
 Staging and rendering alone do not make Codebase available.
@@ -19,6 +20,33 @@ lets bootstrap back up and replace that link; `--take-templates` keeps masks.
 Install always keeps existing links. Directories and FIFOs at these two
 destinations remain errors. Use the configured disablement sentinel for the
 runtime off-switch; masking may refuse when a local regular unit already exists.
+
+## Retire legacy graph clients
+
+Fresh installations omit Codebase Memory and GitNexus from Claude startup.
+Repeated setup removes the formerly template-owned `codebase-memory-mcp`
+entry from the checkout's `.mcp.json` with the normal deploy backup. Codex's
+project GitNexus profile is disabled. No graph binary or database is deleted.
+
+Account and project-local overrides can still launch clients. The installer
+warns about Claude user and project-local entries in `~/.claude.json`.
+Bootstrap includes those warnings in the update summary. Operators migrating
+an existing account should back up its configuration privately, then review
+each scope.
+
+1. Check `~/.claude.json` for both user and per-project `mcpServers`. Remove
+   stale `gitnexus` and `codebase-memory-mcp` entries, including direct
+   commands and proxy wrappers. Inspect other projects' `.mcp.json` files too.
+2. Inspect user, project and local Claude settings. Remove legacy GitNexus
+   search augmentation and Codebase reminder and discovery hooks. Preserve
+   unrelated hook commands in mixed groups.
+3. Disable the same servers in Codex user and trusted project configurations.
+   Restart clients in fresh sessions and verify no graph tools connect or
+   reader processes start, including after another bootstrap.
+4. Keep the managed Codebase service and its index in place. For rollback,
+   restore only the selected, reviewed settings from backup and reconnect.
+   Use the [pinned GitNexus launcher](codex-gitnexus.md) and the managed
+   Codebase launcher. A raw binary can bypass managed resource controls.
 
 ## If you see the 'registered but unconfigured' alert
 

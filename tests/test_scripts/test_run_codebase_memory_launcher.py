@@ -81,8 +81,10 @@ def test_launcher_custom_literal_interpreter_reaches_actual_helper(tmp_path, lit
 
 
 @pytest.mark.parametrize("renderer", ["install.sh", "bootstrap.sh"])
-@pytest.mark.parametrize("existing", [False, True])
-def test_actual_registration_loop_without_path_provider(tmp_path, renderer, existing):
+@pytest.mark.parametrize("existing", ["absent", "user", "project", "both", "unreadable"])
+def test_graph_client_registration_loop_leaves_account_migration_to_operator(
+    tmp_path, renderer, existing
+):
     import json
 
     fakebin = tmp_path / "fakebin"
@@ -93,9 +95,22 @@ def test_actual_registration_loop_without_path_provider(tmp_path, renderer, exis
     home.mkdir()
     (home / ".genesis").mkdir()
     (home / ".genesis/codebase-memory-mcp.disabled").touch()
-    if existing:
-        (home / ".claude.json").write_text(json.dumps({"mcpServers": {
-            "codebase-memory-mcp": {"command": "codebase-memory-mcp"}}}))
+    if existing != "absent":
+        raw = {
+            "codebase-memory-mcp": {"command": "codebase-memory-mcp"},
+            "gitnexus": {"command": "gitnexus"},
+        }
+        local = {
+            "codebase-memory-mcp": {"command": "/private-command"},
+            "gitnexus": {"url": "https://private-url.invalid"},
+        }
+        config = json.dumps({
+            "mcpServers": raw if existing in ("user", "both") else {},
+            "projects": {
+                "/private-project": {"mcpServers": local if existing in ("project", "both") else {}}
+            },
+        }) if existing != "unreadable" else "{"
+        (home / ".claude.json").write_text(config)
     source = (_REPO_ROOT / "scripts" / renderer).read_text()
     if renderer == "install.sh":
         start = source.index("# Register code intelligence tools as MCP servers")
@@ -106,14 +121,36 @@ def test_actual_registration_loop_without_path_provider(tmp_path, renderer, exis
     env = {"PATH": str(fakebin) + ":" + _SYSTEM_PATH, "HOME": str(home),
            "SCRIPT_DIR": str(_REPO_ROOT / "scripts"), "REPO_DIR": str(tmp_path),
            "GENESIS_ROOT": str(tmp_path), "GENESIS_GREP_MCP_URL": ""}
+    # The update path truncates bootstrap's stdout and flushes this file later.
+    summary = tmp_path / "deploy-summary"
+    summary.write_text("earlier bootstrap entry\n")
+    if renderer == "bootstrap.sh":
+        env["GENESIS_DEPLOY_SUMMARY"] = str(summary)
     result = subprocess.run(["/bin/bash", "-euc", source[start:end]], env=env,
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
-    calls = log.read_text()
-    assert f"mcp add codebase-memory-mcp -s user -- {tmp_path}/.claude/mcp/run-codebase-memory" in calls
-    if existing:
-        assert "mcp remove codebase-memory-mcp -s user" in calls
+    calls = log.read_text() if log.exists() else ""
+    assert "codebase-memory-mcp" not in calls and "gitnexus" not in calls
     assert "enable" not in calls and "start" not in calls
+    assert summary.read_text().startswith("earlier bootstrap entry\n")
+    if existing != "absent":
+        assert (home / ".claude.json").read_text() == config
+        outputs = [result.stdout]
+        if renderer == "bootstrap.sh":
+            outputs.append(summary.read_text())
+        for output in outputs:
+            assert "private-" not in output
+            if existing == "unreadable":
+                assert "WARNING: could not check ~/.claude.json" in output
+                continue
+            for provider in ("codebase-memory-mcp", "gitnexus"):
+                warning = f"WARNING: {provider} remains registered"
+                lines = [line for line in output.splitlines() if warning in line]
+                assert len(lines) == 1
+                assert ("project-local scope" in lines[0]) == (existing in ("project", "both"))
+                assert ("user scope" in lines[0]) == (existing in ("user", "both"))
+    else:
+        assert summary.read_text() == "earlier bootstrap entry\n"
 
 
 def _run_register(tmp_path: Path, args: list[str], claude_json: dict | None,
