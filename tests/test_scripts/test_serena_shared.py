@@ -64,12 +64,17 @@ def test_launch_routes_only_exact_main(tmp_path, monkeypatch, context, which):
     monkeypatch.setattr(shared, "binary", lambda name: "/bin/" + name)
     monkeypatch.setattr(shared.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
     monkeypatch.setattr(shared, "active_project", lambda unit: main)
+    monkeypatch.setattr(shared, "provider_python", lambda _: "/provider/python")
     captured = []
     monkeypatch.setattr(shared.os, "execv", lambda executable, argv: captured.append(argv))
     project = {"main": main, "linked": linked, "none": None}[which]
     shared.launch(context, project)
     argv = captured[0]
-    if which == "main":
+    if which == "main" and context == "claude-code":
+        assert argv == [
+            "/provider/python", "-I", str(SCRIPT.with_name("serena_stdio.py")), "9165",
+        ]
+    elif which == "main":
         assert argv[0] == "/bin/terse"
         assert argv[-1] == f"http://127.0.0.1:{shared.PORTS[context]}/mcp"
     else:
@@ -78,10 +83,11 @@ def test_launch_routes_only_exact_main(tmp_path, monkeypatch, context, which):
 
 
 @pytest.mark.parametrize("context", shared.PROFILES)
-def test_sdk_pilot_changes_only_checked_claude_main(tmp_path, monkeypatch, context):
+@pytest.mark.parametrize("setting", ["1", "0", "", "false", "00"])
+def test_sdk_override_only_affects_checked_claude_main(tmp_path, monkeypatch, context, setting):
     main = checkout(tmp_path / "main")
     branch = checkout(main / "branch", linked=True)
-    monkeypatch.setenv("GENESIS_SERENA_SDK_STDIO", "1")
+    monkeypatch.setenv("GENESIS_SERENA_SDK_STDIO", setting)
     monkeypatch.setattr(shared, "read_settings", lambda _: {"main": str(main), "enabled": True})
     monkeypatch.setattr(shared, "binary", lambda name: "/bin/" + name)
     monkeypatch.setattr(shared, "provider_python", lambda _: "/provider/python")
@@ -89,7 +95,7 @@ def test_sdk_pilot_changes_only_checked_claude_main(tmp_path, monkeypatch, conte
     monkeypatch.setattr(shared, "active_project", lambda unit: main)
     command, locked = shared.launch_command(context, main)
     assert locked
-    if context == "claude-code":
+    if context == "claude-code" and setting != "0":
         assert command == [
             "/provider/python", "-I", str(SCRIPT.with_name("serena_stdio.py")), "9165",
         ]

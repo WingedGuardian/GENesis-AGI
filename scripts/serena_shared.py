@@ -103,7 +103,7 @@ def launch_command(context: str, project: Path | None) -> tuple[list[str], bool]
             raise ValueError(f"{unit} unavailable; restore the managed service or disable sharing")
         if active_project(unit) != project:
             raise ValueError(f"{unit} serves a different checkout; disable stale sharing settings")
-        if context == "claude-code" and os.getenv("GENESIS_SERENA_SDK_STDIO") == "1":
+        if context == "claude-code" and os.getenv("GENESIS_SERENA_SDK_STDIO") != "0":
             return [
                 provider_python(binary("serena")),
                 "-I",

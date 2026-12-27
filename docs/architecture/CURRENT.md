@@ -2606,11 +2606,12 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Scoped verification at this stamp covers the optional
-  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  remain in place. Shared Claude clients default to the SDK stdio relay.
+  Scoped verification covers correlated
   expiry errors, negotiated protocol headers and simultaneous clients on
   disposable providers. It uses
-  the qualified provider SDK. Default clients continue through Terse.
+  the qualified provider SDK. Codex and shared Claude clients launched
+  with `GENESIS_SERENA_SDK_STDIO=0` use Terse.
   Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.

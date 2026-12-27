@@ -80,7 +80,7 @@ async def check_clients(url, proxy, env, project, restart):
     ):
         names = await initialize(direct)
         await queries(direct)
-        # Exercise the opt-in SDK transport alongside the stock proxy and
+        # Exercise the shared Claude SDK transport alongside the stock proxy and
         # direct client, including a real language-server request and EOF.
         sdk = StdioServerParameters(
             command=sys.executable,
