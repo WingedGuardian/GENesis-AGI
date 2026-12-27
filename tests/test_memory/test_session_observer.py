@@ -1257,6 +1257,45 @@ async def test_a_claim_on_the_repo_a_pr_url_names_covers_it(sessions_root, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("title", [
+    "Merged PR #5391 in other/voice",
+    "Merged other/voice PR #5391",
+])
+async def test_a_null_claim_does_not_cover_a_pr_the_words_place_in_another_repo(
+    sessions_root, monkeypatch, title
+):
+    calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    note = _merge_note(claims=[_claim()]) | {"title": title, "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert calls == []
+    assert "outcome:observed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("claims", "kept"), [
+    ([("a/b", 1), (None, 2)], True),
+    ([(None, 1), ("a/b", 2)], False),
+])
+async def test_each_pr_in_a_sentence_is_bound_to_its_own_repo(
+    sessions_root, monkeypatch, claims, kept
+):
+    _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    note = _merge_note(claims=[_claim(n, repo=r) for r, n in claims]) | {
+        "title": "Merged PR #1 in a/b and PR #2", "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert ("outcome:completed" if kept else "outcome:observed") in kw["tags"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_path_after_a_pr_is_not_its_repository(sessions_root, monkeypatch):
+    _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    note = _merge_note(claims=[_claim()]) | {
+        "title": "Merged PR #5391 in src/genesis/memory/session_observer.py", "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert "outcome:completed" in kw["tags"]
+
+
+@pytest.mark.asyncio
 async def test_a_claim_naming_the_configured_repo_covers_unnamed_prose(sessions_root, monkeypatch):
     _gh(monkeypatch, _forge(merged=_IN_WINDOW))
     kw = await _store_one(sessions_root, monkeypatch, _merge_note(claims=[_claim(repo="Owner/Repo")]))

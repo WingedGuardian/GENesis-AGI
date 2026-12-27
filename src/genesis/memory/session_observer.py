@@ -702,19 +702,22 @@ _PR_MENTION_RE = re.compile(
 # A bare space is not a separator, so a date after a number is not read as one.
 _LIST_SEP = r"(?:\s*,\s*(?:and\s+|&\s*)?|\s+and\s+|\s*[&/+]\s*)"
 _NUM_LIST = rf"#?\d{{1,7}}(?:{_LIST_SEP}#?\d{{1,7}})*"
+_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+# Each alternative names its pull requests and, where the form carries it, their
+# repository: "PR(s) <list>", a github.com/<repo>/pull/N URL, a bare /pull/N,
+# "<repo>#N", or "#<list>".
 _PR_LIST_RE = re.compile(
-    rf"(?:\bPRs?|\bpull[ -]requests?)\s*\(?\s*({_NUM_LIST})\b"
-    rf"|/pull/(\d{{1,7}})\b|{_HASH_REF}({_NUM_LIST})\b",
+    rf"(?:\bPRs?|\bpull[ -]requests?)\s*\(?\s*(?P<words>{_NUM_LIST})\b"
+    rf"|github\.com/(?P<urlrepo>{_REPO})/pull/(?P<url>\d{{1,7}})\b"
+    rf"|/pull/(?P<pull>\d{{1,7}})\b"
+    rf"|(?<![\w./-])(?P<hashrepo>{_REPO})#(?P<repohash>\d{{1,7}})\b"
+    rf"|{_HASH_REF}(?P<hash>{_NUM_LIST})\b",
     re.IGNORECASE,
 )
-# Repository names in a sentence: any whole owner/name token (not a longer path),
-# and the ones tied to a pull request number ("owner/name#N", a /pull/N URL).
-_REPO_TOKEN_RE = re.compile(r"(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\w/-])")
-_PR_REPO_RE = re.compile(
-    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d"
-    r"|(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d",
-    re.IGNORECASE,
-)
+# A list's repository from the words around it: "PR #5 in owner/name" after it,
+# or "owner/name PR #5" right before it.
+_REPO_AFTER_RE = re.compile(rf"\s+(?:in|on|of|from|to|at)\s+({_REPO})(?![\w/-])", re.IGNORECASE)
+_REPO_BEFORE_RE = re.compile(rf"(?<![\w./-])({_REPO})\s+$")
 # A merge the forge records a little after the last recorded activity is still it.
 _CLOCK_SLACK_S = 120.0
 # The hook stamps a tool call when it ends and a Bash call runs at most this long,
@@ -751,13 +754,21 @@ def _claims(value: object) -> list[tuple[int, str | None, str]] | None:
     return claims
 
 
-def _pr_numbers(sentence: str) -> list[tuple[int, int]]:
-    """(number, position) for every pull request the sentence names."""
-    found: list[tuple[int, int]] = []
+def _pr_numbers(sentence: str) -> list[tuple[int, int, str | None]]:
+    """(number, position, repository or None) for every pull request the sentence
+    names. The repository is the one its own form carries ("owner/name#N", a pull
+    URL), else one the words around a list name ("in owner/name", "owner/name PR"),
+    else None: the configured repository."""
+    found: list[tuple[int, int, str | None]] = []
     for m in _PR_LIST_RE.finditer(sentence):
-        group = next(g for g in (1, 2, 3) if m.group(g))
+        group = next(g for g in ("words", "url", "pull", "repohash", "hash") if m.group(g))
+        repo = m.group("urlrepo") or m.group("hashrepo")
+        if group in ("words", "hash"):
+            after = _REPO_AFTER_RE.match(sentence, m.end())
+            before = _REPO_BEFORE_RE.search(sentence[: m.start()])
+            repo = (after or before).group(1).rstrip(".") if (after or before) else None
         for d in re.finditer(r"\d{1,7}", m.group(group)):
-            found.append((int(d.group()), m.start(group) + d.start()))
+            found.append((int(d.group()), m.start(group) + d.start(), repo))
     return found
 
 
@@ -767,25 +778,18 @@ def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> b
     it and its neighbouring PR numbers (a list member with no word of its own by
     every word before it, else by every word in the sentence): if any is "merged"
     it needs a ``merged`` claim, else a ``merged`` or ``closed`` claim (a merged
-    PR is closed). A state sentence naming no number needs a claim of its
-    strictest kind. A claim on a repository other than ``default_repo`` covers a
-    sentence only when the sentence names that repository, so a claim cannot be
-    pointed at another repo's same-numbered pull request."""
+    PR is closed). The claim must also be on the PR's own repository
+    (``_pr_numbers``; a null claim and an unnamed repository both mean
+    ``default_repo``), so a claim cannot be pointed at another repository's
+    same-numbered pull request. A state sentence naming no number needs a claim
+    of its strictest kind."""
+
+    def key(repo: str | None) -> str:
+        return (repo or default_repo or "").lower()
+
     claims = note.claims or []
     for s in re.split(r"[.!?;]\s|\n", f"{note.title}\n{note.narrative}"):
         text = _NOT_A_CLAIM_RE.sub(" ", s)
-        default = default_repo.lower() if default_repo else None
-        tied = {(a or b).lower() for a, b in _PR_REPO_RE.findall(text)}
-        named = {t.rstrip(".").lower() for t in _REPO_TOKEN_RE.findall(text)} | tied
-        foreign = {r for r in tied if r != default}
-        here = [
-            (pr, action)
-            for pr, repo, action in claims
-            # null or configured: covers prose that ties no PR to another repo
-            if ((repo is None or repo.lower() == default) and not foreign)
-            # another repository: covers only prose that names it
-            or (repo is not None and repo.lower() != default and repo.lower() in named)
-        ]
         states = [(m.start(), "merged") for m in _MERGED_RE.finditer(text)]
         states += [(m.start(), "closed") for m in _CLOSED_RE.finditer(text)]
         if not states or not _PR_MENTION_RE.search(text):
@@ -794,11 +798,11 @@ def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> b
         if not numbers:
             strict = any(kind == "merged" for _at, kind in states)
             allowed = {"merged"} if strict else {"merged", "closed"}
-            if not any(action in allowed for _pr, action in here):
+            if not any(action in allowed for _pr, _repo, action in claims):
                 return True
             continue
-        numbers.sort(key=lambda na: na[1])
-        for i, (n, at) in enumerate(numbers):
+        numbers.sort(key=lambda nar: nar[1])
+        for i, (n, at, repo) in enumerate(numbers):
             prev = numbers[i - 1][1] if i else -1
             upto = numbers[i + 1][1] if i + 1 < len(numbers) else len(text)
             # Every state word between this PR and its neighbours binds it; a
@@ -807,7 +811,10 @@ def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> b
             if not kinds:
                 kinds = {kind for pos, kind in states if pos < at} or {kind for _p, kind in states}
             allowed = {"merged"} if "merged" in kinds else {"merged", "closed"}
-            if not any(pr == n and action in allowed for pr, action in here):
+            if not any(
+                pr == n and action in allowed and key(crepo) == key(repo)
+                for pr, crepo, action in claims
+            ):
                 return True
     return False
 

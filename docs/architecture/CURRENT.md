@@ -410,11 +410,12 @@ Easy-to-forget mechanisms:
   word in the sentence when none comes before it): if any is
   "merged" ("merged", "landed", "shipped", a merge "completed" or "succeeded")
   it needs a `merged` claim, else a `merged` or `closed` claim; a state sentence
-  naming no number needs a claim of its kind. A claim on a repository other
-  than the configured one covers a sentence only when the sentence names that
-  repository as a whole `owner/name` token; a null or configured-repo claim does
-  not cover a sentence that ties a pull request to another repository
-  (`owner/name#N` or a `github.com/owner/name/pull/N` URL). Negated or future wording ("not
+  naming no number needs a claim of its kind. Each pull request also has a
+  repository: the one its own form carries (`owner/name#N`, a
+  `github.com/owner/name/pull/N` URL), else one the words around it name ("PR #N
+  in owner/name", "owner/name PR #N"; a longer file path is not a repository),
+  else the configured one; the covering claim must be on that repository (a null
+  claim means the configured one). Negated or future wording ("not
   merged", "never merged", "to be merged", "will be merged", "once merged",
   "until merged", for example) and a base branch merged into a PR branch
   ("merged main into", "merged upstream into") are not claims.
