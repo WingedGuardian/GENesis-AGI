@@ -388,7 +388,12 @@ Easy-to-forget mechanisms:
   stops after two failed sessions (provider down). Every unsent line goes
   to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
   so the hook's 500 KB gate on its own file never counts it), and lines a hook
-  appended after the snapshot are re-read under the hook's flock. Notes are
+  appended after the snapshot are re-read under the hook's flock. That backlog is
+  the only retry path: the call asks the router not to dead-letter an exhausted
+  chain. Each provider attempt is cut off after the `session_observer` settings
+  domain's `attempt_timeout_s` (default 60 s, 10 to 70;
+  `memory/session_observer_config.py`, read at the start of each run), or after
+  half of what is left of the run when that is less. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap

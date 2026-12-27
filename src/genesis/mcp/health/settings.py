@@ -560,6 +560,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # re-read every 5-min tick
     ),
+    "session_observer": SettingsDomain(
+        name="session_observer",
+        description=(
+            "Session observer (tool activity → memory notes). "
+            "`attempt_timeout_s`: seconds one provider attempt may take before "
+            "the call moves to the next provider; a number from 10 to 70, "
+            "default 60. An invalid value falls back to the default and is "
+            "logged once. Read at the start of each observer run — no restart."
+        ),
+        config_filename="session_observer.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read at the start of every observer run
+    ),
     "voice_act": SettingsDomain(
         name="voice_act",
         description=(
@@ -2453,6 +2466,30 @@ def _validate_provider_outage_notify(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_session_observer(changes: dict) -> list[str]:
+    """Validate session-observer setting changes (see
+    genesis.memory.session_observer_config). The runtime already falls back to
+    the default on a bad value; this rejects bad WRITES so settings_update
+    reports the error instead of persisting a value that is then ignored."""
+    from genesis.memory.session_observer_config import (
+        ATTEMPT_TIMEOUT_MAX_S,
+        ATTEMPT_TIMEOUT_MIN_S,
+        parse_attempt_timeout,
+    )
+
+    errors: list[str] = []
+    valid_keys = ("attempt_timeout_s",)
+    for key, value in changes.items():
+        if key not in valid_keys:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
+        elif parse_attempt_timeout(value) is None:
+            errors.append(
+                f"'attempt_timeout_s' must be a number from {ATTEMPT_TIMEOUT_MIN_S} "
+                f"to {ATTEMPT_TIMEOUT_MAX_S}; got {value!r}"
+            )
+    return errors
+
+
 def _validate_codex_validator(changes: dict) -> list[str]:
     from genesis._config_overlay import merge_local_overlay
     from genesis.session_awareness.codex_validator_config import read_base, valid_gate
@@ -2477,6 +2514,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "ledger_escalation": _validate_ledger_escalation,
     "context_injection_watch": _validate_context_injection_watch,
     "provider_outage_notify": _validate_provider_outage_notify,
+    "session_observer": _validate_session_observer,
     "surplus_ideation_promotion": _validate_surplus_ideation_promotion,
     "memory_integrity": _validate_memory_integrity,
     "entity_adjudication": _validate_entity_adjudication,
