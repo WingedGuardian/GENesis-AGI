@@ -707,6 +707,14 @@ _PR_LIST_RE = re.compile(
     rf"|/pull/(\d{{1,7}})\b|{_HASH_REF}({_NUM_LIST})\b",
     re.IGNORECASE,
 )
+# Repository names in a sentence: any whole owner/name token (not a longer path),
+# and the ones tied to a pull request number ("owner/name#N", a /pull/N URL).
+_REPO_TOKEN_RE = re.compile(r"(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\w/-])")
+_PR_REPO_RE = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d"
+    r"|(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d",
+    re.IGNORECASE,
+)
 # A merge the forge records a little after the last recorded activity is still it.
 _CLOCK_SLACK_S = 120.0
 # The hook stamps a tool call when it ends and a Bash call runs at most this long,
@@ -766,13 +774,17 @@ def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> b
     claims = note.claims or []
     for s in re.split(r"[.!?;]\s|\n", f"{note.title}\n{note.narrative}"):
         text = _NOT_A_CLAIM_RE.sub(" ", s)
-        named = text.lower()
+        default = default_repo.lower() if default_repo else None
+        tied = {(a or b).lower() for a, b in _PR_REPO_RE.findall(text)}
+        named = {t.rstrip(".").lower() for t in _REPO_TOKEN_RE.findall(text)} | tied
+        foreign = {r for r in tied if r != default}
         here = [
             (pr, action)
             for pr, repo, action in claims
-            if repo is None
-            or (default_repo is not None and repo.lower() == default_repo.lower())
-            or repo.lower() in named
+            # null or configured: covers prose that ties no PR to another repo
+            if ((repo is None or repo.lower() == default) and not foreign)
+            # another repository: covers only prose that names it
+            or (repo is not None and repo.lower() != default and repo.lower() in named)
         ]
         states = [(m.start(), "merged") for m in _MERGED_RE.finditer(text)]
         states += [(m.start(), "closed") for m in _CLOSED_RE.finditer(text)]

@@ -1219,6 +1219,44 @@ async def test_a_claim_on_a_repo_the_note_does_not_name_does_not_cover_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Merged PR #5391 in evil/voice", "Merged PR #5391 in other/voice2"])
+async def test_a_lookalike_repo_name_in_the_prose_does_not_cover_a_claim(
+    sessions_root, monkeypatch, title
+):
+    calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    claim = _claim(repo="il/voice" if "evil" in title else "other/voice")
+    note = _merge_note(claims=[claim]) | {"title": title, "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert calls == []
+    assert "outcome:observed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", [
+    "Merged other/voice#5391",
+    "Merged https://github.com/other/voice/pull/5391",
+])
+async def test_a_null_repo_claim_does_not_cover_a_pr_tied_to_another_repo(
+    sessions_root, monkeypatch, title
+):
+    calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    note = _merge_note(claims=[_claim()]) | {"title": title, "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert calls == []
+    assert "outcome:observed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_on_the_repo_a_pr_url_names_covers_it(sessions_root, monkeypatch):
+    calls = _gh(monkeypatch, _forge(merged=_IN_WINDOW))
+    note = _merge_note(claims=[_claim(repo="other/voice")]) | {
+        "title": "Merged https://github.com/other/voice/pull/5391", "narrative": "n"}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert _repo_arg(calls[0]) == "--repo=other/voice"
+    assert "outcome:completed" in kw["tags"]
+
+
+@pytest.mark.asyncio
 async def test_a_claim_naming_the_configured_repo_covers_unnamed_prose(sessions_root, monkeypatch):
     _gh(monkeypatch, _forge(merged=_IN_WINDOW))
     kw = await _store_one(sessions_root, monkeypatch, _merge_note(claims=[_claim(repo="Owner/Repo")]))
