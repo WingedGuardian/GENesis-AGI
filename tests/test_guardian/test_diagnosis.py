@@ -559,8 +559,9 @@ class TestCCSubprocessTreeKill:
     it. Same for the `claude auth status` pre-flight probe."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["prevent", "allow"])
     @pytest.mark.parametrize("resolved", [None, {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}])
-    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved) -> None:
+    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved, mode) -> None:
         import asyncio as _asyncio
         from unittest.mock import AsyncMock, MagicMock
 
@@ -590,6 +591,7 @@ class TestCCSubprocessTreeKill:
             AsyncMock(return_value=resolved),
         )
         monkeypatch.setenv("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS", "1")
+        monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
 
         captured: dict = {}
         proc = MagicMock()
@@ -604,6 +606,7 @@ class TestCCSubprocessTreeKill:
 
         async def fake_exec(*args, **kwargs):
             captured.update(kwargs)
+            captured["argv"] = list(args)
             return proc
 
         monkeypatch.setattr(_asyncio, "create_subprocess_exec", fake_exec)
@@ -617,6 +620,16 @@ class TestCCSubprocessTreeKill:
         # The recovery brain is a dispatched session: function hooks off whether
         # the env is inherited or carries the fallback token (genesis.cc.child_env).
         assert captured["env"]["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"] == "0"
+        # No fork subagents in the owner-absent recovery brain; the exact rule,
+        # never a bare "Agent" (that would remove every subagent).
+        argv = captured["argv"]
+        # One value, comma-joined: the fork entry, and in prevent the tools that
+        # schedule a later turn (#5948, A5); the one-turn assignments in its env.
+        expected = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if mode == "prevent" else "Agent(fork)"
+        assert argv[argv.index("--disallowedTools") + 1] == expected
+        assert (captured["env"].get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == "1") is (mode == "prevent")
+        # The flag is variadic: an option must follow it, never the prompt.
+        assert argv[argv.index("--disallowedTools") + 2].startswith("-")
         if resolved:
             assert captured["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
 

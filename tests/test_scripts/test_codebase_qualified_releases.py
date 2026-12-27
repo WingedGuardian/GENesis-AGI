@@ -1,6 +1,8 @@
 """Qualified release selection never permits a different configured executable."""
 
+import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -27,8 +29,16 @@ def lookup(managed):
 def test_shipped_release_policy_is_immutable_and_keeps_old_identity(managed):
     select = lookup(managed)
     records = select.__globals__["RELEASES"]
-    assert set(records) == {managed.BUILD}
-    assert select(managed.BUILD) == dict(version="0.11.0", worker="v0.11.0-stock-worker")
+    v0121 = "77745491f0a9c346d6da23eed4d92b5feaa31a27a883c9faa4fa9f47c8183705"  # pragma: allowlist secret
+    assert set(records) == {managed.BUILD, v0121}
+    assert select(managed.BUILD) == dict(version="0.11.0", worker="v0.11.0-stock-worker", index_policy=None)
+    assert select(v0121) == dict(version="0.12.1", worker="v0.12.1-stock-worker", index_policy={
+        "index_max_files": "21200", "index_max_source_mb": "300"})
+    with pytest.raises(TypeError):
+        select(v0121)["index_policy"]["index_max_files"] = "off"
+    request = select.__globals__["worker_request"](
+        {"build": v0121, "main": "/repo"}, argparse.Namespace(mode="full", persistence="true"))
+    assert json.loads(request)["_cbm_index_policy"] == {"index_max_files": "21200", "index_max_source_mb": "300"}
     with pytest.raises(TypeError):
         records["unqualified"] = {}
     with pytest.raises(TypeError):

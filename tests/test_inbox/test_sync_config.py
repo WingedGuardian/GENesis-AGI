@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 
 from genesis.inbox import sync_config
 from genesis.inbox.config import load_inbox_config_from_string
@@ -155,6 +156,36 @@ def test_a_malformed_overlay_raises_instead_of_reading_as_off(monkeypatch, tmp_p
     monkeypatch.setattr(_config_overlay, "_user_config_dir", lambda: user_dir)
 
     with pytest.raises(ConfigOverlayError):
+        sync_config.load_sync_settings()
+    assert sync_config.main() == 1
+
+
+def test_a_malformed_base_raises_instead_of_syncing_the_fallback(
+    monkeypatch, tmp_path
+):
+    """A broken BASE must stop the sync (exit 1), not sync ``~/inbox``.
+
+    The remote lives in the overlay and ``watch_path`` in the (broken) base,
+    with no ``GENESIS_INBOX_PATH``: the lenient fallback would otherwise
+    hand the script the fallback directory and exit 0.
+    """
+    from genesis import _config_overlay
+
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    (repo / "config" / "inbox_monitor.yaml").write_text(
+        'inbox_monitor:\n  watch_path: "/tmp/custom-inbox"\n  bad: [\n'
+    )
+    user_dir = tmp_path / "user_config"
+    user_dir.mkdir()
+    (user_dir / "inbox_monitor.local.yaml").write_text(
+        'inbox_monitor:\n  sync_remote: "dropbox:vault"\n'
+    )
+    monkeypatch.setattr(_config_overlay, "_user_config_dir", lambda: user_dir)
+    monkeypatch.setattr(sync_config, "repo_root", lambda: repo)
+    monkeypatch.delenv("GENESIS_INBOX_PATH", raising=False)
+
+    with pytest.raises(yaml.YAMLError):
         sync_config.load_sync_settings()
     assert sync_config.main() == 1
 

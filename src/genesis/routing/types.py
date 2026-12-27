@@ -7,6 +7,27 @@ from enum import StrEnum
 from typing import Protocol
 
 
+class BeforeAttemptError(RuntimeError):
+    """A checked request could not be dispatched locally."""
+
+
+class BeforeAttemptTimeout(BeforeAttemptError):
+    """Local authorization exhausted the attempt budget before dispatch."""
+
+
+class BeforeAttemptUnavailable(BeforeAttemptError):
+    """The provider configuration has no verified authorization transport."""
+
+
+class BeforeAttemptAfterRedirect(BeforeAttemptError):
+    """A provider returned a redirect before the next request was denied."""
+
+    def __init__(self, denial: Exception, status_code: int) -> None:
+        super().__init__("Authorization stopped a redirected provider request")
+        self.denial = denial
+        self.status_code = status_code
+
+
 class ProviderState(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
@@ -173,6 +194,12 @@ class CallResult:
     # backpressure); retry_after_s then names the provider's own reset, and the
     # daily-budget ledger deselects the provider until it.
     daily_quota_exhausted: bool = False
+    # A 429 whose response HEADERS said how long to stay away (Retry-After) or
+    # that the account's limit is zero: seconds to skip this provider, at most
+    # 6 hours (retry.rate_limit_hold_s). Kept apart from retry_after_s, which
+    # names a DAILY quota's reset; the daily-budget ledger holds the provider
+    # in process memory for this long.
+    rate_limit_hold_s: float | None = None
     # Did the request actually REACH the provider? False only where the
     # delegate caught an exception carrying no HTTP status — DNS, socket and
     # TLS failures — which it reports as a synthesized 500 indistinguishable
@@ -198,6 +225,12 @@ class RoutingResult:
     failed_providers: tuple[str, ...] = ()
     error: str | None = None
     dead_lettered: bool = False
+    # True when the chain walk stopped at the aggregate wall-clock deadline
+    # (RetryPolicy.max_total_s) instead of exhausting every provider. The span
+    # classifier reads this because a deadline break can abandon the walk with
+    # attempts == 0 and no provider in `failed_providers` (max_total_s == 0) —
+    # indistinguishable from intentional non-execution by the result alone.
+    deadline_exceeded: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0

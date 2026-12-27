@@ -204,7 +204,7 @@ default_tools_approval_mode = "approve"
     return {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(home)}
 
 
-def trust_fixture_hook(binary: str, root: Path, env: dict[str, str]):
+def trust_fixture_hook(binary: str, root: Path, env: dict[str, str], events=("preToolUse",)):
     """Trust only the exact isolated fixture hash reported by native hooks/list."""
     driver = AppServer(binary, root, env)
     try:
@@ -213,12 +213,12 @@ def trust_fixture_hook(binary: str, root: Path, env: dict[str, str]):
         entries = listing["data"]
         assert len(entries) == 1 and not entries[0]["errors"], listing
         hooks = entries[0]["hooks"]
-        assert len(hooks) == 1, listing
-        hook = hooks[0]
-        assert hook["eventName"] == "preToolUse" and hook["trustStatus"] == "untrusted", hook
+        assert sorted(hook["eventName"] for hook in hooks) == sorted(events), listing
         with (root / "codex" / "config.toml").open("a") as config:
-            config.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\n')
-            config.write(f'trusted_hash = {json.dumps(hook["currentHash"])}\n')
+            for hook in hooks:
+                assert hook["trustStatus"] == "untrusted", hook
+                config.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\n')
+                config.write(f'trusted_hash = {json.dumps(hook["currentHash"])}\n')
     finally:
         driver.close()
     confirmation = AppServer(binary, root, env)
@@ -227,8 +227,10 @@ def trust_fixture_hook(binary: str, root: Path, env: dict[str, str]):
         verified = confirmation.request("hooks/list", {"cwds": [str(root / "workspace")]}, 2)
         assert len(verified["data"]) == 1 and not verified["data"][0]["errors"], verified
         trusted = verified["data"][0]["hooks"]
-        assert len(trusted) == 1 and trusted[0]["trustStatus"] == "trusted", verified
-        assert trusted[0]["key"] == hook["key"] and trusted[0]["currentHash"] == hook["currentHash"]
+        assert all(hook["trustStatus"] == "trusted" for hook in trusted), verified
+        assert [(hook["key"], hook["currentHash"]) for hook in trusted] == [
+            (hook["key"], hook["currentHash"]) for hook in hooks
+        ]
         effective = confirmation.request("config/read", {"includeLayers": False}, 3)["config"]
         assert effective["analytics"]["enabled"] is False, effective
         assert effective["model"] == "gpt-6.1-sol", effective

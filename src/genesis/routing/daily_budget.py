@@ -86,6 +86,32 @@ Semantics and invariants — read before changing:
 - Corrupt or missing state → zero counters (fail-open toward calling: this
   is cost optimization, and the 429s remain the backstop; a corrupt file
   must not silence a provider for a day).
+- **Rate-limit hold.** The ledger also holds a provider that keeps answering
+  429, so the chain walk stops spending an attempt on it at every call
+  (``held()``, checked by the router beside ``exhausted()``). Still
+  deselection, never a breaker trip. Two ways in:
+
+  * *by count*: 3 or more 429s in a row, the first at least 60 seconds ago,
+    hold the provider for 15 minutes. When that hold ends the next attempt
+    decides, however long after it comes: a success clears everything;
+    another 429 holds again at once
+    for twice as long, up to 6 hours. Three 429s inside a minute hold
+    nothing by themselves, though a run only ends on a success, never with
+    age, so they still count toward a later hold. A failure that is neither
+    (a 503, a timeout) changes nothing and does not break the run.
+  * *by the provider's word*: a 429 whose response headers carry
+    ``Retry-After`` or a zero rate limit (``CallResult.rate_limit_hold_s``)
+    holds at once for that long, at most 6 hours, without changing the
+    length the doubling works from.
+
+  A success ends every hold. Unlike the daily block this state is **process
+  memory only**: ``_holds`` is never written by ``_save`` or read by
+  ``_load``, a restart clears it (the provider is then tried again until a
+  hold re-forms), and each process, the server and every MCP child with its
+  own ledger object, learns its holds separately. A Router built with no
+  ledger holds nothing. The kill switch turns it off with the rest of the
+  ledger; the server reads its environment at startup, so flipping the
+  switch takes effect at the next restart (#2048).
 """
 
 from __future__ import annotations
@@ -94,12 +120,13 @@ import json
 import logging
 import math
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from genesis.env import daily_budget_disabled
-from genesis.routing.retry import _MAX_DAILY_RESET_S
+from genesis.routing.retry import _MAX_DAILY_RESET_S, MAX_RATE_LIMIT_HOLD_S
 from genesis.util.atomic import atomic_write_text
 
 if TYPE_CHECKING:
@@ -124,6 +151,46 @@ _NOT_USAGE_STATUSES = frozenset({408, 429})
 #: (Codex P2, PR #1624). Import-time is also too early to be correct — a test
 #: conftest or a CLI that sets GENESIS_HOME after import gets the stale path.
 _STATE_FILENAME = "routing_budget_state.json"
+
+#: Rate-limit hold by count (module docstring): this many 429s in a row, the
+#: first at least this long ago, start a hold of this length.
+_HOLD_MIN_REFUSALS = 3
+_HOLD_MIN_SPAN_S = 60.0
+_HOLD_FIRST_S = 15 * 60.0
+#: A hold the provider's headers asked for is logged at INFO from this length;
+#: a shorter one (seconds of ordinary backpressure) at DEBUG.
+_HOLD_LOG_INFO_S = 60.0
+
+
+@dataclass
+class _RateHold:
+    """One provider's run of consecutive 429s and the holds it has earned.
+
+    Process memory only: never persisted (see the module docstring).
+    """
+
+    model: str  # the model the refusals were for; a hold is void for another
+    first: datetime  # when the current run of consecutive 429s began
+    count: int = 0  # 429s in that run
+    until: datetime | None = None  # end of the latest hold by count
+    length_s: float = 0.0  # how long that hold was; the next one doubles it
+    header_until: datetime | None = None  # end of a hold the headers asked for
+
+
+def _valid_hold_s(value: object) -> float | None:
+    """A delegate-reported hold in seconds, bounded, or None.
+
+    Bounded HERE as well as in the header parser: any delegate can set the
+    field, and a hold is a deselection, so a bad value must never silence a
+    provider for longer than the cap.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    # Compare before converting: this rejects NaN and infinity, and never
+    # calls float() on an integer too large for one.
+    if not 0 < value < math.inf:
+        return None
+    return float(min(value, MAX_RATE_LIMIT_HOLD_S))
 
 
 def _state_file() -> Path:
@@ -201,6 +268,9 @@ class DailyBudgetLedger:
         # model it was spent on: the quota is per model, so a config that now
         # points the provider at another model is not blocked.
         self._blocked: dict[str, tuple[datetime, str]] = {}
+        # name -> rate-limit hold state. Process memory only: _save never
+        # writes it and _load never reads it (module docstring).
+        self._holds: dict[str, _RateHold] = {}
         self._lock = threading.RLock()
         self._load()
 
@@ -223,10 +293,83 @@ class DailyBudgetLedger:
             return True
         return cfg.tpd_limit is not None and entry["tokens"] >= cfg.tpd_limit
 
+    def held(self, cfg: ProviderConfig) -> bool:
+        """True while this provider is under a rate-limit hold: it kept
+        answering 429, or a 429's headers said to stay away (module
+        docstring). Always False under the kill switch."""
+        if daily_budget_disabled():
+            return False
+        with self._lock:
+            hold = self._holds.get(cfg.name)
+            if hold is None:
+                return False
+            if hold.model != cfg.model_id:
+                # The provider now points at another model: the refusals were
+                # not about this one.
+                del self._holds[cfg.name]
+                return False
+            now = self._clock()
+            return any(
+                end is not None and now < end for end in (hold.until, hold.header_until)
+            )
+
     def record(self, cfg: ProviderConfig, result: CallResult) -> bool:
         """Record atomically against concurrent pure dashboard readers."""
         with self._lock:
             return self._record(cfg, result)
+
+    def _record_hold(self, cfg: ProviderConfig, result: CallResult) -> None:
+        """Advance the provider's rate-limit hold state for one visit's outcome.
+
+        Called under the lock. Touches ``_holds`` only and never saves: the
+        hold is process memory (module docstring).
+        """
+        name = cfg.name
+        if result.success:
+            self._holds.pop(name, None)  # a success ends the run and every hold
+            return
+        if result.status_code != 429:
+            return  # a 503 or a timeout is neither a refusal nor a recovery
+        now = self._clock()
+        hold = self._holds.get(name)
+        if hold is None or hold.model != cfg.model_id:
+            hold = self._holds[name] = _RateHold(model=cfg.model_id, first=now)
+        hold.count += 1
+
+        asked = _valid_hold_s(result.rate_limit_hold_s)
+        if asked is not None:
+            end = now + timedelta(seconds=asked)
+            if hold.header_until is None or end > hold.header_until:
+                hold.header_until = end
+                logger.log(
+                    logging.INFO if asked >= _HOLD_LOG_INFO_S else logging.DEBUG,
+                    "Rate-limit hold: %s's 429 response headers ask for %.0fs; "
+                    "skipping it until then",
+                    name, asked,
+                )
+
+        if hold.until is not None and now < hold.until:
+            return  # an attempt already in flight when the hold began
+        if hold.until is not None:
+            # The first refusal after a hold ended: hold again, twice as long.
+            hold.length_s = min(2 * hold.length_s, float(MAX_RATE_LIMIT_HOLD_S))
+            logger.info(
+                "Rate-limit hold: %s refused again after its hold; skipping it for %.0fs",
+                name, hold.length_s,
+            )
+        elif (
+            hold.count >= _HOLD_MIN_REFUSALS
+            and (now - hold.first).total_seconds() >= _HOLD_MIN_SPAN_S
+        ):
+            hold.length_s = _HOLD_FIRST_S
+            logger.info(
+                "Rate-limit hold: %s answered 429 %d times in a row since %s; "
+                "skipping it for %.0fs",
+                name, hold.count, hold.first.isoformat(), hold.length_s,
+            )
+        else:
+            return
+        hold.until = now + timedelta(seconds=hold.length_s)
 
     def _record(self, cfg: ProviderConfig, result: CallResult) -> bool:
         """Record one provider visit's outcome against the daily counters.
@@ -246,6 +389,7 @@ class DailyBudgetLedger:
         """
         if daily_budget_disabled():
             return False
+        self._record_hold(cfg, result)
         if (
             result.status_code == 429
             and result.daily_quota_exhausted

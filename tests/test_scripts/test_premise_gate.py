@@ -991,7 +991,8 @@ def test_rule4_an_axis_label_event_runs_the_sync(action, name) -> None:
 
 
 def test_rule4_an_unrelated_label_event_does_nothing() -> None:
-    assert gate.decide(_labelled("labeled", labels=[], label="help wanted")) == gate.Plan()
+    # `help wanted` was the example here until rule 5 made invitation adds a trigger.
+    assert gate.decide(_labelled("labeled", labels=[], label="documentation")) == gate.Plan()
 
 
 def test_rule4_the_guard_path_never_touches_the_flag() -> None:
@@ -1049,3 +1050,241 @@ def test_rule4_the_label_job_runs_on_every_axis_prefix() -> None:
     cond = _workflow()["jobs"]["label"]["if"]
     for axis in gate._labels.AXES:
         assert f"startsWith(github.event.label.name, '{axis}:')" in cond, axis
+
+
+# -- rule 5: no contributor invitation on an issue that is waiting --------------
+
+
+@pytest.mark.parametrize("hold", ["blocked", "needs-architecture-session", "parked"])
+@pytest.mark.parametrize("invite", ["help wanted", "good first issue"])
+def test_rule5_a_hold_label_removes_the_invitation_on_open(hold: str, invite: str) -> None:
+    # `proposal` mirrors the body on open/edit, so it is covered by the in-run
+    # proposal test below, not by a hand-set label here.
+    plan = gate.decide(_event("opened", _COMPLETE, labels=[invite, hold]))
+    assert invite in plan.remove
+
+
+def test_rule5_both_invitations_go_together() -> None:
+    plan = gate.decide(
+        _event("edited", _COMPLETE, labels=["help wanted", "good first issue", "blocked"])
+    )
+    assert {"help wanted", "good first issue"} <= set(plan.remove)
+
+
+def test_rule5_no_hold_keeps_the_invitation() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["help wanted"]))
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_a_proposal_the_gate_adds_in_this_run_counts() -> None:
+    # A label added with the workflow's token starts no new run, so the same run
+    # must see its own proposal add.
+    body = _NINE.replace("Stated: docs/x.md:40", "Stated: nowhere")
+    plan = gate.decide(_event("opened", body, labels=["help wanted"]))
+    assert "proposal" in plan.add
+    assert "help wanted" in plan.remove
+
+
+@pytest.mark.parametrize("changed", ["blocked", "parked", "needs-architecture-session"])
+def test_rule5_adding_a_hold_label_removes_the_invitation(changed: str) -> None:
+    plan = gate.decide(_event("labeled", _COMPLETE, labels=["help wanted", changed], label=changed))
+    assert plan.remove == ["help wanted"] and plan.add == [] and not plan.comment
+
+
+def test_rule5_adding_an_invitation_to_a_blocked_issue_removes_it() -> None:
+    plan = gate.decide(
+        _event(
+            "labeled", _COMPLETE, labels=["good first issue", "blocked"], label="good first issue"
+        )
+    )
+    assert plan.remove == ["good first issue"] and plan.add == []
+
+
+def test_rule5_a_hold_label_event_runs_the_whole_label_job() -> None:
+    # The run a hold-label add starts may be the only one that survives the
+    # concurrency group, so it applies rules 1-4 too, as a bug/axis relabel does.
+    plan = gate.decide(
+        _event("labeled", "Just a bug report.", labels=["blocked", "help wanted"], label="blocked")
+    )
+    assert "premises-missing" in plan.add and "help wanted" in plan.remove
+
+
+def test_rule5_a_stale_hand_set_proposal_does_not_remove_the_invitation() -> None:
+    # The full job re-syncs `proposal` from the body first, so a hand-set label the
+    # body does not support decides nothing (owner ruling 2026-11-15).
+    plan = gate.decide(
+        _event("labeled", _COMPLETE, labels=["proposal", "help wanted"], label="help wanted")
+    )
+    assert "proposal" in plan.remove and "help wanted" not in plan.remove
+
+
+def test_rule5_a_stale_proposal_in_another_case_does_not_remove_the_invitation() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["Proposal", "help wanted"]))
+    assert "Proposal" in plan.remove and "help wanted" not in plan.remove
+    assert "proposal" not in plan.add
+
+
+def test_rule5_first_timers_only_is_an_invitation_too() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["first-timers-only", "blocked"]))
+    assert "first-timers-only" in plan.remove
+
+
+def test_rule5_removes_nothing_when_the_current_labels_are_unreadable() -> None:
+    # The hold may have been cleared since the snapshot; a failed read leaves the
+    # snapshot marked STALE, and a wrong removal is never undone.
+    event = gate.live(
+        _event("labeled", _COMPLETE, labels=["blocked", "help wanted"], label="help wanted"),
+        view=lambda _n: None,
+    )
+    plan = gate.decide(event)
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_removes_nothing_when_the_read_has_no_label_list() -> None:
+    event = gate.live(
+        _event("labeled", _COMPLETE, labels=["blocked", "help wanted"], label="help wanted"),
+        view=lambda _n: {"body": _COMPLETE},
+    )
+    plan = gate.decide(event)
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_label_names_compare_without_case() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["Help Wanted", "Blocked"]))
+    assert "Help Wanted" in plan.remove
+
+
+def test_rule5_the_label_job_runs_on_hold_and_invitation_label_adds() -> None:
+    cond = _workflow()["jobs"]["label"]["if"]
+    for name in (*gate.INVITE_LABELS, *gate.HOLD_EVENT_LABELS, gate.DESIGN_LABEL):
+        assert f"github.event.label.name == '{name}'" in cond, name
+
+
+# -- rule 5, 2026-12-13: waiting states, gated kinds and design-decided ----------
+
+
+def test_rule5_maintainers_only_removes_the_invitation() -> None:
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", "maintainers-only"]))
+    assert "help wanted" in plan.remove
+
+
+def test_rule5_a_standing_premises_missing_removes_the_invitation() -> None:
+    labels = ["help wanted", "premises-missing"]
+    plan = gate.decide(_event("edited", "Just a bug report.", labels=labels))
+    assert "help wanted" in plan.remove
+
+
+@pytest.mark.parametrize("spelling", ["Premises-Missing", "PREMISES-MISSING"])
+def test_rule5_a_mixed_case_premises_missing_clears_and_keeps_the_invitation(spelling) -> None:
+    # The writer must match the hold the way rule 5 reads it (without case), or an
+    # answered issue keeps a stale hold and loses its invitation (PR #5754 round 1).
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", spelling]))
+    assert spelling in plan.remove and "help wanted" not in plan.remove
+
+
+def test_rule5_a_mixed_case_premises_missing_still_holds_while_unanswered() -> None:
+    plan = gate.decide(
+        _event("edited", "Just a bug report.", labels=["help wanted", "Premises-Missing"])
+    )
+    assert "help wanted" in plan.remove and gate.MISSING_LABEL not in plan.add
+
+
+def test_a_mixed_case_premises_missing_is_not_added_twice() -> None:
+    plan = gate.decide(_event("edited", "Just a bug report.", labels=["Premises-Missing"]))
+    assert gate.MISSING_LABEL not in plan.add
+
+
+def test_rule5_premises_answered_in_this_run_lift_that_hold() -> None:
+    # Rule 2 removes premises-missing once the body answers them; rule 5 judges the
+    # labels as the run leaves them, so that hold no longer strips.
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", "premises-missing"]))
+    assert "premises-missing" in plan.remove and "help wanted" not in plan.remove
+
+
+def test_rule5_needs_genesis_instance_is_an_invitation() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["needs-genesis-instance", "blocked"]))
+    assert "needs-genesis-instance" in plan.remove
+
+
+def test_rule5_a_premises_missing_the_gate_adds_in_this_run_counts() -> None:
+    plan = gate.decide(_event("opened", "Just a bug report.", labels=["help wanted"]))
+    assert "premises-missing" in plan.add and "help wanted" in plan.remove
+
+
+@pytest.mark.parametrize("kind", ["kind:gap", "kind:hardening", "kind:tracking", "Kind:Gap"])
+def test_rule5_a_gated_kind_without_design_decided_loses_the_invitation(kind: str) -> None:
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", kind]))
+    assert "help wanted" in plan.remove
+
+
+@pytest.mark.parametrize("decided", ["design-decided", "Design-Decided"])
+def test_rule5_design_decided_keeps_the_invitation_on_a_gated_kind(decided: str) -> None:
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", "kind:gap", decided]))
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_a_hold_label_beats_design_decided() -> None:
+    labels = ["help wanted", "kind:gap", "design-decided", "maintainers-only"]
+    plan = gate.decide(_event("edited", _COMPLETE, labels=labels))
+    assert "help wanted" in plan.remove
+
+
+@pytest.mark.parametrize("kind", ["kind:defect", "kind:docs"])
+def test_rule5_an_ungated_kind_keeps_the_invitation(kind: str) -> None:
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", kind]))
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_an_issue_with_no_kind_keeps_the_invitation() -> None:
+    plan = gate.decide(_event("edited", _COMPLETE, labels=["help wanted", "area:memory"]))
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_two_kinds_with_one_gated_count_as_gated() -> None:
+    labels = ["help wanted", "kind:defect", "kind:gap"]
+    plan = gate.decide(_event("edited", _COMPLETE, labels=labels))
+    assert "help wanted" in plan.remove
+
+
+def test_rule5_removing_design_decided_runs_the_job_and_strips() -> None:
+    plan = gate.decide(
+        _event("unlabeled", _COMPLETE, labels=["help wanted", "kind:gap"], label="design-decided")
+    )
+    assert "help wanted" in plan.remove
+
+
+def test_rule5_adding_design_decided_runs_the_job_and_keeps() -> None:
+    # The canary: the area/source/priority axes are missing, so the label job (rule
+    # 4) flags labels-missing only if this event actually ran it.
+    labels = ["help wanted", "kind:gap", "design-decided"]
+    plan = gate.decide(
+        _labelled("labeled", labels=labels, label="design-decided", body=_NINE_FULL)
+    )
+    assert _FLAG in plan.add and gate.MISSING_LABEL not in plan.add
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_adding_maintainers_only_runs_the_whole_label_job() -> None:
+    labels = ["help wanted", "maintainers-only"]
+    plan = gate.decide(_event("labeled", _COMPLETE, labels=labels, label="maintainers-only"))
+    assert plan.remove == ["help wanted"]
+
+
+def test_rule5_the_label_job_runs_on_design_decided_removal() -> None:
+    # The workflow `if:` admits `unlabeled` only for the first group; design-decided
+    # must be in it, or removing the label strips nothing.
+    cond = _workflow()["jobs"]["label"]["if"]
+    first_group = cond.split("|| (github.event.action == 'labeled'")[0]
+    assert "github.event.action == 'unlabeled'" in first_group
+    assert f"github.event.label.name == '{gate.DESIGN_LABEL}'" in first_group
+
+
+@pytest.mark.parametrize(
+    "name",
+    [*gate.INVITE_LABELS, *gate.HOLD_EVENT_LABELS, gate.DESIGN_LABEL, "bug", "kind:gap"],
+)
+def test_rule5_every_label_the_workflow_admits_runs_the_label_job(name: str) -> None:
+    # Parity: an event the workflow runs for must not return an empty plan by
+    # skipping the label job (a no-op run can displace a pending real one).
+    plan = gate.decide(_event("labeled", "Just a bug report.", labels=[name], label=name))
+    assert "premises-missing" in plan.add, name

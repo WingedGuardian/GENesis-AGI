@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import headless_deny, pin_dispatched_env
 from genesis.cc.types import model_name_supports_effort
 from genesis.guardian.briefing import read_guardian_briefing
 from genesis.guardian.collector import DiagnosticSnapshot
@@ -654,6 +654,12 @@ class DiagnosisEngine:
             *(["--effort", self._config.cc.effort] if _include_effort else []),
             "--max-turns", str(self._config.cc.max_turns),
             "--dangerously-skip-permissions",
+            # No fork subagents in an owner-absent session (owner ruling
+            # 2026-12-16; genesis.cc.invoker.FORK_DENY), and no tool that
+            # schedules a later turn (#5948, genesis.cc.child_env). One value,
+            # comma-joined. The flag is variadic; the prompt goes in on stdin,
+            # so it cannot swallow it.
+            "--disallowedTools", ",".join(headless_deny()),
         ]
         cmd.extend(["--mcp-config", no_mcp_config, "--strict-mcp-config"])
 

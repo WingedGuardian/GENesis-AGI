@@ -171,11 +171,18 @@ _MCP_PROFILES: dict[str, list[str]] = {
     # read-only recon_github_read/search pair.
     "research": ["genesis-health", "genesis-memory", "genesis-recon"],
     "user_reflection": ["genesis-memory"],  # User ego: memory only, no health tools
+    "ego_cycle_user": ["genesis-memory", "genesis-ego"],
+    "ego_cycle_genesis": ["genesis-health", "genesis-memory", "genesis-ego"],
     "sentinel": ["genesis-health", "genesis-memory", "genesis-outreach"],
     "campaign": ["genesis-health", "genesis-memory", "genesis-outreach"],
     "community-responder": ["genesis-health", "genesis-outreach", "discord-bot"],
     "interop": ["genesis-health", "genesis-memory"],
     "mail": ["genesis-outreach"],  # Perimeter: outreach only, no memory/health
+}
+
+_MCP_PROFILE_ENV = {
+    "ego_cycle_user": {"genesis-ego": {"GENESIS_EGO_SOURCE": "user_ego_cycle"}},
+    "ego_cycle_genesis": {"genesis-ego": {"GENESIS_EGO_SOURCE": "genesis_ego_cycle"}},
 }
 
 
@@ -290,10 +297,19 @@ class SessionConfigBuilder:
             "skip_permissions": True,
         }
 
-    def _load_identity_block(self) -> str:
-        """Load SOUL.md + VOICE.md identity content."""
+    def _load_identity_block(self, *, learned: bool = True) -> str:
+        """SOUL.md + VOICE.md, then the owner's STEERING.md and, when *learned*,
+        the rules learned from the owner's corrections (empty unless the
+        learned_rules lever is live).
+
+        The owner's rules follow the identity text, or the minimal identity when
+        SOUL.md and VOICE.md are both missing, so they bind either way. The eval
+        bench passes ``learned=False``: the renderer rewrites the learned layer
+        after each capture batch, which would make its runs incomparable.
+        """
         from pathlib import Path
 
+        from genesis.identity.learned_read import learned_text
         from genesis.identity.paths import read_identity
 
         identity_dir = Path(__file__).resolve().parent.parent / "identity"
@@ -302,10 +318,17 @@ class SessionConfigBuilder:
             for text in (read_identity(n, identity_dir) for n in ("SOUL.md", "VOICE.md"))
             if text is not None
         ]
-        if parts:
-            return "\n\n---\n\n".join(parts)
-        logger.warning("SOUL.md not found, using minimal identity")
-        return "You are Genesis, an autonomous AI agent."
+        if not parts:
+            logger.warning("SOUL.md not found, using minimal identity")
+            parts = ["You are Genesis, an autonomous AI agent."]
+        steering = (read_identity("STEERING.md", identity_dir) or "").strip()
+        if steering:
+            parts.append(steering)
+        if learned:
+            rules = learned_text("global").strip()
+            if rules:
+                parts.append(rules)
+        return "\n\n---\n\n".join(parts)
 
     def build_mcp_config(self, profile: str = "full") -> str | None:
         """Generate MCP config file path for a session profile.
@@ -345,6 +368,7 @@ class SessionConfigBuilder:
         generated_dir = _generated_mcp_dir(config_dir)
         generated_path = generated_dir / f"{profile}_mcp.json"
         template_path = config_dir / "mcp.json.template"
+        profile_env = _MCP_PROFILE_ENV.get(profile, {})
 
         # Cache: skip regeneration if generated file is fresh.
         if (
@@ -352,7 +376,16 @@ class SessionConfigBuilder:
             and template_path.exists()
             and generated_path.stat().st_mtime >= template_path.stat().st_mtime
         ):
-            return str(generated_path)
+            if not profile_env:
+                return str(generated_path)
+            try:
+                cached = json.loads(generated_path.read_text(encoding="utf-8"))["mcpServers"]
+                if set(cached) == set(servers) and all(
+                    cached[server].get("env") == env for server, env in profile_env.items()
+                ):
+                    return str(generated_path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # Regenerate a missing or stale process profile.
 
         # Generate from template (shared substitution contract lives in
         # render_mcp_servers; this method only adds the mtime cache).
@@ -360,7 +393,16 @@ class SessionConfigBuilder:
             filtered = render_mcp_servers(
                 template_path, str(config_dir.parent), set(servers),
             )
+            for name, env in profile_env.items():
+                filtered["mcpServers"][name]["env"] = env
 
+            if profile_env:
+                from genesis.util.atomic import atomic_write_text
+
+                atomic_write_text(
+                    generated_path, json.dumps(filtered, indent=2) + "\n", encoding="utf-8",
+                )
+                return str(generated_path)
             os.makedirs(generated_dir, exist_ok=True)
             generated_path.write_text(
                 json.dumps(filtered, indent=2) + "\n", encoding="utf-8",

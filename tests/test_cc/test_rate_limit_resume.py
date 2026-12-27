@@ -12,6 +12,8 @@ import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from genesis.cc.rate_limit_resume import run_resume_tick
 from genesis.db.crud import cc_rate_limit_parks as parks
 from genesis.db.crud import direct_session_queue as dsq
@@ -230,3 +232,180 @@ async def test_the_tick_falls_back_when_there_is_no_runner(db, monkeypatch):
     await run_resume_tick(rt, now=NOW)
 
     assert recover.await_args.kwargs["live_session_ids"]() is None
+
+
+async def test_the_tick_closes_delivered_parks_before_it_reclaims(db, monkeypatch):
+    """A park whose retry completed is closed first, so the reclaim that follows
+    cannot send its work again."""
+    from unittest.mock import AsyncMock as _AM
+
+    _force(monkeypatch, "off")
+    order: list[str] = []
+    monkeypatch.setattr(
+        parks,
+        "close_delivered_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("close") or 0),
+    )
+    monkeypatch.setattr(
+        parks,
+        "recover_stale_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("reclaim") or 0),
+    )
+
+    await run_resume_tick(_rt(db), now=NOW)
+
+    assert order == ["close", "reclaim"]
+
+
+async def test_a_retry_a_restart_cut_off_stops_and_asks_the_owner(db, monkeypatch):
+    """The retry started and died part-way, so it may have acted: the tick does
+    not queue it again, and the alert says why and how to run it again."""
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+
+    _force(monkeypatch, "live")
+    rt = _rt(db)
+    pid = await _seed_due(db)
+    await parks.claim(db, pid)
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET claimed_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+        (pid,),
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}{pid}")
+    await cc_sessions.create(
+        db,
+        id="sess-cut",
+        session_type="background_task",
+        model="sonnet",
+        started_at="2026-12-07T10:00:00+00:00",
+        last_activity_at="2026-12-07T10:00:00+00:00",
+        status="expired",
+        source_tag="direct_session",
+    )
+    await dsq.mark_dispatched(db, qid, "sess-cut")
+    await db.commit()
+
+    await run_resume_tick(rt, now=NOW)
+
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+    assert await dsq.count_pending(db) == 0
+    call = rt._outreach_pipeline.submit.call_args[0][0]
+    assert "cut off" in call.context
+    # The park id leads: alert dedup compares only the first 200 characters.
+    assert call.context.startswith(f"Park {pid}: ")
+
+
+async def _cut_off_needs_user(db, *, dedup: str) -> str:
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+
+    pid = await _seed_due(db, dedup=dedup)
+    await parks.claim(db, pid)
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET claimed_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+        (pid,),
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}{pid}")
+    sid = f"sess-{pid}"
+    await cc_sessions.create(
+        db,
+        id=sid,
+        session_type="background_task",
+        model="sonnet",
+        started_at="2026-12-07T10:00:00+00:00",
+        last_activity_at="2026-12-07T10:00:00+00:00",
+        status="expired",
+        source_tag="direct_session",
+    )
+    await dsq.mark_dispatched(db, qid, sid)
+    await db.commit()
+    await parks.recover_stale_resuming(db, max_age_s=0)
+    return pid
+
+
+async def test_a_cut_off_park_alerts_once_then_closes(db, monkeypatch):
+    """Owner ruling: one alert. A delivered alert closes the park; an
+    undelivered one leaves it to try again next tick."""
+    from types import SimpleNamespace
+
+    from genesis.outreach.types import OutreachStatus
+
+    _force(monkeypatch, "live")
+    rt = _rt(db)
+    pid = await _cut_off_needs_user(db, dedup="k-once")
+
+    for result in (
+        SimpleNamespace(status=OutreachStatus.IGNORED, error="no adapter"),
+        SimpleNamespace(status=OutreachStatus.FAILED, error="Content scan quarantine: x"),
+    ):
+        rt._outreach_pipeline.submit = AsyncMock(return_value=result)
+        await run_resume_tick(rt, now=NOW)
+        assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+
+    rt._outreach_pipeline.submit = AsyncMock(
+        return_value=SimpleNamespace(status=OutreachStatus.DELIVERED)
+    )
+    await run_resume_tick(rt, now=NOW)
+    assert (await parks.get_by_id(db, pid))["status"] == "cancelled"
+
+    rt._outreach_pipeline.submit = AsyncMock()
+    await run_resume_tick(rt, now=NOW)
+    rt._outreach_pipeline.submit.assert_not_awaited()
+
+
+async def test_a_new_cut_off_park_is_alerted_past_fifty_older_ones(db, monkeypatch):
+    _force(monkeypatch, "live")
+    rt = _rt(db)
+    for i in range(50):
+        old = await _seed_due(db, dedup=f"k-old-{i}")
+        await db.execute(
+            "UPDATE cc_rate_limit_parks SET status='needs_user' WHERE id=?", (old,)
+        )
+    await db.commit()
+    pid = await _cut_off_needs_user(db, dedup="k-new")
+    await run_resume_tick(rt, now=NOW)
+    contexts = [c.args[0].context for c in rt._outreach_pipeline.submit.await_args_list]
+    assert any(c.startswith(f"Park {pid}: ") for c in contexts)
+
+
+@pytest.mark.parametrize("queued", [True, False])
+async def test_a_failed_alert_closes_the_park_only_when_its_retry_is_queued(
+    db, monkeypatch, queued
+):
+    """A failed send whose retry is open in the deferred queue will reach the
+    owner, and alerting again would send it twice: the park closes. A failure
+    whose retry was never queued (the pipeline swallows that) leaves it open."""
+    import json as _json
+    from types import SimpleNamespace
+
+    from genesis.db.crud import deferred_work
+    from genesis.outreach.types import OutreachStatus
+
+    _force(monkeypatch, "live")
+    rt = _rt(db)
+    pid = await _cut_off_needs_user(db, dedup=f"k-queued-{queued}")
+
+    async def _submit(request):
+        if queued:
+            await deferred_work.create(
+                db,
+                id=f"dw-{pid}",
+                work_type="outreach_delivery",
+                priority=50,
+                payload_json=_json.dumps(
+                    {
+                        "topic": request.topic,
+                        "category": request.category.value,
+                        "signal_type": request.signal_type,
+                    }
+                ),
+                deferred_at="2026-12-09T00:00:00+00:00",
+                deferred_reason="telegram timeout",
+                created_at="2026-12-09T00:00:00+00:00",
+            )
+        return SimpleNamespace(status=OutreachStatus.FAILED, error="telegram timeout")
+
+    rt._outreach_pipeline.submit = _submit
+    await run_resume_tick(rt, now=NOW)
+    assert (await parks.get_by_id(db, pid))["status"] == ("cancelled" if queued else "needs_user")
+

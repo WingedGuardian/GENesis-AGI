@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from genesis.cc.types import is_owner_attended_channel
 from genesis.learning.classification.attribution import route_learning_signals
 from genesis.learning.classification.delta import DeltaAssessor
 from genesis.learning.classification.outcome import OutcomeClassifier
@@ -28,21 +26,18 @@ logger = logging.getLogger(__name__)
 # Channels driven by Genesis's autonomous subsystems rather than direct user
 # input. Used to gate behaviors that should fire only on autonomous activity
 # (e.g., aggressive SUCCESS-path procedure extraction) and to gate behaviors
-# that should fire only on foreground activity (e.g., STEERING.md auto-update).
+# that should fire only on foreground activity (e.g., the BIS correction log).
 _AUTONOMOUS_CHANNELS = {"inbox", "mail", "reflection", "surplus"}
 
-# WS-3 gate-2 (identity): channel -> origin for a steering-rule write. An
-# ALLOW-map of positively-owner channels (ChannelType StrEnum values; all four
-# are owner-gated surfaces), defaulting fail-closed to external_untrusted --
-# deliberately the OPPOSITE polarity of _AUTONOMOUS_CHANNELS above, which is a
-# deny-list that fails OPEN for any new/unlisted channel. `voice` is absent on
-# purpose: ambient multi-speaker STT means user_text can be a non-owner human
-# in the room. The gate only OBSERVES (shadow) -- a deny-list escape that
-# writes a steering rule now produces a would-block row instead of being
-# invisible.
-# WARNING to the next editor: this map now has a SECOND, ENFORCING consumer --
-# _PROCEDURE_EXTRACTION_CHANNELS below derives its owner half from here. Adding
-# a `"x": "owner"` entry for the shadow classifier also grants `x` procedure-
+# WS-3: channel -> origin. An ALLOW-map of positively-owner channels (ChannelType
+# StrEnum values; all four are owner-gated surfaces), defaulting fail-closed to
+# external_untrusted -- deliberately the OPPOSITE polarity of _AUTONOMOUS_CHANNELS
+# above, which is a deny-list that fails OPEN for any new/unlisted channel.
+# `voice` is absent on purpose: ambient multi-speaker STT means user_text can be
+# a non-owner human in the room. (It first classified the STEERING.local.md
+# write, which this pipeline no longer makes.)
+# WARNING to the next editor: _PROCEDURE_EXTRACTION_CHANNELS below derives its
+# owner half from here. Adding a `"x": "owner"` entry grants `x` procedure-
 # extraction eligibility, so the test pins that set literally; expect it to fail.
 _CHANNEL_ORIGIN = {
     "terminal": "owner",
@@ -50,9 +45,7 @@ _CHANNEL_ORIGIN = {
     "whatsapp": "owner",
     "web": "owner",
     # Enumerated but deliberately NOT "owner": an agent-connector conversation
-    # is external. Present so its routine refusals log INFO instead of firing
-    # the not-enumerated WARNING at every turn, which would make that signal
-    # routine — the exact degradation the comment below warns about.
+    # is external.
     "agent": "external_untrusted",
 }
 
@@ -83,90 +76,6 @@ _OWNER_CHANNELS = frozenset(
 )
 _PROCEDURE_EXTRACTION_CHANNELS = _OWNER_CHANNELS | _SELF_COGNITION_CHANNELS
 
-# Channels that may write a STEERING.md rule. DELIBERATELY NARROWER than
-# _PROCEDURE_EXTRACTION_CHANNELS, and the difference is the load-bearing part.
-# Two independent reasons for the gap, and neither survives collapsing them:
-#
-#   * Extraction also admits Genesis's own cognition (reflection/surplus). A
-#     procedure derived from Genesis's own work is legitimate institutional
-#     knowledge; Genesis authoring the USER's identity file is not.
-#   * Extraction admits the whole `_CHANNEL_ORIGIN` owner map; this gate takes
-#     the STRICTER `cc.types.is_owner_attended_channel`, which counts only
-#     terminal + telegram. Its docstring calls itself "the one predicate for
-#     owner-vs-gateway trust at the conversation boundary", and both
-#     task_detected_origin and the CC `supervised` flag already derive from it
-#     -- so deriving here too is what stops a THIRD notion of owner-trust
-#     existing next to those two. The practical difference is `web`: every
-#     OpenClaw HTTP completion arrives on it and its user_text is whatever the
-#     caller sent, which is not a thing that may write the user's identity file.
-#
-# Derived by CALLING the predicate, never by copying its channel set -- but be
-# precise about what that buys, because the obvious stronger claim is false: the
-# gate tracks a NARROWING of the predicate automatically, and tracks a widening
-# only for channels `_CHANNEL_ORIGIN` already classifies. A predicate widened to
-# some channel nobody has classified does NOT reach here. That lag is safe by
-# direction (narrower, never wider), not automatic, and the literal pin in
-# test_steering_set_is_owner_attended_only_and_narrower is what makes drift in
-# EITHER direction fail loudly.
-#
-# The universe is `_CHANNEL_ORIGIN` -- every channel anyone has classified --
-# and deliberately NOT `_PROCEDURE_EXTRACTION_CHANNELS`. Deriving one gate from
-# the other reads a set whose stated purpose is a different question, and makes
-# "steering is a strict subset of extraction" true by construction (A ∩ B ⊂ B)
-# rather than a claim worth asserting. Two independent derivations, one real
-# assertion between them.
-#
-# Do NOT "simplify" the two gates into one: doing so either grants Genesis
-# authorship of STEERING.md or strips reflection/surplus of procedure extraction.
-_STEERING_CHANNELS = frozenset(
-    channel for channel in _CHANNEL_ORIGIN if is_owner_attended_channel(channel)
-)
-
-
-# A STEERING.md rule must READ as a terse imperative directive addressed to
-# Genesis — not a chatty, multi-sentence status update. This guard is why the
-# 2026-06-30 incident (a benign, multi-sentence user status update that merely
-# contained the word "never" mid-sentence) could NOT be written as a "hard
-# constraint" even though the outcome classifier mislabeled it approach_failure.
-# It is DEFENSE-IN-DEPTH: the
-# root fix is the outcome classifier, but this makes a mis-classification unable
-# to corrupt an identity file on its own. Fail-CLOSED by design — missing a real
-# correction is cheap (BIS still captures it; the user can restate directively),
-# writing a non-directive as a hard constraint is the failure we prevent.
-_DIRECTIVE_START = re.compile(
-    r"^(never|don'?t|do not|stop|always|must not|"
-    r"please\s+(?:don'?t|do not|never|stop|always)|"
-    r"you\s+(?:must|should|shouldn'?t|need to|can'?t|cannot|never|always))\b",
-    re.IGNORECASE,
-)
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_MAX_DIRECTIVE_WORDS = 30
-
-
-def _looks_like_directive(user_text: str) -> bool:
-    """True if *user_text* reads as a terse imperative directive to Genesis.
-
-    Three layers, all must pass: (1) at most two sentences, (2) at most
-    ``_MAX_DIRECTIVE_WORDS`` words, (3) opens with an imperative verb or an
-    explicit "you must/should…" addressed to Genesis. Fail-CLOSED: anything
-    that is not clearly a directive is rejected.
-
-    Note: the sentence split treats an abbreviation's period (``e.g.``, ``U.S.``)
-    as a sentence terminator, so a terse directive containing one is rejected.
-    This is intentional — fail-closed prefers dropping a legit directive (the
-    user can restate it, and BIS still captures the raw correction) over risking
-    a chatty message becoming a hard constraint.
-    """
-    text = (user_text or "").strip()
-    if not text:
-        return False
-    sentences = [s for s in _SENTENCE_SPLIT.split(text) if s.strip()]
-    if len(sentences) > 2:
-        return False
-    if len(text.split()) > _MAX_DIRECTIVE_WORDS:
-        return False
-    return bool(_DIRECTIVE_START.match(text))
-
 
 def build_triage_pipeline(
     *,
@@ -178,7 +87,6 @@ def build_triage_pipeline(
     event_bus: Any | None = None,
     router: Any | None = None,
     runtime: Any | None = None,
-    identity_loader: Any | None = None,
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """Build the post-response triage pipeline callable.
 
@@ -357,58 +265,13 @@ def build_triage_pipeline(
             except Exception:
                 logger.error("Procedure extraction failed (non-fatal)", exc_info=True)
 
-        # 6.6. STEERING.md auto-population from user corrections
-        # Only extract from foreground user sessions — autonomous pipelines
-        # (inbox, mail, reflection) must never write to identity files.
-        # This deny-list is NOT what protects the identity file: it fails OPEN
-        # for `voice` and for any channel nobody listed. The steering WRITE
-        # carries its own fail-closed owner allow-list, applied inside
-        # _extract_steering_rule (_STEERING_CHANNELS). This condition is left as
-        # it was so it keeps scoping the BIS correction capture below, which is
-        # a different question with a different answer.
-        if (
-            outcome == OutcomeClass.APPROACH_FAILURE
-            and identity_loader is not None
-            and summary.channel not in _AUTONOMOUS_CHANNELS
-        ):
-            try:
-                written_rule = _extract_steering_rule(summary, identity_loader)
-                if written_rule:
-                    # WS-3 B1 gate-2 (identity): shadow-record the steering
-                    # write, classified by CHANNEL (allow-map, fail-closed to
-                    # external_untrusted).
-                    # This no longer OBSERVES a deny-list escape, and the old
-                    # comment saying it did is retired: the owner allow-list now
-                    # lives INSIDE _extract_steering_rule, so a written_rule
-                    # implies an owner channel, origin_class is always "owner",
-                    # and is_blockable() short-circuits this to zero rows BY
-                    # DESIGN. Kept as the structural emit point -- if a non-owner
-                    # path ever reaches a write again, this records it instead of
-                    # staying silent -- and the `.get` default stays fail-closed
-                    # for that reason, though it is unreachable today. The
-                    # REFUSAL is what carries the signal now, logged at the gate.
-                    # Best-effort, never raises; counts only, never content.
-                    from genesis.memory.provenance import ORIGIN_EXTERNAL_UNTRUSTED
-                    from genesis.security import immunity_shadow
-
-                    await immunity_shadow.record_would_block(
-                        gate="identity",
-                        source_kind="identity_write",
-                        source_ref="learning/pipeline.py::_run_pipeline",
-                        process="server",
-                        blockable_count=1,
-                        origin_class=_CHANNEL_ORIGIN.get(
-                            summary.channel,
-                            ORIGIN_EXTERNAL_UNTRUSTED,
-                        ),
-                        db=db,
-                        detail={"mode": "steering", "channel": summary.channel},
-                    )
-            except Exception:
-                logger.error("Steering rule extraction failed (non-fatal)", exc_info=True)
-
+        # 6.6. Owner corrections. Learned rules are captured by the conversation
+        # loop (cc/conversation.py); the pipeline never writes STEERING.local.md,
+        # which only the owner edits (spec S6). BIS keeps the raw correction of a
+        # foreground approach failure.
+        if outcome == OutcomeClass.APPROACH_FAILURE and summary.channel not in _AUTONOMOUS_CHANNELS:
             # 6.7. BIS: capture raw correction for future theme clustering
-            # GROUNDWORK(bis): Additive — steering rule behavior unchanged.
+            # GROUNDWORK(bis): Additive.
             try:
                 await _record_behavioral_correction(
                     db,
@@ -430,72 +293,6 @@ def build_triage_pipeline(
                 category="learning",
                 origin_class=obs_origin,
             )
-
-    def _extract_steering_rule(
-        summary: Any,
-        loader: Any,
-    ) -> str | None:
-        """Extract a steering rule from a user correction and add it to the
-        per-install STEERING.local.md layer.
-
-        Fires only on approach_failure (gated upstream). Two further layers, both
-        fail-CLOSED, both applied HERE so the write is gated at its own function
-        rather than relying on the caller:
-
-        1. CHANNEL — the rule's author must be the owner
-           (:data:`_STEERING_CHANNELS`). The enclosing block's deny-list did not
-           list `voice`, so an ambient multi-speaker STT session could write the
-           user's identity file while the block's own shadow record classified
-           that same write external_untrusted and let it through
-           (``record_would_block`` only OBSERVES).
-        2. SHAPE — the text must read as a terse imperative directive addressed
-           to Genesis; see :func:`_looks_like_directive`. This defends against a
-           mis-classified chatty status update becoming a "hard constraint" (the
-           2026-06-30 incident, where a benign Telegram DM containing "its never
-           too late" was captured verbatim as a rule).
-
-        Note: add_steering_rule() does synchronous file I/O (read + write
-        STEERING.local.md). Acceptable because the file is small and local, and
-        this runs in a fire-and-forget background task. The rule is stored
-        whole. `_looks_like_directive` bounds it to two sentences and
-        _MAX_DIRECTIVE_WORDS words, not characters; what bounds the injected
-        steering text is the session-start hook's part budget.
-        """
-        if summary.channel not in _STEERING_CHANNELS:
-            # Log the REFUSAL: it is the only signal this attempt produces. The
-            # shadow row below fires on a WRITE, and a refused attempt never
-            # reaches one — so without this line a channel repeatedly trying to
-            # author the user's identity file would be entirely invisible.
-            #
-            # But SEVERITY is split, because the steady state matters more than
-            # the sentence above. `web` is live — every OpenClaw completion
-            # arrives on it — and the §6.6 deny-list does not stop it, so every
-            # OpenClaw approach_failure reaches this line BY DESIGN. Logging
-            # that at WARNING would make the warning routine, which is exactly
-            # how a signal written to read as an attack stops being read. A
-            # channel `_CHANNEL_ORIGIN` has classified is expected here; one
-            # nobody enumerated is the case this was written for.
-            expected = summary.channel in _CHANNEL_ORIGIN
-            logger.log(
-                logging.INFO if expected else logging.WARNING,
-                "Steering write refused: channel %r is not owner-attended "
-                "(_STEERING_CHANNELS). STEERING.md is user-sovereign.",
-                summary.channel,
-            )
-            return None
-
-        user_text = (summary.user_text or "").strip()
-        if not _looks_like_directive(user_text):
-            return None
-
-        rule = user_text
-        if not loader.add_steering_rule(rule):
-            return None  # already in force: nothing written, nothing to emit
-        logger.info("Auto-added steering rule from user correction (%d chars)", len(rule))
-        # Return the written rule so the caller can distinguish a REAL write
-        # from a directive-filter reject (the WS-3 gate-2 emit fires only on
-        # actual writes -- a reject is a non-event).
-        return rule
 
     async def _record_behavioral_correction(
         db_conn: Any,

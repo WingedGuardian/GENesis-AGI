@@ -47,8 +47,10 @@ a useful redacted description necessarily enables concrete disclosure harm.
 Usage:
     file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
         --area area:memory --source source:session --priority priority:normal \\
-        --difficulty "help wanted" [--dry-run]
-    file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
+        [--dry-run]
+        (a gap, hardening or tracking issue defaults to --difficulty maintainers-only
+        and refuses an invitation; a maintainer applies design-decided on GitHub)
+    file_tracker_issue.py --title-file T --body-file B --kind kind:defect \\
         --area area:memory --priority priority:normal --difficulty "help wanted" \\
         --validation-pr N --validation-client codex|claude-code [--dry-run]
         (a validator filing is source:validation; --source may be omitted)
@@ -84,7 +86,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 VALIDATION_LABEL = "source:validation"
 VALIDATION_CLIENTS = {"codex": "Codex", "claude-code": "Claude Code"}
@@ -102,8 +104,18 @@ DIFFICULTY_LABELS = frozenset(
         "first-timers-only",
         "needs-genesis-instance",
         "help wanted",
+        "maintainers-only",
     }
 )
+# The difficulty values that invite outside contributors: everything but
+# ``maintainers-only``. Kinds whose design is a maintainer's call take none of them
+# (owner rulings 2026-12-12 and 2026-12-13); the premise gate strips one there
+# unless a maintainer applies ``design-decided``, which no filing tool may do, and
+# strips one beside any hold label (``maintainers-only`` and ``proposal`` included)
+# whatever else is set.
+INVITATION_LABELS = DIFFICULTY_LABELS - {"maintainers-only"}
+DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
+WAITING_DIFFICULTY = "maintainers-only"
 WRITE_PERMISSIONS = frozenset({"WRITE", "MAINTAIN", "ADMIN"})
 
 # A fork chain deeper than this is pathological; bound the walk so a cycle or a
@@ -155,6 +167,73 @@ def premise_refusal(body: str) -> str:
     if missing:
         reasons.append(premise_gate.sections_message(missing, body).rstrip("\n"))
     return "\n".join(reasons)
+
+
+def _issue_evidence():
+    """``issue_evidence`` (scripts/), or None when it cannot be imported."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import issue_evidence  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - reported by the caller
+        return None
+    return issue_evidence
+
+
+def evidence_refusal(body: str, labels: list[str]) -> str:
+    """Why ``body``'s Evidence section stops it being filed, or "" (spec R-40 to
+    R-43, applied here because no hook sees this script's gh call). A defect
+    (``kind:defect``) also owes a Cause line. A rule that cannot be loaded or
+    read refuses nothing, as ``premise_refusal`` does: it is said on stderr, and
+    the issue is filed unchecked for this rule."""
+    rule = _issue_evidence()
+    found = (
+        rule.problems(body, defect="kind:defect" in {x.casefold() for x in labels})
+        if rule
+        else None
+    )
+    if found is None:
+        _warn("the Evidence section was not checked (scripts/issue_evidence.py or its parser did not load)")
+        return ""
+    return rule.message(found) if found else ""
+
+
+def _issue_url(slug: str, posted: str) -> str | None:
+    """The issue URL in what ``create_issue`` returned, or None. That is the URL
+    gh printed, or, for a reconciled create (``<slug>#<n> (reconciled: ...)``),
+    issue ``n``'s canonical URL on ``slug``, the form ``_comment_identity`` binds.
+    Anything else is display text, which never becomes a follow-up's link."""
+    if re.fullmatch(r"https://[^\s/]+/[^\s/]+/[^\s/]+/issues/[1-9][0-9]*", posted):
+        return posted
+    m = re.fullmatch(re.escape(slug) + r"#([1-9][0-9]*) \(reconciled: .*\)", posted, re.DOTALL)
+    return f"https://github.com/{slug}/issues/{m.group(1)}" if m else None
+
+
+def _promote_tabled(body: str, posted: str, slug: str, *, validation: bool) -> None:
+    """Complete the tabled finding a ``Tabled:`` line names, now filed as the
+    issue ``posted`` names (spec R-45); a validator filing only prints the call,
+    because validators write private rows through the MCP tools alone. Never
+    raises: the issue is already filed."""
+    rule = _issue_evidence()
+    tabled = rule.tabled_id(body) if rule else None
+    if not tabled:
+        return
+    url = _issue_url(slug, posted)
+    if url is None:
+        _warn(
+            f"Tabled {tabled}: not completed, because the filing returned no issue URL; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url="<the issue URL>")
+        )
+        return
+    if validation:
+        note = (
+            f"Tabled {tabled}: a validator filing does not complete it; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url=url)
+        )
+    else:
+        note = rule.promote(tabled, url, timeout=2.0)
+    _warn(note)
 
 
 def _redact_home(text: str) -> str:
@@ -374,6 +453,41 @@ def check_permission(slug: str, run: Runner = _run) -> str:
     return str(perm)
 
 
+def check_labels_exist(slug: str, labels: Sequence[str], run: Runner = _run) -> None:
+    """Refuse when the tracker lacks a label this filing would send.
+
+    ``gh issue create`` rejects an unknown label, so without this a dry run
+    passes and the real run fails on every retry. One lookup per label; the
+    repo itself already answered ``check_permission``, so a 404 here means the
+    label is missing. Any other failure refuses too: unverified is not present.
+    """
+    missing = []
+    for name in labels:
+        try:
+            proc = run(["gh", "api", f"repos/{slug}/labels/{quote(name, safe='')}", "--silent"])
+        except subprocess.SubprocessError as exc:
+            raise Refused(
+                _redact_home(f"label check on {slug} did not complete ({exc}). Refusing to file.")
+            ) from exc
+        if proc.returncode == 0:
+            continue
+        err = proc.stderr or ""
+        if "404" in err or "Not Found" in err:
+            missing.append(name)
+            continue
+        raise Refused(
+            _redact_home(
+                f"label check failed on {slug}: {err.strip() or proc.returncode}. "
+                "Refusing to file — a failed lookup is not 'label present'."
+            )
+        )
+    if missing:
+        raise Refused(
+            f"{slug} has no label(s) {missing}. Create them first "
+            "(scripts/sync_issue_labels.py provisions the filer's labels), then file."
+        )
+
+
 def _normalize(title: str) -> str:
     """Fold case/whitespace/unicode so trivially-different titles compare equal."""
     return " ".join(unicodedata.normalize("NFKC", title).casefold().split())
@@ -447,14 +561,16 @@ def validate_labels(
     area: str | None,
     source: str | None,
     priority: str | None,
-    difficulty: str,
+    difficulty: str | None,
     *,
     validation: bool = False,
 ) -> list[str]:
     """The labels to file with: one per required axis (config/issue_labels.yaml)
-    plus the difficulty label. All are mandatory, and a nonexistent label makes
-    `gh` fail. A validator filing is ``source:validation``; any other source with
-    it is refused."""
+    plus the difficulty label. A nonexistent label makes `gh` fail. A validator
+    filing is ``source:validation``; any other source with it is refused. A gap,
+    hardening or tracking issue (``DESIGN_KINDS``) defaults to ``maintainers-only``
+    and refuses an invitation: its design waits on a maintainer. Other kinds name
+    their difficulty."""
     if validation:
         if source is not None and source.casefold() != VALIDATION_LABEL:
             raise Refused(f"a validator filing is {VALIDATION_LABEL}, not {source!r}")
@@ -483,10 +599,28 @@ def validate_labels(
                 "--priority priority:normal",
             ).rstrip("\n")
         )
+    gated = next((c for c in chosen if c.casefold() in DESIGN_KINDS), None)
+    if difficulty is None:
+        if gated is None:
+            raise Refused(
+                "--difficulty is required for this kind; one of: "
+                f"{', '.join(sorted(DIFFICULTY_LABELS))}."
+            )
+        difficulty = WAITING_DIFFICULTY
     if difficulty not in DIFFICULTY_LABELS:
         raise Refused(
             f"{difficulty!r} is not a real difficulty/environment label. Allowed: "
             f"{', '.join(sorted(DIFFICULTY_LABELS))}."
+        )
+    if gated is not None and difficulty in INVITATION_LABELS:
+        raise Refused(
+            f"{gated} waits on a maintainer's design, so it takes "
+            f"--difficulty {WAITING_DIFFICULTY} (the default when omitted), not "
+            f"{difficulty!r}. A maintainer who wants outside help edits the issue on "
+            f"GitHub: removes {WAITING_DIFFICULTY} and adds the invitation and "
+            "design-decided, once answer 2 names where the decision is recorded "
+            "('Stated: nowhere' keeps the gate's proposal label). The gate strips an "
+            "invitation beside any hold label."
         )
     return [*chosen, difficulty]
 
@@ -1131,7 +1265,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
             f"--{axis}", action="append", help=f"one {axis}: label from config/issue_labels.yaml"
         )
     ap.add_argument(
-        "--difficulty", help=f"one of: {', '.join(sorted(DIFFICULTY_LABELS))}"
+        "--difficulty",
+        help=f"one of: {', '.join(sorted(DIFFICULTY_LABELS))} (default "
+        f"{WAITING_DIFFICULTY} for kind:gap/hardening/tracking, which refuse an "
+        "invitation; required for other kinds)",
     )
     ap.add_argument("--comment-on", type=int, help="positive issue or PR number for a scanned timeline comment")
     ap.add_argument("--validation-pr", type=int, help="merged PR that the filing verifies")
@@ -1154,13 +1291,15 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         ):
             ap.error("--comment-on requires a positive number and accepts only comment options")
         return _comment_main(args, run)
-    required = [args.title_file, args.kind, args.area, args.priority, args.difficulty]
+    # --difficulty is judged with the kind in validate_labels: gated kinds default it.
+    required = [args.title_file, args.kind, args.area, args.priority]
     if args.validation_pr is None:
         required.append(args.source)  # a validator filing is source:validation
     if any(value is None for value in required):
         ap.error(
             "issue creation requires --title-file, --kind, --area, --source (implied "
-            "by --validation-pr), --priority and --difficulty"
+            "by --validation-pr) and --priority, and --difficulty except on "
+            "kind:gap/hardening/tracking"
         )
     if (None in validation and validation != (None, None)) or (
         args.validation_pr is not None and args.validation_pr <= 0
@@ -1236,6 +1375,9 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         refusal = premise_refusal(body)
         if refusal:
             raise Refused("the body is not ready to file:\n" + refusal)
+        refusal = evidence_refusal(body, labels)
+        if refusal:
+            raise Refused("the body does not say whether its problem was seen:\n" + refusal)
         if source:
             body = _with_attribution(body, source)
             body_bytes = body.encode("utf-8")
@@ -1262,6 +1404,7 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
 
         slug = resolve_tracker(run)
         perm = check_permission(slug, run)
+        check_labels_exist(slug, labels, run)
 
         # Lookup and creation are ONE critical section — see tracker_lock().
         with tracker_lock(slug):
@@ -1305,6 +1448,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
                     _redact_home(f"POSTED (could not write the URL to stdout): {posted}"),
                     file=sys.stderr,
                 )
+        try:
+            _promote_tabled(body, posted.strip(), slug, validation=args.validation_pr is not None)
+        except Exception as exc:  # noqa: BLE001 - the issue is posted; never report otherwise
+            _warn(f"the tabled follow-up was not completed ({type(exc).__name__}); finish it by hand")
         return _finish(0)
     except Indeterminate as exc:
         if posted:

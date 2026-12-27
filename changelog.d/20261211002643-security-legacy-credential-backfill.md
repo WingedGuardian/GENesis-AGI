@@ -1,0 +1,1 @@
+- Genesis now moves old inline credential references into held storage after startup and retires their former search copies. Authorized lookup still returns the value and description, and existing update keys continue to address the same entry.

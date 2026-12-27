@@ -69,6 +69,7 @@ class RetrievalResult:
     # doesn't read it) — consumers fall back to the (collection,
     # source_pipeline) re-derivation in security.immunity_shadow.
     origin_class: str | None = None
+    relay_voice_peer: str | None = None
 
 
 @dataclass(frozen=True)

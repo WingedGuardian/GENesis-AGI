@@ -1,12 +1,12 @@
-"""WS-3 gate-1 / gate-2 FULL-CHAIN E2E — the real production paths drive a
+"""WS-3 gate-1 FULL-CHAIN E2E — the real production path drives a
 shadow row end-to-end (real schema, real live config; stubs only at the LLM /
 embedding boundary).
 
 Complements the emit-contract tests: these prove the CHAIN — spine →
-``judge_multi_procedure`` → store → row, and triage pipeline → directive
-filter → steering write → row — which the per-link tests could not, including
-the never-block invariant and the reject-is-a-non-event rule at the REAL call
-sites. First run live against the deployed tree 2026-07-12 (post-B1 deploy).
+``judge_multi_procedure`` → store → row — which the per-link tests could not,
+including the never-block invariant at the REAL call site. (The triage
+pipeline's steering-write chain went with the write itself.) First run live
+against the deployed tree 2026-07-12 (post-B1 deploy).
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from unittest.mock import patch
 import aiosqlite
 import pytest
 
-from genesis.cc.types import CCOutput
 from genesis.db.crud import immunity_shadow as crud
 from genesis.db.schema import create_all_tables
 from genesis.learning.procedural import judge as judge_mod
@@ -124,100 +123,5 @@ async def test_gate1_judge_chain_end_to_end():
             )
         assert stored2, "control judge stored nothing"
         assert await crud.count(db) == 1, "first-party spine must not add a row"
-    finally:
-        await db.close()
-
-
-@pytest.mark.asyncio
-async def test_gate2_steering_chain_end_to_end():
-    """Real build_triage_pipeline → §6.6 → add_steering_rule → shadow row:
-    a non-owner channel (voice) is BLOCKED at the write; an owner channel
-    (telegram) writes with NO row; a directive-filter reject is a non-event.
-
-    Expectation changed 2026-09-06. Step 1 previously asserted that `voice`
-    WROTE the rule and recorded an external_untrusted shadow row — i.e. it
-    encoded the fail-OPEN deny-list as an invariant, observing the bad write
-    instead of preventing it. `_extract_steering_rule` now applies a fail-closed
-    owner allow-list (`_STEERING_CHANNELS`) before writing, so a non-owner
-    channel never reaches the write and the shadow emit below it is never
-    reached either. The shadow row is no longer the mechanism protecting
-    STEERING.md; the allow-list is.
-    """
-    from genesis.learning.pipeline import build_triage_pipeline
-    from genesis.learning.types import OutcomeClass, TriageDepth
-
-    db = await _fresh_db()
-    written: list[str] = []
-    try:
-
-        class _Triage:
-            async def classify(self, summary):
-                class _T:
-                    depth = TriageDepth.WORTH_THINKING
-                    rationale = "e2e"
-
-                return _T()
-
-        class _Outcome:
-            async def classify(self, summary):
-                return OutcomeClass.APPROACH_FAILURE
-
-        class _Delta:
-            async def assess(self, summary):
-                return None
-
-        class _Obs:
-            async def write(self, *args, **kwargs):
-                return None
-
-        class _Loader:
-            def add_steering_rule(self, rule):
-                written.append(rule)
-
-        # A REAL CCOutput, not a stand-in class. This was four class
-        # attributes mirroring part of the contract, and it broke the moment
-        # the real dataclass grew a field the pipeline reads. Building the real
-        # object makes that impossible: a new field with a default is inherited
-        # silently, and one without fails loudly at construction.
-        def _Out():
-            return CCOutput(
-                session_id="e2e-steer",
-                text="done.",
-                model_used="test",
-                cost_usd=0.0,
-                input_tokens=900,  # clears the prefilter token gate
-                output_tokens=100,
-                duration_ms=0,
-                exit_code=0,
-            )
-
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_Triage(),
-            outcome_classifier=_Outcome(),
-            delta_assessor=_Delta(),
-            observation_writer=_Obs(),
-            identity_loader=_Loader(),
-        )
-
-        # 1. voice (NOT in the owner allow-map): BLOCKED at the write, no row.
-        #    The refusal is logged, not recorded — the shadow emit sits below
-        #    the write and is never reached.
-        await pipeline(_Out(), "never use the old parser", "voice")
-        assert not written, "non-owner channel must not write a steering rule"
-        assert await crud.count(db) == 0, "blocked write must not emit a row"
-
-        # 2. telegram (owner): write happens, NO row (never-block invariant).
-        await pipeline(_Out(), "never use the old linter", "telegram")
-        assert len(written) == 1, "owner-channel steering write missing"
-        assert await crud.count(db) == 0, "owner channel must not add a row"
-
-        # 3. Non-directive on an OWNER channel: NO write, NO row (the reject is
-        #    a non-event). This MUST be an owner channel: on voice the channel
-        #    gate would fire first, and the assertion would pass without ever
-        #    exercising the shape filter it exists to test.
-        await pipeline(_Out(), "well anyway it is never too late to try", "telegram")
-        assert len(written) == 1, "non-directive must not write"
-        assert await crud.count(db) == 0, "directive reject must not emit"
     finally:
         await db.close()

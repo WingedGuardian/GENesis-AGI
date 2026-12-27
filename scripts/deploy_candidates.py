@@ -263,6 +263,8 @@ from deploy_candidates_core import (  # noqa: E402
 #: update.sh names its own pid here when it runs the rebuild after its stop: its
 #: "merging" row is then its restart guard, and where the move is recorded.
 OWN_STATE_PID = "DEPLOY_CANDIDATES_OWN_STATE_PID"
+#: The rollback tags of hand moves' own rows (record_move): ``<prefix><UTC>-<pid>``.
+HAND_TAG_PREFIX = "live-move-"
 
 
 def _replace_json(path: Path, data: dict, durable: bool) -> None:
@@ -346,6 +348,9 @@ class Engine(Repo):
         self.store = manifest.ManifestStore(self.home, self.common_dir)
         # Set by require_update_lock once this run holds update.lock exclusive.
         self._update_lock_held = False
+        # The rollback tag of the row a hand move (no calling update.sh) wrote
+        # for itself, while that row stands (record_move, clear_hand_row).
+        self._hand_tag: str | None = None
 
     # ── locks and preflight ──────────────────────────────────────────────
     def require_update_lock(self) -> None:
@@ -475,32 +480,118 @@ class Engine(Repo):
             and state["pid"] == int(named)
         )
 
-    def record_move(self, to: str, phase: str, *, before: bool) -> None:
-        """Record how far the move got as ``live_move`` in the calling update.sh's
-        own row (#3492), every other key kept, so its rollback and every
-        crash-recovery reader (update_state_guard.py) see it for as long as the
-        row lives. Written only while the row is still that run's own, checked
-        at each write. Before the move the write is durable (temp file fsynced,
-        renamed, directory fsynced) and a failure refuses: nothing has moved.
-        After it, a plain replace whose failure only warns. No named caller (a
-        hand run): no row to record in, so nothing is written."""
-        if not self.env.get(OWN_STATE_PID):
-            return
+    def record_move(self, to: str, phase: str, *, before: bool) -> bool:
+        """Record how far the move got as ``live_move``, so every crash-recovery
+        reader (update_state_guard.py, the boot repair) sees it for as long as
+        the row lives. Called by update.sh (it names its pid): into the caller's
+        own row (#3492), every other key kept, while that row is still the run's
+        own, checked at each write. A hand run (no named caller, the Guardian's
+        drop included): into a row of its own, written at the first record point
+        with a rollback tag at the source head (_write_hand_row), and removed
+        once git refused cleanly ("clean") or by clear_hand_row after the move.
+        Before the move the write is durable (temp file fsynced, renamed,
+        directory fsynced) and a failure refuses: nothing has moved. After it, a
+        plain replace whose failure only warns. True when the record was written."""
         path = self.update_state
         try:
-            if not self._own_update_state():
+            if not self.env.get(OWN_STATE_PID):
+                if self._hand_tag is None:
+                    if not before:
+                        return False
+                    self._write_hand_row(to, phase)
+                    return True
+                if phase == "clean":
+                    # git refused and wrote nothing: there is nothing to recover.
+                    self.clear_hand_row()
+                    return True
+            elif not self._own_update_state():
                 raise OSError("it is no longer the calling update's own row")
             with open(path, encoding="utf-8") as fh:
                 state = json.load(fh)
             state["live_move"] = {"to": to, "phase": phase}
             _replace_json(path, state, durable=before)
-        except (OSError, ValueError, RecursionError) as exc:
+            return True
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
             if before:
                 raise Refusal(f"cannot record the move in {path} ({exc}); nothing moved") from exc
             out(
                 f"  WARNING: the move's record ({phase}, toward {to[:12]}) could not be "
                 f"written to {path}: {exc}"
             )
+            return False
+
+    def _write_hand_row(self, to: str, phase: str) -> None:
+        """A hand move's own row: shaped as update.sh's "merging" row with the
+        live move record, so the shared rule and the boot repair judge it as they
+        judge an interrupted update. Only reached under update.lock, after
+        every refusal and the move's before_write, which retired a harmless row;
+        a row still standing here is another run's and refuses. The tag pins the
+        source head (the move's rollback point) so git keeps it."""
+        path = self.update_state
+        if os.path.lexists(path):
+            raise OSError(f"{path} already exists (another run's row)")
+        head = self.resolve("HEAD")
+        if not head:
+            raise OSError("HEAD cannot be resolved")
+        self._prune_hand_tags()
+        now = datetime.datetime.now(datetime.UTC)
+        tag = f"{HAND_TAG_PREFIX}{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
+        made = self.git("tag", tag, head, check=False)
+        if made.returncode != 0:
+            raise OSError(f"cannot create the rollback tag {tag}: {made.stderr.strip()}")
+        ref = self.git("symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
+        row = {
+            "phase": "merging",
+            "writer": "deploy_candidates",
+            "pid": os.getpid(),
+            "post_merge": False,
+            "started_at": now.isoformat(timespec="seconds"),
+            "original_branch": ref.removeprefix("refs/heads/") if ref else "",
+            "rollback_tag": tag,
+            "own_head": head,
+            "repo": os.path.realpath(self.root),
+            "live_move": {"to": to, "phase": phase},
+        }
+        try:
+            _replace_json(path, row, durable=True)
+        except BaseException:
+            # Keep the tag when the row landed and only a later fsync failed:
+            # the row names it, and a missing tag would make it unjudgeable.
+            if not os.path.lexists(path):
+                self.git("tag", "-d", tag, check=False)
+            raise
+        self._hand_tag = tag
+
+    def clear_hand_row(self) -> None:
+        """Remove this run's own row and its rollback tag once nothing is left to
+        recover. Called right after the move's hook sync and before any
+        confirmation reads the state (drop confirms through _move_refusals). A
+        failure only warns: the row then reads SAFE at the target (the shared
+        rule's hand-move case), and the next move retires it."""
+        tag, self._hand_tag = self._hand_tag, None
+        if tag is None:
+            return
+        try:
+            with open(self.update_state, encoding="utf-8") as fh:
+                state = json.load(fh)
+            if isinstance(state, dict) and state.get("rollback_tag") == tag:
+                os.unlink(self.update_state)
+        except FileNotFoundError:
+            pass  # already gone: only its tag is left to drop
+        except (OSError, ValueError, RecursionError) as exc:
+            out(f"  WARNING: the move's own record could not be removed ({exc}); the next move retires it.")
+            return
+        self.git("tag", "-d", tag, check=False)
+
+    def _prune_hand_tags(self) -> None:
+        """Delete rollback tags of earlier hand moves whose row is gone (a kill
+        between the tag and the row, or a row another run retired or replaced).
+        Called only from _write_hand_row, under update.lock and once it found no
+        row standing, so no row can name any of them: a standing row from a
+        killed move refuses the move earlier (_move_refusals), keeping its tag."""
+        listed = self.git("tag", "-l", f"{HAND_TAG_PREFIX}*", check=False).stdout.split()
+        for tag in listed:
+            self.git("tag", "-d", tag, check=False)
 
     def _retire_harmless_update_state(self) -> bool:
         """Remove an update_state.json that guards nothing, before a move.
@@ -1054,6 +1145,9 @@ class Engine(Repo):
             # back what `live` now holds (drop is the repair path for a hook
             # that blocks every session).
             self._sync_moved_hooks(state, moved.before, moved.at)
+        # Before the confirmation below, which reads the state through
+        # _move_refusals: the drop's own record would refuse its own confirm.
+        self.clear_hand_row()
         core.after_move(
             state,
             "checking which candidates share its commits",
@@ -1321,6 +1415,8 @@ class Engine(Repo):
         state = f"`live` is at {moved.at[:12]}"
         if moved.files:
             self._sync_moved_hooks(state, moved.before, moved.at)
+        # A hand move's own record, done with now (update.sh's row is its own).
+        self.clear_hand_row()
         # Past the commit point (`live` has moved): every step below is a
         # WARNING on failure, never a refusal claiming nothing changed.
         if retire:

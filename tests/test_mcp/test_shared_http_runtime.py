@@ -20,6 +20,7 @@ from genesis.caller_credentials import CallerResolver
 from genesis.db.request_database import RequestDatabase
 from genesis.mcp.external_profiles import current_external_profile
 from genesis.mcp.shared_http import SharedHTTPConfig, build_http_app
+from genesis.mcp.shared_paths import HEALTH_READ_ENDPOINT, health_read_headers
 from genesis.observability.mcp_middleware import install_instrumentation
 from genesis.observability.provider_activity import ProviderActivityTracker
 
@@ -84,7 +85,7 @@ async def runtime(tmp_path, monkeypatch, request):
     resolver = CallerResolver("f" * 43, {"external": "e" * 43, "validator": "v" * 43})
     app = await build_http_app(server, config=config, resolver=resolver, database=db, tracker=tracker,
                                loaded_commit="a" * 40, started_at="2026-01-01T00:00:00+00:00",
-                               enabled=lambda: state.enabled)
+                               enabled=lambda: state.enabled, status_path=tmp_path / "status.json")
     headers = {"Authorization": "Bearer " + "e" * 43, "Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": "2026-07-28"}
     ready, stop = asyncio.get_running_loop().create_future(), asyncio.Event()
@@ -114,18 +115,95 @@ async def runtime(tmp_path, monkeypatch, request):
         await db.close()
 
 
-async def rpc(runtime, method, params=None, **options):
+async def rpc(runtime, method, params=None, *, path="/mcp", **options):
     params = {**(params or {}), "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                                         "io.modelcontextprotocol/clientCapabilities": {}}}
     headers = {"mcp-method": method, **options.pop("headers", {})}
     if method == "tools/call":
         headers["mcp-name"] = params["name"]
-    return await runtime.client.post("/mcp", json={"jsonrpc": "2.0", "id": 7, "method": method,
+    return await runtime.client.post(path, json={"jsonrpc": "2.0", "id": 7, "method": method,
                                                  "params": params}, headers=headers, **options)
 
 
 async def call(runtime, name="health_status", arguments=None, **options):
     return await rpc(runtime, "tools/call", {"name": name, "arguments": arguments or {}}, **options)
+
+
+async def health_headers(runtime):
+    headers = {
+        "authorization": "Bearer " + "f" * 43,
+        "x-genesis-caller": json.dumps({
+            "dispatched": True, "supervised": False, "session_id": "fixture-slot",
+            "origin": None, "transcript_id": None, "legacy_session_id": None,
+        }),
+    }
+    status = await runtime.client.get("/status", headers=headers)
+    assert status.status_code == 200
+    revision = status.json()["catalog_revision"]
+    return headers, revision, health_read_headers(revision, runtime.path, runtime.path.parent / "status.json")
+
+
+async def test_health_read_route_binds_catalog_at_dispatch(runtime):
+    headers, revision, binding = await health_headers(runtime)
+    path = HEALTH_READ_ENDPOINT
+    probe_headers = {**headers, "x-genesis-health-catalog": revision}
+    # A catalog-only pre-binding client must never be admitted.
+    assert (await runtime.client.head(path, headers=probe_headers)).status_code == 409
+    probe_headers = {**headers, **binding}
+    assert (await runtime.client.head(path, headers=probe_headers)).status_code == 204
+    assert (await runtime.client.head(path, headers=headers)).status_code == 409
+    # The default fixture client has a valid external profile credential.
+    assert (await runtime.client.head(path, headers=binding)).status_code == 409
+    assert (await call(runtime, path=path, headers=binding)).status_code == 409
+    assert (await call(runtime, "private_fixture", path=path, headers=probe_headers)).status_code == 400
+    assert runtime.state.calls == 0
+    result = await call(runtime, path=path, headers=probe_headers)
+    assert result.status_code == 200
+    assert unpack(result)["result"]["structuredContent"]["session_id"] == "fixture-slot"
+    assert runtime.state.calls == 1
+
+    result = await call(runtime, path=path, headers={**probe_headers, "x-genesis-health-catalog": "0" * 64})
+    assert result.status_code == 409
+    assert runtime.state.calls == 1
+
+
+@pytest.mark.parametrize("field", ["catalog", "scope"])
+@pytest.mark.parametrize("fault", ["missing", "different", "duplicate"])
+async def test_health_binding_refused_before_dispatch(runtime, field, fault):
+    headers, _, binding = await health_headers(runtime)
+    key = "x-genesis-health-" + field
+    correct = binding.pop(key)
+    fields = list((headers | binding).items())
+    if fault == "different":
+        fields.append((key, "0" * 64))
+    elif fault == "duplicate":
+        fields.extend([(key, correct)] * 2)
+    for method in ("HEAD", "POST"):
+        response = await runtime.client.request(method, HEALTH_READ_ENDPOINT, headers=fields, json={
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "health_status"},
+        })
+        assert response.status_code == 409
+        assert response.headers["x-genesis-health-refusal"] == field
+    assert runtime.state.calls == 0
+
+
+async def test_health_cleanup_requires_owner_but_survives_disable_and_binding_change(runtime):
+    headers, _, binding = await health_headers(runtime)
+    headers["MCP-Protocol-Version"] = "2025-11-25"
+    first = await runtime.client.post(HEALTH_READ_ENDPOINT, headers=headers | binding,
+        json={"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "fixture", "version": "1"}}})
+    assert first.status_code == 200
+    assert (await initialize(runtime)).status_code == 200
+    assert (await initialize(runtime)).status_code == 503
+    headers["Mcp-Session-Id"] = first.headers["mcp-session-id"]
+    runtime.state.enabled = False
+    wrong = {**headers, "x-genesis-caller": headers["x-genesis-caller"].replace("fixture-slot", "another")}
+    assert (await runtime.client.delete(HEALTH_READ_ENDPOINT, headers=wrong)).status_code == 404
+    assert (await runtime.client.delete(HEALTH_READ_ENDPOINT, headers=headers)).status_code == 200
+    runtime.state.enabled = True
+    assert (await initialize(runtime)).status_code == 200
 
 
 async def persisted(runtime):

@@ -22,11 +22,12 @@ def initial(selection, monkeypatch):
     namespace = runpy.run_path(str(Path(__file__).resolve().parents[2]/'scripts/lib/code_intel_owner_admission.py'))
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(environment))
+    monkeypatch.setattr(modules['unit'], 'runner_environment', lambda: dict(environment))
     def forbidden(*args, **kwargs):
         raise AssertionError('GN reservation must not read managed CBM settings or take its lifecycle lock')
     monkeypatch.setattr(modules['managed'], 'lifecycle_lock', forbidden)
     monkeypatch.setattr(modules['managed'], 'runtime_config', forbidden)
-    selected = namespace['policy'](modules, 'gitnexus', 'fast', SimpleNamespace(), {})
+    selected = namespace['policy'](modules, 'gitnexus', 'fast', {}, 'app.slice')
     return snapshot, modules, activity, context, namespace, selected
 
 
@@ -51,7 +52,7 @@ def test_initial_gn_reservation_is_actual_self_metadata_only_and_never_resends(s
         bound = namespace['reserve_runtime'](snapshot, modules, context, 'fast', '/unused/settings', selected,
                                              actual_owner=actual_owner)
         value, _ = modules['queued'].runtime_inputs(bound, modules)
-        assert value['provider_options']['cwd'] == str(selection[3])
+        assert value['provider_options']['cwd'] == '/'  # never the caller's directory (#5497)
     before = queue.execution_status(context)['launch_reservation']
     assert before is not None and not activity.exists()
     monkeypatch.setattr(queue, 'reserve_launch', original)

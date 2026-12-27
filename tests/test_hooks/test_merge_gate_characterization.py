@@ -37,6 +37,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_pr_files(monkeypatch):
     """Hermetic default for the hook-surface override gate's changed-files read:
     without this, force-path tests hit a LIVE `gh api pulls/N/files` call —
@@ -139,7 +148,7 @@ def _scheduled_marker(
     ``login == <repo owner>`` OR ``author_association == "OWNER"``. The repo owner here is
     ``owner`` (``REPO = "owner/repo"``), so the default satisfies BOTH arms."""
     markers = "\n".join(f"<!-- genesis-scheduled-review: head={head} kind={k} -->" for k in kinds)
-    body = "Scheduled review complete.\n" + markers
+    body = "Scheduled review complete.\nVERDICT: PASS\n" + markers
     return json.dumps({"login": login, "author_association": author_association, "body": body})
 
 
@@ -182,6 +191,133 @@ _INLINE_P2_LINE = json.dumps(
 def _compare_json(status: str = "ahead", files=None) -> str:
     """_TEST_GH_COMPARE shape — the compare-API payload the smart-delta gate reads."""
     return json.dumps({"status": status, "files": files or []})
+
+
+# ── Codex's comment stream (the `_TEST_GH_CODEX_SIGNAL` GraphQL seam) ──
+# #5028b-2: `# stale-review-override` stands only on Codex's clean verdict on an
+# earlier commit, read from this stream. Values are synthetic.
+EARLIER = "e" * 40  # an earlier commit of the PR, the one Codex's verdict names
+VERDICT_AT = "2026-11-20T10:00:00Z"
+CODEX_SLUG = "chatgpt-codex-connector"  # GraphQL names an App by its bare slug
+
+
+def _codex_node(
+    body: str,
+    *,
+    created: str = VERDICT_AT,
+    edited: str | None = None,
+    login: str = CODEX_SLUG,
+    kind: str = "Bot",
+    editor: str | None = None,
+    edits: tuple = (),
+) -> dict:
+    """One comment node; ``edits`` are ``login`` or ``(login, deletedAt)``."""
+    return {
+        "createdAt": created,
+        "lastEditedAt": edited,
+        "body": body,
+        "author": {"login": login, "__typename": kind},
+        "editor": {"login": editor} if editor else None,
+        "userContentEdits": {
+            "totalCount": len(edits),
+            "nodes": [
+                {"editor": {"login": who}, "deletedAt": gone}
+                for who, gone in (e if isinstance(e, tuple) else (e, None) for e in edits)
+            ],
+        },
+    }
+
+
+def _code_review_row(short: str, at: str, status: str = "✅ **Completed**") -> str:
+    """One Code Review table row of the summary, completed at ``at`` (its own time)."""
+    return (
+        f'| 📝 **Code Review** | {status} <relative-time datetime="{at}">{at}'
+        f"</relative-time> | `{short}` | PR opened |\n"
+    )
+
+
+def _state_node(
+    sha: str = EARLIER,
+    *,
+    status: str = "completed",
+    findings=False,
+    edited: str = VERDICT_AT,
+    row_at: str | None = "edited",
+) -> dict:
+    """Codex's summary with its hidden v1 state line, edited in place by Codex. As
+    measured, a completed state carries its Code Review row naming the same commit,
+    completed at ``row_at`` (default: the edit time); ``row_at=None`` leaves it out."""
+    review = {"commit_sha": sha, "status": status}
+    if findings is not None:
+        review["has_any_findings"] = findings
+    state = json.dumps({"code_review": review})
+    table = (
+        "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+        + _code_review_row(sha[:7], edited if row_at == "edited" else row_at)
+        if status == "completed" and row_at is not None
+        else ""
+    )
+    return _codex_node(
+        "<!-- codex-pull-request-review-summary -->\n"
+        f"<!-- codex-review-state:v1 {state} -->\n## Codex Review Summary\n" + table,
+        created="2026-11-20T09:00:00Z",
+        edited=edited,
+        editor=CODEX_SLUG,
+        edits=(CODEX_SLUG,),
+    )
+
+
+def _limit_node(created: str) -> dict:
+    return _codex_node(
+        "You have reached your Codex usage limits for code reviews.", created=created
+    )
+
+
+def _receipt_node(short: str, created: str) -> dict:
+    return _codex_node(
+        "<!-- codex-review-receipt:v1 -->\nCodex Review: Didn't find any major issues. "
+        f"Swish!\n\n**Reviewed commit:** `{short}`",
+        created=created,
+    )
+
+
+def _codex_signal(*nodes: dict, base_changes: tuple = (), moves: tuple = ()) -> str:
+    """The GraphQL answer `_codex_signal_evidence` reads."""
+    return json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {"totalCount": len(nodes), "nodes": list(nodes)},
+                        "timelineItems": {
+                            "filteredCount": len(moves),
+                            "nodes": [{"__typename": m} for m in moves[:1]],
+                        },
+                        "baseChanges": {
+                            "filteredCount": len(base_changes),
+                            "nodes": [{"createdAt": t} for t in base_changes],
+                        },
+                    }
+                }
+            }
+        }
+    )
+
+
+def _commits_jsonl(*shas: str) -> str:
+    """The `_TEST_GH_PR_COMMITS` seam, oldest first."""
+    return "\n".join(
+        json.dumps({"sha": s, "parents": 1, "author": "owner", "committer": "owner",
+                    "message": f"commit {s[:7]}"})
+        for s in shas
+    )
+
+
+def _seed_clean_earlier(mp, *, verdict: str = EARLIER, commits: tuple = (STALE, EARLIER, HEAD)):
+    """Codex's newest word is a clean verdict on ``verdict``, an earlier commit of the
+    PR than the head: `# stale-review-override` stands on it (#5028b-2)."""
+    mp.setenv("_TEST_GH_CODEX_SIGNAL", _codex_signal(_state_node(verdict)))
+    mp.setenv("_TEST_GH_PR_COMMITS", _commits_jsonl(*commits))
 
 
 def _proc(rc: int, out: str = "") -> subprocess.CompletedProcess:
@@ -528,11 +664,34 @@ _CASES: list[tuple[str, object, int, str]] = [
     # ── override-sigil INDEPENDENCE (F3 — highest-risk gap: the extraction's
     #    unified force-plumbing must NOT collapse the two sigils into one) ──
     (
-        # `# stale-review-override` waives freshness → a no-review PR still allows.
-        "stale_override_waives_freshness_allows",
-        lambda mp: _run(mp, _merge_cmd(match=None, trailer="# stale-review-override"), reviews=""),
+        # `# stale-review-override` waives freshness only on Codex's clean verdict on an
+        # earlier commit (#5028b-2), and the merge is bound to the head.
+        "stale_override_stands_on_a_clean_earlier_verdict_allows",
+        lambda mp: (
+            _seed_clean_earlier(mp),
+            _run(mp, _merge_cmd(trailer="# stale-review-override"), reviews=""),
+        )[1],
         0,
-        "",
+        "stands under '# stale-review-override'",
+    ),
+    (
+        "stale_override_unbound_blocks",
+        lambda mp: (
+            _seed_clean_earlier(mp),
+            _run(mp, _merge_cmd(match=None, trailer="# stale-review-override"), reviews=""),
+        )[1],
+        2,
+        "Codex clean-earlier-verified",
+    ),
+    (
+        # No Codex verdict at all: the override does not stand in.
+        "stale_override_without_a_codex_verdict_blocks",
+        lambda mp: (
+            mp.setenv("_TEST_GH_CODEX_SIGNAL", _codex_signal()),
+            _run(mp, _merge_cmd(trailer="# stale-review-override"), reviews=""),
+        )[1],
+        2,
+        "did not stand in: Codex has posted no verdict on this PR",
     ),
     (
         # `# review-override` waives the finding scans → a review-body P1 allows
@@ -577,12 +736,15 @@ _CASES: list[tuple[str, object, int, str]] = [
     # P1 still blocks.
     (
         "stale_override_does_NOT_waive_findings_blocks",
-        lambda mp: _run(
-            mp,
-            _merge_cmd(match=None, trailer="# stale-review-override"),
-            reviews="",
-            router=_router(review_lines=_REVIEW_BODY_P1),
-        ),
+        lambda mp: (
+            _seed_clean_earlier(mp),
+            _run(
+                mp,
+                _merge_cmd(trailer="# stale-review-override"),
+                reviews="",
+                router=_router(review_lines=_REVIEW_BODY_P1),
+            ),
+        )[1],
         2,
         "review-body gate did not pass",
     ),
@@ -742,12 +904,15 @@ _CASES: list[tuple[str, object, int, str]] = [
     # BLOCKS. verify-RED: pass `force=stale_override` at the inline call site → allows.
     (
         "stale_override_does_NOT_waive_inline_findings_blocks",
-        lambda mp: _run(
-            mp,
-            _merge_cmd(match=None, trailer="# stale-review-override"),
-            reviews="",
-            router=_router(inline_lines=_INLINE_P1_LINE),
-        ),
+        lambda mp: (
+            _seed_clean_earlier(mp),
+            _run(
+                mp,
+                _merge_cmd(trailer="# stale-review-override"),
+                reviews="",
+                router=_router(inline_lines=_INLINE_P1_LINE),
+            ),
+        )[1],
         2,
         "inline review gate did not pass",
     ),
@@ -1036,12 +1201,15 @@ _CASES: list[tuple[str, object, int, str]] = [
     # absent scheduled review still blocks even with a fresh-review waiver.
     (
         "stale_override_does_NOT_waive_scheduled_blocks",
-        lambda mp: _run(
-            mp,
-            _merge_cmd(match=None, trailer="# stale-review-override"),
-            reviews="",
-            scheduled="",
-        ),
+        lambda mp: (
+            _seed_clean_earlier(mp),
+            _run(
+                mp,
+                _merge_cmd(trailer="# stale-review-override"),
+                reviews="",
+                scheduled="",
+            ),
+        )[1],
         2,
         "scheduled Claude review(s) missing",
     ),
@@ -1400,7 +1568,9 @@ def test_e3_stale_override_gates_positional_pr_not_flag_value(monkeypatch):
     binds nothing) the command flows into the finding scanners. An inline P1 seeded
     on PR 5 (the true gh target) must BLOCK, and the scan must target PR 5, never
     123. A resolver reading the value → 123 → clean scan → exit 0. Proven on the
-    router's call log (assert in the TEST frame, Codex #1399)."""
+    router's call log (assert in the TEST frame, Codex #1399). Since #5028b-2 no
+    sigil drops the binding, so the witness is `--match-head-commit <HEAD> 5` with
+    Codex current at the head: the resolver must still skip the flag's value."""
     calls: list = []
 
     def router(argv, **kwargs):  # noqa: ANN001 - subprocess.run signature
@@ -1417,8 +1587,11 @@ def test_e3_stale_override_gates_positional_pr_not_flag_value(monkeypatch):
             return _proc(0, "")  # no review-body comments (JSONL: empty output)
         return _proc(0, "")
 
-    cmd = "gh pr merge --match-head-commit 123 5 --repo owner/repo --squash --admin  # stale-review-override"
-    rc = _run(monkeypatch, cmd, reviews="", router=router)
+    cmd = (
+        f"gh pr merge --match-head-commit {HEAD} 5 --repo owner/repo --squash --admin"
+        "  # stale-review-override"
+    )
+    rc = _run(monkeypatch, cmd, router=router)
     assert rc == 2, f"expected a block on PR 5's inline P1, got exit {rc}"
     inline = [parts for label, parts in calls if label == "inline"]
     assert inline, "inline findings were never fetched"
@@ -1470,12 +1643,15 @@ def test_check_pr_report_names_an_outside_contribution_exemption(monkeypatch, ca
         json.dumps(
             {
                 "headRefOid": HEAD,
+                "baseRefName": "main",
                 "isCrossRepository": True,
                 "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
                 "author": {"__typename": "User", "login": "outsider"},
                 "userContentEdits": {"totalCount": 0, "nodes": []},
                 "timelineItems": {"filteredCount": 0, "nodes": []},
-                "forcePushes": {"filteredCount": 0},
+                "forcePushes": {"filteredCount": 0, "nodes": []},
+                "headMoves": {"filteredCount": 0},
+                "reopens": {"filteredCount": 0},
             }
         ),
     )
@@ -1573,12 +1749,11 @@ def test_the_no_change_note_is_wired_and_never_moves_the_verdict(
     assert rc == 0, out
 
 
-@pytest.mark.parametrize("row_behaviour", ["advisory", "ok", "raises"])
-def test_the_delivery_row_is_advisory_and_never_moves_the_verdict(
-    monkeypatch, capsys, row_behaviour
-):
-    """Whatever the delivery row says, or if its read raises, the verdict and the
-    merge-with line are the ones a report without the row prints (spec acceptance 3)."""
+@pytest.mark.parametrize("row_behaviour", ["partial", "ok", "raises"])
+def test_the_delivery_row_blocks_unless_ok(monkeypatch, capsys, row_behaviour):
+    """#5029: the delivery row is BLOCKING. A settled read leaves the verdict and the
+    merge-with line as a report with a passing row prints them; anything else, a read
+    that raises included, is a failure that names the owner's decision in words."""
     _report_env(monkeypatch, scheduled=_scheduled_marker(HEAD))
     rc_pinned = _mod.check_pr_report("100", repo=REPO)
     pinned = capsys.readouterr().out
@@ -1588,18 +1763,28 @@ def test_the_delivery_row_is_advisory_and_never_moves_the_verdict(
     def fake_text(pr_num, repo, head):
         if row_behaviour == "raises":
             raise RuntimeError("boom")
-        return "ok (DELIVERS at head)" if row_behaviour == "ok" else "advisory — PARTIAL at head"
+        return ("DELIVERS at head", True) if row_behaviour == "ok" else ("PARTIAL at head", False)
 
     monkeypatch.setattr(_mod, "_delivery_row_text", fake_text)
     rc = _mod.check_pr_report("100", repo=REPO)
     out = capsys.readouterr().out
     row = next(ln for ln in out.splitlines() if ln.startswith("delivery"))
-    shown = {"raises": "could not check", "ok": "ok (DELIVERS", "advisory": "advisory — PARTIAL"}
+    shown = {
+        "raises": "BLOCK — could not check",
+        "ok": "ok (DELIVERS",
+        "partial": "BLOCK — PARTIAL",
+    }
     assert shown[row_behaviour] in row
-    assert rc == rc_pinned == 0, out
-    merge_with = [ln for ln in out.splitlines() if ln.startswith("merge-with")]
-    assert merge_with, out  # else the comparison below compares nothing
-    assert merge_with == [ln for ln in pinned.splitlines() if ln.startswith("merge-with")]
+    assert rc_pinned == 0, pinned
+    if row_behaviour == "ok":
+        assert rc == 0, out
+        merge_with = [ln for ln in out.splitlines() if ln.startswith("merge-with")]
+        assert merge_with, out  # else the comparison below compares nothing
+        assert merge_with == [ln for ln in pinned.splitlines() if ln.startswith("merge-with")]
+    else:
+        assert rc != 0, out
+        assert "get the owner's delivery-read waiver" in out, out
+        assert "# delivery-override" not in out, out  # the decision in words, never the sigil
 
 
 def test_check_pr_report_scheduled_absent_fails_verdict(monkeypatch, capsys):
@@ -1862,6 +2047,85 @@ def test_substitute_review_is_refused_in_a_dispatched_session(monkeypatch, capsy
     assert "dispatched session" in captured.err
 
 
+_OWNER_ONLY = (
+    "# ci-override",
+    "# stale-review-override",
+    "# review-override",
+    "# scheduled-review-override",
+    "# substitute-review",
+    "# rework-override",
+    "# delivery-override",
+    "# main-batch-override",
+    "# floor-accept=4242",
+)
+
+
+@pytest.mark.parametrize("trailer", _OWNER_ONLY)
+def test_every_owner_only_sigil_is_refused_with_no_owner_present(monkeypatch, capsys, trailer):
+    """Each of these records the owner's yes for one PR. A dispatched session has
+    nobody who could have given it, and a merge cannot be undone."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
+    rc = _run(monkeypatch, _merge_cmd(trailer=trailer), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 2, f"{trailer} merged in a session with no owner present"
+    assert not _asked(captured.out)
+    assert f"'{trailer.split('=')[0]}'" in captured.err
+    assert "no owner is present in this session" in captured.err
+
+
+def test_an_owner_attended_conversation_may_use_an_owner_only_sigil(monkeypatch, capsys):
+    """A channel conversation carries the dispatched marker AND the supervised one:
+    the owner is present, so the yes recorded by the sigil can be real (owner
+    ruling 2026-12-12)."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.setenv("GENESIS_SESSION_SUPERVISED", "1")
+    rc = _run(monkeypatch, _merge_cmd(trailer="# substitute-review"), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "stands in for Codex" in captured.err
+
+
+def test_a_detached_slot_builder_is_refused_an_owner_only_sigil(monkeypatch, capsys):
+    """The slot door's detached builder carries GENESIS_BUILDER_KEY and no
+    GENESIS_CC_SESSION (it must still push its PR); nobody attends it."""
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "b-123")
+    rc = _run(monkeypatch, _merge_cmd(trailer="# stale-review-override"), reviews=_devin_at())
+    captured = capsys.readouterr()
+    assert rc == 2, "a detached builder used an override nobody approved"
+    assert "'# stale-review-override'" in captured.err
+
+
+def test_a_refused_owner_only_sigil_is_logged_blocked_and_dispatched(
+    monkeypatch, capsys, tmp_path
+):
+    """The attempt itself is the signal the override log exists to keep."""
+    log_dir = tmp_path / "overrides"
+    monkeypatch.setenv("GENESIS_MERGE_OVERRIDE_DIR", str(log_dir))
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.delenv("GENESIS_SESSION_SUPERVISED", raising=False)
+    rc = _run(monkeypatch, _merge_cmd(trailer="# ci-override"), reviews=_devin_at())
+    assert rc == 2
+    rows = [
+        json.loads(line)
+        for f in sorted(log_dir.iterdir())
+        for line in f.read_text().splitlines()
+        if line.strip()
+    ]
+    assert [(r["sigil"], r["outcome"], r["session"]) for r in rows] == [
+        ("ci-override", "blocked", "dispatched")
+    ]
+
+
+def test_a_plain_merge_in_a_dispatched_session_is_not_refused_by_this_rule(monkeypatch, capsys):
+    """The refusal is about the sigil, never the merge: with no sigil the gates
+    decide as before."""
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
+    assert "no owner is present in this session" not in capsys.readouterr().err
+
+
 def test_substitute_review_without_a_review_at_head_still_blocks(monkeypatch, capsys):
     rc = _run(
         monkeypatch,
@@ -1890,19 +2154,23 @@ def test_without_the_sigil_a_substitute_review_changes_nothing(monkeypatch, caps
     rc = _run(monkeypatch, _merge_cmd(), reviews=_devin_at())
     captured = capsys.readouterr()
     assert rc == 2, "a Devin review at head satisfied freshness with no sigil and no ask"
-    assert "substitute-review" in captured.err  # the block names the route
+    assert "substitute-review approval" in captured.err  # the block names the route
 
 
-def test_stale_review_override_wins_over_substitute(monkeypatch, capsys):
-    """Owner ruling 2026-09-24: with both, the broader, ask-free waiver applies."""
+def test_stale_refused_falls_through_to_substitute(monkeypatch, capsys):
+    """Owner ruling 2026-12-14 (Q1, replacing 2026-09-24's "stale wins"): when the
+    stale override's freshness half does not stand, `# substitute-review` beside it
+    is tried; the merge is bound to the substitute's head."""
+    monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _codex_signal(_limit_node(VERDICT_AT)))
     rc = _run(
         monkeypatch,
-        _merge_cmd(match=None, trailer="# stale-review-override substitute-review"),
+        _merge_cmd(trailer="# stale-review-override substitute-review"),
         reviews=_devin_at(),
     )
-    out = capsys.readouterr().out
-    assert rc == 0
-    assert not _asked(out)
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert not _asked(captured.out)
+    assert "stands in for Codex under '# substitute-review'" in captured.err
 
 
 def test_the_sigil_is_inert_when_codex_reviewed_the_head(monkeypatch, capsys):
@@ -1961,13 +2229,39 @@ def test_the_override_log_records_a_substitute_merge(monkeypatch, capsys):
     assert subs[0].get("waived") == "codex-freshness:used", subs[0]
 
 
-def test_an_unused_substitute_sigil_is_not_marked_used(monkeypatch, capsys):
+def test_a_substitute_behind_a_refused_stale_override_is_marked_used(monkeypatch, capsys):
+    """Q1 (2026-12-14): the stale override was refused, the substitute stood in, so
+    the substitute row is `used` and the stale row records only the base."""
     import os as _os
 
     log_dir = Path(_os.environ["GENESIS_MERGE_OVERRIDE_DIR"])
+    monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _codex_signal(_limit_node(VERDICT_AT)))
     _run(
         monkeypatch,
-        _merge_cmd(match=None, trailer="# stale-review-override substitute-review"),
+        _merge_cmd(trailer="# stale-review-override substitute-review"),
+        reviews=_devin_at(),
+    )
+    rows = [
+        json.loads(line)
+        for f in sorted(log_dir.glob("*.jsonl"))
+        for line in f.read_text().splitlines()
+        if line.strip()
+    ]
+    by_sigil = {r.get("sigil"): r for r in rows}
+    assert by_sigil["substitute-review"].get("waived") == "codex-freshness:used", rows
+    assert by_sigil["stale-review-override"].get("waived") == "base-invariant", rows
+
+
+def test_an_unused_substitute_sigil_is_not_marked_used(monkeypatch, capsys):
+    """The stale override stood on an earlier clean verdict: the substitute was not
+    used, and its row keeps the class label."""
+    import os as _os
+
+    log_dir = Path(_os.environ["GENESIS_MERGE_OVERRIDE_DIR"])
+    _seed_clean_earlier(monkeypatch)
+    _run(
+        monkeypatch,
+        _merge_cmd(trailer="# stale-review-override substitute-review"),
         reviews=_devin_at(),
     )
     rows = [
@@ -1978,6 +2272,8 @@ def test_an_unused_substitute_sigil_is_not_marked_used(monkeypatch, capsys):
     ]
     subs = [r for r in rows if r.get("sigil") == "substitute-review"]
     assert subs and subs[0].get("waived") == "codex-freshness", subs
+    stale = [r for r in rows if r.get("sigil") == "stale-review-override"]
+    assert stale[0].get("waived") == f"codex-freshness:earlier-{EARLIER[:12]}+base-invariant"
 
 
 def test_every_logged_sigil_records_what_it_waived(monkeypatch, capsys):

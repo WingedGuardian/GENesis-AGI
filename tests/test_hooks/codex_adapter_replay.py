@@ -82,19 +82,27 @@ PUBLISHING_TEST_SHA256 = (
 #: which). A function the arm starts calling later is not covered until this list
 #: is re-traced; a listed name that disappears fails closed (the digest names it).
 #: Sibling modules the guard imports (shell_parse, push_allowlist, ...) were never
-#: pinned, before or after this. Issue #3628.
+#: pinned, before or after this. Issue #3628. #5212 added `_cwd_walk_table`,
+#: `_WalkRaised` and `_cd_target`: the directory walk is now built whole for the
+#: command, so it also runs `_cd_target` on the target and every later segment,
+#: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
+    "_BaseHistoryUnreadable",
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
     "_InlineReportDetails",
+    "_MainUnreadable",
     "_ReworkUnreadable",
+    "_WalkRaised",
     "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
+    "_cd_target",
     "_check_codex_round_escalation",
     "_current_branch",
+    "_cwd_walk_table",
     "_effective_cwd",
     "_effective_push_remote",
     "_flush_overrides",
@@ -150,7 +158,57 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # plain push, so it returns False) and the carried and found-program refusals, which
 # fire only on launcher segments; the allowances themselves are unchanged. Recomputed
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
-PUBLISHING_GUARD_DIGEST = "8f47658a2636a56099d2470bf1a252875a2ef2b212315cee15c3fefa9ba51584"
+# Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
+# command and its failure is `_WalkRaised`; the allowances are unchanged.
+# Re-pinned for #5315 over its merge with main (#5234's walk and #5470): low-level
+# publishing is refused before push allowances.
+# Re-pinned for #4927 over its merge with main (#5315): the review_findings import
+# block also imports CHECK_RUN_REVIEWS, and a budget comment in
+# _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
+# Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
+# sigils when no owner is present and passes the payload session id to the
+# override log; both run only on merge segments, so the allowances are unchanged.
+# Re-pinned for the owner-decision remedies: three CI remedy lines in
+# _run_merge_and_push_gates now call _owner_decision_line (which pulls in
+# _OWNER_DECISIONS); they print only on merge segments, so the allowances are
+# unchanged.
+# Re-pinned for #5028 over its merge with main (the owner-decision remedies): the
+# merge arm gains the `# cli-review=` stand-in (on the owner-only list, with its
+# CLI-review approval in _OWNER_DECISIONS), imports trailing_sigil_value, and its
+# evidence-file key lookup refuses look-alike keys; its refusals and NOTE run only on
+# merge segments, so the push allowances are unchanged.
+# Re-pinned for the review-object base-change check (#5746) over its merge with
+# main (again after #5028): `main` clears the per-process base-change memo, which pulls the
+# `_BASE_CHANGE_CACHE` declaration into the pinned closure, and the module-level
+# `_BaseHistoryUnreadable` class body runs at import; both are merge-gate only,
+# so the six push allowances are unchanged.
+# Re-pinned again for #5029 (over its merge with main): the merge arm gains the blocking `delivery` gate and the
+# owner-only `# delivery-override` (on the owner-only list, with its delivery-read
+# waiver in _OWNER_DECISIONS), and the shared-deadline budget comment names its reads;
+# all run only on merge segments, so the push allowances are unchanged.
+# Re-pinned for #5026: the merge arm gains the blocking `main-settled` gate (main's
+# CI paces merges) and the owner-only `# main-batch-override` (on the owner-only
+# list, with its main-CI pacing waiver in _OWNER_DECISIONS), and the module-level
+# `_MainUnreadable` class body runs at import; all run only on merge segments, so the
+# push allowances are unchanged.
+# Re-pinned for #5028b-2: the stale-review override's freshness half is narrowed to
+# Codex's clean verdict on an earlier commit (a shared Codex-comment classifier, the
+# narrowing helpers, a per-merge commit-list cache) and every passing merge is bound;
+# all of it runs on merge segments only, so the push allowances are unchanged.
+# Re-pinned again for #5028b-2's owner ruling (2026-12-14): the narrowing also
+# accepts a clean verdict naming the head by its full id, with its own NOTE and log
+# label; merge segments only, so the push allowances are unchanged. Re-pinned for the
+# build review: that NOTE's wording, and a trailing boundary on the Reviewed-commit
+# regex; neither touches the push path.
+# Re-pinned for #5028b-2 over its merge with main (#5746, #5029, #5026): both
+# sides' merge-arm changes are kept (the narrowing's commit-list cache and the
+# base-change memo are both cleared in `main`); merge segments only, so the push
+# allowances are unchanged.
+# Re-pinned for #6034: `main`'s merge arm asks whether a fork pull request changes
+# a CI-defining file (before the CI block, and again once the head is bound), and
+# the override log names that condition; merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "9530869d56f22015ee392e09f5297a6ce222a64f0136cc323295c616a3861a08"
 
 
 def direct_publishing_allowance(request, guard):
@@ -338,6 +396,15 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _has_internal_symlink(path, root):
+    cur = root
+    for part in path.relative_to(root).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def fixture_manifest(guard):
     """Describe the actual fixture tree; never copy missing/poisoned helpers in."""
     hooks = guard.parent
@@ -346,7 +413,7 @@ def fixture_manifest(guard):
     canonical = ROOT / "scripts" if parent_layout else ROOT / "scripts/hooks"
     actual = {str(p.relative_to(root)): sha(p) for p in root.rglob("*")
               if p.is_file() and not p.is_symlink() and "__pycache__" not in p.parts
-              and not any(part.is_symlink() for part in p.parents if part != root)}
+              and not _has_internal_symlink(p, root)}
     expected = {str(p.relative_to(canonical)): sha(p) for p in canonical.rglob("*")
                 if p.is_file() and "__pycache__" not in p.parts and not p.is_symlink()}
     texts = [str((root / name).read_text()) for name in actual if name.endswith(".py")]

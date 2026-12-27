@@ -44,7 +44,7 @@ on:
       pytest_args:
         description: >-
           Extra args appended to pytest. Default is the full suite, matching
-          CI's `test` job. Narrow it (e.g. `tests/test_memory`) for a cheap
+          CI's `test-shard` jobs together. Narrow it (e.g. `tests/test_memory`) for a cheap
           smoke of the harness itself before spending on a full run.
         required: false
         default: ""
@@ -106,7 +106,7 @@ jobs:
             expect_mem_gb: 16
     runs-on: ${{ matrix.arm.runs-on }}
     # Bounds the blast radius of a single benchmark rather than the suite's
-    # legitimate worst case — CI's `test` job carries 180 for that reason and
+    # legitimate worst case — CI's `test-shard` jobs carry 180 for that reason and
     # this is not that job. MEASURED baseline for the control arm: p50 29m22s,
     # max 31m15s over 23 successful main runs (2026-09-06). 60 leaves roughly
     # double the observed max and caps what one misbehaving run can spend.
@@ -180,7 +180,7 @@ jobs:
         id: t0
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      # fetch-depth: 0 mirrors CI's `test` job, where it is load-bearing —
+      # fetch-depth: 0 mirrors CI's `test-shard` jobs, where it is load-bearing —
       # measurement tests derive a rate from this repository's commit history
       # and SKIP on a shallow clone. It is also a real part of the cost being
       # measured, so shortening it here would flatter both arms unequally.

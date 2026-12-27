@@ -38,6 +38,30 @@ def _reset_overlay_warn_cache():
     ov._WARNED_OVERLAYS.clear()
 
 
+async def test_config_write_lock_releases_after_transaction_failure(tmp_path, monkeypatch):
+    user_dir = tmp_path / "config"
+    monkeypatch.setattr(_config_overlay, "_CONFIG_LOCK_TIMEOUT", 0.05)
+    with pytest.raises(RuntimeError, match="write failed"):
+        async with _config_overlay.config_write_lock(user_dir):
+            raise RuntimeError("write failed")
+
+    async with _config_overlay.config_write_lock(user_dir):
+        lock_path = tmp_path / ".config-write.lock"
+        assert lock_path.stat().st_mode & 0o777 == 0o600
+        assert not user_dir.exists()
+
+
+async def test_config_write_lock_refuses_a_symlink(tmp_path):
+    other = tmp_path / "unrelated"
+    other.write_text("keep me")
+    (tmp_path / ".config-write.lock").symlink_to(other)
+
+    with pytest.raises(_config_overlay.ConfigWriteLockError):
+        async with _config_overlay.config_write_lock(tmp_path / "config"):
+            pytest.fail("the transaction should never start")
+    assert other.read_text() == "keep me"
+
+
 def test_merge_reads_user_dir_overlay_first(tmp_path, monkeypatch):
     user_dir = tmp_path / "user_config"
     user_dir.mkdir()
@@ -226,6 +250,13 @@ def test_no_unisolated_local_yaml_resolver():
     shared_seam_users = {
         "security/immunity.py",  # _user_config_dir()/ws3_immunity.local.yaml + _resolve_overlay_path
         "ledger/learned_knobs.py",  # _user_config_dir()/<stem>.local.yaml (user-dir-always)
+        # Approval-gate guard: names the gate's overlay files (repo sibling and
+        # _user_config_dir()/<name>) to refuse writes on them; reads go through
+        # _resolve_overlay_path / load_autonomous_cli_policy.
+        "dashboard/_gate_paths.py",
+        # Also names file_viewer_secrets.local.yaml, only to REFUSE writes to
+        # it in the config editor.
+        "dashboard/routes/config.py",
     }
     # Files that merely MENTION ".local.yaml" in a message/help string.
     # cc/conversation.py: a WARNING emitted when CC failover finds no usable

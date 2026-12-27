@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pathlib
-
 import pytest
 
 from genesis.guardian.config import ProvisioningConfig
@@ -375,14 +373,14 @@ def test_mark_limits_result_matches_the_id_only(tmp_path, outcome, ok, verified)
 
 
 def test_record_action_reports_a_failed_write(tmp_path, monkeypatch):
-    from genesis.guardian.provisioning.ledger import ProvisioningLedger
+    from genesis.guardian.provisioning import ledger
 
-    led = ProvisioningLedger(tmp_path)
+    led = ledger.ProvisioningLedger(tmp_path)
 
     def fail(*_a, **_k):
         raise OSError("read-only")
 
-    monkeypatch.setattr(pathlib.Path, "write_text", fail)
+    monkeypatch.setattr(ledger, "atomic_write_text", fail)
     assert led.record_action("set_disk_limits", "scsi1 iops=5", False, False, row_id="x") is False
 
 

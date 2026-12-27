@@ -311,6 +311,36 @@ async def get_daily_cost_all(db: Any, date_str: str) -> dict[str, float]:
     return {row["campaign_id"]: float(row["total"]) for row in await cursor.fetchall()}
 
 
+async def get_latest_runs_all(db: Any) -> dict[str, dict[str, Any]]:
+    """Return the latest campaign_runs row per campaign_id in a single query.
+
+    Returns {campaign_id: {"started_at": ..., "finished_at": ..., "outcome": ...,
+    "skip_reason": ...}}. Lets the dashboard list endpoint show the latest tick
+    and outcome (including skips) without an N+1 query per campaign.
+    """
+    cursor = await db.execute(
+        """SELECT campaign_id, started_at, finished_at, outcome, skip_reason
+           FROM (
+               SELECT campaign_id, started_at, finished_at, outcome, skip_reason,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY campaign_id
+                          ORDER BY started_at DESC, rowid DESC
+                      ) AS rn
+               FROM campaign_runs
+           )
+           WHERE rn = 1"""
+    )
+    return {
+        row["campaign_id"]: {
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "outcome": row["outcome"],
+            "skip_reason": row["skip_reason"],
+        }
+        for row in await cursor.fetchall()
+    }
+
+
 async def get_daily_cost(
     db: Any,
     campaign_id: str,

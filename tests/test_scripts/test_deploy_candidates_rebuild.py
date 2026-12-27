@@ -396,9 +396,10 @@ def test_a_switch_that_fails_partway_says_what_changed(dc, dc_ready, capsys):
     assert "failed partway" in err, err
     assert "z.bin" in err or "b.txt" in err, err  # a path the move touched
     assert "nothing moved" not in err, err
-    # A hand rebuild records no move, so the repair has nothing to read: the
-    # paths go back by hand (#3492 PR D1).
-    assert "Put the tracked ones back" in err and "repair-move" not in err, err
+    # A hand rebuild records the move in a row of its own, so the repair can
+    # read it and put the paths back (the by-hand steps are only for a record
+    # that could not be written).
+    assert "repair-move" in err and "Put the tracked ones back" not in err, err
     assert w.git(w.root, "symbolic-ref", "--short", "HEAD").stdout.strip() == "main"
 
 
@@ -1103,13 +1104,180 @@ def test_the_record_before_the_switch_is_made_durable(dc, dc_ready, capsys, monk
 
 
 def test_without_its_own_row_no_record_is_written(dc, dc_ready, capsys):
-    """A hand rebuild (no caller named) has no row to record in (residual R-3)."""
+    """A hand rebuild (no caller named) that finishes leaves no row, no tag and
+    no side file: its own row is cleared once the move is done."""
     w = dc_ready
     w.candidate("feat/a", {"x.txt": "x\n"})
     w.write_manifest([w.entry("feat/a")])
     assert w.run(dc, "rebuild") == 0, capsys.readouterr()
     assert not (w.home / ".genesis" / "update_state.json").exists()
     assert not list(w.home.rglob("live_move.json*"))
+    assert not w.git(w.root, "tag", "-l", "live-move-*").stdout.strip()
+
+
+def _row_at_switch(dc, monkeypatch, state: Path) -> list:
+    """update_state.json as it stands each time the engine runs `git switch`."""
+    seen: list = []
+    real_git = dc.Engine.git
+
+    def git(self, *args, **kw):
+        if args and args[0] == "switch":
+            row = json.loads(state.read_text()) if state.exists() else None
+            if row and row.get("rollback_tag"):
+                # The tag's commit as it stands mid-move (gone once done).
+                tagged = real_git(
+                    self, "rev-parse", f"refs/tags/{row['rollback_tag']}", check=False
+                )
+                row["_tag_commit"] = tagged.stdout.strip()
+            seen.append(row)
+        return real_git(self, *args, **kw)
+
+    monkeypatch.setattr(dc.Engine, "git", git)
+    return seen
+
+
+def test_a_hand_rebuild_stands_its_own_row_while_it_switches(dc, dc_ready, capsys, monkeypatch):
+    """A hand move (no calling update.sh) writes its own row before git writes
+    anything, so a kill mid-switch leaves a record every reader of
+    update_state.json and the boot repair act on; done clears it and its tag."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.write_manifest([w.entry("feat/a")])
+    head = w.rev("HEAD")
+    state = w.home / ".genesis" / "update_state.json"
+    seen = _row_at_switch(dc, monkeypatch, state)
+    assert w.run(dc, "rebuild") == 0, capsys.readouterr()
+    assert seen and seen[0], "no row stood while the hand move switched"
+    row = seen[0]
+    assert row["writer"] == "deploy_candidates" and row["phase"] == "merging", row
+    assert row["post_merge"] is False and row["pid"] == os.getpid(), row
+    assert row["live_move"] == {"to": w.rev("refs/heads/live"), "phase": "moving"}, row
+    assert row["own_head"] == head and row["started_at"], row
+    assert row["_tag_commit"] == head, row
+    assert row["rollback_tag"].startswith("live-move-"), row
+    assert not state.exists(), "the finished move left its row"
+    assert not w.git(w.root, "tag", "-l", "live-move-*").stdout.strip(), "its tag was left"
+
+
+def _no_hand_leftovers(w) -> None:
+    assert not (w.home / ".genesis" / "update_state.json").exists(), "a hand row was left"
+    assert not w.git(w.root, "tag", "-l", "live-move-*").stdout.strip(), "a hand tag was left"
+
+
+def test_a_hand_move_prunes_an_orphan_rollback_tag(dc, dc_ready, capsys):
+    """A tag from an earlier hand move whose row is gone (killed between the tag
+    and the row) is deleted by the next hand move."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.write_manifest([w.entry("feat/a")])
+    w.git(w.root, "tag", "live-move-20260101T000000Z-1", w.rev("HEAD"))
+    assert w.run(dc, "rebuild") == 0, capsys.readouterr()
+    _no_hand_leftovers(w)
+
+
+def test_a_hand_switch_git_refuses_cleanly_leaves_no_row(dc, dc_ready, capsys, monkeypatch):
+    """git refused and wrote nothing ("clean"): nothing to recover, so the hand
+    row and its tag go with the refusal."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.write_manifest([w.entry("feat/a")])
+    real_git = dc.Engine.git
+
+    def git(self, *args, **kw):
+        if args and args[0] == "switch":
+            return subprocess.CompletedProcess(["git", *args], 1, "", "refused by the test")
+        return real_git(self, *args, **kw)
+
+    monkeypatch.setattr(dc.Engine, "git", git)
+    assert w.run(dc, "rebuild") == 1
+    assert "nothing moved" in capsys.readouterr().err
+    _no_hand_leftovers(w)
+
+
+def test_a_hand_ref_move_stands_its_row_then_clears_it(dc, dc_ready, capsys, monkeypatch):
+    """Same tree under new commits: the ref-only move records "ref" in a hand
+    row before the compare-and-swap and clears it once done."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.write_manifest([w.entry("feat/a")])
+    assert w.run(dc, "rebuild") == 0, capsys.readouterr()
+    w.advance_main({"x.txt": "x\n"}, "squash of feat/a")
+    state = w.home / ".genesis" / "update_state.json"
+    seen: list = []
+    real = dc.plan._write_move_record
+
+    def record(repo, to, phase, *, before):
+        done = real(repo, to, phase, before=before)
+        if phase == "ref":
+            seen.append(json.loads(state.read_text()) if state.exists() else None)
+        return done
+
+    monkeypatch.setattr(dc.plan, "_write_move_record", record)
+    assert w.run(dc, "rebuild") == 0
+    assert "tree unchanged; `live` moved" in capsys.readouterr().out
+    assert seen and seen[0] and seen[0]["live_move"]["phase"] == "ref", seen
+    _no_hand_leftovers(w)
+
+
+def test_an_update_driven_rebuild_writes_no_hand_row(dc, dc_ready, capsys):
+    """update.sh names itself: the record goes into its row, which never gains a
+    writer key, and no hand tag is created."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.write_manifest([w.entry("feat/a")])
+    state = _own_row(w)
+    assert w.run(dc, "rebuild", extra_env=_own_env()) == 0, capsys.readouterr()
+    row = json.loads(state.read_text())
+    assert "writer" not in row and row["rollback_tag"] == "pre", row
+    assert not w.git(w.root, "tag", "-l", "live-move-*").stdout.strip()
+
+
+def test_a_hand_move_that_fails_partway_is_healed_by_the_repair(dc, dc_ready, capsys):
+    """End to end: a hand move git leaves half-written keeps its row, and the
+    repair (the boot repair's code path, run by command) puts the tree back to
+    the row's tag and clears the row."""
+    w = dc_ready
+    w.candidate("feat/a", {"b.txt": None, "z.bin": "data\n"})
+    w.write_manifest([w.entry("feat/a")])
+    head = w.rev("HEAD")
+    (w.root / ".git" / "info").mkdir(exist_ok=True)
+    (w.root / ".git" / "info" / "attributes").write_text("*.bin filter=bad\n")
+    w.git(w.root, "config", "filter.bad.smudge", "false")
+    w.git(w.root, "config", "filter.bad.required", "true")
+    assert w.run(dc, "rebuild") == 1
+    capsys.readouterr()
+    state = w.home / ".genesis" / "update_state.json"
+    assert json.loads(state.read_text())["live_move"]["phase"] == "partial"
+    (w.root / ".git" / "info" / "attributes").unlink()
+    r = subprocess.run(
+        ["python3", "-I", "-S", "-B", str(SCRIPTS / "lib" / "live_move_repair.py"),
+         "--command", str(state), str(w.root)],
+        capture_output=True, text=True, env=w.env, timeout=300,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not state.exists(), "the healed hand row was kept"
+    assert w.rev("HEAD") == head
+    assert not w.git(w.root, "status", "--porcelain", "--untracked-files=no").stdout.strip()
+    assert (w.root / "b.txt").exists() and not (w.root / "z.bin").exists()
+
+
+def test_a_hand_switch_that_fails_partway_keeps_its_row(dc, dc_ready, capsys):
+    """git fails mid-write on a hand run: the row stays, says "partial", and the
+    refusal names the repair (it can now heal a hand move)."""
+    w = dc_ready
+    w.candidate("feat/a", {"b.txt": None, "z.bin": "data\n"})
+    w.write_manifest([w.entry("feat/a")])
+    head = w.rev("HEAD")
+    (w.root / ".git" / "info").mkdir(exist_ok=True)
+    (w.root / ".git" / "info" / "attributes").write_text("*.bin filter=bad\n")
+    w.git(w.root, "config", "filter.bad.smudge", "false")
+    w.git(w.root, "config", "filter.bad.required", "true")
+    assert w.run(dc, "rebuild") == 1
+    err = capsys.readouterr().err
+    assert "repair-move" in err, err
+    row = json.loads((w.home / ".genesis" / "update_state.json").read_text())
+    assert row["writer"] == "deploy_candidates" and row["live_move"]["phase"] == "partial"
+    assert w.git(w.root, "rev-parse", f"refs/tags/{row['rollback_tag']}").stdout.strip() == head
 
 
 def test_a_switch_that_fails_partway_records_partial(dc, dc_ready, capsys):

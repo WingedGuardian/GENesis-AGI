@@ -222,7 +222,9 @@ def _status(env) -> dict:
 # ── the lib, driven directly ───────────────────────────────────────────
 
 
-def _lib(tmp_path, vault: Path, out: Path, *, encrypt="gpg") -> subprocess.CompletedProcess:
+def _lib(
+    tmp_path, vault: Path, out: Path, *, encrypt="gpg", prelude: str = ""
+) -> subprocess.CompletedProcess:
     gnupg = tmp_path / "gnupg"
     gnupg.mkdir(mode=0o700, exist_ok=True)
     big = tmp_path / "bigtmp"
@@ -236,6 +238,7 @@ def _lib(tmp_path, vault: Path, out: Path, *, encrypt="gpg") -> subprocess.Compl
         set -euo pipefail
         source "{_LIB}"
         encrypt_file() {{ {enc}; }}
+        {prelude}
         out="$(backup_payment_vault "$1" "$2" "$3")" || out="failed aborted"
         printf '%s\\n' "$out"
     """)
@@ -2111,3 +2114,18 @@ def test_no_vault_reports_no_copies(backup_env, tmp_path):
     offsite.mkdir()
     dated._run_local(backup_env, offsite)
     assert _status(backup_env)["payment_vault_copies"] == 0
+
+
+def test_a_plaintext_stage_that_cannot_be_removed_is_reported(_keyed, tmp_path):
+    """The stage holds the plaintext vault: when its removal fails, stderr says
+    so, and the function still prints its one verdict line."""
+    vault = _place_vault(_keyed, tmp_path / "vault")
+    out = tmp_path / "creds"
+    # Refuse only the stage's removal (payment_vault.XXXXXX under the temp root).
+    prelude = (
+        'rm() { case "$*" in "-rf -- "*/bigtmp/payment_vault.*) return 1 ;; esac; '
+        'command rm "$@"; }'
+    )
+    proc = _lib(tmp_path, vault, out, prelude=prelude)
+    assert proc.stdout.strip() == "ok", proc.stdout + proc.stderr
+    assert "could not remove its plaintext staging directory" in proc.stderr

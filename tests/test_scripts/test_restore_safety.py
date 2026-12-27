@@ -117,7 +117,9 @@ def _seed_backup(tmp_path: Path) -> Path:
     return bkp
 
 
-def _run_restore(sandbox, *extra_args: str, scan_mode: str = "none"):
+def _run_restore(
+    sandbox, *extra_args: str, scan_mode: str = "none", force: bool = True, answer: str | None = None,
+):
     """Run restore.sh hermetically.
 
     ``scan_mode`` is passed explicitly so no test inherits the HOST's privilege
@@ -135,6 +137,7 @@ def _run_restore(sandbox, *extra_args: str, scan_mode: str = "none"):
     env = dict(os.environ)
     env.pop("SECRETS_PATH", None)  # GENESIS_DIR names the secrets file, as on CI
     env["HOME"] = str(sandbox["home"])
+    env["GENESIS_HOME"] = str(sandbox["home"] / ".genesis")
     env["GENESIS_DIR"] = str(sandbox["gd"])
     env["QDRANT_URL"] = "http://127.0.0.1:1"  # dead → Qdrant restore skips fast
     env["PATH"] = f"{sandbox['bind']}:{env['PATH']}"
@@ -143,11 +146,12 @@ def _run_restore(sandbox, *extra_args: str, scan_mode: str = "none"):
     # and hang past the timeout, so the code under test is never reached.
     env["GENESIS_BACKUP_TIER2_BACKEND"] = "none"
     return subprocess.run(
-        ["bash", str(_RESTORE), "--from", str(bkp), "--force", *extra_args],
+        ["bash", str(_RESTORE), "--from", str(bkp), *(["--force"] if force else []), *extra_args],
         env=env,
         capture_output=True,
         text=True,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if answer is None else None,
+        input=answer,
     )
 
 
@@ -319,12 +323,12 @@ def test_database_only_restore_skips_every_non_database_payload(sandbox):
     assert restored == "42"
 
 
-def test_database_only_restore_keeps_newer_guard_when_not_quarantined(sandbox):
+def test_database_only_restore_keeps_healthy_destination_with_newer_transfer(sandbox):
     db = _seed_live_db(sandbox["gd"])
     backup = _seed_backup(sandbox["tmp"])
     sql = backup / "data" / "genesis.sql"
-    os.utime(sql, (1_000, 1_000))
-    os.utime(db, (2_000, 2_000))
+    os.utime(sql, (2_000, 2_000))
+    os.utime(db, (1_000, 1_000))
     env = dict(os.environ)
     env.pop("SECRETS_PATH", None)  # GENESIS_DIR names the secrets file, as on CI
     env.update(
@@ -343,11 +347,59 @@ def test_database_only_restore_keeps_newer_guard_when_not_quarantined(sandbox):
     )
 
     assert proc.returncode != 0
-    assert "destination is newer than backup" in proc.stdout
+    assert "existing destination kept" in proc.stdout
     value = subprocess.run(
         ["sqlite3", str(db), "SELECT x FROM t;"], capture_output=True, text=True, check=True
     ).stdout.strip()
     assert value == "1"
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_restore_keeps_existing_files_despite_newer_transfer(sandbox, force):
+    _seed_live_db(sandbox["gd"])
+    backup = _seed_backup(sandbox["tmp"])
+    project_id = str(sandbox["gd"]).replace("/", "-")
+    sections = {
+        "memory": (sandbox["home"] / ".claude" / "projects" / project_id / "memory", ".md"),
+        "eval": (sandbox["home"] / ".genesis" / "eval", ".json"),
+        "config_overrides": (sandbox["gd"] / "config", ".local.yaml"),
+    }
+    for section, (directory, suffix) in sections.items():
+        src = backup / section
+        src.mkdir()
+        directory.mkdir(parents=True)
+        dst = directory / ("existing" + suffix)
+        dst.write_text("new local content\n")
+        os.utime(dst, (1_000, 1_000))
+        for stem in ("existing", "missing"):
+            payload = src / (stem + suffix)
+            payload.write_text("old backup content\n")
+            os.utime(payload, (2_000, 2_000))
+
+    result = _run_restore(sandbox, force=force)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for directory, suffix in sections.values():
+        expected = "old backup content\n" if force else "new local content\n"
+        assert (directory / ("existing" + suffix)).read_text() == expected
+        assert (directory / ("missing" + suffix)).read_text() == "old backup content\n"
+
+
+def test_database_only_restore_can_replace_a_quarantined_database_without_force(sandbox):
+    db = _seed_live_db(sandbox["gd"])
+    env = os.environ.copy()
+    env["HOME"] = str(sandbox["home"])
+    env["GENESIS_HOME"] = str(sandbox["home"] / ".genesis")
+    subprocess.run(
+        [sys.executable, "-m", "genesis.db.integrity", "mark", str(db),
+         "--source", "fixture", "--detail", "fixture quarantine"],
+        env=env, capture_output=True, check=True,
+    )
+    result = _run_restore(sandbox, "--database-only", force=False, answer="y\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "live database is quarantined" in result.stdout
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT x FROM t").fetchone() == (42,)
+    assert list(db.parent.glob("genesis.db.pre-restore.*"))
 
 
 def test_database_only_restore_aborts_if_quarantine_state_cannot_be_checked(sandbox):

@@ -16,14 +16,19 @@ typed entity node — those live in the entity layer (``entity_registry``
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
+import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections import Counter
+
     import aiosqlite
     from qdrant_client import QdrantClient
 
@@ -47,6 +52,21 @@ CALL_SITE_ID: str = "dream_cycle_entity_check"
 # near-identical pair (see PR for the calibration replay).
 EVIDENCE_THRESHOLD: float = 0.30
 
+# Candidate search (#6021). The scan runs tens of thousands of searches back to
+# back on the shared client, whose request limit is 5 s; one stalled search used
+# to end the whole phase. Each search is tried SEARCH_ATTEMPTS times, waiting
+# SEARCH_RETRY_WAITS between tries (about 20 s at worst, limit included). A
+# search that still fails is counted and skipped. The scan stops, by raising,
+# when SEARCH_FAILURE_STREAK_LIMIT such searches come in a row (the store is
+# down) or when SEARCH_FAILURE_TOTAL_LIMIT have been skipped in one run (the
+# store is failing on and off). The second bound is what keeps a degraded store
+# from stretching the phase by 20 s a point: ten skips add about three minutes.
+# A search rescued by a retry counts toward neither bound (#6090).
+SEARCH_ATTEMPTS: int = 3
+SEARCH_RETRY_WAITS: tuple[float, ...] = (1.0, 3.0)
+SEARCH_FAILURE_STREAK_LIMIT: int = 3
+SEARCH_FAILURE_TOTAL_LIMIT: int = 10
+
 _ALIAS_PATH = Path(
     os.environ.get(
         "GENESIS_ENTITY_ALIASES",
@@ -57,7 +77,8 @@ _ALIAS_PATH = Path(
 _SEED_ALIASES = """\
 # Entity alias dictionary for surface form normalization.
 # Canonical form on the right, aliases on the left.
-# Dream cycle auto-appends discovered aliases to the 'discovered' section.
+# The 'discovered' section is read like 'aliases'; nothing writes it today.
+# Aliases shape entity keys only; stored memory text is never rewritten.
 aliases:
   "CC": "Claude Code"
   "claude-code": "Claude Code"
@@ -114,29 +135,72 @@ def load_aliases() -> dict[str, str]:
         return _alias_cache or {}
 
 
-def normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
-    """Replace known surface forms with canonical names.
+# An alias counts as a prose word only when nothing identifier-like touches it.
+# Before it: the start, whitespace, an opening bracket or quote (straight or
+# curly), markdown '*', or an en/em dash. After it: the end, whitespace, a
+# closing bracket or quote, '*', a dash or hyphen ('CC-session' and 'cc-4' both
+# expand, so case never splits an entity key), or a run of sentence punctuation
+# ('.', '?!', '...') followed by the end, whitespace or a closer. So paths, file
+# names, flags, URLs, env vars and dotted names ("src/genesis/cc/x.py",
+# "~/.genesis/cc-tmp", "cc.py", "--cc", "?cc=1", "$CC", "cc@host",
+# "cc:quota") keep their literal text. (Owner rulings 2026-12-09.)
+_PROSE_BEFORE = r"(?<![^\s(\[\"'\u201c\u2018*\u2013\u2014<])"
+_PROSE_CLOSERS = "\\s)\\]\"'\u201d\u2019*\u2013\u2014>"
+_PROSE_AFTER = (
+    r"(?=$|[" + _PROSE_CLOSERS + r"\u2010\u2011-]|[.,;:!?\u2026]+(?:$|[" + _PROSE_CLOSERS + r"]))"
+)
 
-    Case-insensitive, whole-word matching. Returns content unchanged if
-    no aliases loaded or no matches found.
+
+@functools.lru_cache(maxsize=8)
+def _alias_patterns(items: tuple[tuple[str, str], ...]) -> tuple[tuple[re.Pattern[str], str], ...]:
+    return tuple(
+        (re.compile(_PROSE_BEFORE + re.escape(alias) + _PROSE_AFTER, re.IGNORECASE), canonical)
+        for alias, canonical in items
+        if alias != canonical
+    )
+
+
+def normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
+    """Replace known surface forms with canonical names, in prose only.
+
+    Case-insensitive. An alias expands only where it stands as a prose word
+    (see ``_PROSE_BEFORE``/``_PROSE_AFTER``): literal identifiers must
+    round-trip, because these keys are matched against what sessions type.
+    A hyphen after the alias counts as prose in any case ("CC-session",
+    "cc-4"), so case never splits an entity key. Used for
+    entity name keys and session keywords; stored memory text is kept as
+    written (``MemoryStore`` no longer calls this).
     """
     if aliases is None:
         aliases = load_aliases()
     if not aliases:
         return content
+    for pattern, canonical in _alias_patterns(tuple(aliases.items())):
+        content = pattern.sub(lambda _m, c=canonical: c, content)
+    return content
 
-    import re
 
+def legacy_normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
+    """The pre-2026-12 rule (``\\b`` boundaries, which also rewrote paths).
+
+    Kept ONLY so ``MemoryStore`` dedup still finds rows stored in that form,
+    until the stored-text repair restores them; then delete it.
+    """
+    if aliases is None:
+        aliases = load_aliases()
     for alias, canonical in aliases.items():
         if alias == canonical:
             continue
-        # Word-boundary replacement, case-insensitive
-        pattern = re.compile(r"\b" + re.escape(alias) + r"\b", re.IGNORECASE)
-        content = pattern.sub(canonical, content)
+        content = re.sub(r"\b" + re.escape(alias) + r"\b", canonical, content, flags=re.IGNORECASE)
     return content
 
 
 # ── Dedup Candidate Discovery ────────────────────────────────────────────
+
+
+def searches_failed(failures: Counter[str]) -> int:
+    """How many vector searches ``failures`` has counted (``search/<error>`` keys)."""
+    return sum(n for key, n in failures.items() if key.startswith("search/"))
 
 
 async def find_dedup_candidates(
@@ -147,11 +211,21 @@ async def find_dedup_candidates(
     threshold: float = DEDUP_THRESHOLD,
     max_candidates_per_point: int = 5,
     collection: str = "episodic_memory",
+    failures: Counter[str] | None = None,
 ) -> list[tuple[dict, dict, float]]:
     """Find near-duplicate pairs using Qdrant similarity search.
 
     Returns list of ``(point_a, point_b, cosine_score)`` tuples.
     Deduplicates pairs so ``(A, B)`` and ``(B, A)`` only appear once.
+
+    A search that fails every attempt is counted in ``failures`` (key
+    ``search/<exception class>``) and its point is skipped, so the result can
+    be incomplete exactly when ``failures`` gained a ``search/`` entry. With no
+    ``failures`` counter there is nowhere to record a skip, so the error
+    propagates instead. The scan stops by raising after
+    ``SEARCH_FAILURE_STREAK_LIMIT`` failed searches in a row, or once
+    ``failures`` holds ``SEARCH_FAILURE_TOTAL_LIMIT`` of them, which counts
+    every call that shares the counter.
 
     The inner loop is synchronous Qdrant I/O and runs via
     ``asyncio.to_thread`` to avoid blocking the event loop.
@@ -164,6 +238,7 @@ async def find_dedup_candidates(
         threshold=threshold,
         max_candidates_per_point=max_candidates_per_point,
         collection=collection,
+        failures=failures,
     )
 
 
@@ -175,12 +250,14 @@ def _find_dedup_candidates_sync(
     threshold: float,
     max_candidates_per_point: int,
     collection: str,
+    failures: Counter[str] | None = None,
 ) -> list[tuple[dict, dict, float]]:
     """Synchronous inner loop for dedup candidate discovery."""
     from genesis.qdrant import collections as qdrant_ops
 
     seen_pairs: set[tuple[str, str]] = set()
     candidates: list[tuple[dict, dict, float]] = []
+    failed_in_a_row = 0
 
     for point in points:
         pid = point["id"]
@@ -188,12 +265,46 @@ def _find_dedup_candidates_sync(
         if vec is None:
             continue
 
-        hits = qdrant_ops.search(
-            qdrant,
-            collection=collection,
-            query_vector=vec,
-            limit=max_candidates_per_point + 1,  # +1 for self-match
-        )
+        hits = None
+        error: Exception | None = None
+        for attempt in range(SEARCH_ATTEMPTS):
+            try:
+                hits = qdrant_ops.search(
+                    qdrant,
+                    collection=collection,
+                    query_vector=vec,
+                    limit=max_candidates_per_point + 1,  # +1 for self-match
+                )
+                error = None
+                break
+            except Exception as exc:
+                error = exc
+                if attempt + 1 < SEARCH_ATTEMPTS:
+                    # The only record of a search a retry rescued.
+                    logger.info(
+                        "Dedup candidate search for %s failed on try %d of %d (%s); retrying",
+                        pid, attempt + 1, SEARCH_ATTEMPTS, type(exc).__name__,
+                    )
+                    time.sleep(SEARCH_RETRY_WAITS[min(attempt, len(SEARCH_RETRY_WAITS) - 1)])
+        if error is not None:
+            if failures is None:
+                raise error
+            failures[f"search/{type(error).__name__}"] += 1
+            failed_in_a_row += 1
+            # ``failures`` belongs to the caller and spans its whole run, so the
+            # total holds across the per-chunk calls; the streak does not.
+            skipped = searches_failed(failures)
+            if (
+                failed_in_a_row >= SEARCH_FAILURE_STREAK_LIMIT
+                or skipped >= SEARCH_FAILURE_TOTAL_LIMIT
+            ):
+                raise error
+            logger.warning(
+                "Dedup candidate search for %s failed %d times; skipping this point",
+                pid, SEARCH_ATTEMPTS, exc_info=error,
+            )
+            continue
+        failed_in_a_row = 0
 
         for hit in hits:
             hid = hit["id"]

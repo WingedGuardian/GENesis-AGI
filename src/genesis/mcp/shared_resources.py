@@ -120,6 +120,4 @@ async def initialize_shared_service(settings, *, db_path, status_path, cache_dir
         )
         yield InitializedService(server, database, tracker)
     finally:
-        # Cache closers execute directly on the constructing loop thread.
-        # Do not submit new registry work after it begins draining.
         await close_owned_resources(database, closers, grace_s=settings.shutdown_grace_s)

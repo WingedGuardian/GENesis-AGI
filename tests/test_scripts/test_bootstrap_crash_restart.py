@@ -128,6 +128,13 @@ def _update_detects_recovery(tmp_path: Path, root: Path) -> bool:
     return "genesis-server" in out.stdout.split()
 
 
+def test_a_hand_moves_row_records_no_crashed_update(tmp_path):
+    """A row the live engine wrote for a hand move (writer "deploy_candidates")
+    is not an update run: recovering it adds no crashed_recovered history row."""
+    _root, db, _deploy, proc = _crashed_merge(tmp_path, writer="deploy_candidates")
+    assert _history(db) == [], proc.stdout + proc.stderr
+
+
 def test_a_crash_that_stopped_the_server_leaves_update_sh_failure_record(tmp_path):
     root, db, deploy, proc = _crashed_merge(
         tmp_path, services_stopped=["genesis-server", "genesis-bridge"]
@@ -610,6 +617,7 @@ def test_the_no_delta_path_retires_it_only_when_the_server_answers_health(tmp_pa
             "set -Eeuo pipefail\n"
             + _block(text, "success-degraded-subsystems")
             + f"_server_health_ok() {{ {'return 0' if healthy else 'return 1'}; }}\n"
+            "_align_harness_pins() { :; }\n"
             "_latest_update_status() { echo success; }\n"
             "_record_update_history() { :; }\n"
             f"WERE_RUNNING=({'genesis-server' if running else ''})\n"

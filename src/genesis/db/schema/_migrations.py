@@ -35,9 +35,17 @@ async def create_all_tables(db: aiosqlite.Connection) -> None:
     # Schema migrations BEFORE indexes — migrations add columns that indexes may reference
     await _migrate_add_columns(db)
 
+    from genesis.db.relay_voice_schema import add_relay_voice_columns
+
+    await add_relay_voice_columns(db)
+
     from genesis.db.ego_windows_schema import install_ego_window_schema
 
     await install_ego_window_schema(db)
+
+    from genesis.db.ego_cycle_search_schema import install_ego_cycle_search_schema
+
+    await install_ego_cycle_search_schema(db)
 
     from genesis.db.peer_status import install_base
 
@@ -1834,16 +1842,28 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
 
     # Awareness ticks: dispatched flag so floor/ceiling checks only count
     # ticks where a reflection was actually dispatched (not throttled/failed).
+    # Read the column list BEFORE the ALTER: once the column exists, the
+    # awareness loop owns dispatched. A throttled or gate-blocked tick stays
+    # 0, and create_all_tables runs on every boot (#6073).
+    cursor = await db.execute("PRAGMA table_info(awareness_ticks)")
+    tick_columns = {row[1] for row in await cursor.fetchall()}
+    dispatched_missing = "dispatched" not in tick_columns
     await _try_alter(db,
         "ALTER TABLE awareness_ticks ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0",
         "awareness_ticks.dispatched")
-    # Backfill: treat all existing ticks as dispatched to preserve current
-    # floor behavior (prevents a burst of DEEP reflections on first deploy).
+    # First deploy only: treat pre-column ticks as dispatched so the floor
+    # does not see a burst of DEEP reflections. Later boots must leave
+    # dispatched alone.
+    if dispatched_missing:
+        with contextlib.suppress(Exception):
+            await db.execute(
+                "UPDATE awareness_ticks SET dispatched = 1 "
+                "WHERE classified_depth IS NOT NULL AND dispatched = 0"
+            )
+    # Close the write transaction on every boot, including one that already
+    # has the column. The signal_weights updates above open it, and the
+    # memory-metadata backfill below must not run while that lock is held.
     with contextlib.suppress(Exception):
-        await db.execute(
-            "UPDATE awareness_ticks SET dispatched = 1 "
-            "WHERE classified_depth IS NOT NULL AND dispatched = 0"
-        )
         await db.commit()
 
     # Phase 1.5: backfill memory_metadata from Qdrant + pending_embeddings.
@@ -1918,14 +1938,6 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     await _try_alter(db,
         "ALTER TABLE observations ADD COLUMN surfaced_count INTEGER NOT NULL DEFAULT 0",
         "observations.surfaced_count")
-
-    # Dream cycle fix (PR #385): reset consecutive_failures since the
-    # underlying code bug (rt.qdrant → store.qdrant_client) is fixed.
-    await db.execute(
-        "UPDATE job_health SET consecutive_failures = 0, "
-        "last_error = 'reset: code fix merged (PR #385)' "
-        "WHERE job_name = 'dream_cycle' AND consecutive_failures > 0"
-    )
 
     # World model tables: user goals and contacts for ego world model.
     await _migrate_world_model_tables(db)

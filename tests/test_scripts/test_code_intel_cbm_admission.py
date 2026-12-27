@@ -88,13 +88,49 @@ def _tree(tmp_path: Path, *, parent_limit: int = 12 * GIB,
     return leaf, self_cgroup, mountinfo, meminfo
 
 
-def _assess(tmp_path: Path) -> None:
+def _assess(tmp_path: Path, **kwargs) -> None:
     admission.assess(
         4 * GIB, 2 * GIB, UNIT,
         self_path=tmp_path / "self.cgroup",
         mountinfo_path=tmp_path / "mountinfo",
         meminfo_path=tmp_path / "meminfo",
+        **kwargs,
     )
+
+
+def test_capacity_shortfall_carries_a_numbers_only_reason(tmp_path):
+    """#5498: only a measured shortfall is loggable; it never names a path."""
+    _tree(tmp_path, parent_current=9 * GIB)
+    with pytest.raises(admission.AdmissionRefused, match="insufficient headroom") as refused:
+        _assess(tmp_path)
+    reason = refused.value.public_reason
+    assert reason.startswith("headroom at cgroup level 0: limit ") and reason.endswith("need 4096 MiB")
+    assert str(tmp_path) not in reason and "/" not in reason
+    _tree(tmp_path / "host")
+    (tmp_path / "host/meminfo").write_text("MemTotal: 67108864 kB\nMemAvailable: 5242880 kB\n")
+    with pytest.raises(admission.AdmissionRefused, match="host available") as refused:
+        _assess(tmp_path / "host")
+    assert refused.value.public_reason == (
+        "host available memory: available 5120 MiB, reserve 2048 MiB, need 4096 MiB")
+
+
+def test_identity_refusal_has_no_public_reason(tmp_path):
+    _tree(tmp_path)
+    (tmp_path / "self.cgroup").write_text("0::/user.slice/other.scope\n")
+    (tmp_path / "cg/user.slice/other.scope").mkdir()
+    with pytest.raises(admission.AdmissionRefused, match="outside its expected scope") as refused:
+        _assess(tmp_path)
+    assert refused.value.public_reason is None
+
+
+def test_headroom_false_checks_identity_but_not_capacity(tmp_path):
+    """The queued path checks scope identity before registration, capacity after."""
+    _tree(tmp_path, parent_current=9 * GIB)
+    _assess(tmp_path, headroom=False)  # a shortfall alone does not refuse here
+    (tmp_path / "self.cgroup").write_text("0::/user.slice/other.scope\n")
+    (tmp_path / "cg/user.slice/other.scope").mkdir()
+    with pytest.raises(admission.AdmissionRefused, match="outside its expected scope"):
+        _assess(tmp_path, headroom=False)
 
 
 def test_scope_and_shared_ancestor_with_capacity_admit(tmp_path):

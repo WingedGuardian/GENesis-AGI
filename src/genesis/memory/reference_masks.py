@@ -810,6 +810,30 @@ def value_masks(
     )
 
 
+def historical_name_tail(name: str, value: str, detail: str) -> str | None:
+    """A final token possibly cut mid-secret by the old extraction formatter."""
+    words = name.split()
+    if not words or len(name) > 120:
+        return None
+    token = words[-1]
+    captured, _ = _captured_probes([value, detail])
+    logins = _usernames(value)
+    probes = {
+        probe for probe, _ in [*_value_probes(value), *captured]
+        if probe not in logins
+    }
+    # Extraction took up to 120 characters from an entity, or 80 characters
+    # (sometimes cut earlier at punctuation) from content. Require four
+    # matching characters before treating a terminal fragment as a secret.
+    for decoded in _decoded(token):
+        text = _normalise(decoded)
+        for length in range(_MIN_TOKEN, len(text) + 1):
+            fragment = text[-length:]
+            if any(len(probe) > length and probe.startswith(fragment) for probe in probes):
+                return token
+    return None
+
+
 #: Hangul medial and final jamo: they compose with the jamo before them.
 _JAMO_TAIL = re.compile(r"[ᅠ-ᇿힰ-퟿]")
 

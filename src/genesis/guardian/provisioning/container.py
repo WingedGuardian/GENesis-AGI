@@ -111,7 +111,8 @@ async def _poll_vzdump(
 ) -> dict:
     """Drive the host status verb to a terminal state (tracked-task body).
 
-    Poll-outcome discipline: only state=="failed" is terminal failure;
+    Poll-outcome discipline: state=="failed" is terminal task failure;
+    a ledger refusal also ends the chain without executing its grow.
     transport errors / "denied" / running / unknown are TRANSIENT and retried
     to the wall bound, which ends as UNVERIFIED (never "failed" — the backup
     may still land; the host ledger keeps the row unverified and honest).
@@ -121,6 +122,13 @@ async def _poll_vzdump(
     deadline = time.monotonic() + wall_s
     while time.monotonic() < deadline:
         res = await remote.request_vzdump_status(upid)
+        if res.get("stage") == "ledger_unavailable":
+            if notify is not None:
+                await notify(
+                    "⚠️ Backup verification stopped because the provisioning ledger "
+                    "could not record the result. Check the provider and ledger.",
+                )
+            return res
         state = res.get("state", "")
         if state == "verified":
             if on_verified is None:
@@ -177,6 +185,8 @@ async def coordinate_grow_disk(
     if not isinstance(disk, str) or not _DISK_RE.fullmatch(disk):
         return {"ok": False, "stage": "refused", "error": "invalid disk name"}
     status = await remote.provision_status()
+    if error := status.get("ledger_error"):
+        return {"ok": False, "stage": "ledger_unavailable", "error": error}
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
 
@@ -229,6 +239,8 @@ async def coordinate_vzdump(
     additionally covers the wall-bound (abandoned-UNVERIFIED) case.
     """
     status = await remote.provision_status()
+    if error := status.get("ledger_error"):
+        return {"ok": False, "stage": "ledger_unavailable", "error": error}
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
     backup = status.get("backup") or {}
@@ -267,6 +279,8 @@ async def coordinate_vzdump(
 async def coordinate_grow_memory(remote, ask: AskFn, *, new_mib: int) -> dict:
     """Capacity → ask the user → on APPROVE run the host memory-grow execute verb."""
     status = await remote.provision_status()
+    if error := status.get("ledger_error"):
+        return {"ok": False, "stage": "ledger_unavailable", "error": error}
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
     cur = status.get("capacity", {}).get("vm_memory_mib")
@@ -308,6 +322,8 @@ async def coordinate_disk_limits(remote, ask: AskFn, *, disk: str, limits: str) 
     except disk_limits.RequestError as exc:
         return refused(str(exc))
     status = await remote.provision_status()
+    if error := status.get("ledger_error"):
+        return refused(error)
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "outcome": "refused", "detail": status}
     cap = status.get("capacity") or {}

@@ -25,7 +25,9 @@ async def _build_db(path: str) -> aiosqlite.Connection:
             source_subsystem TEXT,
             origin_class TEXT,
             deprecated INTEGER NOT NULL DEFAULT 0,
-            dream_cycle_run_id TEXT
+            dream_cycle_run_id TEXT,
+            relay_voice_receipt_id TEXT,
+            relay_voice_peer TEXT
         )
     """)
     await conn.execute("""
@@ -176,6 +178,14 @@ async def test_expansion_metadata_by_ids(tmp_path):
             "UPDATE memory_metadata SET origin_class='external_untrusted' WHERE memory_id='alive'"
         )
         await conn.execute("UPDATE memory_metadata SET deprecated=1 WHERE memory_id='future'")
+        # A half-written attribution (receipt without peer) is not surfaced.
+        await conn.execute(
+            "UPDATE memory_metadata SET relay_voice_receipt_id='receipt-1', "
+            "relay_voice_peer='peer-a' WHERE memory_id='alive'"
+        )
+        await conn.execute(
+            "UPDATE memory_metadata SET relay_voice_receipt_id='receipt-2' WHERE memory_id='expired'"
+        )
         await conn.commit()
 
         recorder = _RecordingConnection(conn)
@@ -189,6 +199,7 @@ async def test_expansion_metadata_by_ids(tmp_path):
                 "invalid_at": None,
                 "deprecated": 0,
                 "embedding_status": "embedded",
+                "relay_voice": ("receipt-1", "peer-a"),
             },
             "future": {
                 "origin_class": None,

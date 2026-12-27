@@ -20,6 +20,7 @@ Embeddings are deterministic for a given model+text, so long TTLs are safe.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -28,6 +29,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
+
+from genesis.env import embedding_cache_size_bytes
+from genesis.memory.embedding_disk_cache import EmbeddingDiskCache
 
 if TYPE_CHECKING:
     from genesis.observability.events import GenesisEventBus
@@ -99,6 +103,14 @@ def _build_embed_client(timeout: float, *, http2: bool = False) -> httpx.AsyncCl
 
 class EmbeddingUnavailableError(Exception):
     """Raised when all embedding backends are unavailable."""
+
+
+class EmbeddingDeadlineExceeded(EmbeddingUnavailableError):
+    """Raised when a caller's deadline ended the chain before a backend answered.
+
+    A subclass, so callers that fall back on ``EmbeddingUnavailableError`` do
+    the same here; it says the time ran out, not that the backends are down.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -487,61 +499,18 @@ class EmbeddingProvider:
         self._remote_calls: int = 0
         self._consecutive_backend_failures: dict[str, int] = {}
 
-        # L2 shared disk cache
-        self._disk_cache = None
-        if cache_dir is not None:
-            try:
-                import json as _json
+        # The disk handle opens on first use, on its owning worker.
+        self._disk_cache = (
+            EmbeddingDiskCache(cache_dir, embedding_cache_size_bytes())
+            if cache_dir is not None else None
+        )
+        self._pending_cache_reads: dict[str, object] = {}
+        logger.info("Embedding provider initialized: chain=%s", [b.name for b in self._backends])
 
-                import diskcache
-                import diskcache.core
-
-                class _SafeDisk(diskcache.Disk):
-                    """Disk using JSON instead of pickle (CVE-2025-69872)."""
-
-                    def store(self, value, read, key=diskcache.core.UNKNOWN):
-                        if isinstance(value, (list, dict)):
-                            value = _json.dumps(value)
-                        return super().store(value, read, key=key)
-
-                    def fetch(self, mode, filename, value, read):
-                        if mode == diskcache.core.MODE_PICKLE:
-                            return None
-                        data = super().fetch(mode, filename, value, read)
-                        if isinstance(data, str):
-                            try:
-                                return _json.loads(data)
-                            except (ValueError, _json.JSONDecodeError):
-                                return data
-                        return data
-
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                self._disk_cache = diskcache.Cache(
-                    str(cache_dir), size_limit=100_000_000,  # 100 MB
-                    disk=_SafeDisk,
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to initialize diskcache at %s, using L1-only",
-                    cache_dir, exc_info=True,
-                )
-
-        try:
-            backend_names = [b.name for b in self._backends]
-            logger.info("Embedding provider initialized: chain=%s", backend_names)
-        except BaseException:
-            self.close_cache()
-            raise
-
-    def close_cache(self) -> None:
-        """Close only this provider's L2 handle, on its owning thread.
-
-        Call after resource users settle. Backends are borrowed here; their
-        separate owner decides which builtin clients it may close.
-        """
+    async def close_cache(self) -> None:
+        """Release the L2 lease after resource users settle."""
         if self._disk_cache is not None:
-            self._disk_cache.close()
-            self._disk_cache = None
+            await self._disk_cache.close()
 
     @staticmethod
     def build_chain(
@@ -754,7 +723,7 @@ class EmbeddingProvider:
         """
         return self._last_backend
 
-    def _cache_get(self, text: str) -> list[float] | None:
+    async def _cache_get(self, text: str) -> list[float] | None:
         key = self._cache_key(text)
 
         # L1: in-process dict
@@ -768,14 +737,20 @@ class EmbeddingProvider:
 
         # L2: shared diskcache
         if self._disk_cache is not None:
+            read = object()
+            self._pending_cache_reads[key] = read
             try:
-                vec = self._disk_cache.get(key)
+                vec = await self._disk_cache.call("get", key)
                 if vec is not None:
                     self._l2_hits += 1
-                    self._l1_put(key, vec)
+                    if self._pending_cache_reads.get(key) is read:
+                        self._l1_put(key, vec)
                     return vec
             except Exception:
                 logger.debug("diskcache get failed for key %s", key[:12], exc_info=True)
+            finally:
+                if self._pending_cache_reads.get(key) is read:
+                    del self._pending_cache_reads[key]
 
         self._misses += 1
         return None
@@ -786,19 +761,20 @@ class EmbeddingProvider:
             del self._cache[oldest_key]
         self._cache[key] = (vec, time.monotonic())
 
-    def _cache_put(self, text: str, vec: list[float]) -> None:
+    async def _cache_put(self, text: str, vec: list[float]) -> None:
         key = self._cache_key(text)
+        self._pending_cache_reads.pop(key, None)
         self._l1_put(key, vec)
         if self._disk_cache is not None:
             try:
-                self._disk_cache.set(key, vec, expire=604800)
+                await self._disk_cache.call("set", key, vec, 604800)
             except Exception:
                 logger.debug("diskcache set failed for key %s", key[:12], exc_info=True)
 
     def cache_stats(self) -> dict:
         return {
             "l1_size": len(self._cache),
-            "l2_size": len(self._disk_cache) if self._disk_cache is not None else 0,
+            "l2_size": self._disk_cache.size if self._disk_cache is not None else 0,
             "l1_hits": self._l1_hits,
             "l2_hits": self._l2_hits,
             "misses": self._misses,
@@ -849,9 +825,24 @@ class EmbeddingProvider:
                 continue
         return False
 
-    async def embed(self, text: str) -> list[float]:
-        """Embed single text, returns 1024-dim vector."""
-        cached = self._cache_get(text)
+    async def embed(
+        self, text: str, *, deadline: float | None = None, sink: dict | None = None,
+    ) -> list[float]:
+        """Embed single text, returns 1024-dim vector.
+
+        ``deadline`` (a ``time.monotonic()`` value, #1753): each backend attempt
+        gets the time left to it instead of its client's fixed timeout, and the
+        chain raises ``EmbeddingDeadlineExceeded`` when it runs out. None keeps
+        the backends' own timeouts. ``sink`` receives ``embed_cache_get_ms``,
+        ``embed_remote_ms`` and ``embed_cache_put_ms`` for the parts that ran,
+        each written as soon as its part ends (so a caller cancelled mid-embed
+        still has the parts that finished).
+        """
+        t0 = time.monotonic()
+        cached = await self._cache_get(text)
+        t1 = time.monotonic()
+        if sink is not None:
+            sink["embed_cache_get_ms"] = round((t1 - t0) * 1000, 1)
         if cached is not None:
             if self._tracker:
                 self._tracker.record(
@@ -859,12 +850,25 @@ class EmbeddingProvider:
                 )
             return cached
 
-        vec = await self._embed_remote(text)
-        self._cache_put(text, vec)
+        try:
+            vec = await self._embed_remote(text, deadline=deadline)
+        finally:
+            t2 = time.monotonic()
+            if sink is not None:
+                sink["embed_remote_ms"] = round((t2 - t1) * 1000, 1)
+        await self._cache_put(text, vec)
+        if sink is not None:
+            sink["embed_cache_put_ms"] = round((time.monotonic() - t2) * 1000, 1)
         return vec
 
-    async def _embed_remote(self, text: str) -> list[float]:
-        """Try each backend in chain order. First success wins."""
+    async def _embed_remote(self, text: str, *, deadline: float | None = None) -> list[float]:
+        """Try each backend in chain order. First success wins.
+
+        With a *deadline* an attempt cut by it counts as that backend's failure
+        in this provider's own count and warning (it did not answer in the time
+        there was) but not in the shared activity tracker, no later backend is
+        tried or blamed, and the chain raises ``EmbeddingDeadlineExceeded``.
+        """
         self._remote_calls += 1
         if self._remote_calls % 100 == 0:
             stats = self.cache_stats()
@@ -876,11 +880,23 @@ class EmbeddingProvider:
             )
 
         errors: list[tuple[str, Exception]] = []
+        cut = False
 
         for backend in self._backends:
+            bound = None
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    cut = True
+                    break
+                bound = asyncio.timeout(left)
             t0 = time.monotonic()
             try:
-                vec = await backend.embed(text)
+                if bound is None:
+                    vec = await backend.embed(text)
+                else:
+                    async with bound:
+                        vec = await backend.embed(text)
                 latency = (time.monotonic() - t0) * 1000
                 if self._tracker:
                     self._tracker.record(
@@ -904,7 +920,11 @@ class EmbeddingProvider:
                 return vec
             except Exception as exc:
                 latency = (time.monotonic() - t0) * 1000
-                if self._tracker:
+                was_cut = bound is not None and bound.expired()
+                # The tracker is shared by backend name with the storage
+                # embedder and feeds the dashboard's health display: a caller's
+                # deadline is counted here (below), not there.
+                if self._tracker and not was_cut:
                     self._tracker.record(
                         backend.name, latency_ms=latency, success=False,
                     )
@@ -929,6 +949,15 @@ class EmbeddingProvider:
                         backend.name, fails, exc_desc,
                     )
                 errors.append((backend.name, exc))
+                if was_cut:
+                    cut = True
+                    break
+
+        if cut:
+            # The time ran out; that is not evidence that every backend is down,
+            # so no ``embedding.failed`` event.
+            msg = f"Embedding deadline reached (tried: {[name for name, _ in errors]})"
+            raise EmbeddingDeadlineExceeded(msg)
 
         # All backends failed
         failed_names = [name for name, _ in errors]

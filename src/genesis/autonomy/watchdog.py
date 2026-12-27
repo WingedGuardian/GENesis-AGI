@@ -34,6 +34,7 @@ from genesis.autonomy.types import WatchdogAction
 from genesis.db.integrity import database_is_quarantined
 from genesis.env import genesis_db_path, update_in_progress
 from genesis.env import secrets_path as default_secrets_path
+from genesis.util import startup_progress
 from genesis.util.systemd import systemctl_env
 
 if TYPE_CHECKING:
@@ -56,6 +57,9 @@ _IO_CULPRIT_SAMPLE_S = 1.0
 # and neither prune ever removes it, so the target would never be restarted.
 # The slack absorbs ordinary clock adjustment between two writes.
 _FUTURE_TS_SLACK_S = 300.0
+# A startup integrity check still advancing after this long is reported once
+# (advisory; the watchdog keeps leaving it alone). #5988.
+_STARTUP_PROGRESS_ALERT_S = 2 * 3600
 
 
 def _rate(bytes_per_s: float) -> str:
@@ -138,6 +142,7 @@ class WatchdogChecker:
         self._remediation_registry = remediation_registry
         self._outreach_fn = outreach_fn
         self._target_service = self._detect_target_service()
+        self._last_active_state: str | None = None
 
     @property
     def target_service(self) -> str:
@@ -246,8 +251,9 @@ class WatchdogChecker:
             # Check for zombie schedulers: process alive but scheduler dead.
             zombie = self._check_scheduler_heartbeats(status)
             if zombie:
-                # Don't restart during heavy workload — staleness is expected
-                # (dream cycle runs 15-35 min, during which surplus doesn't dispatch).
+                # Don't restart during heavy workload — staleness is expected.
+                # A weekly dream run takes an hour or more and keeps renewing the
+                # flag while it works, for at most 6 hours (#6092).
                 heavy = status.get("heavy_workload")
                 if heavy:
                     logger.info(
@@ -264,6 +270,12 @@ class WatchdogChecker:
                         "Zombie detected but server just started (%.0fs < %ds) — skipping",
                         uptime, self._stabilization_s,
                     )
+                    return WatchdogAction.SKIP
+
+                # A fresh file can be the PREVIOUS process's, with its dead
+                # heartbeats: a first boot still advancing its startup is not a
+                # zombie (#5988), by the same rule as the stale branch below.
+                if self._still_starting():
                     return WatchdogAction.SKIP
 
                 # ...but `uptime_s` belongs to whichever process WROTE the
@@ -324,6 +336,16 @@ class WatchdogChecker:
             self._reset_state()
             return WatchdogAction.SKIP  # Healthy — no action needed
 
+        # 2.5. A first boot still advancing its startup integrity check, or just
+        # past it, is slow, not dead (#5988): a cold 1.6 GB check ran 17 min and
+        # was restarted mid-way. The record is live only for the unit's current
+        # invocation, while systemd has not restarted it (NRestarts 0), and only
+        # while SQLite advanced within startup_progress.FRESH_S, so a stalled
+        # check or a crash loop falls through to the bounded grace below, whose
+        # counter this leaves untouched.
+        if self._still_starting():
+            return WatchdogAction.SKIP
+
         # 3. Bootstrap grace: a file stale from BEFORE the service started says
         # nothing about THIS process — after an outage the status.json predates
         # the boot, so raw staleness is guaranteed huge while the server is
@@ -367,6 +389,79 @@ class WatchdogChecker:
         # 4. Stale — attempt restart via shared logic
         state = self._load_state()
         return self._restart_if_allowed(state, reason="stale_status_restart")
+
+    def _still_starting(self) -> bool:
+        """True ⇒ SKIP: the target's first boot is still advancing its startup.
+
+        Logs it, and queues the one advisory alert past 2 h. Shared by the stale
+        and zombie branches; the bounded bootstrap grace is not consulted.
+        """
+        progress = self._startup_progress()
+        if progress is None:
+            return False
+        age = time.time() - progress["started_at"]
+        logger.info(
+            "%s still starting: %s, %d steps, %.0fs — skipping",
+            self._target_service, progress["phase"], progress["steps"], age,
+        )
+        if age > _STARTUP_PROGRESS_ALERT_S:
+            self._alert_slow_startup(progress, age)
+        return True
+
+    def _startup_progress(self) -> dict | None:
+        """The target's live startup-progress record (#5988), or None.
+
+        None, which leaves every pre-existing path in charge, whenever systemd
+        cannot be read, the unit has been restarted by systemd itself, has no
+        main process, or the record is missing, stale, or not written by this
+        invocation's main process (a child inheriting INVOCATION_ID is not).
+        """
+        unit = _unit_state(self._target_service)
+        if unit is None or unit.get("NRestarts") != "0":
+            return None
+        main_pid = unit.get("MainPID", "")
+        if not main_pid.isdigit() or int(main_pid) == 0:
+            return None
+        return startup_progress.read_live(unit.get("InvocationID", ""), pid=int(main_pid))
+
+    def _alert_slow_startup(self, progress: dict, age: float) -> None:
+        """ONE advisory alert per invocation for a startup check past 2 h. Same
+        queue as ``_alert_grace_exhausted``; no action is taken. Never raises."""
+        state = self._load_state()
+        if state.get("startup_progress_alerted") == progress["invocation_id"]:
+            return
+        key = "watchdog:slow-startup"
+        try:
+            from genesis.env import alert_queue_root
+            from genesis.guardian.alert import queue as alert_queue
+
+            root = alert_queue_root()
+            queued = alert_queue.enqueue_alert(
+                root,
+                severity="warning",
+                source="watchdog",
+                title="Startup integrity check still running after 2 h",
+                body=(
+                    f"{self._target_service} has been in its startup phase "
+                    f"'{progress['phase']}' for {age / 60:.0f} min and is still "
+                    f"advancing ({progress['steps']} steps). The watchdog keeps "
+                    "leaving it to finish. Check the disk it reads from: "
+                    "journalctl --user -u genesis-server -n 50"
+                ),
+                dedupe_key=key,
+            )
+            # False is a failed write as well as a deduplicated one (the queue
+            # never raises): only an entry that is really queued marks this
+            # invocation, so a lost write is retried on the next tick.
+            if not queued and not any(
+                e.get("dedupe_key") == key for _p, e in alert_queue.list_queued(root)
+            ):
+                return
+        except Exception:
+            logger.debug("Failed to enqueue slow-startup alert", exc_info=True)
+            return
+        state["startup_progress_alerted"] = progress["invocation_id"]
+        self._save_state(state)
 
     def _grant_bootstrap_grace(self, service_uptime: float, *, context: str) -> bool:
         """Consume one bounded bootstrap-grace slot. True ⇒ suppress this cycle.
@@ -670,12 +765,15 @@ class WatchdogChecker:
 
     def _is_bridge_active(self) -> bool | None:
         """Check if the target Genesis service is active. Returns None if unknown."""
+        self._last_active_state = None
         try:
             result = subprocess.run(
                 ["systemctl", "--user", "is-active", self._target_service],
                 capture_output=True, text=True, timeout=5, env=systemctl_env(),
             )
-            return result.stdout.strip() == "active"
+            state = result.stdout.strip()
+            self._last_active_state = state or None
+            return state == "active"
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             return None  # Can't determine — don't block on this
 
@@ -689,7 +787,43 @@ class WatchdogChecker:
         0 (MEASURED); the ``start`` restart_bridge issues joins the job and
         does not."""
         unit = _unit_state(self._target_service)
-        if unit is None or unit.get("ActiveState") != "activating":
+        if unit is None:
+            state = self._load_state()
+            if self._last_active_state != "activating":
+                if "unverified_activating_since" in state:
+                    state.pop("unverified_activating_since", None)
+                    self._save_state(state)
+                return None
+            now = time.time()
+            since = state.get("unverified_activating_since")
+            if not isinstance(since, (int, float)):
+                state["unverified_activating_since"] = now
+                if not self._save_state(state):
+                    logger.warning(
+                        "Detailed state unavailable for %s and activating bound could not be persisted — "
+                        "falling through to normal recovery",
+                        self._target_service,
+                    )
+                    return None
+                since = now
+            try:
+                elapsed = now - since
+            except OverflowError:
+                return None
+            if math.isfinite(elapsed) and 0 <= elapsed < _STARTING_BOUND_S:
+                return "activating"
+            logger.warning(
+                "Detailed state unavailable for %s beyond %ss activating bound — "
+                "falling through to normal recovery",
+                self._target_service,
+                _STARTING_BOUND_S,
+            )
+            return None
+        state = self._load_state()
+        if "unverified_activating_since" in state:
+            state.pop("unverified_activating_since", None)
+            self._save_state(state)
+        if unit.get("ActiveState") != "activating":
             return None
         if unit.get("SubState") not in _START_STEPS or unit.get("NRestarts") != "0":
             return None
@@ -1465,14 +1599,27 @@ _STARTING_BOUND_S = 300
 _START_STEPS = ("start-pre", "start", "start-post")
 
 
+def _active_state(service: str) -> str | None:
+    """Return the trimmed ``systemctl --user is-active`` output, or None on error."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", service],
+            capture_output=True, text=True, timeout=5, env=systemctl_env(),
+        )
+        return result.stdout.strip() or None
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, AttributeError, TypeError):
+        return None
+
+
 def _unit_state(service: str) -> dict[str, str] | None:
-    """ActiveState, SubState, NRestarts and StateChangeTimestampMonotonic of
-    *service*, or None when systemctl cannot be read (AttributeError and
-    TypeError: a test double's stdout that is not text)."""
+    """ActiveState, SubState, NRestarts, StateChangeTimestampMonotonic,
+    InvocationID and MainPID of *service*, or None when systemctl cannot be read
+    (AttributeError and TypeError: a test double's stdout that is not text)."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", "show", service, "-p", "ActiveState", "-p", "SubState",
-             "-p", "NRestarts", "-p", "StateChangeTimestampMonotonic"],
+             "-p", "NRestarts", "-p", "StateChangeTimestampMonotonic",
+             "-p", "InvocationID", "-p", "MainPID"],
             capture_output=True, text=True, timeout=5, env=systemctl_env(),
         )
         lines = result.stdout.splitlines()
@@ -1508,7 +1655,7 @@ def restart_bridge(service: str = "genesis-server.service", *, timeout_s: int = 
     # an auto-restart's own timer, and on a failed or inactive unit does what a
     # restart would. A restart would SIGTERM that step (MEASURED, #3492 D2a-2).
     unit = _unit_state(service)
-    state = unit.get("ActiveState") if unit is not None else None
+    state = unit.get("ActiveState") if unit is not None else _active_state(service)
     verb = "start" if state in ("activating", "inactive", "failed") else "restart"
     logger.info("Restarting %s via systemctl %s...", service, verb)
     try:

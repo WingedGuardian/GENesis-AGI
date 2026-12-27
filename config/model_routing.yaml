@@ -249,6 +249,21 @@ providers:
     params:
       thinkingConfig:
         thinkingBudget: 0
+  gemini-helium:
+    type: google
+    # The inbox second opinion's first hop (#2802; the owner asked for "helium
+    # latest"), so the unversioned alias. MEASURED 2026-12-22 on a free-tier
+    # key: this alias and gemini-4-helium both answer with modelVersion
+    # "gemini-helium"; thinking is on by default and returned JSON in 2.5 s.
+    # NO params, deliberately: this is a judgement call site, so the model keeps
+    # its default thinking. tests/test_routing/test_gemini_thinking.py names it
+    # as the one google provider that sends no thinkingBudget. Same key, so the
+    # same per-model free daily quota rule as gemini-free (see that block).
+    model: gemini-helium
+    profile: gemini-4-helium
+    free: true
+    rpm_limit: 15
+    open_duration_s: 120
   openrouter-free:
     # Curated free-pool hop (2026-08-07): repointed off qwen/qwen-2.5-72b-instruct
     # — that BARE slug is PAID on OpenRouter (~$0.36/$0.40 per MTok, verified live)
@@ -326,9 +341,8 @@ providers:
   # other NIM models answered on the same key in 0.4-38 s. Of 50 chat
   # models NVIDIA's /v1/models lists, 6 answered, 4 hung and 38 returned 404
   # "Function ... Not found for account" (a per-account entitlement), so
-  # listing proves nothing. The same model is served by DeepSeek's own API
-  # (deepseek-flash) and OpenRouter (openrouter-deepseek-flash). Kept so a
-  # chain can return to it once NVIDIA serves it to this account.
+  # listing proves nothing. NVIDIA later deprecated this endpoint. Keep the
+  # alias for existing overlays. Shipped chains use the Flash routes below.
   nvidia-nim-deepseek:
     type: nvidia_nim
     model: deepseek-ai/deepseek-v4.1-flash
@@ -378,17 +392,20 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # Deliberately PINNED, not '~deepseek/deepseek-flash-latest': this route is in
-  # the eval `judge` chain, whose longitudinal baseline must not move silently,
-  # and eval qualification (eval/qualification/pinned.py) freezes the route's
-  # model id and rejects any response from a different one.
+  # Pin 1017 to align with DeepSeek's native Flash alias. The previous
+  # OpenRouter slug selects the September 10 snapshot. Keep judge revision
+  # changes explicit so the qualification baseline cannot drift silently.
   openrouter-deepseek-flash:
     type: openrouter
-    model: deepseek/deepseek-v4.1-flash
+    model: deepseek/deepseek-v4.1-flash-1017
     profile: deepseek-v4.1-flash
     free: false
     rpm_limit: 20
     open_duration_s: 120
+    params:
+      extra_body:
+        provider:
+          ignore: [deepinfra]  # DeepInfra is reserved for embeddings.
   # The frontier GPT lane: hard reasoning where correctness outweighs cost.
   openrouter-gpt-max:
     type: openrouter
@@ -407,9 +424,9 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # DeepSeek's own API. `deepseek-flash` IS DeepSeek-V4.1-Flash (DeepSeek's
-  # pricing page, read 2026-10-07; the legacy deepseek-v4-flash name is served
-  # by it too). Answered in 0.8 s on 2026-10-07. Price (pricing page, same day):
+  # DeepSeek's own API. `deepseek-flash` resolves to DeepSeek-V4.1-Flash-1017
+  # (DeepSeek's pricing page, read 2026-12-01). The native Flash route
+  # answered in 0.8 s on 2026-10-07. Published uncached price:
   # $0.30 in / $1.20 out per MTok, half that off-peak; litellm records the full
   # rate, so off-peak spend reads up to 2x high. Measured against the OpenRouter
   # rung: openrouter-deepseek-flash recorded $2.19 for 5.59 M in / 1.21 M out over
@@ -622,7 +639,7 @@ call_sites:
     - groq-free
     - gemini-free
     - openrouter-free
-    retry_profile: background
+    retry_profile: session_observer
   # V4 placeholder: entity extraction / metadata tagging for the knowledge graph.
   # No live consumers today; chain is prep for future memory-consolidation pipeline.
   22_tagging:
@@ -875,6 +892,20 @@ call_sites:
     dispatch: api
     description: Classify the owner's typed turns as corrections and draft scoped
       learned rules (validated in code before storing)
+  # The inbox second opinion (#2802): a second model's recommendation on each
+  # evaluation that passes its URL checks, written into the response file only.
+  # API only and never paid (owner, 2026-12-21: Helium first, then the free
+  # Gemini default). Note: if gemini-free moves to Helium too, both hops share
+  # one model's free quota, and the second hop then covers only a timeout.
+  inbox_second_opinion:
+    chain:
+    - gemini-helium
+    - gemini-free
+    default_paid: false
+    never_pays: true
+    dispatch: api
+    description: Second, independent recommendation on each inbox evaluation, from
+      the item's source pages and the evaluation's facts
   44_task_premortem:
     chain:
     - deepseek-flash
@@ -1239,6 +1270,36 @@ retry:
     base_delay_ms: 300
     max_delay_ms: 5000
     max_total_s: 100
+  # The session observer runs inside a 240s run budget
+  # (memory/session_observer.py MAX_PROCESSING_TIME_S) and wraps each
+  # route_call in what is left of it. The router records a provider's
+  # breaker failure only AFTER _try_with_retry returns, so a call the
+  # run budget cuts off mid-retry records nothing and the chain never
+  # advances: the next run starts at the same slow provider again.
+  # `background` allows five attempts, so a provider failing slowly
+  # without timing out (a 503 at ~60s) spends the whole run retrying
+  # itself before the walk can reach a fallback. This profile buys
+  # fallback instead of retry, like desk_interactive: one attempt per
+  # provider, with the per-attempt timeout the observer passes (the
+  # setting session_observer.attempt_timeout_s: default 60s, 10 to 70,
+  # config/session_observer.yaml). max_total_s is the router's
+  # between-attempts gate; a provider admitted just inside it, and let
+  # through at once by its rate gate, still finishes the longest allowed
+  # attempt (170 + 70 = 240), so route_call returns — recording every
+  # attempted provider's failure — instead of the run budget cancelling
+  # it mid-call. At the default there are 10s of slack (170 + 60); at 70
+  # there are none. A wait at the provider's rate gate comes AFTER this
+  # gate (60/rpm seconds for each caller queued ahead) and is not covered: the run budget can
+  # then cut the attempt off with its failure unrecorded (#6154). This
+  # holds for a run's first call: a later call gets at most half of what
+  # is left of the run per attempt, which still reaches one fallback. A provider that
+  # hangs to its timeout therefore costs up to 60s, so a call walks at
+  # most three such providers; one that refuses at once costs nothing.
+  session_observer:
+    max_retries: 0
+    base_delay_ms: 300
+    max_delay_ms: 5000
+    max_total_s: 170
   background:
     max_retries: 4
     base_delay_ms: 1000
