@@ -3,7 +3,7 @@
 import copy
 import json
 import logging
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 
 import anyio
@@ -18,6 +18,7 @@ from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, INVALID_REQUEST, PARSE_
 from genesis.mcp.shared_paths import SharedPathError, forwarder_url, prepare_params
 
 logger = logging.getLogger(__name__)
+_NEGOTIATION_SECONDS = 5.0
 
 
 def _connection_error_signature(error):
@@ -71,6 +72,31 @@ class _Generation:
     session_missing: bool = False
     recheck_session: bool = False
     cleanup_attempted: bool = False
+    initialized_response: anyio.Event | None = None
+
+    async def observe_response(self, response):
+        method = response.request.method
+        request_body = json.loads(response.request.content) if method == "POST" else {}
+        if request_body.get("method") == "notifications/initialized" and self.initialized_response:
+            if not response.is_success:
+                self.failed = True
+            self.initialized_response.set()
+        content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if (response.status_code == 404 and self.session_id
+                and response.request.headers.get("mcp-session-id") == self.session_id
+                and content_type == "application/json"
+                and (method == "GET" or {"id", "method"} <= request_body.keys())):
+            with anyio.move_on_after(MCP_DEFAULT_TIMEOUT):
+                try:
+                    body = json.loads(await response.aread())
+                    if body == {"jsonrpc": "2.0", "id": None, "error": {
+                        "code": INVALID_REQUEST, "message": "Session not found",
+                    }}:
+                        self.session_missing = True
+                except (ValueError, httpx2.StreamError):
+                    pass
+        if response.status_code < 400 and request_body.get("method") == "initialize":
+            self.session_id = response.headers.get("mcp-session-id")
 
     @property
     def retired(self):
@@ -80,22 +106,28 @@ class _Generation:
 
 @dataclass
 class _Negotiation:
+    expected_version: str | None = None
     done: anyio.Event = field(default_factory=anyio.Event)
     succeeded: bool = False
 
+    @classmethod
+    def replacement(cls, current, expected_version=None):
+        if current is not None and not current.done.is_set():
+            raise ValueError("Concurrent initialize is unavailable")
+        return cls(expected_version)
+
 
 class RemotePeer:
-    def __init__(self, group, settings, header_factory):
+    def __init__(self, group, settings, header_factory, health_reads=False):
         self.group, self.settings, self.header_factory = group, settings, header_factory
-        self.url = forwarder_url(settings.http.url)
+        self.health_reads = health_reads
+        self.url = forwarder_url(settings.http.url, health_reads=health_reads)
         self.current, self.front, self.initialization, self.version = None, None, None, None
         self.initialized, self.negotiation = False, None
         self.lock = anyio.Lock()
 
-    def arm_initialize(self):
-        if self.negotiation is not None and not self.negotiation.done.is_set():
-            raise ValueError("Concurrent initialize is unavailable")
-        self.negotiation = _Negotiation()
+    def arm_initialize(self, expected_version=None):
+        self.negotiation = _Negotiation.replacement(self.negotiation, expected_version)
 
     async def _wait_initialize(self):
         gate = self.negotiation
@@ -114,26 +146,63 @@ class RemotePeer:
             except UnicodeError:
                 raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers") from None
         meta = params.get("_meta")
-        version = (meta.get("io.modelcontextprotocol/protocolVersion", version or self.version)
-                   if isinstance(meta, dict) else version or self.version)
+        if method != "initialize" or version is None:
+            version = version or self.version
+            if isinstance(meta, dict):
+                version = meta.get("io.modelcontextprotocol/protocolVersion", version)
         if isinstance(version, str):
             headers["mcp-protocol-version"] = version
         if not all(_http_field_value(value) for value in headers.values()):
             raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers")
         return headers
 
-    async def _get(self):
-        async with self.lock:
-            if (current := self.current) is not None:
-                if current.recheck_session and not current.retired:
-                    await self._confirm_session(current)
-                if not current.retired:
-                    return self._compatible(current)
-                current.stop.set()
-                await current.done.wait()
-            generation = await self.group.start(self._run_generation)
-            self.current = generation
-            return self._compatible(generation)
+    async def _get(self, *, initialized=None):
+        # Include queuing, rechecks and both parts of legacy negotiation.
+        try:
+            with anyio.fail_after(_NEGOTIATION_SECONDS) if self.health_reads else nullcontext():
+                async with self.lock:
+                    generation = await self._locked_generation()
+                    if initialized is not None:
+                        await self._send_initialized(generation, *initialized)
+                    return generation
+        except TimeoutError:
+            if not self.health_reads:
+                raise
+            if initialized is not None and self.current is not None:
+                # Acquisition can expire before _send_initialized runs.
+                # Never reuse a session that missed the frontend signal.
+                self.current.failed = True
+                self.current.stop.set()
+            raise MCPError(INVALID_REQUEST, "Shared MCP connection timed out") from None
+
+    async def _locked_generation(self):
+        if (current := self.current) is not None:
+            if current.recheck_session and not current.retired:
+                await self._confirm_session(current)
+            if not current.retired:
+                return self._compatible(current)
+            current.stop.set()
+            await current.done.wait()
+        generation = await self.group.start(self._run_generation)
+        self.current = generation
+        return self._compatible(generation)
+
+    async def _send_initialized(self, generation, params, headers):
+        # SDK notify returns on queueing. Its serial writer cannot take the
+        # next request until the HTTP response, so keep admission locked.
+        if not self.health_reads:
+            return await generation.dispatcher.notify("notifications/initialized", params, {"headers": headers})
+        response = generation.initialized_response = anyio.Event()
+        try:
+            await generation.dispatcher.notify("notifications/initialized", params, {"headers": headers})
+            await response.wait()
+            if generation.retired:
+                raise MCPError(INVALID_REQUEST, "Shared MCP initialization refused")
+        finally:
+            generation.initialized_response = None
+            if not response.is_set() or generation.retired:
+                generation.failed = True
+                generation.stop.set()
 
     def _compatible(self, generation):
         if self.version is not None and generation.version != self.version:
@@ -180,24 +249,7 @@ class RemotePeer:
         async def observe_response(response):
             if generation is None:
                 return
-            method = response.request.method
-            request_body = json.loads(response.request.content) if method == "POST" else {}
-            content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-            if (response.status_code == 404 and generation.session_id
-                    and response.request.headers.get("mcp-session-id") == generation.session_id
-                    and content_type == "application/json"
-                    and (method == "GET" or {"id", "method"} <= request_body.keys())):
-                with anyio.move_on_after(MCP_DEFAULT_TIMEOUT):
-                    try:
-                        body = json.loads(await response.aread())
-                        if body == {"jsonrpc": "2.0", "id": None, "error": {
-                            "code": INVALID_REQUEST, "message": "Session not found",
-                        }}:
-                            generation.session_missing = True
-                    except (ValueError, httpx2.StreamError):
-                        pass
-            if response.status_code < 400 and request_body.get("method") == "initialize":
-                generation.session_id = response.headers.get("mcp-session-id")
+            await generation.observe_response(response)
 
         async def run_dispatcher(*, task_status):
             try:
@@ -205,6 +257,8 @@ class RemotePeer:
             finally:
                 generation.failed = True
                 generation.stop.set()
+                if generation.initialized_response is not None:
+                    generation.initialized_response.set()
 
         try:
             headers = self.header_factory()
@@ -221,17 +275,18 @@ class RemotePeer:
                     async with anyio.create_task_group() as active:
                         await active.start(run_dispatcher)
                         if self.initialization is not None:
-                            request_id, params = self.initialization
+                            request_id, params, initialize_version = self.initialization
                             reply = await generation.dispatcher.send_raw_request(
                                 "initialize", copy.deepcopy(params),
-                                {"request_id": request_id, "headers": self._stamp("initialize", params),
+                                {"request_id": request_id, "headers": self._stamp("initialize", params, initialize_version),
                                  "cancel_on_abandon": False},
                             )
                             generation.version = _negotiated_version(reply)
+                            if initialize_version is not None:
+                                self._compatible(generation)
                             if self.initialized:
-                                await generation.dispatcher.notify(
-                                    "notifications/initialized", None,
-                                    {"headers": self._stamp("notifications/initialized", None, generation.version)},
+                                await self._send_initialized(
+                                    generation, None, self._stamp("notifications/initialized", None, generation.version),
                                 )
                         task_status.started(generation)
                         started = True
@@ -246,53 +301,87 @@ class RemotePeer:
         finally:
             if generation is not None:
                 generation.failed = True
-                with anyio.CancelScope(shield=True):
-                    try:
-                        if generation.session_id and not generation.cleanup_attempted:
-                            async with httpx2.AsyncClient(
-                                headers=headers, trust_env=False, timeout=None, max_redirects=0,
-                            ) as client:
-                                await self._cleanup(generation, client)
-                    finally:
-                        generation.done.set()
+                if self.health_reads and not started and generation.session_id:
+                    # TaskGroup.start waits for a cancelled child to exit.
+                    # Keep a failed replay's DELETE under the peer owner,
+                    # outside the handshake deadline. The next acquisition
+                    # still waits for done under its own connection budget.
+                    self.current = generation
+                    self.group.start_soon(self._finish_generation, generation, headers)
+                else:
+                    await self._finish_generation(generation, headers)
+
+    async def _finish_generation(self, generation, headers):
+        with anyio.CancelScope(shield=True):
+            try:
+                if generation.session_id and not generation.cleanup_attempted:
+                    async with httpx2.AsyncClient(
+                        headers=headers, trust_env=False, timeout=None, max_redirects=0,
+                    ) as client:
+                        await self._cleanup(generation, client)
+            finally:
+                generation.done.set()
+
+    def _accept_initialize(self, generation, gate, request_id, params, reply):
+        initialize_version = gate.expected_version if gate is not None else None
+        try:
+            version = _negotiated_version(reply)
+            if initialize_version is not None and version != initialize_version:
+                raise MCPError(INVALID_REQUEST, "Shared MCP protocol differs from the local handshake")
+        except MCPError:
+            generation.failed = True
+            generation.stop.set()
+            raise
+        self.initialization = (request_id, copy.deepcopy(params), initialize_version)
+        self.version = generation.version = version
+        if gate is not None:
+            gate.succeeded = True
+
+    @staticmethod
+    def _handle_failure(generation, method, error):
+        uncertain = _unknown_outcome(error)
+        if generation is not None:
+            if generation.retired:
+                generation.stop.set()
+            elif generation.session_id and uncertain:
+                generation.recheck_session = True
+        if uncertain:
+            message = "Outcome unknown; not resent" if method == "tools/call" else "Invalid shared MCP response"
+            raise MCPError(error.code, message,
+                           data={"transport_error_code": error.code}) from None
 
     async def request(self, context, method, params):
         generation, gate = None, self.negotiation if method == "initialize" else None
+        initialize_version = gate.expected_version if gate is not None else None
         try:
             params = prepare_params(self.settings.http.service, method, params)
             if method != "initialize":
                 await self._wait_initialize()
-            headers = self._stamp(method, params)
-            generation = await self._get()
-            reply = await generation.dispatcher.send_raw_request(method, params, {
-                "request_id": context.request_id, "headers": headers,
-                "cancel_on_abandon": method != "initialize",
-            })
-            if method == "initialize":
-                try:
-                    version = _negotiated_version(reply)
-                except MCPError:
+            headers = self._stamp(method, params, initialize_version)
+            handshake = self.health_reads and method == "initialize"
+            try:
+                # One budget for startup, including acquisition. For tools,
+                # only connection setup in _get has a deadline.
+                with anyio.fail_after(_NEGOTIATION_SECONDS) if handshake else nullcontext():
+                    generation = await self._get()
+                    reply = await generation.dispatcher.send_raw_request(method, params, {
+                        "request_id": context.request_id, "headers": headers,
+                        "cancel_on_abandon": method != "initialize",
+                    })
+            except TimeoutError:
+                if not handshake:
+                    raise
+                if generation is not None:
                     generation.failed = True
                     generation.stop.set()
-                    raise
-                self.initialization = (context.request_id, copy.deepcopy(params))
-                self.version = generation.version = version
-                if gate is not None:
-                    gate.succeeded = True
+                raise MCPError(INVALID_REQUEST, "Shared MCP initialization timed out") from None
+            if method == "initialize":
+                self._accept_initialize(generation, gate, context.request_id, params, reply)
             return reply
         except SharedPathError as error:
             raise MCPError(INVALID_REQUEST, str(error)) from None
         except MCPError as error:
-            uncertain = _unknown_outcome(error)
-            if generation is not None:
-                if generation.retired:
-                    generation.stop.set()
-                elif generation.session_id and uncertain:
-                    generation.recheck_session = True
-            if uncertain:
-                message = "Outcome unknown; not resent" if method == "tools/call" else "Invalid shared MCP response"
-                raise MCPError(error.code, message,
-                               data={"transport_error_code": error.code}) from None
+            self._handle_failure(generation, method, error)
             raise
         finally:
             if gate is not None:
@@ -303,6 +392,14 @@ class RemotePeer:
             return  # SDK cancellation already cancels request() and emits its courtesy.
         await self._wait_initialize()
         headers = self._stamp(method, params)
+        if self.health_reads and method == "notifications/initialized":
+            try:
+                await self._get(initialized=(params, headers))
+            finally:
+                # The frontend has completed its handshake, even if this
+                # backend must be replaced before the next request.
+                self.initialized = True
+            return
         generation = await self._get()
         await generation.dispatcher.notify(method, params, {
             "headers": headers,
@@ -311,13 +408,20 @@ class RemotePeer:
             self.initialized = True
 
     async def remote_request(self, context, method, params):
-        return await self.front.send_raw_request(method, params, {"request_id": context.request_id})
+        # Local and remote servers allocate callback IDs independently.
+        # Only the mixed frontend needs one common outbound ID allocator.
+        options = {} if self.health_reads else {"request_id": context.request_id}
+        return await self.front.send_raw_request(method, params, options)
 
     async def remote_notify(self, _context, method, params):
         if method != "notifications/cancelled":
             await self.front.notify(method, params)
 
-    async def close(self):
+    def retire(self):
         if self.current is not None:
             self.current.stop.set()
+
+    async def close(self):
+        self.retire()
+        if self.current is not None:
             await self.current.done.wait()

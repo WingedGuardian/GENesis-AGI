@@ -21,7 +21,9 @@ changing tracked skill definitions; its output is committed, not a live catalog.
 
 The skill requires a fresh successful report, full note and evaluation bodies,
 bounded history, current-source checks for alleged defects, substantive grouped
-cards and actual owner decisions. Existing memory and per-review outcomes are
+cards and actual owner decisions. A card shows the second opinion beside the
+evaluator's recommendation when the evaluation file carries one
+([inbox-evaluation-quality.md](inbox-evaluation-quality.md), "Second opinion"). Existing memory and per-review outcomes are
 the records. There is no automatic re-evaluation, wipe, build or new tracker.
 See the skill for the presentation and partial-write recovery contract.
 

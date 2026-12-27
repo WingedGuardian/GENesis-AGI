@@ -276,6 +276,7 @@ class TestTaskControl:
     async def test_cancel_not_found(self) -> None:
         executor = AsyncMock()
         executor.cancel_task = lambda tid: False
+        executor.cancel_blocked = AsyncMock(return_value=False)  # not blocked either
         task_tools._executor = executor
 
         result = await task_tools._impl_task_control("t-missing", "cancel")

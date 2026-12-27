@@ -375,7 +375,10 @@ The UserPromptSubmit hook delegates recall to the genesis-server engine
 injection defense) and injects `[Memory | age | wing | id:xxx]` tags. If the
 server is unavailable (unreachable, over its 4.5s budget/503, timed out, or
 erroring) it degrades to a clearly-labelled keyword-only FTS5 search whose banner
-names the actual cause (`[Memory·degraded …]`) and self-heals next prompt;
+names the actual cause (`[Memory·degraded …]`) and self-heals next prompt; a
+`[Recall partial — skipped: …]` line means the server returned only part of a
+recall in time (or kept the prompt from semantic search), so recall with
+`memory_recall` when that context matters;
 `GENESIS_PROACTIVE_HOOK_MODE`
 (`server`/`local`/`off`) gates it. See `.claude/docs/proactive-memory-hook.md`.
 Check these first before doing explicit recall. Ranking comes from the server
@@ -637,6 +640,11 @@ gate works, its exemption categories, and the unit rules for size bounds:
   `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
   at the exact head whose name the gate prints (refused with no owner present).
   That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
+  `# stale-review-override` stands only on Codex's own clean verdict on an earlier
+  commit, or one naming the head by its full commit id, when that is Codex's newest
+  word on the PR; a usage-limit, failed or findings
+  Codex goes through the substitute or CLI route (on a non-default base, the substitute
+  beside the override).
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the
   user's `# floor-accept=<id>`; `# review-override` does not cover it. Findings on files
@@ -677,6 +685,10 @@ gate works, its exemption categories, and the unit rules for size bounds:
   The round-2 merge-or-abandon call is doctrine you keep. Gate-fix protocol:
   `.claude/skills/genesis-development/references/gate-fix-lane.md`.
 - **Commit continuously**: uncommitted = invisible = lost.
+- **Never rewrite a pushed PR branch** — no rebase, amend or force-push; update
+  it by merging `main` by branch name, never by commit id. The merge gate reads
+  the branch's history. Contributor rules: AGENTS.md, "Working on a pull request
+  branch".
 - **Bias toward closing open work before opening new — softly (≈51/49).** Not a
   gate: parallel work and multiple in-flight PRs are fine, and you needn't finish
   everything before starting the next thing. Just lean, gently, toward landing or
@@ -715,6 +727,18 @@ gate works, its exemption categories, and the unit rules for size bounds:
 - **Diagnosis before fixes.** Always pause to tell the user the diagnosis
   before rushing to fixes — unless they tell you not to, or the matter is
   time-urgent.
+- **Let data and evidence decide; do the homework before asking.** Before
+  bringing the user a question, consult the data: measure, read the code, logs
+  and prior rulings, research, and verify any agent claim the question rests
+  on. Stakes set how deep the check goes, never whether there is one: a
+  lookup that could answer the question always comes first, and "low stakes"
+  is no reason to ask without it. Where the evidence settles it, decide and
+  say so in one line. Ask only what evidence cannot settle (intent,
+  priorities, values, and any approval a rule or gate requires), and lead the
+  question with what the evidence already shows. A question the data could
+  have answered is homework handed back to the user. (Origin 2026-12-24: a
+  session asked "upgrade the tool first?" on a subagent's unverified summary
+  of an upstream fix; reading the fix showed it probably did not apply.)
 - **A question you need answered gets ASKED, and carries what it takes to
   answer it.** Prose questions in the body of a message get missed, so ask
   through `AskUserQuestion` — and RE-ASK when one goes unanswered and still

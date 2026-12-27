@@ -17,7 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -77,6 +77,12 @@ __all__ = ["GenesisRuntime", "record_init_degradation"]
 logger = logging.getLogger("genesis.runtime")
 
 _EMBEDDING_CACHE_CLOSE_TIMEOUT_S = 2.0
+
+# A heavy-workload flag clears this long after it was set or last renewed. A job
+# that never renews keeps it this long at most; one that renews as it makes
+# progress keeps it until it stops making progress, or reaches the ceiling it
+# passes to renew_heavy_workload (#6092).
+HEAVY_WORKLOAD_EXPIRY = timedelta(hours=2)
 
 
 class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
@@ -273,6 +279,8 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
 
         # Heavy workload flag — set by long-running batch jobs (e.g. dream
         # cycle) so Sentinel and watchdog defer restart-type remediation.
+        # ``_heavy_workload_since`` is when it was set or last renewed; the
+        # expiry counts from it (HEAVY_WORKLOAD_EXPIRY).
         self._heavy_workload: str | None = None
         self._heavy_workload_since: datetime | None = None
 
@@ -301,20 +309,36 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
     def heavy_workload(self) -> str | None:
         """Name of the currently running heavy workload, or None.
 
-        Auto-expires after 2 hours to prevent permanent flag from a hung
-        process (e.g. dream cycle blocked on unresponsive Qdrant).
+        Auto-expires HEAVY_WORKLOAD_EXPIRY after it was set or last renewed, so
+        a hung process (e.g. dream cycle blocked on unresponsive Qdrant) cannot
+        hold the flag for ever.
         """
         if self._heavy_workload and self._heavy_workload_since:
-            age = (datetime.now(UTC) - self._heavy_workload_since).total_seconds()
-            if age > 7200:  # 2 hours — no legitimate batch job runs longer
+            age = datetime.now(UTC) - self._heavy_workload_since
+            if age > HEAVY_WORKLOAD_EXPIRY:
                 logger.warning(
-                    "Heavy workload '%s' expired after %.0fs — auto-clearing",
+                    "Heavy workload '%s' expired %.0fs after it was set or last renewed"
+                    " — auto-clearing",
                     self._heavy_workload,
-                    age,
+                    age.total_seconds(),
                 )
                 self._heavy_workload = None
                 self._heavy_workload_since = None
         return self._heavy_workload
+
+    def renew_heavy_workload(self, label: str, *, until: datetime) -> None:
+        """Restart the expiry clock of ``label``'s flag, but never past ``until``.
+
+        A long job calls this as it makes progress. Only the holder renews: a
+        flag another job holds, or one that already expired, is left as it is,
+        so a renewal never takes over another job's flag or revives one. The
+        clock is set no later than ``until - HEAVY_WORKLOAD_EXPIRY``, so a
+        renewal never keeps the flag past ``until``.
+        """
+        if self.heavy_workload == label:
+            self._heavy_workload_since = min(
+                datetime.now(UTC), until - HEAVY_WORKLOAD_EXPIRY,
+            )
 
     def record_job_start(self, job_name: str) -> None:
         record_job_start(self, job_name)
