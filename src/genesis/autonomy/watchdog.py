@@ -454,7 +454,9 @@ class WatchdogChecker:
             from genesis.guardian.alert import queue as alert_queue
 
             root = alert_queue_root()
-            key = "watchdog:slow-db-check"
+            # Per run: an entry still queued from an earlier run must not
+            # swallow this one's alert.
+            key = f"watchdog:slow-db-check:{invocation}"
             queued = alert_queue.enqueue_alert(
                 root,
                 severity="warning",
@@ -1669,14 +1671,17 @@ def _active_state(service: str) -> str | None:
 
 def _last_integrity_pass() -> str:
     """One sentence naming the last passing whole-database check, from the
-    record every checker writes (db/integrity.py mark_last_ok). Never raises."""
+    record every checker writes (db/integrity.py mark_last_ok), only when that
+    record is for the database this watchdog monitors. Never raises."""
     try:
         from genesis.db.integrity import last_ok_path
 
         rec = json.loads(last_ok_path().read_text())
-        return f"The last passing check was at {rec['at']} ({rec['source']})."
+        if rec.get("db_path") == str(Path(genesis_db_path()).resolve()):
+            return f"The last passing check was at {rec['at']} ({rec['source']})."
     except Exception:
-        return "No passing check is on record."
+        pass
+    return "No passing check of this database is on record."
 
 
 def _unit_state(service: str) -> dict[str, str] | None:

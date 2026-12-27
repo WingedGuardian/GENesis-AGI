@@ -9,8 +9,11 @@ the bridge) when it quarantined, as backup.sh does every 6 h.
 
 Out of process, so the check survives a server restart and the contain step's
 ``systemctl stop genesis-server`` cannot kill it. The fixed unit name means one
-check at a time: when one is still running (started by an earlier boot), none
-is started. A failed launch is logged and alerted; the server keeps serving.
+check at a time. The unit's description names the database it checks (an
+absolute path): when a check of the same database is still running (started
+by an earlier boot), none is started; when the running one checks another
+database, none is started and that is alerted. A failed launch is logged and
+alerted; the server keeps serving.
 """
 
 from __future__ import annotations
@@ -36,37 +39,74 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _running(env: dict[str, str]) -> bool:
+def _description(db_path: Path) -> str:
+    return f"Genesis database integrity check: {db_path}"
+
+
+def _unit_status(env: dict[str, str]) -> tuple[bool, str]:
+    """(running, description) of the check unit. The description names the
+    database a running check covers (``argv`` sets it)."""
     r = subprocess.run(
-        ["systemctl", "--user", "is-active", f"{UNIT}.service"],
+        [
+            "systemctl",
+            "--user",
+            "show",
+            f"{UNIT}.service",
+            "-p",
+            "ActiveState",
+            "-p",
+            "Description",
+        ],
         capture_output=True,
         text=True,
         timeout=_TIMEOUT_S,
         env=env,
     )
-    return r.stdout.strip() in ("active", "activating", "reloading")
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    running = props.get("ActiveState", "").strip() in ("active", "activating", "reloading")
+    return running, props.get("Description", "").strip()
 
 
 def argv(db_path: str | Path) -> list[str]:
     """The systemd-run command line. GENESIS_HOME and SQLITE_TMPDIR go over
     when set (the unit gets the user manager's environment, not this process's;
     the server unit sets SQLITE_TMPDIR so SQLite's spill files avoid TMPDIR)."""
-    cmd = ["systemd-run", "--user", f"--unit={UNIT}", "--collect", "--quiet"]
+    # Absolute: the unit's working directory is not this process's.
+    db = Path(db_path).resolve()
+    cmd = [
+        "systemd-run",
+        "--user",
+        f"--unit={UNIT}",
+        "--collect",
+        "--quiet",
+        f"--description={_description(db)}",
+    ]
     for name in ("GENESIS_HOME", "SQLITE_TMPDIR"):
         value = os.environ.get(name)
         if value:
             cmd.append(f"--setenv={name}={value}")
-    cmd += ["--", "/bin/bash", str(_SCRIPT), sys.executable, str(db_path)]
+    cmd += ["--", "/bin/bash", str(_SCRIPT), sys.executable, str(db)]
     return cmd
 
 
 def start(db_path: str | Path) -> bool:
-    """Start the check unit unless one runs. True when one runs now. Never raises."""
+    """Start the check unit unless one runs. True when a check of *db_path*
+    runs now; False when none could be started, or when the running one checks
+    another database (alerted). Never raises."""
     env = _env()
     try:
-        if _running(env):
-            logger.info("The database check from an earlier boot is still running (%s)", UNIT)
-            return True
+        running, description = _unit_status(env)
+        if running:
+            if description == _description(Path(db_path).resolve()):
+                logger.info(
+                    "The database check from an earlier boot is still running (%s)",
+                    UNIT,
+                )
+                return True
+            why = f"a check of another database is still running ({description})"
+            logger.warning("Not starting the background database check: %s", why)
+            _alert(why)
+            return False
         r = subprocess.run(
             argv(db_path), capture_output=True, text=True, timeout=_TIMEOUT_S, env=env
         )

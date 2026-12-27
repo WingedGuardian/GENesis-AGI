@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -22,22 +23,27 @@ class _Runtime:
         self._db_closed_ok = False
 
 
+# Only a hang ends this wait: the launch normally lands within milliseconds.
+_HANG_S = 60
+
+
 class _FakeAdapter:
-    def __init__(self, runtime, calls):
+    def __init__(self, runtime, calls, launched: threading.Event | None = None):
         self._runtime = runtime
         self._shutdown_event = None
         self.calls = calls
+        # Set by the start stub when a launch is expected; None when none is.
+        self.launched = launched
 
     async def bootstrap(self):
         self.calls.append("bootstrap")
 
     async def serve(self):
         self.calls.append("serve")
-        # The launch is a background task: serving does not wait for it.
-        for _ in range(100):
-            if any(c.startswith("check:") for c in self.calls):
-                break
-            await asyncio.sleep(0.02)
+        # The launch is a background task: serving does not wait for it. The
+        # test does, so the serve loop does not end before the launch lands.
+        if self.launched is not None:
+            assert await asyncio.to_thread(self.launched.wait, _HANG_S), "no launch"
 
     async def shutdown(self):
         self.calls.append("shutdown")
@@ -47,20 +53,22 @@ class _FakeAdapter:
 @pytest.fixture()
 def serve_world(monkeypatch):
     calls: list[str] = []
+    launched = threading.Event()
     monkeypatch.setattr(
         "genesis.runtime.init.secrets.unloadable_secrets_file",
         lambda: None,
     )
-    monkeypatch.setattr(
-        background_check,
-        "start",
-        lambda path: calls.append(f"check:{path}") or True,
-    )
 
-    def run(runtime):
-        monkeypatch.setattr(
-            standalone, "StandaloneAdapter", lambda **kw: _FakeAdapter(runtime, calls)
-        )
+    def start(path):
+        calls.append(f"check:{path}")
+        launched.set()
+        return True
+
+    monkeypatch.setattr(background_check, "start", start)
+
+    def run(runtime, *, expect_launch: bool):
+        adapter = _FakeAdapter(runtime, calls, launched if expect_launch else None)
+        monkeypatch.setattr(standalone, "StandaloneAdapter", lambda **kw: adapter)
         args = SimpleNamespace(host="127.0.0.1", port=0, no_telegram=True)
         return asyncio.run(entry._serve(args))
 
@@ -70,7 +78,7 @@ def serve_world(monkeypatch):
 def test_a_deferred_check_starts_after_bootstrap_without_holding_up_serving(serve_world):
     run, calls = serve_world
     rt = _Runtime(deferred=True)
-    assert run(rt) is rt
+    assert run(rt, expect_launch=True) is rt
     assert calls[0] == "bootstrap"
     assert [c for c in calls if c.startswith("check:")] != []
     assert calls[-1] == "shutdown"
@@ -79,13 +87,11 @@ def test_a_deferred_check_starts_after_bootstrap_without_holding_up_serving(serv
 @pytest.mark.parametrize(("deferred", "bootstrapped"), [(False, True), (True, False)])
 def test_no_check_starts_otherwise(serve_world, deferred, bootstrapped):
     run, calls = serve_world
-    run(_Runtime(deferred=deferred, bootstrapped=bootstrapped))
+    run(_Runtime(deferred=deferred, bootstrapped=bootstrapped), expect_launch=False)
     assert calls == ["bootstrap", "serve", "shutdown"]
 
 
 def test_a_slow_launch_does_not_hold_up_serving(serve_world, monkeypatch):
-    import threading
-
     run, calls = serve_world
     release = threading.Event()
 

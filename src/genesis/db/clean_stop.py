@@ -38,6 +38,11 @@ FILENAME = "db_clean_stop.json"
 SERVER_UNIT = "genesis-server.service"
 # Covers a stop, an update.sh run and a start; longer and the next boot checks.
 MAX_AGE_S = 2 * 3600
+# What the bindings are read from (module constants, so tests can point them
+# at synthetic files).
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_INIT_STAT_PATH = Path("/proc/1/stat")
+_CGROUP_PATH = Path("/proc/self/cgroup")
 
 
 def path() -> Path:
@@ -47,16 +52,16 @@ def path() -> Path:
 
 def _boot_id() -> str:
     try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
+        return _BOOT_ID_PATH.read_text().strip()
+    except (OSError, ValueError):
         return ""
 
 
 def _init_start() -> str:
     """Start time of pid 1 (field 22 of /proc/1/stat): changes when the container restarts."""
     try:
-        stat = Path("/proc/1/stat").read_text()
-    except OSError:
+        stat = _INIT_STAT_PATH.read_text()
+    except (OSError, ValueError):
         return ""
     # The process name (field 2) is parenthesised and may hold spaces.
     fields = stat.rsplit(")", 1)[-1].split()
@@ -66,8 +71,8 @@ def _init_start() -> str:
 def own_unit() -> str:
     """The systemd unit this process runs in, from its cgroup, or ""."""
     try:
-        lines = Path("/proc/self/cgroup").read_text().splitlines()
-    except OSError:
+        lines = _CGROUP_PATH.read_text().splitlines()
+    except (OSError, ValueError):
         return ""
     for line in lines:
         name = line.rsplit("/", 1)[-1]
@@ -115,7 +120,8 @@ def consume(db_path: str | Path) -> tuple[bool, str]:
     """(valid, why) for the record at boot. The record is removed either way."""
     target = path()
     try:
-        raw = target.read_text()
+        # Bytes: an undecodable record is unusable, and still removed below.
+        raw = target.read_bytes()
     except FileNotFoundError:
         return False, "no clean-stop record (the last stop was not a clean server exit)"
     except OSError as exc:
@@ -125,7 +131,7 @@ def consume(db_path: str | Path) -> tuple[bool, str]:
     except OSError as exc:
         return False, f"the clean-stop record could not be removed ({exc})"
     try:
-        rec = json.loads(raw)
+        rec = json.loads(raw.decode("utf-8"))
         if not isinstance(rec, dict):
             raise ValueError("not an object")
         now = _identity(Path(db_path))

@@ -28,16 +28,61 @@ def world(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "systemctl.calls"
+    # A stop listed in stop.fail exits 1. With stop.writes_record present, a
+    # stop of the server writes a clean-stop record, as its clean exit does.
+    fail = tmp_path / "stop.fail"
+    writes_record = tmp_path / "stop.writes_record"
+    record_at_bridge = tmp_path / "record_at_bridge_stop"
     stub = bin_dir / "systemctl"
-    stub.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 0\n')
+    stub.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        f'if [ -f "{writes_record}" ] && [ "$*" = "--user stop genesis-server.service" ]; then\n'
+        '    mkdir -p "$GENESIS_HOME" && echo "{}" > "$GENESIS_HOME/db_clean_stop.json"\n'
+        "fi\n"
+        # Whether the record still exists when the bridge is stopped.
+        'if [ "$*" = "--user stop genesis-bridge.service" ]; then\n'
+        f'    if [ -e "$GENESIS_HOME/db_clean_stop.json" ]; then echo yes; else echo no; fi > "{record_at_bridge}"\n'
+        "fi\n"
+        f'if [ -f "{fail}" ] && grep -qxF -- "$*" "{fail}"; then exit 1; fi\n'
+        "exit 0\n"
+    )
     stub.chmod(0o755)
+    # Every run gets a curl stub, so no test can reach the network. It records
+    # its arguments and exits with the code in curl.rc (0 when absent).
+    curl_calls = tmp_path / "curl.calls"
+    curl_rc = tmp_path / "curl.rc"
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{curl_calls}"\n'
+        f'[ -f "{curl_rc}" ] && exit "$(cat "{curl_rc}")"\n'
+        "exit 0\n"
+    )
+    curl.chmod(0o755)
     env = {
-        **os.environ,
+        k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_")
+    }
+    env.update({
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "GENESIS_HOME": str(home),
         "GENESIS_ALERT_QUEUE_ROOT": str(alerts),
+        # The secrets file the critical branches read: absent unless a test writes it.
+        "SECRETS_PATH": str(tmp_path / "secrets.env"),
+    })
+    return {
+        "tmp": tmp_path,
+        "home": home,
+        "alerts": alerts,
+        "calls": calls,
+        "env": env,
+        "fail": fail,
+        "writes_record": writes_record,
+        "record_at_bridge": record_at_bridge,
+        "curl_calls": curl_calls,
+        "curl_rc": curl_rc,
+        "secrets": tmp_path / "secrets.env",
     }
-    return {"tmp": tmp_path, "home": home, "alerts": alerts, "calls": calls, "env": env}
 
 
 def _db(path: Path, rows: int = 4000) -> Path:
@@ -188,3 +233,149 @@ def test_a_warning_on_stderr_is_not_a_failed_check(world):
     assert ": OK" in r.stdout
     assert "stderr:" in r.stderr
     assert _alerts(world) == []
+
+
+# ── Corruption proven but the marker not written, direct alerts, stop results ──
+
+
+def _unmarkable(world) -> None:
+    """A directory where the marker's lock file goes: the CLI proves corruption
+    but its quarantine write raises (CLI exit 3)."""
+    (world["home"] / "db_quarantine.lock").mkdir(parents=True)
+
+
+def test_corruption_the_marker_cannot_record_still_stops_and_forces_a_blocking_boot(world):
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    _unmarkable(world)
+    world["writes_record"].touch()
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert not (world["home"] / "db_quarantine.json").exists()
+    assert _stops(world) == [
+        "--user stop genesis-server.service",
+        "--user stop genesis-bridge.service",
+    ]
+    # The record the stopped server wrote on its way out is gone: the next boot
+    # runs the blocking check.
+    assert not (world["home"] / "db_clean_stop.json").exists()
+    sent = _alerts(world)
+    assert [a.get("severity") for a in sent] == ["critical"]
+    assert sent[0].get("dedupe_key") == "db-integrity:background-corrupt-unmarked"
+    assert "genesis-server and genesis-bridge were stopped" in sent[0]["body"]
+    assert "the next start runs the blocking check" in sent[0]["body"]
+    # Removed right after the server stop, before a restart could boot on it.
+    assert world["record_at_bridge"].read_text().strip() == "no"
+
+
+def test_an_unmarked_corruption_whose_server_stop_failed_says_the_next_boot_may_skip(world):
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    _unmarkable(world)
+    world["fail"].write_text("--user stop genesis-server.service\n")
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    body = _alerts(world)[0]["body"]
+    assert "could not be stopped: genesis-server.service" in body
+    assert "the next start may skip its blocking check" in body
+    assert "the next start runs the blocking check" not in body
+
+
+def test_the_record_is_removed_where_the_server_writes_it(tmp_path):
+    """GENESIS_HOME written with a leading ~ is expanded the way
+    clean_stop.path() expands it, so the removal cannot miss silently."""
+    home = tmp_path / "h"
+    (home / "gh").mkdir(parents=True)
+    record = home / "gh" / "db_clean_stop.json"
+    record.write_text("{}")
+    lib = CONTAIN
+    r = subprocess.run(
+        ["bash", "-c", f'source "{lib}"; _genesis_db_drop_clean_stop "$0" "$1"',
+         sys.executable, str(ROOT / "src")],
+        env={**os.environ, "HOME": str(home), "GENESIS_HOME": "~/gh"},
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert not record.exists()
+
+
+def _configure_telegram(world) -> None:
+    world["secrets"].write_text("TELEGRAM_BOT_TOKEN=bot-x\nTELEGRAM_FORUM_CHAT_ID=chat-y\n")
+
+
+@pytest.mark.parametrize("unmarked", [False, True])
+def test_a_critical_alert_goes_straight_to_telegram(world, unmarked):
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    if unmarked:
+        _unmarkable(world)
+    _configure_telegram(world)
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    sent = world["curl_calls"].read_text().splitlines()
+    assert len(sent) == 1
+    assert "api.telegram.org/botbot-x/sendMessage" in sent[0]
+    assert '"chat_id":"chat-y"' in sent[0]
+    assert "parse_mode" not in sent[0]
+    assert _alerts(world) == []
+
+
+def test_a_failed_direct_send_is_queued(world):
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    _configure_telegram(world)
+    world["curl_rc"].write_text("7")
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert world["curl_calls"].exists()
+    sent = _alerts(world)
+    assert [a.get("severity") for a in sent] == ["critical"]
+    assert sent[0].get("dedupe_key") == "db-integrity:background-quarantine"
+
+
+def test_a_healthy_check_reads_no_secrets_and_sends_nothing(world):
+    db = _db(world["tmp"] / "genesis.db")
+    _configure_telegram(world)
+    r = _run(world, db)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert not world["curl_calls"].exists()
+
+
+def test_a_stop_that_fails_is_named_in_the_alert(world):
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    world["fail"].write_text("--user stop genesis-bridge.service\n")
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    body = _alerts(world)[0]["body"]
+    assert "could not be stopped: genesis-bridge.service" in body
+    assert "were stopped" not in body
+    assert "WARNING: could not stop genesis-bridge.service" in r.stderr
+
+
+def test_a_crash_with_only_stderr_carries_stderr_into_the_alert(world, tmp_path):
+    db = _db(world["tmp"] / "genesis.db")
+    # A python that crashes for the check (traceback on stderr, nothing on
+    # stdout) and is the real one for the contain step.
+    fake = tmp_path / "python"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *"-m genesis.db.integrity check"*)\n'
+        '    echo "Traceback (most recent call last):" >&2\n'
+        '    echo "RuntimeError: checker exploded" >&2\n'
+        "    exit 1 ;;\n"
+        "esac\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    fake.chmod(0o755)
+    r = subprocess.run(
+        ["/bin/bash", str(SCRIPT), str(fake), str(db)],
+        capture_output=True,
+        text=True,
+        env=world["env"],
+        timeout=120,
+    )
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    sent = _alerts(world)
+    assert [a.get("severity") for a in sent] == ["warning"]
+    assert "RuntimeError: checker exploded" in sent[0]["body"]

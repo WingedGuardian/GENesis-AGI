@@ -652,3 +652,41 @@ def test_a_failed_pass_record_never_fails_the_check(tmp_path, monkeypatch):
 
     monkeypatch.setattr("genesis.util.atomic.atomic_write_text", boom)
     assert integrity.require_healthy_database(db, source="cli").healthy
+
+
+# ── Corruption proven, but the quarantine marker cannot be written ────────────
+
+
+def test_corruption_whose_marker_cannot_be_written_is_corrupt_unmarked(
+    tmp_path, isolated_genesis_home, capsys,
+):
+    db = tmp_path / "corrupt.db"
+    db.write_bytes(b"not a sqlite database")
+    # A directory where the marker's lock file goes: the marker write raises.
+    integrity.quarantine_path().with_suffix(".lock").mkdir(parents=True)
+    assert integrity._main(["check", str(db), "--quarantine-on-failure"]) == 3
+    assert capsys.readouterr().out.startswith("CORRUPT-UNMARKED: ")
+    assert not integrity.quarantine_path().exists()
+
+
+def test_a_marker_refused_for_a_changed_identity_stays_indeterminate(
+    tmp_path, monkeypatch, capsys,
+):
+    db = tmp_path / "genesis.db"
+    db.write_bytes(b"broken")
+    checked = integrity._fingerprint(db)
+    replacement = tmp_path / "replacement.db"
+    _healthy_db(replacement)
+
+    def stale_failure(path):
+        os.replace(replacement, path)
+        return integrity.IntegrityResult(False, "failure on the old inode", checked_fingerprint=checked)
+
+    monkeypatch.setattr(integrity, "quick_check", stale_failure)
+    with pytest.raises(integrity.DatabaseIntegrityError) as raised:
+        integrity.require_healthy_database(db, source="race-test")
+    assert type(raised.value) is integrity.DatabaseIntegrityError
+    _healthy_db(replacement)
+    assert integrity._main(["check", str(db), "--quarantine-on-failure"]) == 2
+    assert capsys.readouterr().out.startswith("UNHEALTHY: ")
+    assert not integrity.quarantine_path().exists()

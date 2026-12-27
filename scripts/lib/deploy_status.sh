@@ -69,6 +69,21 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/lib/code_intel_cbm_worker.py  # imported by codebase_managed.py (the pinned BUILD)
     scripts/lib/cbm_disable_file.sh       # run by infra_profile/codebase_mcp.py to resolve the opt-out path
     scripts/db_integrity_check.sh         # run by db/background_check.py (its own unit) after a boot that deferred its check
+    # lib/ files the listed shell scripts above source on every run:
+    scripts/lib/gnu_timeout.sh            # sourced by cc-slot.sh and slot_exec.sh
+    scripts/lib/alert_queue.sh            # sourced by tmp_watchgod.sh and db_integrity_check.sh
+    scripts/lib/tmp_liveness.sh           # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_act.sh           # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_oom.sh           # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_records.sh       # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_reserve.sh       # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_runaway.sh       # sourced by tmp_watchgod.sh
+    scripts/lib/wg_proc.py                # run by watchgod_runaway.sh (and watchgod_act.sh) to read /proc
+    scripts/lib/watchgod_signal.sh        # sourced by tmp_watchgod.sh
+    scripts/lib/db_contain.sh             # sourced by db_integrity_check.sh (its contain step)
+    scripts/lib/telegram_direct.sh        # sourced by db_integrity_check.sh (its direct critical alert)
+    scripts/lib/secrets_path.sh           # sourced by db_integrity_check.sh (the secrets file its alert reads)
+    scripts/lib/load_secrets.sh           # sourced by db_integrity_check.sh (reads that file as data)
     # Not under scripts/, but the same kind: cc/invoker.py runs the allowlist
     # guard through this launcher in the server, and reads its exit code.
     .claude/hooks/genesis-hook

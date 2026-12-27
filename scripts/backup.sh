@@ -69,6 +69,8 @@ source "$_SCRIPT_DIR/lib/transcript_pool_seed.sh"
 source "$_SCRIPT_DIR/lib/backup_verified_pool.sh"
 # shellcheck source=scripts/lib/db_contain.sh
 source "$_SCRIPT_DIR/lib/db_contain.sh"
+# shellcheck source=scripts/lib/telegram_direct.sh
+source "$_SCRIPT_DIR/lib/telegram_direct.sh"
 # Durable alert queue (F.3): if a Telegram alert can't send, persist it so the
 # container drainer delivers it on recovery instead of losing it to a log line.
 # Guarded no-op fallback if the lib is ever not co-located.
@@ -322,6 +324,7 @@ _on_exit() {
     # N2: the SQL section's temps (the dump's count file and the encrypted
     # candidate) must not outlive the script if it died mid-section.
     rm -f "${_SQL_COUNT:-}" "${_SQL_ARTIFACT_TMP:-}" 2>/dev/null || true
+    rm -f "${_DB_CHECK_ERRF:-}" 2>/dev/null || true  # the integrity check's stderr, if it died mid-check
     rm -f "${_EXTRA_GPG_TMP:-}" "${_EXTRA_TAR_ERR:-}" 2>/dev/null || true  # §6f encrypted archive in flight + its diagnostics
     rm -f "${_ENCRYPT_PARTIAL:-}" "${_ENCRYPT_ERR_TMP:-}" 2>/dev/null || true  # encrypt_file's in-flight partial + gpg stderr
     if [ -n "${_VERIFY_DB:-}" ]; then
@@ -369,11 +372,7 @@ die() { _FAILURE_REASON="$*"; log "FATAL: $*"; exit 1; }
 _send_telegram() {
     [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
     [ -n "${TELEGRAM_FORUM_CHAT_ID:-}" ] || return 0
-    curl -sf -X POST \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -H "Content-Type: application/json" \
-        -d "{\"chat_id\":\"${TELEGRAM_FORUM_CHAT_ID}\",\"text\":$(printf '%s' "$1" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))'),\"parse_mode\":\"Markdown\"}" \
-        > /dev/null 2>&1 || {
+    genesis_telegram_send "$1" Markdown || {
         # Send failed (network/token) — don't lose the alert. Content-derived
         # dedupe key, minus the per-run Time/Duration/SQLite lines, so distinct
         # backup alerts stay separate while a repeated identical failure keeps
@@ -728,13 +727,27 @@ if [ ! -f "$DB_FILE" ]; then
     die "SQLite source database not found at $DB_FILE"
 fi
 _DB_CHECK_OUTPUT=""
+_DB_CHECK_ERR=""
 _DB_CHECK_RC=0
 if [ -x "$GENESIS_DIR/.venv/bin/python" ] \
     && [ -f "$GENESIS_DIR/src/genesis/db/integrity.py" ]; then
+    # The verdict is the CLI's stdout alone. Its stderr (a warning such as a
+    # last-pass record it could not write) is logged and joins the failure
+    # detail, never the verdict: merged, a warning failed a healthy check.
+    _DB_CHECK_ERRF=$(mktemp -p "$GENESIS_BIG_TMP") \
+        || die "cannot create a temp file in $GENESIS_BIG_TMP for the integrity check"
     _DB_CHECK_OUTPUT=$(PYTHONPATH="$GENESIS_DIR/src" \
         "$GENESIS_DIR/.venv/bin/python" -m genesis.db.integrity check \
-        "$DB_FILE" --source backup --quarantine-on-failure 2>&1) \
+        "$DB_FILE" --source backup --quarantine-on-failure 2>"$_DB_CHECK_ERRF") \
         || _DB_CHECK_RC=$?
+    _DB_CHECK_ERR=$(cat "$_DB_CHECK_ERRF" 2>/dev/null || true)
+    rm -f "$_DB_CHECK_ERRF"
+    _DB_CHECK_ERRF=""
+    if [ -n "$_DB_CHECK_ERR" ]; then
+        while IFS= read -r _line; do
+            log "  integrity check stderr: $_line"
+        done <<< "$_DB_CHECK_ERR"
+    fi
 else
     _DB_INTEGRITY_STATUS="indeterminate"
     _FAILURE_CLASS="db_integrity"
@@ -742,7 +755,10 @@ else
     die "SQLite integrity checker unavailable — refusing to create an unverified backup"
 fi
 if [ "$_DB_CHECK_RC" -ne 0 ] || [ "$_DB_CHECK_OUTPUT" != "OK" ]; then
-    _DB_CHECK_SAFE=$(printf '%s' "${_DB_CHECK_OUTPUT:-no output}" \
+    _DB_CHECK_DETAIL="$_DB_CHECK_OUTPUT"
+    [ -z "$_DB_CHECK_ERR" ] || _DB_CHECK_DETAIL="${_DB_CHECK_DETAIL:+$_DB_CHECK_DETAIL
+}$_DB_CHECK_ERR"
+    _DB_CHECK_SAFE=$(printf '%s' "${_DB_CHECK_DETAIL:-no output}" \
         | LC_ALL=C tr -cd '[:print:]\n' | tr '\n' ';' | cut -c1-500)
     _DB_INTEGRITY_STATUS="indeterminate"
     _FAILURE_CLASS="db_integrity"
@@ -754,6 +770,11 @@ if [ "$_DB_CHECK_RC" -ne 0 ] || [ "$_DB_CHECK_OUTPUT" != "OK" ]; then
     if genesis_db_quarantined "$GENESIS_DIR/.venv/bin/python" "$GENESIS_DIR/src" "$DB_FILE"; then
         _DB_INTEGRITY_STATUS="corrupt"
         genesis_db_stop_writers
+    elif [ "$_DB_CHECK_RC" -eq 3 ]; then
+        # Corruption proven, but the marker could not be written: contain it
+        # anyway, and make the next boot run its blocking check.
+        _DB_INTEGRITY_STATUS="corrupt"
+        genesis_db_contain_unmarked "$GENESIS_DIR/.venv/bin/python" "$GENESIS_DIR/src"
     fi
     die "SQLite source integrity check failed — last-known-good SQL artifact and NAS snapshots preserved ($_DB_CHECK_SAFE)"
 fi

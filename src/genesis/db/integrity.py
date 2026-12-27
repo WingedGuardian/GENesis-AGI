@@ -45,6 +45,14 @@ class DatabaseIntegrityError(sqlite3.DatabaseError):
     """Raised when a database is corrupt or cannot be verified safely."""
 
 
+class DatabaseCorruptUnmarkedError(DatabaseIntegrityError):
+    """Stable proof of corruption whose quarantine marker could not be written.
+
+    The database is corrupt, but nothing durable says so: a caller that would
+    act on the marker (the contain step) must act on this instead.
+    """
+
+
 @dataclass(frozen=True)
 class IntegrityResult:
     healthy: bool
@@ -367,12 +375,21 @@ def require_healthy_database(
             mark_last_ok(db_path, source=source)
         return result
     if quarantine_on_failure and result.checked_fingerprint is not None:
-        _write_quarantine(
-            db_path,
-            source=source,
-            detail=result.detail,
-            expected_fingerprint=result.checked_fingerprint,
-        )
+        try:
+            # False (the identity changed after the check) stays indeterminate.
+            _write_quarantine(
+                db_path,
+                source=source,
+                detail=result.detail,
+                expected_fingerprint=result.checked_fingerprint,
+            )
+        except OSError as exc:
+            logger.error(
+                "Corruption proven but the quarantine marker could not be written: %s",
+                db_path,
+                exc_info=True,
+            )
+            raise DatabaseCorruptUnmarkedError(result.detail) from exc
     raise DatabaseIntegrityError(result.detail)
 
 
@@ -400,6 +417,9 @@ def _main(argv: list[str] | None = None) -> int:
             source=args.source,
             quarantine_on_failure=args.quarantine_on_failure,
         )
+    except DatabaseCorruptUnmarkedError as exc:
+        print(f"CORRUPT-UNMARKED: {exc}")
+        return 3
     except DatabaseIntegrityError as exc:
         print(f"UNHEALTHY: {exc}")
         return 2

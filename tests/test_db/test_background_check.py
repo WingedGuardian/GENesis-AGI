@@ -38,12 +38,13 @@ def calls(monkeypatch, tmp_path):
 
 def test_the_unit_runs_the_repo_script_with_this_python():
     cmd = background_check.argv("/data/genesis.db")
-    assert cmd[:5] == [
+    assert cmd[:6] == [
         "systemd-run",
         "--user",
         "--unit=genesis-db-integrity-check",
         "--collect",
         "--quiet",
+        "--description=Genesis database integrity check: /data/genesis.db",
     ]
     tail = cmd[cmd.index("--") + 1 :]
     assert tail == [
@@ -59,14 +60,29 @@ def test_genesis_home_goes_over_when_set(monkeypatch):
     monkeypatch.setenv("GENESIS_HOME", "/srv/gh")
     assert "--setenv=GENESIS_HOME=/srv/gh" in background_check.argv("/d.db")
     monkeypatch.delenv("GENESIS_HOME")
-    assert not any(a.startswith("--setenv") for a in background_check.argv("/d.db"))
+    assert not any(
+        a.startswith("--setenv=GENESIS_HOME=") for a in background_check.argv("/d.db")
+    )
+
+
+def test_a_relative_path_reaches_the_unit_absolute(monkeypatch, tmp_path):
+    # The unit runs in the user manager's working directory, not this one.
+    monkeypatch.chdir(tmp_path)
+    cmd = background_check.argv("data/genesis.db")
+    want = str(tmp_path.resolve() / "data" / "genesis.db")
+    assert cmd[-1] == want
+    assert f"--description=Genesis database integrity check: {want}" in cmd
+
+
+def _show(state: str, db: str = "/d.db") -> subprocess.CompletedProcess:
+    return _cp(0, f"ActiveState={state}\nDescription=Genesis database integrity check: {db}\n")
 
 
 def test_starts_the_unit_when_none_runs(calls):
     seen, answers, alerts = calls
-    answers += [_cp(3, "inactive\n"), _cp(0)]
+    answers += [_show("inactive"), _cp(0)]
     assert background_check.start("/d.db") is True
-    assert seen[0][:3] == ["systemctl", "--user", "is-active"]
+    assert seen[0][:3] == ["systemctl", "--user", "show"]
     assert seen[1][0] == "systemd-run"
     assert alerts == []
 
@@ -74,15 +90,25 @@ def test_starts_the_unit_when_none_runs(calls):
 @pytest.mark.parametrize("state", ["active", "activating"])
 def test_a_check_still_running_is_not_started_again(calls, state):
     seen, answers, alerts = calls
-    answers.append(_cp(0, f"{state}\n"))
+    answers.append(_show(state))
     assert background_check.start("/d.db") is True
-    assert [c[:3] for c in seen] == [["systemctl", "--user", "is-active"]]
+    assert [c[:3] for c in seen] == [["systemctl", "--user", "show"]]
     assert alerts == []
+
+
+def test_a_running_check_of_another_database_is_alerted_not_accepted(calls):
+    seen, answers, alerts = calls
+    answers.append(_show("active", db="/other/genesis.db"))
+    assert background_check.start("/d.db") is False
+    assert [c[:3] for c in seen] == [["systemctl", "--user", "show"]]
+    assert len(alerts) == 1
+    assert "another database" in alerts[0]["body"]
+    assert "/other/genesis.db" in alerts[0]["body"]
 
 
 def test_a_failed_launch_alerts_once_and_never_raises(calls):
     seen, answers, alerts = calls
-    answers += [_cp(3, "inactive\n"), _cp(1, err="Failed to connect to bus")]
+    answers += [_show("inactive"), _cp(1, err="Failed to connect to bus")]
     assert background_check.start("/d.db") is False
     assert len(alerts) == 1
     assert "Failed to connect to bus" in alerts[0]["body"]
@@ -108,7 +134,7 @@ def test_the_user_bus_is_set_for_systemd_run(monkeypatch, calls):
 
     def run(cmd, **kw):
         env_seen.append(kw["env"])
-        return _cp(3, "inactive\n") if len(env_seen) == 1 else _cp(0)
+        return _show("inactive") if len(env_seen) == 1 else _cp(0)
 
     monkeypatch.setattr(background_check.subprocess, "run", run)
     background_check.start("/d.db")

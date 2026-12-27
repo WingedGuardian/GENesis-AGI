@@ -3423,17 +3423,34 @@ verified: 204c69c1f 2026-11-22
   serving). Anything else, a kill, a crash, a reboot or a missing record, checks
   before serving as before, and a quarantine refuses either way. After such a skipped check, `genesis serve` starts the transient
   unit `genesis-db-integrity-check` once bootstrap is done
-  (`db/background_check.py`, never a second one while one runs), which runs
-  `scripts/db_integrity_check.sh`: the integrity CLI with
+  (`db/background_check.py`, with the database's absolute path as its argument
+  and in the unit's description; never a second one while one checks the same
+  database, and a running check of another database is alerted rather than
+  accepted), which runs `scripts/db_integrity_check.sh`: the integrity CLI with
   `--quarantine-on-failure`, then on a quarantine the contain step it shares with
   `backup.sh` (`scripts/lib/db_contain.sh`: stop genesis-server and
-  genesis-bridge) and one critical alert; an indeterminate result stops nothing
-  and warns (its verdict is the CLI's stdout; stderr is only logged). Their
+  genesis-bridge) and one critical alert. When the CLI proves corruption but
+  cannot write the quarantine marker (exit 3, `CORRUPT-UNMARKED`), the script
+  makes the same stops and then removes the clean-stop record the stopped server
+  wrote, so the next boot runs the blocking check, which refuses the database;
+  one critical alert. Both critical alerts go straight to Telegram
+  (`scripts/lib/telegram_direct.sh`, shared with backup.sh; the secrets file is
+  read only then) and into the alert queue only when that send fails or is not
+  configured, because the queue is drained only by the server those branches
+  have just stopped; each names any stop that failed. An indeterminate result
+  stops nothing and warns through the queue (its verdict is the CLI's stdout;
+  stderr is logged, and is the alert's detail only when stdout is empty, as on
+  a crash). backup.sh likewise judges the CLI by its stdout alone. Their
   shared database connection refuses every statement once the quarantine marker
-  exists (`db/connection.py`), so the stop writes nothing to it. The watchdog
-  alerts once per run of that unit past 2 h, read from systemd, so also while
-  the server is down, naming the last passing check. Every passing whole-database check (the boot, that unit, backup.sh,
-  restore.sh, the weekly job) records itself in
+  exists (`db/connection.py`), so the stop writes nothing to it. restore.sh
+  stops a running `genesis-db-integrity-check` before it swaps the database
+  (the check holds it open, and its contain step could act mid-restore), and
+  refuses the restore if it will not stop. The watchdog alerts once per run of
+  that unit past 2 h (one queue key per run), read from systemd, so also while
+  the server is down, naming the last passing check of the database it
+  monitors. Every passing whole-database check (the boot, that unit, backup.sh,
+  restore.sh, the weekly job, which records the file its own connection
+  checked) records itself and the database path in
   `~/.genesis/db_integrity_last_ok.json`.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
   logs, besides the pressure line, the top in-container processes by current

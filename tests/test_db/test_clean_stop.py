@@ -4,7 +4,6 @@ stop may skip the boot DB check only when every binding still holds."""
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
@@ -19,10 +18,12 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("INVOCATION_ID", "inv-1")
     db = tmp_path / "genesis.db"
     db.write_bytes(b"x")
-    state = {"boot_id": "boot-a", "init_start": "1234", "unit": UNIT}
+    # A fixed clock the age tests move explicitly: no wall-clock reads.
+    state = {"boot_id": "boot-a", "init_start": "1234", "unit": UNIT, "now": 1_800_000_000.0}
     monkeypatch.setattr(clean_stop, "_boot_id", lambda: state["boot_id"])
     monkeypatch.setattr(clean_stop, "_init_start", lambda: state["init_start"])
     monkeypatch.setattr(clean_stop, "own_unit", lambda: state["unit"])
+    monkeypatch.setattr(clean_stop.time, "time", lambda: state["now"])
     return db, state
 
 
@@ -99,22 +100,25 @@ def test_a_replaced_database_file_is_refused(world, tmp_path):
     assert not ok and "another database file" in why
 
 
-def test_an_old_record_is_refused(world):
-    db, _ = world
+def test_a_record_at_the_age_limit_is_accepted(world):
+    db, state = world
     clean_stop.record(db)
-    rec = json.loads(clean_stop.path().read_text())
-    rec["closed_at"] = time.time() - clean_stop.MAX_AGE_S - 60
-    clean_stop.path().write_text(json.dumps(rec))
+    state["now"] += clean_stop.MAX_AGE_S
+    assert clean_stop.consume(db)[0]
+
+
+def test_an_old_record_is_refused(world):
+    db, state = world
+    clean_stop.record(db)
+    state["now"] += clean_stop.MAX_AGE_S + 60
     ok, why = clean_stop.consume(db)
     assert not ok and "min ago" in why
 
 
 def test_a_record_from_the_future_is_refused(world):
-    db, _ = world
+    db, state = world
     clean_stop.record(db)
-    rec = json.loads(clean_stop.path().read_text())
-    rec["closed_at"] = time.time() + 3600
-    clean_stop.path().write_text(json.dumps(rec))
+    state["now"] -= 3600
     assert not clean_stop.consume(db)[0]
 
 
@@ -124,6 +128,15 @@ def test_a_malformed_record_is_refused_and_removed(world, body):
     clean_stop.path().parent.mkdir(parents=True, exist_ok=True)
     clean_stop.path().write_text(body)
     assert not clean_stop.consume(db)[0]
+    assert not clean_stop.path().exists()
+
+
+def test_an_undecodable_record_is_unusable_and_removed(world):
+    db, _ = world
+    clean_stop.path().parent.mkdir(parents=True, exist_ok=True)
+    clean_stop.path().write_bytes(b"\xff\xfe")
+    ok, why = clean_stop.consume(db)
+    assert not ok and "unusable" in why
     assert not clean_stop.path().exists()
 
 
@@ -139,7 +152,40 @@ def test_a_record_that_cannot_be_removed_is_refused(world, monkeypatch):
     assert not ok and "could not be removed" in why
 
 
-def test_the_real_proc_readers_answer_here():
-    # Not a seam: the container's own values, read the way the record reads them.
-    assert clean_stop._boot_id()
-    assert clean_stop._init_start().isdigit()
+# ── The readers, on synthetic files through the path seams ────────────────────
+
+
+def _stat_line(start: str) -> str:
+    """A /proc/1/stat line whose name (field 2) holds spaces and a ")"; field 22
+    is *start*."""
+    after_name = ["S", *[str(n) for n in range(4, 22)], start, *["0"] * 10]
+    return "1 (odd ) name) " + " ".join(after_name) + "\n"
+
+
+def test_the_readers_parse_their_files(tmp_path, monkeypatch):
+    boot = tmp_path / "boot_id"
+    boot.write_text("4f9c2a1e-boot\n")
+    stat = tmp_path / "stat"
+    stat.write_text(_stat_line("424242"))
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/genesis-server.service\n"
+    )
+    monkeypatch.setattr(clean_stop, "_BOOT_ID_PATH", boot)
+    monkeypatch.setattr(clean_stop, "_INIT_STAT_PATH", stat)
+    monkeypatch.setattr(clean_stop, "_CGROUP_PATH", cgroup)
+    assert clean_stop._boot_id() == "4f9c2a1e-boot"
+    assert clean_stop._init_start() == "424242"
+    assert clean_stop.own_unit() == "genesis-server.service"
+
+
+@pytest.mark.parametrize("content", [None, b"\xff\xfe\n"])
+def test_a_missing_or_undecodable_file_reads_as_empty(tmp_path, monkeypatch, content):
+    target = tmp_path / "absent"
+    if content is not None:
+        target.write_bytes(content)
+    for name in ("_BOOT_ID_PATH", "_INIT_STAT_PATH", "_CGROUP_PATH"):
+        monkeypatch.setattr(clean_stop, name, target)
+    assert clean_stop._boot_id() == ""
+    assert clean_stop._init_start() == ""
+    assert clean_stop.own_unit() == ""
