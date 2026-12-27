@@ -388,7 +388,10 @@ Easy-to-forget mechanisms:
   stops after two failed sessions (provider down). Every unsent line goes
   to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
   so the hook's 500 KB gate on its own file never counts it), and lines a hook
-  appended after the snapshot are re-read under the hook's flock. Notes are
+  appended after the snapshot are re-read under the hook's flock. Because the
+  observer keeps and resends a failed batch, its model call opts out of the
+  router's dead-letter queue (`suppress_dead_letter`), which would otherwise
+  hold a second copy of every batch whose provider chain was exhausted. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap

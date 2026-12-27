@@ -693,6 +693,9 @@ async def _send_batch(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
                 timeout=_attempt_timeout_seconds(timeout_s),
+                # The caller keeps a failed batch and resends it on a later
+                # run, so a dead-letter copy would store the same batch twice.
+                suppress_dead_letter=True,
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.

@@ -566,6 +566,23 @@ async def test_a_failed_model_call_keeps_its_batch(sessions_root, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_model_call_is_not_also_filed_as_a_dead_letter(sessions_root, monkeypatch):
+    """The observer keeps a failed batch and resends it on a later run, so the
+    router's dead-letter copy of the same call was a second stored copy of every
+    failed batch. The call opts out; the batch is still kept."""
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 20)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router(success=False)
+
+    await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert router.route_call.await_args.kwargs["suppress_dead_letter"] is True
+    assert len(_kept(f)) == 20
+
+
+@pytest.mark.asyncio
 async def test_one_model_call_never_mixes_sessions(sessions_root, monkeypatch):
     import genesis.memory.session_observer as mod
 

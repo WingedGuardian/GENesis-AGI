@@ -1,0 +1,1 @@
+- While the session observer's model providers are unavailable, its failed batches are no longer also stored in the dead-letter queue. The observer already keeps and resends them, so the queue was filling with duplicates and raising "stuck items" alerts.
