@@ -43,9 +43,6 @@ class RetrievalResult:
     transcript_path: str | None = None
     source_line_range: tuple[int, int] | None = None
     source_pipeline: str | None = None
-    # Stored tags, from the vector payload or the FTS row (keyword-only hits
-    # carry no payload); recall reads `session_note` to label observer notes.
-    tags: tuple[str, ...] = ()
     # Memory classification (rule/fact/reference)
     memory_class: str = "fact"
     # Intent routing — V4 groundwork
@@ -73,6 +70,9 @@ class RetrievalResult:
     # source_pipeline) re-derivation in security.immunity_shadow.
     origin_class: str | None = None
     relay_voice_peer: str | None = None
+    # Stored tags, from the vector payload or the FTS row (keyword-only hits
+    # carry no payload); recall reads `session_note` to label observer notes.
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

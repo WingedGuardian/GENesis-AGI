@@ -22,9 +22,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
-import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -673,61 +673,45 @@ def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
 
 
 _OUTCOMES = frozenset({"completed", "attempted", "observed"})
-_ACTIONS = {"merge": "merged", "close": "closed"}
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-# A sentence saying "merged", "closed", "landed" or "shipped" beside a pull
-# request ("PR", "pull request", ".../pull/N", "#N" but not "issue #N" or an
-# issue link such as "fixes #N", "closes #N", "resolves #N") claims its state:
-# the note's claims must cover it, or the note is not kept.
-_PAST_STATE_RE = re.compile(r"\b(?:merged|closed|landed|shipped)\b", re.IGNORECASE)
+# A sentence that says a pull request ("PR", "pull request", ".../pull/N", "#N"
+# but not "issue #N" or an issue link such as "fixes #N") was merged or closed
+# claims its state: the note's claims must cover every PR it names, with a
+# matching action, or the note is marked unconfirmed.
+_MERGED_RE = re.compile(
+    r"\b(?:squash-|rebase-)?merged\b|\blanded\b|\bshipped\b"
+    r"|\bmerge\s+(?:of\s+\S+(?:\s+\S+)?\s+)?(?:was\s+|is\s+|has\s+been\s+)?"
+    r"(?:completed?|succeeded|successful(?:ly)?|done|finished)\b",
+    re.IGNORECASE,
+)
+_CLOSED_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
+# Not a state claim: a negation or future ("not merged", "to be merged"), or a
+# base branch merged into a PR branch to update it ("merged main into ...").
+_NOT_A_CLAIM_RE = re.compile(
+    r"\b(?:not|never|yet to be|to be|will be|ready to be|once|until)\s+(?:been\s+)?"
+    r"(?:merged|closed|landed|shipped)\b"
+    r"|\bmerged\s+(?:main|master|origin/main|origin/master|upstream)\s+into\b",
+    re.IGNORECASE,
+)
 _HASH_REF = r"(?<!issue )(?<!fixes )(?<!closes )(?<!resolves )#"
 _PR_MENTION_RE = re.compile(
     rf"\bPRs?\b|\bpull[ -]requests?\b|/pull/\d|{_HASH_REF}\d", re.IGNORECASE
 )
-_PR_NUMBER_RE = re.compile(
-    rf"(?:\bPRs?\s*#?\s*|\bpull[ -]requests?\s*#?\s*|/pull/|{_HASH_REF})(\d{{1,7}})\b",
+# Every number a sentence names as a pull request, lists included
+# ("PRs 5391, 5392, and 5393", "PR #1 & #2", "#5391 and 5392", "PRs (1, 2)").
+# A bare space is not a separator, so a date after a number is not read as one.
+_LIST_SEP = r"(?:\s*,\s*(?:and\s+|&\s*)?|\s+and\s+|\s*[&/+]\s*)"
+_NUM_LIST = rf"#?\d{{1,7}}(?:{_LIST_SEP}#?\d{{1,7}})*"
+_PR_LIST_RE = re.compile(
+    rf"(?:\bPRs?|\bpull[ -]requests?)\s*\(?\s*({_NUM_LIST})\b"
+    rf"|/pull/(\d{{1,7}})\b|{_HASH_REF}({_NUM_LIST})\b",
     re.IGNORECASE,
 )
-# A command whose recorded output says it did nothing or failed is not the
-# evidence: an already merged/closed pull request, a refused merge, a gh error.
-_FAILED_OUTPUT_RE = re.compile(
-    r"\balready\s+(?:been\s+)?(?:merged|closed)\b|\bnot mergeable\b|GraphQL:|HTTP [45]\d\d"
-    r"|\bfailed to (?:merge|close)\b|\"interrupted\": true",
-    re.IGNORECASE,
-)
-_HEREDOC_RE = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
-_SEPARATOR_CHARS = frozenset(";&|\n")
-# gh pr merge/close options that take a value, so the value is not read as the PR.
-_GH_VALUE_FLAGS = frozenset(
-    {
-        "-R",
-        "--repo",
-        "-b",
-        "--body",
-        "-F",
-        "--body-file",
-        "-t",
-        "--subject",
-        "-A",
-        "--author-email",
-        "--match-head-commit",
-        "-c",
-        "--comment",
-    }
-)
-# A merge the forge records a little after the command's observation is still it.
+# A merge the forge records a little after the last recorded activity is still it.
 _CLOCK_SLACK_S = 120.0
-# The hook stamps a command when it ends and a Bash call runs at most this long,
-# so a state reached before the command could have started was not its doing.
+# The hook stamps a tool call when it ends and a Bash call runs at most this long,
+# so the batch's activity began at most this long before its first stamp.
 _MAX_COMMAND_S = 600.0
-
-
-@dataclass(frozen=True)
-class _StateCommand:
-    action: str  # "merged" or "closed"
-    repo: str | None  # its own URL, --repo or -R; None means the configured repo
-    ts: float | None  # when the hook recorded it
-    failed: bool  # its output says it did nothing or failed
 
 
 def _outcome(value: object) -> str:
@@ -759,206 +743,139 @@ def _claims(value: object) -> list[tuple[int, str | None, str]] | None:
     return claims
 
 
-class _ShellText:
-    """A command's characters for shlex. A comment is skipped up to its newline,
-    which is left to end the command like any other newline outside quotes."""
-
-    def __init__(self, text: str) -> None:
-        self.text, self.at = text, 0
-
-    def read(self, n: int = 1) -> str:
-        chunk = self.text[self.at : self.at + n]
-        self.at += len(chunk)
-        return chunk
-
-    def readline(self) -> str:
-        end = self.text.find("\n", self.at)
-        self.at = len(self.text) if end < 0 else end
-        return ""
-
-
-def _without_heredoc_bodies(command: str) -> str:
-    """The command with each heredoc's body and terminator line removed: that
-    text is input to a command, not a command."""
-    kept: list[str] = []
-    ends: list[str] = []
-    for line in command.split("\n"):
-        if ends:
-            if line.lstrip("\t") == ends[0]:
-                ends.pop(0)
-            continue
-        kept.append(line)
-        ends.extend(m.group(2) for m in _HEREDOC_RE.finditer(line))
-    return "\n".join(kept)
-
-
-def _simple_commands(command: str) -> list[list[str]]:
-    """The argv of each command a shell would run from ``command``: split on
-    ``; & | && ||`` and on newlines outside quotes, quotes spanning lines,
-    comments and heredoc bodies dropped. A command the hook cut mid-quote keeps
-    the words before the cut."""
-    text = _without_heredoc_bodies(command.replace("\\\n", ""))
-    lex = shlex.shlex(_ShellText(text), posix=True, punctuation_chars=";&|\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    commands: list[list[str]] = [[]]
-    with contextlib.suppress(ValueError):
-        for tok in iter(lex.get_token, None):
-            if tok and set(tok) <= _SEPARATOR_CHARS:
-                commands.append([])
-            else:
-                commands[-1].append(tok)
-    return [argv for argv in commands if argv]
-
-
-def _gh_state_command(argv: list[str]) -> tuple[str, str | None, int] | None:
-    """(action, repo, number) for one ``gh pr merge|close`` command, or None for
-    another command or one that names its pull request some other way (a branch)."""
-    if argv[:2] != ["gh", "pr"] or len(argv) < 3 or argv[2] not in _ACTIONS:
-        return None
-    flag_repo: str | None = None
-    url_repo: str | None = None
-    number: int | None = None
-    i = 3
-    while i < len(argv):
-        tok = argv[i]
-        if tok in ("--repo", "-R") and i + 1 < len(argv):
-            flag_repo = argv[i + 1]
-        elif tok.startswith("--repo="):
-            flag_repo = tok.split("=", 1)[1]
-        elif tok.startswith("-R") and len(tok) > 2:
-            flag_repo = tok[2:]
-        if tok in _GH_VALUE_FLAGS:
-            i += 2  # its value is not the pull request
-            continue
-        if number is None and not tok.startswith("-"):
-            url = re.match(r"(?:https?://)?(?:www\.)?github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", tok)
-            if url:
-                url_repo, number = url.group(1), int(url.group(2))
-            elif tok.lstrip("#").isdigit():
-                number = int(tok.lstrip("#"))
-        i += 1
-    if number is None:
-        return None
-    # gh acts on a URL's repository whatever --repo says.
-    return _ACTIONS[argv[2]], url_repo or flag_repo, number
-
-
-def _state_commands(observations: list[dict]) -> dict[int, list[_StateCommand]]:
-    """PR number -> every ``gh pr merge|close`` command this batch ran for it,
-    each marked failed when its observation's output says so."""
-    found: dict[int, list[_StateCommand]] = {}
-    for obs in observations:
-        if obs.get("tool_name") != "Bash":
-            continue
-        command = str((obs.get("key_info") or {}).get("command") or "")
-        ts = obs.get("ts") if isinstance(obs.get("ts"), (int, float)) else None
-        failed = bool(_FAILED_OUTPUT_RE.search(str(obs.get("output_summary") or "")))
-        for argv in _simple_commands(command):
-            parsed = _gh_state_command(argv)
-            if parsed:
-                action, repo, number = parsed
-                found.setdefault(number, []).append(_StateCommand(action, repo, ts, failed))
+def _pr_numbers(sentence: str) -> list[tuple[int, int]]:
+    """(number, position) for every pull request the sentence names."""
+    found: list[tuple[int, int]] = []
+    for m in _PR_LIST_RE.finditer(sentence):
+        group = next(g for g in (1, 2, 3) if m.group(g))
+        for d in re.finditer(r"\d{1,7}", m.group(group)):
+            found.append((int(d.group()), m.start(group) + d.start()))
     return found
 
 
 def _unclaimed_in_prose(note: SessionNote) -> bool:
-    """A sentence of the note says a pull request was merged/closed/landed/shipped
-    and the claims do not cover it: there are none, or it names a number that is
-    not among them."""
-    claimed = {pr for pr, _repo, _action in note.claims or ()}
+    """A sentence of the note says a pull request was merged or closed and the
+    claims do not cover it. Each PR number is bound by every state word between
+    it and its neighbouring PR numbers (a list member with no word of its own by
+    every word before it, else by every word in the sentence): if any is "merged"
+    it needs a ``merged`` claim, else a ``merged`` or ``closed`` claim (a merged
+    PR is closed). A state sentence naming no number needs a claim of its
+    strictest kind."""
+    claims = note.claims or []
     for s in re.split(r"[.!?;]\s|\n", f"{note.title}\n{note.narrative}"):
-        if _PAST_STATE_RE.search(s) and _PR_MENTION_RE.search(s) and (
-            not claimed or {int(n) for n in _PR_NUMBER_RE.findall(s)} - claimed
-        ):
-            return True
+        text = _NOT_A_CLAIM_RE.sub(" ", s)
+        states = [(m.start(), "merged") for m in _MERGED_RE.finditer(text)]
+        states += [(m.start(), "closed") for m in _CLOSED_RE.finditer(text)]
+        if not states or not _PR_MENTION_RE.search(text):
+            continue
+        numbers = _pr_numbers(text)
+        if not numbers:
+            strict = any(kind == "merged" for _at, kind in states)
+            allowed = {"merged"} if strict else {"merged", "closed"}
+            if not any(action in allowed for _pr, _repo, action in claims):
+                return True
+            continue
+        numbers.sort(key=lambda na: na[1])
+        for i, (n, at) in enumerate(numbers):
+            prev = numbers[i - 1][1] if i else -1
+            upto = numbers[i + 1][1] if i + 1 < len(numbers) else len(text)
+            # Every state word between this PR and its neighbours binds it; a
+            # list member with no word of its own takes every word before it.
+            kinds = {kind for pos, kind in states if prev < pos < upto}
+            if not kinds:
+                kinds = {kind for pos, kind in states if pos < at} or {kind for _p, kind in states}
+            allowed = {"merged"} if "merged" in kinds else {"merged", "closed"}
+            if not any(pr == n and action in allowed for pr, _repo, action in claims):
+                return True
     return False
 
 
-async def _checked_outcome(
-    note: SessionNote, observations: list[dict], deadline: float | None = None
-) -> str:
-    """Keep ``completed`` only when every merge/close claim the model listed for
-    the note is confirmed.
+def _batch_window(observations: list[dict]) -> tuple[float, float] | None:
+    """The time the batch's recorded activity spans, widened for a command's run
+    time before the first stamp and the forge's clock after the last (capped at
+    now): (start, end), or None when no observation carries a usable stamp."""
+    stamps = [
+        ts
+        for obs in observations
+        if isinstance(ts := obs.get("ts"), (int, float))
+        and not isinstance(ts, bool)
+        and math.isfinite(ts)
+    ]
+    if not stamps:
+        return None
+    start = min(stamps) - _MAX_COMMAND_S - _CLOCK_SLACK_S
+    end = min(max(stamps), time.time()) + _CLOCK_SLACK_S
+    return start, end
 
-    A claim (pr, repo, action) is confirmed when this batch ran ``gh pr merge``
-    (for ``merged``) or ``gh pr close`` (for ``closed``) for that pull request
-    in that repository, the command's recorded output does not say it was
-    already merged/closed or failed, and the forge (``gh pr view``) shows
-    ``mergedAt`` (or, for a close, ``closedAt`` and no ``mergedAt``) inside the
-    command's window: from ``_MAX_COMMAND_S + _CLOCK_SLACK_S`` before the hook
-    recorded it to ``_CLOCK_SLACK_S`` after. The claim's repository (null: the
-    configured one) must be the command's own (its URL, --repo or -R, else the
-    configured one).
 
-    Stored as ``observed`` instead: a malformed claim list; a sentence saying a
-    pull request was merged/closed/landed/shipped that the claims do not cover
-    (no claims, or a number not among them); any claim unconfirmed,
-    the forge unreachable or no run budget left to ask (``deadline``, a
-    ``time.monotonic()`` value). A note with no claims and no such sentence
-    (an edit, a merge conflict fixed) is unchanged.
+async def _claims_confirmed(
+    note: SessionNote,
+    window: tuple[float, float] | None,
+    deadline: float | None = None,
+) -> bool | None:
+    """Whether the note's merge/close statements hold: False when they do not,
+    None when the note makes none.
+
+    A claim (pr, repo, action) holds when GitHub (``gh pr view``, in the claim's
+    repository, null meaning the configured one) shows the pull request MERGED
+    with ``mergedAt`` (for ``merged``) or CLOSED with ``closedAt`` and no
+    ``mergedAt`` (for ``closed``), at a time inside the batch's window
+    (``_batch_window``): the transition happened while the session's recorded
+    activity ran, not before it or after it. No shell text is read: whoever made
+    the transition, the note's statement about the pull request is then true.
+
+    False also for: a malformed claim list on a ``completed`` note; a sentence
+    saying a pull request was merged or closed that the claims do not cover; a
+    batch with no usable timestamp; the forge unreachable or its answer
+    unreadable; no run budget left to ask (``deadline``, a ``time.monotonic()``
+    value).
     """
-    if note.claims is None or _unclaimed_in_prose(note):
-        return "observed"
+    if note.claims is None:
+        if note.outcome == "completed":
+            return False
+        return False if _unclaimed_in_prose(note) else None
+    if _unclaimed_in_prose(note):
+        return False
     if not note.claims:
-        return note.outcome
+        return None
+    if window is None:
+        return False
     from genesis.env import github_public_repo, github_user
     from genesis.recon.gh_cli import run_gh_checked
 
     default_repo = f"{github_user()}/{github_public_repo()}"
-    ran = _state_commands(observations)
+    start, end = window
     for number, claim_repo, action in note.claims:
-        targets: dict[str, list[_StateCommand]] = {}
-        for c in ran.get(number, ()):
-            repo = c.repo or default_repo
-            if c.action == action and not c.failed and (
-                (claim_repo or default_repo).lower() == repo.lower()
-            ):
-                targets.setdefault(repo, []).append(c)
-        if not targets:
-            return "observed"
-        confirmed = False
-        for repo, commands in targets.items():
-            timeout = 15.0
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.monotonic())
-                if timeout <= 0:
-                    return "observed"
-            ok, out = await run_gh_checked(
-                "gh",
-                "pr",
-                "view",
-                str(number),
-                "--repo",
-                repo,
-                "--json",
-                "state,mergedAt,closedAt",
-                timeout=timeout,
-            )
-            if not ok:
-                return "observed"
-            try:
-                pr = json.loads(out or "{}")
-                when = (
-                    pr.get("mergedAt")
-                    if action == "merged"
-                    else (None if pr.get("mergedAt") else pr.get("closedAt"))
-                )
-                at = _epoch(when) if when else None
-            except (ValueError, TypeError, AttributeError):
-                return "observed"
-            confirmed = (
-                confirmed
-                or at is not None
-                and any(
-                    c.ts is not None
-                    and c.ts - _MAX_COMMAND_S - _CLOCK_SLACK_S <= at <= c.ts + _CLOCK_SLACK_S
-                    for c in commands
-                )
-            )
-        if not confirmed:
-            return "observed"
-    return note.outcome
+        timeout = 15.0
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                return False
+        ok, out = await run_gh_checked(
+            "gh",
+            "pr",
+            "view",
+            str(number),
+            f"--repo={claim_repo or default_repo}",
+            "--json",
+            "state,mergedAt,closedAt",
+            timeout=timeout,
+        )
+        if not ok:
+            return False
+        try:
+            pr = json.loads(out or "{}")
+            state = str(pr.get("state") or "").upper()
+            if action == "merged":
+                when = pr.get("mergedAt") if state == "MERGED" else None
+            else:
+                when = pr.get("closedAt") if state == "CLOSED" and not pr.get("mergedAt") else None
+            at = _epoch(when) if when else None
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if at is None or not start <= at <= end:
+            return False
+    return True
 
 
 def _epoch(iso: str) -> float:
@@ -1041,11 +958,14 @@ async def _send_batch(
         return False
     result.notes_extracted += len(notes)
     unconfirmed: set[int] = set()
+    window = _batch_window(observations)
     for note in notes:
-        if note.outcome == "completed":
-            note.outcome = await _checked_outcome(note, observations, deadline)
-            if note.outcome != "completed":
-                unconfirmed.add(id(note))
+        # Every note is checked: one tagged observed or attempted whose text
+        # still says a pull request merged or closed gets the marker too.
+        if await _claims_confirmed(note, window, deadline) is False:
+            unconfirmed.add(id(note))
+            if note.outcome == "completed":
+                note.outcome = "observed"
     for note in notes:
         try:
             if id(note) in unconfirmed:
