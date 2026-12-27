@@ -10,6 +10,7 @@ run against a scratch root.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -56,7 +57,8 @@ def run(tmp_path):
     fakebin = tmp_path / "bin"
     fakebin.mkdir()
     (fakebin / "sudo").write_text("#!/bin/sh\nexit 1\n")
-    (fakebin / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {tmp_path}/systemctl.calls\n')
+    calls = shlex.quote(str(tmp_path / "systemctl.calls"))
+    (fakebin / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {calls}\n')
     for tool in ("sudo", "systemctl"):
         (fakebin / tool).chmod(0o755)
     etc = tmp_path / "etc"

@@ -3395,30 +3395,69 @@ _SESSIONS_HASH = hashlib.sha256(f"{_SESSIONS_SOURCE}:{_SESSIONS_SLICE}".encode()
 _last_sessions_refresh: float = 0.0
 
 
-def _sessions_budget(proc_self_cgroup: str = "/proc/self/cgroup",
-                     cgroup_root: str = "/sys/fs/cgroup") -> tuple[int, int] | None:
-    """(current, max) tasks of the Claude Code sessions' slice, or None.
+def _sessions_slice_dir(proc_self_cgroup: str = "/proc/self/cgroup",
+                        cgroup_root: str = "/sys/fs/cgroup") -> Path | None:
+    """The Claude Code sessions' slice directory, or None.
 
     The slice is a sibling of the server's app.slice under the user manager, so
-    it is found from the server's own cgroup path. None when the path, the
-    files or a finite cap are missing (an install without the slice cap).
+    it is found from the server's own cgroup path. None when that path cannot be
+    read or is not under a user manager. The directory itself may not exist.
     """
     try:
         lines = Path(proc_self_cgroup).read_text().splitlines()
         # The unified (v2) entry: "0::<path>" (on a hybrid host it is not first).
         path = next(ln[3:] for ln in lines if ln.startswith("0::"))
-        marker = "/user@"
-        i = path.find(marker)
-        if i < 0:
-            return None
-        j = path.find("/", i + 1)
-        manager = path if j < 0 else path[:j]
-        base = Path(cgroup_root + manager) / _SESSIONS_SLICE
+    except (OSError, ValueError, StopIteration):
+        return None
+    i = path.find("/user@")
+    if i < 0:
+        return None
+    j = path.find("/", i + 1)
+    manager = path if j < 0 else path[:j]
+    return Path(cgroup_root + manager) / _SESSIONS_SLICE
+
+
+def _sessions_budget(proc_self_cgroup: str = "/proc/self/cgroup",
+                     cgroup_root: str = "/sys/fs/cgroup") -> tuple[int, int] | None:
+    """(current, max) tasks of the Claude Code sessions' slice, or None.
+
+    None when the slice, its files or a finite cap are missing (an install
+    without the slice cap).
+    """
+    base = _sessions_slice_dir(proc_self_cgroup, cgroup_root)
+    if base is None:
+        return None
+    try:
         cap = (base / "pids.max").read_text().strip()
         if cap == "max":
             return None
         return int((base / "pids.current").read_text().strip()), int(cap)
-    except (OSError, ValueError, StopIteration):
+    except (OSError, ValueError):
+        return None
+
+
+async def _sessions_holders(current: int, maximum: int) -> dict | None:
+    """The PID alert's breakdown, taken of the sessions' own slice, or None.
+
+    When the sessions fill their cap, the user slice still has room, so its
+    reading is healthy and the PID alert takes no breakdown: this is the one
+    place that can name who holds the sessions' tasks.
+    """
+    base = _sessions_slice_dir()
+    if base is None:
+        return None
+    from genesis.observability import pid_breakdown
+
+    budget = {"path": str(base), "scope": _SESSIONS_SLICE, "current": current, "max": maximum}
+    try:
+        try:
+            return await asyncio.to_thread(pid_breakdown.snapshot_for, budget)
+        except RuntimeError:
+            # No worker thread could start: the server's own share of the
+            # task budget is full, so take it inline.
+            return pid_breakdown.snapshot_for(budget)
+    except Exception:
+        logger.warning("sessions budget breakdown could not run", exc_info=True)
         return None
 
 
@@ -3435,6 +3474,9 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
     reading stays at or over that line the open note's expiry is restarted, at
     most once an hour: an 'infrastructure_alert' row otherwise expires after
     three days, and a cap that never eased would then be noted a second time.
+    A refresh that fails is tried again on the next tick. The note names the
+    top task holders from a breakdown of the sessions' own slice, taken only on
+    a tick that writes or refreshes the note.
     """
     global _last_sessions_alert, _last_sessions_refresh  # noqa: PLW0603
     if db is None:
@@ -3463,15 +3505,30 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
         except Exception:
             logger.debug("Failed to resolve sessions budget observation", exc_info=True)
         return
+    now = _pid_clock()
+    refresh_due = (
+        not _last_sessions_refresh or now - _last_sessions_refresh >= _SESSIONS_ALERT_COOLDOWN_S
+    )
+    note_due = pct >= _SESSIONS_ALERT_PCT and (
+        not _last_sessions_alert or now - _last_sessions_alert >= _SESSIONS_ALERT_COOLDOWN_S
+    )
+    if not (refresh_due or note_due):
+        return
+    holders = await _sessions_holders(current, maximum)
     content = (
         f"Claude Code sessions are at {current}/{maximum} tasks of their shared "
         f"cap ({_SESSIONS_SLICE}). A new session, or a tool inside one, may fail "
         "with 'Cannot fork' until some sessions close. The server, its "
         "services and the background sessions it launches run outside this cap."
+        + (f" {holders['text']}" if holders else "")
+        + (
+            " Full breakdown: "
+            + str(holders["file"]).encode("utf-8", "backslashreplace").decode("utf-8")
+            if holders and holders.get("file")
+            else ""
+        )
     )
-    now = _pid_clock()
-    if not _last_sessions_refresh or now - _last_sessions_refresh >= _SESSIONS_ALERT_COOLDOWN_S:
-        _last_sessions_refresh = now
+    if refresh_due:
         try:
             # The row's identity ignores the reading, so the refresh also brings
             # its text up to date: a note open for days shows today's numbers.
@@ -3482,11 +3539,12 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
                 content_hash=_SESSIONS_HASH,
                 content=content,
             )
+            # Only a refresh that succeeded spends the hour; a failed one is
+            # tried again on the next tick.
+            _last_sessions_refresh = now
         except Exception:
-            logger.debug("Failed to refresh the sessions budget observation", exc_info=True)
-    if pct < _SESSIONS_ALERT_PCT:
-        return
-    if _last_sessions_alert and now - _last_sessions_alert < _SESSIONS_ALERT_COOLDOWN_S:
+            logger.warning("Failed to refresh the sessions budget observation", exc_info=True)
+    if not note_due:
         return
     _last_sessions_alert = now
     try:
@@ -3520,9 +3578,14 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
     (see `_resolve_pid_budget_alert`). Fork-free cgroup read; best-effort — never raises
     into the tick. `budget` may be injected (tests); otherwise it reads live.
 
-    The user slice is judged with the Claude Code sessions' own cap in view
-    (owner ruling 2026-12-16): sessions filling that cap is the cap working, a
-    dashboard note from `_check_sessions_budget`, not a page to raise the slice.
+    The user slice is judged with the Claude Code sessions' own cap in view.
+    Four maintainer decisions shape this: interactive sessions yield first when
+    the budget is short (2026-12-16); sessions filling their own cap is a
+    dashboard note from `_check_sessions_budget`, not a critical page to raise
+    the slice (2026-12-16); the user slice gets 80% of the container's budget
+    (2026-12-22); and the server is only partly protected until background
+    sessions move under the sessions' cap, which the docs say plainly
+    (2026-12-22). Sessions filling that cap is the cap working.
     So the slice's reading is the lower of its own fill and the fill of the
     share outside the sessions' cap (`_outside_child_cap`). There is no separate
     path for that case: the adjusted level takes part in the same ranking,
