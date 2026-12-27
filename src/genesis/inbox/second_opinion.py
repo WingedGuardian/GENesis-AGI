@@ -120,13 +120,16 @@ class Split:
     title: str  # the first evaluation's item title
     first: str  # its action: a vocabulary word or UNLISTED
     second: str  # the second model's: a vocabulary word
+    #: The item's first ``**Source:**`` URL in the first evaluation, or "".
+    #: It names the page in the follow-up's dedup key and is shown nowhere.
+    source: str = ""
 
 
 @dataclass(frozen=True)
 class Splits:
     """What follow-up creation may take from the second opinion (D5, D20):
-    vocabulary words, the UNLISTED token and the first evaluation's own titles,
-    never model prose."""
+    vocabulary words, the UNLISTED token and the first evaluation's own titles
+    and Source URLs, never model prose."""
 
     items: tuple[Split, ...]
     #: The response file both recommendations are in.
@@ -745,8 +748,15 @@ def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
     the same parse follow-up creation uses.
     """
     recs = parse_recommendations(output_text)
+    sources = _item_sources(output_text)
     return tuple(
-        Split(o.index, o.title, o.first, o.recommendation)
+        Split(
+            o.index,
+            o.title,
+            o.first,
+            o.recommendation,
+            sources[o.index] if o.index < len(sources) else "",
+        )
         for o in opinion.opinions
         if o.matched
         and o.first
@@ -754,6 +764,17 @@ def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
         and recs[o.index].item_title == o.title
         and normalise_action(o.first) != normalise_action(o.recommendation)
     )
+
+
+def _item_sources(output_text: str) -> list[str]:
+    """Each parsed recommendation's first Source URL, by position, from its
+    own ``## `` section (the sections ``_items`` reads), or ""."""
+    sources = []
+    for n, section in enumerate(_SECTION_RE.split(output_text)):
+        if parse_recommendations(section if n == 0 else "## " + section):
+            urls = _extract_source_urls(section)
+            sources.append(urls[0] if urls else "")
+    return sources
 
 
 def _split_line(split: Split, output_text: str) -> str:

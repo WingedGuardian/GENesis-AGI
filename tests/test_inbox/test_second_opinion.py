@@ -24,6 +24,7 @@ from genesis.db.schema import create_all_tables
 from genesis.inbox import second_opinion as so
 from genesis.inbox.monitor import InboxMonitor
 from genesis.inbox.recommendation import parse_recommendations
+from genesis.inbox.scanner import normalize_url_line
 from genesis.inbox.types import InboxConfig
 from genesis.inbox.url_coverage import _extract_source_urls
 from genesis.inbox.writer import ResponseWriter
@@ -1755,7 +1756,8 @@ async def test_a_split_puts_its_line_first_and_creates_one_split_row(db, inbox_d
         "follow_up",  # X7: never tabled
     )
     assert row["domain"] == "internal"
-    key = f"inbox_second_opinion|{mon._item_primary(URL)}|ADOPT"
+    # AM-20: the page, named by its Source URL.
+    key = f"inbox_second_opinion|{normalize_url_line(URL)}|ADOPT"
     assert row["dedup_key"] == hashlib.sha256(key.encode()).hexdigest()
     # D5: nothing the second model wrote reaches the row.
     assert not any("two-level" in str(v) or "batches widgets" in str(v) for v in row.values())
@@ -1960,7 +1962,7 @@ def test_an_answer_is_compared_only_with_its_own_item():
         }
         return so.SecondOpinion(opinions=(so.Opinion(**{**base, **over}),), route="API", model="m")
 
-    assert so.splits(EVAL, opinion(), "x.md").items == (so.Split(0, URL, "IGNORE", "ADOPT"),)
+    assert so.splits(EVAL, opinion(), "x.md").items == (so.Split(0, URL, "IGNORE", "ADOPT", URL),)
     for other in (
         {"title": "another"},
         {"index": 1},
@@ -1988,7 +1990,7 @@ def test_a_split_line_that_would_retitle_an_item_is_left_out_alone():
     )
     text, found = so.composed(PREAMBLE_EVAL, opinion)
     assert text.startswith(PREAMBLE_EVAL) and so.HEADING in text and "render check" not in text
-    assert found == (so.Split(0, title, "IGNORE", "ADOPT"),)
+    assert found == (so.Split(0, title, "IGNORE", "ADOPT", URL),)
 
 
 @pytest.mark.asyncio
@@ -2030,3 +2032,62 @@ async def test_an_unlisted_action_never_carries_its_text_out(db, inbox_dir):
     (split,) = [r for r in rows if r["content"].startswith("[SPLIT]")]
     assert "198.51.100.7" not in split["content"] and "yyy" not in split["content"]
     assert f"Opus {so.UNLISTED}." in split["content"]
+
+
+@pytest.mark.asyncio
+async def test_two_pages_sharing_a_title_get_a_split_row_each(db, inbox_dir):
+    """AM-20: the [SPLIT] key names the page by its Source URL, so two pages
+    with one descriptive title are two rows, and the same page again is none."""
+    title = "A widget scheduler"
+
+    def page(source: str) -> str:
+        return EVAL.replace(f"## {URL}\n", f"## {title}\n").replace(
+            f"**Source:** {URL}", f"**Source:** {source}"
+        )
+
+    answer = so.SecondOpinion(
+        opinions=(
+            so.Opinion(title, "ADOPT", "", "", (), (), matched=True, index=0, first="IGNORE"),
+        ),
+        route="API",
+        model="m",
+    )
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    one, two = page("https://a.example/one?utm_source=x"), page("https://b.example/two")
+    assert await _create(mon, one, so.splits(one, answer, "One.genesis.md")) == 1
+    assert await _create(mon, two, so.splits(two, answer, "Two.genesis.md")) == 1
+    # the same page again, its tracking parameter gone or a full stop after it:
+    # the key derives the page as a URL in a title is derived, so no second row
+    for same in ("https://a.example/one", "https://a.example/one."):
+        again = page(same)
+        assert await _create(mon, again, so.splits(again, answer, "Three.genesis.md")) == 0
+    assert [r["content"].split(":")[0] for r in await _rows(db)] == [f"[SPLIT] {title}"] * 2
+
+
+def test_a_later_item_keys_on_its_own_source():
+    """Sources are matched to items by position, past a section with no
+    recommendation (whose Source belongs to no item)."""
+    head, body = EVAL.split(f"## {URL}\n", 1)
+
+    def item(title: str, source: str) -> str:
+        return f"## {title}\n" + body.replace(f"**Source:** {URL}", f"**Source:** {source}")
+
+    text = (
+        head
+        + item("First page", "https://a.example/one")
+        + "\n## Notes\n\nNo recommendation here.\n**Source:** https://c.example/aside\n\n"
+        + item("Second page", "https://b.example/two")
+    )
+    assert [r.item_title for r in parse_recommendations(text)] == ["First page", "Second page"]
+    answer = so.SecondOpinion(
+        opinions=(
+            so.Opinion(
+                "Second page", "ADOPT", "", "", (), (), matched=True, index=1, first="IGNORE"
+            ),
+        ),
+        route="API",
+        model="m",
+    )
+    assert so.splits(text, answer, "x.md").items == (
+        so.Split(1, "Second page", "IGNORE", "ADOPT", "https://b.example/two"),
+    )

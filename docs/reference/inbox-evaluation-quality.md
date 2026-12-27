@@ -144,9 +144,10 @@ evaluation creates for that item ends its reason with "Gemini recommends
 (IGNORE or potential_skip, or WATCH and bookmark, whose rows are tabled) while
 the second model recommends adopt, adapt or explore, one low-priority,
 unpinned follow-up is created: "[SPLIT] <title>: Gemini recommends <Y>, Opus
-<X>. Both are in <response file>." It is created once per item and
-recommendation, and only when the response file was written and shows the
-second opinion.
+<X>. Both are in <response file>." It is created once per page and
+recommendation (the page is named by the item's Source URL, or by its title
+when it has none, so two pages with one title get a row each), and only when
+the response file was written and shows the second opinion.
 
 The section's model-written strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the

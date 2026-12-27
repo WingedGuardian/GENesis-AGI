@@ -2707,8 +2707,10 @@ class InboxMonitor:
         if visible or second not in self._ACTING:
             return False
         title = rec.item_title or "Untitled"
-        # D19: the word as the vocabulary spells it (ADOPT, explore, ...).
-        basis = f"inbox_second_opinion|{self._item_primary(title)}|{split.second}"
+        # The page, by its Source URL: two pages can share a descriptive title
+        # (AM-20). D19: the word as the vocabulary spells it (ADOPT, explore, ...).
+        page = self._item_primary(split.source or title)
+        basis = f"inbox_second_opinion|{page}|{split.second}"
         dedup_key = hashlib.sha256(basis.encode()).hexdigest()
         if await follow_ups.exists_by_dedup_key(self._db, dedup_key):
             return False
