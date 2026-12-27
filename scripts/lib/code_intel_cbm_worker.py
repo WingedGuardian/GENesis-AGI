@@ -33,7 +33,17 @@ RELEASES = MappingProxyType({
         version="0.12.1", worker="v0.12.1-stock-worker",
         index_policy=MappingProxyType({"index_max_files": "21200", "index_max_source_mb": "300"}))),
 })
-INDEX_POLICY_MAX = MappingProxyType({"index_max_files": 10_000_000, "index_max_source_mb": 1_048_576})
+DISCOVERY_LIMITS = MappingProxyType({
+    "index_max_files": (1, 10_000_000),
+    "index_max_source_mb": (1, 1_048_576),
+})
+# The v0.13 worker requires exactly four strings, even when a limit is off.
+# This defines its wire format only. Admission still requires a reviewed digest.
+WORKER_LIMITS_0_13_0 = MappingProxyType({
+    **DISCOVERY_LIMITS,
+    "index_max_rss_mb": (64, 1_048_576),
+    "index_max_duration_seconds": (1, 86_400),
+})
 MAX_RESPONSE = 1024 * 1024
 JOB_CAP = 8 * 1024**3
 
@@ -51,14 +61,16 @@ def worker_request(config: dict, args: argparse.Namespace) -> str:
         raise ValueError("qualified record lacks a worker index policy declaration")
     policy = release["index_policy"]
     request = {"repo_path": config["main"], "mode": args.mode, "persistence": args.persistence == "true"}
-    if policy is not None:
-        if not isinstance(policy, MappingProxyType) or policy.keys() != INDEX_POLICY_MAX.keys():
-            raise ValueError("worker index policy requires both exact resource keys")
-        for key, maximum in INDEX_POLICY_MAX.items():
+    four_keys = release["version"] == "0.13.0"
+    if four_keys or policy is not None:
+        limits = WORKER_LIMITS_0_13_0 if four_keys else DISCOVERY_LIMITS
+        if not isinstance(policy, MappingProxyType) or policy.keys() != limits.keys():
+            raise ValueError("worker index policy requires the exact resource keys for this release")
+        for key, (minimum, maximum) in limits.items():
             value = policy[key]
             if type(value) is not str or (value != "off" and not (
                 len(value) <= len(str(maximum)) and value.isascii() and value.isdecimal()
-                and 1 <= int(value) <= maximum
+                and minimum <= int(value) <= maximum
             )):
                 raise ValueError(f"worker index policy has an invalid {key}")
         request["_cbm_index_policy"] = dict(policy)
