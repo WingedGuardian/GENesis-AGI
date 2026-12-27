@@ -57,6 +57,7 @@ def world(tmp_path):
         '                if flock -n -s "$GENESIS_HOME/db_quarantine.lock" true 2>/dev/null; then echo free; else echo held; fi'
         f' > "{lock_at_end}"\n'
         '            fi\n'
+        '            [ "$st" = UNREADABLE ] && exit 1\n'
         '            echo "$st"; exit 0 ;;\n'
         '    esac\n'
         "fi\n"
@@ -221,6 +222,19 @@ def test_a_stop_canceled_by_a_restart_keeps_the_lock_until_the_old_server_is_gon
     assert world["lock_at_end"].read_text().strip() == "held"
     # The old invocation ended, so the server counts as stopped.
     assert "genesis-server and genesis-bridge were stopped" in _alerts(world)[0]["body"]
+
+
+def test_an_unreadable_server_state_keeps_the_lock(world):
+    """A failed `systemctl show` is unknown, never "the old server is gone":
+    the lock stays held until a positive reading."""
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    _unmarkable(world)
+    world["fail"].write_text("--user stop genesis-server.service\n")
+    world["states"].write_text("UNREADABLE\nUNREADABLE\ninactive\n")
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert world["lock_at_end"].read_text().strip() == "held"
 
 
 def test_containment_survives_an_uncreatable_lock_under_errexit(world):

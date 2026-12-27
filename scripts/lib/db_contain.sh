@@ -53,17 +53,21 @@ raise SystemExit(1 if record.exists() else 0)
 }
 
 # 0 once the genesis-server invocation <id> has ended (inactive or failed, or a
-# new invocation started), polling up to GENESIS_DB_STOP_WAIT_S seconds
+# new invocation started, read positively), polling up to GENESIS_DB_STOP_WAIT_S seconds
 # (default 120). 1 when it is still running at the end.
 _genesis_db_old_server_gone() {
     local old="$1" i state now
     for ((i = 0; i < ${GENESIS_DB_STOP_WAIT_S:-120}; i++)); do
-        state="$(systemctl --user show -p ActiveState --value genesis-server.service 2>/dev/null)" || return 0
-        now="$(systemctl --user show -p InvocationID --value genesis-server.service 2>/dev/null)" || return 0
+        # Only a positive reading ends the wait: an unreadable or empty answer
+        # is unknown, never "gone".
+        state="$(systemctl --user show -p ActiveState --value genesis-server.service 2>/dev/null)" || state=""
+        now="$(systemctl --user show -p InvocationID --value genesis-server.service 2>/dev/null)" || now=""
         case "$state" in
             inactive | failed) return 0 ;;
         esac
-        [ "$now" = "$old" ] || return 0
+        if [ -n "$state" ] && [ -n "$now" ] && [ "$now" != "$old" ]; then
+            return 0
+        fi
         sleep 1
     done
     return 1
