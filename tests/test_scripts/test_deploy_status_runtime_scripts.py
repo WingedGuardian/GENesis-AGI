@@ -720,6 +720,7 @@ _FRESH = (
     "scripts/lib/codebase_managed_unit.py",
     "scripts/lib/code_intel_cbm_worker.py",
     "scripts/lib/cbm_disable_file.sh",
+    "scripts/db_integrity_check.sh",
     ".claude/hooks/genesis-hook",
 )
 

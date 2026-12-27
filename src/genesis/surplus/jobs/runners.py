@@ -385,6 +385,10 @@ async def run_db_integrity_check(sched: SchedulerContext) -> None:
         status = await check_db_integrity(sched._db)
         if status == "ok":
             logger.info("Weekly DB integrity check passed")
+            from genesis.db.connection import DEFAULT_DB_PATH
+            from genesis.db.integrity import mark_last_ok
+
+            mark_last_ok(DEFAULT_DB_PATH, source="weekly")
         else:
             logger.error("DB integrity check FAILED: %s", status[:500])
             await sched._alarm_db_integrity(status)

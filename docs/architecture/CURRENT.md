@@ -3410,6 +3410,31 @@ verified: 204c69c1f 2026-11-22
   rollback reason) says how often progress extended the wait and names the last
   phase. On `live` update.sh reads the reader from the reviewed base, never a
   candidate.
+  A boot after a clean stop does not run that check before serving. `genesis
+  serve`, once its event loop has returned and the runtime closed the database
+  without error, writes `~/.genesis/db_clean_stop.json` inside the server's
+  process lock (`db/clean_stop.py`), only from the genesis-server unit's cgroup
+  (never the bridge, a terminal host or update.sh's bare `genesis serve`) and
+  never while the database is quarantined. Any runtime boot consumes it; the
+  blocking check is skipped only when the record names the same database file
+  (path, device, inode), the same kernel boot id and container init start, the
+  genesis-server unit, is under 2 h old, and the boot itself runs in the
+  genesis-server unit (the bridge or a terminal host that took it checks before
+  serving). Anything else, a kill, a crash, a reboot or a missing record, checks
+  before serving as before, and a quarantine refuses either way. After such a skipped check, `genesis serve` starts the transient
+  unit `genesis-db-integrity-check` once bootstrap is done
+  (`db/background_check.py`, never a second one while one runs), which runs
+  `scripts/db_integrity_check.sh`: the integrity CLI with
+  `--quarantine-on-failure`, then on a quarantine the contain step it shares with
+  `backup.sh` (`scripts/lib/db_contain.sh`: stop genesis-server and
+  genesis-bridge) and one critical alert; an indeterminate result stops nothing
+  and warns (its verdict is the CLI's stdout; stderr is only logged). Their
+  shared database connection refuses every statement once the quarantine marker
+  exists (`db/connection.py`), so the stop writes nothing to it. The watchdog
+  alerts once per run of that unit past 2 h, read from systemd, so also while
+  the server is down, naming the last passing check. Every passing whole-database check (the boot, that unit, backup.sh,
+  restore.sh, the weekly job) records itself in
+  `~/.genesis/db_integrity_last_ok.json`.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
   logs, besides the pressure line, the top in-container processes by current
   I/O rate with their systemd units and, for a process under a Claude Code

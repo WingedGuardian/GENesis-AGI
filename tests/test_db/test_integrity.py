@@ -615,3 +615,40 @@ def test_the_cli_path_writes_no_startup_progress(tmp_path, monkeypatch, capsys):
     _busy_db(db)
     assert integrity._main(["check", str(db)]) == 0
     assert not startup_progress.path().exists()
+
+
+# ── The last passing check (read by the deferred-check docs and operators) ────
+
+
+def test_a_passing_check_records_when_and_who(tmp_path):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    integrity.require_healthy_database(db, source="backup")
+    rec = json.loads(integrity.last_ok_path().read_text())
+    assert rec["source"] == "backup"
+    assert rec["db_path"] == str(db.resolve())
+    assert rec["at"].endswith("+00:00")
+
+
+def test_a_missing_database_records_no_pass(tmp_path):
+    integrity.require_healthy_database(tmp_path / "absent.db", source="cli")
+    assert not integrity.last_ok_path().exists()
+
+
+def test_a_failed_check_records_no_pass(tmp_path):
+    db = tmp_path / "bad.db"
+    db.write_bytes(b"not a database" * 200)
+    with pytest.raises(integrity.DatabaseIntegrityError):
+        integrity.require_healthy_database(db, source="cli")
+    assert not integrity.last_ok_path().exists()
+
+
+def test_a_failed_pass_record_never_fails_the_check(tmp_path, monkeypatch):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+
+    def boom(*a, **k):
+        raise OSError("read-only home")
+
+    monkeypatch.setattr("genesis.util.atomic.atomic_write_text", boom)
+    assert integrity.require_healthy_database(db, source="cli").healthy

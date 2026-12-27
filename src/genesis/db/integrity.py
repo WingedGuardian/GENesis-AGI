@@ -29,6 +29,9 @@ from genesis.util.resolve import resolve_refusing_loops
 logger = logging.getLogger(__name__)
 
 QUARANTINE_FILENAME = "db_quarantine.json"
+# When a whole-database check last passed, by any caller (the boot, the
+# deferred background check, backup.sh, restore.sh, the weekly job).
+LAST_OK_FILENAME = "db_integrity_last_ok.json"
 _MAX_DETAIL = 2_000
 # Startup progress (#5988): SQLite calls the handler every N virtual-machine
 # instructions; the report reaches the caller at most once per interval.
@@ -64,6 +67,28 @@ def ro_uri(db_path: str | Path) -> str:
 
 def quarantine_path() -> Path:
     return genesis_home() / QUARANTINE_FILENAME
+
+
+def last_ok_path() -> Path:
+    return genesis_home() / LAST_OK_FILENAME
+
+
+def mark_last_ok(db_path: str | Path, *, source: str) -> None:
+    """Record that a whole-database check of *db_path* just passed. Best-effort:
+    a failed write is logged and never fails the check that passed."""
+    try:
+        from genesis.util.atomic import atomic_write_text
+
+        atomic_write_text(
+            last_ok_path(),
+            json.dumps({
+                "at": datetime.now(UTC).isoformat(),
+                "source": source,
+                "db_path": str(Path(db_path).resolve()),
+            }),
+        )
+    except Exception:
+        logger.warning("Could not record the passing integrity check", exc_info=True)
 
 
 @contextlib.contextmanager
@@ -339,6 +364,7 @@ def require_healthy_database(
     if result.healthy:
         if not result.missing:
             _clear_quarantine_for(db_path)
+            mark_last_ok(db_path, source=source)
         return result
     if quarantine_on_failure and result.checked_fingerprint is not None:
         _write_quarantine(

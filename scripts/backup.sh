@@ -67,6 +67,8 @@ source "$_SCRIPT_DIR/lib/transcript_pool.sh"
 source "$_SCRIPT_DIR/lib/transcript_pool_seed.sh"
 # shellcheck source=scripts/lib/backup_verified_pool.sh
 source "$_SCRIPT_DIR/lib/backup_verified_pool.sh"
+# shellcheck source=scripts/lib/db_contain.sh
+source "$_SCRIPT_DIR/lib/db_contain.sh"
 # Durable alert queue (F.3): if a Telegram alert can't send, persist it so the
 # container drainer delivers it on recovery instead of losing it to a log line.
 # Guarded no-op fallback if the lib is ever not co-located.
@@ -748,16 +750,10 @@ if [ "$_DB_CHECK_RC" -ne 0 ] || [ "$_DB_CHECK_OUTPUT" != "OK" ]; then
     # A stable failure creates the durable marker. Contain every long-lived
     # writer only when that marker exists; an identity-race result is
     # indeterminate evidence and must not claim that a replacement was corrupt.
-    if PYTHONPATH="$GENESIS_DIR/src" "$GENESIS_DIR/.venv/bin/python" -c '
-import sys
-from genesis.db.integrity import database_is_quarantined
-raise SystemExit(0 if database_is_quarantined(sys.argv[1]) else 1)
-' "$DB_FILE"; then
+    # (scripts/lib/db_contain.sh, shared with scripts/db_integrity_check.sh.)
+    if genesis_db_quarantined "$GENESIS_DIR/.venv/bin/python" "$GENESIS_DIR/src" "$DB_FILE"; then
         _DB_INTEGRITY_STATUS="corrupt"
-        for _svc in genesis-server.service genesis-bridge.service; do
-            systemctl --user stop "$_svc" 2>/dev/null \
-                || log "WARNING: could not stop $_svc after DB quarantine"
-        done
+        genesis_db_stop_writers
     fi
     die "SQLite source integrity check failed — last-known-good SQL artifact and NAS snapshots preserved ($_DB_CHECK_SAFE)"
 fi

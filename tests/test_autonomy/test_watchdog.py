@@ -2286,3 +2286,95 @@ class TestStartupProgressZombieBranch:
         checker = _make_checker(tmp_path, _zombie_file(tmp_path))
         with patch.object(WatchdogChecker, "_startup_progress", _REAL_STARTUP_PROGRESS):
             assert checker.check() is WatchdogAction.RESTART
+
+
+class TestDeferredDbCheck:
+    """The database check a boot after a clean stop deferred runs as its own unit
+    (genesis.db.background_check): one advisory alert per run past 2 h."""
+
+    @staticmethod
+    def _units(active_for_s: float | None, invocation: str = "inv-db-1"):
+        def unit_state(service):
+            if service != "genesis-db-integrity-check.service":
+                return None
+            if active_for_s is None:
+                return {"ActiveState": "inactive", "InvocationID": ""}
+            since_us = int((time.monotonic() - active_for_s) * 1e6)
+            return {
+                "ActiveState": "active",
+                "StateChangeTimestampMonotonic": str(since_us),
+                "InvocationID": invocation,
+            }
+        return unit_state
+
+    def _tick(self, tmp_path, fresh_status, units):
+        checker = _make_checker(tmp_path, fresh_status)
+        with patch("genesis.autonomy.watchdog._unit_state", units):
+            checker._check_deferred_db_check()
+        return checker
+
+    def test_a_check_past_two_hours_alerts_once_per_run(self, tmp_path, fresh_status):
+        with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
+            for _ in range(3):
+                self._tick(tmp_path, fresh_status, self._units(7300.0))
+            assert alert.call_count == 1
+            assert "2 h" in alert.call_args.kwargs["title"]
+            assert alert.call_args.kwargs["dedupe_key"] == "watchdog:slow-db-check"
+            # A later run of the unit is a new invocation: it may alert again.
+            self._tick(tmp_path, fresh_status, self._units(7300.0, invocation="inv-db-2"))
+            assert alert.call_count == 2
+
+    @pytest.mark.parametrize("active_for", [None, 600.0, 7100.0])
+    def test_no_alert_otherwise(self, tmp_path, fresh_status, active_for):
+        with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
+            self._tick(tmp_path, fresh_status, self._units(active_for))
+        alert.assert_not_called()
+
+    def test_a_lost_alert_is_retried_next_tick(self, tmp_path, fresh_status):
+        with (
+            patch("genesis.guardian.alert.queue.enqueue_alert", return_value=False) as alert,
+            patch("genesis.guardian.alert.queue.list_queued", return_value=[]),
+            patch("genesis.env.alert_queue_root", return_value=tmp_path / "queue"),
+        ):
+            checker = self._tick(tmp_path, fresh_status, self._units(7300.0))
+            assert "db_check_alerted" not in checker._load_state()
+            self._tick(tmp_path, fresh_status, self._units(7300.0))
+        assert alert.call_count == 2
+
+    def test_healthy_ticks_alert_once_per_run(self, tmp_path, fresh_status):
+        """The check runs while the server is healthy: the full reset on a
+        healthy tick must not erase the once-per-run key."""
+        checker = _make_checker(tmp_path, fresh_status)
+        with (
+            patch("genesis.autonomy.watchdog._unit_state", self._units(7300.0)),
+            patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert,
+        ):
+            for _ in range(3):
+                assert checker.check() is WatchdogAction.SKIP  # healthy
+        assert alert.call_count == 1
+
+    def test_the_alert_names_the_last_passing_check(self, tmp_path, fresh_status, monkeypatch):
+        record = tmp_path / "last_ok.json"
+        monkeypatch.setattr("genesis.db.integrity.last_ok_path", lambda: record)
+        with patch("genesis.guardian.alert.queue.enqueue_alert", return_value=True) as alert:
+            self._tick(tmp_path, fresh_status, self._units(7300.0))
+            assert "No passing check is on record." in alert.call_args.kwargs["body"]
+            record.write_text('{"at": "2026-12-26T10:00:00+00:00", "source": "backup"}')
+            self._tick(tmp_path, fresh_status, self._units(7300.0, invocation="inv-db-9"))
+            assert "2026-12-26T10:00:00+00:00 (backup)" in alert.call_args.kwargs["body"]
+
+    def test_unreadable_systemd_never_raises(self, tmp_path, fresh_status):
+        def broken(service):
+            raise RuntimeError("bus gone")
+
+        self._tick(tmp_path, fresh_status, broken)
+
+    def test_it_runs_even_while_the_server_is_down(self, tmp_path, fresh_status):
+        checker = _make_checker(tmp_path, fresh_status)
+        with (
+            patch.object(WatchdogChecker, "_is_bridge_active", return_value=False),
+            patch.object(WatchdogChecker, "_check_deferred_db_check") as probe,
+            patch.object(WatchdogChecker, "_restart_if_allowed", return_value=WatchdogAction.SKIP),
+        ):
+            checker.check()
+        probe.assert_called_once()

@@ -60,6 +60,9 @@ _FUTURE_TS_SLACK_S = 300.0
 # A startup integrity check still advancing after this long is reported once
 # (advisory; the watchdog keeps leaving it alone). #5988.
 _STARTUP_PROGRESS_ALERT_S = 2 * 3600
+# The database check a boot after a clean stop deferred runs as this transient
+# unit (genesis.db.background_check); one alert when it runs past the same 2 h.
+_DB_CHECK_UNIT = "genesis-db-integrity-check.service"
 
 
 def _rate(bytes_per_s: float) -> str:
@@ -206,6 +209,9 @@ class WatchdogChecker:
 
         # 0.3. I/O pressure check — detect thrashing before it freezes the container
         self._check_io_pressure()
+
+        # 0.4. A deferred database check still running after 2 h (advisory)
+        self._check_deferred_db_check()
 
         # 0.5. Quick check: is the bridge process even running?
         bridge_active = self._is_bridge_active()
@@ -423,6 +429,53 @@ class WatchdogChecker:
         if not main_pid.isdigit() or int(main_pid) == 0:
             return None
         return startup_progress.read_live(unit.get("InvocationID", ""), pid=int(main_pid))
+
+    def _check_deferred_db_check(self) -> None:
+        """ONE advisory alert per run of the deferred database check past 2 h.
+
+        That check runs out of the server's process, so it is read from systemd
+        and alerted here even while the server is down. Never raises.
+        """
+        try:
+            unit = _unit_state(_DB_CHECK_UNIT)
+            if unit is None or unit.get("ActiveState") != "active":
+                return
+            since = int(unit.get("StateChangeTimestampMonotonic") or 0)
+            invocation = unit.get("InvocationID", "")
+            if since <= 0 or not invocation:
+                return
+            age = time.monotonic() - since / 1e6
+            if age <= _STARTUP_PROGRESS_ALERT_S:
+                return
+            state = self._load_state()
+            if state.get("db_check_alerted") == invocation:
+                return
+            from genesis.env import alert_queue_root
+            from genesis.guardian.alert import queue as alert_queue
+
+            root = alert_queue_root()
+            key = "watchdog:slow-db-check"
+            queued = alert_queue.enqueue_alert(
+                root,
+                severity="warning",
+                source="watchdog",
+                title="Background database check still running after 2 h",
+                body=(
+                    f"The database check genesis-server deferred after a clean restart "
+                    f"({_DB_CHECK_UNIT}) has run for {age / 60:.0f} min. The server keeps "
+                    f"serving meanwhile. {_last_integrity_pass()} Check the disk it reads "
+                    f"from: journalctl --user -u {_DB_CHECK_UNIT} -n 20"
+                ),
+                dedupe_key=key,
+            )
+            if not queued and not any(
+                e.get("dedupe_key") == key for _p, e in alert_queue.list_queued(root)
+            ):
+                return
+            state["db_check_alerted"] = invocation
+            self._save_state(state)
+        except Exception:
+            logger.debug("Deferred database check probe failed", exc_info=True)
 
     def _alert_slow_startup(self, progress: dict, age: float) -> None:
         """ONE advisory alert per invocation for a startup check past 2 h. Same
@@ -1418,6 +1471,9 @@ class WatchdogChecker:
                     "last_restart_at": None,
                     "last_check_at": datetime.now(UTC).isoformat(),
                     "restart_history": history,
+                    # The deferred check runs while the server is healthy: its
+                    # once-per-run alert key must survive this reset.
+                    "db_check_alerted": state.get("db_check_alerted"),
                 })
             )
         except OSError:
@@ -1609,6 +1665,18 @@ def _active_state(service: str) -> str | None:
         return result.stdout.strip() or None
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError, AttributeError, TypeError):
         return None
+
+
+def _last_integrity_pass() -> str:
+    """One sentence naming the last passing whole-database check, from the
+    record every checker writes (db/integrity.py mark_last_ok). Never raises."""
+    try:
+        from genesis.db.integrity import last_ok_path
+
+        rec = json.loads(last_ok_path().read_text())
+        return f"The last passing check was at {rec['at']} ({rec['source']})."
+    except Exception:
+        return "No passing check is on record."
 
 
 def _unit_state(service: str) -> dict[str, str] | None:

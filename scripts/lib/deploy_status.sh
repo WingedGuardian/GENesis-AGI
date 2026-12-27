@@ -68,6 +68,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/lib/codebase_managed_unit.py  # imported by codebase_managed.py on every run
     scripts/lib/code_intel_cbm_worker.py  # imported by codebase_managed.py (the pinned BUILD)
     scripts/lib/cbm_disable_file.sh       # run by infra_profile/codebase_mcp.py to resolve the opt-out path
+    scripts/db_integrity_check.sh         # run by db/background_check.py (its own unit) after a boot that deferred its check
     # Not under scripts/, but the same kind: cc/invoker.py runs the allowlist
     # guard through this launcher in the server, and reads its exit code.
     .claude/hooks/genesis-hook
