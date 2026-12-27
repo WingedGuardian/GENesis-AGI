@@ -3057,6 +3057,183 @@ async def test_run_streaming_no_bg_truncated_without_marker(monkeypatch):
     assert output.bg_truncated is False
 
 
+# --- #5948 D8: the later-turn detector (A7-A10) ---
+
+_LATER_TURN_LOGGER = "genesis.cc.later_turn"
+_TASK_LISTED = {
+    "type": "system",
+    "subtype": "background_tasks_changed",
+    "tasks": [{"task_id": "t1", "task_type": "local_bash", "description": "sleep"}],
+}
+_NO_TASKS = {"type": "system", "subtype": "background_tasks_changed", "tasks": []}
+
+
+def _indexed_result(text: str, index=None) -> dict:
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": text,
+        "session_id": "s-later",
+        "total_cost_usd": 0.0,
+        "duration_ms": 10,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "modelUsage": {"claude-sonnet-4-6": {}},
+    }
+    if index is not None:
+        result["result_index"] = index
+    return result
+
+
+@pytest.fixture
+def later_turn_bus(monkeypatch):
+    from types import SimpleNamespace
+
+    from genesis.runtime import GenesisRuntime
+
+    bus = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(
+        GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus))
+    )
+    return bus
+
+
+def _later_turn_events(bus):
+    return [c for c in bus.emit.await_args_list if c.args[2] == "cc.later_turn"]
+
+
+def _later_turn_warnings(caplog):
+    return [
+        r for r in caplog.records
+        if r.name == _LATER_TURN_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+async def _stream(monkeypatch, *events):
+    _no_host_syscalls(monkeypatch)
+    proc = _streaming_proc(_make_stream_lines(*events))
+    proc.pid = 4242
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await CCInvoker(claude_path="claude").run_streaming(
+            CCInvocation(prompt="test")
+        )
+    return output, proc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "index", "mark"),
+    [
+        ([_TASK_LISTED], 0, "background_task"),
+        ([_TASK_LISTED], None, "background_task"),
+        ([], 1, "later_result"),
+        ([_TASK_LISTED], 1, "later_result"),
+    ],
+)
+async def test_a_streamed_run_with_later_turn_signs_is_marked(
+    monkeypatch, caplog, later_turn_bus, before, index, mark
+):
+    """A7: one WARNING from the detector's logger and one cc.later_turn event,
+    each naming the mark and the session; the text is the result taken, and the
+    child is ended once."""
+    caplog.set_level(logging.WARNING, logger=_LATER_TURN_LOGGER)
+    events = [{"type": "system", "subtype": "init", "session_id": "s-later"}]
+    events += before
+    events.append(_indexed_result("the answer", index))
+
+    output, proc = await _stream(monkeypatch, *events)
+
+    assert output.later_turn == mark
+    assert output.text == "the answer"
+    proc.terminate.assert_called_once()
+    lines = _later_turn_warnings(caplog)
+    assert len(lines) == 1
+    assert mark in lines[0].getMessage() and "s-later" in lines[0].getMessage()
+    emitted = _later_turn_events(later_turn_bus)
+    assert len(emitted) == 1
+    assert emitted[0].kwargs == {"cc_session_id": "s-later", "mark": mark}
+
+
+@pytest.mark.asyncio
+async def test_a_later_result_after_the_first_is_never_read(monkeypatch, later_turn_bus):
+    """A8, the wrong fix: with results at index 0 then 1, the run returns the
+    index-0 text and the child is ended before the second result is read."""
+    output, proc = await _stream(
+        monkeypatch,
+        {"type": "system", "subtype": "init", "session_id": "s-later"},
+        _TASK_LISTED,
+        _indexed_result("interim note", 0),
+        _indexed_result("the real answer", 1),
+    )
+
+    assert output.text == "interim note"
+    assert 3 not in proc.stdout.reads, "the second result line was read"
+    assert 2 in proc.stdout.reads, "the fixture never reached the first result"
+    proc.terminate.assert_called_once()
+    assert output.later_turn == "background_task"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "index"),
+    [
+        ([], 0),
+        ([_NO_TASKS], 0),
+        ([_NO_TASKS, _NO_TASKS], None),
+        ([], "1"),
+        ([], -1),
+        ([], True),
+    ],
+)
+async def test_a_streamed_run_without_later_turn_signs_is_unmarked(
+    monkeypatch, caplog, later_turn_bus, before, index
+):
+    """A9: no listed task and no integer index above 0 means no mark, no
+    WARNING from the detector and no event."""
+    caplog.set_level(logging.DEBUG, logger=_LATER_TURN_LOGGER)
+    events = [{"type": "system", "subtype": "init", "session_id": "s-later"}]
+    events += before
+    events.append(_indexed_result("the answer", index))
+
+    output, _ = await _stream(monkeypatch, *events)
+
+    assert output.later_turn == ""
+    assert output.text == "the answer"
+    assert _later_turn_warnings(caplog) == []
+    assert _later_turn_events(later_turn_bus) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("index", "mark"),
+    [(1, "later_result"), (2, "later_result"), (0, ""), (None, ""), ("1", ""), (-1, ""), (True, "")],
+)
+async def test_a_non_streamed_run_is_marked_by_its_result_index(
+    monkeypatch, caplog, later_turn_bus, index, mark
+):
+    """A10: the non-streaming path prints one result line (the last); it is
+    marked later_result exactly when that line's index is an integer above 0."""
+    caplog.set_level(logging.WARNING, logger=_LATER_TURN_LOGGER)
+    proc = AsyncMock()
+    proc.communicate = AsyncMock(
+        return_value=(json.dumps(_indexed_result("final text", index)).encode(), b"")
+    )
+    proc.returncode = 0
+    proc.pid = 4243
+    monkeypatch.setattr("genesis.cc.invoker.set_oom_score_adj", lambda *a, **k: None)
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        output = await CCInvoker(claude_path="claude").run(CCInvocation(prompt="test"))
+
+    assert output.later_turn == mark
+    assert output.text == "final text"
+    assert len(_later_turn_warnings(caplog)) == (1 if mark else 0)
+    emitted = _later_turn_events(later_turn_bus)
+    assert [c.kwargs for c in emitted] == (
+        [{"cc_session_id": "s-later", "mark": mark}] if mark else []
+    )
+
+
 # --- D1 review fixes: no-result truncation + short-timeout clamp ---
 
 

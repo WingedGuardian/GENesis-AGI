@@ -414,7 +414,7 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
             "every launch — takes effect at the next one, no restart. "
             "GENESIS_HEADLESS_BACKGROUND (prevent|allow) in the environment of "
             "the process that starts a launch outranks this setting. The host Guardian follows only its "
-            "own environment and overlay."
+            "own environment and overlay. An unattended session may set only prevent."
         ),
         config_filename="headless_background.yaml",
         readonly=False,
@@ -2762,24 +2762,6 @@ async def _impl_settings_update(
             # concurrent write cannot change what "turns it on" means in between.
             # Best-effort: a session with a shell can still edit the YAML itself;
             # the effective-state alert (awareness tick) is the backstop.
-            if (
-                domain == "headless_background"
-                and not dry_run
-                and changes.get("mode") == "allow"
-            ):
-                from genesis.caller_context import caller_context
-
-                # allow turns background work and the future-turn tools back on
-                # for every headless launch (#5948); like the other loosening
-                # levers, only an owner-attended session may choose it.
-                if caller_context().unsupervised_dispatched:
-                    return {
-                        "domain": domain,
-                        "error": (
-                            "Setting headless_background to allow requires an owner-attended "
-                            "session (prevent is always allowed)"
-                        ),
-                    }
             if domain == "file_viewer_secrets" and not dry_run:
                 from genesis.caller_context import caller_context
 
@@ -2792,6 +2774,24 @@ async def _impl_settings_update(
                         "error": (
                             "Turning file_viewer_secrets on requires an owner-attended session "
                             "(turning it off is always allowed)"
+                        ),
+                    }
+            if domain == "headless_background" and not dry_run:
+                from genesis.caller_context import caller_context
+
+                # allow turns background work and the future-turn tools back on
+                # for every headless launch (#5948); like the other loosening
+                # levers, only an owner-attended session may choose it. An
+                # unattended session may send exactly prevent: any other update,
+                # an empty one included, rewrites the overlay and can hand the
+                # effective mode back to a base file that says allow.
+                if caller_context().unsupervised_dispatched and changes != {"mode": "prevent"}:
+                    return {
+                        "domain": domain,
+                        "error": (
+                            "From an unattended session headless_background accepts only "
+                            '{"mode": "prevent"}; any other change requires an '
+                            "owner-attended session"
                         ),
                     }
 
