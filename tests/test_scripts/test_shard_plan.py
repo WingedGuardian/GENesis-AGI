@@ -223,6 +223,8 @@ def test_the_hash_fallback_is_the_plugins_own():
 #: Anchored a day before the real clock, because shard_plan measures a job's age
 #: against the real clock: a fixed date passed the 14-day artifact retention, so
 #: the "fresh" run's missing-artifact message gained the expiry note.
+# frozen-clock-ok: 13-day margin; the newest timestamp is about 1 day old against
+# the 14-day retention threshold, which no test run's length can burn.
 T0 = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
 
 
