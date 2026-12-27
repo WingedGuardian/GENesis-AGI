@@ -31,6 +31,7 @@ from deploy_candidates_core import (  # noqa: E402
     IDENTITY,
     LIVE_BRANCH,
     LIVE_REF,
+    NO_AUTO_MAINTENANCE,
     SYNC_HOOKS_TIMEOUT,
     TRAILER_KEY,
     Plan,
@@ -853,7 +854,10 @@ def fast_forward_main(repo: Repo, base: str) -> None:
     if repo.resolve(f"refs/heads/{BASE_BRANCH}") == base:
         out(f"  main: already at {base[:12]}.")
         return
-    p = repo.git("fetch", "-q", ".", f"{base}:refs/heads/{BASE_BRANCH}", check=False)
+    # No auto-maintenance: its detached gc would outlive the engine (#3737).
+    p = repo.git(
+        *NO_AUTO_MAINTENANCE, "fetch", "-q", ".", f"{base}:refs/heads/{BASE_BRANCH}", check=False
+    )
     if p.returncode == 0:
         out(f"  main: fast-forwarded to {base[:12]}.")
     else:

@@ -183,7 +183,7 @@ def configure_project(root, env, case):
 ])
 def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
     binaries, versions = request.getfixturevalue("shared_binaries")
-    assert versions["app"] == "codex-cli 0.173.0"
+    assert versions["app"] == "codex-cli 0.177.4"
     binary = binaries["app"]
     item, sink = fixture_action(tmp_path, case)
     with fixture_provider(item) as (url, _requests):

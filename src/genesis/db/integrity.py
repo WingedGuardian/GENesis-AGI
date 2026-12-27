@@ -15,11 +15,13 @@ import logging
 import os
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote_from_bytes
 
 from genesis.env import genesis_home
 from genesis.util.resolve import resolve_refusing_loops
@@ -28,6 +30,12 @@ logger = logging.getLogger(__name__)
 
 QUARANTINE_FILENAME = "db_quarantine.json"
 _MAX_DETAIL = 2_000
+# Startup progress (#5988): SQLite calls the handler every N virtual-machine
+# instructions; the report reaches the caller at most once per interval.
+_PROGRESS_EVERY_N = 1000
+_PROGRESS_INTERVAL_S = 10.0
+
+ProgressFn = Callable[[int], None]
 
 
 class DatabaseIntegrityError(sqlite3.DatabaseError):
@@ -48,8 +56,10 @@ def ro_uri(db_path: str | Path) -> str:
     Quoting is load-bearing: an unquoted ``?`` or ``#`` in the path would be
     read as the start of the URI query or fragment, so SQLite would open a
     DIFFERENT file than the one named. Pass the result with ``uri=True``.
+    The path is quoted as its filesystem bytes, so a non-UTF-8 name (held as
+    surrogate escapes) is spelled exactly rather than raising.
     """
-    return f"file:{quote(str(Path(db_path).resolve()), safe='/')}?mode=ro"
+    return f"file:{quote_from_bytes(os.fsencode(Path(db_path).resolve()), safe='/')}?mode=ro"
 
 
 def quarantine_path() -> Path:
@@ -207,7 +217,37 @@ def _clear_quarantine_for(path: Path) -> None:
             marker_path.unlink()
 
 
-def _quick_check_stable_identity(db_path: Path) -> IntegrityResult | None:
+def _progress_handler(progress: ProgressFn, stop: threading.Event | None) -> Callable[[], int]:
+    """A SQLite progress handler that reports *progress* and can never fail the check.
+
+    It always returns 0 (non-zero would abort the statement), swallows any error
+    from *progress* (logged once), reports at most once per interval, and stops
+    reporting once *stop* is set: the caller sets it when it gives up on the
+    check, whose thread may still be running.
+    """
+    state = {"calls": 0, "last": float("-inf"), "failed": False}
+
+    def handler() -> int:
+        try:
+            state["calls"] += 1
+            if stop is not None and stop.is_set():
+                return 0
+            now = time.monotonic()
+            if now - state["last"] >= _PROGRESS_INTERVAL_S:
+                state["last"] = now
+                progress(state["calls"])
+        except Exception:
+            if not state["failed"]:
+                state["failed"] = True
+                logger.warning("Startup progress report failed; the check continues", exc_info=True)
+        return 0
+
+    return handler
+
+
+def _quick_check_stable_identity(
+    db_path: Path, handler: Callable[[], int] | None = None,
+) -> IntegrityResult | None:
     """Check one inode identity, or return ``None`` when it changed mid-check."""
     try:
         before = _fingerprint(db_path)
@@ -217,6 +257,8 @@ def _quick_check_stable_identity(db_path: Path) -> IntegrityResult | None:
     error_proves_corruption = False
     try:
         with sqlite3.connect(uri, uri=True) as conn:
+            if handler is not None:
+                conn.set_progress_handler(handler, _PROGRESS_EVERY_N)
             rows = conn.execute("PRAGMA quick_check").fetchall()
         error = None
     except sqlite3.Error as exc:
@@ -254,13 +296,23 @@ def _quick_check_stable_identity(db_path: Path) -> IntegrityResult | None:
     return IntegrityResult(False, detail, checked_fingerprint=after)
 
 
-def quick_check(path: str | Path) -> IntegrityResult:
-    """Run a WAL-aware, read-only ``PRAGMA quick_check`` on a stable inode."""
+def quick_check(
+    path: str | Path,
+    *,
+    progress: ProgressFn | None = None,
+    stop: threading.Event | None = None,
+) -> IntegrityResult:
+    """Run a WAL-aware, read-only ``PRAGMA quick_check`` on a stable inode.
+
+    *progress*, when given, receives a running step count while SQLite works
+    (opt-in: only the server's startup check passes it).
+    """
     db_path = Path(path)
     if not db_path.exists():
         return IntegrityResult(True, "database does not exist yet", missing=True)
+    handler = _progress_handler(progress, stop) if progress is not None else None
     for _attempt in range(3):
-        result = _quick_check_stable_identity(db_path)
+        result = _quick_check_stable_identity(db_path, handler)
         if result is not None:
             return result
     return IntegrityResult(
@@ -274,11 +326,16 @@ def require_healthy_database(
     *,
     source: str,
     quarantine_on_failure: bool = True,
+    progress: ProgressFn | None = None,
+    stop: threading.Event | None = None,
 ) -> IntegrityResult:
     """Verify *path*, quarantining a stable non-healthy result."""
     db_path = Path(path)
     assert_not_quarantined(db_path)
-    result = quick_check(db_path)
+    if progress is None:
+        result = quick_check(db_path)
+    else:
+        result = quick_check(db_path, progress=progress, stop=stop)
     if result.healthy:
         if not result.missing:
             _clear_quarantine_for(db_path)

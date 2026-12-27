@@ -219,6 +219,12 @@ class RoutingResult:
     failed_providers: tuple[str, ...] = ()
     error: str | None = None
     dead_lettered: bool = False
+    # True when the chain walk stopped at the aggregate wall-clock deadline
+    # (RetryPolicy.max_total_s) instead of exhausting every provider. The span
+    # classifier reads this because a deadline break can abandon the walk with
+    # attempts == 0 and no provider in `failed_providers` (max_total_s == 0) —
+    # indistinguishable from intentional non-execution by the result alone.
+    deadline_exceeded: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0

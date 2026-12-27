@@ -43,6 +43,15 @@
                 "hooks": [
                     {
                         "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook learned_rules_context.py",
+                        "timeout": 30
+                    }
+                ]
+            },
+            {
+                "hooks": [
+                    {
+                        "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook genesis_session_context.py --part identity-user",
                         "timeout": 30
                     }
@@ -112,6 +121,16 @@
                         "type": "command",
                         "command": "bash ${CLAUDE_PROJECT_DIR}/.claude/hooks/cbm-session-reminder.sh",
                         "timeout": 30
+                    }
+                ]
+            },
+            {
+                "matcher": "startup|resume",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/genesis_tmp_snapshot.py",
+                        "timeout": 10
                     }
                 ]
             }
@@ -373,6 +392,11 @@
                     {
                         "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/rm_trash_advisory.py",
+                        "timeout": 10
+                    },
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/worktree_archive_advisory.py",
                         "timeout": 10
                     }
                 ]

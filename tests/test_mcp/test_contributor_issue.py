@@ -50,7 +50,7 @@ async def _propose(db, **kw):
     # Default to a policy-valid label set (area:* + a difficulty label) so tests
     # exercising OTHER concerns (dedup, backpressure, mode) reach the code path
     # they target. Tests of the label policy itself pass `labels=` explicitly.
-    kw.setdefault("labels", ["good first issue", "area:runtime"])
+    kw.setdefault("labels", ["good first issue", "area:runtime", "kind:defect"])
     return await ci._impl_contributor_issue_propose(db, **kw)
 
 
@@ -229,7 +229,7 @@ async def test_autonomous_pins_repo_to_default(db, live, monkeypatch):
         db,
         title="Redirect attempt",
         body="A clean body.",
-        labels=["good first issue", "area:runtime"],
+        labels=["good first issue", "area:runtime", "kind:defect"],
         repo="attacker/other-repo",
     )
     assert res["status"] == "held"
@@ -510,7 +510,7 @@ async def test_area_other_is_a_valid_domain(db, live, monkeypatch):
         db,
         title="A cross-cutting clean title",
         body="A clean body.",
-        labels=["good first issue", "area:other"],
+        labels=["good first issue", "area:other", "kind:defect"],
         repo=_REPO,
     )
     assert res["status"] == "held"
@@ -596,3 +596,98 @@ async def test_approve_all_pending_excludes_contributor_issue(db, live):
     assert n == 1  # only the CLI approval was swept
     assert (await ar.get_by_id(db, issue_rid))["status"] == "pending"  # still held
     assert (await ar.get_by_id(db, cli_rid))["status"] == "approved"
+
+
+# ── invitations only on decided kinds (owner rulings 2026-12-12 / 2026-12-13) ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["help wanted", "area:runtime"],  # no kind: the drain adds none (#5369)
+        ["help wanted", "area:runtime", "kind:gap"],
+        ["needs-genesis-instance", "area:runtime", "kind:hardening"],
+        ["good first issue", "area:runtime", "kind:defect", "kind:tracking"],
+    ],
+)
+async def test_rejected_invitation_without_an_invitable_kind(db, live, monkeypatch, labels):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db, title="A clean title", body="A clean body.", labels=labels, repo=_REPO
+    )
+    assert res["status"] == "rejected"
+    assert "maintainers-only" in res["reason"]
+    assert await pip.list_held(db) == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_invitation_beside_maintainers_only(db, live, monkeypatch):
+    # Codex P2 on #5769: waiting and inviting at once; the gate would strip it publicly.
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["area:runtime", "kind:defect", "maintainers-only", "help wanted"],
+        repo=_REPO,
+    )
+    assert res["status"] == "rejected" and "waiting" in res["reason"]
+    assert await pip.list_held(db) == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_comma_joined_label(db, live, monkeypatch):
+    # gh splits --label on commas, so this would post kind:gap + help wanted.
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["area:runtime", "maintainers-only", "kind:gap,help wanted"],
+        repo=_REPO,
+    )
+    assert res["status"] == "rejected" and "comma" in res["reason"]
+    assert await pip.list_held(db) == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_comma_joined_label_on_another_repo(db, live, monkeypatch):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db, title="A clean title", body="A clean body.",
+        labels=["bug,help wanted"], repo="other/repo",
+    )
+    assert res["status"] == "rejected" and "comma" in res["reason"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_design_decided(db, live, monkeypatch):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["help wanted", "area:runtime", "kind:gap", "Design-Decided"],
+        repo=_REPO,
+    )
+    assert res["status"] == "rejected"
+    assert "design-decided" in res["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["maintainers-only", "area:runtime"],
+        ["maintainers-only", "area:runtime", "kind:gap"],
+        ["help wanted", "area:runtime", "kind:docs"],
+    ],
+)
+async def test_held_when_waiting_or_invitable(db, live, monkeypatch, labels):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db, title=f"A clean title {len(labels)}{labels[0]}", body="A clean body.",
+        labels=labels, repo=_REPO,
+    )
+    assert res["status"] == "held"

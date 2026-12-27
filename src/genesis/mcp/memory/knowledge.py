@@ -15,6 +15,7 @@ from genesis.caller_context import caller_context
 from genesis.mcp.shared_paths import RESUME_FILE, ingestion_input, resume_read_mode
 from genesis.memory import graph_expansion
 from genesis.memory.provenance import label_result_dicts, wrap_external_recall
+from genesis.memory.query_embedding import prepare_recall_query
 from genesis.memory.reference_ops import (
     REFERENCE_KINDS as _REFERENCE_KINDS,
 )
@@ -105,6 +106,9 @@ async def knowledge_recall(
     # that single event with the final knowledge_recall result set below, rather
     # than emitting a second recall_fired that double-counts downstream.
     recall_event_sink: list[str] = []
+    # One decision about what of the query may leave the box, shared by the
+    # embedding, the reranker and corrective grading and web search.
+    recall_query = await prepare_recall_query(query, memory_mod._db)
     vector_results = await memory_mod._retriever.recall(
         query,
         source="knowledge",
@@ -114,6 +118,7 @@ async def knowledge_recall(
         # config mode + GENESIS_MEMORY_RERANK_OFF kill apply (no-op without key).
         rerank=graph_expansion.reranker_enabled(),
         event_id_sink=recall_event_sink,
+        prepared=recall_query,
     )
 
     fts_results: list[dict] = []
@@ -242,7 +247,8 @@ async def knowledge_recall(
 
             recall_event_id = await emit_recall_fired(
                 memory_mod._db,
-                query=query,
+                query=recall_query.outbound,
+                query_withheld=recall_query.withheld,
                 result_count=len(final),
                 top_scores=_top_scores,
                 memory_ids=_memory_ids,
@@ -265,6 +271,7 @@ async def knowledge_recall(
             db=memory_mod._db,
             path="knowledge",
             recall_event_id=recall_event_id,
+            prepared=recall_query,
         )
     # Provenance pass (audit D12): every knowledge_recall result is external-world
     # — label original + any CRAG-augmented / web-fallback items. Runs regardless
@@ -752,8 +759,10 @@ async def reference_lookup(
     confidence, source_doc, ingested_at, origin}`` where ``origin`` is
     ``"vector"``, ``"fts"``, or ``"both"``. ``name`` is the entry's searchable
     name; a credential's ``concept`` is its opaque key, which
-    ``reference_store(entry_key=...)`` takes. When a credentials-kind entry
-    surfaces, an audit row is written to ``credential_access_log``.
+    ``reference_store(entry_key=...)`` takes. For a credential result this
+    authorized tool restores the held value and description in ``body`` and
+    records access in ``credential_access_log``. The credential's indexed
+    representation uses placeholders for the held fields.
     """
     memory_mod = _memory_mod()
     memory_mod._require_init()

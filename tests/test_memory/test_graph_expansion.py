@@ -1091,3 +1091,66 @@ async def test_a_neighbour_keeps_each_stored_tag_whole(db, qdrant):
     out = await graph_expansion.expand_neighbors(db, qdrant, [point_id("seed-1")], cap=5)
 
     assert out[0].tags == ("not session_note",)
+
+
+# --- P9: the neighbour lookup is cut at the recall deadline ---------------------
+
+
+async def test_maybe_expand_deadline_cuts_a_slow_lookup_and_writes_no_metric(
+    db, qdrant, config_dirs, monkeypatch
+):
+    import asyncio
+    import time
+
+    base, _ = config_dirs
+    _write(base, {"graph_expansion": {"mode": "live"}})
+
+    async def _slow(*args, **kwargs):
+        await asyncio.sleep(2.0)
+        return []
+
+    monkeypatch.setattr(graph_expansion, "expand_neighbors", _slow)
+    results = [_result(point_id("seed-1"))]
+    stats: dict = {}
+    t0 = time.monotonic()
+    out = await graph_expansion.maybe_expand(
+        db, qdrant, results, surface="proactive", stats=stats, deadline=t0 + 0.2
+    )
+    assert time.monotonic() - t0 < 1.0
+    assert out is results
+    assert stats["graph_timed_out"] is True
+    assert "graph_ms" not in stats
+    assert await _event_rows(db) == []
+
+
+async def test_maybe_expand_deadline_in_time_changes_nothing(db, qdrant, config_dirs):
+    import time
+
+    base, _ = config_dirs
+    _write(base, {"graph_expansion": {"mode": "live"}})
+    await _seed_linked_pair(db, qdrant)
+    results = [_result(point_id("seed-1"))]
+    stats: dict = {}
+    out = await graph_expansion.maybe_expand(
+        db, qdrant, results, surface="full", stats=stats, deadline=time.monotonic() + 10.0
+    )
+    assert [r.memory_id for r in out] == [point_id("seed-1"), point_id("nbr-1")]
+    assert "graph_timed_out" not in stats
+    assert len(await _event_rows(db)) == 1
+
+
+async def test_maybe_expand_a_timeout_error_without_a_deadline_is_an_ordinary_failure(
+    db, qdrant, config_dirs, monkeypatch
+):
+    base, _ = config_dirs
+    _write(base, {"graph_expansion": {"mode": "live"}})
+
+    async def _raises(*args, **kwargs):
+        raise TimeoutError("engine read timed out")
+
+    monkeypatch.setattr(graph_expansion, "expand_neighbors", _raises)
+    results = [_result(point_id("seed-1"))]
+    stats: dict = {}
+    out = await graph_expansion.maybe_expand(db, qdrant, results, surface="full", stats=stats)
+    assert out is results
+    assert "graph_timed_out" not in stats

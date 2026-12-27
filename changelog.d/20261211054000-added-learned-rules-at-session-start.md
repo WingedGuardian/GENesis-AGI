@@ -1,0 +1,1 @@
+- Claude Code sessions in a Genesis checkout now start with the rules Genesis learned from your corrections (global rules, then development rules), in a block of their own, once the `learned_rules` setting is `live`. Nothing changes while it stays on the default `shadow`.

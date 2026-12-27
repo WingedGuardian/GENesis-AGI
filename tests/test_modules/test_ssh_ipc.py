@@ -84,6 +84,12 @@ class TestBuildRemoteCommandMaxTurns:
         cmd = self._adapter()._build_remote_command("sonnet", "high")
         assert "--max-turns 25" in cmd
 
+    def test_remote_session_denies_fork_subagents_last(self):
+        """The exact fork rule, shell-quoted, and last: the flag is variadic and
+        the prompt arrives on stdin, so nothing follows it to swallow."""
+        cmd = self._adapter()._build_remote_command("sonnet", "high")
+        assert cmd.endswith(" --disallowedTools 'Agent(fork)'")
+
     def test_remote_session_runs_with_function_hooks_off(self):
         """The remote claude is a dispatched session like any other
         (genesis.cc.child_env): the flag is an env assignment on its command,

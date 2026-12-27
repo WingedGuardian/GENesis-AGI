@@ -34,7 +34,9 @@ FAIL_DETAILS=()
 SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "$0")" && pwd)"
 WORKTREE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TEST_ROOT=$(mktemp -d ~/tmp/phase6-caveat-XXXXXX)
+TEST_ROOT=$(mktemp -d ~/tmp/phase6-caveat-XXXXXX) || exit 1
+export HOME="$TEST_ROOT/home"
+mkdir -p "$HOME" || exit 1
 
 _assert() {
     local label="$1"
@@ -60,6 +62,7 @@ cp "$WORKTREE_ROOT/scripts/hooks/post-commit" "$REPO_A/scripts/hooks/post-commit
 cp "$WORKTREE_ROOT/scripts/hooks/emit_bugfix_audit.py" "$REPO_A/scripts/hooks/emit_bugfix_audit.py"
 # Colocated helper dependency — see HELPERS_TO_SYNC in sync-hooks.sh.
 cp "$WORKTREE_ROOT/scripts/hooks/db_admission_check.py" "$REPO_A/scripts/hooks/db_admission_check.py"
+cp "$WORKTREE_ROOT/scripts/hooks/review_marker_storage.py" "$REPO_A/scripts/hooks/review_marker_storage.py"
 chmod +x "$REPO_A/scripts/hooks/"*.sh "$REPO_A/scripts/hooks/"*.py
 
 cd "$REPO_A"

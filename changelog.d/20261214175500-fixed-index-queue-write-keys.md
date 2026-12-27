@@ -1,0 +1,1 @@
+- Refuse queue cutover and automatic readiness when the queue is missing a key required for writes or deduplication.

@@ -654,6 +654,10 @@ class DiagnosisEngine:
             *(["--effort", self._config.cc.effort] if _include_effort else []),
             "--max-turns", str(self._config.cc.max_turns),
             "--dangerously-skip-permissions",
+            # No fork subagents in an owner-absent session (owner ruling
+            # 2026-12-16; genesis.cc.invoker.FORK_DENY). The flag is variadic;
+            # the prompt goes in on stdin, so it cannot swallow it.
+            "--disallowedTools", "Agent(fork)",
         ]
         cmd.extend(["--mcp-config", no_mcp_config, "--strict-mcp-config"])
 

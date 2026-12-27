@@ -176,7 +176,7 @@ def test_without_the_sigil_a_check_run_unblocks_nothing(guard, monkeypatch):
     monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _runs(_run()))
     block, msg, _verified, out = _check(guard, substitute=False)
     assert block and not out
-    assert "# substitute-review" in msg
+    assert "substitute-review approval" in msg
 
 
 def test_check_pr_offers_the_check_run_reviewer(guard, monkeypatch):

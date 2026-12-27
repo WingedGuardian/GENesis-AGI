@@ -110,6 +110,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/bash_safety_hook.sh",
         "scripts/review_scope.py",
         "scripts/review_state.py",
+        "scripts/review_commit_epoch.py",
         "scripts/review_budget.py",
         "scripts/review_findings.py",
         "scripts/review_reflection.py",
@@ -144,6 +145,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/genesis_session_end.py",
         "scripts/genesis_stop_hook.py",
         "scripts/genesis_urgent_alerts.py",
+        "scripts/learned_rules_context.py",
         "scripts/plan_bookmark_hook.py",
         "scripts/pretool_check.py",
         "scripts/proactive_memory_hook.py",
@@ -389,6 +391,8 @@ _FINDINGS_API = (
     "is_app_login",
     "is_finding",
     "body_finding_count",
+    "stated_inline_count",
+    "enforced_logins",
     "declares_findings",
     "codex_comment_finding_head",
     "is_reply_wrapper",
@@ -670,6 +674,8 @@ def evaluate_evidence(
     review_findings = _findings_module()
     if review_findings is None:
         return _unknown("review_findings_unimportable", current_head=head)
+    # The reviewers whose "found N" count `stated_inline_count` reads (#5789).
+    stated_count_logins = review_findings.enforced_logins().get("devin-marker", frozenset())
 
     ok, cut = _parse_time(ROUND_RULE_CUTOVER_ISO if cutover is None else cutover)
     if not ok or cut is None:
@@ -816,6 +822,26 @@ def evaluate_evidence(
         flagged = [i for i, b in enumerate(top_level) if review_findings.is_finding(login, b)]
         in_body = review_findings.body_finding_count(login, body)
         findings = len(flagged) + in_body
+        stated_inline = review_findings.stated_inline_count(login, body)
+        if not top_level and isinstance(stated_inline, int) and stated_inline > 0:
+            # A Devin body that delivers findings of its own (#5789) still says
+            # how many it posted INLINE. None surviving is a deletion, even
+            # though the body findings make the review a round: without this,
+            # those would hide the deleted ones (partial deletion, with some
+            # comment left, stays uncaught as below).
+            return _unknown("review_findings_deleted", current_head=head)
+        if (
+            not top_level
+            and in_body
+            and stated_inline is None
+            and login in stated_count_logins
+            and review_findings.declares_findings(login, body)
+        ):
+            # The same Devin body stating no single count (two "found" lines):
+            # the inline share cannot be read, so it cannot be ruled out, and
+            # it stays the deletion it read as before body findings counted.
+            # CodeRabbit body findings are not read through this, unchanged.
+            return _unknown("review_findings_deleted", current_head=head)
         if findings:
             spots = item.get("top_level_paths")
             events.append(
@@ -1659,6 +1685,7 @@ def _review_digest(rows: Sequence[Mapping[str, object]], rf: Any) -> list[tuple[
                 tuple(named and isinstance(b, str) and rf.is_finding(login, b) for b in tops),
                 rf.body_finding_count(login, body) if named else 0,
                 rf.declares_findings(login, body) if named else False,
+                rf.stated_inline_count(login, body) if named else None,
                 # Whether the review MARKS its head: an empty review with no
                 # comment is a reply wrapper, which marks nothing.
                 bool(body.strip()),

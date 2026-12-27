@@ -220,6 +220,9 @@ async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[st
     # The configured model, as the diagnosis runs: an entitlement that covers the
     # default model but not this one must fail here, not mid-outage.
     cmd = [cc_path, "-p", "--model", config.cc.model, "--output-format", "json", "--max-turns", "1"]
+    # No fork subagents (genesis.cc.invoker.FORK_DENY). The flag is variadic, so
+    # an option must follow it, never the prompt.
+    cmd += ["--disallowedTools", "Agent(fork)"]
     # The diagnosis's own empty MCP config, created here when no diagnosis has
     # run yet, so the canary never starts the host's configured MCP servers.
     cmd += ["--mcp-config", _ensure_no_mcp_config(work_dir), "--strict-mcp-config"]

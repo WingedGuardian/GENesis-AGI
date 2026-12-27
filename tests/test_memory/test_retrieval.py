@@ -82,11 +82,17 @@ def _setup_link_mocks(mock_links, *, link_count: int = 0, batch: dict | None = N
     mock_links.inter_candidate_links = AsyncMock(return_value=[])
 
 
+def _recall_db():
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
+    db.execute_fetchall = AsyncMock(return_value=[])
+    return db
+
+
 def _build_retriever():
     embed_provider = MagicMock()
     embed_provider.embed = AsyncMock(return_value=[0.1] * 1024)
     qdrant_client = MagicMock()
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = _recall_db()
     return HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=qdrant_client,
@@ -917,7 +923,7 @@ async def test_recall_reranker_replaces_fused_with_positional_scores(
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
-        db=MagicMock(spec_set=["execute", "commit"]),
+        db=_recall_db(),
         reranker=reranker,
     )
 
@@ -970,7 +976,7 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
-        db=MagicMock(spec_set=["execute", "commit"]),
+        db=_recall_db(),
         reranker=reranker,
     )
 
@@ -1020,7 +1026,7 @@ async def test_recall_stats_report_rerank_executed_vs_api_failure(
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
-        db=MagicMock(spec_set=["execute", "commit"]),
+        db=_recall_db(),
         reranker=reranker,
     )
 

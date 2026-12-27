@@ -279,10 +279,23 @@ class Router:
                 span.set_attr("attempts", result.attempts)
                 span.set_attr("fallback_used", result.fallback_used)
             elif result.attempts == 0:
-                # Deliberately not run (degradation shed / unknown site / empty
-                # chain) — NOT a failure. Keep status 'ok'; record why.
-                span.set_attr("not_run", True)
-                span.set_attr("reason", result.error)
+                # Distinguish intentional non-execution (unknown site,
+                # degradation shed, empty chain after filtering) from
+                # failed logical exhaustion (all providers were in the
+                # chain but all were skipped without any attempt, e.g.
+                # missing API key, open breaker, budget spent). The
+                # latter must surface as an error, not be silenced as
+                # not_run.
+                if result.failed_providers or result.deadline_exceeded:
+                    span.set_status_error(
+                        result.error or "all providers exhausted"
+                    )
+                    span.set_attr("attempts", result.attempts)
+                else:
+                    # Intentional non-execution: keep status 'ok';
+                    # record why the call was not run.
+                    span.set_attr("not_run", True)
+                    span.set_attr("reason", result.error)
             else:
                 # A real attempt that exhausted every provider in the chain.
                 span.set_status_error(result.error or "all providers exhausted")
@@ -370,10 +383,12 @@ class Router:
             else None
         )
 
+        deadline_exceeded = False
         for provider_name in chain:
             # Out of aggregate budget — stop walking the chain. The primary
             # provider always gets a shot; later providers are gated.
             if deadline is not None and time.monotonic() >= deadline:
+                deadline_exceeded = True
                 break
             provider_cfg = config.providers[provider_name]
 
@@ -717,6 +732,7 @@ class Router:
             failed_providers=tuple(failed_providers),
             error="All providers exhausted",
             dead_lettered=dead_lettered,
+            deadline_exceeded=deadline_exceeded,
         )
 
     def _filter_chain(self, site, config: RoutingConfig | None = None) -> list[str]:

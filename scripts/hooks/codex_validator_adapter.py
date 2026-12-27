@@ -126,12 +126,15 @@ class ApprovalRequired(Refused):
     """A completed guard asked for the owner's approval."""
 
 
-def child_result(code: int, stdout: bytes, stderr: bytes, event_name: str = "PreToolUse") -> str:
+def child_result(
+    code: int, stdout: bytes, stderr: bytes, event_name: str = "PreToolUse", *, require_allow: bool = False,
+) -> str:
     if code == 2:
         raise Refused(stderr.decode(errors="replace").strip() or "Guard denied the action")
     if code:
         raise Refused("Validator guard failed; stop and raise this with the owner")
     notes = [stderr.decode(errors="replace").strip()]
+    decision = None
     if stdout.strip():
         result = load_json(stdout)
         if not isinstance(result, dict) or set(result) - {"hookSpecificOutput", "decision", "reason"}:
@@ -156,6 +159,8 @@ def child_result(code: int, stdout: bytes, stderr: bytes, event_name: str = "Pre
         if "permissionDecision" in specific and decision != "allow":
             raise ValueError("Unknown guard decision")
         notes.extend((reason, context))
+    if require_allow and decision != "allow":
+        raise Refused("Guard did not confirm the action. Stop and raise this with the owner.")
     return "\n".join(note for note in notes if note)
 
 

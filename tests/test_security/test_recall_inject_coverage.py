@@ -362,6 +362,12 @@ KNOWN_QDRANT_READ_SITES: dict[str, tuple[str, str]] = {
         "one-time reconcile migration; retrieves orphaned ghost payloads to export "
         "before deletion — never prompted",
     ),
+    "db/data_migrations/d20261215064530_repair_alias_rewritten_text.py::_retrieve": (
+        "infra",
+        "alias-text repair migration; retrieves point payload content and vectors to "
+        "back up, compare with the stored text and update the point — the content is "
+        "compared, never sent to an LLM prompt",
+    ),
     "memory/integrity_repair.py::_export_ghosts": (
         "infra",
         "periodic reconcile lane (Phase 1); retrieves orphaned ghost payloads to "

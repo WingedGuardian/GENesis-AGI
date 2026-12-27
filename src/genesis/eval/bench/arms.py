@@ -214,7 +214,11 @@ def build_genesis_arm_invocation(
     """
     from genesis.cc.session_config import SessionConfigBuilder
 
-    system_prompt = SessionConfigBuilder()._load_identity_block() + _BENCH_ADDENDUM
+    # Production's identity block minus the learned layer, which the renderer
+    # rewrites after each capture batch, so runs stay comparable. Owner STEERING
+    # is included: a deliberate treatment change that also moves with the
+    # owner's own edits.
+    system_prompt = SessionConfigBuilder()._load_identity_block(learned=False) + _BENCH_ADDENDUM
     return CCInvocation(
         prompt=task.rendered_prompt() + TASK_ENVELOPE,
         model=model,

@@ -52,6 +52,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -231,6 +232,7 @@ except Exception:  # Reverse-version skew: keep state reads available and bounde
             ) from error
 
 _MARKER_DIR = Path.home() / ".genesis" / "review_markers"
+_MAX_STRICT_MARKER_BYTES = 1024 * 1024
 # Standing authorization is measured from GitHub-backed review rounds, not from
 # any local counter.  Keep these constants here as the
 # compatibility import surface used by hook trees at different revisions.
@@ -286,13 +288,12 @@ def _worktree_root(cwd: str | None = None, *, deadline: float | None = None) -> 
         result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
             timeout=_deadline_timeout(deadline, 5),
             cwd=cwd,
             env=git_env(),
         )
-        root = result.stdout.strip()
-        if root:
+        root = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        if result.returncode == 0 and os.path.isabs(root):
             # realpath so the git-success key matches the fallback (which resolves
             # symlinks) for the SAME worktree — otherwise a git-success mark and a
             # git-failed hook check could compute different keys and disagree.
@@ -316,7 +317,14 @@ def _worktree_key(cwd: str | None = None, *, deadline: float | None = None) -> s
     session A's marker mid-workflow). Keying by worktree root isolates them — and the
     key stays isolated even when git is briefly unavailable (no shared fallback).
     """
-    return hashlib.sha256(_worktree_root(cwd, deadline=deadline).encode()).hexdigest()[:12]
+    root = _worktree_root(cwd, deadline=deadline)
+    try:
+        from hooks.review_marker_storage import worktree_key
+    except ImportError:
+        # Standalone and older hook trees can load this file directly.
+        # Keep the original key format when the colocated helper is absent.
+        return hashlib.sha256(root.encode()).hexdigest()[:12]
+    return worktree_key(root)
 
 
 def _evidence_file(cwd: str | None = None) -> Path:
@@ -406,14 +414,20 @@ def get_current_diff_hash(cwd: str | None = None, *, deadline: float | None = No
             # is what binds a review marker to the staged content.
             env=git_env(COLUMNS="80"),
         )
+        if _require_commit_epoch() and result.returncode:
+            raise OSError("Git could not read the staged diff")
         content = result.stdout  # raw bytes; do NOT strip (would drop trailing-ws paths)
         if not content:
             return "clean"
         return hashlib.sha256(content).hexdigest()[:16]
     except subprocess.TimeoutExpired as exc:
         propagate_deadline_timeout(deadline, exc)
+        if _require_commit_epoch():
+            raise OSError("Git timed out reading the staged diff") from exc
         return "unknown"
     except (FileNotFoundError, OSError):
+        if _require_commit_epoch():
+            raise
         return "unknown"
 
 
@@ -422,8 +436,37 @@ def has_code_changes(cwd: str | None = None, *, deadline: float | None = None) -
     return get_current_diff_hash(cwd=cwd, deadline=deadline) not in ("clean", "unknown")
 
 
+def _commit_epoch(cwd: str | None, deadline: float | None = None) -> str | None:
+    try:
+        from review_commit_epoch import current_epoch
+    except Exception:  # Older or incomplete installs can still write legacy-compatible markers.
+        return None
+    try:
+        return current_epoch(cwd, env=git_env(), timeout=_deadline_timeout(deadline, 3))
+    except subprocess.TimeoutExpired as exc:
+        propagate_deadline_timeout(deadline, exc)
+        return None
+
+
+def _require_commit_epoch() -> bool:
+    return os.environ.get("GENESIS_REQUIRE_REVIEW_EPOCH") == "1"
+
+
 def _load_marker(cwd: str | None = None, *, deadline: float | None = None) -> dict | None:
-    """Read the per-worktree marker, falling back to the legacy global file."""
+    """Read a review marker under the selected client's evidence contract."""
+    if _require_commit_epoch():
+        try:
+            from review_commit_epoch import read_regular
+
+            sample = read_regular(_state_file(cwd, deadline=deadline), _MAX_STRICT_MARKER_BYTES)
+            if sample is None:
+                return None
+            state = json.loads(sample[0].decode("utf-8"))
+        except (ImportError, ValueError, OSError, RecursionError):
+            return None
+        epoch = state.get("commit_epoch") if isinstance(state, dict) else None
+        return state if isinstance(epoch, str) and epoch == _commit_epoch(cwd, deadline) else None
+
     for path in (_state_file(cwd, deadline=deadline), _LEGACY_STATE_FILE):
         try:
             if path.exists():
@@ -594,30 +637,47 @@ def get_marker_depth(
     return (level if isinstance(level, str) else None), bool(state.get("adversarial"))
 
 
-def mark_reviewed(
-    agent_output_path: str | None = None,
-    cwd: str | None = None,
-    *,
-    clean: bool = False,
-    source: str = "internal",
-) -> bool:
-    """Write the per-worktree review marker after verifying evidence.
+@contextmanager
+def _pending_marker(path: Path):
+    """Register before checking evidence, even on legacy installs without a reflog."""
+    import fcntl
 
-    The authoritative gate is Check 2 (code-reviewer agent output). Check 1
-    (gstack telemetry) is advisory — it annotates the marker but never refuses,
-    because gstack is not installed on many hosts (see ``_verify_review_log``).
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep this inode across replacements and retirement. Never queue an old mark.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Git unlinks this name before retiring the published marker. Either
+        # the rename wins and is retired, or the rename itself is cancelled.
+        scratch = path.with_suffix(".pending")
+        scratch.unlink(missing_ok=True)  # interrupted publisher
+        with os.fdopen(os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            try:
+                yield scratch, stream
+            finally:
+                scratch.unlink(missing_ok=True)
 
-    ``source`` records WHO PRODUCED THE FINDINGS this mark represents:
-    ``"internal"`` (the DEFAULT, a same-model review) or ``"external"`` (a
-    non-Anthropic cross-model reviewer), with ``clean`` recording an external
-    review's OUTCOME. Both are recorded in the marker; nothing counts rounds. Any
-    value other than ``"external"`` is normalized to ``"internal"``.
 
-    Returns True if the marker was written, False if the authoritative evidence
-    check failed.
-    """
-    # Normalize to the safe direction: only an explicit "external" counts.
-    source = "external" if source == "external" else "internal"
+def _confirm_publication(path: Path, scratch: Path, fd: int, cwd: str | None, epoch: str | None) -> bool:
+    """Confirm under the writer lock, retiring only our own refused publication."""
+    confirmed = False
+    try:
+        confirmed = _commit_epoch(cwd) == epoch and os.path.samestat(os.fstat(fd), path.lstat())
+        return confirmed
+    finally:
+        if not confirmed:
+            # The original inode stays open, so its identity cannot be recycled.
+            # Reuse the now vacant pending name and its cleanup. A complete empty
+            # object shadows global fallback without changing either reader.
+            with scratch.open("x") as tombstone:
+                tombstone.write("{}\n")
+            # Publishers share the lock. Concurrent Git cleanup can only cancel
+            # this rename or retire the marker itself.
+            if os.path.samestat(os.fstat(fd), path.lstat()):
+                os.replace(scratch, path)
+
+
+def _review_details(agent_output_path: str | None, cwd: str | None, source: str, clean: bool) -> dict | None:
+    """Collect evidence and staged hashes while managed cleanup can cancel this mark."""
     # Check 1 (advisory): gstack corroboration — recorded, never refuses.
     _review_found, review_msg = _verify_review_log()
 
@@ -627,7 +687,7 @@ def mark_reviewed(
     if not agent_ok:
         print(f"REFUSED: {agent_msg}", file=sys.stderr)
         print("Dispatch the genesis-architect agent (adversarial audit) first.", file=sys.stderr)
-        return False
+        return None
 
     # Review-DEPTH signals — COMPUTED here, never self-reported by the caller.
     # ``level`` is the staged-change substantiality; ``adversarial`` is the derived
@@ -648,10 +708,7 @@ def mark_reviewed(
     except OSError as e:
         depth_msg = f"evidence unreadable ({e})"
 
-    # Authoritative evidence present — write the per-worktree marker.
-    state_file = _state_file(cwd)
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    state = {
+    return {
         "diff_hash": get_current_diff_hash(cwd=cwd),
         # FULL-patch content hash — a belt-and-suspenders bind for the depth gate (an
         # audit of diff A must not clear a different diff B). diff_hash is now OID-based
@@ -667,7 +724,59 @@ def mark_reviewed(
         "source": source,  # internal (same-model) | external (cross-model)
         "outcome": ("clean" if clean else "defects") if source == "external" else None,
     }
-    state_file.write_text(json.dumps(state, indent=2))
+
+
+def mark_reviewed(
+    agent_output_path: str | None = None,
+    cwd: str | None = None,
+    *,
+    clean: bool = False,
+    source: str = "internal",
+) -> bool:
+    """Write the per-worktree review marker after verifying evidence.
+
+    The authoritative gate is Check 2 (code-reviewer agent output). Check 1
+    (gstack telemetry) is advisory — it annotates the marker but never refuses,
+    because gstack is not installed on many hosts (see ``_verify_review_log``).
+
+    ``source`` records WHO PRODUCED THE FINDINGS this mark represents:
+    ``"internal"`` (the DEFAULT, a same-model review) or ``"external"`` (a
+    non-Anthropic cross-model reviewer), with ``clean`` recording an external
+    review's OUTCOME. Both are recorded in the marker; nothing counts rounds. Any
+    value other than ``"external"`` is normalized to ``"internal"``.
+
+    Returns True if the marker was written. Returns False if the authoritative
+    evidence check failed or the publication could not be confirmed.
+    """
+    source = "external" if source == "external" else "internal"
+    path = _state_file(cwd)
+    try:
+        with _pending_marker(path) as (scratch, stream):
+            epoch = _commit_epoch(cwd)
+            if epoch is None and _require_commit_epoch():
+                print("REFUSED: Strict review needs a stable, usable worktree HEAD reflog. Check it and re-mark.",
+                      file=sys.stderr)
+                return False
+            state = _review_details(agent_output_path, cwd, source, clean)
+            if state is None:
+                return False
+            if epoch is not None:
+                state["commit_epoch"] = epoch
+            stream.write(json.dumps(state, indent=2))
+            stream.flush()
+            if _commit_epoch(cwd) != epoch:
+                print("REFUSED: Worktree commit identity changed. Check it and re-mark.", file=sys.stderr)
+                return False
+            scratch.replace(path)
+            if not _confirm_publication(path, scratch, stream.fileno(), cwd, epoch):
+                print("REFUSED: Review marker superseded. Check the worktree and re-mark.", file=sys.stderr)
+                return False
+    except OSError as exc:
+        print(f"REFUSED: Could not verify review evidence or marker publication ({exc}). "
+              "Check the worktree and re-mark before relying on any remaining marker.",
+              file=sys.stderr)
+        return False
+    level, adversarial, depth_msg = state["level"], state["adversarial"], state["depth_evidence"]
     # Loud feedback when a substantial change was marked WITHOUT adversarial-audit
     # structure: the commit-time depth gate will block it (this is the fast-feedback).
     if level == "substantial" and not adversarial:
@@ -850,14 +959,20 @@ def _staged_content_hash(cwd: str | None = None, *, deadline: float | None = Non
             cwd=cwd,
             env=git_env(),
         )
+        if _require_commit_epoch() and result.returncode:
+            raise OSError("Git could not read the staged diff")
         content = result.stdout
         if not content.strip():
             return "clean"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
     except subprocess.TimeoutExpired as exc:
         propagate_deadline_timeout(deadline, exc)
+        if _require_commit_epoch():
+            raise OSError("Git timed out reading the staged diff") from exc
         return "unknown"
     except (FileNotFoundError, OSError):
+        if _require_commit_epoch():
+            raise
         return "unknown"
 
 

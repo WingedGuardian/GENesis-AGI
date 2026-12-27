@@ -280,7 +280,7 @@ def test_real_gate_confirmation_policy_is_preserved(adapter, monkeypatch):
 def test_real_commit_policy_boundaries(adapter, monkeypatch, count, gate, blocked):
     evidence(monkeypatch, adapter, count, gate)
     repo = "owner/repo"
-    monkeypatch.setattr(adapter.commits, "_canonical_public_repo", lambda: repo)
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", repo)
     monkeypatch.setenv("_TEST_REVIEW_BUDGET_PR", "1")
     monkeypatch.setenv("_TEST_REVIEW_BUDGET_REPO", repo)
     assert bool(adapter.decide(payload(f'git -C {ROOT} commit -m "test"'))) == blocked

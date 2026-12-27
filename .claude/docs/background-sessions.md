@@ -120,6 +120,40 @@ whose allowlist it cannot arm, including when `bare` or `safe_mode` would
 disable hooks, and verifies the registered guard actually refuses and permits
 before launching.
 
+The same injected settings deny fork subagents: `permissions.deny` carries
+`Agent(fork)` (`genesis.cc.invoker.FORK_DENY`), also when the settings file cannot
+be written and the invoker passes the pins inline. A deny rule holds under
+`--dangerously-skip-permissions` and matches only the fork type, so named
+subagents still run (MEASURED 2026-12-16 on Claude Code 2.1.299: a fork refused
+"by permission rule 'Agent(fork)'", with and without that flag; a
+`general-purpose` agent launched; without the rule a fork launched). Detached
+builders get the same rule from `config/builder_settings.json`; the live voice and
+attach agent, Guardian diagnosis and its canary, the dashboard update's resolver
+sessions, and remote module sessions pass `--disallowedTools 'Agent(fork)'`. The
+continuous ego window session takes the invoker's settings, so it carries the rule too.
+Terminal sessions the owner starts are not launched by Genesis and keep forks.
+
+A same-owner managed peer turn (an `agent_api` turn with no contained segment)
+launches with its own variant of the injected settings (#5933,
+`genesis.cc.turn_deadline`). Its `env` also pins
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=8` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`
+(at most 8 helpers at once, no nested helpers), `CLAUDE_CODE_DISABLE_WORKFLOWS=1`
+(no Workflow tool: its agents draw on a separate pool the helper cap does not bind,
+and it runs in the background, which loses the final answer until #5948 is fixed)
+and `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION=120` (a per-turn WebSearch budget
+shared by every agent; WebFetch and MCP web tools are not counted), overriding the
+user-level values for that session only. MEASURED 2026-12-20 on Claude Code
+2.1.299: a settings-file depth of 1 left a helper with no Agent tool, a cap of 2
+refused a third helper, three workflow agents ran past that cap, the workflow
+switch removed the tool, and a search budget of 2 refused a helper's second search,
+all with other values set in user settings and the inherited environment. The
+variant also registers `scripts/hooks/turn_deadline_hook.py` on PostToolUse and
+PostToolUseFailure, which tells the main agent and each helper to stop gathering
+once the turn's wrap-up time passes (env `GENESIS_TURN_DEADLINE_AT` and
+`GENESIS_TURN_WRAPUP_AT`, set at launch). The launch system prompt names the
+deadline and, for a turn with tools, the research budget. Contained turns get the
+deadline line only; ordinary dispatches and builder slots are unchanged.
+
 A profile grants a scoped shell by appearing in `_PROFILE_BASH_ALLOWLIST`
 (`src/genesis/cc/direct_session.py`); without an entry there, a Bash-granting
 profile's shell is governed only by the global destructive-op blocks. The
