@@ -52,6 +52,23 @@ raise SystemExit(1 if record.exists() else 0)
 '
 }
 
+# 0 once the genesis-server invocation <id> has ended (inactive or failed, or a
+# new invocation started), polling up to GENESIS_DB_STOP_WAIT_S seconds
+# (default 120). 1 when it is still running at the end.
+_genesis_db_old_server_gone() {
+    local old="$1" i state now
+    for ((i = 0; i < ${GENESIS_DB_STOP_WAIT_S:-120}; i++)); do
+        state="$(systemctl --user show -p ActiveState --value genesis-server.service 2>/dev/null)" || return 0
+        now="$(systemctl --user show -p InvocationID --value genesis-server.service 2>/dev/null)" || return 0
+        case "$state" in
+            inactive | failed) return 0 ;;
+        esac
+        [ "$now" = "$old" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
 # Corruption proven but no marker written (the integrity CLI's exit 3):
 #   genesis_db_contain_unmarked <python> <src-dir>
 # Stops the writers and removes the clean-stop record the stopped server wrote
@@ -62,9 +79,47 @@ raise SystemExit(1 if record.exists() else 0)
 # GENESIS_DB_RECORD_GONE=1 only when it is confirmed absent and the server stop
 # succeeded. Always returns 0.
 genesis_db_contain_unmarked() {
+    local lock="" lockfd="" old_server=""
     GENESIS_DB_STOP_FAILED=""
     GENESIS_DB_RECORD_GONE=""
+    # Hold the quarantine mutation lock exclusively until the record is gone:
+    # the stopping server writes no record and a racing boot accepts none
+    # while it is held (genesis.db.clean_stop). Best effort: without it the
+    # stops still run. 60 s bounds a hung holder; real holders keep it for
+    # a marker write, milliseconds.
+    lock="$(PYTHONPATH="$2" "$1" -c '
+from genesis.db.integrity import quarantine_path
+print(quarantine_path().with_suffix(".lock"))
+' 2>/dev/null)" || lock=""
+    if [ -n "$lock" ]; then
+        [ -e "$lock" ] || { : >>"$lock"; } 2>/dev/null || true
+        if { exec {lockfd}<"$lock"; } 2>/dev/null && flock -x -w 60 "$lockfd"; then
+            :
+        else
+            echo "WARNING: could not hold $lock; a restart could race the containment" >&2
+        fi
+    fi
+    old_server="$(systemctl --user show -p InvocationID --value genesis-server.service 2>/dev/null)" || old_server=""
     _genesis_db_stop_one genesis-server.service
+    # A restart issued meanwhile (the watchdog, a deploy) cancels the stop: the
+    # client returns at once while the old server is still shutting down, and
+    # that server writes its record on the way out. Keep the lock until the old
+    # invocation is gone, so it writes none. 120 s covers the unit's 90 s stop
+    # timeout. A server that itself waits on this lock (a boot check marking or
+    # clearing a quarantine) is killed at that timeout and writes no record.
+    # With no invocation id to follow (systemctl unreadable), the stop's own
+    # result stands.
+    if [ -n "$old_server" ]; then
+        if _genesis_db_old_server_gone "$old_server"; then
+            GENESIS_DB_STOP_FAILED="${GENESIS_DB_STOP_FAILED//genesis-server.service/}"
+            GENESIS_DB_STOP_FAILED="${GENESIS_DB_STOP_FAILED# }"
+        else
+            case " $GENESIS_DB_STOP_FAILED " in
+                *" genesis-server.service "*) ;;
+                *) GENESIS_DB_STOP_FAILED="${GENESIS_DB_STOP_FAILED:+$GENESIS_DB_STOP_FAILED }genesis-server.service" ;;
+            esac
+        fi
+    fi
     _genesis_db_drop_clean_stop "$1" "$2" || true
     _genesis_db_stop_one genesis-bridge.service
     if _genesis_db_drop_clean_stop "$1" "$2"; then
@@ -75,6 +130,9 @@ genesis_db_contain_unmarked() {
         esac
     else
         echo "WARNING: could not remove the clean-stop record; the next boot may skip its check" >&2
+    fi
+    if [ -n "$lockfd" ]; then
+        exec {lockfd}<&-
     fi
     return 0
 }

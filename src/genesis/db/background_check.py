@@ -67,11 +67,38 @@ def _unit_status(env: dict[str, str]) -> tuple[bool, str]:
     return running, props.get("Description", "").strip()
 
 
+def _absolute(value: str) -> str:
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def _server_locations() -> list[tuple[str, str]]:
+    """What the unit must resolve exactly as this server does, as absolute
+    values: the unit gets the user manager's environment, not this process's.
+    GENESIS_HOME and SQLITE_TMPDIR when set (the server unit sets
+    SQLITE_TMPDIR so SQLite's spill files avoid TMPDIR); the alert queue this
+    server drains (scripts/lib/alert_queue.sh otherwise uses $HOME/.genesis);
+    and the secrets file this server's resolver picks (the critical alert's bot)."""
+    out = [
+        (name, _absolute(value))
+        for name in ("GENESIS_HOME", "SQLITE_TMPDIR")
+        if (value := os.environ.get(name))
+    ]
+    try:
+        from genesis.env import alert_queue_root, secrets_path
+
+        out.append(("GENESIS_ALERT_QUEUE_ROOT", _absolute(str(alert_queue_root()))))
+        out.append(("SECRETS_PATH", _absolute(str(secrets_path()))))
+    except Exception:
+        logger.warning(
+            "Could not resolve the alert queue or secrets file for the check unit", exc_info=True
+        )
+    return out
+
+
 def argv(db_path: str | Path) -> list[str]:
-    """The systemd-run command line. GENESIS_HOME and SQLITE_TMPDIR go over
-    when set (the unit gets the user manager's environment, not this process's;
-    the server unit sets SQLITE_TMPDIR so SQLite's spill files avoid TMPDIR)."""
-    # Absolute: the unit's working directory is not this process's.
+    """The systemd-run command line. The unit runs in this process's working
+    directory (``--same-dir``) and gets the server's locations as absolute
+    values (``_server_locations``), so nothing it reads resolves differently."""
     db = Path(db_path).resolve()
     cmd = [
         "systemd-run",
@@ -79,12 +106,10 @@ def argv(db_path: str | Path) -> list[str]:
         f"--unit={UNIT}",
         "--collect",
         "--quiet",
+        "--same-dir",
         f"--description={_description(db)}",
     ]
-    for name in ("GENESIS_HOME", "SQLITE_TMPDIR"):
-        value = os.environ.get(name)
-        if value:
-            cmd.append(f"--setenv={name}={value}")
+    cmd += [f"--setenv={name}={value}" for name, value in _server_locations()]
     cmd += ["--", "/bin/bash", str(_SCRIPT), sys.executable, str(db)]
     return cmd
 

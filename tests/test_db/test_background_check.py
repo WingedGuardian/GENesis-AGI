@@ -38,12 +38,14 @@ def calls(monkeypatch, tmp_path):
 
 def test_the_unit_runs_the_repo_script_with_this_python():
     cmd = background_check.argv("/data/genesis.db")
-    assert cmd[:6] == [
+    assert cmd[:7] == [
         "systemd-run",
         "--user",
         "--unit=genesis-db-integrity-check",
         "--collect",
         "--quiet",
+        # The server's working directory: relative paths resolve as there.
+        "--same-dir",
         "--description=Genesis database integrity check: /data/genesis.db",
     ]
     tail = cmd[cmd.index("--") + 1 :]
@@ -72,6 +74,24 @@ def test_a_relative_path_reaches_the_unit_absolute(monkeypatch, tmp_path):
     want = str(tmp_path.resolve() / "data" / "genesis.db")
     assert cmd[-1] == want
     assert f"--description=Genesis database integrity check: {want}" in cmd
+
+
+def test_the_servers_locations_reach_the_unit_absolute(monkeypatch, tmp_path):
+    """A relative GENESIS_HOME or SQLITE_TMPDIR, the alert queue this server
+    drains and the secrets file it loaded all reach the unit as absolute
+    values, so a marker, an alert or the bot is never looked up elsewhere."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GENESIS_HOME", "state")
+    monkeypatch.setenv("SQLITE_TMPDIR", "spill")
+    # The queue the server drains (the suite isolates it; relative here).
+    monkeypatch.setattr("genesis.env.alert_queue_root", lambda: Path("state/alerts/queue"))
+    monkeypatch.setenv("SECRETS_PATH", "conf/secrets.env")
+    cmd = background_check.argv("/d.db")
+    base = tmp_path.resolve()
+    assert f"--setenv=GENESIS_HOME={base / 'state'}" in cmd
+    assert f"--setenv=SQLITE_TMPDIR={base / 'spill'}" in cmd
+    assert f"--setenv=GENESIS_ALERT_QUEUE_ROOT={base / 'state' / 'alerts' / 'queue'}" in cmd
+    assert f"--setenv=SECRETS_PATH={base / 'conf' / 'secrets.env'}" in cmd
 
 
 def _show(state: str, db: str = "/d.db") -> subprocess.CompletedProcess:

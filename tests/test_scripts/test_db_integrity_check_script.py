@@ -33,12 +33,37 @@ def world(tmp_path):
     fail = tmp_path / "stop.fail"
     writes_record = tmp_path / "stop.writes_record"
     record_at_bridge = tmp_path / "record_at_bridge_stop"
+    lock_at_server = tmp_path / "lock_at_server_stop"
+    states = tmp_path / "show.states"
+    lock_at_end = tmp_path / "lock_when_old_server_gone"
     stub = bin_dir / "systemctl"
     stub.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> "{calls}"\n'
         f'if [ -f "{writes_record}" ] && [ "$*" = "--user stop genesis-server.service" ]; then\n'
         '    mkdir -p "$GENESIS_HOME" && echo "{}" > "$GENESIS_HOME/db_clean_stop.json"\n'
+        "fi\n"
+        # With show.states present, `show` follows a server whose stop was
+        # canceled by a restart: one invocation id, and ActiveState read line
+        # by line from show.states (the last line repeats). When it first
+        # reads inactive, record whether the quarantine lock is still held.
+        f'if [ -f "{states}" ]; then\n'
+        '    case "$*" in\n'
+        '        *"-p InvocationID"*) echo inv-old; exit 0 ;;\n'
+        '        *"-p ActiveState"*)\n'
+        f'            n=$(cat "{states}.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{states}.n"\n'
+        f'            st=$(sed -n "${{n}}p" "{states}"); [ -n "$st" ] || st=$(tail -n 1 "{states}")\n'
+        f'            if [ "$st" = inactive ] && [ ! -f "{lock_at_end}" ]; then\n'
+        '                if flock -n -s "$GENESIS_HOME/db_quarantine.lock" true 2>/dev/null; then echo free; else echo held; fi'
+        f' > "{lock_at_end}"\n'
+        '            fi\n'
+        '            echo "$st"; exit 0 ;;\n'
+        '    esac\n'
+        "fi\n"
+        # Whether the quarantine lock is held when the server is stopped.
+        'if [ "$*" = "--user stop genesis-server.service" ]; then\n'
+        '    if flock -n -s "$GENESIS_HOME/db_quarantine.lock" true 2>/dev/null; then echo free; else echo held; fi'
+        f' > "{lock_at_server}"\n'
         "fi\n"
         # Whether the record still exists when the bridge is stopped.
         'if [ "$*" = "--user stop genesis-bridge.service" ]; then\n'
@@ -79,6 +104,9 @@ def world(tmp_path):
         "fail": fail,
         "writes_record": writes_record,
         "record_at_bridge": record_at_bridge,
+        "lock_at_server": lock_at_server,
+        "states": states,
+        "lock_at_end": lock_at_end,
         "curl_calls": curl_calls,
         "curl_rc": curl_rc,
         "secrets": tmp_path / "secrets.env",
@@ -165,6 +193,52 @@ def test_an_indeterminate_check_stops_nothing_and_warns(world):
     sent = _alerts(world)
     assert [a.get("severity") for a in sent] == ["warning"]
     assert sent[0].get("dedupe_key") == "db-integrity:background-indeterminate"
+
+
+def test_with_only_genesis_home_set_alerts_go_to_that_homes_queue(world):
+    """Run without the server's queue root, a warning still lands where the
+    server drains it (genesis.env.alert_queue_root), not in $HOME/.genesis."""
+    del world["env"]["GENESIS_ALERT_QUEUE_ROOT"]
+    db = world["tmp"] / "genesis.db"
+    db.mkdir()
+    r = _run(world, db)
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    queued = list((world["home"] / "alerts" / "queue").rglob("*.json"))
+    assert len(queued) == 1, queued
+
+
+def test_a_stop_canceled_by_a_restart_keeps_the_lock_until_the_old_server_is_gone(world):
+    """A watchdog or deploy restart cancels the stop (the client returns at
+    once) while the old server is still shutting down; the lock is held until
+    that invocation is gone, so its record is never written."""
+    db = _db(world["tmp"] / "genesis.db")
+    _corrupt(db)
+    _unmarkable(world)
+    world["fail"].write_text("--user stop genesis-server.service\n")
+    world["states"].write_text("deactivating\ndeactivating\ninactive\n")
+    r = _run(world, db)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert world["lock_at_end"].read_text().strip() == "held"
+    # The old invocation ended, so the server counts as stopped.
+    assert "genesis-server and genesis-bridge were stopped" in _alerts(world)[0]["body"]
+
+
+def test_containment_survives_an_uncreatable_lock_under_errexit(world):
+    """backup.sh runs with set -euo pipefail: a lock file that cannot be
+    created must not abort the containment before the stops."""
+    env = {**world["env"], "GENESIS_HOME": str(world["tmp"] / "missing" / "home")}
+    r = subprocess.run(
+        ["bash", "-c",
+         f'set -euo pipefail; source "{CONTAIN}"; genesis_db_contain_unmarked "$0" "$1"; echo contained',
+         sys.executable, str(ROOT / "src")],
+        env=env, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "contained" in r.stdout
+    assert _stops(world) == [
+        "--user stop genesis-server.service",
+        "--user stop genesis-bridge.service",
+    ]
 
 
 def test_usage_without_two_arguments(world):
@@ -266,6 +340,9 @@ def test_corruption_the_marker_cannot_record_still_stops_and_forces_a_blocking_b
     assert "the next start runs the blocking check" in sent[0]["body"]
     # Removed right after the server stop, before a restart could boot on it.
     assert world["record_at_bridge"].read_text().strip() == "no"
+    # The quarantine lock was held across the server stop: the stopping server
+    # writes no record and a racing boot accepts none (genesis.db.clean_stop).
+    assert world["lock_at_server"].read_text().strip() == "held"
 
 
 def test_an_unmarked_corruption_whose_server_stop_failed_says_the_next_boot_may_skip(world):

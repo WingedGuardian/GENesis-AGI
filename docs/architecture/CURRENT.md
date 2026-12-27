@@ -3426,14 +3426,20 @@ verified: 204c69c1f 2026-11-22
   (`db/background_check.py`, with the database's absolute path as its argument
   and in the unit's description; never a second one while one checks the same
   database, and a running check of another database is alerted rather than
-  accepted), which runs `scripts/db_integrity_check.sh`: the integrity CLI with
+  accepted; it runs in the server's working directory and gets GENESIS_HOME,
+  SQLITE_TMPDIR, the alert queue the server drains and the secrets file it
+  resolves as absolute values), which runs `scripts/db_integrity_check.sh`: the integrity CLI with
   `--quarantine-on-failure`, then on a quarantine the contain step it shares with
   `backup.sh` (`scripts/lib/db_contain.sh`: stop genesis-server and
   genesis-bridge) and one critical alert. When the CLI proves corruption but
   cannot write the quarantine marker (exit 3, `CORRUPT-UNMARKED`), the script
-  makes the same stops and then removes the clean-stop record the stopped server
-  wrote, so the next boot runs the blocking check, which refuses the database;
-  one critical alert. Both critical alerts go straight to Telegram
+  makes the same stops and removes the clean-stop record, so the next boot runs
+  the blocking check, which refuses the database; one critical alert (backup.sh
+  does the same on exit 3). Throughout, it holds the quarantine lock
+  (`db_quarantine.lock`) exclusively, from before the server stop until the old
+  server invocation is gone: while that lock is held the server writes no
+  clean-stop record and a boot accepts none (`db/clean_stop.py`), so a restart
+  racing the containment, including one that cancels the stop, checks first. Both critical alerts go straight to Telegram
   (`scripts/lib/telegram_direct.sh`, shared with backup.sh; the secrets file is
   read only then) and into the alert queue only when that send fails or is not
   configured, because the queue is drained only by the server those branches

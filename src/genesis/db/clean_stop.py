@@ -18,7 +18,9 @@ binding holds:
 - written from the genesis-server unit (its cgroup), never from the bridge, a
   terminal host or a bare ``genesis serve`` started outside systemd,
 - at most ``MAX_AGE_S`` old, so a record left behind by older code that never
-  consumed it cannot let a later boot skip.
+  consumed it cannot let a later boot skip,
+- no contain step holding the quarantine lock (``QUARANTINE_LOCK``), in either
+  ``record`` or ``consume``.
 
 Anything else, including an unreadable record or a failed removal, means the
 boot checks as before. Standard library only.
@@ -26,6 +28,8 @@ boot checks as before. Standard library only.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -92,11 +96,43 @@ def _identity(db_path: Path) -> dict[str, object]:
     }
 
 
+# genesis.db.integrity's quarantine mutation lock. The contain step for
+# corruption it could not mark (scripts/lib/db_contain.sh) holds it exclusively
+# across the server stop and this record's removal, so while it is held no
+# record is written or accepted: a restart racing that step checks first.
+QUARANTINE_LOCK = "db_quarantine.lock"
+
+
+def _quarantine_lock_held() -> str:
+    """Empty when nothing holds the quarantine lock, else why. A lock that exists
+    but cannot be opened or tested counts as held (no skip on doubt)."""
+    lock = path().parent / QUARANTINE_LOCK
+    try:
+        fd = os.open(lock, os.O_RDONLY)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"the quarantine lock could not be opened ({exc})"
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "a database contain step or quarantine change holds the quarantine lock"
+    except OSError as exc:
+        return f"the quarantine lock could not be tested ({exc})"
+    finally:
+        os.close(fd)
+    return ""
+
+
 def record(db_path: str | Path) -> bool:
     """Write the record for *db_path*. Only from the genesis-server unit; never raises."""
     unit = own_unit()
     if unit != SERVER_UNIT:
         logger.info("No clean-stop record: this process runs in %r, not %s", unit, SERVER_UNIT)
+        return False
+    held = _quarantine_lock_held()
+    if held:
+        logger.warning("No clean-stop record: %s; the next boot checks", held)
         return False
     try:
         body = {
@@ -119,6 +155,11 @@ def record(db_path: str | Path) -> bool:
 def consume(db_path: str | Path) -> tuple[bool, str]:
     """(valid, why) for the record at boot. The record is removed either way."""
     target = path()
+    held = _quarantine_lock_held()
+    if held:
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return False, held
     try:
         # Bytes: an undecodable record is unusable, and still removed below.
         raw = target.read_bytes()

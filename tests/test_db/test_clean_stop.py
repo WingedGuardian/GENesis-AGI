@@ -189,3 +189,52 @@ def test_a_missing_or_undecodable_file_reads_as_empty(tmp_path, monkeypatch, con
     assert clean_stop._boot_id() == ""
     assert clean_stop._init_start() == ""
     assert clean_stop.own_unit() == ""
+
+
+def _hold_quarantine_lock():
+    """An exclusive hold on the quarantine lock, as the contain step for
+    unmarked corruption takes it (scripts/lib/db_contain.sh)."""
+    import fcntl
+    import os
+
+    lock = clean_stop.path().parent / clean_stop.QUARANTINE_LOCK
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_no_record_while_a_contain_step_holds_the_quarantine_lock(world):
+    import os
+
+    db, _ = world
+    fd = _hold_quarantine_lock()
+    try:
+        assert not clean_stop.record(db)
+        assert not clean_stop.path().exists()
+    finally:
+        os.close(fd)
+    assert clean_stop.record(db)
+
+
+def test_a_record_is_refused_and_removed_while_the_quarantine_lock_is_held(world):
+    import os
+
+    db, _ = world
+    assert clean_stop.record(db)
+    fd = _hold_quarantine_lock()
+    try:
+        ok, why = clean_stop.consume(db)
+    finally:
+        os.close(fd)
+    assert not ok and "quarantine lock" in why
+    assert not clean_stop.path().exists()
+
+
+def test_an_unheld_quarantine_lock_changes_nothing(world):
+    db, _ = world
+    lock = clean_stop.path().parent / clean_stop.QUARANTINE_LOCK
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.touch()
+    assert clean_stop.record(db)
+    assert clean_stop.consume(db)[0]

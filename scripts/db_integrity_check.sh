@@ -38,6 +38,12 @@ fi
 
 _SELF_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 _ROOT="$(unset CDPATH; cd -- "$_SELF_DIR/.." && pwd)"
+# The queue the server drains: genesis-server passes it (absolute); run by
+# hand with only GENESIS_HOME set, it is that home's queue, as the server's
+# genesis.env.alert_queue_root(), never alert_queue.sh's $HOME default.
+if [ -z "${GENESIS_ALERT_QUEUE_ROOT:-}" ] && [ -n "${GENESIS_HOME:-}" ]; then
+    GENESIS_ALERT_QUEUE_ROOT="$GENESIS_HOME/alerts/queue"
+fi
 if [ -f "$_SELF_DIR/lib/alert_queue.sh" ]; then
     # shellcheck source=scripts/lib/alert_queue.sh
     source "$_SELF_DIR/lib/alert_queue.sh"
