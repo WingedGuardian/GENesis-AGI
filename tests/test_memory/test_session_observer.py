@@ -1212,13 +1212,21 @@ def test_the_observer_profile_fits_inside_the_run_budget():
     timeout before the run budget would cancel route_call — which is what
     used to lose the breaker failure and strand the chain."""
     import genesis.memory.session_observer as mod
+    import genesis.memory.session_observer_config as cfg
 
-    site, profile = _shipped_observer_profile()
+    _site, profile = _shipped_observer_profile()
 
     assert profile.max_retries == 0
-    assert profile.max_total_s is not None
-    assert len(site.chain) * mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
-    assert profile.max_total_s + mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
+    assert profile.max_total_s == 170
+    # The longest attempt the setting allows still finishes inside the run when
+    # its rate gate lets it through at once (a gate wait is not covered: #6154)...
+    assert profile.max_total_s + cfg.ATTEMPT_TIMEOUT_MAX_S <= mod.MAX_PROCESSING_TIME_S
+    # ...and the shipped default leaves at least 10 s of slack.
+    assert cfg.DEFAULTS["attempt_timeout_s"] == 60
+    assert (
+        profile.max_total_s + cfg.DEFAULTS["attempt_timeout_s"]
+        <= mod.MAX_PROCESSING_TIME_S - 10
+    )
 
 
 @pytest.mark.asyncio
@@ -1314,7 +1322,10 @@ async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
     f = _session_file(sessions_root, "sid-a", 3)
     monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
     monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", 2.0)  # scaled run budget
-    monkeypatch.setattr(mod, "_PER_ATTEMPT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        mod, "_load_settings",
+        lambda: mod.session_observer_config.ObserverSettings(attempt_timeout_s=0.05),
+    )
 
     result = await process_pending_observations(store=AsyncMock(), router=router)
 
@@ -1335,14 +1346,16 @@ async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
 def test_attempt_timeout_is_allocated_from_the_remaining_budget():
     import genesis.memory.session_observer as mod
 
-    cap = mod._PER_ATTEMPT_TIMEOUT_SECONDS
-    assert mod._attempt_timeout_seconds(None) == cap
-    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S) == cap
+    limit = 60.0  # the attempt_timeout_s setting
+    assert mod._attempt_timeout_seconds(None, limit) == limit
+    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S, limit) == limit
     # A late batch with only seconds left: the attempt is cut at half the
     # remainder, reserving the other half for the fallback attempt and for
     # recording the cut-off provider's breaker failure.
-    assert mod._attempt_timeout_seconds(8.0) == 4.0
-    assert mod._attempt_timeout_seconds(0.0) == 0.0
+    assert mod._attempt_timeout_seconds(8.0, limit) == 4.0
+    assert mod._attempt_timeout_seconds(0.0, limit) == 0.0
+    # The limit is the setting, not a constant: a shorter one is honoured.
+    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S, 25.0) == 25.0
 
 
 @pytest.mark.asyncio
@@ -1583,3 +1596,77 @@ async def test_an_exhausted_run_writes_no_dead_letter_and_keeps_its_batch(
     # The queue is wired: a call that does not suppress it is dead-lettered.
     await router.route_call("21_session_observer", [{"role": "user", "content": "x"}])
     assert await dl_crud.count_pending(db) == 1
+
+
+# ── #6024: the attempt limit is a setting (session_observer.attempt_timeout_s) ──
+
+
+@pytest.fixture
+def observer_config(tmp_path, monkeypatch):
+    """Point the real settings loader at a config file this test writes."""
+    import genesis.memory.session_observer_config as cfg
+
+    path = tmp_path / "config" / "session_observer.yaml"
+    path.parent.mkdir()
+    monkeypatch.setattr(cfg, "_base_path", lambda: path)
+    monkeypatch.setattr(cfg, "_WARNED", set())
+    return path
+
+
+@pytest.mark.asyncio
+async def test_the_attempt_timeout_setting_reaches_the_provider_call(
+    sessions_root, monkeypatch, observer_config
+):
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("attempt_timeout_s: 45\n")
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert router.route_call.await_args.kwargs["timeout"] == 45.0
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_attempt_timeout_uses_60_seconds_and_logs_once(
+    sessions_root, monkeypatch, observer_config, caplog
+):
+    """A non-number is not a limit: the run uses 60 s, and the bad value is
+    named in one warning however many runs read it."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("attempt_timeout_s: fast\n")
+    router = _router()
+    with caplog.at_level("WARNING", logger="genesis.memory.session_observer_config"):
+        for run in range(2):
+            f = _session_file(sessions_root, f"sid-{run}", 3)
+            monkeypatch.setattr(mod, "_find_observation_files", lambda f=f: [f])
+            await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert [c.kwargs["timeout"] for c in router.route_call.await_args_list] == [60.0, 60.0]
+    warnings = [r.getMessage() for r in caplog.records if "attempt_timeout_s" in r.getMessage()]
+    assert len(warnings) == 1 and "'fast'" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_a_settings_read_that_raises_does_not_stop_the_observer(
+    sessions_root, monkeypatch, caplog
+):
+    import genesis.memory.session_observer as mod
+
+    def _boom():
+        raise RuntimeError("settings store is gone")
+
+    monkeypatch.setattr(mod, "_load_settings", _boom)
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    with caplog.at_level("WARNING", logger="genesis.memory.session_observer"):
+        result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert result.observations_sent == 3
+    assert router.route_call.await_args.kwargs["timeout"] == 60.0
+    assert any("settings could not be read" in r.getMessage() for r in caplog.records)
