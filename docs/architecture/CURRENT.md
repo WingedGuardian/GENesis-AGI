@@ -5640,8 +5640,17 @@ verified: 9a95483a8e7f 2026-10-09
   a `RetryInfo` delay (≤ 26 h) is parsed by `retry.daily_quota_reset_s`; the
   delegate flags it (`CallResult.daily_quota_exhausted`) and the ledger
   deselects that provider until the reset the provider gave (`blocked_until`
-  in the state row, restored on restart, same event and kill switch). Per-minute
-  429s and unparseable bodies keep the old behaviour. Per-provider circuit breaker (3 failures, exponential backoff
+  in the state row, restored on restart, same event and kill switch). **Rate-limit
+  hold:** the same ledger skips a provider that keeps answering 429
+  (`DailyBudgetLedger.held`, checked by the router beside `exhausted`, skip
+  reason `rate-limit hold`): 3 or more 429s in a row, the first at least 60 s
+  ago, hold it for 15 minutes, doubling to at most 6 hours while the first
+  attempt after each hold is refused again; a 429 whose response headers carry
+  `Retry-After` or a zero `…ratelimit-limit…` (`retry.rate_limit_hold_s`,
+  `CallResult.rate_limit_hold_s`) holds at once for that long. A success ends
+  every hold. Process memory only: not in the state file, cleared by a restart,
+  kept separately by each process; same kill switch. A run of 429s ends only on
+  a success, never with age. Per-provider circuit breaker (3 failures, exponential backoff
   capped 30 min — 4h for QUOTA_EXHAUSTED and NOT_ENTITLED; 429 = backpressure,
   NOT a breaker failure; state persisted cross-process to
   `~/.genesis/circuit_breaker_state.json`). **Empty balance as a client error:**
