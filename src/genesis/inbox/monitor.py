@@ -2707,7 +2707,8 @@ class InboxMonitor:
         if visible or second not in self._ACTING:
             return False
         title = rec.item_title or "Untitled"
-        basis = f"inbox_second_opinion|{self._item_primary(title)}|{second}"
+        # D19: the word as the vocabulary spells it (ADOPT, explore, ...).
+        basis = f"inbox_second_opinion|{self._item_primary(title)}|{split.second}"
         dedup_key = hashlib.sha256(basis.encode()).hexdigest()
         if await follow_ups.exists_by_dedup_key(self._db, dedup_key):
             return False

@@ -135,7 +135,9 @@ URL or create a follow-up.
 "Split verdict: Opus <X>, Gemini <Y>" (with several items, one line per
 differing item, "Split verdict (item N): ...", where N counts the
 evaluation's recommendations in order), then the evaluation unchanged.
-A capability-build item is never compared. Follow-up creation takes only the
+A capability-build item is never compared. An item whose own action is not a
+word of its list is compared too, shown as "(unlisted action)"; its text never
+reaches the line or a follow-up. Follow-up creation takes only the
 second model's recommendation word, never its text: the follow-up the
 evaluation creates for that item ends its reason with "Gemini recommends
 <Y>.", and when the evaluation would leave the item without a visible row
@@ -144,7 +146,9 @@ the second model recommends adopt, adapt or explore, one low-priority,
 unpinned follow-up is created: "[SPLIT] <title>: Gemini recommends <Y>, Opus
 <X>. Both are in <response file>." It is created once per item and
 recommendation, and only when the response file was written and shows the
-second opinion. Its strings are written as quoted lines with
+second opinion.
+
+The section's model-written strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the
 recommendation parser and the Source-field reader; a section that would change
 either is replaced by "not available (render check)". Every failure (an

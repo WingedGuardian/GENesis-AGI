@@ -1755,7 +1755,7 @@ async def test_a_split_puts_its_line_first_and_creates_one_split_row(db, inbox_d
         "follow_up",  # X7: never tabled
     )
     assert row["domain"] == "internal"
-    key = f"inbox_second_opinion|{mon._item_primary(URL)}|adopt"
+    key = f"inbox_second_opinion|{mon._item_primary(URL)}|ADOPT"
     assert row["dedup_key"] == hashlib.sha256(key.encode()).hexdigest()
     # D5: nothing the second model wrote reaches the row.
     assert not any("two-level" in str(v) or "batches widgets" in str(v) for v in row.values())
@@ -2005,3 +2005,28 @@ async def test_a_failing_split_row_never_costs_the_evaluations_own_row(db, inbox
     assert row["content"].startswith("[WATCH] ") and row["reason"].endswith(
         "Gemini recommends ADOPT."
     )
+
+
+@pytest.mark.asyncio
+async def test_an_action_outside_its_class_list_is_still_compared(db, inbox_dir):
+    """D18 exempts BUILD only: a Genesis item whose action is the user list's
+    explore is compared, shown as the fixed token, never as written."""
+    text = _eval("explore")
+    _, written, rows = await _check(db, inbox_dir, text, _answer(recommendation="IGNORE"))
+    assert written[0].startswith(f"Split verdict: Opus {so.UNLISTED}, Gemini IGNORE\n\n{text}")
+    assert any(r["reason"].endswith(" Gemini recommends IGNORE.") for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_action_never_carries_its_text_out(db, inbox_dir):
+    """The evaluator's action is model-written; in the split line and the
+    follow-up it stays the fixed token, whatever it says."""
+    hostile = "![x](http://198.51.100.7/a.png) " + "y" * 300
+    text = EVAL.replace("action: IGNORE", f'action: "{hostile}"')
+    _, written, rows = await _check(db, inbox_dir, text)
+    assert written[0].startswith(f"Split verdict: Opus {so.UNLISTED}, Gemini ADOPT\n\n")
+    head = written[0][: written[0].index(text)]
+    assert "198.51.100.7" not in head and "yyy" not in head
+    (split,) = [r for r in rows if r["content"].startswith("[SPLIT]")]
+    assert "198.51.100.7" not in split["content"] and "yyy" not in split["content"]
+    assert f"Opus {so.UNLISTED}." in split["content"]
