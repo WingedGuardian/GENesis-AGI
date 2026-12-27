@@ -1500,3 +1500,86 @@ async def test_an_empty_scan_prunes_failure_streaks(sessions_root, monkeypatch):
     assert result.files_processed == 0
     assert mod._FAILED_RUNS == {}
     assert mod.stuck_sessions() == {}
+
+
+# ── #6118: the backlog is the observer's only retry path ──
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_run_writes_no_dead_letter_and_keeps_its_batch(
+    sessions_root, monkeypatch, db
+):
+    """Every provider fails: the batch stays in the observer's backlog and
+    the router writes no dead-letter row for it. Through the REAL Router and
+    a real dead-letter queue, with the shipped observer profile. The same
+    router is then shown to dead-letter a call that does not ask otherwise,
+    so the zero is the observer's doing and not an unwired queue."""
+    import genesis.memory.session_observer as mod
+    from genesis.db.crud import dead_letter as dl_crud
+    from genesis.routing.circuit_breaker import CircuitBreakerRegistry
+    from genesis.routing.dead_letter import DeadLetterQueue
+    from genesis.routing.degradation import DegradationTracker
+    from genesis.routing.router import Router
+    from genesis.routing.types import (
+        BudgetStatus,
+        CallResult,
+        CallSiteConfig,
+        ProviderConfig,
+        RoutingConfig,
+    )
+
+    site_cfg, profile = _shipped_observer_profile()
+    providers = {
+        "down": ProviderConfig(
+            name="down", provider_type="test", model_id="m",
+            is_free=True, rpm_limit=None, open_duration_s=120,
+        )
+    }
+    config = RoutingConfig(
+        providers=providers,
+        call_sites={
+            "21_session_observer": CallSiteConfig(
+                id="21_session_observer", chain=["down"],
+                retry_profile=site_cfg.retry_profile,
+            )
+        },
+        retry_profiles={site_cfg.retry_profile: profile},
+    )
+
+    class _Delegate:
+        def __init__(self):
+            self.calls = 0
+
+        async def call(self, provider, model_id, messages, **kwargs):
+            self.calls += 1
+            return CallResult(success=False, status_code=503, error="down")
+
+    class _CostTracker:
+        db = None
+
+        async def check_budget(self):
+            return BudgetStatus.UNDER_LIMIT
+
+        async def record(self, *args, **kwargs):
+            pass
+
+    delegate = _Delegate()
+    router = Router(
+        config=config,
+        breakers=CircuitBreakerRegistry(providers, persist=False, restore_state=False),
+        cost_tracker=_CostTracker(), degradation=DegradationTracker(),
+        delegate=delegate, dead_letter=DeadLetterQueue(db),
+    )
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert delegate.calls == 1 and result.errors == 1
+    assert await dl_crud.count_pending(db) == 0
+    assert _kept(f) == [_obs(i) for i in range(3)]
+
+    # The queue is wired: a call that does not suppress it is dead-lettered.
+    await router.route_call("21_session_observer", [{"role": "user", "content": "x"}])
+    assert await dl_crud.count_pending(db) == 1

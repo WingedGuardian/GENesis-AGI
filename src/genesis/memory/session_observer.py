@@ -679,7 +679,10 @@ async def _send_batch(
     within the run (see the constant, ``_attempt_timeout_seconds`` and the
     ``session_observer`` retry profile).
     False when the call did not succeed, ran out of time, or its reply was not
-    the asked-for JSON, so the caller keeps the batch.
+    the asked-for JSON, so the caller keeps the batch. That kept batch, in the
+    session's backlog file, is the only retry path: the call asks the router
+    not to dead-letter an exhausted chain, which would store the same batch a
+    second time.
     A note that fails to store is counted and skipped: the call itself
     succeeded, so re-sending the batch would repeat the notes that did store.
     """
@@ -693,6 +696,7 @@ async def _send_batch(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
                 timeout=_attempt_timeout_seconds(timeout_s),
+                suppress_dead_letter=True,
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.
