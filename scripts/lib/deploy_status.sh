@@ -24,21 +24,22 @@
 # Imported once and kept, so a new copy loads only with a restart:
 _RUNTIME_RELOAD_SCRIPTS=(
     scripts/hooks/secret_scrub.py    # retained by transcript_analytics.scrub
-    scripts/lib/index_marker.py      # imported by surplus/jobs/gitnexus.py (and disk_reclaim.py)
-    scripts/lib/index_marker_cli.py  # retained queue CLI dispatch through the facade loader
-    scripts/lib/index_marker_legacy.py # retained by index_marker's registered sibling loader
-    scripts/lib/index_marker_legs.py # retained provider-leg transactions on that connection
-    scripts/lib/index_marker_retry.py # retained supervised grant and settlement transactions
-    scripts/lib/index_marker_recovery.py # retained provider safety and control-completion transactions
-    scripts/lib/index_marker_execution.py # retained native journal transactions on that connection
-    scripts/lib/code_intel_execution.py # retained report validator imported by the queue
-    scripts/lib/code_intel_scope.py # retained original-lifetime collector loaded by queue gates
-    scripts/lib/code_intel_cbm_admission.py # retained by that report validator as well as fresh managed calls
     scripts/hooks/worktree_claim.py  # loaded at import by observability/worktree_ownership_config.py
 )
 # Read or run afresh on every use, so a new copy is live at once, no restart:
 _RUNTIME_FRESH_SCRIPTS=(
     scripts/disk_reclaim.py               # run by autonomy/remediation.py
+    # disk_reclaim imports the queue in its own process. No surplus job retains it.
+    scripts/lib/index_marker.py
+    scripts/lib/index_marker_cli.py
+    scripts/lib/index_marker_legacy.py
+    scripts/lib/index_marker_legs.py
+    scripts/lib/index_marker_retry.py
+    scripts/lib/index_marker_recovery.py
+    scripts/lib/index_marker_execution.py
+    scripts/lib/code_intel_execution.py    # report validator imported by the queue
+    scripts/lib/code_intel_scope.py        # on-demand collector loaded by queue gates
+    scripts/lib/code_intel_cbm_admission.py # used by the report validator and managed commands
     scripts/cc-slot.sh                    # run by board/launcher (a systemd-run unit per launch)
     scripts/premise_gate.py               # run by board/launcher/probes.py per Build move
     scripts/cc_exit_capture.sh            # run in every cc-slot.sh pane when claude exits

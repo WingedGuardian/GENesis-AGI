@@ -180,6 +180,9 @@ class TestLastResortTier:
             p = t.path.resolve()
             assert p != uv and uv not in p.parents and p not in uv.parents, t
 
+    def test_retired_gitnexus_index_is_preserved_for_rollback(self):
+        assert all(t.path.name != ".gitnexus" for t in _mod._CACHE_TARGETS)
+
     def test_index_caches_are_last_resort_tier(self):
         tiers = {
             t.tier
@@ -221,7 +224,6 @@ class TestLastResortTier:
         with sqlite3.connect(home / "index-requests" / "queue.sqlite3") as db:
             assert db.execute("SELECT provider FROM pending ORDER BY provider").fetchall() == [
                 ("cbm",),
-                ("gitnexus",),
             ]
 
     def test_empty_last_resort_cache_does_not_drop_rebuild_marker(self, tmp_path):
@@ -260,7 +262,7 @@ class TestLastResortTier:
         with patch.dict(_mod.os.environ, {"GENESIS_HOME": str(home)}):
             import index_marker
 
-            assert {row["provider"] for row in index_marker.list_markers()} == {"cbm", "gitnexus"}
+            assert {row["provider"] for row in index_marker.list_markers()} == {"cbm"}
         assert not spools[0].exists()
 
     def test_runner_cannot_consume_marker_during_last_resort_deletion(self, tmp_path):
@@ -288,7 +290,6 @@ class TestLastResortTier:
         with sqlite3.connect(home / "index-requests" / "queue.sqlite3") as db:
             assert db.execute("SELECT provider FROM pending ORDER BY provider").fetchall() == [
                 ("cbm",),
-                ("gitnexus",),
             ]
 
     def test_active_runner_at_critical_threshold_returns_failure_signal(self, tmp_path):

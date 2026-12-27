@@ -2,16 +2,14 @@
 # code_intel_runner.sh — idle-gated consumer of code-intel index requests.
 #
 # Run every ~5 min by genesis-code-intel.timer. Triggers (post-commit hook,
-# setup, the gitnexus surplus job, disk_reclaim) no longer spawn indexers; they
+# setup, deploy and disk_reclaim) queue only Codebase Memory. They
 # drop a marker via scripts/lib/index_marker.py. THIS runner is the only thing
 # that consumes a marker and invokes the locked+capped entrypoint — and only
 # when the box is idle, so a reindex can never storm the container the way the
 # per-commit fire-and-forget spawns did (host load 136, 70 D-state procs).
 #
-# This intermediate binary still refuses automatic consumption at readiness.
-# The checked consumer below is prepared for the later complete protocol: one
-# provider per typed claim and complete context-bound native outcomes. Recovery
-# selection and the final physical exclusion gate still precede positive readiness.
+# The supervised schema cutover must publish readiness before consumption.
+# Old GitNexus requests stay pending for supervised rollback.
 
 set -u
 
@@ -289,6 +287,10 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     listed_repo="${_MARKERS[i+3]}"
     provider="${_MARKERS[i+4]}"
     age="${_MARKERS[i+5]}"
+    # Retain legacy legs without charging attempts or skipping recovery above.
+    if [ "$provider" = gitnexus ] && [ "${GENESIS_GITNEXUS_INDEXING:-}" != 1 ]; then
+        continue
+    fi
     if [ "$provider" = cbm ] && _cbm_disabled "$listed_repo"; then
         _log "CBM unavailable — leaving request pending (reason above): $listed_repo"
         continue

@@ -503,6 +503,31 @@ runtime. Current-install tests are not a separate Python 3.10 runtime qualificat
 
 ## Queued indexing
 
+### GitNexus retirement and rollback
+
+Installation, Claude setup, post-commit, code-only deploys that advance
+the checkout and last-resort cache reclaim request only Codebase Memory.
+The surplus scheduler no longer requests GitNexus reindexes. The hourly
+and startup marker cleanup remains available for older installations and
+does not invoke GitNexus. Last-resort cache reclaim preserves the GitNexus
+database because the runner no longer rebuilds it automatically.
+
+The runner reconciles previous executions and validates the entire queue
+before skipping pending GitNexus legs. A mixed request can still run its
+Codebase leg. Pending GitNexus work stays visible in `list-legs`, with no
+new attempt, completion or provider-held alert from the skip. An already
+running worker can finish. Inspect `status-recovery` before rollback.
+
+For supervised rollback, the exact setting `GENESIS_GITNEXUS_INDEXING=1`
+in the runner environment permits claiming **all** eligible retained
+GitNexus requests during that run. Review the backlog and provider pin
+first. The setting does not enqueue work, lift safety holds, bypass
+resource checks or change client startup. Leave it unset in normal
+operation. Older deployed runner versions lack this filter, so stop the
+timer before reverting to one and review retained requests before resuming.
+
+### Queue protocol
+
 Schema 3 stores Codebase and GitNexus requests as separate provider legs in the
 existing SQLite queue. A `both` enqueue creates both legs in one transaction.
 Coalescing keeps each leg's strongest requested mode, earliest request time and
@@ -1546,6 +1571,8 @@ Physical/control exclusion remains independent of provider coverage. This
 operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
+
+This adapter remains for supervised rollback and recovery.
 
 After the GitNexus native process exits successfully and the reporter records
 the terminal outcome, the reporter compares the worker cgroup's peak memory

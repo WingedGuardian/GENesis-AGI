@@ -120,6 +120,18 @@ async def test_long_interval_jobs_use_restart_safe_crontriggers(db):
         sched._scheduler.shutdown(wait=False)
 
 
+async def test_retired_gitnexus_has_no_scheduled_indexing(db):
+    sched, _ = _make_scheduler(db)
+    with patch.object(sched, "run_gitnexus_strip", new_callable=AsyncMock):
+        await sched.start()
+    try:
+        assert sched._scheduler.get_job("gitnexus_reindex") is None
+        assert sched._scheduler.get_job("gitnexus_strip") is not None
+        assert sched._scheduler.get_job("schedule_code_index") is not None
+    finally:
+        await sched.stop()
+
+
 async def test_run_gitnexus_strip_cleans_both_files(db, tmp_path, monkeypatch):
     """run_gitnexus_strip removes marker blocks from CLAUDE.md AND AGENTS.md
     (safety net behind .gitnexusrc; AGENTS.md is hand-curated markerless, so

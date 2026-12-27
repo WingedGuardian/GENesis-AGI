@@ -137,10 +137,6 @@ EXEMPT: dict[tuple[str, str], str] = {
         "named in the operator step an unready engine reports; an operator or the "
         "browser-stack unit runs it, never the server"
     ),
-    ("surplus/jobs/gitnexus.py", "scripts/lib"): (
-        "put on sys.path to import index_marker; every bare import of a scripts/ "
-        "module is checked on its own below"
-    ),
     ("observability/snapshots/deploy_health.py", "scripts/systemd"): (
         "a TIER2 pathspec, and a per-snapshot glob of the template NAMES for the "
         "missing-units report: no template content or script there is read or run"
@@ -561,7 +557,7 @@ def test_listed_sibling_helper_calls_bind_only_the_declared_literal_shape(tmp_pa
     assert _named_by_listed(['scripts/lib/facade.py']) == ({'scripts/lib/helper.py'} if expected else set())
 
 
-def test_every_retained_facade_sibling_is_recognized_and_reloadable():
+def test_every_queue_facade_sibling_is_recognized_and_read_afresh():
     facade = 'scripts/lib/index_marker.py'
     tree = ast.parse((REPO/facade).read_text())
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
@@ -574,9 +570,9 @@ def test_every_retained_facade_sibling_is_recognized_and_reloadable():
         filename = call.args[1].value
         assert filename and Path(filename).name == filename
         declared.add(Path(facade).with_name(filename).as_posix())
-    assert 'scripts/lib/code_intel_scope.py' in declared  # Includes the on-demand retained declaration.
+    assert 'scripts/lib/code_intel_scope.py' in declared  # Includes the on-demand declaration.
     assert _named_by_listed([facade]) == declared
-    assert declared <= set(_bash_array('_RUNTIME_RELOAD_SCRIPTS'))
+    assert {facade, *declared} <= set(_bash_array('_RUNTIME_FRESH_SCRIPTS'))
 
 
 def test_every_listed_script_is_consumed_and_exists():
@@ -676,6 +672,11 @@ def test_the_scan_sees_each_shape_it_claims(tmp_path):
 # Named here so a parametrization cannot come up empty (an empty list would
 # collect no case and read as a pass); a test keeps them equal to the lists.
 _RELOAD = (
+    "scripts/hooks/worktree_claim.py",
+    "scripts/hooks/secret_scrub.py",
+)
+_FRESH = (
+    "scripts/disk_reclaim.py",
     "scripts/lib/index_marker.py",
     "scripts/lib/index_marker_cli.py",
     "scripts/lib/index_marker_legacy.py",
@@ -686,11 +687,6 @@ _RELOAD = (
     "scripts/lib/code_intel_execution.py",
     "scripts/lib/code_intel_scope.py",
     "scripts/lib/code_intel_cbm_admission.py",
-    "scripts/hooks/worktree_claim.py",
-    "scripts/hooks/secret_scrub.py",
-)
-_FRESH = (
-    "scripts/disk_reclaim.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
     "scripts/cc_exit_capture.sh",
@@ -871,7 +867,7 @@ def test_a_pull_of_an_unlisted_script_leaves_the_bracket_valid(station):
 
 @pytest.mark.parametrize("reload_path", _RELOAD[:2])
 def test_a_deploy_of_an_imported_script_restarts(station, reload_path):
-    """index_marker is imported once and kept, so a new copy needs a restart."""
+    """The server keeps each imported hook in memory until restart."""
     _seed(station, reload_path)
     tip = _advance_upstream(station, "script", {reload_path: "# v2\n"})
     r = _run(station, env=_env(station, GIT_COMMITTER_DATE=_later(station, 180)))
@@ -881,10 +877,11 @@ def test_a_deploy_of_an_imported_script_restarts(station, reload_path):
     assert _restarted(station), r.stdout
 
 
-def test_a_deploy_of_a_script_run_afresh_does_not_restart(station):
-    """disk_reclaim runs as a new process each time: a restart would buy nothing."""
-    _seed(station, _FRESH[0])
-    tip = _advance_upstream(station, "script", {_FRESH[0]: "# v2\n"})
+@pytest.mark.parametrize("path", ["scripts/disk_reclaim.py", "scripts/lib/index_marker.py"])
+def test_a_deploy_of_a_script_run_afresh_does_not_restart(station, path):
+    """disk_reclaim and its queue facade load in a new process on each run."""
+    _seed(station, path)
+    tip = _advance_upstream(station, "script", {path: "# v2\n"})
     r = _run(station, env=_env(station, GIT_COMMITTER_DATE=_later(station, 180)))
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert _git(station["root"], "rev-parse", "HEAD") == tip
