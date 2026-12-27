@@ -6,7 +6,7 @@ Guardian gets 409s and cannot see the owner's tap on its question, so this bot
 writes the tap to the folder it shares with the host
 (``~/.genesis/shared/guardian/taps.jsonl``). The Guardian reads that file each
 check and decides whether the tap answers its CURRENT question: the nonce in the
-button, the message and the chat must all match its own record. This bot cannot
+button and the chat must match its own record. This bot cannot
 tell whether the question is still open, so it never says a tap was acted on.
 
 When the write fails, the Guardian would never see the tap. This bot then stops
@@ -43,6 +43,12 @@ PAUSE_LOG = Path("~/.genesis/telegram_pauses.jsonl").expanduser()
 
 PAUSE_LOG_MAX_BYTES = 256 * 1024  # a line is ~90 bytes: thousands of pauses, newest half kept
 PAUSE_S = 900.0  # 15 minutes (owner ruling 2026-12-13)
+# After a pause for a question, another tap on it pauses again only this much
+# later: past the pause and the re-tap it asks for, and before the Guardian's
+# 4 h reminder, which carries the same nonce (#6007). Keep it below the
+# Guardian's _GATE_REMINDER_S (guardian/check.py, 4 * 3600.0), or a tap on a
+# reminder could find its pause still spent.
+REPAUSE_S = 3600.0
 MAX_AGE_S = 24 * 3600.0  # Telegram keeps an unconfirmed update for 24 h
 MAX_BYTES = 64 * 1024
 # A write that takes longer (a stalled host disk behind the mount) counts as failed.
@@ -52,10 +58,11 @@ WRITE_DEADLINE_S = 10.0
 TAP_RE = re.compile(r"guardian:(APPROVE|DENY|READ):([0-9a-f]{12})")
 _LEGACY = ("guardian:APPROVE", "guardian:DENY")
 
-# Nonces this process paused for (a pause that actually started). After a pause the bot reads the
-# owner's re-tap, which the Guardian already read directly; with the folder still
-# broken that tap must not pause again and ask for yet another tap. A Guardian
-# reminder carries a new nonce, so it gets its own pause. Kept for the process
+# Nonces this process paused for (a pause that actually started), with when. After a pause the
+# bot reads the owner's re-tap, which the Guardian already read directly; with the
+# folder still broken that tap must not pause again and ask for yet another tap.
+# A Guardian reminder keeps the nonce, so a tap on the same nonce pauses again
+# once REPAUSE_S has passed. Kept for the process
 # lifetime (one entry per started pause, at most one per 15 minutes: under
 # 20 KiB a day even if paused around the clock) and lost on restart.
 _paused_for: dict[str, float] = {}
@@ -110,7 +117,7 @@ async def handle_guardian_tap(ctx, update, query) -> None:
 
     reason = "owner_read_request" if written else "relay_write_failed"
     nonce = match.group(2)
-    if nonce in _paused_for:
+    if time.time() - _paused_for.get(nonce, float("-inf")) < REPAUSE_S:
         log.warning("Guardian tap %s: already paused once for this question; not again", data)
         await _answer(
             query,

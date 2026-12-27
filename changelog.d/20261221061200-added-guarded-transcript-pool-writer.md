@@ -1,0 +1,1 @@
+- Add opt-in verified all-project capture before off-site checks, with create-only dated snapshots, warnings for conflicting transcript versions and reporting for omitted stale settings.

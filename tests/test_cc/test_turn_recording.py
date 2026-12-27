@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from genesis.cc import managed_session
+from genesis.cc import managed_session, turn_record
 from genesis.cc.direct_session import DirectSessionRunner
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.turn_capture import TurnCapture
@@ -262,7 +262,7 @@ async def test_a_stuck_init_write_is_cancelled_and_written_from_memory(native_fi
     """AM-1: finalize waits a bounded time, cancels the stuck write, and writes the
     session id itself in its own statement."""
     runner, db, invoker = native_file
-    monkeypatch.setattr(managed_session, "_INIT_WRITE_WAIT_S", 0.2)
+    monkeypatch.setattr(turn_record, "INIT_WRITE_WAIT_S", 0.2)
     stuck = asyncio.Event()
 
     async def never(*_a, **_k):
@@ -411,7 +411,7 @@ async def test_a_contained_turn_keeps_only_a_lower_bound():
     cap = TurnCapture()
     cap.observe(init())
     cap.observe(assistant("m1", 2, 35))
-    columns, extra = await managed_session._run_record(
+    columns, extra = await turn_record.run_record(
         SimpleNamespace(contained_peer=True), DirectSessionResult(session_id="x"), "failed", cap
     )
     assert "input_tokens" not in columns and "output_tokens" not in columns
@@ -462,14 +462,14 @@ async def test_finalize_commits_even_when_the_run_record_fails(native_file, monk
     would keep the runner slot until the next boot); the fallback applies the same
     rule without the file read, so the reported figures still land."""
     runner, db, invoker = native_file
-    real = managed_session._run_record
+    real = turn_record.run_record
 
     async def broken(*args, read_transcript=True, **kwargs):
         if read_transcript:
             raise RuntimeError("synthetic: run record unavailable")
         return await real(*args, read_transcript=False, **kwargs)
 
-    monkeypatch.setattr(managed_session, "_run_record", broken)
+    monkeypatch.setattr(turn_record, "run_record", broken)
 
     async def run(invocation, on_event=None):
         await on_event(init())
@@ -631,7 +631,7 @@ async def test_an_unreadable_transcript_is_logged(native_file, caplog):
     invoker.run_streaming.side_effect = run
     req = request(timeout_s=2)
     sid = await prepare(db, req)
-    with caplog.at_level("WARNING", logger="genesis.cc.managed_session"):
+    with caplog.at_level("WARNING", logger="genesis.cc.turn_record"):
         await runner.adopt(sid, req)
         await _settled(runner, sid)
     _, meta = await _row(db, sid)
@@ -645,7 +645,7 @@ async def test_the_fallback_never_writes_an_unreported_zero_cost(native_file, mo
     async def broken(*_a, **_k):
         raise RuntimeError("synthetic: run record unavailable")
 
-    monkeypatch.setattr(managed_session, "_run_record", broken)
+    monkeypatch.setattr(turn_record, "run_record", broken)
 
     async def run(invocation, on_event=None):
         await on_event(init())

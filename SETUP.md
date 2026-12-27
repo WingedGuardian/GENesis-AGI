@@ -252,12 +252,23 @@ Requires `smbclient` (`sudo apt-get install smbclient`).
 
 Off-site snapshots are written under `<share>/Genesis/<host>/`, where `<host>`
 defaults to the machine's hostname. **If you back up two machines that share a
-hostname to the same NAS, give each a distinct label** or their retention prunes
-will delete each other's snapshots:
+hostname to the same NAS, give each a distinct label** so backups and restores
+use separate host directories:
 ```
 GENESIS_BACKUP_NAS_HOST=this-machine-label
 ```
-(`restore.sh` reads the same variable to find the source snapshot dir.)
+`restore.sh` uses the same label to find the source snapshot directory.
+Use ASCII letters, digits, periods, underscores or hyphens. The labels `.` and
+`..` are invalid. For verified publication, start with a letter or digit.
+
+The default transcript writer uses flat dated snapshots. For opt-in verified
+all-project capture, first qualify the storage backend, commission its
+generation, and seed a frozen copy of the retained captures. Keep the
+writable capture directory separate from the read-only seed inputs. Verified
+mode captures locally even during storage outages. Preserve that directory
+and check the backup log for conflicting transcript versions and omitted
+optional settings before relying on a new date. Follow the
+[transcript backup and restore procedures](docs/reference/transcript-restore.md#enable-verified-publication).
 
 **Extra directories (optional).** To keep install-local data no other backup
 section knows about, list directories under your home directory, separated by
@@ -291,7 +302,13 @@ A listed directory is skipped with a warning when it:
   `tarfile` has the 2025 extraction-filter fixes (CPython 3.12.11 or later, or a
   distribution backport). The machine you restore onto needs one too.
 
-A skipped directory is simply absent from that snapshot; older snapshots keep it
+**Linked user configuration in verified mode.** If `~/.genesis/config` is a
+symlink, list the actual directory under your home in
+`GENESIS_BACKUP_EXTRA_DIRS`. That archive is required for a verified date.
+Check the [recovery steps](docs/reference/transcript-restore.md#enable-verified-publication)
+before relying on it. Other extra directories remain optional.
+
+A skipped optional directory is simply absent from that snapshot; older snapshots keep it
 until retention drops them. None of this fails the backup, but each skip, and
 each archive that fails to upload, marks the off-site copy `partial`
 (`offsite_confirmed: false`, `extras_complete: false`) and sends the off-site

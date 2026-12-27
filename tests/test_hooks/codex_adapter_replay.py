@@ -204,7 +204,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # sides' merge-arm changes are kept (the narrowing's commit-list cache and the
 # base-change memo are both cleared in `main`); merge segments only, so the push
 # allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "e66ac30eb7a146cdb8bf519dc67f9e26fcceb767a634b42c86dfe7b5ad7042d4"
+# Re-pinned for #6034: `main`'s merge arm asks whether a fork pull request changes
+# a CI-defining file (before the CI block, and again once the head is bound), and
+# the override log names that condition; merge segments only, so the push
+# allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "9530869d56f22015ee392e09f5297a6ce222a64f0136cc323295c616a3861a08"
 
 
 def direct_publishing_allowance(request, guard):
@@ -392,6 +396,15 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _has_internal_symlink(path, root):
+    cur = root
+    for part in path.relative_to(root).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def fixture_manifest(guard):
     """Describe the actual fixture tree; never copy missing/poisoned helpers in."""
     hooks = guard.parent
@@ -400,7 +413,7 @@ def fixture_manifest(guard):
     canonical = ROOT / "scripts" if parent_layout else ROOT / "scripts/hooks"
     actual = {str(p.relative_to(root)): sha(p) for p in root.rglob("*")
               if p.is_file() and not p.is_symlink() and "__pycache__" not in p.parts
-              and not any(part.is_symlink() for part in p.parents if part != root)}
+              and not _has_internal_symlink(p, root)}
     expected = {str(p.relative_to(canonical)): sha(p) for p in canonical.rglob("*")
                 if p.is_file() and "__pycache__" not in p.parts and not p.is_symlink()}
     texts = [str((root / name).read_text()) for name in actual if name.endswith(".py")]
