@@ -559,8 +559,9 @@ class TestCCSubprocessTreeKill:
     it. Same for the `claude auth status` pre-flight probe."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["prevent", "allow"])
     @pytest.mark.parametrize("resolved", [None, {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}])
-    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved) -> None:
+    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved, mode) -> None:
         import asyncio as _asyncio
         from unittest.mock import AsyncMock, MagicMock
 
@@ -590,6 +591,7 @@ class TestCCSubprocessTreeKill:
             AsyncMock(return_value=resolved),
         )
         monkeypatch.setenv("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS", "1")
+        monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
 
         captured: dict = {}
         proc = MagicMock()
@@ -621,7 +623,11 @@ class TestCCSubprocessTreeKill:
         # No fork subagents in the owner-absent recovery brain; the exact rule,
         # never a bare "Agent" (that would remove every subagent).
         argv = captured["argv"]
-        assert argv[argv.index("--disallowedTools") + 1] == "Agent(fork)"
+        # One value, comma-joined: the fork entry, and in prevent the tools that
+        # schedule a later turn (#5948, A5); the one-turn assignments in its env.
+        expected = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if mode == "prevent" else "Agent(fork)"
+        assert argv[argv.index("--disallowedTools") + 1] == expected
+        assert (captured["env"].get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == "1") is (mode == "prevent")
         # The flag is variadic: an option must follow it, never the prompt.
         assert argv[argv.index("--disallowedTools") + 2].startswith("-")
         if resolved:

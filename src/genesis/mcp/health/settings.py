@@ -401,6 +401,25 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per guarded call
     ),
+    "headless_background": SettingsDomain(
+        name="headless_background",
+        description=(
+            "Background work in headless Claude Code launches — `mode` prevent/allow. "
+            "prevent (default): every headless launch Genesis makes runs one turn: "
+            "Claude Code's background tasks and workflows off, a 2-hour per-call "
+            "shell maximum, and ScheduleWakeup, CronCreate, CronDelete, "
+            "RemoteTrigger, Monitor and PushNotification denied (the Ego window "
+            "session is exempt). allow: launch as before, where a run can take "
+            "more turns after its first answer and only one is recorded. Read by "
+            "every launch — takes effect at the next one, no restart. "
+            "GENESIS_HEADLESS_BACKGROUND (prevent|allow) in the environment of "
+            "the process that starts a launch outranks this setting. The host Guardian follows only its "
+            "own environment and overlay."
+        ),
+        config_filename="headless_background.yaml",
+        readonly=False,
+        needs_restart=False,  # read by every launch
+    ),
     "worktree_ownership": SettingsDomain(
         name="worktree_ownership",
         description=(
@@ -1611,6 +1630,20 @@ def _validate_mcp_staleness_guard(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_headless_background(changes: dict) -> list[str]:
+    """Validate headless-background lever changes (see
+    genesis.cc.headless_background_config). One key, `mode`."""
+    from genesis.cc.headless_background_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key != "mode":
+            errors.append(f"Unknown key '{key}'. Valid: mode")
+        elif value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_worktree_ownership(changes: dict) -> list[str]:
     """Validate worktree-ownership lever changes (see
     genesis.observability.worktree_ownership_config)."""
@@ -2484,6 +2517,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "cc_foreground_reaper": _validate_cc_foreground_reaper,
     "youtube_fetch": _validate_youtube_fetch,
     "mcp_staleness_guard": _validate_mcp_staleness_guard,
+    "headless_background": _validate_headless_background,
     "worktree_ownership": _validate_worktree_ownership,
     "tz_align": _validate_tz_align,
     "main_checkout_guard": _validate_main_checkout_guard,
@@ -2690,6 +2724,24 @@ async def _impl_settings_update(
             # concurrent write cannot change what "turns it on" means in between.
             # Best-effort: a session with a shell can still edit the YAML itself;
             # the effective-state alert (awareness tick) is the backstop.
+            if (
+                domain == "headless_background"
+                and not dry_run
+                and changes.get("mode") == "allow"
+            ):
+                from genesis.caller_context import caller_context
+
+                # allow turns background work and the future-turn tools back on
+                # for every headless launch (#5948); like the other loosening
+                # levers, only an owner-attended session may choose it.
+                if caller_context().unsupervised_dispatched:
+                    return {
+                        "domain": domain,
+                        "error": (
+                            "Setting headless_background to allow requires an owner-attended "
+                            "session (prevent is always allowed)"
+                        ),
+                    }
             if domain == "file_viewer_secrets" and not dry_run:
                 from genesis.caller_context import caller_context
 

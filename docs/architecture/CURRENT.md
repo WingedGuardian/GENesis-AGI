@@ -1664,14 +1664,41 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (default 600s) SIGKILLs a dispatched
   Workflow/subagent mid-run with a partial result. `CCInvocation.bg_wait_ceiling_ms`
   now owns it, clamped below `timeout_s` so graceful truncation precedes the hard
-  kill; the background lane (direct_session) sets it to the full budget so long work
-  (deep-research) runs to completion. A hit sets `CCOutput.bg_truncated` → a visible
+  kill; the background lane (direct_session) sets it to the full budget. Since
+  #5948 a dispatched session has no background tasks and no `Workflow` tool by
+  default (next bullet), so research there runs its helpers in the foreground
+  inside the one turn, and the ceiling binds only in the lever's `allow` mode or
+  for a source the launch pins miss. A hit sets `CCOutput.bg_truncated` → a visible
   user notice + a `cc.bg_truncated` event. Foreground turns keep the 600s default so a
   conversational turn never lingers holding the per-session lock, and instead route long
   research to the background lane (`conversation._BG_RESEARCH_ROUTING`, gated on
   `origin_delivery_supported` = Telegram-only, matching the delivery resolver, via
   `direct_session_run(profile="research", deliver_to_origin=true)`).
   Origin: the 2026-07-20 silent-death of a Telegram deep-research run.
+- **One turn per headless run** (`cc/child_env.py`, lever
+  `cc/headless_background_config.py`, #5948): a `claude -p` run can take more
+  turns after its first answer (one per finished background task, Monitor event,
+  wakeup or workflow), and Genesis records one answer per run. In the
+  `headless_background` lever's `prevent` mode (default) every headless launch
+  Genesis makes carries `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
+  `CLAUDE_CODE_DISABLE_WORKFLOWS=1` and `BASH_MAX_TIMEOUT_MS=7200000`, and denies
+  `Agent(fork)` plus `child_env.NO_FUTURE_TURNS` (ScheduleWakeup, CronCreate,
+  CronDelete, RemoteTrigger, Monitor, PushNotification): through
+  `pin_dispatched_env` for every launcher, in the invoker's settings layer (env
+  and a `permissions.deny` derived from those pins, so one read of the lever
+  decides both and the allowlist check verifies the launched file), and as one
+  comma-joined `--disallowedTools` value at the six command sites (Guardian
+  diagnosis and canary, dashboard update launch and its generated script,
+  remote-module command, experimentation router). A shell command is then
+  stopped at its limit, 2 minutes unless the call asks for up to 2 hours; a
+  longer job runs with `nohup … &` and a foreground wait loop, and work longer
+  than a turn goes to `direct_session_run`. The two update launches also carry a
+  2-hour default limit in both modes (`child_env.UPDATE_SHELL_ENV`, #6124). The
+  Ego window session reads every turn and is exempt (`without_single_turn`).
+  `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
+  process outranks the config file; the host Guardian follows only its own
+  environment and overlay. The streaming path still takes the first result and
+  the non-streaming path the last (#6069 tracks reading every turn).
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
