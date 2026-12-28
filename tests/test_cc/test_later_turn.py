@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
 from genesis.cc.later_turn import (
     BACKGROUND_TASK,
     LATER_RESULT,
@@ -15,7 +16,6 @@ from genesis.cc.later_turn import (
     mark_for,
     report_later_turn,
 )
-
 from genesis.runtime import GenesisRuntime
 
 _LOGGER = "genesis.cc.later_turn"
@@ -119,3 +119,19 @@ async def test_a_failing_bus_never_raises(monkeypatch, caplog):
     caplog.set_level(logging.WARNING, logger=_LOGGER)
     await report_later_turn(LATER_RESULT, "sess-3")
     assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_private_run_is_recorded_without_its_session_id(bus, caplog):
+    """Inside private_execution() (every managed peer session) the mark is still
+    logged once and emitted once, and the provider session id appears in neither."""
+    from genesis.util.execution_privacy import private_execution
+
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    with private_execution():
+        await report_later_turn(LATER_RESULT, "private-sess")
+    lines = _warnings(caplog)
+    assert len(lines) == 1 and LATER_RESULT in lines[0].getMessage()
+    assert "private-sess" not in lines[0].getMessage()
+    bus.emit.assert_awaited_once()
+    assert bus.emit.await_args.kwargs == {"cc_session_id": "(private)", "mark": LATER_RESULT}

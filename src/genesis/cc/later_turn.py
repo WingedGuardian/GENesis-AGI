@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 LATER_RESULT = "later_result"
 #: The stream listed a background task before the result Genesis took.
 BACKGROUND_TASK = "background_task"
+#: Stands in for the session id of a run inside ``private_execution()``.
+PRIVATE_SESSION = "(private)"
 
 
 def is_later_result(result: Any) -> bool:
@@ -57,10 +59,19 @@ async def report_later_turn(mark: str, cc_session_id: str) -> None:
 
     The event reaches the bus the way ``cc.bg_truncated`` does (the runtime
     singleton, never constructed here); where there is no bus (the host
-    Guardian, a script, tests) the WARNING line is the record. Never raises.
+    Guardian, a script, tests) the WARNING line is the record. Inside
+    ``private_execution()`` (every managed peer session) both still happen, with
+    the session id withheld. Never raises.
     """
     if not mark:
         return
+    # Inside private_execution() the provider session id stays out of logs and
+    # events, as the invoker's identity recorder keeps it out; the mark itself
+    # is content-free and still recorded (spec D8 as amended by AM-15).
+    from genesis.util.execution_privacy import private_execution_active
+
+    if private_execution_active():
+        cc_session_id = PRIVATE_SESSION
     logger.warning(
         "CC run shows a later turn (%s), session %s: the answer kept may not be "
         "the session's last word",
