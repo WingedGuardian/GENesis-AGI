@@ -477,6 +477,7 @@ _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
         "nodatacow_monitor",
         "pid_budget_monitor",
         "procedure_rebuild",
+        "sessions_budget_monitor",
         "settings_guard",
         # The file-viewer secrets-lever alert (settings writers + awareness tick).
         "file_viewer_secrets_guard",
