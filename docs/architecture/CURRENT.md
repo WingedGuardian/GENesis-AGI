@@ -94,10 +94,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: b75c86d8f 2026-12-25
+verified: 3422b931e 2026-12-27
 ```
 
-The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-12-27 verification covers the prompt buffer's use of the turn kind. The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -366,7 +366,12 @@ Easy-to-forget mechanisms:
   blocks gets no recall (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
   it), recall fired by a peer session's message opens with a line saying so,
   peer messages no longer become trail pivots or ambient folds, and the kind is
-  sent to the server as `trigger` and written to the phase line.
+  sent to the server as `trigger` and written to the phase line. The per-session
+  prompt buffer (`scripts/genesis_urgent_alerts.py`) uses the same classifier and
+  keeps only `human` turns, so session bookmarks and the previous-session topic
+  hint are built from the owner's own prompts; the stop hook reads the buffer's
+  last line as this turn's prompt only when its timestamp is this turn's (with
+  no readable stamp it reads the line as before).
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
   `FTS_MAX_TERMS`): the expanded query (`intent.expand_query`), the raw prompt
   when it becomes the file-keyword lane's base (`_expand_fts_query`), and the
