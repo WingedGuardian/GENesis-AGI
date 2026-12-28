@@ -1,24 +1,36 @@
 # Call-site outage page — the operator lever (#6115).
 #
 # The awareness tick (5 min) reads each call site's attempted calls from the
-# router's trace spans (otel_spans; needs spans on, the default). A call site
-# opens an outage when, in the last `window_minutes`, it made at least
+# router's trace spans (otel_spans; needs spans on, the default).
+#
+# A busy site is failing when, in the last `window_minutes`, it made at least
 # `min_calls` attempted calls, at least `exhausted_share` of them exhausted
-# every provider, the latest is under `recent_minutes` old and the failures span
-# at least `window_minutes - recent_minutes` (a short burst never pages). While
-# an outage is open, a site stays out (or joins it) while its last `min_calls`
-# real attempts within a day are still mostly failing, so a stretch where
-# nothing is tried is never read as recovery. While any site is out there is ONE open outage record:
+# every provider, the latest failure is under `recent_minutes` old and the
+# earliest is at least `window_minutes - recent_minutes` old (failing that long
+# and still failing; a short burst never pages). A rarely called site is
+# failing when its latest attempts within a day are a run of at least
+# `min_calls` failures spanning that long from first to last (one quick burst
+# of failures is not an outage). A site attempted fewer than `min_calls` times
+# a day never counts.
+#
+# The outage opens when a site is failing and stays open until no site has been
+# failing for `cooldown_hours`: providers that come back for an hour and fail
+# again are one outage. The closing message says only that no call site has
+# met the failing rule for that long.
+#
+# While the outage is open there is ONE outage record:
 #   live         writes it critical (one Telegram), sends one reminder a day
-#                while the outage lasts, and one message when every site works
-#                again (only for an outage whose page reached you);
+#                while a site is failing, and one message when it is over (only
+#                for an outage whose page reached you);
 #   propose_only writes it at high (dashboard; the morning report lists it
 #                once) and sends nothing itself;
 #   off          ends any open outage silently.
 # Changing the mode mid-outage starts a fresh record in the new mode.
-# Invalid values degrade to propose_only; a non-positive or non-numeric number
-# falls back to its default. Env kill switch:
-# GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED=1 forces off.
+# Invalid values degrade to propose_only, as does a config file that exists but
+# cannot be read; a non-positive, non-finite or non-numeric number falls back
+# to its default, and `recent_minutes` must stay below `window_minutes`.
+# `window_minutes` is at most 1440 (a day) and `cooldown_hours` at most 168.
+# Env kill switch: GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED=1 forces off.
 # Local overrides: ~/.genesis/config/callsite_outage_notify.local.yaml
 enabled: true
 mode: live
@@ -26,3 +38,4 @@ window_minutes: 60
 min_calls: 3
 exhausted_share: 0.8
 recent_minutes: 15
+cooldown_hours: 24

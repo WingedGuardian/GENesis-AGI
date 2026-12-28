@@ -226,29 +226,39 @@ The provider-outage page sees only providers whose circuit breaker trips, and a
 closes that: the awareness tick (5 min) reads each call site's attempted calls
 from the router's `llm.call` spans (`otel_spans`, only spans carrying
 `attempts`, so shed, cancelled and raising calls count as neither outcome) and
-pages ONCE per outage when one or more call sites have been mostly failing for
-an hour:
+pages ONCE per outage:
 
 ```
-open = in the last 60 min: >= 3 attempted calls, >= 80% exhausted,
-       latest exhausted < 15 min ago, earliest >= 45 min ago
-hold = while an outage is open: the site made >= 3 attempted calls in the
-       last 24 h, the latest failed and >= 80% of its last 3 did
-       (any site meeting this joins the open outage)
-       (either way the site is in the routing config with a keyed provider
-        in its filtered chain)
+failing (busy) = in the last 60 min: >= 3 attempted calls, >= 80% exhausted,
+                 latest failure < 15 min ago, earliest >= 45 min ago
+failing (rare) = the latest attempts within 24 h are a run of >= 3 failures
+                 spanning >= 45 min from first to last (one quick burst is not
+                 an outage); the run ends at the first success, or when its
+                 attempts are a day old; a site attempted fewer than 3 times a
+                 day never counts
+                 (in both cases the site is in the routing config with a keyed
+                  provider in its filtered chain)
 
-any site out  → one open record (critical → one Telegram); text kept current:
-                count, start, every site name, then each site's providers
-                from its latest all_exhausted event
-              → over a day old: one reminder a day
-none out      → after two clean sweeps: end the record; one recovery
-                message if its page reached the owner
-spans off     → nothing changes (no evidence either way)
+a site failing  → one open record (critical → one Telegram); text kept current:
+                  count, start, every site name, then each site's providers
+                  from the all_exhausted event of its latest failed call
+                → over a day old: one reminder a day (best effort; the sweep
+                  retries an hour after a failed send)
+none failing    → the cool-down runs: nothing changes until no site has been
+                  failing for 24 h (cooldown_hours). Failing again inside it is
+                  the same outage. There is no "still out" rule: providers that
+                  return for an hour and fail again made every such rule flap.
+cool-down over  → the record ends; if its page reached the owner, one message:
+                  "no call site has met the failing rule for 24 hours"
+restart         → the last failing moment is found again in the spans, at
+                  five-minute steps and by today's eligibility
+mode change     → the other mode's record ends; sites failing then get a fresh
+                  record in the new mode (live pages once)
+spans off       → nothing changes, and the cool-down does not run
 ```
 
 Settings domain `callsite_outage_notify` (`off | propose_only | live`, plus the
-window, minimum calls, share and recency), env kill switch
+window, minimum calls, share, recency and cool-down), env kill switch
 `GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED`.
 
 ---

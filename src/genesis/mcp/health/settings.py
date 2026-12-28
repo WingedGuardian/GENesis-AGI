@@ -566,13 +566,18 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         description=(
             "Call-site outage page (awareness 5-min band) — `enabled` + `mode` "
             "off/propose_only/live, plus `window_minutes`, `min_calls`, "
-            "`exhausted_share` and `recent_minutes`. A call site is out when most "
-            "of its calls in the window exhausted every provider (429-only "
-            "outages included). live (default) writes ONE critical observation "
-            "per outage (one Telegram), a reminder a day while it lasts and one "
-            "recovery message; propose_only writes it at high and sends nothing; "
-            "off ends an open outage silently. Invalid mode degrades to "
-            "propose_only. Env kill switch GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED=1. "
+            "`exhausted_share`, `recent_minutes` and `cooldown_hours`. A call site "
+            "is failing when most of its calls in the window exhausted every "
+            "provider (429-only outages included), or when a rarely called "
+            "site's latest attempts in a day are `min_calls` or more failures "
+            "in a row spanning `window_minutes - recent_minutes` (45 by "
+            "default). live (default) "
+            "writes ONE critical observation per outage (one Telegram), a "
+            "reminder a day while it lasts and one message once no site has been "
+            "failing for `cooldown_hours`; propose_only writes it at high and "
+            "sends nothing; off ends an open outage silently. Invalid mode, or "
+            "an unreadable config file, degrades to propose_only. Env kill "
+            "switch GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED=1. "
             "Read live each tick — no restart."
         ),
         config_filename="callsite_outage_notify.yaml",
@@ -2502,10 +2507,14 @@ def _validate_context_injection_watch(changes: dict) -> list[str]:
 def _validate_callsite_outage_notify(changes: dict) -> list[str]:
     """Validate call-site outage page lever changes (see
     genesis.routing.exhaustion_notify)."""
-    from genesis.routing.exhaustion_notify import MODES
+    from genesis.routing.exhaustion_notify import (
+        MAX_COOLDOWN_HOURS,
+        MAX_WINDOW_MINUTES,
+        MODES,
+    )
 
     errors: list[str] = []
-    numeric = ("window_minutes", "min_calls", "exhausted_share", "recent_minutes")
+    numeric = ("window_minutes", "min_calls", "exhausted_share", "recent_minutes", "cooldown_hours")
     valid_keys = ("enabled", "mode", *numeric)
     for key, value in changes.items():
         if key not in valid_keys:
@@ -2516,12 +2525,22 @@ def _validate_callsite_outage_notify(changes: dict) -> list[str]:
         elif key == "mode":
             if value not in MODES:
                 errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
-        elif isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
-            errors.append(f"'{key}' must be a positive number")
+        elif (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or value != value  # NaN
+            or value in (float("inf"), float("-inf"))
+            or value <= 0
+        ):
+            errors.append(f"'{key}' must be a positive, finite number")
         elif key == "exhausted_share" and value > 1:
             errors.append("'exhausted_share' must be at most 1")
         elif key == "min_calls" and not isinstance(value, int):
             errors.append("'min_calls' must be a whole number")
+        elif key == "window_minutes" and value > MAX_WINDOW_MINUTES:
+            errors.append(f"'window_minutes' must be at most {MAX_WINDOW_MINUTES} (a day)")
+        elif key == "cooldown_hours" and value > MAX_COOLDOWN_HOURS:
+            errors.append(f"'cooldown_hours' must be at most {MAX_COOLDOWN_HOURS} (a week)")
     if not errors and ({"window_minutes", "recent_minutes"} & changes.keys()):
         from genesis.routing.exhaustion_notify import load_config
 

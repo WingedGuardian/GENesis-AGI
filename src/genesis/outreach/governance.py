@@ -74,7 +74,7 @@ _DEDUP_WINDOWS: dict[str, int] = {
     "telegram_start_failed": 0,
     "telegram_token_rejected": 0,
     "telegram_start_recovered": 0,
-    # Call-site outage page (routing/exhaustion_notify.py): one recovery
+    # Call-site outage page (routing/exhaustion_notify.py): one closing
     # message per ended outage, so no window may drop a second outage's;
     # the reminder is once a day while an outage lasts.
     "callsite_outage_recovered": 0,
