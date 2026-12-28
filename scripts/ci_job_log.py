@@ -40,8 +40,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-_SUMMARY_RE = re.compile(r"^=+ .*(passed|failed|error).*=+\s*$")
+_SUMMARY_RE = re.compile(
+    r"^(?:=+\s*)?"
+    r"(?=.*(?:\b(?:passed|failed|error|errors|skipped|xfailed|xpassed|deselected|rerun)\b"
+    r"|no tests ran))"
+    r".*\bin\s+\d+(?:\.\d+)?s(?:\s*\([^)]*\))?"
+    r"(?:\s*=+)?\s*$"
+)
+_SESSION_START_RE = re.compile(r"^=+ test session starts =+$")
 _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 # Every line of a jobs-logs body carries the runner's timestamp prefix
 # ("2026-12-21T17:36:15.9139843Z <content>") — anchored extraction patterns
 # must match the content, not the prefix, or they never fire on a real log.
@@ -58,15 +66,13 @@ def _terminal_safe(line: str) -> str:
     return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", line)
 
 
-def _gh(argv: list[str]) -> tuple[int, str, str]:
-    # CI logs are exactly the kind of bulk text that can carry invalid UTF-8;
-    # strict decoding would crash main() with a traceback instead of the
-    # readable non-zero exit every failure mode here is required to produce.
-    # backslashreplace keeps the bytes greppable rather than silently dropped.
-    proc = subprocess.run(
-        ["gh", *argv], capture_output=True, text=True, errors="backslashreplace"
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+def _gh(argv: list[str]) -> tuple[int, bytes, str]:
+    # CI logs are exactly the kind of bulk text that can carry invalid UTF-8
+    # and CRLF line endings.  Keep stdout as raw bytes so the saved file is
+    # byte-for-byte what the route served; decode only for analysis and error
+    # messages, with replacement so invalid bytes never crash main().
+    proc = subprocess.run(["gh", *argv], capture_output=True)
+    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
 
 
 def _fail(msg: str) -> int:
@@ -78,7 +84,35 @@ def _content_lines(log: str) -> list[str]:
     return [_TS_PREFIX_RE.sub("", line) for line in log.splitlines()]
 
 
-def _fetch_log(gh, nwo: str, job_id) -> tuple[int, str, str]:
+def _strip_ansi(line: str) -> str:
+    return _ANSI_RE.sub("", line)
+
+
+def _pytest_complete(lines: list[str]) -> tuple[bool, list[str]]:
+    """Judge completeness per pytest invocation.
+
+    A job can run pytest more than once.  A summary from an earlier invocation
+    must not hide a later invocation that never finished.  Session-start
+    headers split the log into invocations; a log without headers keeps the
+    simple "at least one summary" rule.
+    """
+    starts = [i for i, line in enumerate(lines) if _SESSION_START_RE.match(_strip_ansi(line))]
+    if not starts:
+        summaries = [line for line in lines if _SUMMARY_RE.match(_strip_ansi(line))]
+        return bool(summaries), summaries
+    summaries: list[str] = []
+    complete = True
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+        found = [line for line in lines[start:end] if _SUMMARY_RE.match(_strip_ansi(line))]
+        if not found:
+            complete = False
+        else:
+            summaries.append(found[-1])
+    return complete, summaries
+
+
+def _fetch_log(gh, nwo: str, job_id) -> tuple[int, bytes | str, str]:
     # --allow-escape-sequences is required on newer gh to print the body at
     # all, but does not exist before gh 2.x-era versions — try with it and
     # fall back when the flag itself is unknown.
@@ -169,28 +203,38 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
 
     taken: set[Path] = set()
     incomplete = []
+    fetch_errors: list[str] = []
     for job, path in targets:
         rc, log, err = _fetch_log(gh, nwo, job["databaseId"])
         if rc != 0:
-            return _fail(f"cannot fetch the log of {job['name']!r}: {err.strip() or f'exit {rc}'}")
-        if not log.strip():
-            return _fail(f"the jobs-logs route returned an empty body for {job['name']!r}")
-        raw = log.encode("utf-8", errors="backslashreplace")
+            fetch_errors.append(
+                f"cannot fetch the log of {job['name']!r}: {err.strip() or f'exit {rc}'}"
+            )
+            continue
+        raw = log if isinstance(log, bytes) else log.encode("utf-8", errors="backslashreplace")
+        if not raw.strip():
+            fetch_errors.append(
+                f"the jobs-logs route returned an empty body for {job['name']!r}"
+            )
+            continue
+        text = log.decode("utf-8", errors="replace") if isinstance(log, bytes) else log
         path = _write_new(path, raw, taken)
         print(f"wrote {len(raw)} bytes to {path}  ({job['name']})")
 
-        lines = _content_lines(log)
-        summary = [line for line in lines if _SUMMARY_RE.match(line)]
-        failures = [line for line in lines if _FAILED_RE.match(line)]
+        lines = _content_lines(text)
+        complete, summaries = _pytest_complete(lines)
+        failures = [line for line in lines if _FAILED_RE.match(_strip_ansi(line))]
         if failures:
             print(f"\n{len(failures)} FAILED/ERROR line(s) in {job['name']}:")
             for line in failures[:50]:
                 print(f"  {_terminal_safe(line)}")
-        if summary:
-            print(f"\npytest summary ({job['name']}): {_terminal_safe(summary[-1])}")
-        else:
+        if summaries:
+            print(f"\npytest summary ({job['name']}): {_terminal_safe(summaries[-1])}")
+        if not complete:
             incomplete.append(job["name"])
 
+    for error in fetch_errors:
+        print(f"ci_job_log: {error}", file=sys.stderr)
     if incomplete:
         print(
             "\nWARNING: no pytest summary line in "
@@ -204,6 +248,9 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
             "summary or junit artifact instead.",
             file=sys.stderr,
         )
+    if fetch_errors:
+        return 2
+    if incomplete:
         return 1
     return 0
 

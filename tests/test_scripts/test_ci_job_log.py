@@ -283,3 +283,143 @@ def test_no_job_argument_fetches_the_shard_family(tmp_path, capsys, monkeypatch)
     assert (tmp_path / "ci-job-99-test-shard-1.log").read_text() == SHARD1_LOG
     assert (tmp_path / "ci-job-99-test-shard-2.log").read_text() == SHARD2_LOG
     assert not list(tmp_path.glob("ci-job-99-test.log"))
+
+
+def _fake_multi_gh(bodies):
+    """Fake gh for a matrix family; a body of bytes/str is returned, and an
+    Exception instance makes that job's api call fail with exit 1."""
+    jobs = {"jobs": [
+        {"name": f"test-shard ({i + 1})", "databaseId": job_id}
+        for i, job_id in enumerate(bodies)
+    ]}
+
+    def gh(argv):
+        if argv[:2] == ["run", "view"]:
+            return (0, json.dumps(jobs), "")
+        if argv[:2] == ["repo", "view"]:
+            return (0, "owner/repo\n", "")
+        if argv[0] == "api":
+            job_id = int(argv[1].split("jobs/")[1].split("/")[0])
+            body = bodies[job_id]
+            if isinstance(body, Exception):
+                return (1, "", str(body))
+            return (0, body, "")
+        raise AssertionError(argv)
+    return gh
+
+
+def test_skipped_only_and_quiet_summaries_count_as_complete(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for index, summary in enumerate([
+        "=== 1 skipped in 0.01s ===",
+        "1 skipped in 0.01s",
+        "2 passed, 1 warning in 0.42s",
+        "no tests ran in 0.01s",
+    ]):
+        log = _ts("tests/test_x.py::test_a SKIPPED", 1) + "\n" + _ts(summary, 2) + "\n"
+        before = set(tmp_path.glob("*.log"))
+        rc = _mod.main(["99", "test-shard"], gh=_fake_multi_gh({4251: log, 4252: log}))
+        assert rc == 0, (summary, capsys.readouterr().err)
+        capsys.readouterr()
+        assert len(set(tmp_path.glob("*.log")) - before) == 2, index
+
+
+def test_colored_summary_and_failure_lines_are_analysed(tmp_path, capsys):
+    colored_failed = "\x1b[31mFAILED tests/test_x.py::test_b - boom\x1b[0m"
+    colored_summary = "\x1b[32m=== 1 failed, 2 passed in 4.00s ===\x1b[0m"
+    log = _ts(colored_failed, 1) + "\n" + _ts(colored_summary, 2) + "\n"
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 0, capsys.readouterr().err
+    printed = capsys.readouterr().out
+    assert "FAILED tests/test_x.py::test_b" in printed
+    assert "1 failed, 2 passed" in printed
+    assert out.read_text() == log
+
+
+def test_earlier_summary_does_not_hide_truncated_second_pytest_run(tmp_path, capsys):
+    header = "============================= test session starts =============================="
+    log = (
+        _ts(header, 1) + "\n" + _ts("=== 1 passed in 0.10s ===", 2) + "\n"
+        + _ts(header, 3) + "\n" + _ts("tests/test_late.py::test_c", 4) + "\n"
+    )
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 1
+    assert "'test'" in capsys.readouterr().err
+
+
+def test_crlf_and_invalid_bytes_are_saved_verbatim(tmp_path, capsys):
+    raw = (
+        b"2026-12-21T17:36:15.0000001Z some output \xff\r\n"
+        b"2026-12-21T17:36:15.0000002Z === 1 passed in 0.20s ===\r\n"
+    )
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=raw))
+    assert rc == 0, capsys.readouterr().err
+    assert out.read_bytes() == raw
+
+
+def test_gh_returns_raw_stdout_bytes():
+    import types
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return types.SimpleNamespace(returncode=0, stdout=b"line\r\n\xff", stderr=b"old \xff")
+
+    original = _mod.subprocess.run
+    _mod.subprocess.run = fake_run
+    try:
+        rc, out, err = _mod._gh(["api", "x"])
+    finally:
+        _mod.subprocess.run = original
+    assert rc == 0 and out == b"line\r\n\xff" and "\ufffd" in err
+    assert "text" not in calls[0][1]
+
+
+def test_failed_fetch_does_not_stop_the_matrix_family(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bodies = {
+        4251: _ts("== 10 passed in 1s ==", 1) + "\n",
+        4252: RuntimeError("fetch failed"),
+        4253: _ts("== 11 passed in 1s ==", 1) + "\n",
+    }
+    jobs = {"jobs": [
+        {"name": "test-shard (1)", "databaseId": 4251},
+        {"name": "test-shard (2)", "databaseId": 4252},
+        {"name": "test-shard (3)", "databaseId": 4253},
+    ]}
+
+    def gh(argv):
+        if argv[:2] == ["run", "view"]:
+            return (0, json.dumps(jobs), "")
+        if argv[:2] == ["repo", "view"]:
+            return (0, "owner/repo\n", "")
+        if argv[0] == "api":
+            job_id = int(argv[1].split("jobs/")[1].split("/")[0])
+            body = bodies[job_id]
+            if isinstance(body, Exception):
+                return (1, "", str(body))
+            return (0, body, "")
+        raise AssertionError(argv)
+
+    rc = _mod.main(["99", "test-shard"], gh=gh)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "test-shard (2)" in err and "fetch failed" in err
+    assert (tmp_path / "ci-job-99-test-shard-1.log").exists()
+    assert (tmp_path / "ci-job-99-test-shard-2.log").exists() is False
+    assert (tmp_path / "ci-job-99-test-shard-3.log").exists()
+
+
+def test_empty_fetch_does_not_stop_the_matrix_family(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    log = _ts("== 10 passed in 1s ==", 1) + "\n"
+    rc = _mod.main(["99", "test-shard"], gh=_fake_multi_gh({4251: log, 4252: "", 4253: log}))
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "test-shard (2)" in err and "empty" in err
+    assert (tmp_path / "ci-job-99-test-shard-1.log").exists()
+    assert (tmp_path / "ci-job-99-test-shard-3.log").exists()
