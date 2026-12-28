@@ -203,6 +203,67 @@ def daily_quota_reset_s(error_msg: str) -> float | None:
     return delay
 
 
+#: Longest a rate-limit hold may last, whatever started it (a provider's own
+#: header, or repeated refusals doubling the hold).
+MAX_RATE_LIMIT_HOLD_S = 6 * 3600
+
+
+def _header_number(value: object) -> float | None:
+    """A header value as a finite number, or None (an HTTP-date is not one)."""
+    if isinstance(value, bytes):
+        value = value.decode("latin-1")
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):  # not a number; an int too large for a float
+        return None
+    return number if math.isfinite(number) else None
+
+
+def rate_limit_hold_s(headers: object) -> float | None:
+    """Seconds to skip a provider after a 429, as its response headers say.
+
+    Two signals, both the provider's own word:
+
+    - ``Retry-After`` carrying a number of seconds above 0: that many seconds.
+      The header's other form, an HTTP-date, is not read, and neither is a
+      differently named header such as ``retry-after-ms``.
+    - a header whose name contains ``ratelimit-limit`` carrying the value 0:
+      the account's limit is zero, so the longest hold. MEASURED on a live
+      install (2026-12-24): Mistral answers an account without an allowance
+      for a model with 429 and ``x-ratelimit-limit-req-minute: 0``.
+
+    With both present the longer wins. The result is at most
+    ``MAX_RATE_LIMIT_HOLD_S``. None when the headers carry neither signal or
+    cannot be read. It never raises: it runs inside the delegate's 429
+    handler, where an exception would escape the router instead of falling
+    through to the next provider.
+    """
+    try:
+        items = list(headers.items())  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    hold: float | None = None
+    for name, value in items:
+        if isinstance(name, bytes):
+            name = name.decode("latin-1")
+        if not isinstance(name, str):
+            continue
+        key = name.strip().lower()
+        number = _header_number(value)
+        if number is None:
+            continue
+        if key == "retry-after" and number > 0:
+            asked = min(number, float(MAX_RATE_LIMIT_HOLD_S))
+        elif "ratelimit-limit" in key and number == 0:
+            asked = float(MAX_RATE_LIMIT_HOLD_S)
+        else:
+            continue
+        hold = asked if hold is None else max(hold, asked)
+    return hold
+
+
 def compute_delay(policy: RetryPolicy, attempt: int) -> float:
     """Compute retry delay in seconds with exponential backoff and jitter."""
     # A large multiplier overflows the power long before the cap applies

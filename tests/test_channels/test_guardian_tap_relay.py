@@ -296,7 +296,7 @@ async def test_a_pause_with_no_runtime_is_still_counted(tmp_path, monkeypatch):
 async def test_a_second_failure_on_the_same_button_does_not_pause_again(_relay_dir, monkeypatch):
     """After a pause the bot reads the re-tap the Guardian already read directly.
     With the folder still broken it must not pause again (and ask for yet another
-    tap): one pause per button. A reminder carries a new nonce, so a new pause."""
+    tap): one pause per button (within REPAUSE_S). Another question, another pause."""
     _relay_dir.mkdir(parents=True)
     (_relay_dir / "guardian").write_text("x")
     recorded = []
@@ -313,6 +313,20 @@ async def test_a_second_failure_on_the_same_button_does_not_pause_again(_relay_d
     assert "ask again" in answer.args[0]
 
     await _tap(ctx, _update("guardian:DENY:ba9876543210", update_id=3))
+    assert ctx.adapter.pause_polling.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_6007_a_reminder_on_the_same_nonce_can_pause_again(_relay_dir, monkeypatch):
+    """A Guardian reminder keeps the open nonce (#6007), so the once-per-button
+    rule is once per window: a tap on a reminder hours later pauses again."""
+    _relay_dir.mkdir(parents=True)
+    (_relay_dir / "guardian").write_text("x")
+    ctx = _ctx()
+    await _tap(ctx, _update(f"guardian:APPROVE:{NONCE}", update_id=1))
+    later = time.time() + relay.REPAUSE_S + 1
+    monkeypatch.setattr(relay.time, "time", lambda: later)
+    await _tap(ctx, _update(f"guardian:APPROVE:{NONCE}", update_id=2))
     assert ctx.adapter.pause_polling.await_count == 2
 
 

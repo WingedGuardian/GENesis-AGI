@@ -739,6 +739,8 @@ fi
 
 # Python venv — prefer python3.12 for venv creation
 PYTHON_BIN=$(genesis_python_bin)
+"$PYTHON_BIN" -I -S "$SCRIPT_DIR/lib/harness_align.py" \
+    || setup_warn "Optional harness alignment incomplete. An update will retry."
 if [ ! -d "$VENV_PATH" ] || [ ! -x "$VENV_PATH/bin/python" ] || [ ! -x "$VENV_PATH/bin/pip" ]; then
     # Remove broken venv before recreating
     if [ -d "$VENV_PATH" ]; then

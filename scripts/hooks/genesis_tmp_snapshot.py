@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hook_input import read_payload, session_id, session_path  # noqa: E402
 from hook_output import BoundedStdout  # noqa: E402
-from tmp_usage import WalkBudget, measure_entry  # noqa: E402
+from tmp_usage import WalkBudget, list_top_level, measure_entry  # noqa: E402
 
 _TMP_DIR = Path.home() / "tmp"
 _SESSIONS_DIR = Path.home() / ".genesis" / "sessions"
@@ -55,7 +55,11 @@ def _scan_tmp_dir() -> tuple[dict[str, tuple[int, float, bool]], bool]:
     and measured completely without exhausting the shared ``WalkBudget``.
     """
     snapshot: dict[str, tuple[int, float, bool]] = {}
-    if not _TMP_DIR.exists():
+    try:
+        present = _TMP_DIR.exists()
+    except OSError:
+        return snapshot, False
+    if not present:
         return snapshot, True
     # One shared budget for the whole scan: _MAX_ENTRIES visited entries in
     # total, however many top-level entries ~/tmp has (a per-entry cap alone
@@ -63,18 +67,24 @@ def _scan_tmp_dir() -> tuple[dict[str, tuple[int, float, bool]], bool]:
     budget = WalkBudget()
     scan_complete = True
     try:
-        entries = sorted(_TMP_DIR.iterdir())
+        entries, listed_all = list_top_level(_TMP_DIR)
+        if not listed_all:
+            scan_complete = False
         for entry in entries:
             if entry.is_symlink():
                 continue
-            if not (entry.is_dir() or entry.is_file()):
+            if not (entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)):
                 continue
             if budget.exhausted:
                 scan_complete = False
                 break
             try:
-                size, entry_complete = measure_entry(entry, budget)
+                size, entry_complete = measure_entry(Path(entry.path), budget)
                 mtime = entry.stat().st_mtime
+            except FileNotFoundError:
+                # Removed since the listing (the entry's type comes from the listing):
+                # absent, as a visit-time check would have found it.
+                continue
             except OSError:
                 scan_complete = False
                 continue
@@ -131,8 +141,8 @@ def _deliver_pending_receipts(sid: str = "") -> None:
     if receipt is None:
         return
     try:
-        data = json.loads(receipt.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return
     if not isinstance(data, dict):
         return
@@ -150,6 +160,9 @@ def _deliver_pending_receipts(sid: str = "") -> None:
 
 
 def main() -> None:
+    # Runs whether or not session context is on. Context can be switched on
+    # mid-run, and SessionEnd then diffs against this start's snapshot; a start
+    # that skipped it would leave an earlier run's snapshot as the baseline.
     payload = read_payload()
     sid = session_id(payload, default="")
 
@@ -160,11 +173,17 @@ def main() -> None:
     # its own state directory. Another session's receipt is left untouched.
     _deliver_pending_receipts(sid)
 
-    snapshot, scan_complete = _scan_tmp_dir()
-    serialized = _serialize_snapshot(snapshot, scan_complete=scan_complete)
-
     # Write to the per-session state directory
     session_dir = session_path(_SESSIONS_DIR, sid)
+
+    # Retire the earlier run's snapshot first: if this start is killed or its
+    # write fails, the end then finds no baseline instead of a stale one.
+    if session_dir is not None:
+        with contextlib.suppress(OSError):
+            (session_dir / "tmp_snapshot.json").unlink(missing_ok=True)
+
+    snapshot, scan_complete = _scan_tmp_dir()
+    serialized = _serialize_snapshot(snapshot, scan_complete=scan_complete)
 
     try:
         if session_dir is not None:

@@ -94,19 +94,20 @@ These hold at every step of the work, not only while their section is in view. A
 - "Before fixing any finding: name the CLASS it belongs to, enumerate the full population of that class (programmatically — an AST walk or a grep that lists every member, not a mental scan), and fix the population." (see "Review-loop discipline")
 - "**A PR labelled `gate-surface`, or whose diff touches the enforcement-hook surface, runs the gate-fix lane.** Before writing any fix or requesting any review on it, read `.claude/skills/genesis-development/references/gate-fix-lane.md` (MANDATORY)." (see "3. Work the findings")
 - "**Reply in-thread to every finding, including the ones you reject.** An unanswered finding blocks the gate even when the code is already fixed — observed on PR #1541. Below the floor, a reasoned rejection is a valid resolution; silence is not." (see "3. Work the findings")
-- "**Between merges, read main's own push CI** for the merge you just made (`gh run list --workflow ci.yml --branch main --event push --limit 3`), not only the next PR's." (see "4. The merge gate")
-- "Wait for that run to conclude before the next merge: an in-progress run says nothing yet and a cancelled one says nothing at all, so merging in a burst skips this check." (see "4. The merge gate")
-- "**The one exception to waiting, a jammed main CI** (owner, 2026-11-13): when `wait_main_ci.py` exits 2 (no run containing your merge concluded within its 4-hour ceiling) AND at least two more PRs are ready, you may merge the ready, fully green PRs that share no files as one batch, then wait once with the script on the LAST merge commit (a run containing it contains them all)." (see "4. The merge gate")
+- "**Main's own CI paces merges: the `main-settled` row blocks a merge while main has 3 or more commits its CI has not concluded on, while main's tip has no run coming, and while main's newest concluded run is red.**" (see "4. The merge gate")
+- "If main turns red, classify it before anything else: name the merged PR whose files the failing tests import, then fix forward or revert in a PR whose body carries a line `Main-fix: <run id>`, or re-run the run if it was a flake or an infrastructure failure." (see "4. The merge gate")
 - "**Merged a PR that touches host-deployed paths?** The Host-Deploy Gate (`.claude/skills/validating-merges/SKILL.md`) binds the session that merged it: run its deploy step in that same session." (see "When to DRIVE a Merge")
 - "**It does not open new work.** If it finds an UNRELATED bug, it files it and moves on — **public by default, per CLAUDE.md's "Where deferred work goes"**." (see "Hard constraints")
 - "**It does not weaken a gate to get past it.** A gate that keeps blocking is evidence about the change, not an obstacle to route around. Approval gates and round caps are never downgrade candidates." (see "Hard constraints")
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
 - "Only the owner starts or restarts this loop, by explicit instruction at that moment. A session never starts one on its own: not from an earlier yes, a plan step or a ledger row, and not after the loop stops." (see "Standing mode")
 - "If the live labels include `parked`, do not act, even if the cached worklist or fresh gate says `ready`. Continue only after a maintainer explicitly resumes it by removing `parked`; then re-read the live labels and rerun the gate before acting." (see "Working the queue")
+- "**A turn does not end while an agent step is open**, except to wait for the owner's answer or at a stop the zero-drop rule allows; a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
 - "**A clean result is not enough on its own.** Before any marker is posted, a SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify agent output")." (see "2. Branch on the verdict")
 - "**On any leaks-review finding,** fix it and re-run. Never post a passing marker over one." (see "2. Branch on the verdict")
 - "**Who posts:** only a session authenticated as the repo owner posts the marker; otherwise give the owner the result, and do not post it." (see "2. Branch on the verdict")
 - "A PR or an issue closes only when 100% of it is done or obsolete, judged part by part. How long ago it was created, how long it has been quiet, or the fact that nobody has built it yet are never reasons to close it." (see "Closing an issue")
+- "Every free-text comment addressed to the contributor on a PR's timeline (verdicts, rework specs, status notes) goes through `scripts/contributor_comment.py`; a bare `@codex review` request and in-thread replies to review findings do not." (see "Outside contributors' PRs")
 
 ## Why this session type exists
 
@@ -677,10 +678,11 @@ GitHub failure by retargeting a PR that was fine.
 
 | Gate | Not-passing states | Move |
 |---|---|---|
-| `mergeable` | anything other than `MERGEABLE` — including `CONFLICTING`, `UNKNOWN`, and `unreadable` | Rebase/merge main and push for a conflict; re-read for the other two. **Check this FIRST when CI looks odd — a conflicting PR silently suppresses the whole suite.** `unreadable`/`UNKNOWN` mean the query failed: not "fine", never a pass. |
+| `mergeable` | anything other than `MERGEABLE` — including `CONFLICTING`, `UNKNOWN`, and `unreadable` | Merge `main` into the branch and push for a conflict (never rebase a pushed branch); re-read for the other two. **Check this FIRST when CI looks odd — a conflicting PR silently suppresses the whole suite.** `unreadable`/`UNKNOWN` mean the query failed: not "fine", never a pass. |
 | `ci` | `red` | Classify `introduced \| inherited \| environment` WITH evidence. Do §0 first — an inherited red is very often already fixed on main. |
 | `ci` | `pending` | Still running. Wait and re-read; never propose a merge on pending. |
 | `ci` | `absent` / `incomplete` | The suite never ran, or a required workflow is missing from the rollup. Usually a conflicting branch or a dropped trigger — check `mergeable` before anything else. **Counts as a failure ONLY in the canonical public repo** (`check_pr_report` increments on these two states only where `_scheduled_gate_applies(repo)` holds): a private fork, the voice repo and the backups repo run no such workflow, so `absent` there is the normal state and not a block. Read the repo before treating it as one. |
+| `ci` | any state, with *"this fork PR changes N file(s) that define CI"* | A fork PR's run uses the PR's own copy of the workflows and of what their steps run. When the PR changes a listed CI-defining file (anything under `.github/`, a check script, a scanner's config or an ignore file: `_CI_DEFINITION_PREFIXES`, `_CI_DEFINITION_FILES`, `_CI_DEFINITION_BASENAMES`), on the canonical repo this row blocks in every state and the `scheduled-claude` row grants no outside-contribution exemption (`_fork_ci_edit`). The list is a floor: it adds a block, and a path missing from it leaves the PR judged as before, so it is no proof that the run was untouched. Read what the PR changed in the named files. Merging on that CI is the owner's CI override; a `leaks` marker at the head still satisfies the other row. *"could not check"* means the file list or the fork flag was unreadable: re-read. |
 | `base-branch` | `BLOCK` — *"targets base 'X', not the default branch 'Y'"* | The base really is wrong. Retarget — or, for a deliberate stacked PR and on the owner's yes, append `# stale-review-override`. |
 | `base-branch` | `BLOCK` — *"could not confirm … (base=?, default=?)"* | **Not a base problem: the query failed.** Fail-closed, so it wears the same label. RETRY the read. Retargeting here changes a base that was never shown to be wrong. |
 | `pin-receipts` | `BLOCK` | Moves the CC pin without its receipts. The detail lines name what is missing. |
@@ -970,40 +972,29 @@ it** (owner ruling, 2026-10-19):
 
   Merge it with the exact
   command the report printed, one PR at a time, and report each merge as you
-  go. **Between merges, read main's own push CI** for the merge you just made
-  (`gh run list --workflow ci.yml --branch main --event push --limit 3`), not
-  only the next PR's. The gate reads each PR's CI against the base it ran on,
-  so two PRs that are each green can turn main red together. Seen 2026-11-12:
-  #3719 (per-run HOME in test ids) broke collected-floor, and its skip with
-  #4058/#4095's by-design collection skip together broke the skip ceiling,
-  though each had merged green. Wait for that run to conclude before the next
-  merge: an in-progress run says nothing yet and a cancelled one says nothing
-  at all, so merging in a burst skips this check. Wait with
-  `python3 scripts/wait_main_ci.py <merge-sha>`: main never cancels its run in
-  progress, but each new push replaces the run still pending, so your merge's
-  own run is often never run. The verdict is the newest run that CONTAINS your
-  merge and concluded as a pass or a fail; the script finds it, and it never
-  counts a cancelled run (exit 0 pass, 1 red, 2 main's CI was read and no
-  containing run concluded in time, 3 cannot check: the commit is unknown or
-  not on main, so pass the merge commit, not the PR head, or main's CI could
-  not be read, so rerun it; exit 3 never licenses the batching below). A replaced run is normal: the run
-  that replaces yours also contains your merge, so replacement alone never
-  justifies skipping the wait.
-  **The one exception to waiting, a jammed main CI** (owner, 2026-11-13): when
-  `wait_main_ci.py` exits 2 (no run containing your merge concluded within its
-  4-hour ceiling) AND at least two more PRs are ready, you may merge the ready,
-  fully green PRs that share no files as one batch, then wait once with the
-  script on the LAST merge commit (a run containing it contains them all). This
-  trades early detection for throughput: PRs with disjoint files can still break
-  main together through the whole tree. If that run is red on anything but a
-  classified flake, stop merging; read the failing jobs the script prints, and
-  when they do not point at one PR, run the failing test command locally at
-  each of the batch's merge commits in order to find the first one that fails.
-  Seen that day: four ready PRs, a main queue whose runs took up to 3-4 hours,
-  and three flaky reds in a row put strict pacing at 8-12 hours. If main turns red, classify it before the next merge, as for
-  the base-red NOTE in step 1: when the merge you just made caused it, or the
-  next PR touches what failed, fix main first; an unrelated flake or an
-  infrastructure failure does not hold the queue. GitHub records each such
+  go. **Main's own CI paces merges: the `main-settled` row blocks a merge while main
+  has 3 or more commits its CI has not concluded on, while main's tip has no run
+  coming, and while main's newest concluded run is red.** The gate reads each
+  PR's CI against the base it ran on, so two PRs that are each green can turn
+  main red together (seen 2026-11-12: #3719 and #4058/#4095 broke the skip
+  ceiling together, though each had merged green). Main's runs are serialized:
+  one runs, one waits, and each new push replaces the waiting run, so a red
+  after a burst of merges cannot be pinned to one PR. Below the limit, merge
+  without waiting (the owner's batches of up to three, 2026-12-16). When the row
+  blocks on unsettled commits, wait with `python3 scripts/wait_main_ci.py <tip>`
+  (the row names the tip); when main's tip has no run coming, re-run its
+  cancelled run (`gh run rerun <id>`, also named). A run being re-run is judged
+  by its earlier attempt until it concludes, so a re-run never opens the gate
+  early. If main turns red, classify it before anything else: name the merged PR
+  whose files the failing tests import, then fix forward or revert in a PR whose
+  body carries a line `Main-fix: <run id>`, or re-run the run if it was a flake
+  or an infrastructure failure. When the failing jobs do not point at one PR,
+  run the failing test command at each commit since main's last green, in
+  order, to find the first that fails. A `Main-fix` PR passes the red main only when
+  main has no unsettled commit and the PR's own CI passed in a run created
+  after the red run was, which shows it adds no failure, not that it fixes main. Two sessions
+  reading the same main at the same instant can both merge; that residual is
+  accepted. Merging past the row is the owner's `# main-batch-override`. GitHub records each such
   merge as an admin bypass of its approval rule; that is expected (CLAUDE.md,
   "Code review after code changes").
 - **Otherwise, a per-PR yes.** Present: what it does, what the review found, what
@@ -1015,9 +1006,11 @@ it** (owner ruling, 2026-10-19):
 - any override sigil. The gate's messages name the decision in words ("get the
   owner's CI override", or with no owner present "leave the PR for the owner; it
   needs their CI override") and never print the syntax; this list gives it:
-  `# ci-override` (CI override): merge on red, pending or missing CI;
-  `# stale-review-override` (stale-review override): merge without a current
-  Codex review, or onto a non-default base;
+  `# ci-override` (CI override): merge on red, pending or missing CI, or on the
+  CI of a fork PR that changes CI-defining files;
+  `# stale-review-override` (stale-review override): merge on Codex's own clean
+  verdict on an earlier commit of the PR when that is Codex's newest word there
+  (bound to the head), or onto a non-default base;
   `# review-override` (findings override): merge over open review findings the
   floor does not hold, including review-body findings and a scan that could not
   be read;
@@ -1031,6 +1024,9 @@ it** (owner ruling, 2026-10-19):
   is unmet;
   `# delivery-override` (delivery-read waiver): merge with no settled delivery
   read (none, a stale one, or a proposal the owner accepts);
+  `# main-batch-override` (main-CI pacing waiver): merge while main's CI has not
+  settled (3 or more unsettled commits, no run coming for its tip, or a red
+  newest run);
   `# floor-accept=<id>[,<id>]` (floor-finding acceptance): accept named floor
   findings;
 - `# depth-ack review-override` on a CONFLICTED merge of main into a PR branch:
@@ -1074,7 +1070,8 @@ owner present (a dispatched session that is not an owner-attended conversation,
 or a builder the slot door launched detached) it refuses every merge sigil that
 records the owner's yes: `# ci-override`, `# stale-review-override`,
 `# review-override`, `# scheduled-review-override`, `# substitute-review`,
-`# cli-review`, `# rework-override`, `# delivery-override` and `# floor-accept`.
+`# cli-review`, `# rework-override`, `# delivery-override`,
+`# main-batch-override` and `# floor-accept`.
 Commit-time sigils (`# review-override`, `# depth-ack` and `# other-repo-main` on a
 commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
 this text alone, and so is a session an orchestrator launched with no marker.
@@ -1348,6 +1345,149 @@ without exploit strings, and let the detail follow once it is fixed. A guard or
 hook gap is usually not that kind of flaw, and then the audit reports it like
 any other finding.
 
+## Outside contributors' PRs: design pass before spending review rounds (standing owner rule, 2026-12-13)
+
+**How to tell one.** An outside contributor's PR is a cross-repository PR opened by
+a human account whose association is not OWNER, MEMBER or COLLABORATOR: the Pre-Merge
+Gate's `_outside_contribution` test (`scripts/hooks/git_push_guard.py`). A Devin PR is
+never one; it is pushed with the owner's token. The invitation labels are
+`INVITE_LABELS` in `scripts/premise_gate.py`.
+
+Passing the merge gate does not settle whether a PR should exist. Review rounds spent
+on a change the project does not want in that form find defects and never say so.
+
+1. **Trigger.** Before round 1, or before the next round, run a design pass when
+   either holds:
+   - (a) the linked issue is not a decided defect: it is `kind:gap`,
+     `kind:hardening` or `kind:tracking`, a proposal, labelled `maintainers-only`,
+     carries no invitation label, or there is no linked issue;
+   - (b) the diff does anything the issue did not ask for.
+
+   A gate can judge (a) from labels; only the session can judge (b).
+2. **Reviewer.** A fresh-context `genesis-architect`, read-only. Outside code never
+   runs on this host (outside a rebuilt takeover's step 4; see "Finishing a taken-over
+   outside PR"): the reviewer never runs the PR's code, tests or scripts. It may fetch the
+   head (`git fetch origin pull/<N>/head:<ref>`, then confirm the expected head SHA)
+   and size it with `scripts/pr_shape.py`. It reads the issue and its maintainer
+   comments, the full diff at that head, and the main-branch code the diff touches,
+   and answers one question: should this change exist in this form? It lists
+   everything beyond the issue, names any sensitive surface (hooks, gates,
+   credentials, approval paths, CI), and checks for duplicates of existing helpers.
+3. **Verdicts.**
+
+   | Verdict | Architect's design premise | Do |
+   |---|---|---|
+   | WANT | SOUND | Proceed on the merge gate. |
+   | WANT-DIFFERENTLY | SOUND-BUT-INFERIOR | Post a decision-complete shape on the PR headed `## Rework spec`: what to keep, drop or split, and the target size in counted lines. |
+   | DON'T-WANT | BROKEN, and nothing in it is worth keeping | Close the PR with thanks and the reason. |
+   | NEEDS-OWNER | BROKEN with parts worth keeping, or any design call that is the owner's | Ask the owner with 2 or 3 options, each with its cost, and a lean. |
+
+   Record the owner's answer with `ego_decision` and on the issue.
+4. **Why.** The first run covered 26 design-type PRs from one contributor: 8 WANT,
+   16 WANT-DIFFERENTLY, 2 NEEDS-OWNER. The recurring findings were mechanisms the
+   issue did not ask for, weaker re-implementations of existing helpers, drive-by
+   edits to unrelated files (one changed an approval-trigger SQL literal), and sizes
+   3 to 5 times the issue's estimate.
+
+**Commenting on contributor PRs.** Every free-text comment addressed to the contributor on a PR's timeline (verdicts, rework specs, status notes) goes through `scripts/contributor_comment.py`; a bare `@codex review` request and in-thread replies to review findings do not.
+Run it as `contributor_comment.py post --pr <N> --head <sha> --body-file <file>`,
+`--dry-run` first. It refuses, posting nothing, when the PR is not open or its head
+is not the one you reviewed, or the body mentions a review bot, advises a rebase,
+force-push, squash or amend in the usual phrasings, names an owner-only sigil, or
+attributes a decision to "the owner". Its text checks are phrase matches, so they
+catch the common slips, not every wording. It then appends the head it checked unless the body already names it,
+and posts through `file_tracker_issue.py --comment-on` (privacy scan, duplicate
+check). Exit codes: 0 posted, 2 refused, 3 duplicate, 4 INDETERMINATE (read the PR
+before retrying), 1 unexpected error. When a contributor's own text holds a refused word or a sigil,
+paraphrase it instead of quoting it.
+
+The checks the script cannot make are yours:
+1. Size claims come from `scripts/pr_shape.py` counted lines, never raw additions.
+2. Name the head you reviewed (the script enforces it).
+3. Check every factual claim in a comment drafted from an agent's review against the
+   diff, main, CI and the PR's threads; anything you cannot verify becomes a question.
+4. Do not post a boilerplate ask you have not checked against that PR's own body.
+5. Branch advice follows our own rule: merge `main` into a pushed branch, never
+   rewrite it (the script catches the usual phrasings; the wording is still yours).
+6. Do not write that the maintainers lean toward X or will decide X unless the owner
+   said so. Ask it as an open question and track it with a follow-up.
+
+Evidence (an audit of 94 contributor PRs, 2026-12-13): 17 of the first 20
+agent-drafted comments needed factual fixes; 16 posted comments needed public
+corrections; on more than 10 PRs the head moved between review and posting; about
+14 "maintainers will decide" promises were tracked nowhere.
+
+**Provenance and rulings.**
+- Comments from the maintainer's GitHub account are mostly closing sessions' own, not
+  owner rulings. Before calling anything approved or decided, check it against the
+  ego decision log.
+- Before commenting, search ego decisions and memory for the PR number: another
+  session may already hold the owner's ruling on it.
+- Record a ruling the moment it is given (`ego_decision`). Never say "recorded" until
+  the call returned ok; retry on "database is locked".
+- A quote is not verification: an agent quoting the source proves it read the source.
+  Removing a contributor invitation needs two agreeing readers on a workhorse model,
+  one strict and one arguing the other side (on 2026-12-13 one fast reader was wrong on
+  52 of 105 removals).
+- Request a Codex review of a rework PR after the contributor's changes land, not
+  before, and count how many of a contributor's open PRs have had one rather than
+  assume.
+
+### Finishing a taken-over outside PR: rebuild it as a maintainer PR (standing owner rule, 2026-12-25)
+
+When an outside PR stalls and maintainers take it over, finish it on a maintainer
+branch. Never push to the contributor's branch. GitHub lets a maintainer change a fork
+branch only by `git push` ("allow edits by maintainers"). Writes through the REST API
+(git-data commits and the contents endpoint) answer 404, because the maintainer account
+has read-only access to the fork. A push would mean checking out the fork's branch and
+committing on top of its unreviewed history on a maintainer host, which is not done (a
+read-only fetch for review is allowed, as the design pass does). #6108 records the measurement.
+
+**The takeover comment** says the work continues on a maintainer PR, with the
+contributor's credit kept. It never promises commits on the contributor's branch.
+
+**The rebuild:**
+1. **Read the diff as text.** Run `gh pr diff <N>` on its own and save it to a file
+   under `~/.genesis/output/`. Do not pipe it into `git apply`, `git am` or `patch`.
+2. **Review it statically** with a fresh-context reviewer before any of it runs on a
+   maintainer host. Fix what that review and the PR's open findings ask for.
+3. **Apply it to a fresh branch from main**, in a separate command, from the reviewed
+   file. If main has moved and the patch no longer applies, redo the change on current
+   main. For a move, check each moved definition against main's text.
+4. **Run its tests.** The one exception to "outside code never runs on this host"
+   (owner ruling, 2026-12-25): once the diff has had its fresh-context static review
+   and is applied on the maintainer branch, the code counts as maintainer code, and its
+   tests run locally and in CI. Re-read the whole applied diff, including any
+   `conftest.py`, pytest plugin or fixture it adds, before the first local run.
+5. **Credit the contributor** by `@handle` in the commit message and the PR body,
+   never with a `Co-authored-by` trailer (owner rule, 2026-12-07). The body says why
+   this is a rebuild and what changed from the contributor's head.
+6. **If the old PR was sent back,** the merge gate's rework contract applies (see
+   "Rework is a contract with two sides" in CLAUDE.md):
+   - The old PR carries a maintainer's `## Rework spec`. If it has none, post a
+     decision-complete one through `scripts/contributor_comment.py` before the rebuild
+     opens. Where the shape is not yet decided, get the owner's decision first. A spec
+     posted after the rebuild opens never counts: the rebuild would have to reopen
+     fresh.
+   - After that spec, and before the rebuild opens, a `## Rework acknowledgement` goes
+     on the old PR through `scripts/contributor_comment.py`. A maintainer's
+     acknowledgement counts. It states the reading, the split and any change of order.
+   - The rebuild's body carries `## Rework` with `Replaces:`, `Split:`,
+     `Kept / deleted / reshaped as the spec asked:`, `Deviations:` and
+     `Questions answered:`.
+
+   A PR that was never sent back needs none of this.
+7. **Retire the old PR only under "Never RETIRE a PR you are not the one reviving".**
+   The owner's authorization for the supersession must be on record. Map every file
+   of the old PR as covered (`file:line` in the rebuild or on main) or moot, with the
+   reason. A part dropped at a review's request is moot only if that review's ruling
+   is on record; otherwise ask the owner. If any part is neither covered nor moot, the
+   old PR stays open and the comment names that part. The authorization lives in the
+   decision log; the comment says "the maintainers", not "the owner", which the script
+   refuses. Post the mapping comment through
+   `scripts/contributor_comment.py` first, then close: the script refuses a PR that is
+   not open. A split rework's parent stays open until its last replacement opens.
+
 ## Ordering between PRs
 
 PR→PR dependencies are **not modelled anywhere** — no store records "merge #A
@@ -1467,6 +1607,98 @@ neither blocks opening).
 
    Check the triage by how few bucket-3 decisions the owner reverses: a reversal
    means that kind of call belongs in bucket 4.
+6. **Every pass does every step it may take without asking, across the queue**
+   (owner, 2026-12-22). From the pass's worklist (step 1), list for each PR
+   what is open on it. A PR can have items of more than one kind:
+   - **Agent steps:** what this session may do now under its own rules, for
+     example a missing delivery read or leaks review, an answer to a finding,
+     a review request after a push, a branch update where step 1 allows one
+     (a base change that may interact, or a missing required check), posting a send-back the owner decided, or a merge the
+     owner authorized within "4. The merge gate"'s pacing. Each step keeps
+     every rule that already binds it: the delivery read comes before any push,
+     request, reply, fix or merge (step 1a), and the Devin premise audit before
+     that on a Devin-built PR; the round budget and the terminal-round head;
+     the owner's yes for a fix to a prompt surface and for a review request
+     past round 2 in the gate-fix lane; and `(aside)` and the one-writer rule
+     on a Devin-built PR.
+   - **Waiting outside:** CI running, a reviewer not yet posted, a builder or
+     Devin working a send-back.
+   - **Owner decisions:** step 5's bucket 4.
+
+   Run the gate (step 1) for each PR you are about to act on, do every agent
+   step in the same turn, and fan out independent reads (delivery, leaks) in
+   parallel; they are a common bottleneck (MEASURED 2026-12-22: a full
+   `--check-pr` sweep of the 106 open non-draft PRs found 9 blocked on nothing
+   but a missing delivery read). Put every owner decision in one batched
+   question (step 3). Then wait on the outside events your own steps started
+   ("When to DRIVE a Merge" says which waits a closing session may arm). **A
+   turn does not end while an agent step is open**, except to wait for the
+   owner's answer or at a stop the zero-drop rule allows; a session that stops
+   with items still waiting outside leaves the stopping handoff row "When to
+   DRIVE a Merge" describes. In Standing mode, a PR with an agent step still
+   open counts as changed for the next pass, so an open step is never dropped
+   because the PR went quiet.
+7. **A PR that reaches its terminal round is put to the owner in that pass**
+   (owner, 2026-12-22). The terminal round is round 4, or round 2 in the
+   gate-fix lane, where the merge head is the confirmed head. In the pass it
+   arrives, run the checks that round owes (the premise check, the gate at the
+   terminal head) and ask the owner the one question that decides it: merge at
+   that head with any outstanding findings accepted and filed, or send it back
+   with a decision-complete spec ("5. Sending a PR back"), with your
+   recommendation. It is never left for a later pass to notice. A dispatched
+   session has no owner to ask: it reports the question and the evidence.
+8. **An approved change to how sessions work runs here before it merges**
+   (owner, 2026-12-22, decisions 0132b3e2 and 4eb27e5d; this narrows the
+   2026-12-21 never-`add` rule in genesis-development for this purpose only).
+   Who and when: a foreground closing session, after the owner says in this
+   conversation that a skill, prompt or hook change is approved as a change to
+   how sessions work, and once its own-repo branch's CI is green on current
+   main. A dispatched session never adds. The steps: fetch the branch so a
+   local branch exists at the PR head, then `scripts/deploy_candidates add
+   <branch> --owner <who> --pr <N>` (with `--approve-hooks <who>` after the
+   owner's yes in chat when it changes a hook), then `scripts/deploy_candidates
+   rebuild`; these changes are read by sessions, not by the server, so no restart is owed.
+   If `add` refuses (for example the install is not ready), report the refusal
+   and stop; never work around it. The limits:
+   - never a fork's branch: fork code never runs here before it merges;
+   - **gate and merge-guard code** (the push and merge gates and the modules
+     they load) goes ahead only as an emergency override: the owner's explicit
+     emergency yes for that head, only once the PR is clean at that head
+     (Codex clean, delivery DELIVERS, CI green on current main), every gate
+     check run from the `live` checkout while it is there, the branch dropped
+     before its own merge so main's gate judges it, and dropped at once on any
+     gate crash or false block. The adding session drops a gate candidate before
+     it stops, and ANY session may drop a gate candidate that crashes the gate or
+     blocks falsely (the one exception to never dropping another session's
+     branch: removing it only restores main's gate); Nothing on build-session's never-run list goes ahead,
+     including a change that lets through what a gate blocks today (a fix for a
+     measured false block is the emergency case above, not a loosening);
+   - `add` pins one head: after a fix push, add the branch again, and a hook
+     or gate change needs the owner's yes again for the new head;
+   - this session drops the branch (`scripts/deploy_candidates drop <branch>`)
+     when the PR is sent back or closed, since a rebuild keeps any open PR at
+     its pinned head; a rebuild retires it once it merges. A session that
+     stops with a branch still on `live` leaves a `ready` follow-up naming it;
+   - while the checkout is on `live`, `deploy_code_only.sh pull` and `deploy`
+     refuse: update with `scripts/deploy_candidates rebuild`, and run repo
+     tooling (`--check-pr`, the sweep) from a separate tree at freshly fetched
+     origin/main, as step 0 requires, except while gate code is on `live`:
+     then `--check-pr` runs from the `live` checkout, so the check and the
+     merge judge alike, and every verdict reported says so.
+9. **A pass reports state changes, not narration** (owner, 2026-12-22). What
+   the owner reads at the end of a pass is what changed since the baseline:
+   the previous report this session sent, or the pass's own start if there is
+   none. A state change is a PR that was merged (its merge commit), pushed (its
+   new head), sent back (the comment's link), newly blocked (the gate row that
+   blocks), newly ready (the `verdict` row) or newly waiting (a review
+   requested, a send-back posted). The batched owner decisions (this list's
+   step 3) follow. The steps taken, the checks that passed as expected and
+   unchanged PRs stay out, except for what is always named: open ledger rows,
+   first and by name; each PR waiting on an outside event your own step
+   started, one line naming the event; any stop that leaves a handoff row; any
+   refused or failed step; and step 8's note when gate code is on `live`. A
+   pass in which nothing changed and nothing needs the owner says so in one
+   line, which still names those.
 
 ### Standing mode (Claude Code only)
 
@@ -1486,7 +1718,8 @@ Each pass reads the queue with ONE listing (`gh pr list --state open --json
 number,isDraft,updatedAt,headRefOid,statusCheckRollup`, with a limit above the
 queue size, reconciled against an independent count as step 1 says; drafts stay
 out of the closing set) and acts only on PRs that changed since the previous
-wake: `updatedAt` later than it (a new head or review), or a check that finished
+wake (a PR with an agent step still open counts as changed: "Working the
+queue", step 6): `updatedAt` later than it (a new head or review), or a check that finished
 after it (a check run's `completedAt`, a commit status's `startedAt` in
 `statusCheckRollup`). Finished checks do not move `updatedAt`: MEASURED
 2026-11-08, a check completed at 01:30:58Z on a PR whose `updatedAt` stayed
@@ -1661,7 +1894,9 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   budgeting note further down, which measures exactly this) — and (2) refuses
   `# stale-review-override` — regardless of Codex
   head-freshness — unless recorded fallback-review evidence exists for the EXACT
-  base+head (`~/.genesis/override_review_evidence/<repo>__<pr>__<base12>__<sha>.txt`).
+  base+head (`~/.genesis/override_review_evidence/<repo>__<pr>__<base12>__<sha>.txt`)
+  and, like every stale merge, a clean Codex verdict on an earlier commit (or Codex
+  current at the head).
   A current at-head Codex review does NOT substitute for that evidence: the same sigil
   also waives `_check_base_is_default`, and the evidence identity binds the BASE tip,
   which a head-only review cannot vouch for (a hook-surface PR retargeted to a
@@ -2166,7 +2401,23 @@ builder's debt.
 Scope against CLAUDE.md's ≈51/49 close-before-open lean: unchanged for
 closing-shaped work (answering, merging green PRs, the handoff row). What
 this rule removes is only the WATCHING — unprompted gate-polling and
-review-soliciting between a push and the next external event. When you do
+review-soliciting between a push and the next external event. For a closing
+session, the agent steps of "Working the queue", step 6, are closing work, not
+driving: the queue is the work it owns (owner, 2026-12-22).
+
+**Event waits (closing session only; owner, 2026-12-22, decision 4eb27e5d).**
+A closing session may arm a background wait on an outside event that one of
+its own steps started: the main CI run of a merge it made
+(`wait_main_ci.py`), the CI or review of a push or review request it made, or
+the answer to a send-back it posted. When the wait fires, it continues the
+queue from step 6. A wait costs no model tokens until it fires; what this rule
+still forbids is a wait on a PR the session did nothing to, or one re-armed on
+a quiet PR, which is the watching above under another name. A wait dies with
+the session, so whenever a turn ends with items waiting outside, the stopping
+handoff row is written then, not only at a planned stop. A dispatched session
+arms no waits. A
+timed wake with nothing to wait for is Standing mode, which only the owner
+starts. When you do
 merge, the Pre-Merge Gate below governs unchanged.
 
 **Merged a PR that touches host-deployed paths?** The Host-Deploy Gate
@@ -2325,7 +2576,8 @@ Three things are never a reason to close an outside PR:
 - **A check only a live install can run.** When what remains is acceptance on a
   running Genesis that the contributor does not have, that run is maintainer
   work. A contributor's fork code never runs on a maintainer's machine before
-  merge (standing owner rule), so the run comes after merge. Before merging,
+  merge (standing owner rule; a rebuilt takeover is the one exception, see
+  "Finishing a taken-over outside PR"), so the run comes after merge. Before merging,
   write that acceptance into the PR body's `E2E:` line so the validating
   session takes it up (a run that writes live data still needs the owner's
   yes, per validating-merges). A failed run goes to the owner, and the change
@@ -2478,7 +2730,7 @@ authority over any summary of them elsewhere in this skill.
 **Canonical pre-merge check:** run
 `python3 scripts/hooks/git_push_guard.py --check-pr <N> [--repo OWNER/REPO]`
 BEFORE proposing a merge. It runs the SAME check functions the enforcement gate uses, in this REPORT order
-(mergeable → CI → base-invariant → pin-receipts → e2e-plan *(advisory)* →
+(mergeable → CI → main-settled → base-invariant → pin-receipts → e2e-plan *(advisory)* →
 Codex-freshness → rounds *(advisory)* → delivery → scheduled-Claude-review →
 review-body → inline findings → main-reverts *(advisory)* → rework),
 so the two use the same checks. The merge arm checks review-body and inline
@@ -2546,8 +2798,11 @@ findings below, a gated `gh pr merge`:
   and `main` resolve), which is why a hex-named ref could shadow it; fork authors
   cannot create one. When the signal does not resolve, the routes are an
   owner-approved `# substitute-review` on another reviewer's review at that exact
-  head, or a conscious `# stale-review-override` (which on the hook surface also
-  needs fallback evidence).
+  head, an owner-approved `# cli-review=<file>`, or a conscious
+  `# stale-review-override` when Codex's newest word on the PR is a clean verdict
+  on an earlier commit (which on the hook surface also needs fallback evidence).
+  With both `# stale-review-override` and `# substitute-review`, a refused stale
+  override falls through to the substitute (owner ruling 2026-12-14).
   **Smart-delta narrowing:** a STALE review passes anyway when the unreviewed
   delta (`reviewed...head` via the compare API, classified by `review_scope`
   substantiality) is provably review-trivial (docs-only / a small single-file
@@ -2572,7 +2827,14 @@ findings below, a gated `gh pr merge`:
   block. **An outside contribution needs no `leaks` marker** (owner ruling 2026-10-05):
   a fork PR opened by a human who is not OWNER, MEMBER or COLLABORATOR, at the current
   head, whose every commit they authored (committer them or `web-flow`, no
-  `Co-authored-by:` trailer), whose title only they renamed, whose body only they or a
+  `Co-authored-by:` trailer), on whose branch no commit that someone else committed
+  sat on any head a recorded force-push of that PR replaced (each such head is read: every commit's
+  committer must be them, or `web-flow` with them as author, with no
+  `Co-authored-by:` trailer; the force-pushes must be theirs, at most
+  `_OUTSIDE_FORCE_PUSH_MAX`, with no recorded deletion or restore of the branch, and the
+  PR never reopened; a copied
+  commit they committed themselves does not count against them),
+  whose title only they renamed, whose body only they or a
   named review app (`_BODY_EDIT_REVIEW_APPS`) edited, and with CI's `leak-detector`
   green at that head (on a fork it runs without its private-pattern step, which needs a
   secret forks do not get). The review guards the owner's private data, which an
@@ -2580,7 +2842,10 @@ findings below, a gated `gh pr merge`:
   puts the requirement back, a leaks review that ran and objected is never overruled,
   `--check-pr` shows `leaks not required: outside contribution by <login>`, and a fork
   PR the exemption could not clear says why in its block message
-  (`_outside_contribution`). Text written into the squash commit at merge time
+  (`_outside_contribution`). A fork PR that changes a listed CI-defining file (anything
+  under `.github/`, a check script, a scanner's config or an ignore file) does not get
+  this exemption, because it rests on that PR's own `leak-detector` run
+  (`_fork_ci_edit`; the list is a floor, not a proof). Text written into the squash commit at merge time
   (`gh pr merge --body`) is not covered, as before. The block message is an **inventory**, not a diagnosis: under each missing
   kind it lists EVERY marker block the scan found that names that kind, with its
   status, and hides nothing. Run `python3 scripts/hooks/git_push_guard.py --check-pr <N>`
@@ -2621,7 +2886,11 @@ findings below, a gated `gh pr merge`:
   to that (name, workflow) pair; `_MECHANICAL_RESCAN_BY_KIND`), and NEVER when any
   refused `leaks` marker — or any blocking finding the scan could not credit to a head
   or kind (a tie, a malformed marker) — exists anywhere in the PR (the head axis is not
-  a time axis — a later acceptance at an older head must not outrank a refusal). `--check-pr` renders a
+  a time axis — a later acceptance at an older head must not outrank a refusal). It is
+  never carried forward on a FORK PR, whatever that PR touches: there the `leak-detector`
+  run is the PR's own copy of the scan, without the private-pattern step, so a fork PR
+  whose head moved past its `leaks` review needs a fresh one (or the owner's
+  scheduled-review override), and its block message says so. `--check-pr` renders a
   carried marker as `ok (leaks carried from <sha>, leak-detector green at head)`, never
   as `ok (at head)`. Measured motive: 6 of 10 sampled multi-push PRs were blocked purely
   because the routine does not re-stamp after a push, and the override had become
@@ -2655,8 +2924,10 @@ findings below, a gated `gh pr merge`:
   it is a relaxation, and it prints a NOTE when the key is present in `genesis.yaml` (#1903). An UNREADABLE CI read
   (`unknown`) fails OPEN, unlike mergeable `UNKNOWN`. Off the canonical repo
   `absent`/`incomplete` fail open too (another repo may legitimately have no CI,
-  or a differently-named suite). Waive with `# ci-override`
-  (never `--admin`).
+  or a differently-named suite). On the canonical repo a fork PR that changes
+  CI-defining files blocks here in EVERY state, green included, and one block names
+  it together with any red, pending or missing CI (`_fork_ci_edit`). Waive with
+  `# ci-override` (never `--admin`).
 - **Override sigils are split by boundary** — `# review-override` waives ONLY the
   finding scans (the review-body verdict, an unreadable inline scan and the P2
   score), and **never an inline floor finding it can read** (#4933; whether the
@@ -2664,19 +2935,35 @@ findings below, a gated `gh pr merge`:
   named floor findings on the owner's yes; `# scheduled-review-override` waives
   ONLY the scheduled-Claude-review gate; CI is `# ci-override`. Append several in
   one trailing comment when several waivers are genuinely intended.
-  **`# stale-review-override` is the EXCEPTION and is wider than its name.**
-  Besides Codex-at-head freshness and the base invariant, it also drops the
-  `--match-head-commit` TOCTOU binding — the guard's own module docstring says it
-  "waives that binding for ALL gates" — and un-pins the scheduled-review check
-  from head, making it point-in-time. Mechanically the merge arm only enforces
-  the binding `if verified_head:`, and the force path leaves that `None`. So
-  reaching for this sigil while believing the merge is still pinned to the
-  reviewed head is exactly the unsafe read: a concurrent push CAN swap in an
-  unreviewed head. It is a conscious "merge without current verification"
-  choice, and the right fix for a stale review is `@codex review`, not the sigil.
-  ⚠ An earlier version of this bullet claimed the split meant one waiver "can't
-  silently disarm an unrelated gate", and listed this sigil as waiving "ONLY"
-  the review-context gates. Both were false of this one sigil.
+  **`# stale-review-override` waives the base invariant, and Codex freshness only
+  on Codex's own clean verdict on an earlier commit (#5028b-2).** The normal
+  freshness check runs first; if it passes, the sigil waives only the base. If it
+  blocks, the sigil stands only when Codex's newest word on the PR is a clean
+  verdict (a completed review with no findings, or a clean receipt) on an earlier
+  commit of this PR, with no Codex review filed at or after it. A clean verdict
+  naming the head by its FULL commit id also stands when the normal check does not
+  accept it (for example after a head force-push, #4828's shape; owner ruling
+  2026-12-14). A usage-limit,
+  error, failed, running or findings newest word refuses it, and so does a
+  verdict from before a retarget unless Codex answered an `@codex review` made
+  after the cool-down. Every pass binds `--match-head-commit` to the head it
+  judged, so the scheduled-review, rework and inline checks judge that head too.
+  The sigil never vouches for the commits after the verdict: the accepted NOTE
+  prints them (`unreviewed since that verdict: N commit(s), M file(s)` and the
+  `git log <verdict>..<head>` range). **When asking the owner, show that range**
+  (`git log <verdict>..<head> --stat`); the refusal names the verdict commit.
+  **When Codex is up, request `@codex review` first**: the override is for a small
+  delta after a clean verdict while Codex cannot be asked, and a request made
+  during an outage produces the usage-limit reply that then refuses the override.
+  A refusal names the routes that fit the base: the substitute and the CLI review
+  (in place of this override) on the default base; on a non-default base only the
+  substitute, beside this override (a CLI review does not waive the base).
+  Receipts: `codex-at-head=waived` when the earlier verdict stood in, `ok` when
+  Codex was current; the override-log row reads
+  `codex-freshness:earlier-<sha12>+base-invariant`, `codex-freshness:at-head-<sha12>+base-invariant`
+  or `base-invariant`.
+  Before #5028b-2 this sigil waived freshness outright and dropped the binding
+  (old receipts show `codex-at-head=unverified` beside it).
 - **`# substitute-review` is the NARROW Codex stand-in** (owner standing order,
   2026-09-24; who qualifies, the owner's yes and the refusal with no owner present
   (a dispatched session or a detached builder)
@@ -2695,9 +2982,11 @@ findings below, a gated `gh pr merge`:
   override-log row `codex-freshness:used`; every other gate still applies, and
   the `--match-head-commit` binding is labelled with the reviewer that verified
   the head, so no fallback-evidence file is needed on this path. With both sigils
-  present, `# stale-review-override` wins and the stand-in is never used — it is
-  already the broader waiver. Codex remains the official reviewer; this exists
-  for its outages.
+  present, the stale override is tried first; when its freshness half does not
+  stand, the stand-in is tried, and the stale sigil still waives the base (owner
+  ruling 2026-12-14, replacing the 2026-09-24 ruling that the stale override
+  always won). A hook-surface evidence refusal is not passed to the stand-in.
+  Codex remains the official reviewer; this exists for its outages.
 - **`# cli-review=<file>` is the CLI stand-in** (#5028): a review by a model run
   outside GitHub (a Kimi or GLM run, a Claude reviewer subagent), with the
   owner's yes in conversation for that use, the same as a substitute. Write the
@@ -2817,10 +3106,11 @@ The review-findings gate specifically:
    things that clear it are a review object at head, a clean Codex signal whose id
    resolves uniquely to the head (see above), a provably review-trivial delta since a
    stale review, a conscious
-   `# stale-review-override` — except on a hook-surface PR, where that sigil also
+   `# stale-review-override` resting on Codex's clean verdict on an earlier commit
+   when that is Codex's newest word on the PR — on a hook-surface PR that sigil also
    requires the exact base-and-head fallback-review evidence described above — or
    an owner-approved `# substitute-review` resting on another reviewer's review
-   at that exact head.
+   at that exact head, or an owner-approved `# cli-review=<file>`.
    A quota message is evidence about ONE channel at ONE moment, never a licence
    to merge unreviewed — re-trigger and check the INLINE endpoint.
 5. **Override**: Append `# review-override` to the merge command to

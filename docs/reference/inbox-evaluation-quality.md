@@ -33,8 +33,9 @@ fields and existing Recommendation YAML fields remain required as before.
 
 This is a model-reported record, not mechanically verified source grounding.
 A fetch attempt, available text, a matching quotation and a sound interpretation
-are different claims. Missing content must remain unknown. No new acquisition
-gate, parser, model stage or provider setting is introduced.
+are different claims. Missing content must remain unknown. The Evidence record
+added no acquisition gate, parser, model stage or provider setting; the second
+opinion below is a separate model stage.
 
 Saving an item establishes attention rather than agreement, priority or a user
 preference. The evaluator must keep explicit facts, inference and unknowns
@@ -71,3 +72,73 @@ The bounded synthetic comparison demonstrated the install-only BUILD discussion
 boundary, while both prompt versions still produced some unsupported traction
 scores. That is evidence for a narrow improvement, not general source fidelity
 or reliable memory extraction.
+
+## Second opinion
+
+An evaluation that passes its URL checks gets a second, independent
+recommendation (#2802), rendered by the monitor as a `### Second opinion`
+section at the end of the response file. A second model (the
+`inbox_second_opinion` routing call site: a Gemini Helium provider with its
+default thinking, then the free Gemini default; API only, never paid) reads the
+item's source pages through the `web_fetch` path, the owner's note, and the
+evaluation's facts: the primer, `### Evidence`, and the overlap table without
+its Gap column. The Gap column is found by its header, so the other columns go
+under whatever names the evaluator gave them; a section that does not hold one table with four
+columns, exactly one header starting "Gap" and rows as wide as the header is
+not sent, and the prompt says so. It never sees the evaluator's
+Summary, Recommendation, Gap column, synthesis line or lenses, nor USER.md,
+USER_KNOWLEDGE.md or memory. Opus's Evidence is sent as written, including
+any owner context it cites. Every URL in the note is fetched, in batches of at
+most five, until a 150-second fetch budget runs out; a URL not reached is
+listed by its position. Several URLs at once go through web_fetch's batch
+path, which needs `API_KEY_TINYFISH`; a single URL takes the full fallback
+chain, and so does each page a batch did not read, retried one at a time
+inside the same budget. A page whose own fetch failed but whose video captions
+were read is sent as those captions, and its line in the section reads
+"read (video captions only; page HTTP 403)"; a batch page read that way is
+still retried alone, and the full page wins. The error text a fetch result
+carries for a page or its video goes to the second model as a labelled line,
+through the same scrub, apart from the page, so an error line the scrub
+withholds does not cost the page; a page's error lines are clipped together
+at 20,000 characters like its text. The response file shows only the fixed
+wording. A URL at a private address is fetched like any
+other; its address is redacted and its text is scrubbed like any page. The prompt passes the shared egress scrub (`genesis.security.egress_scrub`)
+in its redact-only form: the transcript scrubber's credential redaction is
+applied to the text as written, without the 64-bracket JSON budget that
+withheld ordinary markdown (`genesis.security.prose_scrub`), plus three
+rules decoding would otherwise supply: a member or assignment whose key names
+a credential (quoted, a code key, or an `UPPER_CASE` name) loses its value to
+the end of the line, and on until any brackets it opened close, the same rule
+the shared policy uses for its own quoted keys; signature and token values in
+URLs; and credential assignments in code samples (`api_key="..."`); then the
+final scans. It runs on the note and facts together
+(withheld means no second opinion), then on each page alone (a withheld page is
+left out and named). A setup line such as `export OPENAI_API_KEY="..."` goes out
+with its value cut. Text whose escaped line breaks would reveal a credential
+once decoded is withheld. The shared scrubber still misses some shapes
+(standalone JWTs, non-English password labels, values that continue on later
+lines without a bracket, keys its vocabulary does not name), tracked in #6028.
+
+**What turning it on sends, and where.** It is on by default. Each completed
+evaluation sends the owner's note, the evaluation's facts and the fetched pages,
+after the scrub above, to the `inbox_second_opinion` call site: Google Gemini on
+the configured API key. On Google's free tier, Google may use requests to
+improve its products. Set `second_opinion_enabled: false` in the inbox config,
+or point the call site at another provider, to change that.
+
+Only the response file carries the section. The URL checks, follow-ups, the
+build lane, the baseline, triage and memory extraction read the evaluation
+alone, so the second model's wording cannot trigger a retry, hide an uncovered
+URL or create a follow-up. Its strings are written as quoted lines with
+backticks removed and asterisks escaped, and the section is checked against the
+recommendation parser and the Source-field reader; a section that would change
+either is replaced by "not available (render check)". Every failure (an
+outbound-scan hold, an egress scrub that could not load, every provider
+failing, the five-minute bound, an
+unparseable answer, a recommendation outside the item's vocabulary) is a
+labelled "not available (<reason>)", and the item completes. An item with no
+parsed recommendation gets no section. `second_opinion_enabled: false` in the
+inbox config writes the evaluation alone, as before.
+
+The section is a second model's report, not verification: it can be wrong in
+the same ways the evaluation can, and it cannot check claims about Genesis.
