@@ -49,6 +49,54 @@ async def _refresh_post_check(steps: int) -> None:
             return
 
 
+async def _check_before_serving(db_path, reporting: bool) -> int:
+    """The whole-database check before init_db; the steps it reported.
+
+    Must run before init_db(): init_db creates/seeds schema and is already a
+    writer. A corrupt database is never opened write-capable. It reads the whole
+    file, so on a slow or fragmented disk it can hold startup for minutes; its
+    duration is logged so that is visible.
+    """
+    from genesis.db.integrity import require_healthy_database
+
+    stop = threading.Event()
+    steps = [0]
+
+    def report(n: int) -> None:
+        steps[0] = n
+        startup_progress.write("db_integrity_check", n)
+
+    # Every startup-progress file operation here runs in a worker thread;
+    # the check's own progress reports already run in the check's thread.
+    if reporting:
+        try:
+            await asyncio.to_thread(startup_progress.begin, "db_integrity_check")
+        except Exception:
+            logger.warning("Could not write the startup progress record", exc_info=True)
+    started = time.monotonic()
+    try:
+        await asyncio.to_thread(
+            require_healthy_database,
+            db_path,
+            source="runtime-startup",
+            progress=report if reporting else None,
+            stop=stop,
+        )
+    except BaseException:
+        stop.set()
+        if reporting:
+            await asyncio.to_thread(startup_progress.clear)
+        raise
+    finally:
+        stop.set()
+        logger.info(
+            "Startup database integrity check took %.1fs (SQLite %s)",
+            time.monotonic() - started,
+            sqlite3.sqlite_version,
+        )
+    return steps[0]
+
+
 async def init(rt: GenesisRuntime) -> None:
     """Initialize the SQLite database and apply pending schema migrations."""
     global _post_check_refresher
@@ -56,52 +104,41 @@ async def init(rt: GenesisRuntime) -> None:
     # scripts can tell a slow check from a stalled one (#5988).
     reporting = bool(os.environ.get("INVOCATION_ID"))
     try:
+        from genesis.db import clean_stop
         from genesis.db.connection import DEFAULT_DB_PATH, init_db
-        from genesis.db.integrity import require_healthy_database
+        from genesis.db.integrity import assert_not_quarantined
 
-        # Must run before init_db(): init_db creates/seeds schema and is already
-        # a writer.  A corrupt database is never opened write-capable.
-        # It reads the whole file, so on a slow or fragmented disk it can hold
-        # startup for minutes; log its duration so that is visible.
-        stop = threading.Event()
-        steps = [0]
-
-        def report(n: int) -> None:
-            steps[0] = n
-            startup_progress.write("db_integrity_check", n)
-
-        # Every startup-progress file operation here runs in a worker thread;
-        # the check's own progress reports already run in the check's thread.
-        if reporting:
-            try:
-                await asyncio.to_thread(startup_progress.begin, "db_integrity_check")
-            except Exception:
-                logger.warning("Could not write the startup progress record", exc_info=True)
-        started = time.monotonic()
-        try:
-            await asyncio.to_thread(
-                require_healthy_database,
-                DEFAULT_DB_PATH,
-                source="runtime-startup",
-                progress=report if reporting else None,
-                stop=stop,
-            )
-        except BaseException:
-            stop.set()
-            if reporting:
-                await asyncio.to_thread(startup_progress.clear)
-            raise
-        finally:
-            stop.set()
+        # After a clean stop of the server the whole-database read moves off
+        # the boot path: it runs after bootstrap in its own unit
+        # (genesis.db.background_check). Every other stop (a kill, a crash, a
+        # reboot, or a record that is missing, stale or from another writer)
+        # checks here, before init_db, as before. A quarantine refuses either way.
+        deferred, why = await asyncio.to_thread(clean_stop.consume, DEFAULT_DB_PATH)
+        if deferred and clean_stop.own_unit() != clean_stop.SERVER_UNIT:
+            # Only `genesis serve` starts the background check, so any other
+            # runtime (the bridge, a terminal host) that took the record checks
+            # here instead.
+            deferred, why = False, f"{why}, but this is not the genesis-server unit"
+        rt._db_check_deferred = deferred
+        if deferred:
+            assert_not_quarantined(DEFAULT_DB_PATH)
             logger.info(
-                "Startup database integrity check took %.1fs (SQLite %s)",
-                time.monotonic() - started,
-                sqlite3.sqlite_version,
+                "Startup database check: deferred to the background (%s)", why,
             )
+            steps = 0
+        else:
+            logger.info("Startup database check: runs before serving (%s)", why)
+            steps = await _check_before_serving(DEFAULT_DB_PATH, reporting)
         if reporting:
-            await asyncio.to_thread(_record, "post_check", steps[0])
+            if deferred:
+                # No check phase: post_check starts this boot's record.
+                try:
+                    await asyncio.to_thread(startup_progress.begin, "post_check")
+                except Exception:
+                    logger.warning("Could not write the startup progress record", exc_info=True)
+            await asyncio.to_thread(_record, "post_check", steps)
             _post_check_refresher = tracked_task(
-                _refresh_post_check(steps[0]), name="startup-progress-post-check",
+                _refresh_post_check(steps), name="startup-progress-post-check",
             )
 
         rt._db = await init_db()

@@ -247,3 +247,107 @@ async def test_progress_file_work_never_runs_on_the_event_loop(monkeypatch):
     beat.cancel()
     assert max(gaps) < 0.5, max(gaps)
     assert not startup_progress.path().exists()
+
+
+# ── After a clean stop the check is deferred (genesis.db.clean_stop) ──────────
+
+
+@pytest.mark.asyncio
+async def test_a_valid_clean_stop_record_skips_the_check_before_init_db(caplog):
+    runtime = MagicMock()
+    runtime._db = None
+    seen: list[dict] = []
+
+    async def init_db_reading_the_record():
+        # Read before init() returns: its sqlite3.Error path clears the record.
+        seen.append(json.loads(startup_progress.path().read_text()))
+        raise sqlite3.Error("stop after init_db")
+
+    with (
+        patch("genesis.db.clean_stop.consume", return_value=(True, "clean stop 5 s ago")),
+        patch("genesis.db.clean_stop.own_unit", return_value="genesis-server.service"),
+        patch("genesis.db.integrity.assert_not_quarantined") as not_quarantined,
+        patch("genesis.db.integrity.require_healthy_database") as check,
+        patch(
+            "genesis.db.connection.init_db",
+            new_callable=AsyncMock,
+            side_effect=init_db_reading_the_record,
+        ) as init_db,
+        caplog.at_level("INFO", logger="genesis.runtime"),
+    ):
+        await db_init.init(runtime)
+
+    check.assert_not_called()
+    not_quarantined.assert_called_once()
+    init_db.assert_awaited_once()
+    assert runtime._db_check_deferred is True
+    assert any("deferred to the background (clean stop 5 s ago)" in r.getMessage()
+               for r in caplog.records)
+    # The progress record skips the check phase: post_check from the start.
+    assert [(r["phase"], r["steps"]) for r in seen] == [("post_check", 0)]
+
+
+@pytest.mark.asyncio
+async def test_no_clean_stop_record_checks_before_init_db_as_before(caplog):
+    runtime = MagicMock()
+    runtime._db = None
+    with (
+        patch("genesis.db.clean_stop.consume", return_value=(False, "no clean-stop record")),
+        patch("genesis.db.integrity.require_healthy_database") as check,
+        patch(
+            "genesis.db.connection.init_db",
+            new_callable=AsyncMock,
+            side_effect=sqlite3.Error("stop after init_db"),
+        ),
+        caplog.at_level("INFO", logger="genesis.runtime"),
+    ):
+        await db_init.init(runtime)
+
+    check.assert_called_once()
+    assert runtime._db_check_deferred is False
+    assert any("runs before serving (no clean-stop record)" in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_outside_the_server_unit_checks_even_with_a_valid_record(caplog):
+    """Only `genesis serve` starts the background check, so the bridge or a
+    terminal host that boots on the record must check before serving."""
+    runtime = MagicMock()
+    runtime._db = None
+    with (
+        patch("genesis.db.clean_stop.consume", return_value=(True, "clean stop 5 s ago")),
+        patch("genesis.db.clean_stop.own_unit", return_value="genesis-bridge.service"),
+        patch("genesis.db.integrity.require_healthy_database") as check,
+        patch(
+            "genesis.db.connection.init_db",
+            new_callable=AsyncMock,
+            side_effect=sqlite3.Error("stop after init_db"),
+        ),
+        caplog.at_level("INFO", logger="genesis.runtime"),
+    ):
+        await db_init.init(runtime)
+
+    check.assert_called_once()
+    assert runtime._db_check_deferred is False
+    assert any("not the genesis-server unit" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_quarantine_refuses_even_after_a_clean_stop():
+    runtime = MagicMock()
+    runtime._db = None
+    with (
+        patch("genesis.db.clean_stop.consume", return_value=(True, "clean stop 5 s ago")),
+        patch("genesis.db.clean_stop.own_unit", return_value="genesis-server.service"),
+        patch(
+            "genesis.db.integrity.assert_not_quarantined",
+            side_effect=DatabaseIntegrityError("database quarantined"),
+        ),
+        patch("genesis.db.connection.init_db", new_callable=AsyncMock) as init_db,
+        pytest.raises(DatabaseIntegrityError),
+    ):
+        await db_init.init(runtime)
+
+    init_db.assert_not_awaited()
+    assert runtime._db is None
