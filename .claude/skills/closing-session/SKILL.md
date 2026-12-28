@@ -88,6 +88,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**TESTS** run from **the PR's branch, merged with freshly-fetched `origin/main`** (never rebased: a rebase of a reviewed branch strands its round's reflection; build-session, "Once a branch is pushed")." (see "0. Freshness first")
 - "Before any open, send-back, round or merge decision, run `git fetch origin main` and then `git log <base>..origin/main -- .claude/ CLAUDE.md AGENTS.md`. For `<base>`, use the newest commit in the git status shown at session start; that is at or before what you loaded, which is the safe direction. Without it, use `git log --since='<session start>' origin/main -- …`. If that lists anything, re-read the changed sections from `git show origin/main:<path>`, not from the loaded copy." (see "0. Freshness first")
 - "Nothing is pushed, requested, replied to, fixed or merged on a PR before its delivery read exists at the current head or carries to it. The exceptions: a body edit that puts the basis pointer on its own line (sub-step 1), the comment naming a superseded PR's successor, and the Devin premise audit, which comes first on a Devin-built PR." (see "1a. Does this PR deliver?")
+- "If this session opened the PR or pushed commits to it, a fresh-context subagent makes the closing read from the fixed brief alone; on a gate-fix or critical-lane PR the session that opened it leaves the read to another session, never one it dispatches." (see "1a. Does this PR deliver?")
 - "**At every round boundary, read `--check-pr` BEFORE writing any fix (standing owner rule, 2026-10-04).** The gate decides whether anything outstanding blocks, not your reading of the findings." (see "3. Work the findings")
 - "A finding you accept as real still gets fixed (with the owner's yes) or filed; it is never only answered." (see "3. Work the findings")
 - "A fix push to a prompt surface (skill, agent or command file) is SUBSTANTIAL and buys a new review, so it needs the owner's yes first." (see "3. Work the findings")
@@ -298,7 +299,9 @@ failure was real, reproducible, and describing state that no longer existed.
 `git log --all` and `git status` both work fine on a stale tree, so nothing
 warns you. A worktree created from a branch NAME sits wherever that ref pointed
 when it was created. When dispatching a subagent on a PR, put the head SHA in its
-prompt and have it verify the match first: it inherits your staleness silently
+prompt and have it verify the match first (a fixed brief, of step 1a or of the
+fallback leaks review, takes no head: its reader finds the head itself and
+reports it): it inherits your staleness silently
 and measures whatever tree it is pointed at with complete confidence.
 
 **(b) Your TOOLS are stale, because a worktree carries its own copy of them.**
@@ -590,11 +593,34 @@ comment and label moves it.
    guard denies an agent's comment edit on an open PR. Answer the
    author's open questions in the same comment, except one Devin's bot is waiting
    on: that answer goes in its own comment without `(aside)`. Record `--checker other`: you
-   are not the builder. If this session built the PR, the read is done by a
-   fresh-context subagent given this step's text, the basis, the PR body, its
-   commit messages and human comments, and the diff, but never your own reading
-   of them; record its verdict as `--checker other` and say in the prose that a
-   subagent made it. On a Devin-built PR, compose with `--aside`: every comment
+   are not the builder. **Independence comes from the brief, not from which
+   session reads** (owner, 2026-12-27). If this session opened the PR or pushed
+   commits to it, a fresh-context subagent makes the closing read from the
+   fixed brief alone; on a gate-fix or critical-lane PR the session that opened
+   it leaves the read to another session, never one it dispatches. The brief is
+   the text of
+   `.claude/skills/closing-session/references/fixed-brief-delivery-read.md`
+   with the PR number and repository filled in, and it is the subagent's whole
+   prompt. Add nothing to it: no notes, no summary of the change, no list of
+   findings you consider known or accepted. The subagent starts with no
+   conversation history: never a fork of this session, which carries all of
+   it. A dispatched session given your brief is no more independent than that
+   subagent. On a PR this session opened or pushed commits to, a read made
+   from any other prompt is your own read: post it as
+   `--checker author-review`. The lane limit binds only the session that
+   opened the PR, and lasts until the merge gate can check a read's brief
+   (#5668); a session that only pushed fixes to such a PR may use the brief
+   (owner, 2026-12-27). Which lane a PR is in: the gate-fix rule in step 3,
+   and the lane table in the Pre-Merge Gate (item 3(b)). When the limit
+   applies and no other session is running, tell the owner the read is owed
+   (a dispatched session says so in its output) and leave the PR waiting: do
+   not make the read. Compose from the body file the subagent reports, at
+   the commit it reports reading; when it reports that the head moved, or
+   that it wrote no file, have the read made again.
+   Post that subagent's verdict as it stands with `--checker other`, and say
+   in the prose that a subagent made it from the fixed brief. On a
+   self-attestable PR (step 4's list) the builder's own read still stands, as
+   before (owner, 2026-12-27). On a Devin-built PR, compose with `--aside`: every comment
    there whose first line is not `(aside)` can start a paid Devin session, so
    `compose` writes that line first, and the parser accepts no other line before
    the header. After that optional line, the comment is one closed-grammar
@@ -738,8 +764,13 @@ PR unreviewed (owner, 2026-10-03). The rules:
   agent output").
 - **On any leaks-review finding,** fix it and re-run. Never post a passing marker over one.
 - **Who posts:** only a session authenticated as the repo owner posts the marker;
-  otherwise give the owner the result, and do not post it. Prefer a session that
-  did not author the PR.
+  otherwise give the owner the result, and do not post it. A session that
+  opened the PR or pushed commits to it runs this fallback only through
+  fresh-context subagents whose whole prompt is the text of
+  `.claude/skills/closing-session/references/fixed-brief-leaks.md` with the
+  PR number and repository filled in, for both passes this list requires,
+  and adds nothing to it; the lane limit on the session that opened the PR
+  applies here too (step 1a, sub-step 7).
 - **What the marker says:**
   - It uses the gate's grammar ("every scheduled Claude
     review at the current head", Pre-Merge Gate below).
