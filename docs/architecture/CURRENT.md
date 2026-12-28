@@ -94,10 +94,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 65cb19e23 2026-12-10
+verified: b75c86d8f 2026-12-25
 ```
 
-The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -361,7 +361,12 @@ Easy-to-forget mechanisms:
   unreadable). Graph expansion's metric row is written after the response on
   this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
-  un-reranked.
+  un-reranked. The hook classifies each prompt's turn kind
+  (`memory/turn_kind.py`): a prompt that is only background-task notification
+  blocks gets no recall (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
+  it), recall fired by a peer session's message opens with a line saying so,
+  peer messages no longer become trail pivots or ambient folds, and the kind is
+  sent to the server as `trigger` and written to the phase line.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
   `FTS_MAX_TERMS`): the expanded query (`intent.expand_query`), the raw prompt
   when it becomes the file-keyword lane's base (`_expand_fts_query`), and the
@@ -5645,8 +5650,17 @@ verified: 9a95483a8e7f 2026-10-09
   a `RetryInfo` delay (≤ 26 h) is parsed by `retry.daily_quota_reset_s`; the
   delegate flags it (`CallResult.daily_quota_exhausted`) and the ledger
   deselects that provider until the reset the provider gave (`blocked_until`
-  in the state row, restored on restart, same event and kill switch). Per-minute
-  429s and unparseable bodies keep the old behaviour. Per-provider circuit breaker (3 failures, exponential backoff
+  in the state row, restored on restart, same event and kill switch). **Rate-limit
+  hold:** the same ledger skips a provider that keeps answering 429
+  (`DailyBudgetLedger.held`, checked by the router beside `exhausted`, skip
+  reason `rate-limit hold`): 3 or more 429s in a row, the first at least 60 s
+  ago, hold it for 15 minutes, doubling to at most 6 hours while the first
+  attempt after each hold is refused again; a 429 whose response headers carry
+  `Retry-After` or a zero `…ratelimit-limit…` (`retry.rate_limit_hold_s`,
+  `CallResult.rate_limit_hold_s`) holds at once for that long. A success ends
+  every hold. Process memory only: not in the state file, cleared by a restart,
+  kept separately by each process; same kill switch. A run of 429s ends only on
+  a success, never with age. Per-provider circuit breaker (3 failures, exponential backoff
   capped 30 min — 4h for QUOTA_EXHAUSTED and NOT_ENTITLED; 429 = backpressure,
   NOT a breaker failure; state persisted cross-process to
   `~/.genesis/circuit_breaker_state.json`). **Empty balance as a client error:**
@@ -5885,7 +5899,9 @@ tool-disabled CC probe without changing its schedule or routing authority.
 `util/codex_cli.py` is the only place under `src/genesis` that names the Codex
 CLI. Its `codex_exec_argv`/`codex_child_env` give every Codex run Genesis
 starts unattended (the executor's adversarial verifier, the contribution
-reviewer) a child environment from `caller_context.dispatched_child_env`:
+reviewer) a child environment from `caller_context.dispatched_child_env`.
+On Linux x86-64 the child uses the [verified managed Codex release](../reference/harness-version-pins.md)
+and refuses a missing or mismatched pin. The dispatch environment carries
 `GENESIS_CC_SESSION=1`, supervised marker dropped, origin kept.
 `tests/test_codex_dispatch_marker.py` checks other `codex` literals and allows
 known read-only references, including the inventory socket path and event
