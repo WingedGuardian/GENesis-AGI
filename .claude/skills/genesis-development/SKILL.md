@@ -446,11 +446,19 @@ call still dies at 10 minutes (MEASURED 2026-08-27: `timeout: 1600000` was kille
 at exactly `10m 0s`). Treat "raise the timeout" as a fix that tops out, not one
 that scales.
 
-For long or unbounded work generally, use **`run_in_background: true`** —
+For long or unbounded work generally, use **`run_in_background: true`** in a
+session the owner runs —
 harness-tracked, notifies on completion, and it does NOT inherit the 120s default
 (MEASURED 2026-09-16: a 400s background task completed clean, exit 0). Prefer it
 over a foreground timeout or `nohup … &` (detached but untracked → no completion
-signal, so you end up hand-polling anyway).
+signal, so you end up hand-polling anyway). A session Genesis dispatches runs one
+turn by default (#5948): no `run_in_background`, no workflows, and `ScheduleWakeup`,
+`CronCreate`, `CronDelete`, `RemoteTrigger`, `Monitor` and `PushNotification`
+denied. There a shell command stops at its limit (2 minutes unless the call asks
+for up to 2 hours), a longer job runs with `nohup … &` and a foreground wait loop,
+and work longer than a turn goes to `direct_session_run`. The `headless_background`
+setting (or `GENESIS_HEADLESS_BACKGROUND`) set to `allow` turns this off
+(`.claude/docs/background-sessions.md`).
 
 Deploys are the exception: detach them, never `run_in_background`
 (`.claude/skills/validating-merges/SKILL.md`, "Deploys: detach `update.sh`

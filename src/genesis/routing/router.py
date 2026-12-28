@@ -421,6 +421,16 @@ class Router:
                 skipped.append((provider_name, "daily budget spent"))
                 continue
 
+            # Skip a provider under a rate-limit hold: it kept answering 429,
+            # or a 429's headers said to stay away (daily_budget.py). Like the
+            # budget check above it is deselection, not a breaker trip, and it
+            # comes before the rate gate so we never sleep for a provider we
+            # will not call.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold"))
+                continue
+
             # Skip paid providers if budget exceeded (unless override)
             if (
                 not provider_cfg.is_free
@@ -449,6 +459,12 @@ class Router:
                 # Same reason as the pre-gate branch: a provider deselected
                 # here is a SKIP with a cause, not an anonymous failure.
                 skipped.append((provider_name, "daily budget spent (after rate gate)"))
+                continue
+            # The same recheck for the hold: a caller queued at the gate can
+            # resume after another caller's 429 has started one.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold (after rate gate)"))
                 continue
 
             # Try with retry (timed for activity tracking)

@@ -125,7 +125,7 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
             if service == "health":
                 assert [row["status"] for row in oracle[:4]] == ["ok", "ok", "ok", "pending"], oracle
             else:
-                assert oracle[0]["status"] == "indexed" and "error" not in oracle[1], oracle
+                assert oracle[0].get("status") == "indexed" and "error" not in oracle[1], oracle
                 assert oracle[4]["combined_output"] == "CALLER resume", oracle
             frontend = await asyncio.create_subprocess_exec(
                 sys.executable, str(Path(__file__).with_name("shared_forwarder_child.py")),
@@ -179,8 +179,9 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 assert rows == [(str((tmp_path / "caller/plan.md").resolve()),)] * 2
             else:
                 assert expected_events["index"] == [
+                    {"event": "ingest-input", "origin": "caller/index.pdf", "require_home": False},
                     {"event": "origin-reserved"},
-                    {"event": "staged-upload", "text": "CALLER synthetic PageIndex upload"},
+                    {"event": "staged-upload", "name": "index.pdf", "text": "CALLER synthetic PageIndex upload"},
                 ]
                 assert list(staging.iterdir()) == []
                 assert expected_events["file-resume"][-1]["text"] == "CALLER resume"
@@ -190,7 +191,8 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                     if label.startswith("claimed-"):
                         assert "file origin" in oracle[index]["error"]
                         assert "reconcile_source --source" in oracle[index]["error"]
-                        expected = [{"event": "cached-origin-check"}] if label == "claimed-query" else []
+                        expected = ([{"event": "cached-origin-check", "source": "claimed-cached.pdf"}]
+                                    if label == "claimed-query" else [])
                         assert expected_events[label] == expected
             (tmp_path / "tool-path-receipts.json").write_text(json.dumps(receipts, indent=2))
             frontend.stdin.close()

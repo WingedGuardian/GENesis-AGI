@@ -1,6 +1,7 @@
 """Verify the orchestrator template is valid Python after substitution."""
 
 import ast
+import json
 import os
 import shlex
 import subprocess
@@ -29,6 +30,9 @@ def test_orchestrator_template_compiles():
         tier1_prompt="test tier 1 prompt",
         tier2_prompt="test tier 2 prompt",
         gh_credential_env=("GH_TOKEN",),
+        single_turn_env={"CLAUDE_CODE_DISABLE_WORKFLOWS": "1"},
+        update_shell_env={"BASH_MAX_TIMEOUT_MS": "7200000"},
+        disallowed_tools="Agent(fork)",
     )
     # compile() raises SyntaxError on invalid Python
     compile(code, "<orchestrator-template>", "exec")
@@ -77,12 +81,14 @@ def test_orchestrator_sessions_carry_the_update_tier_stamp():
 
 def test_orchestrator_sessions_deny_fork_subagents():
     """Tier 1/2 sessions run unattended with permissions skipped: no forks, and
-    the flag comes after the positional prompt so it swallows nothing."""
+    the flag comes after the positional prompt so it swallows nothing. The value
+    is substituted when the script is written (#5948), never a copy in it."""
     src = _rendered_spawn_cc_source()
-    assert "cmd += ['--disallowedTools', 'Agent(fork)']" in src, src
+    assert "cmd += ['--disallowedTools', DISALLOWED_TOOLS]" in src, src
 
 
-def test_the_tier3_session_denies_fork_subagents_last(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_the_tier3_session_denies_fork_subagents_last(monkeypatch, tmp_path, mode):
     from genesis.dashboard.routes import updates
 
     captured = {}
@@ -96,8 +102,10 @@ def test_the_tier3_session_denies_fork_subagents_last(monkeypatch, tmp_path):
 
     monkeypatch.setattr(updates, "_HOME", tmp_path)
     monkeypatch.setattr(updates.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
     updates._spawn_detached_cc("the prompt", "opus", "max")
-    assert captured["cmd"][-2:] == ["--disallowedTools", "Agent(fork)"]
+    deny = _SEVEN if mode == "prevent" else "Agent(fork)"
+    assert captured["cmd"][-2:] == ["--disallowedTools", deny]
     assert captured["cmd"][2] == "the prompt"
 
 
@@ -128,6 +136,10 @@ def test_the_tier3_session_carries_the_update_tier_stamp(monkeypatch, tmp_path):
 # set, and Tier 3 passes the invoker's own launch gate.
 
 _SESSION_PINS = {"GENESIS_UPDATE_TIER": "1", "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "0"}
+_SEVEN = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification"
+# AM-2 (#6124): both update launches, both modes of the lever.
+_UPDATE_LIMITS = {"BASH_DEFAULT_TIMEOUT_MS": "7200000", "BASH_MAX_TIMEOUT_MS": "7200000"}
+_ONE_TURN = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_WORKFLOWS": "1"}
 
 
 def _credential_names() -> tuple[str, ...]:
@@ -324,3 +336,80 @@ def test_an_orchestrator_session_starts_with_no_gh_credential(
     reported = _reported_env(dump)
     assert reported == _expected_session_env()
     invoker._assert_no_gh_credentials(reported)
+
+
+# ── one turn per run, and the update shell limits (#5948 A5, AM-2; #6124) ─────
+
+
+def _recording_claude(tmp_path: Path) -> tuple[Path, Path]:
+    """A `claude` that records its arguments and the shell-limit and one-turn
+    variables it was started with (``<unset>`` for an absent one)."""
+    bindir, dump = tmp_path / "bin", tmp_path / "claude-launch"
+    bindir.mkdir()
+    names = (*_UPDATE_LIMITS, *_ONE_TURN)
+    fake = bindir / "claude"
+    fake.write_text(
+        "#!/bin/sh\n{\n"
+        + "".join(f"printf '%s=%s\\n' {n} \"${{{n}-<unset>}}\"\n" for n in names)
+        + f"{shlex.quote(sys.executable)} -c "
+        + shlex.quote('import json, sys; print("ARGS=" + json.dumps(sys.argv[1:]))')
+        + ' "$@"\n'
+        + f"}} >> {shlex.quote(str(dump))}\n"
+    )
+    fake.chmod(0o755)
+    return bindir, dump
+
+
+def _launch_record(dump: Path) -> tuple[dict[str, str], list[str]]:
+    """The first launch the fake recorded: its env values and its arguments."""
+    env: dict[str, str] = {}
+    for line in dump.read_text().splitlines():
+        key, value = line.split("=", 1)
+        if key == "ARGS":
+            return env, json.loads(value)
+        env[key] = value
+    raise AssertionError(f"no launch recorded: {dump.read_text()!r}")
+
+
+def _expect_launch(env: dict[str, str], args: list[str], mode: str) -> None:
+    assert {k: env[k] for k in _UPDATE_LIMITS} == _UPDATE_LIMITS, env
+    one_turn = _ONE_TURN if mode == "prevent" else dict.fromkeys(_ONE_TURN, "<unset>")
+    assert {k: env[k] for k in _ONE_TURN} == one_turn, env
+    assert args[-2:] == ["--disallowedTools", _SEVEN if mode == "prevent" else "Agent(fork)"]
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_the_tier3_process_carries_the_update_limits_and_one_turn(monkeypatch, tmp_path, mode):
+    """The real tier-3 spawn, against a fake `claude` that reports its launch."""
+    from genesis.dashboard.routes import updates
+
+    bindir, dump = _recording_claude(tmp_path)
+    monkeypatch.setattr(updates, "_HOME", tmp_path)
+    # The real Popen, as the end-to-end credential test above: only the fake is on PATH.
+    monkeypatch.setattr(updates.subprocess, "Popen", subprocess.Popen)
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
+    for name in (*_UPDATE_LIMITS, *_ONE_TURN):
+        monkeypatch.delenv(name, raising=False)
+    proc = updates._spawn_detached_cc("p", "opus", "max")
+    assert proc.wait(timeout=60) == 0
+    _expect_launch(*_launch_record(dump), mode)
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_an_orchestrator_session_carries_the_update_limits_and_one_turn(
+    monkeypatch, tmp_path, updates_sandbox, mode
+):
+    """End to end for Tiers 1/2: the script the supervised start wrote, with the
+    lever in each mode at the time it was written, runs and starts a fake
+    `claude`; the values are the ones substituted then, not read at run time."""
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
+    script = _supervised_orchestrator_script(monkeypatch, updates_sandbox)
+    bindir, dump = _recording_claude(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k not in (*_UPDATE_LIMITS, *_ONE_TURN)}
+    env.pop("GENESIS_UPDATE_TIER", None)
+    # The other mode at run time: the script must keep what it was written with.
+    env["GENESIS_HEADLESS_BACKGROUND"] = "allow" if mode == "prevent" else "prevent"
+    env.update(HOME=str(tmp_path / "isolated-home"), PATH=f"{bindir}:/usr/bin:/bin")
+    subprocess.run([sys.executable, str(script)], check=True, capture_output=True, env=env, timeout=60)
+    _expect_launch(*_launch_record(dump), mode)
