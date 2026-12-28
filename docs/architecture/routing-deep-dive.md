@@ -198,6 +198,41 @@ orchestrator reports the pending count and does nothing else with the queue.
 
 ---
 
+## Call-Site Outage Page
+
+The provider-outage page sees only providers whose circuit breaker trips, and a
+429 never trips one. So an outage where every provider of a call site answers
+"too many requests" reached no notification channel. `routing/exhaustion_notify.py`
+closes that: the awareness tick (5 min) reads each call site's attempted calls
+from the router's `llm.call` spans (`otel_spans`, only spans carrying
+`attempts`, so shed, cancelled and raising calls count as neither outcome) and
+pages ONCE per outage when one or more call sites have been mostly failing for
+an hour:
+
+```
+open = in the last 60 min: >= 3 attempted calls, >= 80% exhausted,
+       latest exhausted < 15 min ago, earliest >= 45 min ago
+hold = while an outage is open: the site made >= 3 attempted calls in the
+       last 24 h, the latest failed and >= 80% of its last 3 did
+       (any site meeting this joins the open outage)
+       (either way the site is in the routing config with a keyed provider
+        in its filtered chain)
+
+any site out  → one open record (critical → one Telegram); text kept current:
+                count, start, every site name, then each site's providers
+                from its latest all_exhausted event
+              → over a day old: one reminder a day
+none out      → after two clean sweeps: end the record; one recovery
+                message if its page reached the owner
+spans off     → nothing changes (no evidence either way)
+```
+
+Settings domain `callsite_outage_notify` (`off | propose_only | live`, plus the
+window, minimum calls, share and recency), env kill switch
+`GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED`.
+
+---
+
 ## Budget Tracking
 
 Three independent periods checked before every paid provider attempt:

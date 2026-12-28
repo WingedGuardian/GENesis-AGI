@@ -4736,6 +4736,12 @@ class AwarenessLoop:
             # Guarded on db internally; lever: provider_outage_notify domain +
             # GENESIS_PROVIDER_NOTIFY_DISABLED.
             await _check_provider_outage_notify(self._db)
+            # Call-site outage page (#6115): one page per outage of call sites
+            # whose providers keep failing, 429-only outages included. Lever:
+            # callsite_outage_notify domain + GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED.
+            from genesis.routing import exhaustion_notify
+
+            await exhaustion_notify.run_tick(self._db)
             # File-viewer secrets lever: the alert follows its EFFECTIVE state,
             # whatever path turned it on (settings tool, dashboard, config
             # editor, a hand or shell edit of the YAML). One cheap YAML read;

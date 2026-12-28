@@ -1,0 +1,1 @@
+- When call sites keep failing because every provider behind them is out (including providers that only answer "too many requests"), Genesis now sends one Telegram message per outage, one short reminder a day while it lasts, and one message when they recover. Turn it off or change its thresholds in the `callsite_outage_notify` settings.
