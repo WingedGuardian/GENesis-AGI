@@ -219,7 +219,13 @@ the verb built for it (`settings_update`, or an approval-gated action). Where
 a setting is deliberately out of a session's reach (its validator or
 `settings_update` refuses it), the missing piece is an owner-approved verb, so
 build that first: never write the file yourself around the guard, and never
-read this rule as waiving an approval gate. Before writing "edit this file"
+read this rule as waiving an approval gate. A lock the owner has ruled
+deliberate is not unfinished: it stays as built. The contributor work-log's
+`require_approval`, reachable only through its overlay file, is the one such
+case. That is the single case where a session writes an overlay file itself,
+and only when the owner tells it to in the current conversation. It never
+reaches the autonomous-CLI approval gate or ego-proposal approvals, which no
+instruction waives. Before writing "edit this file"
 into owner-facing text (a doc, a setting's read-only reason, a question's
 option, a PR's operator step), design the step Genesis executes instead, and
 check a subagent's output for the same wording. One narrow exception stays:
