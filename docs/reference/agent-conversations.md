@@ -194,6 +194,36 @@ session, so the caller writes a self-contained brief. A completed task whose rep
 a credential comes back with `replyError: disclosure_refused` and no text; the
 client says so rather than returning an empty answer.
 
+When a call fails, the result says where:
+
+| Result | Meaning |
+|---|---|
+| `"error": "client"`, with `detail` | The client itself failed before or while talking to Genesis; `detail` is the exception. Genesis may be fine. |
+| the same, with `note` | A file or module the client needs is missing: usually its own environment was removed while it ran, less often a file it was pointed at (a CA bundle, say) does not exist. Reconnect the MCP server in the harness; retrying the call will not help. |
+| `"error": "transport"`, with `detail` | The request or its response was lost. It may still have taken effect on Genesis. |
+| `"status": <n>`, with `error` | Genesis answered with that HTTP status; `error` is its body. |
+
+A failed `genesis_ask` still carries its `message_id` (and the `context_id` it
+was given), so the retry reuses them. `genesis_health` adds `step` to a failure:
+`client`, `transport`, `credential` (401 or 403) or `http` (any other status).
+A `genesis_inbox` call that fails part-way may already have acknowledged some
+ids; passing them again is safe. The client writes the traceback of a client
+error to its stderr, where the harness keeps MCP server logs. A failure inside
+the MCP library itself (argument validation, serializing the result) is outside
+the client's reach: it comes back as the library's own tool error, or, if the
+library's error path fails too, as the harness's internal error.
+
+On a machine that has a Genesis checkout, launch the client with that
+checkout's venv Python instead of `uv run --script`:
+
+```bash
+claude mcp add --scope user genesis-peer -e GENESIS_PEER_URL=https://YOUR-HOST/v1/agent/a2a -e GENESIS_PEER_TOKEN=<value> -- /path/to/checkout/.venv/bin/python /path/to/checkout/scripts/genesis_peer_mcp.py
+```
+
+`uv run --script` keeps the client's environment in uv's cache. If that cache is
+cleaned while the server runs, the next call fails with the `note` above until
+the server is reconnected; the venv has the same libraries and is not a cache.
+
 ## Collect from another Genesis (automatic)
 
 Two Genesis installs owned by the same person can converse with no person in

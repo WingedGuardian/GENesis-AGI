@@ -401,6 +401,25 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per guarded call
     ),
+    "headless_background": SettingsDomain(
+        name="headless_background",
+        description=(
+            "Background work in headless Claude Code launches — `mode` prevent/allow. "
+            "prevent (default): every headless launch Genesis makes runs one turn: "
+            "Claude Code's background tasks and workflows off, a 2-hour per-call "
+            "shell maximum, and ScheduleWakeup, CronCreate, CronDelete, "
+            "RemoteTrigger, Monitor and PushNotification denied (the Ego window "
+            "session is exempt). allow: launch as before, where a run can take "
+            "more turns after its first answer and only one is recorded. Read by "
+            "every launch — takes effect at the next one, no restart. "
+            "GENESIS_HEADLESS_BACKGROUND (prevent|allow) in the environment of "
+            "the process that starts a launch outranks this setting. The host Guardian follows only its "
+            "own environment and overlay."
+        ),
+        config_filename="headless_background.yaml",
+        readonly=False,
+        needs_restart=False,  # read by every launch
+    ),
     "worktree_ownership": SettingsDomain(
         name="worktree_ownership",
         description=(
@@ -559,6 +578,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         config_filename="provider_outage_notify.yaml",
         readonly=False,
         needs_restart=False,  # re-read every 5-min tick
+    ),
+    "session_observer": SettingsDomain(
+        name="session_observer",
+        description=(
+            "Session observer (tool activity → memory notes). "
+            "`attempt_timeout_s`: seconds one provider attempt may take before "
+            "the call moves to the next provider; a number from 10 to 70, "
+            "default 60. An invalid value falls back to the default and is "
+            "logged once. Read at the start of each observer run — no restart."
+        ),
+        config_filename="session_observer.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read at the start of every observer run
     ),
     "voice_act": SettingsDomain(
         name="voice_act",
@@ -1611,6 +1643,20 @@ def _validate_mcp_staleness_guard(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_headless_background(changes: dict) -> list[str]:
+    """Validate headless-background lever changes (see
+    genesis.cc.headless_background_config). One key, `mode`."""
+    from genesis.cc.headless_background_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key != "mode":
+            errors.append(f"Unknown key '{key}'. Valid: mode")
+        elif value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_worktree_ownership(changes: dict) -> list[str]:
     """Validate worktree-ownership lever changes (see
     genesis.observability.worktree_ownership_config)."""
@@ -2453,6 +2499,30 @@ def _validate_provider_outage_notify(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_session_observer(changes: dict) -> list[str]:
+    """Validate session-observer setting changes (see
+    genesis.memory.session_observer_config). The runtime already falls back to
+    the default on a bad value; this rejects bad WRITES so settings_update
+    reports the error instead of persisting a value that is then ignored."""
+    from genesis.memory.session_observer_config import (
+        ATTEMPT_TIMEOUT_MAX_S,
+        ATTEMPT_TIMEOUT_MIN_S,
+        parse_attempt_timeout,
+    )
+
+    errors: list[str] = []
+    valid_keys = ("attempt_timeout_s",)
+    for key, value in changes.items():
+        if key not in valid_keys:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
+        elif parse_attempt_timeout(value) is None:
+            errors.append(
+                f"'attempt_timeout_s' must be a number from {ATTEMPT_TIMEOUT_MIN_S} "
+                f"to {ATTEMPT_TIMEOUT_MAX_S}; got {value!r}"
+            )
+    return errors
+
+
 def _validate_codex_validator(changes: dict) -> list[str]:
     from genesis._config_overlay import merge_local_overlay
     from genesis.session_awareness.codex_validator_config import read_base, valid_gate
@@ -2477,6 +2547,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "ledger_escalation": _validate_ledger_escalation,
     "context_injection_watch": _validate_context_injection_watch,
     "provider_outage_notify": _validate_provider_outage_notify,
+    "session_observer": _validate_session_observer,
     "surplus_ideation_promotion": _validate_surplus_ideation_promotion,
     "memory_integrity": _validate_memory_integrity,
     "entity_adjudication": _validate_entity_adjudication,
@@ -2484,6 +2555,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "cc_foreground_reaper": _validate_cc_foreground_reaper,
     "youtube_fetch": _validate_youtube_fetch,
     "mcp_staleness_guard": _validate_mcp_staleness_guard,
+    "headless_background": _validate_headless_background,
     "worktree_ownership": _validate_worktree_ownership,
     "tz_align": _validate_tz_align,
     "main_checkout_guard": _validate_main_checkout_guard,
@@ -2690,6 +2762,24 @@ async def _impl_settings_update(
             # concurrent write cannot change what "turns it on" means in between.
             # Best-effort: a session with a shell can still edit the YAML itself;
             # the effective-state alert (awareness tick) is the backstop.
+            if (
+                domain == "headless_background"
+                and not dry_run
+                and changes.get("mode") == "allow"
+            ):
+                from genesis.caller_context import caller_context
+
+                # allow turns background work and the future-turn tools back on
+                # for every headless launch (#5948); like the other loosening
+                # levers, only an owner-attended session may choose it.
+                if caller_context().unsupervised_dispatched:
+                    return {
+                        "domain": domain,
+                        "error": (
+                            "Setting headless_background to allow requires an owner-attended "
+                            "session (prevent is always allowed)"
+                        ),
+                    }
             if domain == "file_viewer_secrets" and not dry_run:
                 from genesis.caller_context import caller_context
 

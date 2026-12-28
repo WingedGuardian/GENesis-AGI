@@ -18,7 +18,7 @@ import asyncio
 import logging
 import os
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import headless_deny, pin_dispatched_env
 from genesis.cc.types import (
     SPAWN_TOOL_NAMES,
     VALID_EFFORT_NAMES,
@@ -77,8 +77,10 @@ class CCCliRouter:
             # Force a PURE single-turn completion: with tools enabled, claude -p
             # goes agentic (explores logs/files) instead of reflecting on the
             # given text — slow + off-task. Disable the built-in tools.
+            # Plus the shared headless deny (#5948, genesis.cc.child_env), read
+            # per call so the lever applies to the next launch.
             "--disallowedTools",
-            ",".join(_CLI_DISALLOWED_TOOLS),
+            ",".join((*_CLI_DISALLOWED_TOOLS, *headless_deny())),
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',  # no MCP tools
             # Suppress SessionStart/UserPromptSubmit hooks (gstack/genesis inject
             # skill-lists + preambles that contaminate a bare completion).

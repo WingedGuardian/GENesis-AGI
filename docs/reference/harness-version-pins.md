@@ -55,6 +55,26 @@ that first update succeeds. A code-only deploy leaves packages alone. See the
 [validator launcher](codex-validator-launcher.md) for its binary checks and
 one-launch owner override.
 
+## Unattended Codex reviews
+
+On Linux x86-64 the executor and contribution reviewer use the selected
+managed release, independent of the interactive command on PATH. The child
+requires the dispatched marker, checks that the selection matches the
+repository pin and verifies both executable hashes before running Codex
+locally with startup updates disabled. No download or repair runs during a
+review. The validator override does not apply to unattended reviews.
+
+Each review starts a new helper that reads the Codex pin from disk.
+Changing the helper or pin invalidates the deployment check. Neither
+change alone requires a server restart. Run the full updater to align
+the installed pair after changing the pin.
+
+Until alignment completes, or if verification fails, the Codex review is
+unavailable. Autonomy tries its remaining reviewers. The contribution flow
+keeps its consent step and reports an unavailable review if the chain is
+exhausted. Run a healthy full update to reconcile the release. Other
+platforms retain PATH selection.
+
 ## Bumping a pin
 
 1. Select an exact vendor Linux x64 archive. Check the version and publisher
@@ -82,3 +102,18 @@ one-launch owner override.
 
 [Codex startup configuration](https://learn.chatgpt.com/docs/config-file/config-reference) ·
 [Antigravity updater controls](https://antigravity.google/docs/cli/troubleshooting/)
+
+### Antigravity 1.6.2
+
+Use the exact Linux x64 release asset and its recorded archive and executable
+digests. A newer updater manifest does not change this selection. Rehearse
+the upgrade and rollback in an isolated home before adopting a managed command.
+For an existing installation, record the original executable and preserve it
+for rollback. Confirm that a fresh shell resolves the managed launcher and
+that the child receives the updater setting without help from shell startup.
+
+The CLI can overlap read calls. Check tool attribution and results for each
+call separately. In always-proceed mode a saved ask rule alone did not stop
+fixture writes. Require Genesis to deny protected calls before execution.
+Test both owner and dispatched paths and record attached-server checks
+separately from local CLI results.

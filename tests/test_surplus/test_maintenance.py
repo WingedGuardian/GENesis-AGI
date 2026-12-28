@@ -168,32 +168,26 @@ class TestBackupVerification:
 
 class TestDeadLetterReplay:
     @pytest.mark.asyncio
-    async def test_empty_queue(self):
-        """Reports empty when no pending items."""
-        dlq = AsyncMock()
-        dlq.get_pending_count = AsyncMock(return_value=0)
-        router = MagicMock()
+    async def test_the_retired_executor_completes_without_doing_anything(self, caplog):
+        """#6119: a replay task queued before the upgrade is completed by an
+        executor that holds no queue and no router, so it can make no model
+        call; it writes one log line and reports success."""
+        executor = DeadLetterReplayExecutor()
+        assert vars(executor) == {}  # nothing to replay with
 
-        executor = DeadLetterReplayExecutor(dead_letter=dlq, router=router)
-        result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
+        with caplog.at_level("INFO", logger="genesis.surplus.maintenance"):
+            result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
+
         assert result.success is True
-        assert "empty" in result.content.lower()
+        assert result.insights == []
+        assert "retired" in result.content
+        assert [r.getMessage() for r in caplog.records] == [
+            "Dead-letter replay task test-task-001 completed as a no-op: replay is retired"
+        ]
 
-    @pytest.mark.asyncio
-    async def test_replays_pending(self):
-        """Replays pending items and reports results."""
-        dlq = AsyncMock()
-        dlq.get_pending_count = AsyncMock(side_effect=[3, 1])
-        dlq.expire_old = AsyncMock(return_value=1)
-        dlq.redispatch = AsyncMock(return_value=(1, 1))
-        router = MagicMock()
-
-        executor = DeadLetterReplayExecutor(dead_letter=dlq, router=router)
-        result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
-        assert result.success is True
-        assert "1 succeeded" in result.content
-        assert "1 failed" in result.content
-        assert result.insights[0]["dlq_succeeded"] == 1
+    def test_the_retired_task_type_still_loads(self):
+        """A stored row of the retired type must still parse."""
+        assert TaskType("dead_letter_replay") is TaskType.DEAD_LETTER_REPLAY
 
 
 # ── DbMaintenanceExecutor ───────────────────────────────────────────────

@@ -370,6 +370,17 @@ def test_admission_refuses_a_branch_cut_from_live(dc, dc_ready, capsys):
     assert "Deploy-rebuild" in capsys.readouterr().err
 
 
+def test_a_change_to_the_launch_pins_alone_redeploys_the_host(dc):
+    """The guardian's diagnosis and canary launches import genesis.cc.child_env
+    and the lever it reads (#5948): a change to either alone must still trigger
+    the host redeploy, so both are on update.sh's list and named as shared runtime."""
+    text = (SCRIPTS / "update.sh").read_text()
+    [paths] = re.findall(r'^\s*GUARDIAN_PATHS="([^"]+)"', text, re.MULTILINE)
+    for path in ("src/genesis/cc/child_env.py", "src/genesis/cc/headless_background_config.py"):
+        assert path in paths.split(), path
+        assert path in dc.gate.GUARDIAN_SHARED_RUNTIME, path
+
+
 def test_the_guardian_rule_accounts_for_every_path_update_sh_redeploys(dc):
     """Every entry of update.sh's GUARDIAN_PATHS is either refused as the
     guardian's own, or named as shared runtime code."""

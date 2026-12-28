@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.memory import session_observer_config
+
 if TYPE_CHECKING:
     from genesis.memory.store import MemoryStore
     from genesis.routing.router import Router
@@ -43,42 +45,47 @@ logger = logging.getLogger(__name__)
 MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
 MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
-# Per-attempt timeout for one provider try of an observer call, passed to
-# route_call, where the delegate applies it as its hard timeout (the desk
-# lane passes one the same way). Sized with the `session_observer` retry
-# profile in model_routing.yaml (max_retries: 0, max_total_s: 150): the
-# 5-provider chain at one 30s attempt each is 150s, inside the 240s run
-# budget, so a cut-off provider returns as a timeout failure — the router
-# records its breaker failure and advances to the next provider — instead
-# of the run budget's outer timeout cancelling route_call mid-retry, which
-# records nothing and restarts at the same provider on the next run. The
-# outer timeout in _send_batch still bounds the whole call by what is left
-# of the run.
+# The per-attempt timeout for one provider try of an observer call is the
+# setting `session_observer.attempt_timeout_s` (session_observer_config.py:
+# default 60 s, 10 to 70). It is passed to route_call, where the delegate
+# applies it as its hard timeout (the desk lane passes one the same way), so a
+# cut-off provider returns as a timeout failure — the router records its
+# breaker failure and advances to the next provider — instead of the run
+# budget's outer timeout cancelling route_call from outside, which records
+# nothing and restarts at the same provider on the next run. It is sized with
+# the `session_observer` retry profile in model_routing.yaml (max_retries: 0,
+# max_total_s: 170): a provider admitted just inside that gate, and let through
+# at once by its rate gate, still finishes the longest allowed attempt within
+# the 240 s run budget (170 + 70, less the run's time before the call, well under
+# a second). A rate-gate wait after admission is not
+# covered (#6154).
 #
 # That sizing only holds at the START of a run, though: a later batch may
-# begin with only seconds left, and a fixed 30s attempt would be cancelled
-# by the outer timeout before the delegate could return its timeout
-# result. _attempt_timeout_seconds therefore allocates each attempt from
-# what is actually left (see there); the outer timeout remains the
-# backstop that keeps the whole call inside the run.
-_PER_ATTEMPT_TIMEOUT_SECONDS = 30.0
+# begin with only seconds left, so _attempt_timeout_seconds allocates each
+# attempt from what is actually left (see there). The outer timeout in
+# _send_batch remains the backstop that keeps the whole call inside the run.
 
 
-def _attempt_timeout_seconds(remaining_s: float | None) -> float:
+def _load_settings() -> session_observer_config.ObserverSettings:
+    """This run's settings, read fresh from the settings domain."""
+    return session_observer_config.load()
+
+
+def _attempt_timeout_seconds(remaining_s: float | None, limit_s: float) -> float:
     """One provider attempt's timeout, allocated from the remaining budget.
 
-    At most ``_PER_ATTEMPT_TIMEOUT_SECONDS``, and at most half of what is
-    left of the run: the other half is reserved for the fallback attempt
-    (and for the router to record the cut-off provider's breaker failure
-    on its way there). A batch starting near the end of the run thus gets
-    a shorter attempt that still times out *inside* route_call — recorded,
-    chain advanced — instead of being cancelled from outside it, which
-    records nothing and retries the same slow provider first next run.
-    Unbounded (None) keeps the plain per-attempt cap.
+    At most ``limit_s`` (the ``attempt_timeout_s`` setting), and at most half
+    of what is left of the run: the other half is reserved for the fallback
+    attempt (and for the router to record the cut-off provider's breaker
+    failure on its way there). A batch starting near the end of the run thus
+    gets a shorter attempt that still times out *inside* route_call —
+    recorded, chain advanced — instead of being cancelled from outside it,
+    which records nothing and retries the same slow provider first next run.
+    Unbounded (None) keeps the plain per-attempt limit.
     """
     if remaining_s is None:
-        return _PER_ATTEMPT_TIMEOUT_SECONDS
-    return max(0.0, min(_PER_ATTEMPT_TIMEOUT_SECONDS, remaining_s / 2))
+        return limit_s
+    return max(0.0, min(limit_s, remaining_s / 2))
 
 
 # Files older than this are cleaned up (stale sessions)
@@ -365,6 +372,19 @@ async def process_pending_observations(
         _FAILED_RUNS.clear()
         return result
 
+    # Settings are read once per run that has work, off the event loop, so a
+    # settings_update applies from the next run with no restart. Read here,
+    # before anything is renamed: nothing below may await between the renames
+    # and the try/finally that settles them. A read that fails must not stop
+    # the observer, so the run goes on with the defaults.
+    try:
+        settings = await asyncio.to_thread(_load_settings)
+    except Exception:
+        logger.warning(
+            "Session observer settings could not be read; using defaults", exc_info=True,
+        )
+        settings = session_observer_config.ObserverSettings()
+
     # Atomic rename: move each JSONL to .processing so the hook creates
     # a fresh file for new writes.  This prevents race conditions where
     # the hook appends between our read and truncate.
@@ -476,6 +496,7 @@ async def process_pending_observations(
                 if observations and not await _send_batch(
                     observations, session.session_id, store=store, router=router,
                     result=result, timeout_s=MAX_PROCESSING_TIME_S - elapsed,
+                    attempt_limit_s=settings.attempt_timeout_s,
                     deadline=start + MAX_PROCESSING_TIME_S,
                 ):
                     # Keep this session's batch for a later run and move on: one
@@ -935,21 +956,25 @@ async def _send_batch(
     router: Router,
     result: ProcessingResult,
     timeout_s: float | None = None,
+    attempt_limit_s: float,
     deadline: float | None = None,
 ) -> bool:
     """One model call over one session's observations; store its notes.
 
     ``timeout_s`` bounds the call by the run's remaining budget, so one slow
     call cannot outlive the run and make the next dispatch skip. Inside it,
-    each provider attempt is cut off after the timeout allocated from that
-    remaining budget by the delegate itself, so the router still records
-    that provider's breaker failure and advances the chain to a fallback
-    within the run (see the constant, ``_attempt_timeout_seconds`` and the
-    ``session_observer`` retry profile).
+    each provider attempt is cut off by the delegate itself after at most
+    ``attempt_limit_s`` (the ``attempt_timeout_s`` setting), less when little
+    of the run is left, so the router still records that provider's breaker
+    failure and advances the chain to a fallback within the run (see
+    ``_attempt_timeout_seconds`` and the ``session_observer`` retry profile).
     ``deadline`` (a ``time.monotonic()`` value) bounds the forge checks of the
     notes' claims.
     False when the call did not succeed, ran out of time, or its reply was not
-    the asked-for JSON, so the caller keeps the batch.
+    the asked-for JSON, so the caller keeps the batch. That kept batch, in the
+    session's backlog file, is the only retry path: the call asks the router
+    not to dead-letter an exhausted chain, which would store the same batch a
+    second time.
     A note that fails to store is counted and skipped: the call itself
     succeeded, so re-sending the batch would repeat the notes that did store.
     """
@@ -962,7 +987,8 @@ async def _send_batch(
             response = await router.route_call(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
-                timeout=_attempt_timeout_seconds(timeout_s),
+                timeout=_attempt_timeout_seconds(timeout_s, attempt_limit_s),
+                suppress_dead_letter=True,
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.
