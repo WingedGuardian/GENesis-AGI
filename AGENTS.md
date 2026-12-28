@@ -44,7 +44,8 @@ exemptions.
 - **Say what you knowingly built differently, and why.** In the pull request
   body, under a `## Known gaps` heading, list each point of the linked issue
   that the change does not build as written, with the reason, or write
-  `None.` A maintainer reads it before asking for changes.
+  `None.`, only after checking the change against each point. A maintainer
+  reads it before asking for changes.
 
 ## Deploy and working-tree boundary
 
