@@ -302,14 +302,28 @@ _quiesce_genesis_server() {
     # The background database check (genesis-db-integrity-check, started by a
     # boot that deferred its check) holds the database open, so the open-handle
     # scan below would refuse the restore, and its contain step could stop
-    # units or write a marker mid-restore. It is a read-only check: stop it.
-    if systemctl --user is-active --quiet genesis-db-integrity-check.service 2>/dev/null; then
-        log "Stopping the background database check before SQLite restore..."
-        if ! systemctl --user stop genesis-db-integrity-check.service 2>/dev/null \
-            || systemctl --user is-active --quiet genesis-db-integrity-check.service 2>/dev/null; then
-            die "could not confirm the background database check stopped — live database left untouched"
-        fi
-    fi
+    # units or write a marker mid-restore. It is a read-only check: stop it,
+    # also while it is starting or stopping (is-active fails for those). An
+    # unreadable state is left alone, as for the units above.
+    case "$(_check_unit_state)" in
+        ""|inactive|failed) ;;
+        *)
+            log "Stopping the background database check before SQLite restore..."
+            # Judged by the state below, not by the stop's exit or errexit: a
+            # unit that ended anyway is stopped. Only a positive reading
+            # counts; an unreadable state confirms nothing.
+            systemctl --user stop genesis-db-integrity-check.service 2>/dev/null || true
+            case "$(_check_unit_state)" in
+                inactive|failed) ;;
+                *) die "could not confirm the background database check stopped — live database left untouched" ;;
+            esac
+            ;;
+    esac
+}
+
+# The deferred database check unit's ActiveState, empty when unreadable.
+_check_unit_state() {
+    systemctl --user show -p ActiveState --value genesis-db-integrity-check.service 2>/dev/null
 }
 
 _BACKUP_PASSPHRASE="${GENESIS_BACKUP_PASSPHRASE:-}"

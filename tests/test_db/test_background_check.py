@@ -62,15 +62,20 @@ def test_the_unit_runs_the_repo_script_with_this_python(tmp_path):
         f"--description=Genesis database integrity check: {db.resolve()}",
     ]
     tail = cmd[cmd.index("--") + 1 :]
+    script = ROOT / "scripts" / "db_integrity_check.sh"
+    # Compared as sent: a $ in this checkout's own path goes over as $$.
     assert tail == [
-        "/bin/bash",
-        str(ROOT / "scripts" / "db_integrity_check.sh"),
-        sys.executable,
-        str(db.resolve()),
-        # The file the server opened: the check reports on that file only.
-        _identity(db),
+        background_check._escaped(a)
+        for a in [
+            "/bin/bash",
+            str(script),
+            sys.executable,
+            str(db.resolve()),
+            # The file the server opened: the check reports on that file only.
+            _identity(db),
+        ]
     ]
-    assert Path(tail[1]).is_file()
+    assert script.is_file()
 
 
 def test_genesis_home_goes_over_when_set(monkeypatch, tmp_path):
@@ -89,7 +94,7 @@ def test_a_relative_path_reaches_the_unit_absolute(monkeypatch, tmp_path):
     _served(tmp_path / "data")
     cmd = background_check.argv("data/genesis.db")
     want = str(tmp_path.resolve() / "data" / "genesis.db")
-    assert cmd[-2] == want
+    assert cmd[-2] == background_check._escaped(want)
     assert f"--description=Genesis database integrity check: {want}" in cmd
 
 
@@ -109,6 +114,24 @@ def test_the_servers_locations_reach_the_unit_absolute(monkeypatch, tmp_path):
     assert f"--setenv=SQLITE_TMPDIR={base / 'spill'}" in cmd
     assert f"--setenv=GENESIS_ALERT_QUEUE_ROOT={base / 'state' / 'alerts' / 'queue'}" in cmd
     assert f"--setenv=SECRETS_PATH={base / 'conf' / 'secrets.env'}" in cmd
+
+
+def test_a_forwarded_location_names_the_directory_the_server_uses(monkeypatch, tmp_path):
+    """The kernel resolves link/.. through the link's target, as the server's own
+    genesis_home() does; a lexical normalisation would name another directory."""
+    (tmp_path / "real" / "nested").mkdir(parents=True)
+    (tmp_path / "real" / "state").mkdir()
+    (tmp_path / "launch").mkdir()
+    (tmp_path / "launch" / "link").symlink_to(tmp_path / "real" / "nested")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GENESIS_HOME", "launch/link/../state")
+    sent = next(
+        a.split("=", 2)[2]
+        for a in background_check.argv(_served(tmp_path))
+        if a.startswith("--setenv=GENESIS_HOME=")
+    )
+    assert Path(sent).is_absolute()
+    assert Path(sent).resolve() == (tmp_path / "real" / "state").resolve()
 
 
 def test_a_literal_dollar_reaches_the_unit_unexpanded(monkeypatch, tmp_path):

@@ -44,7 +44,7 @@ def _write_systemctl(
     active: bool = True,
     stop_rc: int = 0,
     probe_marker_on_stop: bool = False,
-    check_active: bool = False,
+    check_active: bool | str = False,
     check_stop_rc: int = 0,
     probe_db_on_check_stop: Path | None = None,
 ) -> None:
@@ -56,7 +56,10 @@ def _write_systemctl(
     state_file = calls.with_suffix(".state")
     state_file.write_text("active" if active else "inactive")
     check_state = calls.with_suffix(".check-state")
-    check_state.write_text("active" if check_active else "inactive")
+    if isinstance(check_active, str):
+        check_state.write_text(check_active)
+    else:
+        check_state.write_text("active" if check_active else "inactive")
     marker_probe = ""
     if probe_marker_on_stop:
         marker_probe = (
@@ -75,7 +78,7 @@ def _write_systemctl(
         "#!/usr/bin/env bash\n"
         f'echo "$*" >> "{calls}"\n'
         'case "$*" in\n'
-        f'  *is-active*{unit}*) grep -qx active "{check_state}"; exit $? ;;\n'
+        f'  *show*{unit}*) cat "{check_state}"; exit 0 ;;\n'
         f"  *stop*{unit}*){db_probe} [ {check_stop_rc} -eq 0 ] && "
         f'echo inactive > "{check_state}"; exit {check_stop_rc} ;;\n'
         f'  *is-active*) grep -qx active "{state_file}"; exit $? ;;\n'
@@ -482,6 +485,26 @@ def test_restore_refuses_when_stop_fails(sandbox):
         ).stdout.strip()
         == "1"
     )
+
+
+@pytest.mark.parametrize("state", ["activating", "deactivating", "reloading"])
+def test_a_background_check_in_transition_is_stopped_too(sandbox, state):
+    """systemctl is-active fails for a unit that is starting or stopping, yet it
+    may hold the database open: anything but inactive or failed is stopped."""
+    _seed_live_db(sandbox["gd"])
+    _write_systemctl(sandbox["bind"], sandbox["calls"], check_active=state)
+    proc = _run_restore(sandbox)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "--user stop genesis-db-integrity-check.service" in _calls(sandbox)
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed", ""])
+def test_a_finished_or_unreadable_check_is_left_alone(sandbox, state):
+    _seed_live_db(sandbox["gd"])
+    _write_systemctl(sandbox["bind"], sandbox["calls"], check_active=state)
+    proc = _run_restore(sandbox)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "--user stop genesis-db-integrity-check.service" not in _calls(sandbox)
 
 
 def test_a_running_background_check_is_stopped_before_the_swap(sandbox):

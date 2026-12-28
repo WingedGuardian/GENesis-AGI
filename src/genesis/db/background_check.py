@@ -68,7 +68,10 @@ def _unit_status(env: dict[str, str]) -> tuple[bool, str]:
 
 
 def _absolute(value: str) -> str:
-    return os.path.abspath(os.path.expanduser(value))
+    """Absolute, but not normalised: ``os.path.abspath`` would drop ``x/..``
+    lexically, while the server's own lookups let the kernel resolve it through
+    a symlinked ``x``, which can name another directory."""
+    return os.path.join(os.getcwd(), os.path.expanduser(value))
 
 
 def _server_locations() -> list[tuple[str, str]]:
