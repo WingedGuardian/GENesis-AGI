@@ -273,3 +273,13 @@ def test_gh_without_the_escape_flag_falls_back(tmp_path):
     assert rc == 0
     apis = [c for c in calls if c[0] == "api"]
     assert len(apis) == 2 and "--allow-escape-sequences" in apis[0] and "--allow-escape-sequences" not in apis[1]
+
+
+def test_no_job_argument_fetches_the_shard_family(tmp_path, capsys, monkeypatch):
+    """With no job named, the pytest shards are fetched, not the "test" shim."""
+    monkeypatch.chdir(tmp_path)
+    rc = _mod.main(["99"], gh=_shard_gh())
+    assert rc == 0
+    assert (tmp_path / "ci-job-99-test-shard-1.log").read_text() == SHARD1_LOG
+    assert (tmp_path / "ci-job-99-test-shard-2.log").read_text() == SHARD2_LOG
+    assert not list(tmp_path.glob("ci-job-99-test.log"))

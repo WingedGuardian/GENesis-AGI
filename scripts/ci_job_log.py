@@ -24,10 +24,11 @@ every match is fetched into its own file — a sharded suite's failures are
 spread across all of its shards, so one shard's log is never the answer.
 When a fetched log holds no pytest summary, the warning names every job in
 the run: in this repo's CI the pytest shards are not the job a bare ``test``
-resolves to (that job is a short aggregation shim), and the shard family name
-is the argument to pass.
+resolves to (that job is a short aggregation shim), so with no job argument
+the shard family ``test-shard`` is fetched.
 
-Usage: ci_job_log.py <run-id> [job-name] [--out PATH]
+Usage: ci_job_log.py <run-id> [job-name, default test-shard] [--out PATH]
+(--out names one file, so it needs a job name that matches a single job.)
 """
 
 from __future__ import annotations
@@ -121,7 +122,9 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
     gh = gh or _gh
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("run_id")
-    parser.add_argument("job_name", nargs="?", default="test")
+    # The pytest output lives in the shard family; a bare "test" is the short
+    # aggregation shim, so defaulting to it reported complete logs as truncated.
+    parser.add_argument("job_name", nargs="?", default="test-shard")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
 
