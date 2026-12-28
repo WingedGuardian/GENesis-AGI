@@ -94,10 +94,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 3422b931e 2026-12-27
+verified: 17c18b6cb 2026-12-28
 ```
 
-The 2026-12-27 verification covers the prompt buffer's use of the turn kind. The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-12-28 verification covers the turn kind saved in recall traces. The 2026-12-27 verification covers the prompt buffer's use of the turn kind. The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -358,7 +358,11 @@ Easy-to-forget mechanisms:
   planned/submitted/started/done counts written from the worker thread, graph
   expansion split into its link, point and pair reads, and the container's CPU,
   I/O and memory stall time during the request (`psi_*_ms`, null when
-  unreadable). Graph expansion's metric row is written after the response on
+  unreadable). The `recall_trace` row also records the turn kind the hook sent
+  (`trigger`: `absent` when the request carried none, `unknown` for a value
+  outside the set; rows written before this have no such key), so traces split
+  by turn kind. Graph expansion's metric
+  row is written after the response on
   this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked. The hook classifies each prompt's turn kind

@@ -651,3 +651,78 @@ async def test_errored_recall_trace_carries_degraded_reasons():
         await asyncio.sleep(0.01)
     assert written and written[0]["outcome"] == "error:recall"
     assert "degraded_reasons" in written[0]
+
+
+# --------------------------------------------------------------------------- #
+# the turn kind (trigger) is saved with every trace the endpoint writes
+# --------------------------------------------------------------------------- #
+
+
+def test_record_carries_the_turn_kind():
+    assert RT.build_record({**_sink(), "trigger": "peer_message"})["trigger"] == "peer_message"
+    # a sink without the key (not an endpoint trace)
+    assert RT.build_record(_sink())["trigger"] is None
+
+
+async def _written_with(impl, *, expect=None, **context_kwargs):
+    written = []
+
+    async def _write(db, trace, *, session_id=None):
+        written.append(trace)
+
+    patches = [
+        patch("genesis.mcp.memory.core._memory_mod", return_value=_FakeMod()),
+        patch.object(RT, "write_trace", new=_write),
+    ]
+    if impl is None:
+        patches.append(patch.object(P, "_budget_for", return_value=(0, 8)))
+    else:
+        patches.append(patch("genesis.mcp.memory.core._proactive_impl", new=impl))
+    for item in patches:
+        item.start()
+    try:
+        if expect is None:
+            await P.proactive_context(prompt="what did we decide", session_id="s", **context_kwargs)
+        else:
+            with pytest.raises(expect):
+                await P.proactive_context(
+                    prompt="what did we decide", session_id="s", **context_kwargs
+                )
+        for _ in range(50):
+            if written:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        for item in reversed(patches):
+            item.stop()
+    assert len(written) == 1
+    return written[0]
+
+
+async def _cancelled(prompt, **kwargs):
+    raise asyncio.CancelledError
+
+
+async def _errored(prompt, **kwargs):
+    raise RuntimeError("engine failure")
+
+
+@pytest.mark.parametrize(
+    ("impl", "expect", "outcome"),
+    [
+        (_delivered_impl(), None, "ok"),
+        (_cancelled, asyncio.CancelledError, "cancelled:recall"),
+        (_errored, RuntimeError, "error:recall"),
+        (None, None, "skipped:zero_budget"),
+    ],
+    ids=["ok", "cancelled", "error", "zero budget"],
+)
+async def test_every_trace_outcome_carries_the_turn_kind(impl, expect, outcome):
+    trace = await _written_with(impl, expect=expect, trigger="peer_message")
+    assert trace["outcome"] == outcome
+    assert RT.build_record(trace)["trigger"] == "peer_message"
+
+
+async def test_a_call_that_names_no_turn_kind_is_recorded_as_absent():
+    trace = await _written_with(_delivered_impl())
+    assert RT.build_record(trace)["trigger"] == "absent"

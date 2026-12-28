@@ -254,12 +254,13 @@ How it works and what it changes:
 - Check a session: `cat /proc/<claude pid>/cgroup` ends in
   `genesis-slots.slice/genesis-slot-<slot>-<hex>.scope`. A slot started before
   this change keeps its old cgroup until it is relaunched.
-- The scope adds no task cap (`TasksMax=infinity`; the per-user slice budget
-  still applies) and its systemd description is the slot label, never the
-  command line. The memory cap above is the interim value; learned per-slot
-  throttle and ceiling values arm only after measured per-session footprints
-  exist. A cap kill shows up as a "cgroup OOM kill(s) detected" alert from the
-  disk guardian, on purpose: a session lost work.
+- The scope is capped at `TasksMax=15%` (about 600 on a 4000-task box) and sits
+  under `genesis.slice`'s shared session cap (see the PID budget section). Its
+  systemd description is the slot label, never the command line. The memory cap
+  above is the interim value; learned per-slot throttle and ceiling values arm
+  only after measured per-session footprints exist. A cap kill shows up as a
+  "cgroup OOM kill(s) detected" alert from the disk guardian, on purpose: a
+  session lost work.
 - The tmux server's scope has no memory cap: it holds only the server.
 
 ## The zram layer (guardian hosts)
@@ -311,17 +312,56 @@ budget is exhausted well before memory/CPU/disk, so new processes fail with
 `pid_budget_apply` (in `scripts/lib/memory_resilience.sh`, run from
 `install.sh`/`bootstrap.sh`/`update.sh` alongside the oomd setup) lays down
 `/etc/systemd/system/user-.slice.d/90-genesis-tasksmax.conf` →
-**`TasksMax=60%`**. Like the pressure thresholds it is a **percentage, not an
-absolute count**, so it self-calibrates to each box's own budget. **60%, not
-unlimited, is deliberate:** reserving ~40% keeps `system.slice`
+**`TasksMax=80%`**. Like the pressure thresholds it is a **percentage, not an
+absolute count**, so it self-calibrates to each box's own budget. **80%, not
+unlimited, is deliberate:** reserving ~20% (about 2.8 times `system.slice`'s
+measured peak of 287 of 4000) keeps `system.slice`
 (sshd/systemd/dbus/init) alive so a runaway in the user slice can never wedge
 the whole container — it stays recoverable. `90-` sorts after systemd's `10-`
-default so last-assignment-wins makes 60% the effective cap. Same graceful
+default so last-assignment-wins makes 80% the effective cap (an older unstamped
+60% file is upgraded).
+
+Inside that share the budget is split so sessions cannot starve the server:
+
+| Cgroup | Cap | Set by |
+|---|---|---|
+| `genesis.slice` (interactive slot sessions, indexing batches, and the codebase-memory readers any session starts) | 45% | `scripts/systemd/genesis.slice.template` |
+| each session scope | 15% | `scripts/slot_exec.sh`, `cc/invoker.py` |
+| each login `session-N.scope` (agents started by hand) | 12% | `session-.scope.d/90-genesis-tasksmax.conf` |
+| everything else in the user slice: `app.slice` (the server, graph engine, services and the background sessions the server launches), login scopes, tmux panes | the remainder, about 35%, shared | — |
+
+When the slot sessions fill their 45% they get `Cannot fork` themselves while
+the server keeps the remaining 35%; the awareness loop records that as a
+dashboard note, not a page. For that, the PID-budget alert judges the user
+slice by the lower of two readings: the slice's own fill, and the fill of the
+share the sessions' cap leaves for everything else (`_outside_child_cap`). So a
+slice the sessions filled does not page while that outside share has room, a
+squeezed outside share still pages, and a slice filling while the sessions have
+room to spare is judged on its own fill as before. The adjusted reading takes
+part in the same ranking as every other level on the server's cgroup chain, so
+another level that is short of room (the server's own unit, the container) still alerts.
+The alert says which share it measured. The sessions' own note stays open,
+with its expiry and text refreshed hourly, until they fall below 80% of their
+cap.
+
+`scripts/uninstall.sh` removes the two `/etc` task-budget drop-ins only when
+Genesis wrote them (the managed-file stamp, or a body Genesis shipped before
+files were stamped). One an operator edited is kept and named, as
+`pid_budget_apply` keeps it on install.
+
+The server is only partly protected so far. It shares that 35% (1400 of 4000)
+with the background sessions it launches, which do not yet run under the 45%
+cap, and with login shells and tmux panes. MEASURED on a live install over
+127 snapshots, that group held at most 1319 tasks at once (median 875). If a
+full 45% ever coincided with a larger peak on the server's side, the server
+could still hit `Cannot fork`. While the 45% is full, a background session's
+codebase-memory reader can fail to start (it runs under `genesis.slice`); the
+session itself keeps running. Same graceful
 degradation as the oomd setup (no systemd / no non-interactive sudo → one-line
 skip); when it can't apply, the posture check below surfaces the un-raised
 ceiling rather than letting the box run silently capped.
 
-**Raising or lowering it.** 60% is the shipped default; adjust in consultation
+**Raising or lowering it.** 80% is the shipped default; adjust in consultation
 with your own Genesis if your box's resources or session count differ — drop a
 higher-numbered override (e.g. `/etc/systemd/system/user-.slice.d/95-local.conf`
 with a different `TasksMax=`), or `sudo systemctl set-property user-<uid>.slice

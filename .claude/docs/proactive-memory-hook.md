@@ -105,7 +105,15 @@ wrapper's attributes would otherwise fill the keyword window; the server still
 receives the whole prompt.
 
 Every run that reaches its run step names its kind in the phase line
-(`trigger`), and the server request carries it as `trigger`.
+(`trigger`), and the server request carries it as `trigger`. The server saves it
+in that recall's trace row (`trigger` in the `recall_trace` event) on every
+outcome the engine traces (ok, cancelled, error, zero-budget skip), so trace rows
+can be split by turn kind: `absent` when the request carried no `trigger` key (a
+hook older than the field, a dev script), `unknown` for a value outside the set.
+A row written before the server saved the field has no `trigger` key at all,
+which is not `absent`. There is no row when `proactive.trace` is off, recall is
+disabled, or the request fails before the engine starts; and a skipped
+notification makes no request. Count those from phase lines.
 
 ## Degraded fallback
 

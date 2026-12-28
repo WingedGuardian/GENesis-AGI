@@ -9,10 +9,13 @@
 #   oomd's monitored ancestor has the scope's owner (the user manager). Under a
 #   root-owned monitor such as user.slice, oomd ignores the mark
 #   (systemd.resource-control(5), ManagedOOMPreference=).
-#   The scope sets TasksMax=infinity, so it adds no task cap below the per-user
-#   slice budget the session had before (a new user-manager scope would
-#   otherwise get DefaultTasksMax). Its description is the label, never the
+#   A slot's scope sets TasksMax=15% (599 measured on a 4000-task box): one runaway session
+#   hits "Cannot fork" itself instead of filling the sessions' shared cap
+#   (genesis.slice, 45%). MEASURED peaks: a normal session 136 tasks, the bare
+#   slot 228, a browser-driving job 363. Its description is the label, never the
 #   command line: an argv can carry a prompt, and systemd logs the description.
+#   Any other scope (the tmux server's, --omit server) keeps TasksMax=infinity:
+#   it is not a session, and it holds every pane process tmux has not moved.
 #   A slot scope (the default prefix, no --omit) also gets a memory cap,
 #   MemoryMax=55% of what systemd sees as the machine (SLOT_EXEC_MEMORY_MAX
 #   overrides) and MemorySwapMax=5% (SLOT_EXEC_SWAP_MAX), with
@@ -136,6 +139,7 @@ if [ "$_sd_literal_rc" -eq 1 ]; then
 fi
 
 _base=(-p TasksMax=infinity)
+[ "$_slot_request" = "1" ] && _base=(-p TasksMax=15%)
 [ "$omit" = "1" ] && _base+=(-p ManagedOOMPreference=omit)
 _caps=()
 if [ "$_slot_request" = "1" ]; then
