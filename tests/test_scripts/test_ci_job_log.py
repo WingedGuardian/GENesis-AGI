@@ -120,6 +120,26 @@ def test_an_existing_output_file_is_never_overwritten(tmp_path, capsys):
     assert "log-2.txt" in capsys.readouterr().out
 
 
+def test_a_file_appearing_during_the_fetch_is_not_truncated(tmp_path, capsys):
+    """The output name is claimed at write time, not by an exists() check
+    before the network fetch: an overlapping run with the same --out can
+    save its log in between, and a plain write would silently truncate it
+    while both runs exit 0 (Codex review on #5978)."""
+    out = tmp_path / "log.txt"
+    inner = _fake_gh()
+
+    def gh(argv):
+        if argv[0] == "api":
+            out.write_bytes(b"the other run's log")
+        return inner(argv)
+
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=gh)
+    assert rc == 0
+    assert out.read_bytes() == b"the other run's log"
+    assert (tmp_path / "log-2.txt").read_text() == FULL_LOG
+    assert f"to {tmp_path / 'log-2.txt'}" in capsys.readouterr().out
+
+
 def test_a_saved_shard_does_not_block_the_rest_of_the_family(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "ci-job-99-test-shard-1.log").write_text("kept")

@@ -88,6 +88,35 @@ def _fetch_log(gh, nwo: str, job_id) -> tuple[int, str, str]:
     return rc, log, err
 
 
+def _write_new(path: Path, raw: bytes, taken: set[Path]) -> Path:
+    """Write ``raw`` to ``path``, or dedupe wget-style to the next free -2,
+    -3… sibling; return the path actually written.
+
+    Never overwrite a saved log: after a rerun the earlier attempt's body is
+    no longer served for the job, so the file on disk may be the only copy.
+    The protection is preservation, not refusal — an existing file must not
+    block the rest of a matrix family, and two instance names can normalize
+    to the same filename (``taken`` holds this run's own writes). The name is
+    claimed by exclusive creation AT write time, not by an earlier exists()
+    check: two overlapping runs with the same --out would both pass that
+    check across the fetch, and the later write would truncate the other's
+    log while both exit 0. The caller names the returned path loudly."""
+    candidate = path
+    n = 1
+    while True:
+        if candidate not in taken:
+            try:
+                with candidate.open("xb") as fh:
+                    fh.write(raw)
+            except FileExistsError:
+                pass
+            else:
+                taken.add(candidate)
+                return candidate
+        n += 1
+        candidate = path.with_name(f"{path.stem}-{n}{path.suffix}")
+
+
 def main(argv: list[str] | None = None, *, gh=None) -> int:
     gh = gh or _gh
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -135,24 +164,7 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
             path = Path(f"ci-job-{args.run_id}-{safe}.log")
         targets.append((job, path))
 
-    # Never overwrite a saved log: after a rerun the earlier attempt's body is
-    # no longer served for the job, so the file on disk may be the only copy.
-    # The protection is preservation, not refusal — an existing file must not
-    # block the rest of a matrix family, and two instance names can normalize
-    # to the same filename. Dedupe wget-style instead: the next free -2, -3…
-    # suffix, named loudly in the per-job write line so nothing is implicit.
-    resolved: list[tuple[dict, Path]] = []
     taken: set[Path] = set()
-    for job, path in targets:
-        candidate = path
-        n = 1
-        while candidate in taken or candidate.exists():
-            n += 1
-            candidate = path.with_name(f"{path.stem}-{n}{path.suffix}")
-        taken.add(candidate)
-        resolved.append((job, candidate))
-    targets = resolved
-
     incomplete = []
     for job, path in targets:
         rc, log, err = _fetch_log(gh, nwo, job["databaseId"])
@@ -161,7 +173,7 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
         if not log.strip():
             return _fail(f"the jobs-logs route returned an empty body for {job['name']!r}")
         raw = log.encode("utf-8", errors="backslashreplace")
-        path.write_bytes(raw)
+        path = _write_new(path, raw, taken)
         print(f"wrote {len(raw)} bytes to {path}  ({job['name']})")
 
         lines = _content_lines(log)
