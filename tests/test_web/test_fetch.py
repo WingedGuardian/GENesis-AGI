@@ -170,12 +170,14 @@ async def test_httpx_can_be_forced_when_scrapling_is_available(fetcher: WebFetch
     mock_client = MagicMock()
     mock_client.get = AsyncMock(return_value=_make_httpx_response(SIMPLE_HTML))
     fetcher._client = mock_client
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_scrapling:
-        mock_scrapling.get = AsyncMock(side_effect=AssertionError("Scrapling must not run"))
+    with patch(
+        "genesis.web.fetch._scrapling_get",
+        AsyncMock(side_effect=AssertionError("Scrapling must not run")),
+    ) as scrapling_get:
         result = await fetcher.fetch("https://example.com", client="httpx")
 
     mock_client.get.assert_awaited_once_with("https://example.com")
-    mock_scrapling.get.assert_not_awaited()
+    scrapling_get.assert_not_awaited()
     assert result.client == "httpx"
 
 
@@ -186,25 +188,22 @@ async def test_httpx_can_be_forced_when_scrapling_is_available(fetcher: WebFetch
 @patch("genesis.web.fetch._HAS_SCRAPLING", True)
 async def test_scrapling_html_extracts_text(fetcher: WebFetcher):
     mock_resp = _make_scrapling_response(SIMPLE_HTML.encode())
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_fetcher:
-        mock_fetcher.get = AsyncMock(return_value=mock_resp)
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(return_value=mock_resp)) as get:
         result = await fetcher.fetch("https://example.com")
     assert result.title == "Test Page"
     assert "Hello World" in result.text
     assert result.status_code == 200
     assert result.error is None
     assert result.client == "scrapling"
-    mock_fetcher.get.assert_awaited_once()
-    call_kwargs = mock_fetcher.get.call_args
-    assert call_kwargs.kwargs.get("impersonate") == "chrome" or call_kwargs[1].get("impersonate") == "chrome"
+    get.assert_awaited_once()
+    assert get.call_args.args[0].url == "https://example.com"
 
 
 @pytest.mark.asyncio
 @patch("genesis.web.fetch._HAS_SCRAPLING", True)
 async def test_scrapling_status_error(fetcher: WebFetcher):
     mock_resp = _make_scrapling_response(b"", status=403)
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_fetcher:
-        mock_fetcher.get = AsyncMock(return_value=mock_resp)
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(return_value=mock_resp)):
         result = await fetcher.fetch("https://blocked.example.com")
     assert result.error is not None
     assert result.status_code == 403
@@ -214,8 +213,7 @@ async def test_scrapling_status_error(fetcher: WebFetcher):
 @pytest.mark.asyncio
 @patch("genesis.web.fetch._HAS_SCRAPLING", True)
 async def test_scrapling_connection_error(fetcher: WebFetcher):
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_fetcher:
-        mock_fetcher.get = AsyncMock(side_effect=ConnectionError("refused"))
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(side_effect=ConnectionError("refused"))):
         result = await fetcher.fetch("https://down.example.com")
     assert result.error is not None
     assert result.text == ""
@@ -226,8 +224,7 @@ async def test_scrapling_connection_error(fetcher: WebFetcher):
 @patch("genesis.web.fetch._HAS_SCRAPLING", True)
 async def test_scrapling_plain_text(fetcher: WebFetcher):
     mock_resp = _make_scrapling_response(b"Just plain text", content_type="text/plain")
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_fetcher:
-        mock_fetcher.get = AsyncMock(return_value=mock_resp)
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(return_value=mock_resp)):
         result = await fetcher.fetch("https://example.com/plain")
     assert "Just plain text" in result.text
     assert "<external-content" in result.text
@@ -238,9 +235,225 @@ async def test_scrapling_plain_text(fetcher: WebFetcher):
 @patch("genesis.web.fetch._HAS_SCRAPLING", True)
 async def test_scrapling_unsupported_content_type(fetcher: WebFetcher):
     mock_resp = _make_scrapling_response(b"\x00\x01", content_type="application/pdf")
-    with patch("genesis.web.fetch._ScraplingFetcher") as mock_fetcher:
-        mock_fetcher.get = AsyncMock(return_value=mock_resp)
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(return_value=mock_resp)):
         result = await fetcher.fetch("https://example.com/doc.pdf")
     assert result.error is not None
     assert "Unsupported" in result.error
     assert result.client == "scrapling"
+
+
+# ── Destination guard ────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("has_scrapling", "client"), [(True, None), (False, None), (True, "httpx")])
+@pytest.mark.parametrize("url", ["http://127.0.0.1:5000/", "http://[::1]/", "https://10.0.0.1/x", "file:///etc/hosts"])
+async def test_non_public_destination_is_refused_before_fetching(fetcher: WebFetcher, has_scrapling, client, url):
+    with (
+        patch("genesis.web.fetch._HAS_SCRAPLING", has_scrapling),
+        patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling,
+        patch.object(fetcher, "_fetch_httpx", new_callable=AsyncMock) as plain,
+    ):
+        result = await fetcher.fetch(url, client=client)
+    assert result.error.startswith("destination not allowed: ")
+    assert result.status_code == 0
+    assert result.text == ""
+    scrapling.assert_not_awaited()
+    plain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_5000_digit_host_is_a_failed_result_not_an_exception(fetcher: WebFetcher):
+    with patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling:
+        result = await fetcher.fetch("http://" + "1" * 5000 + "/")
+    assert result.error.startswith("destination not allowed: ")
+    scrapling.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_check_error_is_a_failed_result(fetcher: WebFetcher, monkeypatch):
+    from genesis.web import egress
+
+    async def broken(host, port):
+        raise RuntimeError("resolver fell over")
+
+    monkeypatch.setattr(egress, "_resolve", broken)
+    with patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling:
+        result = await fetcher.fetch("https://example.com/")
+    assert result.error.startswith("destination not allowed: ")
+    scrapling.assert_not_awaited()
+
+
+# ── Connect-time pins, as WebFetcher uses them ───────────────────
+
+
+def _fetch_module():
+    # `genesis.web` re-exports a function named `fetch`, so import the module by path.
+    import importlib
+
+    return importlib.import_module("genesis.web.fetch")
+
+
+@pytest.fixture
+def public_resolver(monkeypatch):
+    """Names resolve to a scripted list of answers (the last one repeats)."""
+    from genesis.web import egress
+
+    table: dict[str, list[list[str]]] = {}
+    calls: list[str] = []
+
+    async def fake(host, port):
+        calls.append(host)
+        answers = table.get(host) or [[]]
+        return list(answers.pop(0) if len(answers) > 1 else answers[0])
+
+    monkeypatch.setattr(egress, "_resolve", fake)
+    fake.table = table
+    fake.calls = calls
+    return fake
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_fetch_reuses_a_checked_url_it_is_given(fetcher: WebFetcher, public_resolver):
+    from genesis.web.egress import check_url
+
+    public_resolver.table["example.com"] = [["93.184.216.34"]]
+    checked = await check_url("https://example.com/a")
+    mock_resp = _make_scrapling_response(b"text", content_type="text/plain")
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(return_value=mock_resp)) as get:
+        result = await fetcher.fetch(checked.url, checked=checked)
+    assert result.error is None
+    assert get.call_args.args[0] is checked
+    assert public_resolver.calls == ["example.com"]  # the entry check only
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_fetch_rechecks_a_checked_url_for_another_url(fetcher: WebFetcher, public_resolver):
+    from genesis.web.egress import check_url
+
+    public_resolver.table["example.com"] = [["93.184.216.34"]]
+    checked = await check_url("https://example.com/a")
+    result = await fetcher.fetch("http://127.0.0.1/", checked=checked)
+    assert result.error.startswith("destination not allowed: ")
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_scrapling_unresolved_name_is_a_dns_failure_not_a_refusal(fetcher: WebFetcher, monkeypatch):
+    from genesis.web import connect_pins
+
+    def no_session(**_kwargs):
+        raise AssertionError("no connect may be attempted")
+
+    monkeypatch.setattr(connect_pins, "_new_curl_session", no_session)
+    result = await fetcher.fetch("https://nowhere.example/")
+    assert result.error == "Could not resolve host: nowhere.example"
+    assert result.status_code == 0
+    assert result.client == "scrapling"
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_scrapling_redirect_refusal_is_a_failed_result(fetcher: WebFetcher):
+    from genesis.web.egress import BlockedDestination
+
+    with patch("genesis.web.fetch._scrapling_get", AsyncMock(side_effect=BlockedDestination("not a public address"))):
+        result = await fetcher.fetch("https://example.com/")
+    assert result.error == "destination not allowed: not a public address"
+    assert result.status_code == 0
+    assert result.text == ""
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_scrapling_rebinding_answer_never_reaches_loopback(fetcher: WebFetcher, public_resolver, monkeypatch):
+    from genesis.web import connect_pins
+
+    public_resolver.table["rebind.example"] = [["93.184.216.34"], ["127.0.0.1"]]
+    pins: list = []
+
+    class Session:
+        pin = None
+        trust_env = True
+
+        async def request(self, method, url, **kwargs):
+            pins.append(self.pin)
+            response = MagicMock(status_code=200, primary_ip="93.184.216.34", headers={})
+            return response
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(connect_pins, "_new_curl_session", lambda **_kw: Session())
+    monkeypatch.setattr(
+        _fetch_module(), "_scrapling_response",
+        lambda raw: _make_scrapling_response(b"ok", content_type="text/plain"),
+    )
+    result = await fetcher.fetch("https://rebind.example/")
+    assert result.error is None
+    assert pins == ["::93.184.216.34:"]
+
+
+def test_scrapling_request_args_keep_scrapling_impersonation():
+    fetch_mod = _fetch_module()
+    if not fetch_mod._HAS_SCRAPLING:
+        pytest.skip("Scrapling is not installed")
+    args = fetch_mod._scrapling_request_args("https://example.com/", 7.0)
+    assert args["impersonate"] == "chrome"
+    assert args["timeout"] == 7.0
+    assert args["headers"].get("referer") == "https://www.google.com/"
+    assert args["max_redirects"] == 30
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", False)
+async def test_httpx_refusal_from_the_transport_is_a_failed_result(fetcher: WebFetcher):
+    from genesis.web.egress import BlockedDestination
+
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(side_effect=BlockedDestination("not a public address"))
+    fetcher._client = mock_client
+    result = await fetcher.fetch("https://example.com/")
+    assert result.error == "destination not allowed: not a public address"
+    assert result.status_code == 0
+
+
+def test_httpx_client_is_pinned_without_a_proxy(monkeypatch):
+    from genesis.web import connect_pins
+
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    client = WebFetcher()._get_httpx_client()
+    assert isinstance(client._transport._pool._network_backend, connect_pins.PinnedNetworkBackend)
+
+
+def test_httpx_client_keeps_an_env_proxy_and_logs_once(monkeypatch, caplog):
+    import logging
+
+    from genesis.web import connect_pins
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.setattr(connect_pins, "_proxy_logged", False)
+    with caplog.at_level(logging.INFO, logger="genesis.web.connect_pins"):
+        first = WebFetcher()._get_httpx_client()
+        WebFetcher()._get_httpx_client()
+    mounted = [t for t in first._mounts.values() if t is not None]
+    assert mounted, "the env proxy must stay in effect"
+    assert not isinstance(
+        getattr(first._transport._pool, "_network_backend", None), connect_pins.PinnedNetworkBackend
+    )
+    assert len([r for r in caplog.records if "proxy" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", False)
+async def test_fetch_fails_closed_when_the_pinned_transport_cannot_be_built(fetcher: WebFetcher):
+    def broken():
+        raise RuntimeError("httpx transport has no _network_backend")
+
+    fetcher._get_httpx_client = broken
+    result = await fetcher.fetch("https://example.com")
+    assert result.text == ""
+    assert result.error is not None and "fetch unavailable" in result.error

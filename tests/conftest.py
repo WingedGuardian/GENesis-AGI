@@ -620,6 +620,26 @@ def _isolate_circuit_breaker_state(tmp_path, monkeypatch):
     monkeypatch.setattr(cb_mod, "_STATE_FILE", tmp_path / "cb_state.json")
 
 
+# ── Hermetic: the web fetch guard never resolves a name over the network ──
+@pytest.fixture(autouse=True)
+def _no_real_dns_in_fetch_guard(monkeypatch):
+    """``genesis.web.egress`` resolves every fetch host before a backend runs.
+    Tests use synthetic hosts (``hard.example``, ``down.example.com``) that must
+    neither reach a real resolver nor depend on its answer, so every name
+    resolves to nothing, which the guard does not refuse; IP literals are judged
+    without resolving. Guard tests install their own resolver. The per-process
+    trusted-network cache is cleared. The shared ``monkeypatch`` (not a
+    fixture-owned one) so a test's own patch of the same seam is undone in order."""
+    from genesis.web import egress
+
+    async def no_answer(host, port):
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", no_answer)
+    # Trusted networks are read once per process; each test reads its own env.
+    monkeypatch.setattr(egress, "_trusted", None)
+
+
 # ── The dashboard update routes: one sandbox for every test that imports them ──
 @pytest.fixture
 def updates_sandbox(tmp_path, monkeypatch):

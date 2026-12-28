@@ -1,12 +1,11 @@
-"""Tests for Crawl4AIAdapter."""
+"""Tests for Crawl4AIAdapter: the browser backend is not available in this version."""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-pytest.importorskip("crawl4ai")
 
 from genesis.providers.crawl4ai_adapter import Crawl4AIAdapter
 from genesis.providers.protocol import ToolProvider
@@ -41,125 +40,43 @@ class TestProtocol:
         assert adapter.capability.cost_tier == CostTier.FREE
 
 
-class TestHealthCheck:
+class TestNotAvailable:
     @pytest.mark.asyncio
-    async def test_available_when_installed(self, adapter):
-        status = await adapter.check_health()
-        # crawl4ai is installed in our venv
-        assert status == ProviderStatus.AVAILABLE
-
-    @pytest.mark.asyncio
-    async def test_unavailable_when_not_installed(self, adapter):
-        with patch.dict("sys.modules", {"crawl4ai": None}):
+    async def test_health_reports_unavailable_even_when_installed(self, adapter):
+        with patch.dict(sys.modules, {"crawl4ai": MagicMock()}):
             status = await adapter.check_health()
         assert status == ProviderStatus.UNAVAILABLE
 
-
-class TestInvoke:
     @pytest.mark.asyncio
-    async def test_missing_url(self, adapter):
-        result = await adapter.invoke({})
-        assert result.success is False
-        assert "url" in result.error.lower()
+    @pytest.mark.parametrize(
+        "request_",
+        [
+            {"url": "https://example.com/"},
+            {"url": "http://127.0.0.1:5000/"},
+            {"url": "file:///etc/passwd"},
+            {},
+        ],
+    )
+    async def test_every_crawl_is_refused_without_a_browser_or_a_lookup(
+        self, adapter, request_, monkeypatch
+    ):
+        from genesis.web import egress
 
-    @pytest.mark.asyncio
-    async def test_invalid_url_scheme(self, adapter):
-        result = await adapter.invoke({"url": "file:///etc/passwd"})
-        assert result.success is False
-        assert "http" in result.error.lower()
+        lookups: list[str] = []
 
-    @pytest.mark.asyncio
-    async def test_ftp_url_rejected(self, adapter):
-        result = await adapter.invoke({"url": "ftp://example.com/file"})
-        assert result.success is False
+        async def resolve(host, port):
+            lookups.append(host)
+            return []
 
-    @pytest.mark.asyncio
-    async def test_success(self, adapter):
-        """Mock AsyncWebCrawler to return markdown content."""
-        mock_result = MagicMock()
-        mock_result.markdown = "# Hello World"
-
-        mock_crawler = AsyncMock()
-        mock_crawler.arun = AsyncMock(return_value=mock_result)
-        mock_crawler.__aenter__ = AsyncMock(return_value=mock_crawler)
-        mock_crawler.__aexit__ = AsyncMock(return_value=False)
-
-        with patch("crawl4ai.AsyncWebCrawler", return_value=mock_crawler):
-            result = await adapter.invoke({"url": "https://example.com"})
-
+        monkeypatch.setattr(egress, "_resolve", resolve)
+        fake = MagicMock()
+        with patch.dict(sys.modules, {"crawl4ai": fake}):
+            result = await adapter.invoke(request_)
         assert isinstance(result, ProviderResult)
-        assert result.success is True
-        assert len(result.data) == 1
-        assert result.data[0]["url"] == "https://example.com"
-        assert result.data[0]["markdown"] == "# Hello World"
+        assert result.success is False
+        assert result.error == "the browser backend (crawl4ai) is not available in this version"
+        assert result.data is None
         assert result.provider_name == "crawl4ai"
-
-    @pytest.mark.asyncio
-    async def test_empty_markdown(self, adapter):
-        """None markdown should be converted to empty string."""
-        mock_result = MagicMock()
-        mock_result.markdown = None
-
-        mock_crawler = AsyncMock()
-        mock_crawler.arun = AsyncMock(return_value=mock_result)
-        mock_crawler.__aenter__ = AsyncMock(return_value=mock_crawler)
-        mock_crawler.__aexit__ = AsyncMock(return_value=False)
-
-        with patch("crawl4ai.AsyncWebCrawler", return_value=mock_crawler):
-            result = await adapter.invoke({"url": "https://example.com"})
-
-        assert result.success is True
-        assert result.data[0]["markdown"] == ""
-
-    @pytest.mark.asyncio
-    async def test_crawl4ai_not_installed(self, adapter):
-        """Graceful degradation when crawl4ai import fails at invoke time."""
-        with patch.dict("sys.modules", {"crawl4ai": None}):
-            result = await adapter.invoke({"url": "https://example.com"})
-
-        assert result.success is False
-        assert "not installed" in result.error.lower()
-
-    @pytest.mark.asyncio
-    async def test_generic_error(self, adapter):
-        """Exceptions during crawl should be caught and returned as error."""
-        mock_crawler = AsyncMock()
-        mock_crawler.arun = AsyncMock(side_effect=RuntimeError("browser crashed"))
-        mock_crawler.__aenter__ = AsyncMock(return_value=mock_crawler)
-        mock_crawler.__aexit__ = AsyncMock(return_value=False)
-
-        with patch("crawl4ai.AsyncWebCrawler", return_value=mock_crawler):
-            result = await adapter.invoke({"url": "https://example.com"})
-
-        assert isinstance(result, ProviderResult)
-        assert result.success is False
-        assert "browser crashed" in result.error
-
-    @pytest.mark.asyncio
-    async def test_latency_tracked(self, adapter):
-        mock_result = MagicMock()
-        mock_result.markdown = "content"
-
-        mock_crawler = AsyncMock()
-        mock_crawler.arun = AsyncMock(return_value=mock_result)
-        mock_crawler.__aenter__ = AsyncMock(return_value=mock_crawler)
-        mock_crawler.__aexit__ = AsyncMock(return_value=False)
-
-        with patch("crawl4ai.AsyncWebCrawler", return_value=mock_crawler):
-            result = await adapter.invoke({"url": "https://example.com"})
-
         assert result.latency_ms >= 0
-
-    @pytest.mark.asyncio
-    async def test_never_raises(self, adapter):
-        """invoke() must always return ProviderResult, never raise."""
-        mock_crawler = AsyncMock()
-        mock_crawler.arun = AsyncMock(side_effect=Exception("unexpected"))
-        mock_crawler.__aenter__ = AsyncMock(return_value=mock_crawler)
-        mock_crawler.__aexit__ = AsyncMock(return_value=False)
-
-        with patch("crawl4ai.AsyncWebCrawler", return_value=mock_crawler):
-            result = await adapter.invoke({"url": "https://example.com"})
-
-        assert isinstance(result, ProviderResult)
-        assert result.success is False
+        fake.AsyncWebCrawler.assert_not_called()
+        assert lookups == []

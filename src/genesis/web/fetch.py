@@ -7,6 +7,8 @@ import logging
 import httpx
 
 from genesis.security import ContentSanitizer, ContentSource
+from genesis.web import connect_pins
+from genesis.web.egress import BlockedDestination, CheckedURL, check_url
 from genesis.web.types import FetchResult
 
 logger = logging.getLogger(__name__)
@@ -24,14 +26,40 @@ _USER_AGENT = "Genesis/3.0 (research bot)"
 # piece used to degrade every fetch with no trace.
 _SCRAPLING_IMPORT_ERROR: ImportError | None = None
 try:
+    from scrapling.engines.static import AsyncFetcherClient as _ScraplingClient
+    from scrapling.engines.toolbelt.convertor import ResponseFactory as _ScraplingResponses
     from scrapling.fetchers import AsyncFetcher as _ScraplingFetcher
 
     _HAS_SCRAPLING = True
 except ImportError as _exc:
     _ScraplingFetcher = None  # type: ignore[misc,assignment]
+    _ScraplingClient = None  # type: ignore[misc,assignment]
+    _ScraplingResponses = None  # type: ignore[misc,assignment]
     _HAS_SCRAPLING = False
     _SCRAPLING_IMPORT_ERROR = _exc
 _scrapling_failure_logged = False
+
+
+def _scrapling_request_args(url: str, timeout: float) -> dict:
+    """The curl_cffi request arguments Scrapling's ``AsyncFetcher.get`` would send:
+    its impersonation, stealth headers and redirect bound, built by Scrapling."""
+    return _ScraplingClient()._merge_request_args(url=url, impersonate="chrome", timeout=timeout)
+
+
+def _scrapling_response(raw):
+    """A curl_cffi response as Scrapling's AsyncFetcher returns it."""
+    return _ScraplingResponses.from_http_request(raw, _ScraplingFetcher._generate_parser_arguments())
+
+
+async def _scrapling_get(checked: CheckedURL, timeout: float):
+    """Scrapling's GET with redirects followed by the guard, pinned on every hop.
+
+    Scrapling builds its own curl session, which offers no way to pin where it
+    connects, so curl_cffi is driven here with the arguments Scrapling builds and
+    the final response is handed to Scrapling's own conversion.
+    """
+    raw = await connect_pins.curl_request(checked, _scrapling_request_args(checked.url, timeout))
+    return _scrapling_response(raw)
 
 
 def _log_scrapling_unavailable_once() -> None:
@@ -67,7 +95,9 @@ class WebFetcher:
 
     def _get_httpx_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            # Pinned: every connect, redirect hops included, goes to an address the
+            # guard judged (the default transport when a proxy is configured).
+            self._client = connect_pins.guarded_httpx_client(
                 timeout=self._timeout_s,
                 follow_redirects=True,
                 headers={"User-Agent": _USER_AGENT},
@@ -80,13 +110,29 @@ class WebFetcher:
         *,
         max_chars: int | None = None,
         client: str | None = None,
+        checked: CheckedURL | None = None,
     ) -> FetchResult:
-        """Fetch a URL and return cleaned text. Never raises."""
+        """Fetch a URL and return cleaned text. Never raises.
+
+        ``checked`` is the guard's verdict on ``url`` when the caller already has
+        it; the fetch then connects to the addresses it judged without resolving
+        the name again.
+        """
         limit = max_chars or self._max_chars
         actual_client = "scrapling" if _HAS_SCRAPLING and client != "httpx" else "httpx"
 
+        try:
+            if checked is None or checked.url != url:
+                checked = await check_url(url)
+        except BlockedDestination as exc:
+            return FetchResult(
+                url=url, text="", error=f"destination not allowed: {exc.reason}",
+                client=actual_client,
+            )
+        url = checked.url
+
         if actual_client == "scrapling":
-            body, status_code, content_type, error = await self._fetch_scrapling(url)
+            body, status_code, content_type, error = await self._fetch_scrapling(checked)
         else:
             body, status_code, content_type, error = await self._fetch_httpx(url)
 
@@ -127,15 +173,18 @@ class WebFetcher:
             status_code=status_code, truncated=truncated, client=actual_client,
         )
 
-    async def _fetch_scrapling(self, url: str) -> tuple[str, int, str, str | None]:
-        """Fetch via Scrapling with TLS fingerprint impersonation.
+    async def _fetch_scrapling(self, checked: CheckedURL) -> tuple[str, int, str, str | None]:
+        """Fetch via Scrapling with TLS fingerprint impersonation, pinned to the
+        addresses the guard judged on every hop.
 
         Returns (body, status_code, content_type, error).
         """
+        url = checked.url
         try:
-            resp = await _ScraplingFetcher.get(
-                url, impersonate="chrome", timeout=self._timeout_s,
-            )
+            resp = await _scrapling_get(checked, self._timeout_s)
+        except BlockedDestination as exc:
+            logger.warning("Scrapling fetch refused a destination: %s", exc.reason)
+            return "", 0, "", f"destination not allowed: {exc.reason}"
         except Exception as exc:
             logger.warning("Scrapling fetch failed for %s: %s", url, exc)
             return "", 0, "", str(exc)
@@ -154,10 +203,20 @@ class WebFetcher:
 
         Returns (body, status_code, content_type, error).
         """
-        client = self._get_httpx_client()
+        try:
+            client = self._get_httpx_client()
+        except RuntimeError as exc:
+            # The pinned transport could not be built (an httpx/httpcore change):
+            # fail closed, as an ordinary fetch failure.
+            logger.error("httpx fetch unavailable: %s", exc)
+            return "", 0, "", f"fetch unavailable: {exc}"
         try:
             resp = await client.get(url)
             resp.raise_for_status()
+        except BlockedDestination as exc:
+            # Raised at connect time by the pinned transport (a redirect hop).
+            logger.warning("httpx fetch refused a destination: %s", exc.reason)
+            return "", 0, "", f"destination not allowed: {exc.reason}"
         except httpx.HTTPError as exc:
             logger.warning("Fetch failed for %s: %s", url, exc)
             status = getattr(exc, "response", None)

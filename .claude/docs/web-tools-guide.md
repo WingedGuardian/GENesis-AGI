@@ -15,7 +15,7 @@ These are the PRIMARY tools. Use them by default in all contexts.
 | Search the web | `web_search(query)` | SearXNG unlimited, structured results |
 | AI-summarized fetch | CC `WebFetch` | Foreground only — when you need AI summary |
 | Quick general lookup | CC `WebSearch` | Foreground only — simple questions |
-| JS-heavy SPA | `web_fetch(url, backend="crawl4ai")` | Playwright rendering |
+| JS-heavy SPA | `web_fetch(url)` | TinyFish renders JavaScript (with `API_KEY_TINYFISH`); the local browser backend (`crawl4ai`) is not available in this version |
 | Semantic search | `web_search(query, backend="exa")` | Find similar by meaning |
 | Synthesized answer | `web_search(query, backend="perplexity")` | Multi-source synthesis |
 | Page interaction | `browser_navigate` + `browser_click` | Login, forms, visual |
@@ -135,7 +135,6 @@ search when operator-private visibility is appropriate.
 
 | Tool | Context | Use when... |
 |------|---------|-------------|
-| **Crawl4AI** | Both | JS-rendered pages, free, local, no rate limits |
 | **Scrapling** (WebFetcher) | Genesis runtime | Simple HTTP pages, TLS fingerprint anti-bot |
 | **Cloudflare Browser** | Both | JS rendering escalation (if API key set) |
 | **CC WebFetch** | CC sessions | Quick fetch + AI summarization |
@@ -143,6 +142,32 @@ search when operator-private visibility is appropriate.
 
 **Default:** `web_fetch` uses the maintained automatic fetch chain. Select a
 specific backend only for a demonstrated need. Firecrawl is paid and explicit.
+
+**Destination guard:** web fetches refuse destinations on this machine or its
+private network: loopback, private, link-local, tailnet and similar non-public
+ranges, however the address is spelled (numeric forms a URL parser reads as an
+address, IPv6 forms that carry one, `localhost` names), and any name that
+resolves to one. The result says `destination not allowed`. Every fetch of a
+URL Genesis is asked to read goes through it, `web_fetch` included.
+
+- The URL asked for and every redirect hop are checked; non-http(s) and
+  ambiguous URLs are refused.
+- Scrapling (curl) and httpx connect only to addresses the guard checked, on
+  the first request and on every redirect hop.
+- A name the guard cannot resolve is not connected to; the fetch fails as an
+  ordinary DNS failure.
+- With a proxy configured (proxy environment variables), the proxy makes the
+  connection, so the URL asked for and every redirect hop are judged by their
+  URL, and the connection is not pinned.
+- TinyFish and Firecrawl fetch from their own cloud networks, not this
+  machine; the URL asked for is checked first. The YouTube and LinkedIn caption
+  routes are limited to their own hosts by name.
+- The browser backend (Crawl4AI) is not available in this version:
+  `backend="crawl4ai"` returns an error, and the automatic chain returns a
+  challenge page as fetched. The Ladder backend is removed.
+
+Code: `src/genesis/web/egress.py` (the check), `connect_pins.py` (curl and
+httpx).
 
 ## Browser — "I need to interact with a page"
 
@@ -166,7 +191,7 @@ not on these platforms.
 
 - `src/genesis/providers/tavily_adapter.py` — TavilyAdapter
 - `src/genesis/providers/exa_adapter.py` — ExaAdapter
-- `src/genesis/providers/crawl4ai_adapter.py` — Crawl4AIAdapter
+- `src/genesis/providers/crawl4ai_adapter.py` — Crawl4AIAdapter (not available in this version)
 - `src/genesis/providers/cloudflare_crawl.py` — CloudflareCrawlAdapter
 - `src/genesis/research/web_adapter.py` — WebSearchAdapter (SearXNG+Brave)
 - `src/genesis/research/perplexity.py` — PerplexityAdapter

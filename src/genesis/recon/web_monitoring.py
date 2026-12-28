@@ -66,19 +66,26 @@ class WebMonitoringJob:
 
     async def _check_source(self, source: dict) -> bool:
         """Check a single URL for changes. Returns True if changed."""
-        import httpx
+        from genesis.web.connect_pins import guarded_httpx_client
+        from genesis.web.egress import BlockedDestination, check_url
 
         url = source.get("url", "")
         if not url:
             return False
 
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-                resp = await client.get(url)
+            # The fetch destination guard: the listed URL is checked, and every
+            # connect (each redirect hop included) goes only to a checked address.
+            checked = await check_url(url)
+            async with guarded_httpx_client(timeout=30, follow_redirects=True) as client:
+                resp = await client.get(checked.url)
                 if resp.status_code != 200:
                     logger.warning("Web monitoring: %s returned %d", url, resp.status_code)
                     return False
                 body = resp.text
+        except BlockedDestination as exc:
+            logger.warning("Web monitoring: %s refused: destination not allowed: %s", url, exc.reason)
+            return False
         except Exception:
             logger.warning("Web monitoring: failed to fetch %s", url, exc_info=True)
             return False

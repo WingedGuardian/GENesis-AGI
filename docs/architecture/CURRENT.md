@@ -2110,7 +2110,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: d141c68133cb 2026-12-22
+verified: 17c18b6cb361 2026-12-28
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2119,6 +2119,8 @@ batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
 other intake evidence retains its dated basis.
 The 2026-12-22 refresh covers only the inbox second opinion below (#2802),
+read against the code; other intake evidence keeps its dated basis.
+The 2026-12-28 refresh covers only the `web/` fetch destination guard below,
 read against the code; other intake evidence keeps its dated basis.
 
 - **knowledge/**: orchestrator + manifest + tree index. Content-hash gate
@@ -2375,9 +2377,22 @@ read against the code; other intake evidence keeps its dated basis.
   job-health **failure** (not a green no-op); and pause is rechecked **before** the
   pipeline read AND again after the data-module health probe (itself an awaited external
   call), not only between nudges.
-- **web/**: stateless search (SearXNG primary, Brave fallback) + httpx fetch
-  (50k-char cap), sanitizer-wrapped; consumed via importers (MCP web tools,
-  research, recon, pipeline), not runtime init.
+- **web/**: stateless search (SearXNG primary, Brave fallback) + fetch
+  (`WebFetcher`: Scrapling's curl, httpx without it; 50k-char cap),
+  sanitizer-wrapped; consumed via importers (MCP web tools, research, recon,
+  pipeline), not runtime init. **Fetch destination guard:** `egress.py` judges
+  addresses, never names (`check_url` refuses loopback/private/link-local/
+  tailnet and similar ranges however spelled, before any backend);
+  `connect_pins.py` makes curl and httpx connect only to checked addresses on
+  the first request and every redirect hop (one timeout for the whole redirect
+  loop; credential headers stay with the first origin). A name the guard cannot
+  resolve is not connected to and fails as a DNS failure; behind a configured
+  proxy each request's URL is judged and the connection is not pinned. TinyFish and Firecrawl fetch from their own
+  clouds after the up-front check. The Ladder backend is removed; the browser
+  backend (Crawl4AI) is not available in this version (`backend="crawl4ai"`
+  errors, the provider reports unavailable). Callers: `mcp/health/web_tools.py`,
+  `recon/web_monitoring.py`, knowledge ingestion. Detail:
+  `.claude/docs/web-tools-guide.md`.
 - **research/**: `ResearchOrchestrator` over the provider registry — read-only
   capability, no egress gate needed.
 - **pipeline/**: tiered research collection → triage → elevation feeding
