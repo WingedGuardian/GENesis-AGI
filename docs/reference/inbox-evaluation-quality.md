@@ -132,22 +132,28 @@ alone, so the second model's wording cannot trigger a retry, hide an uncovered
 URL or create a follow-up.
 
 **When the two recommendations differ.** The file starts with one line,
-"Split verdict: Opus <X>, Gemini <Y>" (with several items, one line per
-differing item, "Split verdict (item N): ...", where N counts the
-evaluation's recommendations in order), then the evaluation unchanged.
+"Split verdict: <evaluation model> <X>, <second model> <Y>" (with several
+items, one line per differing item, "Split verdict (item N): ...", where N
+counts the evaluation's recommendations in order), then the evaluation
+unchanged. `<evaluation model>` is the inbox's `model` setting as written;
+`<second model>` is the model id the routing configuration gives the provider
+that answered (the section's `Model:` line can show a different name: the one
+the provider reports serving). A name that is not 1 to 64 letters, digits or
+`._:-` is shown as "the evaluation" or "the second model" instead.
 A capability-build item is never compared. An item whose own action is not a
 word of its list is compared too, shown as "(unlisted action)"; its text never
 reaches the line or a follow-up. Follow-up creation takes only the
 second model's recommendation word, never its text: the follow-up the
-evaluation creates for that item ends its reason with "Gemini recommends
-<Y>.", and when the evaluation would leave the item without a visible row
-(IGNORE or potential_skip, or WATCH and bookmark, whose rows are tabled) while
-the second model recommends adopt, adapt or explore, one low-priority,
-unpinned follow-up is created: "[SPLIT] <title>: Gemini recommends <Y>, Opus
-<X>. Both are in <response file>." It is created once per page and
-recommendation (the page is named by the item's Source URL, or by its title
-when it has none, so two pages with one title get a row each), and only when
-the response file was written and shows the second opinion.
+evaluation creates for that item ends its reason with "<second model>
+recommends <Y>.", and when the evaluation would leave the item without a
+visible row (IGNORE or potential_skip, or WATCH and bookmark, whose rows are
+tabled) while the second model recommends adopt, adapt or explore, one
+low-priority, unpinned follow-up is created: "[SPLIT] <title>: <second model>
+recommends <Y>, <evaluation model> <X>. Both are in <response file>." It is
+created once per page and recommendation, whatever the model names (the page
+is named by the item's Source URL, or by its title when it has none, so two
+pages with one title get a row each), and only when the response file was
+written and shows the second opinion.
 
 The section's model-written strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the
