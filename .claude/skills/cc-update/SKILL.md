@@ -178,6 +178,23 @@ later restarts the procedure (step 5).
      replaced binary is evidence about the OLD release, and it is the evidence the whole changelog
      gate feeds into. The check belongs at every point that produces evidence about the candidate —
      steps 3, 4, 5 and 9 — not only at the soak boundary.
+   - **Run the one-turn probe on the candidate**: `python3 scripts/cc_single_turn_probe.py
+     --claude "$(command -v claude)"` from the repo root, after step 3's align (#5948; eight short
+     headless runs, each in a systemd user scope bounded at 180 s or 300 s; about 210-270 s on
+     2.1.299, at most about 26 minutes). Run it with `run_in_background` and wait for its
+     notification: a foreground Bash call in an attended session is capped at 10 minutes. In a
+     headless session, where `run_in_background` is refused, run it in the foreground with
+     `timeout: 3600000` (a run that ignores SIGTERM adds systemd's stop timeout). A call that ends without an exit status is not a verdict: run it again.
+     The first line it prints must name the candidate version; any other version is not a result
+     for this bump. Exit 0 is the pass. Exit 1 names the failed run: read its line before calling
+     it a regression (an API error or a used-up window shows in the reason and means run it again;
+     a second result, a watched tool or a command moved to the background blocks the bump). 2
+     means the binary would not run or there is no systemd user manager (the reason is printed);
+     4 means the script itself broke or was stopped (not a verdict). Each line also shows whether
+     the model tried its shape (`attempted=`) and which model ran: an untried shape is a pass that
+     tested nothing, so rerun or reword before relying on it. Each run's folder under
+     `~/tmp/cc-single-turn-probe/` keeps its command line, env, stream and analysis
+     (`docs/reference/cc-compatibility.md`).
    - **Take the POST-align model-alias sample here** and compare it against the pre-align one from
      step 2 — nothing else in the system will catch an alias remap. See §Model-alias drift below
      for the invocation and for which `modelUsage` entry to read (it is not the first one).
