@@ -75,9 +75,12 @@ name such as `<cross-session-message-notes>` is another tag, so `human`); all th
 toward running recall.
 
 The same classifier decides what the per-session prompt buffer keeps
-(`scripts/genesis_urgent_alerts.py`, `messages.jsonl`): only `human` turns are
-buffered, so session bookmarks, the "previous session" topic hint and the stop
-hook's resume-phrase check are built from the owner's own prompts. If the
+(`scripts/genesis_urgent_alerts.py`, `messages.jsonl`): it stores the owner's own
+text (`turn_kind.owner_text`), which is the whole prompt for a `human` turn and,
+for a forwarded side-agent note, the lines typed under the quoted note (nothing
+when none were typed). Other kinds are not buffered. So session bookmarks, the
+"previous session" topic hint and the stop hook's resume-phrase check are built
+from the owner's own words. If the
 classifier cannot be imported or fails, the buffer keeps every prompt, as
 before, and says so on stderr.
 

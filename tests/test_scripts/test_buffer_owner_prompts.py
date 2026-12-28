@@ -128,6 +128,47 @@ def test_a_classifier_that_raises_buffers_as_before_and_says_so(
     assert "turn kind" in capsys.readouterr().err
 
 
+# ── a forwarded side-agent note: the buffer holds what the owner typed under it ──
+
+# Longer than the 200 characters the buffer keeps, as every real note is, so the
+# typed line starts past the cut and a buffer of the prompt's head never holds it.
+_SIDE_NOTE = (
+    "Here is a note offered by a side agent:\n\n"
+    "> Heads up · let's park this until the build is green\n>\n"
+    + "".join(f"> - quoted line {n} of the note, written by the side agent\n" for n in range(6))
+)
+
+
+def test_the_line_typed_under_a_note_is_what_the_buffer_holds(alerts, tmp_path):
+    assert len(_SIDE_NOTE) > 200
+    alerts._buffer_message(_SID, _SIDE_NOTE + "\nwhat should we do about it?", _T0)
+    assert _buffered(tmp_path) == ["what should we do about it?"]
+
+
+def test_a_note_with_nothing_typed_under_it_is_not_buffered(alerts, tmp_path):
+    alerts._buffer_message(_SID, _SIDE_NOTE, _T0)
+    assert _buffered(tmp_path) == []
+    assert (_session(tmp_path) / "last_prompt_time").read_text() == _T0.isoformat()
+
+
+def test_a_long_typed_line_is_cut_like_any_owner_prompt(alerts, tmp_path):
+    typed = "why " * 80
+    alerts._buffer_message(_SID, _SIDE_NOTE + "\n" + typed, _T0)
+    assert _buffered(tmp_path) == [typed.strip()[:200]]
+
+
+def test_a_module_without_owner_text_buffers_as_before_and_says_so(
+    alerts, tmp_path, monkeypatch, capsys
+):
+    import genesis.memory.turn_kind as turn_kind
+
+    monkeypatch.delattr(turn_kind, "owner_text")
+    alerts._buffer_message(_SID, _NOTIFICATION, _T0)
+    assert _buffered(tmp_path) == [_NOTIFICATION[:200]]
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "turn kind" in err
+
+
 # ── the stop hook reads the buffer's last line only when this turn wrote it ──
 
 
@@ -161,6 +202,19 @@ def test_a_peer_message_holding_a_resume_phrase_writes_no_signal(alerts, tmp_pat
     alerts._buffer_message(_SID, _PEER, _T0)
     _stop(tmp_path)
     assert not _signal(tmp_path).exists()
+
+
+def test_a_resume_phrase_inside_a_notes_quote_writes_no_signal(alerts, tmp_path):
+    # _SIDE_NOTE's quote holds a resume phrase; the typed line does not.
+    alerts._buffer_message(_SID, _SIDE_NOTE + "\nwhat should we do about it?", _T0)
+    _stop(tmp_path)
+    assert not _signal(tmp_path).exists()
+
+
+def test_a_resume_phrase_typed_under_a_note_writes_the_signal(alerts, tmp_path):
+    alerts._buffer_message(_SID, _SIDE_NOTE + "\nlet's come back to this tomorrow", _T0)
+    _stop(tmp_path)
+    assert json.loads(_signal(tmp_path).read_text())["session_id"] == _SID
 
 
 def test_a_last_line_older_than_this_turn_is_not_read_as_this_turns_prompt(tmp_path):
@@ -204,3 +258,14 @@ def test_session_end_takes_its_topic_from_the_owners_last_prompt(alerts, tmp_pat
     meta = json.loads((tmp_path / ".genesis" / "last_foreground_session.json").read_text())
     assert meta["topic_hint"] == "tighten the recall budget"
     assert meta["message_count"] == 1
+
+
+def test_session_end_takes_its_topic_from_the_line_typed_under_a_note(alerts, tmp_path):
+    alerts._buffer_message(_SID, "tighten the recall budget", _T0)
+    alerts._buffer_message(
+        _SID, _SIDE_NOTE + "\nis this worth a follow-up issue?", _T0 + timedelta(minutes=5)
+    )
+    _run_hook("genesis_session_end.py", {"session_id": _SID, "reason": "clear"}, tmp_path)
+    meta = json.loads((tmp_path / ".genesis" / "last_foreground_session.json").read_text())
+    assert meta["topic_hint"] == "is this worth a follow-up issue?"
+    assert meta["message_count"] == 2

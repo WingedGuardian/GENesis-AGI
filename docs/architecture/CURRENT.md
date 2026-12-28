@@ -94,7 +94,7 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 3422b931e 2026-12-27
+verified: 17c18b6cb 2026-12-28
 ```
 
 The 2026-12-27 verification covers the prompt buffer's use of the turn kind. The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
@@ -368,8 +368,10 @@ Easy-to-forget mechanisms:
   peer messages no longer become trail pivots or ambient folds, and the kind is
   sent to the server as `trigger` and written to the phase line. The per-session
   prompt buffer (`scripts/genesis_urgent_alerts.py`) uses the same classifier and
-  keeps only `human` turns, so session bookmarks and the previous-session topic
-  hint are built from the owner's own prompts; the stop hook reads the buffer's
+  keeps the owner's own text (`turn_kind.owner_text`: a `human` turn whole, and
+  the lines typed under a forwarded side-agent note), so session bookmarks and
+  the previous-session topic hint are built from the owner's own words; the
+  stop hook reads the buffer's
   last line as this turn's prompt only when its timestamp is this turn's (with
   no readable stamp it reads the line as before).
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
