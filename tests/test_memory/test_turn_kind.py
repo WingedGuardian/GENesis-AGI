@@ -47,6 +47,12 @@ _PEER = (
         (_PEER + "\nand what did we decide about the reranker?", "human"),
         (_PEER[:-10], "human"),  # the closing tag is cut
         ('<cross-session-message from-name="b" no closing bracket', "human"),
+        # The tag name must end at whitespace or ">": a longer name is another tag.
+        ("<cross-session-message>hi</cross-session-message>", "peer_message"),
+        ('<cross-session-message\tfrom-name="b">hi</cross-session-message>', "peer_message"),
+        ('<cross-session-message-notes from-name="b">hi</cross-session-message>', "human"),
+        ("<cross-session-messages>hi</cross-session-message>", "human"),
+        (_PEER + '\n<cross-session-message-x a="1">y</cross-session-message>', "human"),
         ("<system-reminder>do the thing</system-reminder>", "harness"),
         ("<local-command-stdout>out</local-command-stdout>", "harness"),
         ("<local-command-caveat>note</local-command-caveat>", "harness"),
