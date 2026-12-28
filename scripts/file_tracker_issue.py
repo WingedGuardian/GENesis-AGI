@@ -561,19 +561,6 @@ def find_duplicate(slug: str, title: str, run: Runner = _run) -> int | None:
     return None
 
 
-def _gates_note(labels: list[str], title: str, body: str) -> str | None:
-    """The area:gates note, never a refusal (``issue_gates_note.gates_note``, shared with
-    the issue hook so the two cannot drift; owner, 2026-12-16)."""
-    with contextlib.suppress(Exception):
-        here = str(Path(__file__).resolve().parent)
-        if here not in sys.path:
-            sys.path.insert(0, here)
-        import issue_gates_note  # noqa: PLC0415
-
-        return issue_gates_note.gates_note(labels, title, body, sorted(MAINTAINER_AREAS))
-    return None
-
-
 def validate_labels(
     kind: str | None,
     area: str | None,
@@ -1383,9 +1370,6 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
             args.difficulty,
             validation=args.validation_pr is not None,
         )
-        note = _gates_note(labels, title, body)
-        if note:
-            print(_redact_home(f"NOTE (issue area): this issue {note}"), file=sys.stderr)
         source = ""
         if args.validation_pr is not None:
             client = VALIDATION_CLIENTS[args.validation_client]

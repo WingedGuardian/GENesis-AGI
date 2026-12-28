@@ -91,9 +91,7 @@ DRAFT="$(mktemp -d)"                       # per-invocation, never a shared path
 # proposal label). The gate strips an invitation beside any hold label.
 # An area:gates issue (review, merge, push, commit, PR-open gates and review
 # tooling) also defaults to maintainers-only and never takes an invitation, with no
-# design-decided route back (owner, 2026-12-16). An issue that names a file on the
-# enforcement-hook surface under another area gets a NOTE on stderr (never a refusal),
-# as a direct `gh issue create` does from the issue hook.
+# design-decided route back (owner, 2026-12-16).
 # A defect names its difficulty (e.g. "help wanted").
 # KEEP $DRAFT until the real filing reaches a known outcome — see below
 # rm -f "$DRAFT"/*.txt "$DRAFT"/*.md && rmdir "$DRAFT"
