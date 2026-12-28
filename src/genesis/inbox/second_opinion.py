@@ -12,6 +12,7 @@ lane and memory extraction keep reading the evaluation alone (batch_runner).
 Every failure is a labelled absence, never an exception: ``run`` returns a
 ``SecondOpinion`` whose ``reason`` says why there is no answer, and the item
 completes as it would without the pass. Model text is never pasted unparsed.
+An evaluation with no readable recommendation gets no pass and no section.
 """
 
 from __future__ import annotations
@@ -153,9 +154,17 @@ async def run(
     """The second opinion on one evaluation, or None when it has no item to judge.
 
     Never raises (cancellation excepted): every failure comes back as a
-    ``SecondOpinion`` with a ``reason``.
+    ``SecondOpinion`` with a ``reason``. If reading the evaluation itself
+    fails, it gets None: the section's render check reads that text too, so
+    the response is written as it would be with the pass off.
     """
-    items = _items(output_text)
+    try:
+        items = _items(output_text)
+    except Exception as exc:  # the type only: a message could carry the evaluation's text
+        logger.warning(
+            "Inbox second opinion skipped: recommendation unreadable (%s)", type(exc).__name__
+        )
+        return None
     if not items:
         return None
     if router is None:

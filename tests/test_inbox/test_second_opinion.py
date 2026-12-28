@@ -543,6 +543,29 @@ async def test_setting_off_writes_exactly_todays_text(db, inbox_dir):
     assert written == [EVAL] and router.calls == []
 
 
+# YAML that parses as text but not as values: an unquoted date with month 13.
+UNREADABLE_EVAL = EVAL.replace("confidence: medium", "confidence: medium\ntimeline: 2026-13-01")
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_recommendation_skips_the_pass():
+    """The recommendation parser raises on such a value; the pass is skipped,
+    never raised out of ``run``, and no model is called."""
+    router = FakeRouter()
+    assert await _run(router, text=UNREADABLE_EVAL) is None
+    assert router.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_recommendation_still_writes_the_response(db, inbox_dir):
+    """The evaluation's response is written as it would be with the pass off."""
+    router = FakeRouter()
+    mon, written = _monitor(db, inbox_dir, UNREADABLE_EVAL, router=router)
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    assert written == [UNREADABLE_EVAL] and router.calls == []
+
+
 @pytest.mark.asyncio
 async def test_setting_on_appends_the_section_after_the_untouched_text(db, inbox_dir):
     """A-2."""
