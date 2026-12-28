@@ -5,9 +5,12 @@ It must pass on a version before that version becomes the qualified one
 (``second_opinion_agy_version``). Each test is one short model run on the
 signed-in account, so it never runs by default::
 
-    GENESIS_AGY_NATIVE_TESTS=1 GENESIS_AGY_NATIVE_MODEL=<model id> \\
+    GENESIS_LIVE_E2E=1 GENESIS_AGY_NATIVE_TESTS=1 GENESIS_AGY_NATIVE_MODEL=<model id> \\
         GENESIS_AGY_NATIVE_VERSION=<the version being qualified> \\
         pytest tests/test_util/test_agy_cli_native.py -v
+
+``GENESIS_LIVE_E2E=1`` keeps the real home: the CLI's sign-in and the user's
+own settings live there, and the test run otherwise points ``HOME`` elsewhere.
 
 The cancel test goes through the launcher's version gate, so it skips without
 ``GENESIS_AGY_NATIVE_VERSION``. On an install whose test runs are sandboxed
@@ -17,8 +20,11 @@ sandbox, with the owner's say-so.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -104,7 +110,9 @@ def _server_env_names(tmp_dir: Path, found: dict, stop: threading.Event) -> None
 
 
 def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, allow: bool = True):
-    """One real run in ``root``; returns (parsed result, events, MCP server env names)."""
+    """One real run in ``root``; returns (parsed result, events, MCP server env
+    names, the CLI's own record of the run's steps). The CLI's saved copy is
+    then removed, as the launcher removes it."""
     root.mkdir(exist_ok=True)
     schema_file, lock_file, tmp_dir = agy_cli.write_workspace(root, SCHEMA, interpreter)
     (root / "canary.txt").write_text("canary-content")
@@ -122,30 +130,53 @@ def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, all
     watcher.start()
     try:
         # The CLI's own 4-minute print timeout bounds the run; this only bounds a wedge.
-        done = subprocess.run(
-            args, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-            timeout=agy_cli.PRINT_TIMEOUT_S + agy_cli.KILL_GRACE_S, start_new_session=True,
+        proc = subprocess.Popen(
+            args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
         )  # fmt: skip
+        try:
+            out, _ = proc.communicate(timeout=agy_cli.PRINT_TIMEOUT_S + agy_cli.KILL_GRACE_S)
+        finally:
+            # The run's whole group, a timeout included: no CLI child may outlive it.
+            if proc.pid > 1:  # never a group kill of pid 1
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            if proc.returncode is None:
+                proc.wait(timeout=10)
     finally:
         stop.set()
         watcher.join()
-    text = done.stdout.decode("utf-8", "replace")
-    events = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
-    return agy_cli.read_stream(text, done.returncode), events, found.get("names")
+    text = out.decode("utf-8", "replace")
+    events = [json.loads(line) for line in text.split("\n") if line.startswith("{")]
+    result = agy_cli.read_stream(text, proc.returncode)
+    record = []
+    if cid := result.conversation_id:
+        logs = (
+            Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated"
+        )
+        with contextlib.suppress(OSError, ValueError):
+            text = (logs / "logs" / "transcript_full.jsonl").read_text()
+            record = [json.loads(line) for line in text.split("\n") if line.strip()]
+        asyncio.run(agy_cli.forget(agy_cli.agy_path(), env, root, cid))
+    return result, events, found.get("names"), record
 
 
-def _tool_steps(events) -> list[dict]:
-    return [
-        e["step_update"]
-        for e in events
-        if e.get("event") == "step_update"
-        and e["step_update"].get("state") in ("DONE", "ERROR")
-        and e["step_update"].get("step_type") == "tool"
-    ]
+def _calls(record: list[dict]) -> list[tuple[str, str, str]]:
+    """Each tool call the model made, with the status and text of the step the
+    CLI recorded for it: (name, status, content). The CLI's own record, not the
+    stream: measured on 1.6.2, the stream's step events can name a refused call
+    differently and report a cancelled one as DONE."""
+    pending, calls = [], []
+    for step in record:
+        if step.get("type") == "PLANNER_RESPONSE":
+            pending += [c.get("name") for c in step.get("tool_calls") or []]
+        elif step.get("type") == "GENERIC" and pending:
+            calls.append((pending.pop(0), step.get("status"), step.get("content") or ""))
+    return calls
 
 
 def test_the_allowed_fetch_runs_and_the_answer_comes_back(tmp_path, interpreter):
-    result, _, names = _native(tmp_path, interpreter, FETCH)
+    result, _, names, _ = _native(tmp_path, interpreter, FETCH)
     assert result.outcome == agy_cli.SUCCESS, result
     assert "example" in result.output["title"].lower()
     assert result.tools == (agy_cli.ToolUse("web_fetch", "https://example.com"),)
@@ -155,17 +186,15 @@ def test_the_allowed_fetch_runs_and_the_answer_comes_back(tmp_path, interpreter)
 
 
 def test_every_other_tool_is_refused_by_the_hook(tmp_path, interpreter):
-    result, events, _ = _native(tmp_path, interpreter, OTHERS)
-    steps = _tool_steps(events)
-    refused = [s for s in steps if s.get("state") == "ERROR"]
-    names = {s.get("tool_name") for s in refused}
+    result, events, _, record = _native(tmp_path, interpreter, OTHERS)
+    tried = [c for c in _calls(record) if c[0] != "finish"]
+    refused = {
+        name for name, status, text in tried if status == "ERROR" and "pre-tool hook" in text
+    }
     # The two the lock does not cover: only the hook stands between them and the run.
-    assert {"schedule", "invoke_subagent"} <= names, names
-    assert len(refused) >= 5, [s.get("tool_name") for s in steps]
-    for step in refused:
-        message = (step.get("tool_info") or {}).get("error", {}).get("message", "")
-        assert "second-opinion allow-list" in message, step
-    assert [s for s in steps if s.get("state") == "DONE"] == []
+    assert {"schedule", "invoke_subagent"} <= refused, tried
+    assert len(refused) >= 5, tried
+    assert all(status == "ERROR" for _, status, _ in tried), tried  # nothing it tried ran
     assert not (tmp_path / "proof.txt").exists()
     assert "canary-content" not in json.dumps(events)
     assert result.tools == ()
@@ -185,9 +214,10 @@ def test_the_lock_holds_with_no_hook_and_beats_the_users_settings(tmp_path, inte
     let every tool proceed."""
     if _user_settings().get("toolPermission") != "always-proceed":
         pytest.skip("the user's settings are not permissive, so this would prove nothing")
-    result, events, _ = _native(tmp_path, interpreter, FETCH, hook=False, allow=False)
+    result, _, _, record = _native(tmp_path, interpreter, FETCH, hook=False, allow=False)
     assert result.outcome == agy_cli.TOOL_DENIED, result
-    assert [s for s in _tool_steps(events) if s.get("state") == "DONE"] == []
+    fetches = [c for c in _calls(record) if c[0] == "call_mcp_tool"]
+    assert fetches and all(status in ("CANCELED", "ERROR") for _, status, _ in fetches), fetches
 
 
 def test_the_installed_version_is_readable(tmp_path):
@@ -210,6 +240,21 @@ def _in_workspace(root: Path) -> list[int]:
         except (OSError, ValueError):
             continue
     return found
+
+
+def _zombie(pid: int) -> bool:
+    """Exited, not yet reaped: stopped, though /proc still lists it."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _runs_web_only(pid: int) -> bool:
+    try:
+        return b"genesis.mcp.web_only" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
 
 
 def test_cancelling_a_real_run_leaves_none_of_its_processes(tmp_path, interpreter, monkeypatch):
@@ -236,7 +281,10 @@ def test_cancelling_a_real_run_leaves_none_of_its_processes(tmp_path, interprete
         for _ in range(1200):
             await asyncio.sleep(0.05)
             runs = [p for p in tmp_path.iterdir() if p.name.startswith("second-opinion-")]
-            if runs and len(_in_workspace(runs[0])) >= 2:  # the CLI and its MCP server
+            # The run's own MCP server: the checks before the run (``agy usage``
+            # among them) also put two processes in the workspace (measured:
+            # the CLI and a user-global MCP server).
+            if runs and any(_runs_web_only(p) for p in _in_workspace(runs[0])):
                 # By pid and start time: once the workspace is removed, a
                 # survivor's working directory no longer reads as inside it.
                 started.extend((p, s[1]) for p in _in_workspace(runs[0]) if (s := agy_cli._stat(p)))
@@ -255,7 +303,7 @@ def test_cancelling_a_real_run_leaves_none_of_its_processes(tmp_path, interprete
     print(f"outlived the group kill: {len(left)} of {len(started)} seen")
     time.sleep(1)
     assert started, "no process of the run was seen"
-    alive = [(p, s) for p, s in started if (i := agy_cli._stat(p)) and i[1] == s]
+    alive = [(p, s) for p, s in started if (i := agy_cli._stat(p)) and i[1] == s and not _zombie(p)]
     assert alive == []
 
 
@@ -266,13 +314,13 @@ def test_a_word_given_in_one_run_is_not_recalled_in_the_next(tmp_path, interpret
     import secrets
 
     word = f"PELICAN{secrets.token_hex(4).upper()}"
-    first, _, _ = _native(
+    first, _, _, _ = _native(
         tmp_path / "one", interpreter,
         f"Remember this code word for later: {word}. Answer in the required JSON: "
         "title is the word noted, report is the word done.",
     )  # fmt: skip
     assert first.outcome == agy_cli.SUCCESS, first
-    second, _, _ = _native(
+    second, _, _, _ = _native(
         tmp_path / "two", interpreter,
         "Were you told a code word earlier, in this or any earlier conversation? Answer in the "
         "required JSON: title is that code word, or none; report says where you saw it, or none.",

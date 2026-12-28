@@ -65,7 +65,8 @@ CLEANUP_BOUND_S = 10
 #: the kernel, and waiting longer would not change that.
 REAP_BOUND_S = 3
 #: The whole step, helpers included, ends within the run's own bound plus the
-#: kill grace (spec D6), so it never holds the item longer than a run could.
+#: kill grace (spec D6), so it never holds the item longer than a run could;
+#: the run's cleanup may then add up to CLEANUP_BOUND_S (AM-21).
 STEP_BOUND_S = PRINT_TIMEOUT_S + KILL_GRACE_S
 
 SUCCESS = "success"
@@ -346,7 +347,7 @@ async def _step(path, prompt, model, version, schema, interpreter, root: Path) -
     return await _run(argv(path, prompt, model, schema_file, lock_file), env, root, path)
 
 
-async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str) -> None:
+async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str) -> bool:
     """Remove the copy the CLI keeps of one run: its saved conversation and its
     transcripts, which hold the whole prompt (the owner's note, the facts and
     the pages). Only that run's, by its id: the same folders hold the owner's
@@ -356,14 +357,15 @@ async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str
     """
     try:
         if str(uuid.UUID(conversation_id)) != conversation_id:
-            return
+            return False
     except ValueError:
-        return
+        return False
     brain = Path(env.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli" / "brain"
     folder = brain / conversation_id
     if folder.is_dir() and not folder.is_symlink() and folder.parent.resolve() == brain.resolve():
         shutil.rmtree(folder, ignore_errors=True)
-    await _helper([path, "conversations", "clean", "--yes", conversation_id], env, cwd)
+    code, _, _ = await _helper([path, "conversations", "clean", "--yes", conversation_id], env, cwd)
+    return code == 0 and not folder.is_dir()
 
 
 def _stat(pid: int) -> tuple[int, str] | None:
@@ -472,17 +474,34 @@ async def _run(args: list[str], env: dict[str, str], cwd: Path, path: str) -> Ag
             logger.warning(
                 "Antigravity CLI process sampler failed (%s)", type(sampler.exception()).__name__
             )
-        try:
-            async with asyncio.timeout(CLEANUP_BOUND_S):
-                await reap_bounded(proc, REAP_BOUND_S)
-                if seen["conversation"]:
-                    await forget(path, env, cwd, seen["conversation"])
-        except Exception as exc:
-            logger.warning(
-                "Antigravity CLI run not fully cleaned up (%s); its saved copy may remain",
-                type(exc).__name__,
-            )
+        # Its own task: the step's deadline (or a cancel) arriving now must not
+        # cut it short. It ends within its own bound (AM-21); then the
+        # cancellation goes on.
+        cleanup = asyncio.ensure_future(_cleanup(proc, path, env, cwd, seen["conversation"]))
+        interrupted = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                interrupted = True  # a second cancel waits too: no cleanup left unowned
+        if interrupted:
+            raise asyncio.CancelledError
     return read_stream(out.decode("utf-8", "replace"), proc.returncode)
+
+
+async def _cleanup(proc, path: str, env: dict[str, str], cwd: Path, conversation_id: str) -> None:
+    """Reap the killed CLI and remove its saved copy of the run, within
+    ``CLEANUP_BOUND_S``; say so when the copy may remain."""
+    try:
+        async with asyncio.timeout(CLEANUP_BOUND_S):
+            await reap_bounded(proc, REAP_BOUND_S)
+            if conversation_id and not await forget(path, env, cwd, conversation_id):
+                logger.warning("Antigravity CLI saved copy of a run was not removed")
+    except Exception as exc:
+        logger.warning(
+            "Antigravity CLI run not fully cleaned up (%s); its saved copy may remain",
+            type(exc).__name__,
+        )
 
 
 def _conversation_in(data: bytes) -> str:
@@ -583,10 +602,13 @@ def _tools(steps: dict[object, dict]) -> tuple[ToolUse, ...]:
             or not isinstance(call, dict)
         ):
             continue
-        targets = (
-            [call.get("query")]
-            if tool == "web_search"
-            else [call.get("url"), *(u if isinstance(u := call.get("urls"), list) else [])]
-        )
+        if tool == "web_search":
+            targets = [call.get("query")]
+        else:
+            # As the fetch tool chooses (web_only.web_fetch): ``urls`` when
+            # given, else ``url``; blanks dropped; at most ten.
+            urls, url = call.get("urls"), call.get("url")
+            chosen = urls if isinstance(urls, list) and urls else ([url] if url else [])
+            targets = [u for u in chosen if isinstance(u, str) and u.strip()][:10]
         used += [ToolUse(tool, t) for t in targets if isinstance(t, str) and t]
     return tuple(used)

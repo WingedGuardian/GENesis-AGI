@@ -42,7 +42,7 @@ if sys.argv[1:3] == ["conversations", "clean"]:
         fh.write(" ".join(sys.argv[3:]) + "\\n")
     if os.path.exists(os.path.join(here, "clean-hang")):
         time.sleep(600)
-    sys.exit(0)
+    sys.exit(1 if os.path.exists(os.path.join(here, "clean-fail")) else 0)
 if sys.argv[1:] == ["usage"]:
     code, _, message = open(os.path.join(here, "usage")).read().partition("|")
     sys.stderr.write(message)
@@ -396,11 +396,16 @@ def test_only_finished_calls_of_the_two_tools_are_reported():
             step(5, "DONE", "genesisweb", "secret_tool", {"url": "https://x.example"}),
             step(6, "DONE", "genesisweb", ["web_fetch"], {"url": "https://y.example"}),
             step(7, "DONE", "genesisweb", "web_fetch", {"urls": "https://string.example"}),
+            # As the tool chooses: ``urls`` over ``url``, at most ten.
+            step(8, "DONE", "genesisweb", "web_fetch", {"url": "https://unused.example", "urls": ["https://b.example"]}),
+            step(9, "DONE", "genesisweb", "web_fetch", {"urls": [f"https://{n}.example" for n in range(11)]}),
         ]
-    )
+    )  # fmt: skip
     assert agy_cli.read_stream(stream, 0).tools == (
         agy_cli.ToolUse("web_search", "first"),
         agy_cli.ToolUse("web_fetch", "https://a.example"),
+        agy_cli.ToolUse("web_fetch", "https://b.example"),
+        *(agy_cli.ToolUse("web_fetch", f"https://{n}.example") for n in range(10)),
     )
 
 
@@ -730,3 +735,27 @@ async def test_a_deeply_nested_line_is_passed_over_not_raised(fake, interpreter,
     fake.replay("[" * 100_000 + "\n" + init + "\n")
     assert (await _run(interpreter)).outcome == agy_cli.FAILED
     assert (fake.dir / "cleaned").read_text() == f"--yes {CID}\n"
+
+
+async def test_a_failed_clean_is_reported(fake, interpreter, tmp_path, caplog):
+    """The CLI's own clean exiting non-zero leaves its copy: that is said."""
+    (tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / CID).mkdir(parents=True)
+    (fake.dir / "clean-fail").write_text("")
+    fake.replay(_stream("success").replace("conv-1", CID))
+    assert (await _run(interpreter)).outcome == agy_cli.SUCCESS
+    assert "was not removed" in caplog.text
+
+
+async def test_cleanup_is_not_cut_short_by_the_step_deadline(
+    fake, interpreter, tmp_path, monkeypatch, caplog
+):
+    """A run that ends just before the step's deadline: the deadline arrives
+    during the cleanup, which still runs to its own bound (AM-21)."""
+    (tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / CID).mkdir(parents=True)
+    (fake.dir / "clean-hang").write_text("")
+    fake.replay(_stream("success").replace("conv-1", CID))
+    monkeypatch.setattr(agy_cli, "STEP_BOUND_S", 4)
+    monkeypatch.setattr(agy_cli, "CLEANUP_BOUND_S", 6)
+    assert (await _run(interpreter)).outcome == agy_cli.HARD_KILL
+    # Its own bound ended it, not the deadline's cancellation.
+    assert "not fully cleaned up (TimeoutError)" in caplog.text
