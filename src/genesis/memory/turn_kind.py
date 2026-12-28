@@ -34,8 +34,8 @@ KINDS = (
 #: Kinds whose recall behaviour differs, so they are judged on the whole prompt.
 WHOLE_PROMPT_KINDS = frozenset({"task_notification", "peer_message"})
 
-# (opening, closing). An opening without its ">" takes attributes: the tag ends
-# at the first ">" after it.
+# (opening, closing). An opening without its ">" takes attributes: its name must
+# be followed by whitespace or ">", and the tag ends at the first ">" after it.
 _NOTIFICATION = ("<task-notification>", "</task-notification>")
 _PEER = ("<cross-session-message", "</cross-session-message>")
 _REMINDER = ("<system-reminder>", "</system-reminder>")
@@ -82,6 +82,9 @@ def _whole_blocks(text: str, block: tuple[str, str]) -> list[str] | None:
             return None
         start = pos + len(opening)
         if not opening.endswith(">"):
+            # The tag's name ends here: a longer name is some other tag.
+            if start >= n or not (text[start] == ">" or text[start].isspace()):
+                return None
             gt = _find(text, ">", start)
             if gt < 0:
                 return None
@@ -128,6 +131,8 @@ def peer_name(prompt: str) -> str:
     Read only inside the opening tag (up to its first ``>``), and kept only when
     it is 1 to 40 characters of letters, digits, ``.``, ``_`` or ``-``, because it
     is printed into the session's context. Anything else gives "another session".
+    Call it only for a prompt :func:`classify_turn` calls ``peer_message``: it does
+    not check the tag's boundary or closing itself.
     """
     text = prompt.lstrip()
     end = text.find(">")
