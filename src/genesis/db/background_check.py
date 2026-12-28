@@ -95,11 +95,23 @@ def _server_locations() -> list[tuple[str, str]]:
     return out
 
 
+def _escaped(value: str) -> str:
+    """The service manager expands ``${VAR}`` and ``$$`` in a service's command
+    arguments (systemd-run --expand-environment, on by default; that option
+    exists only from systemd 254), so a literal ``$`` goes over as ``$$``
+    (man systemd-run). --setenv values and the description are not expanded."""
+    return value.replace("$", "$$")
+
+
 def argv(db_path: str | Path) -> list[str]:
     """The systemd-run command line. The unit runs in this process's working
     directory (``--same-dir``) and gets the server's locations as absolute
-    values (``_server_locations``), so nothing it reads resolves differently."""
+    values (``_server_locations``), so nothing it reads resolves differently.
+    Its last argument is the database's ``<st_dev>:<st_ino>``: the check
+    reports a verdict only on that file, whatever the path names by then.
+    Raises OSError when the database cannot be stat'd."""
     db = Path(db_path).resolve()
+    st = os.stat(db)
     cmd = [
         "systemd-run",
         "--user",
@@ -110,7 +122,8 @@ def argv(db_path: str | Path) -> list[str]:
         f"--description={_description(db)}",
     ]
     cmd += [f"--setenv={name}={value}" for name, value in _server_locations()]
-    cmd += ["--", "/bin/bash", str(_SCRIPT), sys.executable, str(db)]
+    unit_argv = ["/bin/bash", str(_SCRIPT), sys.executable, str(db), f"{st.st_dev}:{st.st_ino}"]
+    cmd += ["--", *(_escaped(a) for a in unit_argv)]
     return cmd
 
 
@@ -132,9 +145,8 @@ def start(db_path: str | Path) -> bool:
             logger.warning("Not starting the background database check: %s", why)
             _alert(why)
             return False
-        r = subprocess.run(
-            argv(db_path), capture_output=True, text=True, timeout=_TIMEOUT_S, env=env
-        )
+        cmd = argv(db_path)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT_S, env=env)
         if r.returncode == 0:
             logger.info("Started the background database check (%s)", UNIT)
             return True

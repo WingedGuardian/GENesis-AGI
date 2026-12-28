@@ -361,14 +361,22 @@ def require_healthy_database(
     quarantine_on_failure: bool = True,
     progress: ProgressFn | None = None,
     stop: threading.Event | None = None,
+    expected_identity: tuple[int, int] | None = None,
 ) -> IntegrityResult:
-    """Verify *path*, quarantining a stable non-healthy result."""
+    """Verify *path*, quarantining a stable non-healthy result.
+
+    *expected_identity* ``(st_dev, st_ino)`` names the file the caller means
+    (the deferred background check passes the file the server opened). A
+    missing file, or a check of a file with another identity, then raises
+    before anything is cleared, recorded or quarantined."""
     db_path = Path(path)
     assert_not_quarantined(db_path)
     if progress is None:
         result = quick_check(db_path)
     else:
         result = quick_check(db_path, progress=progress, stop=stop)
+    if expected_identity is not None:
+        _require_identity(db_path, result, expected_identity)
     if result.healthy:
         if not result.missing:
             _clear_quarantine_for(db_path)
@@ -393,6 +401,29 @@ def require_healthy_database(
     raise DatabaseIntegrityError(result.detail)
 
 
+def _require_identity(
+    db_path: Path, result: IntegrityResult, expected: tuple[int, int],
+) -> None:
+    want = f"{expected[0]}:{expected[1]}"
+    if result.missing:
+        raise DatabaseIntegrityError(
+            f"{db_path} does not exist; the file expected there is {want}"
+        )
+    seen = result.checked_fingerprint
+    if seen is not None and (seen["st_dev"], seen["st_ino"]) != expected:
+        raise DatabaseIntegrityError(
+            f"{db_path} is not the file expected ({want}), but "
+            f"{seen['st_dev']}:{seen['st_ino']}; no verdict on it is recorded"
+        )
+
+
+def _identity_arg(value: str) -> tuple[int, int]:
+    dev, sep, ino = value.partition(":")
+    if not (sep and dev.isdigit() and ino.isdigit()):
+        raise argparse.ArgumentTypeError(f"not <st_dev>:<st_ino>: {value!r}")
+    return int(dev), int(ino)
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify or quarantine a Genesis SQLite DB")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -400,6 +431,7 @@ def _main(argv: list[str] | None = None) -> int:
     check.add_argument("path")
     check.add_argument("--source", default="cli")
     check.add_argument("--quarantine-on-failure", action="store_true")
+    check.add_argument("--expect-identity", type=_identity_arg, default=None)
     mark = subparsers.add_parser("mark")
     mark.add_argument("path")
     mark.add_argument("--source", required=True)
@@ -416,6 +448,7 @@ def _main(argv: list[str] | None = None) -> int:
             args.path,
             source=args.source,
             quarantine_on_failure=args.quarantine_on_failure,
+            expected_identity=args.expect_identity,
         )
     except DatabaseCorruptUnmarkedError as exc:
         print(f"CORRUPT-UNMARKED: {exc}")

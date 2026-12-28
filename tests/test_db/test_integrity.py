@@ -690,3 +690,64 @@ def test_a_marker_refused_for_a_changed_identity_stays_indeterminate(
     assert integrity._main(["check", str(db), "--quarantine-on-failure"]) == 2
     assert capsys.readouterr().out.startswith("UNHEALTHY: ")
     assert not integrity.quarantine_path().exists()
+
+
+# ── The deferred check binds its verdict to the file the server opened ────────
+
+
+def _identity(path) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def test_the_expected_file_passes_and_records_its_pass(tmp_path):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    result = integrity.require_healthy_database(
+        db, source="runtime-background", expected_identity=_identity(db)
+    )
+    assert result.healthy and not result.missing
+    assert integrity.last_ok_path().exists()
+
+
+def test_a_missing_expected_file_is_not_new(tmp_path):
+    with pytest.raises(integrity.DatabaseIntegrityError, match="does not exist"):
+        integrity.require_healthy_database(
+            tmp_path / "absent.db", source="runtime-background", expected_identity=(1, 2)
+        )
+    assert not integrity.last_ok_path().exists()
+
+
+def test_another_healthy_file_is_never_reported_ok(tmp_path):
+    served = tmp_path / "served.db"
+    _healthy_db(served)
+    other = tmp_path / "other.db"
+    _healthy_db(other)
+    with pytest.raises(integrity.DatabaseIntegrityError, match="not the file"):
+        integrity.require_healthy_database(
+            other, source="runtime-background", expected_identity=_identity(served)
+        )
+    assert not integrity.last_ok_path().exists()
+
+
+def test_another_corrupt_file_is_never_quarantined(tmp_path):
+    served = tmp_path / "served.db"
+    _healthy_db(served)
+    other = tmp_path / "other.db"
+    other.write_bytes(b"not a sqlite database" * 200)
+    with pytest.raises(integrity.DatabaseIntegrityError, match="not the file") as raised:
+        integrity.require_healthy_database(
+            other, source="runtime-background", expected_identity=_identity(served)
+        )
+    assert type(raised.value) is integrity.DatabaseIntegrityError
+    assert not integrity.quarantine_path().exists()
+
+
+def test_the_cli_takes_the_identity_as_dev_colon_ino(tmp_path, capsys):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    dev, ino = _identity(db)
+    assert integrity._main(["check", str(db), "--expect-identity", f"{dev}:{ino}"]) == 0
+    assert capsys.readouterr().out.strip() == "OK"
+    assert integrity._main(["check", str(db), "--expect-identity", f"{dev}:{ino + 1}"]) == 2
+    assert capsys.readouterr().out.startswith("UNHEALTHY: ")

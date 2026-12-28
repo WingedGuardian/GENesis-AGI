@@ -3428,8 +3428,13 @@ verified: 204c69c1f 2026-11-22
   database, and a running check of another database is alerted rather than
   accepted; it runs in the server's working directory and gets GENESIS_HOME,
   SQLITE_TMPDIR, the alert queue the server drains and the secrets file it
-  resolves as absolute values), which runs `scripts/db_integrity_check.sh`: the integrity CLI with
-  `--quarantine-on-failure`, then on a quarantine the contain step it shares with
+  resolves as absolute values; a literal `$` in its command line goes over as
+  `$$`, which the service manager would otherwise expand), which runs
+  `scripts/db_integrity_check.sh`: the integrity CLI with
+  `--quarantine-on-failure` and `--expect-identity <st_dev>:<st_ino>` of the
+  file the server named (a missing file, or another file at that path, is
+  "could not complete": no pass recorded, nothing cleared, quarantined or
+  stopped), then on a quarantine the contain step it shares with
   `backup.sh` (`scripts/lib/db_contain.sh`: stop genesis-server and
   genesis-bridge) and one critical alert. When the CLI proves corruption but
   cannot write the quarantine marker (exit 3, `CORRUPT-UNMARKED`), the script

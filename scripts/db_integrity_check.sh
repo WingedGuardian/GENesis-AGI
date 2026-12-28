@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # The database check a boot after a clean stop deferred (genesis.db.clean_stop).
 #
-#   db_integrity_check.sh <python> <db-file>
+#   db_integrity_check.sh <python> <db-file> [<st_dev>:<st_ino>]
+#
+# The third argument is the file the path named when the server launched the
+# check: a verdict on any other file there (or none) is "could not complete",
+# never OK or NEW.
 #
 # Run by genesis-server, after bootstrap, as the transient unit
 # genesis-db-integrity-check (genesis.db.background_check). The same check the
@@ -59,12 +63,15 @@ source "$_SELF_DIR/lib/secrets_path.sh"
 # shellcheck source=scripts/lib/load_secrets.sh
 source "$_SELF_DIR/lib/load_secrets.sh"
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: db_integrity_check.sh <python> <db-file>" >&2
+if [ "$#" -ne 2 ] && [ "$#" -ne 3 ]; then
+    echo "usage: db_integrity_check.sh <python> <db-file> [<st_dev>:<st_ino>]" >&2
     exit 64
 fi
 python="$1"
 db="$2"
+expect=()
+# Given, even empty, it binds the verdict (the CLI refuses a malformed value).
+[ "$#" -ne 3 ] || expect=(--expect-identity "$3")
 
 # A critical alert: sent straight to Telegram, queued only when that fails.
 # Not queue-first: the container queue is drained only by the server runtime
@@ -114,7 +121,7 @@ trap 'rm -f "$errfile"' EXIT
 # The verdict is the CLI's stdout alone; a warning on stderr (a last-pass record
 # it could not write, say) is logged, never read as a failed check.
 out=$(PYTHONPATH="$_ROOT/src" "$python" -m genesis.db.integrity check "$db" \
-    --source runtime-background --quarantine-on-failure 2>"$errfile")
+    --source runtime-background --quarantine-on-failure ${expect[@]+"${expect[@]}"} 2>"$errfile")
 rc=$?
 took=$(( $(date +%s) - started ))
 [ ! -s "$errfile" ] || sed 's/^/  stderr: /' "$errfile" >&2

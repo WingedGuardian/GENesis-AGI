@@ -36,8 +36,21 @@ def calls(monkeypatch, tmp_path):
     return seen, answers, alerts
 
 
-def test_the_unit_runs_the_repo_script_with_this_python():
-    cmd = background_check.argv("/data/genesis.db")
+def _served(tmp_path: Path, name: str = "genesis.db") -> Path:
+    db = tmp_path / name
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(b"")
+    return db
+
+
+def _identity(db: Path) -> str:
+    st = db.stat()
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def test_the_unit_runs_the_repo_script_with_this_python(tmp_path):
+    db = _served(tmp_path)
+    cmd = background_check.argv(db)
     assert cmd[:7] == [
         "systemd-run",
         "--user",
@@ -46,33 +59,37 @@ def test_the_unit_runs_the_repo_script_with_this_python():
         "--quiet",
         # The server's working directory: relative paths resolve as there.
         "--same-dir",
-        "--description=Genesis database integrity check: /data/genesis.db",
+        f"--description=Genesis database integrity check: {db.resolve()}",
     ]
     tail = cmd[cmd.index("--") + 1 :]
     assert tail == [
         "/bin/bash",
         str(ROOT / "scripts" / "db_integrity_check.sh"),
         sys.executable,
-        "/data/genesis.db",
+        str(db.resolve()),
+        # The file the server opened: the check reports on that file only.
+        _identity(db),
     ]
     assert Path(tail[1]).is_file()
 
 
-def test_genesis_home_goes_over_when_set(monkeypatch):
+def test_genesis_home_goes_over_when_set(monkeypatch, tmp_path):
+    db = _served(tmp_path)
     monkeypatch.setenv("GENESIS_HOME", "/srv/gh")
-    assert "--setenv=GENESIS_HOME=/srv/gh" in background_check.argv("/d.db")
+    assert "--setenv=GENESIS_HOME=/srv/gh" in background_check.argv(db)
     monkeypatch.delenv("GENESIS_HOME")
     assert not any(
-        a.startswith("--setenv=GENESIS_HOME=") for a in background_check.argv("/d.db")
+        a.startswith("--setenv=GENESIS_HOME=") for a in background_check.argv(db)
     )
 
 
 def test_a_relative_path_reaches_the_unit_absolute(monkeypatch, tmp_path):
     # The unit runs in the user manager's working directory, not this one.
     monkeypatch.chdir(tmp_path)
+    _served(tmp_path / "data")
     cmd = background_check.argv("data/genesis.db")
     want = str(tmp_path.resolve() / "data" / "genesis.db")
-    assert cmd[-1] == want
+    assert cmd[-2] == want
     assert f"--description=Genesis database integrity check: {want}" in cmd
 
 
@@ -86,7 +103,7 @@ def test_the_servers_locations_reach_the_unit_absolute(monkeypatch, tmp_path):
     # The queue the server drains (the suite isolates it; relative here).
     monkeypatch.setattr("genesis.env.alert_queue_root", lambda: Path("state/alerts/queue"))
     monkeypatch.setenv("SECRETS_PATH", "conf/secrets.env")
-    cmd = background_check.argv("/d.db")
+    cmd = background_check.argv(_served(tmp_path))
     base = tmp_path.resolve()
     assert f"--setenv=GENESIS_HOME={base / 'state'}" in cmd
     assert f"--setenv=SQLITE_TMPDIR={base / 'spill'}" in cmd
@@ -94,14 +111,41 @@ def test_the_servers_locations_reach_the_unit_absolute(monkeypatch, tmp_path):
     assert f"--setenv=SECRETS_PATH={base / 'conf' / 'secrets.env'}" in cmd
 
 
+def test_a_literal_dollar_reaches_the_unit_unexpanded(monkeypatch, tmp_path):
+    """systemd expands ${VAR} and $$ in a service's command arguments
+    (systemd-run --expand-environment, on by default), so every argument after
+    the -- carries a literal $ as $$; the description is stored as written."""
+    db = _served(tmp_path / "a${HOME}b$$c")
+    monkeypatch.setattr(background_check, "_SCRIPT", tmp_path / "s$x" / "check.sh")
+    monkeypatch.setattr(background_check.sys, "executable", "/v${X}/bin/python")
+    cmd = background_check.argv(db)
+    raw = str(db.resolve())
+    assert cmd[cmd.index("--") + 1 :] == [
+        "/bin/bash",
+        str(tmp_path / "s$$x" / "check.sh"),
+        "/v$${X}/bin/python",
+        raw.replace("$", "$$"),
+        _identity(db),
+    ]
+    assert f"--description=Genesis database integrity check: {raw}" in cmd
+
+
+def test_a_database_the_server_cannot_stat_is_alerted_not_launched(calls, tmp_path):
+    seen, answers, alerts = calls
+    answers.append(_show("inactive"))
+    assert background_check.start(tmp_path / "gone.db") is False
+    assert not any(c and c[0] == "systemd-run" for c in seen)
+    assert len(alerts) == 1
+
+
 def _show(state: str, db: str = "/d.db") -> subprocess.CompletedProcess:
     return _cp(0, f"ActiveState={state}\nDescription=Genesis database integrity check: {db}\n")
 
 
-def test_starts_the_unit_when_none_runs(calls):
+def test_starts_the_unit_when_none_runs(calls, tmp_path):
     seen, answers, alerts = calls
     answers += [_show("inactive"), _cp(0)]
-    assert background_check.start("/d.db") is True
+    assert background_check.start(_served(tmp_path)) is True
     assert seen[0][:3] == ["systemctl", "--user", "show"]
     assert seen[1][0] == "systemd-run"
     assert alerts == []
@@ -126,10 +170,10 @@ def test_a_running_check_of_another_database_is_alerted_not_accepted(calls):
     assert "/other/genesis.db" in alerts[0]["body"]
 
 
-def test_a_failed_launch_alerts_once_and_never_raises(calls):
+def test_a_failed_launch_alerts_once_and_never_raises(calls, tmp_path):
     seen, answers, alerts = calls
     answers += [_show("inactive"), _cp(1, err="Failed to connect to bus")]
-    assert background_check.start("/d.db") is False
+    assert background_check.start(_served(tmp_path)) is False
     assert len(alerts) == 1
     assert "Failed to connect to bus" in alerts[0]["body"]
     assert alerts[0]["dedupe_key"] == "genesis-server:db-background-check-launch"
@@ -146,7 +190,7 @@ def test_a_missing_systemctl_alerts_and_never_raises(calls, monkeypatch):
     assert len(alerts) == 1
 
 
-def test_the_user_bus_is_set_for_systemd_run(monkeypatch, calls):
+def test_the_user_bus_is_set_for_systemd_run(monkeypatch, calls, tmp_path):
     seen, answers, _alerts = calls
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
@@ -157,6 +201,6 @@ def test_the_user_bus_is_set_for_systemd_run(monkeypatch, calls):
         return _show("inactive") if len(env_seen) == 1 else _cp(0)
 
     monkeypatch.setattr(background_check.subprocess, "run", run)
-    background_check.start("/d.db")
+    background_check.start(_served(tmp_path))
     assert env_seen[1]["XDG_RUNTIME_DIR"].startswith("/run/user/")
     assert env_seen[1]["DBUS_SESSION_BUS_ADDRESS"].endswith("/bus")

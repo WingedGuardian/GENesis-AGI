@@ -129,9 +129,9 @@ def _corrupt(path: Path) -> None:
         fh.write(b"\xa5" * 8192)
 
 
-def _run(world, db: Path) -> subprocess.CompletedProcess:
+def _run(world, db: Path, *identity: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["/bin/bash", str(SCRIPT), sys.executable, str(db)],
+        ["/bin/bash", str(SCRIPT), sys.executable, str(db), *identity],
         capture_output=True,
         text=True,
         env=world["env"],
@@ -196,6 +196,48 @@ def test_an_indeterminate_check_stops_nothing_and_warns(world):
     assert sent[0].get("dedupe_key") == "db-integrity:background-indeterminate"
 
 
+def _identity(path: Path) -> str:
+    st = path.stat()
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def test_the_file_the_server_named_passes(world):
+    db = _db(world["tmp"] / "genesis.db")
+    r = _run(world, db, _identity(db))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert ": OK" in r.stdout
+
+
+def test_another_file_at_that_path_is_never_reported_ok(world):
+    """The path names a file the server did not open (expanded, retargeted,
+    replaced): no pass is recorded, nothing is stopped, and a warning says the
+    check could not complete."""
+    served = _db(world["tmp"] / "served.db")
+    db = _db(world["tmp"] / "genesis.db")
+    r = _run(world, db, _identity(served))
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert not (world["home"] / "db_integrity_last_ok.json").exists()
+    assert _stops(world) == []
+    sent = _alerts(world)
+    assert [a.get("dedupe_key") for a in sent] == ["db-integrity:background-indeterminate"]
+    assert "not the file" in sent[0].get("body", "")
+
+
+def test_a_missing_file_the_server_named_is_not_new(world):
+    served = _db(world["tmp"] / "served.db")
+    r = _run(world, world["tmp"] / "absent.db", _identity(served))
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert "NEW" not in r.stdout
+    assert [a.get("severity") for a in _alerts(world)] == ["warning"]
+
+
+def test_an_empty_identity_never_turns_the_binding_off(world):
+    db = _db(world["tmp"] / "genesis.db")
+    r = _run(world, db, "")
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert not (world["home"] / "db_integrity_last_ok.json").exists()
+
+
 def test_with_only_genesis_home_set_alerts_go_to_that_homes_queue(world):
     """Run without the server's queue root, a warning still lands where the
     server drains it (genesis.env.alert_queue_root), not in $HOME/.genesis."""
@@ -255,9 +297,14 @@ def test_containment_survives_an_uncreatable_lock_under_errexit(world):
     ]
 
 
-def test_usage_without_two_arguments(world):
+@pytest.mark.parametrize("extra", [[], ["a"], ["a", "b", "c", "d"]])
+def test_usage_without_two_or_three_arguments(world, extra):
     r = subprocess.run(
-        ["/bin/bash", str(SCRIPT)], capture_output=True, text=True, env=world["env"], timeout=30
+        ["/bin/bash", str(SCRIPT), *extra],
+        capture_output=True,
+        text=True,
+        env=world["env"],
+        timeout=30,
     )
     assert r.returncode == 64
 
