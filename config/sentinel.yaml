@@ -26,12 +26,23 @@ autonomy:
 # codex_mcp_stop.propose_at_mb: the health alarm infra:codex_mcp_held fires
 #   once the tool's own scan finds this many MB held in MCP groups, so the
 #   Sentinel proposes the stop before container memory is high (#4302). The
-#   owner still approves every stop. 4096 is about three piled-up thread sets
-#   (one set is ~1.2 GB), so one active thread never trips it. A value that is
-#   not a positive integer turns the alarm off; mode: off turns it off too.
+#   owner still approves every stop. Measured as proportional memory (Pss +
+#   SwapPss: a page shared by N servers counts 1/N in each), not RAM+swap per
+#   process. 3000 is the old 4096 MB of RAM+swap (about three piled-up thread
+#   sets) scaled by the ratio measured on 103 MCP servers (5,261 / 7,153), so
+#   one active thread never trips it. Servers that share few pages (mostly
+#   private or swapped-out memory) reach it at less RAM+swap than 4096. A value
+#   that is not a positive integer turns the alarm off; mode: off turns it off
+#   too.
+# codex_mcp_stop.clear_below_mb: once firing, the alarm clears only below this
+#   many MB, so a reading hovering at the line keeps one alarm (and one Sentinel
+#   request) instead of firing and clearing over and over. Absent, invalid, or
+#   not below the line: 80% of propose_at_mb. Raising propose_at_mb while the
+#   alarm fires keeps it firing until the reading is below the new clear level;
+#   mode: off is what silences it.
 codex_mcp_stop:
   mode: propose_only
-  propose_at_mb: 4096
+  propose_at_mb: 3000
 
 # process_stop: the Sentinel's stop tool for ONE runaway process
 # (python -m genesis.sentinel.process_stop). The health alarm
