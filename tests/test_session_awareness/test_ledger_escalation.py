@@ -611,6 +611,118 @@ async def test_a_healthy_run_does_not_flag_reconcile_failure(db, sessions_dir):
     assert (await _sweep(db, sessions_dir))["reconcile_failed"] is False
 
 
+async def _disposed_escalations(db, sessions_dir, count=2) -> list[dict]:
+    """`count` escalations whose ledger rows have since been disposed."""
+    row_ids = [
+        await _mk_row(db, session_id="s1", text=f"item {i}", created_days_ago=30)
+        for i in range(count)
+    ]
+    _mk_liveness(sessions_dir, "s1", days_ago=30)
+    await _sweep(db, sessions_dir)
+    escalations = await _escalations(db)
+    assert len(escalations) == count
+    for row_id in row_ids:
+        await sc_crud.ledger_update(db, row_id, status="done", evidence="landed")
+    return escalations
+
+
+async def test_a_completion_write_failure_flags_reconcile_but_retains_the_count(
+    db, sessions_dir, monkeypatch
+):
+    """One completion raises, another succeeds: the succeeded count is
+    retained, `reconcile_failed` is true, and only the failed escalation is
+    left pending. Covers the WRITE-failure half of reconcile — the existing
+    `test_a_failed_reconcile_is_reported_not_swallowed` covers a ledger READ
+    failure, which returns (0, True) before any completion is attempted."""
+    escalations = await _disposed_escalations(db, sessions_dir)
+    failed_id = escalations[0]["id"]
+    real_update_status = fu_crud.update_status
+
+    async def _flaky(db_, follow_up_id, status, **kwargs):
+        if follow_up_id == failed_id:
+            raise RuntimeError("completion write exploded")
+        return await real_update_status(db_, follow_up_id, status, **kwargs)
+
+    monkeypatch.setattr(esc.fu_crud, "update_status", _flaky)
+
+    result = await _sweep(db, sessions_dir)
+
+    assert result["reconciled"] == 1
+    assert result["reconcile_failed"] is True
+    by_id = {e["id"]: e for e in await _escalations(db)}
+    assert by_id[failed_id]["status"] == "pending"
+    assert by_id[escalations[1]["id"]]["status"] == "completed"
+
+
+async def test_all_completion_writes_failing_reports_zero_and_flags_reconcile(
+    db, sessions_dir, monkeypatch
+):
+    """Every completion raises: nothing is reconciled, the failure is still
+    flagged (not mistaken for a quiet run), and no escalation is completed."""
+
+    async def _always_fail(*_a, **_k):
+        raise RuntimeError("completion write exploded")
+
+    escalations = await _disposed_escalations(db, sessions_dir)
+    monkeypatch.setattr(esc.fu_crud, "update_status", _always_fail)
+
+    result = await _sweep(db, sessions_dir)
+
+    assert result["reconciled"] == 0
+    assert result["reconcile_failed"] is True
+    assert {e["id"]: e["status"] for e in await _escalations(db)} == {
+        e["id"]: "pending" for e in escalations
+    }
+
+
+async def test_the_scheduler_wrapper_records_a_failure_when_reconcile_failed(db, monkeypatch):
+    """The learning-scheduler wrapper must record job FAILURE — never success —
+    when the sweep reports `reconcile_failed`, and the recorded message must
+    not claim the ledger could not be READ: a completion-write failure is the
+    same flag, and a read-only message would misdirect whoever reads it."""
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from genesis.runtime.init.learning import _wire_ledger_escalation_job
+    from genesis.session_awareness import ledger_escalation_config as esc_cfg
+
+    async def _failed_sweep(*_a, **_k):
+        return {"created": 0, "reconciled": 0, "reconcile_failed": True, "deferred": 0}
+
+    monkeypatch.setattr(esc, "run_sweep", _failed_sweep)
+    monkeypatch.setattr(esc_cfg, "is_enabled", lambda: True)
+
+    class _RT:
+        paused = False
+
+        def __init__(self, db_):
+            self._db = db_
+            self.successes: list[str] = []
+            self.failures: list[tuple] = []
+
+        def record_job_success(self, name):
+            self.successes.append(name)
+
+        def record_job_failure(self, name, error=None, *, exc=None, **_kw):
+            self.failures.append((name, error))
+
+    rt = _RT(db)
+    sched = AsyncIOScheduler()
+    _wire_ledger_escalation_job(sched, rt)
+    sched.start(paused=True)
+    try:
+        job = sched.get_job("ledger_escalation")
+        assert job is not None
+        await job.func()
+    finally:
+        sched.shutdown(wait=False)
+
+    assert rt.successes == []
+    assert rt.failures == [
+        ("ledger_escalation", "reverse sync failed to reconcile disposed ledger rows")
+    ]
+    assert "could not read the ledger" not in rt.failures[0][1]
+
+
 # ------------------------------------------------------------------ egress
 
 

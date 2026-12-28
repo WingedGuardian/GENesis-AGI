@@ -323,8 +323,6 @@ async def init(rt: GenesisRuntime) -> None:
                 dead_letter=rt._dead_letter_queue,
                 event_bus=rt._event_bus,
             )
-            if rt._router is not None:
-                rt._recovery_orchestrator.set_dispatch_fn(rt._router.route_call)
             logger.info("RecoveryOrchestrator created")
 
         # Wire session observer into awareness loop (needs both store + router)

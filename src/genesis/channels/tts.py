@@ -71,8 +71,8 @@ def _fish_sync(api_key: str, payload: dict) -> bytes:
 # ── Cartesia Sonic ───────────────────────────────────────────────────────
 
 _CARTESIA_TTS_URL = "https://api.cartesia.ai/tts/bytes"
-_CARTESIA_VERSION = "2025-04-16"
-_CARTESIA_MODEL = "sonic-2"
+_CARTESIA_VERSION = "2026-08-14"
+_CARTESIA_MODEL = "sonic-3.6"
 
 
 async def synthesize_cartesia(

@@ -1,8 +1,13 @@
-"""Dead-letter queue for failed routing operations."""
+"""Dead-letter queue for failed routing operations.
+
+A record of failures, not a retry mechanism: rows are written when a provider
+chain is exhausted, counted by the health snapshot and its alerts, and expired
+by TTL. Nothing re-dispatches a row. A replayed call's answer had no route back
+to the caller that wanted it, so a caller that needs a retry keeps its own.
+"""
 
 from __future__ import annotations
 
-import ast
 import json
 import logging
 import uuid
@@ -22,26 +27,6 @@ from genesis.observability.types import Severity, Subsystem
 ORPHAN_REASON_PROVIDER_REMOVED = "provider_removed_on_reload"
 
 logger = logging.getLogger(__name__)
-
-
-def _is_unknown_call_site_error(error: str | None) -> bool:
-    """Return True when a RoutingResult.error signals an unknown call_site_id.
-
-    The router returns this error when ``route_call()`` is invoked with a
-    call_site_id that is not present in the current routing config. We use
-    it in redispatch() to expire stale DLQ items whose call_site_id was
-    renamed or removed (e.g., contingency_inbox → contingency_micro after
-    a config reload), instead of retrying them forever until expire_old()
-    cleans them up 72h later.
-
-    The sentinel string lives on :mod:`genesis.routing.router` as
-    ``UNKNOWN_CALL_SITE_ERROR_PREFIX``. Import locally to avoid a hard
-    import cycle (router already imports DeadLetterQueue).
-    """
-    if not error:
-        return False
-    from genesis.routing.router import UNKNOWN_CALL_SITE_ERROR_PREFIX
-    return error.startswith(UNKNOWN_CALL_SITE_ERROR_PREFIX)
 
 
 class DeadLetterQueue:
@@ -87,27 +72,20 @@ class DeadLetterQueue:
             )
         return item_id
 
-    async def replay_pending(self, target_provider: str) -> int:
-        """Mark all pending items for a provider as 'replayed'. Returns count."""
-        items = await dl_crud.query_pending(self.db, target_provider=target_provider)
-        for item in items:
-            await dl_crud.update_status(self.db, item["id"], status="replayed")
-        return len(items)
-
     async def scan_orphans_by_provider(
         self, active_providers: Iterable[str],
     ) -> int:
         """Expire pending items whose target_provider is no longer in config.
 
-        Proactive complement to ``redispatch()``'s reactive call_site_id
-        orphan cleanup. When routing config is hot-reloaded and a provider
-        is removed (contract ended, key rotated out, etc.), every pending
-        DLQ item targeting that provider will fail redispatch forever
-        until the 72h age-based ``expire_old`` sweep finally catches them.
-        This method short-circuits that wait: on every config reload, run
-        a single atomic SQL UPDATE that marks every pending item whose
-        ``target_provider`` is not in the active provider set as expired
-        in one round-trip, and returns the affected rows via ``RETURNING``.
+        When routing config is hot-reloaded and a provider is removed
+        (contract ended, key rotated out, etc.), every pending DLQ item
+        targeting that provider would otherwise sit pending until the
+        age-based ``expire_old`` sweep catches it (up to 72h for a type with
+        no shorter TTL). This method short-circuits that wait: on every
+        config reload, run a single atomic SQL UPDATE that marks every
+        pending item whose ``target_provider`` is not in the active provider
+        set as expired in one round-trip, and returns the affected rows via
+        ``RETURNING``.
 
         The SQL-side filter is deliberate: paginating via ``query_pending``
         would cap the scan at 50 items per call, silently leaving larger
@@ -177,91 +155,6 @@ class DeadLetterQueue:
                 count += 1
         return count
 
-    async def redispatch(self, dispatch_fn) -> tuple[int, int]:
-        """Re-dispatch pending items via dispatch_fn(call_site_id, messages).
-
-        Items with parseable call_site_id are re-dispatched. Legacy items
-        without call_site_id are marked 'expired' (can't re-dispatch).
-
-        Returns (succeeded, failed).
-        """
-        items = await dl_crud.query_pending(self.db)
-        succeeded = failed = 0
-        for item in items:
-            try:
-                payload = json.loads(item["payload"])
-            except (json.JSONDecodeError, TypeError):
-                # Corrupt or non-JSON payload — can't re-dispatch
-                await dl_crud.update_status(self.db, item["id"], status="expired")
-                logger.info("Expired dead letter %s: unparseable payload", item["id"])
-                continue
-
-            call_site_id = payload.get("call_site_id")
-            if not call_site_id:
-                # Legacy item with truncated payload — can't re-dispatch
-                await dl_crud.update_status(self.db, item["id"], status="expired")
-                logger.info("Expired dead letter %s: no call_site_id (legacy)", item["id"])
-                continue
-
-            raw_messages = payload.get("messages", [])
-            messages: list[dict] = []
-            for m in raw_messages:
-                if isinstance(m, dict):
-                    messages.append(m)
-                elif isinstance(m, str):
-                    # Legacy entries stored via str(dict) — try to recover
-                    try:
-                        messages.append(json.loads(m))
-                    except json.JSONDecodeError:
-                        try:
-                            parsed = ast.literal_eval(m)
-                            if isinstance(parsed, dict):
-                                messages.append(parsed)
-                        except (ValueError, SyntaxError):
-                            logger.warning(
-                                "Dropped unparseable legacy message in dead letter: %.200r", m,
-                            )
-                            continue
-
-            try:
-                result = await dispatch_fn(
-                    call_site_id, messages, suppress_dead_letter=True,
-                )
-                if result.success:
-                    await dl_crud.update_status(self.db, item["id"], status="replayed")
-                    succeeded += 1
-                    logger.info(
-                        "Re-dispatched dead letter %s for %s",
-                        item["id"], call_site_id,
-                    )
-                elif _is_unknown_call_site_error(result.error):
-                    # The call_site_id no longer exists in the current router
-                    # config (almost always: config reload renamed/removed it).
-                    # Retrying forever is pure waste — expire immediately.
-                    await dl_crud.update_status(self.db, item["id"], status="expired")
-                    logger.info(
-                        "Expired dead letter %s: call_site_id %r no longer exists in config",
-                        item["id"], call_site_id,
-                    )
-                else:
-                    now_iso = self._clock().isoformat()
-                    await dl_crud.increment_retry(self.db, item["id"], last_retry_at=now_iso)
-                    failed += 1
-            except Exception:
-                now_iso = self._clock().isoformat()
-                await dl_crud.increment_retry(self.db, item["id"], last_retry_at=now_iso)
-                failed += 1
-                logger.warning(
-                    "Re-dispatch failed for dead letter %s", item["id"],
-                    exc_info=True,
-                )
-
-        if succeeded or failed:
-            logger.info(
-                "Dead letter redispatch: %d succeeded, %d failed", succeeded, failed,
-            )
-        return succeeded, failed
-
     async def get_pending_count(self, *, target_provider: str | None = None) -> int:
         """Count pending items, optionally filtered by provider."""
         return await dl_crud.count_pending(self.db, target_provider=target_provider)
@@ -285,7 +178,7 @@ class DeadLetterQueue:
         A pending item counts iff it is NOT a short-TTL self-healing type still
         inside its window: an item whose operation_type has a short TTL in
         ``_OPERATION_TTL_HOURS`` counts only once it is OLDER than that TTL (past
-        its designed self-heal window ⇒ the drainer is failing to clear it); an
+        its designed self-heal window ⇒ the expiry job is failing to clear it); an
         item with no short-TTL entry counts immediately (unchanged from the raw
         pending count — the 72h default is NOT applied as a gate, so long-lived
         types never regress). This stops a fresh burst of short-TTL, self-healing

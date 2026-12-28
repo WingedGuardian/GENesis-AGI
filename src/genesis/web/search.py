@@ -80,7 +80,14 @@ class WebSearcher:
                     backend_used=backend,
                     fallback_used=i > 0,
                 )
-            except (httpx.HTTPError, KeyError, ValueError) as exc:
+            except (
+                httpx.HTTPError,
+                KeyError,
+                ValueError,
+                AttributeError,
+                TypeError,
+                OverflowError,
+            ) as exc:
                 # The reason reaches MCP callers and the voice model, so it carries
                 # the exception TYPE (and an HTTP status), never the message: httpx
                 # messages can embed the request URL, and SEARXNG_URL may be an
@@ -89,7 +96,7 @@ class WebSearcher:
                 if isinstance(exc, httpx.HTTPStatusError):
                     reason += f": HTTP {exc.response.status_code}"
                 reasons.append(reason)
-                logger.warning("%s search failed (%s)", backend.value, exc)
+                logger.warning("%s search failed (%s)", backend.value, exc, exc_info=True)
                 if backend == SearchBackend.SEARXNG and self._event_bus:
                     await self._event_bus.emit(
                         Subsystem.WEB,

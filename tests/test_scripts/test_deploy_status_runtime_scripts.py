@@ -38,6 +38,7 @@ it, and that call site is checked.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -102,6 +103,10 @@ EXEMPT: dict[tuple[str, str], str] = {
         "loaded afresh by the shared MCP service (genesis_mcp_server.py "
         "--shared-service), a separate process; genesis-server never imports it"
     ),
+    ("mcp/shared_settings.py", "scripts/genesis_mcp_server.py"): (
+        "the ordinary health launcher path, compared against the candidate "
+        "argv; never imported, run or read"
+    ),
     ("cc/invoker.py", "scripts/hooks/cc_span_hook.py"): (
         "registered as a PostToolUse hook for the Claude Code sessions the server "
         "launches; it runs inside those sessions, never in the server"
@@ -145,6 +150,9 @@ EXEMPT: dict[tuple[str, str], str] = {
     ("observability/snapshots/deploy_health.py", "scripts/update.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/hooks"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/lib/cc_version.sh"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/ci/codex_qualification_pin.toml"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/lib/antigravity_pin.toml"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/lib/harness_align.py"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/install_guardian.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/guardian-gateway.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/lib/host_swap.sh"): _TIER2,
@@ -421,6 +429,9 @@ def _named_by_listed(listed: list[str]) -> set[str]:
         source = (REPO / path).read_text(encoding="utf-8")
         if path.endswith(".py"):
             tree = ast.parse(source)
+            # Managed dispatch reads the pin from the scripts root on every exec.
+            if path == "scripts/lib/harness_align.py" and "ci/codex_qualification_pin.toml" in _chains(REPO / path):
+                named.add("scripts/ci/codex_qualification_pin.toml")
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     tops = [a.name.split(".")[0] for a in node.names]
@@ -455,9 +466,10 @@ def _named_by_listed(listed: list[str]) -> set[str]:
             for line in source.splitlines():
                 if line.lstrip().startswith("#"):
                     continue
-                for word in re.findall(r"[A-Za-z0-9_.-]+\.(?:sh|py)\b", line):
-                    if (here / word).is_file():
-                        named.add((here / word).relative_to(REPO).as_posix())
+                for word in re.findall(r"[A-Za-z0-9_./-]+\.(?:sh|py)\b", line):
+                    found = _sourced_file(here, word)
+                    if found is not None:
+                        named.add(found)
         if path.endswith(".py"):
             # Constant `/`-join chains into the plugins/ tree are loadable
             # server code too (scripts/hooks/secret_values.py loads
@@ -469,6 +481,23 @@ def _named_by_listed(listed: list[str]) -> set[str]:
                 if chain.startswith("plugins/") and (REPO / chain).is_file():
                     named.add(chain)
     return named
+
+
+def _sourced_file(here: Path, word: str) -> str | None:
+    """The file a shell word names relative to the script's directory, as a
+    repo path, or None. A bare name is looked up beside the script. A path-like
+    word (`"$_SELF_DIR/lib/x.sh"` reads as `_SELF_DIR/lib/x.sh`) is tried as each
+    suffix after a "/", longest first: `lib/x.sh`, then `x.sh`. Only an existing
+    file under scripts/ counts."""
+    parts = word.split("/")
+    candidates = ["/".join(parts[i:]) for i in range(len(parts))] if "/" in word else [word]
+    for candidate in candidates:
+        if not candidate or candidate.startswith("/"):
+            continue
+        target = Path(os.path.normpath(here / candidate))
+        if target.is_file() and target.is_relative_to(REPO / "scripts"):
+            return target.relative_to(REPO).as_posix()
+    return None
 
 
 # Listed files outside scripts/, which the scan does not cover: path -> (the file
@@ -530,6 +559,34 @@ def test_listed_sibling_file_loader_is_recognized_without_guessing(tmp_path, mon
     (directory / "worker-only.sh").write_text("# separate worker, not an import\n")
     monkeypatch.setitem(globals(), "REPO", tmp_path)
     assert _named_by_listed(["scripts/lib/facade.py"]) == {"scripts/lib/helper.py"}
+
+
+def test_a_shell_scripts_lib_sources_are_found(tmp_path, monkeypatch):
+    """A listed shell script that sources `lib/x.sh` through its own directory
+    names that file; a path-like word that names nothing, or a file outside
+    scripts/, does not."""
+    scripts = tmp_path / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    (scripts / "check.sh").write_text(
+        '_SELF_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+        '# shellcheck source=scripts/lib/commented.sh\n'
+        'source "$_SELF_DIR/lib/helper.sh"\n'
+        '. "${_SELF_DIR}/lib/dotted.sh"\n'
+        'source "$_SELF_DIR/lib/missing.sh"\n'
+        'python3 "$_SELF_DIR/../elsewhere/outside.py"\n'
+        'bash sibling.sh\n'
+    )
+    for name in ("helper.sh", "dotted.sh", "commented.sh"):
+        (scripts / "lib" / name).write_text("# lib\n")
+    (scripts / "sibling.sh").write_text("# beside it\n")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "outside.py").write_text("# outside scripts/\n")
+    monkeypatch.setitem(globals(), "REPO", tmp_path)
+    assert _named_by_listed(["scripts/check.sh"]) == {
+        "scripts/lib/helper.sh",
+        "scripts/lib/dotted.sh",
+        "scripts/sibling.sh",
+    }
 
 
 _SIBLING_HELPER_FIXTURE = (
@@ -727,6 +784,8 @@ _RELOAD = (
     "scripts/hooks/secret_scrub.py",
 )
 _FRESH = (
+    "scripts/lib/harness_align.py",
+    "scripts/ci/codex_qualification_pin.toml",
     "scripts/disk_reclaim.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
@@ -747,6 +806,7 @@ _FRESH = (
     "scripts/hooks/main_checkout_guard.py",
     "scripts/hooks/hook_input.py",
     "scripts/hooks/hook_output.py",
+    "scripts/hooks/turn_deadline_hook.py",
     "scripts/hooks/resume_mark_strip.py",
     "scripts/lib/disk_guardian.sh",
     "scripts/tmp_watchgod.sh",
@@ -756,6 +816,21 @@ _FRESH = (
     "scripts/lib/codebase_managed_unit.py",
     "scripts/lib/code_intel_cbm_worker.py",
     "scripts/lib/cbm_disable_file.sh",
+    "scripts/db_integrity_check.sh",
+    "scripts/lib/gnu_timeout.sh",
+    "scripts/lib/alert_queue.sh",
+    "scripts/lib/tmp_liveness.sh",
+    "scripts/lib/watchgod_act.sh",
+    "scripts/lib/watchgod_oom.sh",
+    "scripts/lib/watchgod_records.sh",
+    "scripts/lib/watchgod_reserve.sh",
+    "scripts/lib/watchgod_runaway.sh",
+    "scripts/lib/wg_proc.py",
+    "scripts/lib/watchgod_signal.sh",
+    "scripts/lib/db_contain.sh",
+    "scripts/lib/telegram_direct.sh",
+    "scripts/lib/secrets_path.sh",
+    "scripts/lib/load_secrets.sh",
     ".claude/hooks/genesis-hook",
     "plugins/genesis-secret-redact/bin/known_values.py",
 )

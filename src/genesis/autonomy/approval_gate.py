@@ -128,6 +128,21 @@ async def _is_timed_out(row: dict[str, Any], approval_manager: Any) -> bool:
 # by "Approve all" and never offered the batch button.
 SENTINEL_ACTION_TYPES = frozenset({"sentinel_dispatch", "sentinel_action"})
 
+# Approval types that have their own consent surface, so no GENERIC path may
+# resolve them: the per-item ``resolve_request`` (dashboard Approve, Telegram
+# ``cli_approve`` and the ``cli_approve_all`` trigger row) and the quote-reply
+# ``resolve_from_reply``, whose map ``hydrate_delivery_map`` never fills with
+# them. Desktop control names its target window back to the owner, a card
+# release is a tap on the one message that names the payment
+# (payments/approval.py), and a blocked task's card offers only the choices its
+# blocker allows (autonomy/task_unblock.py). Literals, because importing the
+# owning modules here is heavy; a contract test pins them to those constants.
+GENERIC_REFUSED_ACTION_TYPES = frozenset({
+    "desktop_takeover_gate",  # desktop_gate.DESKTOP_GATE_ACTION_TYPE
+    "task_unblock",  # task_unblock_config.TASK_UNBLOCK_ACTION_TYPE
+    "payment_card_release",  # payments.approval.PAYMENT_APPROVAL_ACTION_TYPE
+})
+
 
 class AutonomousCliApprovalGate:
     """Manual-approval gate for autonomous CLI fallback dispatch."""
@@ -167,6 +182,10 @@ class AutonomousCliApprovalGate:
             request_id = row.get("id")
             context_raw = row.get("context")
             if not request_id or not context_raw:
+                continue
+            # A quote-reply must never resolve a type with its own consent
+            # surface (a blocked task's card carries a delivery_id).
+            if row.get("action_type") in GENERIC_REFUSED_ACTION_TYPES:
                 continue
             context = _json_loads(context_raw)
             delivery_id = context.get("delivery_id")
@@ -370,6 +389,14 @@ class AutonomousCliApprovalGate:
             return False
         decision = _reply_decision(reply_text)
         if decision is None:
+            return False
+        row = await self.get_request(request_id)
+        if row is not None and row.get("action_type") in GENERIC_REFUSED_ACTION_TYPES:
+            logger.warning(
+                "Refusing to resolve %s approval %s from a quote-reply: this "
+                "type has its own consent surface",
+                row.get("action_type"), request_id,
+            )
             return False
         ok = await self._approval_manager.resolve(
             request_id,
@@ -577,22 +604,14 @@ class AutonomousCliApprovalGate:
         window back to them, never from a generic "approve this id" button
         whose card cannot say what it is granting.
         """
-        from genesis.autonomy.desktop_gate import DESKTOP_GATE_ACTION_TYPE
-        from genesis.autonomy.task_unblock_config import TASK_UNBLOCK_ACTION_TYPE
-        from genesis.payments.approval import PAYMENT_APPROVAL_ACTION_TYPE
-
         # Excluding a type from approve_all_pending is not enough on its own.
         # A `cli_approve_all:<request_id>` callback resolves the TRIGGERING row
         # through THIS path first, and only then runs the filtered sweep -- so a
         # type the sweep skips is still approved when it is the row that
         # triggered the sweep. The exclusion has to exist at both ends, which is
         # why desktop is already here.
-        refuse_generic = {
-            DESKTOP_GATE_ACTION_TYPE, TASK_UNBLOCK_ACTION_TYPE, PAYMENT_APPROVAL_ACTION_TYPE,
-        }
-
         row = await self.get_request(request_id)
-        if row is not None and row.get("action_type") in refuse_generic:
+        if row is not None and row.get("action_type") in GENERIC_REFUSED_ACTION_TYPES:
             logger.warning(
                 "Refusing to resolve %s approval %s via the generic per-item "
                 "path (%s) — this type has its own consent surface",

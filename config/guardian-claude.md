@@ -48,6 +48,11 @@ Direct host reads (work when container is frozen/D-state and incus exec is unres
 ## Rules
 
 - ALWAYS take an Incus snapshot before destructive recovery actions
+- A shell command is STOPPED at its limit, never moved to the background: 2 minutes
+  unless you pass the Bash tool a longer `timeout` (up to 2 hours). Pass one for
+  anything that can run long: a snapshot, a restore or rollback, a container restart,
+  a large copy. A command stopped half-way through a recovery step can leave things
+  worse than before.
 - Prefer least destructive: restart service > IO_TRIAGE > clear resources > restart container > rollback
 - Never raise resource limits — fix root causes
 - Never work around symptoms — diagnose the actual problem

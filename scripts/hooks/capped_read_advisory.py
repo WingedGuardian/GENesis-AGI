@@ -54,29 +54,37 @@ NAMED GAPS, so this is not read as covering more than it does:
     reference`` so the drift test detects a newly capped command instead of only
     re-checking rows already present. Tracked as issue #2064 rather than done
     here, because it changes the drift test rather than the table.
-  * A value-taking flag placed BEFORE the leaf subcommand is a miss.
-    CONFIRMED against gh 2.98.0: ``gh pr --state open list`` runs, and resolves
-    here to the target ``("pr", "open")``, which has no table entry, so the hook
-    stays silent. Closing it needs a per-subcommand model of gh's option grammar
-    -- the open-set surface the build-session skill names as a tar pit --
-    and the failure direction is SILENCE, which is the status quo. Left open
-    deliberately.
+  * An UNMODELLED value-taking flag placed BEFORE the leaf subcommand is a miss.
+    Modelled flags in ``shell_parse._GH_FLAG_TABLE`` now resolve through
+    ``gh_command`` (MEASURED: ``gh pr --state open list``, ``gh issue --label
+    bug list`` and ``gh run --workflow w list`` all fire with their table caps,
+    and ``gh pr --limit 5 list`` stays silent). An unmodelled flag such as
+    ``gh pr --brand-new-flag x list`` still resolves the subcommand to ``x``
+    and stays silent because ``_listing_target`` does not consult
+    ``inv.unmodelled``. The failure direction is SILENCE, which is the status
+    quo; left open deliberately.
   * A limit inside a short-flag CLUSTER is a miss in the other direction.
     CONFIRMED: ``gh pr list -dL200`` runs and really fetches 200, but ``-dL200``
     is not read as a limit, so the hook advises about a cap that is not in force.
-    Costs a line of noise on a spelling with no occurrence in the 177,949-command
-    replay; same open-set reasoning.
+    A modelled cluster is decidable from both the BOOL and VALUE halves of
+    ``shell_parse._GH_FLAG_TABLE`` (e.g. ``-d`` in BOOL and ``-L`` in VALUE for
+    ``("pr", "list")``), so this is not a modelling limit; it is left open
+    because it costs a line of noise on a spelling with zero occurrences in the
+    177,949-command replay.
   * ``--help`` or ``--web`` appearing as a flag VALUE silences a real listing.
     MEASURED: ``gh issue list --search '--web'`` goes quiet, because the non-data
-    check scans the whole argv rather than only flag POSITIONS. Bounding it needs
-    to know which flags take values on which subcommand -- the same open set --
-    and the spelling has no occurrence in the 177,949-command replay. Direction is
-    SILENCE, recorded here so it is not a surprise.
+    check scans the whole argv rather than only flag POSITIONS. The shared flag
+    table (``shell_parse._GH_FLAG_TABLE``) models value-taking flags per
+    subcommand, so this is a scope choice rather than a missing grammar model
+    (tracked separately in #2330), and the spelling has zero occurrences in the
+    177,949-command replay. Direction is SILENCE, recorded here so it is not a
+    surprise.
   * ``_explicit_limit`` likewise does not skip flag VALUES, so a literal
     ``--limit`` sitting in another flag's value is read as a limit. MEASURED:
     ``gh pr list --jq --limit`` goes silent, and ``gh pr list --template -L30``
     fires claiming a default was restated when no limit was passed. Pre-existing
-    and the same open set; noted because the last-wins rewrite touched this
+    and tracked separately in #2330; now a scope choice rather than a missing
+    flag-grammar model, noted because the last-wins rewrite touched this
     function without closing it.
   * A blind parse is REPORTED rather than guessed at. ``analyze_checked`` returns
     no segments at all when a bound stops the parse, so the hook would otherwise
@@ -175,14 +183,15 @@ _SEARCH_CEILING = 1000
 #: about a cap is noise AND it would burn the target's once-per-session dedup
 #: slot before the first real listing.
 #:
-#: LONG FORMS ONLY, and that is a correctness requirement rather than a style
-#: choice. The short spellings are NOT uniform across the table -- MEASURED on
-#: gh 2.98.0, ``-w`` is ``--web`` on ``pr list`` / ``issue list`` / ``search prs``
-#: but ``--workflow string`` on ``run list``, so treating ``-w`` as non-data would
-#: silence ``gh run list -w ci.yml``, a real capped listing, in the one direction
-#: this hook exists to prevent. Resolving that needs a per-subcommand model of
-#: gh's short-flag grammar, which is the open-set tar pit the review's class
-#: signal warned about; a closed set of unambiguous long flags needs no model.
+#: LONG FORMS ONLY. The short spellings are NOT uniform across the table --
+#: MEASURED on gh 2.98.0, ``-w`` is ``--web`` on ``pr list`` / ``issue list`` /
+#: ``search prs`` (BOOL half of ``shell_parse._GH_FLAG_TABLE``) but
+#: ``--workflow string`` on ``run list`` (VALUE half of the same table), so
+#: treating ``-w`` unconditionally as non-data would silence
+#: ``gh run list -w ci.yml``, a real capped listing, in the one direction this
+#: hook exists to prevent. Since ``shell_parse._GH_FLAG_TABLE`` already models
+#: ``-w`` per subcommand as a dict lookup, keeping this set restricted to
+#: unambiguous long flags is a scope choice rather than a modelling limit.
 #: The cost is a redundant advisory on the short spellings, which is noise.
 _NON_DATA_FLAGS = {"--help", "--web"}
 
