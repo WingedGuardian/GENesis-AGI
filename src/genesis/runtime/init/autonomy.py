@@ -3,13 +3,58 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from uuid import NAMESPACE_URL, uuid5
 
 if TYPE_CHECKING:
     from genesis.runtime._core import GenesisRuntime
 
 logger = logging.getLogger("genesis.runtime")
+
+_REMEDIATION_NOTICE_SUBJECT = "Genesis disk cleanup"
+# The notice names directories in the owner's home, so it goes to the owner
+# only. An alert preference for anything else (Discord is a community webhook)
+# falls back to Telegram: the rule relay alerts follow in outreach/scheduler.py.
+_REMEDIATION_NOTICE_CHANNELS = ("telegram", "email")
+
+
+async def _queue_remediation_notice(db, key: str, text: str, *, after_start: bool) -> None:
+    """Queue the remediation registry's owner notice as an alert, once per key.
+
+    The alert queue, not the pipeline's severity filter: a non-critical
+    severity is dropped there. ``after_start`` marks an episode the registry
+    first saw at server start. Its state is in memory, so a restart forgets
+    that a notice went; such a notice is held back while one queued in the
+    last 24 hours is still on record.
+    """
+    from genesis.cc.managed_session import _owner_alert_channel
+    from genesis.db.crud import pending_outreach
+
+    pending_id = str(uuid5(NAMESPACE_URL, "genesis-remediation-notice:" + key))
+    if await pending_outreach.exists(db, pending_id):
+        logger.info("Remediation notice %s is already queued", key)
+        return
+    day_ago = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+    if after_start and await pending_outreach.queued_since(
+        db, email_subject=_REMEDIATION_NOTICE_SUBJECT, since=day_ago,
+    ):
+        logger.info("Remediation notice %s held back: one was queued in the last 24 h", key)
+        return
+    channel = _owner_alert_channel()
+    if channel not in _REMEDIATION_NOTICE_CHANNELS:
+        logger.info("Remediation notice %s goes by telegram, not %s", key, channel)
+        channel = "telegram"
+    await pending_outreach.enqueue(
+        db,
+        message=text if channel == "email" else html.escape(text, quote=False),
+        category="alert",
+        channel=channel,
+        email_subject=_REMEDIATION_NOTICE_SUBJECT,
+        pending_id=pending_id,
+    )
 
 
 async def init(rt: GenesisRuntime) -> None:
@@ -249,11 +294,24 @@ async def init(rt: GenesisRuntime) -> None:
 
         # Remediation registry — mechanical reflex layer for health probes
         try:
-            from genesis.autonomy.remediation import RemediationRegistry, register_defaults
+            from genesis.autonomy.remediation import (
+                NOTICE,
+                NOTICE_AFTER_START,
+                RemediationRegistry,
+                register_defaults,
+            )
 
             outreach_fn = None
             if hasattr(rt, "_outreach_pipeline") and rt._outreach_pipeline:
                 async def _outreach_submit(severity: str, title: str, body: str) -> None:
+                    if severity in (NOTICE, NOTICE_AFTER_START):
+                        # The registry's one-per-episode owner notice; `title`
+                        # is its episode key. An error here goes back to the
+                        # registry, which then tries again later.
+                        await _queue_remediation_notice(
+                            rt._db, title, body, after_start=severity == NOTICE_AFTER_START,
+                        )
+                        return
                     # Only CRITICAL health probes reach Telegram (as BLOCKER).
                     # WARNINGs stay dashboard-only — they are informational,
                     # not actionable alerts. This matches HealthOutreachBridge

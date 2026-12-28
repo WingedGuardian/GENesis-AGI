@@ -37,6 +37,8 @@ Usage:
     disk_reclaim.py --apply --last-resort-above 0   # also clear index DBs (the
                                                     #   guardian's RED pass; never
                                                     #   cleared without the flag)
+    disk_reclaim.py --report-largest        # only list what holds the disk;
+                                            #   deletes nothing
 
 Note: ~/.genesis/output is intentionally NOT touched — those are generated
 deliverables (not regenerable cache), managed by the user, not this tool.
@@ -390,6 +392,84 @@ def _system_clean(*, apply: bool) -> int:
     return max(reclaimed, 0)
 
 
+# ─── Size listing ────────────────────────────────────────────────────────
+
+# One walk of HOME takes minutes on a cold cache (209.7 s measured on a 63 GB
+# home), so the caller runs this off its tick. The bound is the project's
+# default floor: it only stops a `du` that never returns.
+_REPORT_TIMEOUT_S = 7200
+_REPORT_TOP = 10
+
+
+def _report_largest() -> int:
+    """Print what holds the disk. Deletes nothing and writes nothing.
+
+    The remediation registry reads this output and keeps the ``REPORT:`` and
+    ``UVCACHE:`` lines, so nothing here goes through ``_log`` (which stamps a
+    time on each line and appends to the log file).
+
+    Every path is printed relative to HOME and no line names HOME itself: the
+    lines go into an owner alert, and the outbound content scan quarantines a
+    message that carries a home-directory path on the email and discord
+    channels, so an absolute path would keep the alert from arriving there.
+    """
+    def emit(line: str) -> None:
+        # One record per line whatever a directory is called: a newline or an
+        # undecodable byte in a name is printed as its escape.
+        print("".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in line),
+              flush=True)
+
+    home = str(HOME)
+    uv = os.path.join(home, ".cache", "uv")
+    # -0: a newline in a name cannot split a record. -D: a symlinked HOME is
+    # walked rather than listed as one link.
+    cmd = ["du", "-x", "-k", "-0", "-D", "-d", "2", "--", home]
+    if shutil.which("ionice"):
+        cmd = ["ionice", "-c3", *cmd]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "19", *cmd]
+    disk = f"DISK: {_disk_pct():.1f}% used"
+    try:
+        # The exit code is not read: du exits 1 for one unreadable directory
+        # and still prints every size it could take.
+        out = subprocess.run(cmd, capture_output=True, timeout=_REPORT_TIMEOUT_S).stdout
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # OSError: du (or nice) could not be started at all.
+        timed_out = isinstance(exc, subprocess.TimeoutExpired)
+        emit(disk)
+        emit(f"REPORT: size listing {'timed out' if timed_out else 'unavailable'}")
+        emit("UVCACHE: unknown")
+        return 0
+    # Sizes by path relative to HOME ("" is HOME itself).
+    sizes: dict[str, int] = {}
+    for record in out.split(b"\0"):
+        kb, sep, path = record.partition(b"\t")
+        if sep and kb.isdigit():
+            sizes[os.fsdecode(path)[len(home):].strip("/")] = int(kb) * 1024
+
+    if "" in sizes and os.stat(home).st_dev == os.stat(MOUNT).st_dev:
+        st = os.statvfs(MOUNT)
+        used = (st.f_blocks - st.f_bavail) * st.f_frsize
+        disk += (f"; {_fmt_bytes(sizes[''])} of {_fmt_bytes(used)} used is under"
+                 " the home directory")
+    elif "" in sizes:
+        disk += f"; the home directory ({_fmt_bytes(sizes[''])}) is on another filesystem"
+    emit(disk)
+    if "" in sizes:
+        depth_two = [(size, rel) for rel, size in sizes.items() if rel.count("/") == 1]
+        for size, rel in sorted(depth_two, reverse=True)[:_REPORT_TOP]:
+            emit(f"REPORT: {_fmt_bytes(size)} {rel}")
+    else:
+        emit("REPORT: size listing unavailable")
+    if not os.path.lexists(uv):
+        emit("UVCACHE: absent")
+    elif ".cache/uv" in sizes:
+        emit(f"UVCACHE: {_fmt_bytes(sizes['.cache/uv'])} .cache/uv")
+    else:
+        emit("UVCACHE: unknown")
+    return 0
+
+
 # ─── Main ────────────────────────────────────────────────────────────────
 
 
@@ -413,7 +493,13 @@ def main() -> int:
                              "the remediation registry so it escalates)")
     parser.add_argument("--system", action="store_true",
                         help="Also attempt best-effort /var clean via sudo")
+    parser.add_argument("--report-largest", action="store_true",
+                        help="Only print what holds the disk (the largest "
+                             "directories two levels under HOME, and uv's "
+                             "cache); delete nothing, whatever else is passed")
     args = parser.parse_args()
+    if args.report_largest:
+        return _report_largest()
 
     apply = args.apply and not args.dry_run
     pct = _disk_pct()

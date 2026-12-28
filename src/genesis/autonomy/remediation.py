@@ -24,12 +24,29 @@ from datetime import UTC, datetime
 from typing import Any
 
 from genesis.observability.types import ProbeStatus
+from genesis.util import tz
 from genesis.util.systemd import systemctl_env
+from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
 
 # Outreach callback: async (severity: str, title: str, body: str) -> None
 OutreachCallback = Callable[[str, str, str], Coroutine[Any, Any, None]]
+
+# Severities of the one-per-episode owner notice, as the outreach callback
+# receives them. NOTICE_AFTER_START marks an episode first seen at server start.
+NOTICE = "notice"
+NOTICE_AFTER_START = "notice-after-start"
+
+# A back-off never waits longer than a day between runs.
+_MAX_BACKOFF_S = 86_400
+# The listing bounds its own `du` at 7,200 s (scripts/disk_reclaim.py); this
+# adds process start-up and only stops a report script that hangs outside it.
+_REPORT_TIMEOUT_S = 7260
+# The listing names directories relative to the home directory: an absolute
+# home path in the notice is quarantined by the outbound content scan on the
+# email and discord channels, so the notice would never arrive there.
+_REPORT_HEADING = "Largest directories under the home directory (paths are relative to it):"
 
 
 @dataclass(frozen=True)
@@ -45,6 +62,12 @@ class RemediationAction:
     cooldown_s: int = 300    # Min seconds between runs
     max_attempts: int = 3    # Max consecutive attempts before giving up
     timeout_s: int = 30      # Max seconds for the command (see _run_command)
+    # When a run succeeds and the probe is still DEGRADED past the cooldown,
+    # double the cooldown (up to a day) instead of re-running at the same rate.
+    backoff_when_ineffective: bool = False
+    # Run once per episode for the owner's notice; its REPORT:/UVCACHE: lines
+    # go into the notice body.
+    report_command: list[str] | None = None
 
 
 @dataclass
@@ -70,6 +93,15 @@ class RemediationRegistry:
         self._actions: list[RemediationAction] = []
         self._last_run: dict[str, float] = {}  # name -> monotonic timestamp
         self._consecutive_failures: dict[str, int] = {}  # name -> count
+        # Per action with backoff_when_ineffective, in memory only. An episode
+        # runs from the first non-HEALTHY evaluation to the next HEALTHY one
+        # (or from server start), and a restart begins a new one.
+        self._backoff: dict[str, int] = {}  # name -> current cooldown (s)
+        self._ran_ok: set[str] = set()  # ran successfully this episode
+        self._episode_start: dict[str, datetime] = {}
+        self._notified: set[str] = set()  # this episode's notice is queued
+        self._seen_healthy: set[str] = set()  # a HEALTHY evaluation since start
+        self._notice_tasks: dict[str, asyncio.Task] = {}  # listing in flight
         self._lock = asyncio.Lock()
         self._outreach_fn = outreach_fn
         self._escalation_callback = None
@@ -136,6 +168,15 @@ class RemediationRegistry:
         if status == ProbeStatus.HEALTHY:
             # Probe healthy -- reset failure counter
             self._consecutive_failures.pop(action.name, None)
+            if action.backoff_when_ineffective:
+                # The episode is over: the next one starts at the base cooldown
+                # and may notify. _last_run stays, so a probe that hovers at
+                # its threshold cannot run the action more often than that.
+                self._backoff.pop(action.name, None)
+                self._ran_ok.discard(action.name)
+                self._notified.discard(action.name)
+                self._episode_start.pop(action.name, None)
+                self._seen_healthy.add(action.name)
             return RemediationOutcome(
                 action=action,
                 triggered=False,
@@ -186,18 +227,47 @@ class RemediationRegistry:
                 message=msg,
             )
 
-        # Check cooldown
+        # Check cooldown. A grown back-off applies only while the probe is short
+        # of DOWN and the last run succeeded; DOWN and a failed run keep the
+        # base cooldown, so the failure count and the exhausted branch above
+        # keep their timing.
+        backing_off = (
+            action.backoff_when_ineffective
+            and status != ProbeStatus.DOWN
+            and failures == 0
+        )
+        cooldown_s = (
+            self._backoff.get(action.name, action.cooldown_s)
+            if backing_off else action.cooldown_s
+        )
+        if action.backoff_when_ineffective:
+            episode_start = self._episode_start.setdefault(action.name, datetime.now(UTC))
         last_run_at = self._last_run.get(action.name)
         if last_run_at is not None:
             elapsed = time.monotonic() - last_run_at
-            if elapsed < action.cooldown_s:
+            if elapsed < cooldown_s:
                 return RemediationOutcome(
                     action=action,
                     triggered=True,
                     executed=False,
                     success=None,
-                    message=f"In cooldown -- {action.cooldown_s - elapsed:.0f}s remaining",
+                    message=f"In cooldown -- {cooldown_s - elapsed:.0f}s remaining",
                 )
+
+        # Past the cooldown, a run that succeeded earlier in this episode has
+        # not relieved the probe: wait twice as long before the run after this
+        # one. The first evaluation of an episode never gets here.
+        ineffective = (
+            backing_off
+            and status == ProbeStatus.DEGRADED
+            and action.name in self._ran_ok
+        )
+        if ineffective:
+            self._backoff[action.name] = min(cooldown_s * 2, _MAX_BACKOFF_S)
+            logger.info(
+                "Remediation %s ran and %s is still %s; cooldown is now %ds",
+                action.name, action.probe_name, status, self._backoff[action.name],
+            )
 
         # Governance routing
         if action.governance_level >= 4:
@@ -254,8 +324,12 @@ class RemediationRegistry:
         )
         success = await self._run_command(action)
         self._last_run[action.name] = time.monotonic()
+        if ineffective:
+            self._start_notice(action, probe, episode_start)
         if success:
             self._consecutive_failures.pop(action.name, None)
+            if action.backoff_when_ineffective:
+                self._ran_ok.add(action.name)
             return RemediationOutcome(
                 action=action,
                 triggered=True,
@@ -276,32 +350,94 @@ class RemediationRegistry:
                 ),
             )
 
+    def _start_notice(
+        self, action: RemediationAction, probe: Any, episode_start: datetime,
+    ) -> None:
+        """Start this episode's one owner notice, unless it is sent or under way."""
+        if action.name in self._notified or action.name in self._notice_tasks:
+            return
+        if self._outreach_fn is None:
+            logger.warning(
+                "Remediation %s is not relieving %s and no notice can be sent: "
+                "no outreach route is configured",
+                action.name, action.probe_name,
+            )
+            self._notified.add(action.name)
+            return
+        # Off the awareness tick: the listing walks HOME and can take minutes.
+        self._notice_tasks[action.name] = tracked_task(
+            self._send_notice(action, _pct_used(probe), episode_start),
+            name=f"remediation-notice-{action.name}",
+            logger=logger,
+        )
+
+    async def _send_notice(
+        self, action: RemediationAction, pct_used: Any, episode_start: datetime,
+    ) -> None:
+        try:
+            lines: list[str] = []
+            if action.report_command:
+                ok, out = await self._exec(
+                    f"{action.name} report", action.report_command, _REPORT_TIMEOUT_S,
+                )
+                lines = [
+                    ln for ln in out.decode(errors="replace").splitlines()
+                    if ln.startswith(("REPORT:", "UVCACHE:"))
+                ] if ok else []
+                lines = [_REPORT_HEADING, *(lines or ["size listing unavailable", "UVCACHE: unknown"])]
+            if self._episode_start.get(action.name) is not episode_start:
+                # The probe went HEALTHY while the listing ran; "still above"
+                # would no longer be true.
+                logger.info(
+                    "Remediation %s notice dropped: its episode ended during the listing",
+                    action.name,
+                )
+                return
+            since = tz.fmt_short(episode_start.isoformat())
+            body = "\n".join([
+                f"Since {since}, disk is at {pct_used}%. "
+                "Automatic cleanup ran and it is still above 85%.",
+                *lines,
+            ])
+            # A restart forgets the episode, so one that began at server start
+            # may repeat a notice already sent; the route decides (it can see
+            # the queue). The title is the notice's key: one per episode.
+            severity = NOTICE if action.name in self._seen_healthy else NOTICE_AFTER_START
+            await self._outreach_fn(severity, f"{action.name}:{episode_start.isoformat()}", body)
+            if self._episode_start.get(action.name) is episode_start:
+                self._notified.add(action.name)
+        finally:
+            self._notice_tasks.pop(action.name, None)
+
     async def _run_command(self, action: RemediationAction) -> bool:
         """Run a remediation command. Returns True on success."""
         if not action.command:
             logger.error("Remediation %s has empty command -- skipping", action.name)
             return False
+        return (await self._exec(action.name, action.command, action.timeout_s))[0]
 
+    async def _exec(self, name: str, command: list[str], timeout_s: int) -> tuple[bool, bytes]:
+        """Run one command. Returns (succeeded, its stdout)."""
         try:
             proc = await asyncio.create_subprocess_exec(
-                *action.command,
+                *command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=systemctl_env(),
             )
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=action.timeout_s,
+                proc.communicate(), timeout=timeout_s,
             )
             if proc.returncode == 0:
-                logger.info("Remediation %s completed (rc=0)", action.name)
-                return True
+                logger.info("Remediation %s completed (rc=0)", name)
+                return True, stdout
             logger.error(
                 "Remediation %s failed (rc=%d): %s",
-                action.name,
+                name,
                 proc.returncode,
                 stderr.decode(errors="replace").strip()[:500],
             )
-            return False
+            return False, stdout
         except TimeoutError:
             # Kill the hung child AND reap it so it can't leak a zombie / an
             # unclosed subprocess transport after we give up.
@@ -311,22 +447,28 @@ class RemediationRegistry:
                 await proc.wait()
             logger.error(
                 "Remediation %s timed out after %ds",
-                action.name, action.timeout_s, exc_info=True,
+                name, timeout_s, exc_info=True,
             )
-            return False
+            return False, b""
         except FileNotFoundError:
             logger.error(
                 "Remediation %s command not found: %s",
-                action.name,
-                action.command[0],
+                name,
+                command[0],
                 exc_info=True,
             )
-            return False
+            return False, b""
         except Exception:
             logger.error(
-                "Remediation %s failed unexpectedly", action.name, exc_info=True,
+                "Remediation %s failed unexpectedly", name, exc_info=True,
             )
-            return False
+            return False, b""
+
+
+def _pct_used(probe: Any) -> Any:
+    """The disk probe's percent used, or "?" for a probe that carries none."""
+    details = probe.get("details") if isinstance(probe, dict) else getattr(probe, "details", None)
+    return (details or {}).get("pct_used", "?")
 
 
 def _extract_status(probe: Any) -> ProbeStatus:
@@ -377,6 +519,13 @@ def _disk_reclaim_command() -> list[str]:
         "--apply", "--if-above", "90", "--fail-above", "90",
         "--last-resort-above", "101", "--system",
     ]
+
+
+def _disk_report_command() -> list[str]:
+    """The same script's read-only listing of what holds the disk."""
+    from genesis.env import repo_root
+
+    return [sys.executable, str(repo_root() / "scripts" / "disk_reclaim.py"), "--report-largest"]
 
 
 DEFAULT_REMEDIATIONS: list[RemediationAction] = [
@@ -443,6 +592,12 @@ DEFAULT_REMEDIATIONS: list[RemediationAction] = [
         cooldown_s=1800,    # 30min
         max_attempts=2,
         timeout_s=300,      # multi-GB rmtree legitimately exceeds the 30s default
+        # At 85-90% a run that succeeds frees nothing more, and nothing above
+        # escalates (that needs >=90%), so it used to re-run every 30 minutes
+        # for nothing (#6030). The cooldown now doubles per such run and the
+        # owner gets one alert per episode listing what holds the space.
+        backoff_when_ineffective=True,
+        report_command=_disk_report_command(),
     ),
     RemediationAction(
         name="stale_browser_alert",
