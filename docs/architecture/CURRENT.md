@@ -404,10 +404,14 @@ Easy-to-forget mechanisms:
   Each note carries an `outcome:` tag (`completed`, `attempted` or `observed`;
   missing means `observed`) under an evidence rule in the prompt. The model also
   lists each pull request the note says was merged or closed as a claim
-  `{pr, repo or null, action: merged|closed}`. A claim holds when `gh pr view` in
-  the claim's repo (null: the configured one) shows the pull request MERGED with
-  `mergedAt` (a close: CLOSED with `closedAt` and no `mergedAt`) at a time inside
-  the batch's window, asked within the run's time budget. The window runs from
+  `{pr, repo or null, action: merged|closed}`. A claim holds when its repo is the
+  configured one (null means that; a claim on any other repository never holds
+  and is not asked about) and `gh pr view` shows the pull request MERGED with
+  `mergedAt` (a close: CLOSED with `closedAt` and no `mergedAt`), asked within the
+  run's time budget, at a time inside the batch's window. A time before the
+  window means the statement is true but predates this activity: the note is
+  not marked, and a `completed` one is stored as `observed`. A time after it,
+  or no such state, means the claim does not hold. The window runs from
   720 s before the batch's first recorded observation (a Bash call runs at most
   600 s, plus 120 s clock slack) to 120 s after its last, the last capped at now.
   No shell text is read, so a transition someone else made inside the window is
@@ -425,20 +429,27 @@ Easy-to-forget mechanisms:
   `github.com/owner/name/pull/N` URL), else one the words around it name ("PR #N
   in owner/name", "owner/name PR #N"; a longer file path is not a repository),
   else the configured one; the covering claim must be on that repository (a null
-  claim means the configured one). Negated or future wording ("not
-  merged", "never merged", "to be merged", "will be merged", "once merged",
-  "until merged", for example) and a base branch merged into a PR branch
-  ("merged main into", "merged upstream into") are not claims.
-  A note whose statements do not hold (an uncovered sentence, a claim GitHub
-  does not show reached inside the window, a malformed claim list on a
-  `completed` note, a batch with no usable timestamp, an unreachable forge, no
-  budget left) has its text marked `[unconfirmed]` after its type (in place of
-  `[attempted]`), and a `completed` one is stored as `observed`. Known limits:
-  attribution is not checked; the hook records no checkout, so a null-repo
-  claim made while working in another repository is checked against the
-  configured repo's same number, and is confirmed if that PR happened to merge
-  or close inside the batch's window; wording
-  outside these patterns ("went through", "is in main") is not read as a claim.
+  claim means the configured one). So a note whose claim or readable wording
+  places a pull request in another repository is marked `[unconfirmed]`. Negated
+  or future wording ("not merged", "never merged", "to be merged", "will be
+  merged", "once merged", "until merged", for example) and a base branch merged
+  into a PR branch ("merged main into", "merged upstream into") are not claims.
+  A note whose statements do not hold (an uncovered sentence, a claim on another
+  repository, a claim GitHub shows reached after the window or not at all, a
+  malformed claim list on a `completed` note, a batch with no usable timestamp,
+  an unreachable forge, no budget left) has its text marked `[unconfirmed]`
+  after its type (in place of `[attempted]`), and a `completed` one is stored as
+  `observed`. Known limits: attribution is not checked. The hook records no
+  checkout, so a session working in another repository whose note gives no
+  repository ("Merged PR #45", claim repo null), or names it in wording these
+  patterns do not read ("In owner/name, merged PR #45"), is checked against the
+  configured repo's #45: confirmed if that pull request happened to merge or
+  close inside the batch's window, and left unmarked if it did so earlier,
+  which for a low number is the usual case; this is the one known way a false
+  statement ends unmarked (tracked with the hook-side fix). A branch name after
+  a pull request ("merged PR #N to origin/main") is read as its repository, so
+  that true note is marked. Wording outside these patterns ("went through", "is
+  in main") is not read as a claim.
   Server-path recall labels these notes `Memory·observed` (from the
   `session_note` tag, which `RetrievalResult.tags` now carries for keyword-only
   hits too).

@@ -731,7 +731,7 @@ _PR_LIST_RE = re.compile(
     rf"(?:\bPRs?|\bpull[ -]requests?)\s*\(?\s*(?P<words>{_NUM_LIST})\b"
     rf"|github\.com/(?P<urlrepo>{_REPO})/pull/(?P<url>\d{{1,7}})\b"
     rf"|/pull/(?P<pull>\d{{1,7}})\b"
-    rf"|(?<![\w./-])(?P<hashrepo>{_REPO})#(?P<repohash>\d{{1,7}})\b"
+    rf"|(?<![\w./-])(?P<hashrepo>{_REPO})#(?P<repohash>{_NUM_LIST})\b"
     rf"|{_HASH_REF}(?P<hash>{_NUM_LIST})\b",
     re.IGNORECASE,
 )
@@ -858,62 +858,72 @@ def _batch_window(observations: list[dict]) -> tuple[float, float] | None:
     return start, end
 
 
-async def _claims_confirmed(
+async def _claims_verdict(
     note: SessionNote,
     window: tuple[float, float] | None,
     deadline: float | None = None,
-) -> bool | None:
-    """Whether the note's merge/close statements hold: False when they do not,
-    None when the note makes none.
+) -> str | None:
+    """What the note's merge/close statements amount to: ``confirmed``,
+    ``earlier``, ``unconfirmed``, or None when the note makes none.
 
-    A claim (pr, repo, action) holds when GitHub (``gh pr view``, in the claim's
-    repository, null meaning the configured one) shows the pull request MERGED
-    with ``mergedAt`` (for ``merged``) or CLOSED with ``closedAt`` and no
-    ``mergedAt`` (for ``closed``), at a time inside the batch's window
-    (``_batch_window``): the transition happened while the session's recorded
-    activity ran, not before it or after it. No shell text is read: whoever made
-    the transition, the note's statement about the pull request is then true.
+    A claim (pr, repo, action) is on the configured repository (null means that)
+    and GitHub (``gh pr view``) shows the pull request MERGED with ``mergedAt``
+    (for ``merged``) or CLOSED with ``closedAt`` and no ``mergedAt`` (for
+    ``closed``). Where that time falls against the batch's window
+    (``_batch_window``) decides it: inside, the transition happened while the
+    session's recorded activity ran (``confirmed``); before it, the statement is
+    true but the transition predates this activity (``earlier``: the note is not
+    kept ``completed``, and is not marked either); after it, the note said so
+    before it was so (``unconfirmed``). No shell text is read: whoever made the
+    transition, the statement about the pull request is then true.
 
-    False also for: a malformed claim list on a ``completed`` note; a sentence
-    saying a pull request was merged or closed that the claims do not cover; a
-    batch with no usable timestamp; the forge unreachable or its answer
-    unreadable; no run budget left to ask (``deadline``, a ``time.monotonic()``
-    value).
+    ``unconfirmed`` also for: a claim on another repository; a malformed claim
+    list on a ``completed`` note; a sentence saying a pull request was merged or
+    closed that the claims do not cover; a batch with no usable timestamp; a
+    pull request GitHub does not show in the claimed state; the forge
+    unreachable or its answer unreadable; no run budget left to ask
+    (``deadline``, a ``time.monotonic()`` value).
     """
     from genesis.env import github_public_repo, github_user
 
     default_repo = f"{github_user()}/{github_public_repo()}"
     if note.claims is None:
-        if note.outcome == "completed":
-            return False
-        return False if _unclaimed_in_prose(note, default_repo) else None
+        if note.outcome == "completed" or _unclaimed_in_prose(note, default_repo):
+            return "unconfirmed"
+        return None
     if _unclaimed_in_prose(note, default_repo):
-        return False
+        return "unconfirmed"
     if not note.claims:
         return None
+    # Only the configured repository is confirmed. Which repository a note means
+    # is read from its prose, and prose has no end of phrasings, so a claim on
+    # any other repository fails closed rather than being asked about.
+    if any(repo and repo.lower() != default_repo.lower() for _pr, repo, _a in note.claims):
+        return "unconfirmed"
     if window is None:
-        return False
+        return "unconfirmed"
     from genesis.recon.gh_cli import run_gh_checked
 
     start, end = window
-    for number, claim_repo, action in note.claims:
+    earlier = False
+    for number, _claim_repo, action in note.claims:
         timeout = 15.0
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
             if timeout <= 0:
-                return False
+                return "unconfirmed"
         ok, out = await run_gh_checked(
             "gh",
             "pr",
             "view",
             str(number),
-            f"--repo={claim_repo or default_repo}",
+            f"--repo={default_repo}",
             "--json",
             "state,mergedAt,closedAt",
             timeout=timeout,
         )
         if not ok:
-            return False
+            return "unconfirmed"
         try:
             pr = json.loads(out or "{}")
             state = str(pr.get("state") or "").upper()
@@ -923,10 +933,12 @@ async def _claims_confirmed(
                 when = pr.get("closedAt") if state == "CLOSED" and not pr.get("mergedAt") else None
             at = _epoch(when) if when else None
         except (ValueError, TypeError, AttributeError):
-            return False
-        if at is None or not start <= at <= end:
-            return False
-    return True
+            return "unconfirmed"
+        if at is None or at > end:
+            return "unconfirmed"
+        if at < start:
+            earlier = True
+    return "earlier" if earlier else "confirmed"
 
 
 def _epoch(iso: str) -> float:
@@ -1017,11 +1029,14 @@ async def _send_batch(
     window = _batch_window(observations)
     for note in notes:
         # Every note is checked: one tagged observed or attempted whose text
-        # still says a pull request merged or closed gets the marker too.
-        if await _claims_confirmed(note, window, deadline) is False:
+        # still says a pull request merged or closed gets the marker too. A
+        # transition that predates the batch is true, so it is not marked, but
+        # it is not this batch's doing either, so the note is not kept completed.
+        verdict = await _claims_verdict(note, window, deadline)
+        if verdict == "unconfirmed":
             unconfirmed.add(id(note))
-            if note.outcome == "completed":
-                note.outcome = "observed"
+        if verdict in ("unconfirmed", "earlier") and note.outcome == "completed":
+            note.outcome = "observed"
     for note in notes:
         try:
             if id(note) in unconfirmed:
