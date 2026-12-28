@@ -113,7 +113,8 @@ class PeerSegment:
             inv.skip_permissions or inv.resume_session_id or not inv.strict_mcp_config
             or inv.bare or inv.safe_mode or inv.supervised or inv.append_system_prompt
             or inv.allowed_tools or inv.disallowed_tools or inv.skill_tags
-            or inv.bash_allowlist or inv.env_overrides or inv.output_format != "json"
+            or inv.bash_allowlist or inv.env_overrides or inv.managed_turn
+            or inv.output_format != "json"
             or inv.origin != "external_untrusted"
             or not isinstance(inv.system_prompt, str) or not inv.system_prompt.strip()
             or not isinstance(inv.working_dir, str) or not Path(inv.working_dir).is_absolute()

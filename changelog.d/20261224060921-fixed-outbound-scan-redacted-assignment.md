@@ -1,0 +1,1 @@
+- Text sent to a model provider is no longer withheld whole for a setup line such as `export OPENAI_API_KEY="your-key"` once its value has already been redacted. The outbound scanner now treats an assignment whose value is exactly a redaction placeholder as harmless; a real value, or anything beside the placeholder, is still caught.

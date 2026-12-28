@@ -456,6 +456,21 @@ def test_extra_archive_left_from_an_earlier_run_is_not_restored(sandbox):
     assert not (sandbox["backup"] / "extra" / "fresh-11111111.tar.gpg").exists(), "managed restore polluted the ambient cache"
 
 
+def test_guarded_verified_writer_restores_dash_prefixed_names(sandbox):
+    """Names in both a listed component and a receipt are positional data."""
+    _snapshot(sandbox, "sourcebox", _NEW, with_extras=True)
+    snap = sandbox["offsite"] / "Genesis" / "sourcebox" / _NEW
+    (snap / "memory/note.md.gpg").rename(snap / "memory/-note.md.gpg")
+    archive = "-cfg-real-11111111.tar.gpg"
+    _extra_archive(sandbox, snap / "extra" / archive, "-cfg-real/preferences.yaml", b"current")
+    (snap / "COMPLETE").write_text(f"genesis-snapshot 1\nextra {archive}\n")
+    proc = _run(sandbox, host_override="sourcebox")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    project = str(sandbox["gd"]).replace("/", "-")
+    assert (sandbox["home"] / ".claude/projects" / project / "memory/-note.md").read_text() == "remembered\n"
+    assert (sandbox["home"] / "-cfg-real/preferences.yaml").read_bytes() == b"current"
+
+
 def test_extra_restore_follows_the_complete_marker(sandbox):
     """New snapshots list their extra archives in COMPLETE. Restore pulls exactly
     those: an archive in extra/ the marker does not list is ignored, and one the

@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from genesis.cc.child_env import FORK_DENY_ENTRY, NO_FUTURE_TURNS, SINGLE_TURN_ENV
 from genesis.cc.exceptions import CCProcessError, CCStreamTruncatedError, CCTimeoutError
+from genesis.cc.headless_background_config import ENV_VAR as _LEVER_ENV
 from genesis.cc.invoker import CCInvoker
 from genesis.cc.types import (
     CCInvocation,
@@ -177,7 +179,12 @@ def test_session_persistence_can_be_disabled_without_changing_the_default(invoke
     assert "--no-session-persistence" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
 
-def test_disable_tools_is_explicit_and_probe_settings_keep_env_and_fork_deny(invoker, monkeypatch):
+_ONE_TURN_DENY = {"deny": [FORK_DENY_ENTRY, *NO_FUTURE_TURNS]}
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_disable_tools_is_explicit_and_probe_settings_keep_env_and_fork_deny(invoker, monkeypatch, mode):
+    monkeypatch.setenv(_LEVER_ENV, mode)
     from genesis.cc.provider_readiness import isolated_provider
 
     hooks = MagicMock(return_value="/unused-hooks.json")
@@ -187,7 +194,12 @@ def test_disable_tools_is_explicit_and_probe_settings_keep_env_and_fork_deny(inv
     assert args[args.index("--tools") + 1] == ""
     probe_settings = json.loads(args[args.index("--settings") + 1])
     assert set(probe_settings) == {"env", "permissions"}
-    assert probe_settings["permissions"] == {"deny": ["Agent(fork)"]}
+    if mode == "prevent":
+        assert probe_settings["permissions"] == _ONE_TURN_DENY
+        assert SINGLE_TURN_ENV.items() <= probe_settings["env"].items()
+    else:
+        assert probe_settings["permissions"] == {"deny": ["Agent(fork)"]}
+        assert not set(SINGLE_TURN_ENV) & set(probe_settings["env"])
     hooks.assert_not_called()
     assert "--tools" not in invoker._build_args(CCInvocation(prompt="ordinary"))
 
@@ -206,18 +218,21 @@ def test_build_args_includes_span_settings(invoker, monkeypatch):
     assert args[args.index("--settings") + 1] == "/tmp/cc-span-settings.json"
 
 
-def test_build_args_pins_inline_when_the_settings_file_is_unavailable(invoker, monkeypatch):
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_build_args_pins_inline_when_the_settings_file_is_unavailable(invoker, monkeypatch, mode):
     """No settings FILE (launcher absent, unwritable ~/.genesis): the env pins
     and the fork deny still reach the session, inline, so no dispatch launches
     unpinned or able to fork."""
     import genesis.cc.invoker as inv_mod
 
+    monkeypatch.setenv(_LEVER_ENV, mode)
     monkeypatch.setattr(inv_mod, "cc_span_settings_path", lambda *_a, **_k: None)
     args = invoker._build_args(CCInvocation(prompt="hi"))
     inline = json.loads(args[args.index("--settings") + 1])
+    one_turn = SINGLE_TURN_ENV if mode == "prevent" else {}
     assert inline == {
-        "env": {var: "" for var in sorted(inv_mod._GH_CREDENTIAL_ENV)},
-        "permissions": {"deny": ["Agent(fork)"]},
+        "env": dict(sorted({**{var: "" for var in inv_mod._GH_CREDENTIAL_ENV}, **one_turn}.items())),
+        "permissions": _ONE_TURN_DENY if mode == "prevent" else {"deny": ["Agent(fork)"]},
     }
 
 
@@ -840,6 +855,8 @@ def test_scope_argv_carries_a_fixed_description():
         "MemoryHigh=62%",
         "-p",
         "MemoryMax=75%",
+        "-p",
+        "TasksMax=15%",
         "--",
     ]
 
@@ -3436,6 +3453,95 @@ def _no_host_syscalls(monkeypatch):
 
     monkeypatch.setattr("genesis.util.proc_kill.os.killpg", _gone)
     monkeypatch.setattr("genesis.cc.invoker.set_oom_score_adj", lambda *a, **k: None)
+
+
+@pytest.mark.asyncio
+async def test_run_streaming_skips_deeply_nested_json_line(invoker, monkeypatch, caplog):
+    """A line beyond the decoder recursion limit is a dropped stream event.
+
+    The loss must be counted (incomplete stream), must never log the raw bytes,
+    and must survive to a successful result. The decoder failure is injected by
+    line marker because CPython 3.14 decodes 20,000 levels without raising.
+    """
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+    canary = "tok-depth-canary-value"
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    deep = (
+        f'{{"type":"assistant","payload":"{canary}","note":"__decoder_depth_failure__"}}\n'
+    ).encode()
+    proc = _streaming_proc(deep + _make_stream_lines(_result_event("survived")))
+    proc.pid = 424401
+
+    with (
+        caplog.at_level("WARNING", logger="genesis.cc.invoker"),
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+    ):
+        output = await invoker.run_streaming(CCInvocation(prompt="x"))
+
+    assert output.text == "survived"
+    assert not output.is_error
+    assert output.stream_lines_dropped == 1, "a decoder-depth drop left the stream marked complete"
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any(canary in m for m in messages), (
+        f"raw nested-line content reached the log: {[m for m in messages if canary in m]}"
+    )
+    assert any("recursion limit" in m and "content withheld" in m for m in messages), (
+        "the decoder-depth drop was not logged as a content-free diagnostic"
+    )
+
+
+@pytest.mark.asyncio
+async def test_depth_drop_before_generic_error_result_is_not_retryable(invoker, monkeypatch):
+    """A decoder-depth drop must withhold replay before a classified error too."""
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    deep = b'{"type":"assistant","note":"__decoder_depth_failure__"}\n'
+    data = deep + _make_stream_lines(_error_result_event("an ordinary execution error"))
+    proc = _streaming_proc(data)
+    proc.pid = 424402
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+        pytest.raises(CCStreamTruncatedError, match="decoder recursion limit"),
+    ):
+        await invoker.run_streaming(CCInvocation(prompt="x"))
+
+
+@pytest.mark.asyncio
+async def test_depth_drop_with_no_result_event_is_not_retryable(invoker, monkeypatch):
+    """A decoder-depth drop with no result event must not look like empty output."""
+    _no_host_syscalls(monkeypatch)
+    real_loads = json.loads
+
+    def _loads(line):
+        if "__decoder_depth_failure__" in line:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(line)
+
+    monkeypatch.setattr("genesis.cc.invoker.json.loads", _loads)
+    deep = b'{"type":"assistant","note":"__decoder_depth_failure__"}\n'
+    proc = _streaming_proc(deep)
+    proc.pid = 424403
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+        pytest.raises(CCStreamTruncatedError, match="decoder recursion limit"),
+    ):
+        await invoker.run_streaming(CCInvocation(prompt="x"))
 
 
 @pytest.mark.asyncio
@@ -6840,14 +6946,18 @@ def test_seal_rewrites_are_serialised_against_a_concurrent_writer(monkeypatch, t
 # ── Settings-level env pins (#2385 round 4) ──────────────────────────
 
 
-def test_settings_env_pins_empty_every_credential_for_every_session():
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_settings_env_pins_empty_every_credential_for_every_session(monkeypatch, mode):
     """Every session pins all four gh credential variables to "" — the same
-    values the launch env carries — with no allowlist required."""
+    values the launch env carries — with no allowlist required; and the
+    one-turn assignments in the lever prevent mode (#5948, D3)."""
     import genesis.cc.invoker as inv_mod
 
+    monkeypatch.setenv(_LEVER_ENV, mode)
     pins = inv_mod._settings_env_pins(())
-    assert pins == {var: "" for var in inv_mod._GH_CREDENTIAL_ENV}
-    assert len(pins) == 4
+    one_turn = SINGLE_TURN_ENV if mode == "prevent" else {}
+    assert pins == {**{var: "" for var in inv_mod._GH_CREDENTIAL_ENV}, **one_turn}
+    assert len(inv_mod._GH_CREDENTIAL_ENV) == 4
 
 
 def test_settings_env_pins_add_the_confinement_of_an_allowlisted_binary(monkeypatch):
@@ -6919,9 +7029,9 @@ def test_span_settings_name_hashes_the_whole_payload(monkeypatch, tmp_path):
     fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
     monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
     monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
-    pins = {"GH_TOKEN": ""}
+    pins = {"GH_TOKEN": "", **SINGLE_TURN_ENV}
     first = inv_mod.cc_span_settings_path(pins)
-    monkeypatch.setattr(inv_mod, "FORK_DENY", {"deny": []})
+    monkeypatch.setattr("genesis.cc.child_env.NO_FUTURE_TURNS", ())
     assert inv_mod.cc_span_settings_path(pins) != first
 
 
@@ -6935,7 +7045,55 @@ def test_build_args_passes_the_pinned_settings_file(invoker, monkeypatch, tmp_pa
 
     args = invoker._build_args(CCInvocation(prompt="hi"))
     data = json.loads(Path(args[args.index("--settings") + 1]).read_text())
-    assert data["env"] == {var: "" for var in inv_mod._GH_CREDENTIAL_ENV}
+    # No config file under the fake repo root: the default mode, prevent.
+    assert data["env"] == {**{var: "" for var in inv_mod._GH_CREDENTIAL_ENV}, **SINGLE_TURN_ENV}
+    assert data["permissions"] == _ONE_TURN_DENY
+
+
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+@pytest.mark.parametrize("managed", [False, True])
+def test_the_launch_settings_carry_one_turn_in_prevent_only(invoker, monkeypatch, tmp_path, mode, managed):
+    """A3: the settings file of an ordinary and of a managed launch holds the
+    three assignments and the seven deny entries in prevent; in allow none of
+    them and the fork deny alone (a managed turn keeps its own workflow pin)."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setenv(_LEVER_ENV, mode)
+
+    args = invoker._build_args(CCInvocation(prompt="hi", managed_turn=managed))
+    data = json.loads(Path(args[args.index("--settings") + 1]).read_text())
+    if mode == "prevent":
+        assert SINGLE_TURN_ENV.items() <= data["env"].items()
+        assert data["permissions"] == _ONE_TURN_DENY
+    else:
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in data["env"]
+        assert "BASH_MAX_TIMEOUT_MS" not in data["env"]
+        assert ("CLAUDE_CODE_DISABLE_WORKFLOWS" in data["env"]) is managed
+        assert data["permissions"] == {"deny": ["Agent(fork)"]}
+    # The allow-mode deny is the documented FORK_DENY constant.
+    assert inv_mod.FORK_DENY == {"deny": ["Agent(fork)"]}
+
+
+def test_a_lever_change_mid_launch_cannot_split_the_checked_and_launched_file(invoker, monkeypatch, tmp_path):
+    """AM-7: the pins are computed once per launch; the deny is derived from them,
+    so the allowlist check and the launch name one settings file even when the
+    lever changes between the two calls."""
+    import genesis.cc.invoker as inv_mod
+
+    fake_repo, _hook = _fake_genesis_hook_repo(tmp_path)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(fake_repo))
+    monkeypatch.setattr(inv_mod, "_CC_SPAN_SETTINGS_PATH", tmp_path / "settings.json")
+    inv = CCInvocation(prompt="hi")
+    monkeypatch.setenv(_LEVER_ENV, "prevent")
+    pins = inv_mod._settings_env_pins(())
+    checked = inv_mod.cc_span_settings_path(inv_mod._launch_pins(inv, pins))
+    monkeypatch.setenv(_LEVER_ENV, "allow")
+    launched = invoker._invocation_settings(inv, pins)
+    assert launched == checked
+    assert json.loads(Path(launched).read_text())["permissions"] == _ONE_TURN_DENY
 
 
 # ── Restored from main: function-hook env pins (dropped by an earlier merge) ──

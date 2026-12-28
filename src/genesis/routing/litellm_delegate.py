@@ -12,7 +12,7 @@ from contextlib import suppress
 from copy import deepcopy
 from types import ModuleType
 
-from genesis.routing.retry import daily_quota_reset_s
+from genesis.routing.retry import daily_quota_reset_s, rate_limit_hold_s
 from genesis.routing.types import (
     BeforeAttemptAfterRedirect,
     BeforeAttemptTimeout,
@@ -461,12 +461,21 @@ class LiteLLMDelegate:
                 # 429 handled as before, never escape the delegate.
                 logger.warning("daily-quota parse failed for %s", provider, exc_info=True)
                 reset_s = None
+            # The response headers may say how long to stay away (Retry-After)
+            # or that the account's limit is zero. litellm carries them on the
+            # exception; a provider type that sets none reads as no headers.
+            try:
+                hold_s = rate_limit_hold_s(getattr(e, "litellm_response_headers", None))
+            except Exception:
+                logger.warning("rate-limit header read failed for %s", provider, exc_info=True)
+                hold_s = None
             return CallResult(
                 success=False,
                 error=str(e),
                 status_code=429,
                 retry_after_s=reset_s,
                 daily_quota_exhausted=reset_s is not None,
+                rate_limit_hold_s=hold_s,
             )
         except litellm.AuthenticationError as e:
             if _should_log_failure(provider):

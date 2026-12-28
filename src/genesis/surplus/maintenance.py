@@ -7,25 +7,24 @@ the user decides what to act on.
 Task types handled:
 - DISK_CLEANUP: scan allowlisted paths, report reclaimable bytes
 - BACKUP_VERIFICATION: check backup age, alert if stale
-- DEAD_LETTER_REPLAY: retry failed DLQ items via existing redispatch
+- DEAD_LETTER_REPLAY: retired; a task of this type completes as a no-op
 - DB_MAINTENANCE: report DB size, row counts, table stats (advise only)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.db import admission, integrity
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
 if TYPE_CHECKING:
     import aiosqlite
-
-    from genesis.routing.dead_letter import DeadLetterQueue
-    from genesis.routing.router import Router
 
 logger = logging.getLogger(__name__)
 
@@ -190,63 +189,25 @@ class BackupVerificationExecutor:
         )
 
 
-# ─── Dead Letter Replay ─────────────────────────────────────────────────
+# ─── Dead Letter Replay (retired) ───────────────────────────────────────
 
 class DeadLetterReplayExecutor:
-    """Replay pending dead-letter items via the existing router.
+    """Completes a ``dead_letter_replay`` task without doing anything.
 
-    Uses DeadLetterQueue.redispatch() which handles all the parsing,
-    message recovery, and status tracking.
+    Replay is retired: a replayed call's answer reached nobody, so it spent
+    provider allowance for no result. Nothing schedules this task type any more,
+    but one queued before the upgrade must still be completed by an executor
+    registered for it; with none, dispatch falls back to the default executor,
+    which makes a model call. It holds no queue and no router on purpose.
     """
 
-    def __init__(
-        self, *, dead_letter: DeadLetterQueue, router: Router,
-    ) -> None:
-        self._dlq = dead_letter
-        self._router = router
-
     async def execute(self, task: SurplusTask) -> ExecutorResult:
-        pending = await self._dlq.get_pending_count()
-        if pending == 0:
-            return ExecutorResult(
-                success=True,
-                content="Dead letter queue empty — nothing to replay.",
-                insights=[{
-                    "content": "DLQ empty, no replay needed.",
-                    "source_task_type": task.task_type,
-                    "generating_model": "maintenance",
-                    "drive_alignment": task.drive_alignment,
-                    "confidence": 1.0,
-                    "dlq_pending": 0,
-                }],
-            )
-
-        # Expire stale items first
-        expired = await self._dlq.expire_old()
-
-        # Redispatch via the router
-        succeeded, failed = await self._dlq.redispatch(self._router.route_call)
-
-        remaining = await self._dlq.get_pending_count()
-        content = (
-            f"Dead letter replay: {succeeded} succeeded, {failed} failed, "
-            f"{expired} expired. {remaining} remaining."
+        logger.info(
+            "Dead-letter replay task %s completed as a no-op: replay is retired", task.id,
         )
-
         return ExecutorResult(
             success=True,
-            content=content,
-            insights=[{
-                "content": content,
-                "source_task_type": task.task_type,
-                "generating_model": "maintenance",
-                "drive_alignment": task.drive_alignment,
-                "confidence": 1.0,
-                "dlq_succeeded": succeeded,
-                "dlq_failed": failed,
-                "dlq_expired": expired,
-                "dlq_remaining": remaining,
-            }],
+            content="Dead-letter replay is retired; nothing done.",
         )
 
 
@@ -262,13 +223,9 @@ class DbMaintenanceExecutor:
     def __init__(self, *, db: aiosqlite.Connection) -> None:
         self._db = db
 
-    async def execute(self, task: SurplusTask) -> ExecutorResult:
-        from genesis.env import genesis_db_path
-
-        lines: list[str] = ["Database maintenance report:"]
-
-        # DB file size
-        db_path = genesis_db_path()
+    @staticmethod
+    def _file_report(db_path: Path) -> list[str]:
+        lines: list[str] = []
         try:
             db_size = db_path.stat().st_size
             lines.append(f"  DB file size: {_fmt_bytes(db_size)}")
@@ -284,6 +241,19 @@ class DbMaintenanceExecutor:
             except OSError:
                 pass
 
+        try:
+            admission.assert_admitted(db_path)
+            result = integrity.quick_check(db_path)
+            # A backup can quarantine the database while the scan is running.
+            admission.assert_admitted(db_path)
+            lines.append(f"  Integrity: {result.detail}")
+        except Exception as e:
+            lines.append(f"  Integrity check failed: {e}")
+        return lines
+
+    async def execute(self, task: SurplusTask) -> ExecutorResult:
+        lines: list[str] = ["Database maintenance report:"]
+
         # Table row counts for key tables
         key_tables = [
             "observations", "memories", "surplus_queue", "surplus_insights",
@@ -294,7 +264,7 @@ class DbMaintenanceExecutor:
         for table in key_tables:
             try:
                 cursor = await self._db.execute(
-                    f"SELECT COUNT(*) FROM {table}"  # noqa: S608 — table names from hardcoded list
+                    f"SELECT COUNT(*) FROM main.{table}"  # noqa: S608 — table names from hardcoded list
                 )
                 row = await cursor.fetchone()
                 count = row[0] if row else 0
@@ -303,12 +273,15 @@ class DbMaintenanceExecutor:
                 # Table may not exist yet
                 pass
 
-        # Integrity check (quick)
+        # Ask the shared connection only for its own filename. Keep the scan
+        # off both the event loop and the connection's worker.
         try:
-            cursor = await self._db.execute("PRAGMA quick_check(1)")
-            result = await cursor.fetchone()
-            status = result[0] if result else "unknown"
-            lines.append(f"  Integrity: {status}")
+            databases = await self._db.execute_fetchall("PRAGMA database_list")
+            filename = next((row[2] for row in databases if row[1] == "main"), "")
+            if filename:
+                lines.extend(await asyncio.to_thread(self._file_report, Path(filename)))
+            else:
+                lines.append("  Integrity check skipped: main database has no backing file")
         except Exception as e:
             lines.append(f"  Integrity check failed: {e}")
 

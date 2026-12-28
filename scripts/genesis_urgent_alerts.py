@@ -8,7 +8,8 @@ maintains session-scoped state files:
 2. Charter drift tag ([Charter: … | open: N]; chartered sessions only)
 3. MCP recorded-revision nudge — when its captured revision differs from the
    configured runtime checkout; loaded bytes remain unverified; throttled
-4. Rolling buffer of the last few user messages (for session bookmarks)
+4. Rolling buffer of the owner's last few prompts (for session bookmarks);
+   task notifications, peer messages and other harness turns are not buffered
 5. /shelve|/unshelve soft hint
 
 This hook does NOT inject Telegram-style OUTREACH alerts into the prompt —
@@ -155,8 +156,38 @@ def _emit_temporal_context(session_id: str, now: datetime) -> None:
     _say(f"[{' | '.join(parts)}]")
 
 
+def _is_owner_prompt(prompt: str) -> bool:
+    """Whether the owner wrote ``prompt``: typed, pasted or sent through a channel.
+
+    Judged on the whole prompt, before it is cut for the buffer (a cut
+    notification has no closing tag and would read as the owner's). A task
+    notification, a peer session's message, a side-agent note, a usage-limit
+    continuation and a harness line are not the owner's. True when the
+    classifier cannot be used, which buffers every prompt as before it existed;
+    stderr says so, so a buffer filling with harness text again is explained.
+    """
+    try:
+        from genesis.memory.turn_kind import classify_turn
+
+        return classify_turn(prompt) == "human"
+    except Exception as exc:  # noqa: BLE001 - any failure falls back to buffering
+        print(
+            f"genesis_urgent_alerts: turn kind unavailable ({type(exc).__name__}); "
+            "buffering every prompt",
+            file=sys.stderr,
+        )
+        return True
+
+
 def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
-    """Append user message to session-scoped rolling buffer."""
+    """Stamp this turn's time, and append the owner's prompt to the
+    session-scoped rolling buffer.
+
+    Only the owner's own prompts are buffered (``_is_owner_prompt``): session
+    end builds its bookmark and topic from this file, and the stop hook reads
+    its last line as this turn's prompt when the line's timestamp equals the
+    stamp written here.
+    """
     session_dir = _session_dir(session_id)
     if session_dir is None:
         return
@@ -168,6 +199,9 @@ def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
     # Write current timestamp for next temporal context
     with contextlib.suppress(OSError):
         last_prompt_file.write_text(now.isoformat())
+
+    if not _is_owner_prompt(prompt):
+        return
 
     # Append truncated message to rolling buffer
     entry = json.dumps({
@@ -590,7 +624,7 @@ def main() -> None:
         # 1b. MCP recorded-revision difference (throttled; read failure is silent).
         _emit_staleness_nudge(session_id, now)
 
-    # 2. Buffer user message for bookmarks
+    # 2. Stamp the turn; buffer the prompt for bookmarks when it is the owner's
     if session_id and prompt:
         _buffer_message(session_id, prompt, now)
 

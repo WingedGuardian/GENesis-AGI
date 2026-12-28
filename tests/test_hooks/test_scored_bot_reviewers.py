@@ -159,8 +159,8 @@ class TestDevinSeverity:
         self, guard, monkeypatch
     ):
         """Fix-audit B-1: an empty scanner set would drop every finding to the
-        unscored channel — under `# stale-review-override`, which waives the
-        freshness block, nothing else would catch it."""
+        unscored channel — under `# stale-review-override` standing on an earlier
+        clean Codex verdict, nothing else would catch it."""
         monkeypatch.setattr(guard, "_REVIEW_FINDINGS_ERROR", "review_findings is broken")
         block, msg = _scan(guard, [_c(1, _devin_body("🔴", "Severe while the tree is broken"))])
         assert block and "the hook tree is broken: review_findings is broken" in msg

@@ -260,11 +260,13 @@ def _scheduled_marker(head=HEAD):
     )
 
 
-def _drive(monkeypatch, command, *, body=BODY, commits=None, inline=None):
+def _drive(monkeypatch, command, *, body=BODY, commits=None, inline=None, reviews=None):
     monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
     monkeypatch.setenv(
         "_TEST_GH_CODEX_REVIEWS",
-        json.dumps({"login": "chatgpt-codex-connector[bot]", "commit_id": HEAD}),
+        json.dumps({"login": "chatgpt-codex-connector[bot]", "commit_id": HEAD})
+        if reviews is None
+        else reviews,
     )
     monkeypatch.setenv("_TEST_GH_CODEX_COMMENTS", "")
     monkeypatch.setenv("_TEST_GH_BASE_REF", "main")
@@ -609,7 +611,7 @@ def test_an_allowed_merge_leaves_its_receipt_in_the_body_file(monkeypatch, capsy
     assert receipt == {
         "Gate-verdict": "PASSED",
         # pin-receipts and rework are out of scope for this PR (n/a), not ok.
-        "Gate-rows": "mergeable=ok ci=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
+        "Gate-rows": "mergeable=ok ci=ok main-settled=ok base-branch=ok pin-receipts=n/a codex-at-head=ok body-file=ok terminal-head=ok review-body=ok inline-findings=ok scheduled-claude=ok rework=n/a delivery=ok",
         "Gate-sigils": "none",
         "Gate-session": "abcdef12",
         "Gate-install": "1234abcd",
@@ -972,7 +974,9 @@ def test_the_arm_writes_the_ci_row_it_decided(
 @pytest.mark.parametrize(
     "sigil,skipped",
     [
-        ("stale-review-override", {"codex-at-head", "base-branch"}),
+        # #5028b-2: the override no longer skips the freshness read. Codex is
+        # current here, so codex-at-head is judged `ok`; the base is still skipped.
+        ("stale-review-override", {"base-branch"}),
         ("review-override", {"review-body"}),
         ("scheduled-review-override", {"scheduled-claude"}),
         ("rework-override", {"rework"}),
@@ -993,6 +997,82 @@ def test_a_sigil_that_skips_a_gate_reads_unverified_and_overridden(
     assert "waived" not in rows.values()
     assert receipt["Gate-verdict"] == "OVERRIDDEN"
     assert receipt["Gate-sigils"].startswith(sigil + "=")
+
+
+def _codex_says(monkeypatch, body: str, at: str = "2026-11-20T10:00:00Z") -> None:
+    """Codex's comment stream: one Codex comment (#5028b-2's narrowing reads it)."""
+    node = {
+        "createdAt": at,
+        "lastEditedAt": at,
+        "body": body,
+        "author": {"login": "chatgpt-codex-connector", "__typename": "Bot"},
+        "editor": None,
+        "userContentEdits": {"totalCount": 0, "nodes": []},
+    }
+    monkeypatch.setenv(
+        "_TEST_GH_CODEX_SIGNAL",
+        json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "comments": {"totalCount": 1, "nodes": [node]},
+                            "timelineItems": {"filteredCount": 0, "nodes": []},
+                            "baseChanges": {"filteredCount": 0, "nodes": []},
+                        }
+                    }
+                }
+            }
+        ),
+    )
+
+
+def test_a_stale_override_on_an_earlier_verdict_reads_waived_and_names_the_commit(
+    monkeypatch, capsys, ids
+):
+    """#5028b-2 (D7): the freshness row was read and judged, so it is `waived`, never
+    `unverified`; only the base is skipped unread. The sigil names the commit."""
+    earlier = "2" * 40
+    state = json.dumps(
+        {"code_review": {"commit_sha": earlier, "status": "completed", "has_any_findings": False}}
+    )
+    _codex_says(monkeypatch, f"<!-- codex-review-state:v1 {state} -->")
+    path = _gate_file()
+    rc = _drive(monkeypatch, _merge("--body-file", path) + "  # stale-review-override", reviews="")
+    assert rc == 0, capsys.readouterr().err
+    rows, receipt = _rows_of(path), _receipt_of(path)
+    assert rows["codex-at-head"] == "waived"
+    assert {r for r, v in rows.items() if v == "unverified"} == {"base-branch"}
+    assert receipt["Gate-verdict"] == "OVERRIDDEN"
+    assert receipt["Gate-sigils"] == (
+        f"stale-review-override=codex-freshness:earlier-{earlier[:12]}+base-invariant"
+    )
+    assert "Gate-stand-in" not in receipt
+
+
+def test_a_substitute_behind_a_refused_stale_override_writes_its_stand_in(
+    monkeypatch, capsys, ids
+):
+    """Q1 (owner, 2026-12-14): the stale override was refused, Devin's review at the
+    head stood in, and the receipt names it."""
+    _codex_says(monkeypatch, "You have reached your Codex usage limits for code reviews.")
+    devin = json.dumps(
+        {"login": "devin-ai-integration[bot]", "commit_id": HEAD, "state": "COMMENTED",
+         "has_body": True}
+    )
+    path = _gate_file()
+    rc = _drive(
+        monkeypatch,
+        _merge("--body-file", path) + "  # stale-review-override substitute-review",
+        reviews=devin,
+    )
+    assert rc == 0, capsys.readouterr().err
+    rows, receipt = _rows_of(path), _receipt_of(path)
+    assert rows["codex-at-head"] == "waived" and rows["base-branch"] == "unverified"
+    assert receipt["Gate-stand-in"] == f"devin-ai-integration[bot]@{HEAD[:12]}"
+    assert receipt["Gate-sigils"] == (
+        "stale-review-override=base-invariant,substitute-review=codex-freshness:used"
+    )
 
 
 @pytest.mark.parametrize("found,row", [([], "ok"), (["score"], "waived"), (["unread"], "waived")])
@@ -1112,7 +1192,11 @@ def test_check_pr_in_ci_says_why_no_body_file_is_written(monkeypatch, capsys):
 # ── override merges carry the receipt where it can be produced (ruling 1101933a)
 
 
-@pytest.mark.parametrize("sigil", ["ci-override", "review-override", "floor-accept=7"])
+@pytest.mark.parametrize(
+    "sigil",
+    # The stale override binds too since #5028b-2, so it is one more case of this.
+    ["ci-override", "review-override", "floor-accept=7", "stale-review-override"],
+)
 def test_an_override_merge_without_a_body_file_is_sent_to_the_body_file_command(
     monkeypatch, capsys, sigil
 ):
@@ -1124,10 +1208,12 @@ def test_an_override_merge_without_a_body_file_is_sent_to_the_body_file_command(
     assert Path(path).read_text() == EXPECTED  # written, ready to use
 
 
-def test_an_unbound_override_merge_is_sent_to_a_bound_body_file_command(monkeypatch, capsys):
+def test_an_unbound_stale_override_merge_is_refused_by_the_binding(monkeypatch, capsys):
+    """#5028b-2: the stale override no longer drops the binding, so the tail that
+    used to read the head for an unbound override merge is gone."""
     rc = _drive(monkeypatch, "gh pr merge 5 --repo o/r --squash --admin  # stale-review-override")
     assert rc == 2
-    assert f"--match-head-commit {HEAD} --body-file " in capsys.readouterr().err
+    assert "must be bound" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("line", ["Gate-verdict: PASSED", "gate-rows: ci=ok"])
@@ -1196,6 +1282,7 @@ def test_the_override_merge_with_the_printed_command_gets_its_receipt(monkeypatc
 _GATE_ROW = {
     "_check_mergeable": "mergeable",
     "_pr_ci_status": "ci",
+    "_check_main_settled": "main-settled",
     "_check_base_is_default": "base-branch",
     "_check_pin_receipts": "pin-receipts",
     "_check_codex_reviewed_head": "codex-at-head",

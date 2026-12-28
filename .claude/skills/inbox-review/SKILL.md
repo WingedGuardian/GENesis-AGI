@@ -90,6 +90,11 @@ with these fields; no item reduced to a table row or bare URL:
 - Genesis's current equivalent mechanism by file/module, runtime qualification
   and concrete gaps. Check mechanisms, not matching feature names.
 - Evaluator action, proposed next step, effort and confidence, attributed to it.
+- The second opinion, when the evaluation file ends with a `### Second opinion`
+  section: the second model's recommendation and reason, attributed to it by the
+  route and model the section names. When the two recommendations differ, lead
+  the card with both. A "not available (<reason>)" section is reported as such,
+  never as agreement.
 - For every ADAPT: the adoptable option considered and concrete why-not-adopt.
   Language/runtime mismatch alone is insufficient; consider an adapter, service,
   CLI or subprocess. If no option has been researched, mark that question open.
@@ -130,7 +135,8 @@ Reread the full current note before completion. Reconcile appended, edited or
 moved items with the report and the partial outcomes. Every item needs an actual
 owner ruling or explicit owner skip; show remaining counts otherwise. Missing
 source/evaluation evidence, pauses and queued deep dives remain explicit. Report
-the evaluator-action versus owner-ruling comparison as k/N of actual decisions;
+the evaluator-action versus owner-ruling comparison as k/N of actual decisions,
+and the second opinion's the same way where one exists;
 do not change calibration or the evaluator rubric from this review alone.
 
 Never automatically re-evaluate, fetch sources, invoke another model, wipe notes,

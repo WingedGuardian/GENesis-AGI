@@ -206,6 +206,14 @@ async def unified_comms():
             r for r in pending_approvals
             if r.get("action_type") != DESKTOP_GATE_ACTION_TYPE
         ]
+        # A blocked task is answered only on its own card
+        # (autonomy/task_unblock.py); every generic resolver refuses it.
+        from genesis.autonomy.task_unblock_config import TASK_UNBLOCK_ACTION_TYPE
+
+        pending_approvals = [
+            r for r in pending_approvals
+            if r.get("action_type") != TASK_UNBLOCK_ACTION_TYPE
+        ]
         counts["pending_approvals"] = len(pending_approvals)
     except Exception:
         logger.error("Failed to fetch approvals for comms view", exc_info=True)

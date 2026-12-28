@@ -1,0 +1,1 @@
+- A server whose startup database check is slow but still advancing is no longer restarted mid-check by the watchdog, and both `deploy_code_only.sh` and `update.sh` keep waiting for it (up to their existing cap) instead of reporting a failed health check or rolling the update back. A check that stops advancing, or a server systemd keeps restarting, is handled as before.

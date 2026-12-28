@@ -33,6 +33,7 @@ Closes #
 
 <!-- How did you verify this works? -->
 
+- [ ] This branch has not been rebased, amended or force-pushed since it was first pushed (update it by merging `main`)
 - [ ] `ruff check .` passes
 - [ ] `pytest -v` passes
 - [ ] `docs/architecture/CURRENT.md` updated (entry prose + `verified:` stamp) if subsystem capabilities changed
