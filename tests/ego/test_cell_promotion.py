@@ -5,6 +5,7 @@ approved-proposal dispatch sweep."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -279,3 +280,18 @@ async def test_apply_event_raising_is_reported_as_a_failure(db, monkeypatch):
     assert await handle_cell_promotion_resolution(db, prop, "approved") is False
     assert (await cg.get_cell(db, **_CELL))["state"] == CellState.ASK.value
     assert "failed" in ((await ego_crud.get_proposal(db, prop["id"]))["user_response"] or "")
+
+
+async def test_promotion_cancellation_finishes_the_claim(db, monkeypatch):
+    await _promotable_cell(db)
+    proposal = await _make_proposal(db)
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(cg, "apply_event", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await handle_cell_promotion_resolution(db, proposal, "approved")
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "cell promotion interrupted; it may have applied"

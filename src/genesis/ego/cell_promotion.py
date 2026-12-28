@@ -98,107 +98,111 @@ async def handle_cell_promotion_resolution(
     domain, verb, risk = cell
     if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
         return False
-    now = datetime.now(UTC).isoformat()
 
-    # Domain refusal comes FIRST and reports differently: the staleness guard
-    # below says "the evidence changed", which for a non-promotable domain is
-    # false and actively misleading — the evidence was never the reason, and no
-    # amount of new evidence will ever make this cell promotable. That string
-    # reaches the owner (dashboard routes/ego.py -> the proposal's "Response").
-    if not cg.is_promotable_cell(domain, verb, risk):
-        logger.warning(
-            "cell_promotion for %s refused — the cell is not promotable "
-            "(domain not allowlisted, or FINANCIAL)",
-            cell_key,
-        )
+    async with ego_crud.finish_claim_on_exit(
+        db, proposal["id"], failure_response="cell promotion interrupted; it may have applied",
+    ):
+        now = datetime.now(UTC).isoformat()
+
+        # Domain refusal comes FIRST and reports differently: the staleness guard
+        # below says "the evidence changed", which for a non-promotable domain is
+        # false and actively misleading — the evidence was never the reason, and no
+        # amount of new evidence will ever make this cell promotable. That string
+        # reaches the owner (dashboard routes/ego.py -> the proposal's "Response").
+        if not cg.is_promotable_cell(domain, verb, risk):
+            logger.warning(
+                "cell_promotion for %s refused — the cell is not promotable "
+                "(domain not allowlisted, or FINANCIAL)",
+                cell_key,
+            )
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db,
+                    proposal["id"],
+                    status="executed",
+                    user_response=(
+                        f"cell promotion refused: {cell_key} cannot hold standing "
+                        f"autonomy — every action stays owner-approved"
+                    ),
+                )
+            return False
+
+        # Staleness guard: re-fetch THIS cell immediately before promoting (not a
+        # batch scan taken moments earlier — that leaves a TOCTOU window for a
+        # concurrent correction).  A correction landing between the proposal and the
+        # approval demotes the cell + craters its re-earn posterior, so the evidence
+        # the owner approved on no longer holds — don't promote.
+        try:
+            current = await cg.get_cell(db, domain, verb, risk)
+            still_promotable = (
+                current is not None
+                and current["state"] == CellState.ASK.value
+                and current["successes"] >= cg.MIN_PROMOTE_N
+                and cg.cell_posterior(
+                    current["successes"],
+                    current["corrections"],
+                    current["weighted_corrections"] or 0.0,
+                )
+                >= cg.PROMOTE_THRESHOLD
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db, proposal["id"], status="failed",
+                    user_response="cell promotion failed: could not evaluate current evidence",
+                )
+            raise
+        if not still_promotable:
+            logger.info(
+                "cell_promotion for %s skipped — no longer promotable (evidence changed)",
+                cell_key,
+            )
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db,
+                    proposal["id"],
+                    status="executed",
+                    user_response="cell promotion skipped: evidence changed",
+                )
+            return False
+
+        try:
+            state = await cg.apply_event(
+                db,
+                domain=domain,
+                verb=verb,
+                risk_class=risk,
+                event=CellEvent.APPROVE,
+                updated_at=now,
+                # WS-3 gate-3: executing an OWNER-approved promotion proposal.
+                origin_class="owner",
+            )
+            # Never assume the call transitioned. apply_event also REFUSES without
+            # raising (the gate-3 immunity path returns the unchanged state), and a
+            # refusal reported as "promoted to GRANTED" is a gate lying about what
+            # it did. Read the outcome — that covers exits nobody has written yet.
+            ok = state == CellState.GRANTED
+        except Exception:
+            logger.warning(
+                "cell_promotion apply_event failed for %s",
+                cell_key,
+                exc_info=True,
+            )
+            ok = False
+
+        # Mark executed regardless so the proposal doesn't linger as 'approved'
+        # (which would clutter the board AND let the sweep dispatch it as a session).
         with contextlib.suppress(Exception):
             await ego_crud.finish_claimed_proposal(
                 db,
                 proposal["id"],
                 status="executed",
                 user_response=(
-                    f"cell promotion refused: {cell_key} cannot hold standing "
-                    f"autonomy — every action stays owner-approved"
+                    f"cell {cell_key} promoted to GRANTED"
+                    if ok
+                    else f"cell {cell_key} promotion failed"
                 ),
             )
-        return False
-
-    # Staleness guard: re-fetch THIS cell immediately before promoting (not a
-    # batch scan taken moments earlier — that leaves a TOCTOU window for a
-    # concurrent correction).  A correction landing between the proposal and the
-    # approval demotes the cell + craters its re-earn posterior, so the evidence
-    # the owner approved on no longer holds — don't promote.
-    try:
-        current = await cg.get_cell(db, domain, verb, risk)
-        still_promotable = (
-            current is not None
-            and current["state"] == CellState.ASK.value
-            and current["successes"] >= cg.MIN_PROMOTE_N
-            and cg.cell_posterior(
-                current["successes"],
-                current["corrections"],
-                current["weighted_corrections"] or 0.0,
-            )
-            >= cg.PROMOTE_THRESHOLD
-        )
-    except Exception:
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db, proposal["id"], status="failed",
-                user_response="cell promotion failed: could not evaluate current evidence",
-            )
-        raise
-    if not still_promotable:
-        logger.info(
-            "cell_promotion for %s skipped — no longer promotable (evidence changed)",
-            cell_key,
-        )
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db,
-                proposal["id"],
-                status="executed",
-                user_response="cell promotion skipped: evidence changed",
-            )
-        return False
-
-    try:
-        state = await cg.apply_event(
-            db,
-            domain=domain,
-            verb=verb,
-            risk_class=risk,
-            event=CellEvent.APPROVE,
-            updated_at=now,
-            # WS-3 gate-3: executing an OWNER-approved promotion proposal.
-            origin_class="owner",
-        )
-        # Never assume the call transitioned. apply_event also REFUSES without
-        # raising (the gate-3 immunity path returns the unchanged state), and a
-        # refusal reported as "promoted to GRANTED" is a gate lying about what
-        # it did. Read the outcome — that covers exits nobody has written yet.
-        ok = state == CellState.GRANTED
-    except Exception:
-        logger.warning(
-            "cell_promotion apply_event failed for %s",
-            cell_key,
-            exc_info=True,
-        )
-        ok = False
-
-    # Mark executed regardless so the proposal doesn't linger as 'approved'
-    # (which would clutter the board AND let the sweep dispatch it as a session).
-    with contextlib.suppress(Exception):
-        await ego_crud.finish_claimed_proposal(
-            db,
-            proposal["id"],
-            status="executed",
-            user_response=(
-                f"cell {cell_key} promoted to GRANTED"
-                if ok
-                else f"cell {cell_key} promotion failed"
-            ),
-        )
-    if ok:
-        logger.info("Cell promotion applied: %s → GRANTED (user approved)", cell_key)
-    return ok
+        if ok:
+            logger.info("Cell promotion applied: %s → GRANTED (user approved)", cell_key)
+        return ok

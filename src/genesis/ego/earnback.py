@@ -129,58 +129,62 @@ async def handle_earnback_resolution(
     if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
         return False
 
-    # Staleness guard: if a regression landed after the proposal was created, the
-    # evidence the user approved on no longer holds — mark executed, don't promote.
-    try:
-        row = await autonomy_crud.get_by_category(db, category)
-    except Exception:
-        logger.warning(
-            "earnback: could not re-read autonomy state for %s", category, exc_info=True,
-        )
-        row = None
-    if row is not None and _regression_after(
-        row.get("last_regression_at"), proposal.get("created_at"),
+    async with ego_crud.finish_claim_on_exit(
+        db, proposal["id"], failure_response="earnback interrupted; it may have applied",
     ):
-        logger.info(
-            "earnback for %s skipped — regression at %s postdates proposal %s",
-            category, row.get("last_regression_at"), proposal.get("created_at"),
-        )
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db, proposal["id"], status="executed",
-                user_response="earnback skipped: conditions changed",
-            )
-        return False
 
-    try:
-        ok = await autonomy_manager.promote(
-            category, target, reason="user_approved_earnback",
-        )
-    except Exception:
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db, proposal["id"], status="failed", user_response="earnback apply failed",
+        # Staleness guard: if a regression landed after the proposal was created, the
+        # evidence the user approved on no longer holds — mark executed, don't promote.
+        try:
+            row = await autonomy_crud.get_by_category(db, category)
+        except Exception:
+            logger.warning(
+                "earnback: could not re-read autonomy state for %s", category, exc_info=True,
             )
-        raise
-    if ok:
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db, proposal["id"], status="executed",
-                user_response=f"earnback applied: restored to L{target}",
+            row = None
+        if row is not None and _regression_after(
+            row.get("last_regression_at"), proposal.get("created_at"),
+        ):
+            logger.info(
+                "earnback for %s skipped — regression at %s postdates proposal %s",
+                category, row.get("last_regression_at"), proposal.get("created_at"),
             )
-        logger.info(
-            "Autonomy earn-back applied: %s restored to L%d (user approved)",
-            category, target,
-        )
-    else:
-        # promote() declined (already at/above target, or category missing).
-        # Mark executed anyway so the proposal doesn't linger as 'approved' —
-        # which would clutter the dashboard AND block the cadence from
-        # re-proposing (its pending-check only sees 'pending' rows).
-        logger.warning("earnback promote returned False for %s -> L%s", category, target)
-        with contextlib.suppress(Exception):
-            await ego_crud.finish_claimed_proposal(
-                db, proposal["id"], status="executed",
-                user_response=f"earnback no-op: promote to L{target} declined",
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db, proposal["id"], status="executed",
+                    user_response="earnback skipped: conditions changed",
+                )
+            return False
+
+        try:
+            ok = await autonomy_manager.promote(
+                category, target, reason="user_approved_earnback",
             )
-    return ok
+        except Exception:
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db, proposal["id"], status="failed", user_response="earnback apply failed",
+                )
+            raise
+        if ok:
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db, proposal["id"], status="executed",
+                    user_response=f"earnback applied: restored to L{target}",
+                )
+            logger.info(
+                "Autonomy earn-back applied: %s restored to L%d (user approved)",
+                category, target,
+            )
+        else:
+            # promote() declined (already at/above target, or category missing).
+            # Mark executed anyway so the proposal doesn't linger as 'approved' —
+            # which would clutter the dashboard AND block the cadence from
+            # re-proposing (its pending-check only sees 'pending' rows).
+            logger.warning("earnback promote returned False for %s -> L%s", category, target)
+            with contextlib.suppress(Exception):
+                await ego_crud.finish_claimed_proposal(
+                    db, proposal["id"], status="executed",
+                    user_response=f"earnback no-op: promote to L{target} declined",
+                )
+        return ok

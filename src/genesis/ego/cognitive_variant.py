@@ -91,76 +91,80 @@ async def handle_cognitive_variant_resolution(
     if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
         return False
 
-    spec = _parse_expected_outputs(proposal.get("expected_outputs"))
-    full_prompt = spec.get("full_prompt")
+    async with ego_crud.finish_claim_on_exit(
+        db, proposal["id"], failure_response="promotion interrupted; it may have applied",
+    ):
 
-    # Validate before any write. An approved-but-unappliable proposal is marked
-    # executed (not left 'approved') so it doesn't clutter the board / get swept.
-    if not isinstance(full_prompt, str) or not full_prompt.strip():
-        logger.warning(
-            "cognitive_variant promotion %s refused: missing/empty full_prompt",
-            proposal.get("id"),
-        )
-        await _mark_executed(db, proposal, "promotion refused: missing prompt")
-        return False
+        spec = _parse_expected_outputs(proposal.get("expected_outputs"))
+        full_prompt = spec.get("full_prompt")
 
-    try:
-        confidence = float(proposal.get("confidence") or 0.0)
-    except (TypeError, ValueError):
-        confidence = 0.0
-    if confidence < _MIN_PROMOTE_CONFIDENCE:
-        logger.warning(
-            "cognitive_variant promotion %s refused: confidence %.2f < floor %.2f",
-            proposal.get("id"), confidence, _MIN_PROMOTE_CONFIDENCE,
-        )
+        # Validate before any write. An approved-but-unappliable proposal is marked
+        # executed (not left 'approved') so it doesn't clutter the board / get swept.
+        if not isinstance(full_prompt, str) or not full_prompt.strip():
+            logger.warning(
+                "cognitive_variant promotion %s refused: missing/empty full_prompt",
+                proposal.get("id"),
+            )
+            await _mark_executed(db, proposal, "promotion refused: missing prompt")
+            return False
+
+        try:
+            confidence = float(proposal.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < _MIN_PROMOTE_CONFIDENCE:
+            logger.warning(
+                "cognitive_variant promotion %s refused: confidence %.2f < floor %.2f",
+                proposal.get("id"), confidence, _MIN_PROMOTE_CONFIDENCE,
+            )
+            await _mark_executed(
+                db, proposal,
+                f"promotion refused: confidence {confidence:.2f} below floor",
+            )
+            return False
+
+        # Apply: write the winner to the live deep-reflection overlay via the ledger
+        # (captures a pre-image; reversible via cognitive_modification_rollback).
+        from genesis.cc.reflection_bridge._prompts import _reflection_override_dir
+        from genesis.learning import cognitive_ledger
+
+        overlay_path = _reflection_override_dir() / _OVERLAY_FILENAME
+        mod_id: str | None = None
+        ok = False
+        try:
+            mod_id = await cognitive_ledger.record_file_modification(
+                db,
+                actor="evo_promotion",
+                path=overlay_path,
+                new_content=full_prompt,
+                summary=f"Evo reflection-prompt promotion: {spec.get('approach', 'variant')}",
+                metadata={
+                    "proposal_id": proposal.get("id"),
+                    "approach": spec.get("approach"),
+                    "evidence": spec.get("evidence"),
+                },
+            )
+            ok = True
+        except Exception:
+            logger.warning(
+                "cognitive_variant promotion %s: overlay write failed",
+                proposal.get("id"), exc_info=True,
+            )
+
+        # Mark executed UNCONDITIONALLY — even if the write failed. An approved
+        # proposal that stayed 'approved' could be grabbed by the dispatch sweep;
+        # the blocklist + SELF_MODIFY gate guard that, but this removes the risk at
+        # the source (mirrors goal_actions / cell_promotion).
         await _mark_executed(
             db, proposal,
-            f"promotion refused: confidence {confidence:.2f} below floor",
-        )
-        return False
-
-    # Apply: write the winner to the live deep-reflection overlay via the ledger
-    # (captures a pre-image; reversible via cognitive_modification_rollback).
-    from genesis.cc.reflection_bridge._prompts import _reflection_override_dir
-    from genesis.learning import cognitive_ledger
-
-    overlay_path = _reflection_override_dir() / _OVERLAY_FILENAME
-    mod_id: str | None = None
-    ok = False
-    try:
-        mod_id = await cognitive_ledger.record_file_modification(
-            db,
-            actor="evo_promotion",
-            path=overlay_path,
-            new_content=full_prompt,
-            summary=f"Evo reflection-prompt promotion: {spec.get('approach', 'variant')}",
-            metadata={
-                "proposal_id": proposal.get("id"),
-                "approach": spec.get("approach"),
-                "evidence": spec.get("evidence"),
-            },
-        )
-        ok = True
-    except Exception:
-        logger.warning(
-            "cognitive_variant promotion %s: overlay write failed",
-            proposal.get("id"), exc_info=True,
+            f"reflection prompt promoted (mod {mod_id})" if ok
+            else "reflection prompt promotion failed (write error)",
         )
 
-    # Mark executed UNCONDITIONALLY — even if the write failed. An approved
-    # proposal that stayed 'approved' could be grabbed by the dispatch sweep;
-    # the blocklist + SELF_MODIFY gate guard that, but this removes the risk at
-    # the source (mirrors goal_actions / cell_promotion).
-    await _mark_executed(
-        db, proposal,
-        f"reflection prompt promoted (mod {mod_id})" if ok
-        else "reflection prompt promotion failed (write error)",
-    )
-
-    if ok:
-        logger.info(
-            "Cognitive variant promoted: reflection overlay updated at %s "
-            "(mod=%s, user approved)",
-            overlay_path, mod_id,
-        )
-    return ok
+        if ok:
+            logger.info(
+                "Cognitive variant promoted: reflection overlay updated at %s "
+                "(mod=%s, user approved)",
+                overlay_path, mod_id,
+            )
+        return ok

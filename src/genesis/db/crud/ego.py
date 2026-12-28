@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -938,6 +941,35 @@ async def finish_claimed_proposal(
     )
     await db.commit()
     return cursor.rowcount > 0
+
+
+@contextlib.asynccontextmanager
+async def finish_claim_on_exit(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    failure_response: str,
+) -> AsyncIterator[None]:
+    """Finish a dispatch claim as failed when the body leaves by an exception.
+
+    Covers every exception, cancellation included: an ``except Exception`` does
+    not see ``asyncio.CancelledError``, and nothing recovers a proposal row left
+    at ``executed``/``dispatching``. A body that already finished the claim wins,
+    because ``finish_claimed_proposal`` only updates a row still dispatching.
+    The write is shielded, so a second cancellation cannot leave the row stuck.
+    The effect may already have landed when the body is interrupted, so the
+    caller's response says so rather than claiming nothing applied.
+    """
+    try:
+        yield
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await asyncio.shield(
+                finish_claimed_proposal(
+                    db, id, status="failed", user_response=failure_response,
+                )
+            )
+        raise
 
 
 async def record_dispatch_session(

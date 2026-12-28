@@ -122,32 +122,36 @@ async def handle_goal_status_change_resolution(
     if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
         return False
 
-    try:
-        ok = await goals_crud.update(db, goal_id, **fields)
-    except Exception:
-        logger.warning(
-            "goal_status_change: update failed for goal %s",
-            goal_id, exc_info=True,
-        )
-        ok = False
+    async with ego_crud.finish_claim_on_exit(
+        db, proposal["id"], failure_response="goal change interrupted; it may have applied",
+    ):
 
-    # Mark executed regardless of the update result so the proposal doesn't
-    # linger as 'approved' (which would clutter the board AND let the sweep
-    # try to dispatch it as a session). Mirrors the earn-back hook.
-    with contextlib.suppress(Exception):
-        await ego_crud.finish_claimed_proposal(
-            db,
-            proposal["id"],
-            status="executed",
-            user_response=(
-                f"goal {change}→{value} applied" if ok
-                else f"goal {change}→{value} no-op (goal missing?)"
-            ),
-        )
+        try:
+            ok = await goals_crud.update(db, goal_id, **fields)
+        except Exception:
+            logger.warning(
+                "goal_status_change: update failed for goal %s",
+                goal_id, exc_info=True,
+            )
+            ok = False
 
-    if ok:
-        logger.info(
-            "Goal status change applied: %s %s→%s (user approved)",
-            goal_id[:12], change, value,
-        )
-    return ok
+        # Mark executed regardless of the update result so the proposal doesn't
+        # linger as 'approved' (which would clutter the board AND let the sweep
+        # try to dispatch it as a session). Mirrors the earn-back hook.
+        with contextlib.suppress(Exception):
+            await ego_crud.finish_claimed_proposal(
+                db,
+                proposal["id"],
+                status="executed",
+                user_response=(
+                    f"goal {change}→{value} applied" if ok
+                    else f"goal {change}→{value} no-op (goal missing?)"
+                ),
+            )
+
+        if ok:
+            logger.info(
+                "Goal status change applied: %s %s→%s (user approved)",
+                goal_id[:12], change, value,
+            )
+        return ok

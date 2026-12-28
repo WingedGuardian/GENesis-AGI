@@ -165,7 +165,9 @@ async def test_full_earn_grant_send_flag_demote_loop(config, db):
     prop = await ego_crud.get_proposal(db, "promo1")
     assert await handle_cell_promotion_resolution(db, prop, "approved") is True
     assert (await cg.get_cell(db, **_CELL))["state"] == CellState.GRANTED.value
-    assert (await ego_crud.get_proposal(db, "promo1"))["status"] == "executed"
+    stored = await ego_crud.get_proposal(db, "promo1")
+    assert stored["status"] == "executed"
+    assert stored["user_response"] == "cell email:send:standard promoted to GRANTED"
 
     # 5. AUTONOMOUS SEND: a reply now goes out WITHOUT holding, and is logged.
     adapter.send_message.reset_mock()

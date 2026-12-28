@@ -4,6 +4,7 @@ into every proposal-resolution entry point."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -229,3 +230,33 @@ def test_handler_wired_into_all_resolution_paths():
         "ego/resolution.py no longer runs handle_goal_status_change_resolution — "
         "that action would silently no-op on every entry point"
     )
+
+
+async def test_goal_update_cancellation_finishes_the_claim(db, monkeypatch):
+    await _make_goal(db)
+    proposal = await _make_gsc_proposal(db, goal_id="g1", change="status", value="paused")
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(user_goals, "update", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await handle_goal_status_change_resolution(db, proposal, "approved")
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "goal change interrupted; it may have applied"
+
+
+async def test_claim_guard_keeps_an_outcome_the_body_already_finished(db):
+    await _make_goal(db)
+    proposal = await _make_gsc_proposal(db, goal_id="g1", change="status", value="paused")
+    pid = proposal["id"]
+    assert await ego_crud.claim_proposal_for_dispatch(db, pid)
+    with pytest.raises(RuntimeError, match="after finishing"):
+        async with ego_crud.finish_claim_on_exit(db, pid, failure_response="interrupted"):
+            await ego_crud.finish_claimed_proposal(
+                db, pid, status="executed", user_response="applied",
+            )
+            raise RuntimeError("after finishing")
+    stored = await ego_crud.get_proposal(db, pid)
+    assert (stored["status"], stored["user_response"]) == ("executed", "applied")

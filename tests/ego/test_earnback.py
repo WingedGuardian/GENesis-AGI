@@ -3,6 +3,7 @@ cadence detection/anti-spam path."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -339,3 +340,14 @@ async def test_cadence_skips_on_cooldown(db):
     await cadence._check_earnback_opportunities()
 
     session._proposals.create_batch.assert_not_awaited()
+
+
+async def test_earnback_cancellation_finishes_the_claim(db):
+    proposal = await _make_earnback_proposal(db)
+    manager = AsyncMock()
+    manager.promote.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await handle_earnback_resolution(db, proposal, "approved", manager)
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "earnback interrupted; it may have applied"
