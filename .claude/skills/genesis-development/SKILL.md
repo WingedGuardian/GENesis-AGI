@@ -201,11 +201,31 @@ These hold at every step of the work, not only while their section is in view. A
 - "Concurrent session safety exists because "quick" commits have destroyed work before. Always worktree." (see "Anti-Rationalization")
 - "**Finish the work and clear blockers to entering review BEFORE opening a PR.**" (see "PR readiness and mode")
 - "**A session opens every PR in regular, non-draft mode.** Never create a PR with `--draft`. The exception is the runtime's own automated openers, which open drafts by design: the executor's build lane (`autonomy/executor/pr_open.py`) and the contribution opener (`contribution/pr_opener.py`)." (see "PR readiness and mode")
+- "**A design that falls back to a hand-edited file is unfinished.**" (see "No hand edits")
 
 ## On-Load Mindset
 
 Internalize these immediately when this skill fires — they shape how to
 work from the start, not just what to check before commit.
+
+### No hand edits
+
+**A design that falls back to a hand-edited file is unfinished.** The owner supplies decisions and Genesis does the work (CLAUDE.md,
+"Genesis heals itself; no human operator"). This covers settings as well as
+recovery: a setting only the owner may change is changed by Genesis on the
+owner's decision, given in conversation or by an approval they tap, never by
+the owner editing a config or overlay file. Genesis makes the change through
+the verb built for it (`settings_update`, or an approval-gated action). Where
+a setting is deliberately out of a session's reach (its validator or
+`settings_update` refuses it), the missing piece is an owner-approved verb, so
+build that first: never write the file yourself around the guard, and never
+read this rule as waiving an approval gate. Before writing "edit this file"
+into owner-facing text (a doc, a setting's read-only reason, a question's
+option, a PR's operator step), design the step Genesis executes instead, and
+check a subagent's output for the same wording. One narrow exception stays:
+build-session's Generalizability Gate allows a documented operator step for a
+one-time privileged host action no session can run (packages, sudoers,
+firmware). It never covers a setting or a config file.
 
 ### PR readiness and mode
 
