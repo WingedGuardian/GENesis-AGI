@@ -20,6 +20,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+class TranscriptReadError(Exception):
+    """Raised when a transcript cannot be read or decoded."""
+
+
 def _transcript_readable(path: str) -> bool:
     """Is there actually a transcript to inspect?
 
@@ -129,7 +133,17 @@ class PostExecutionAuditor:
         # Parse transcript for file paths
         files_touched: list[str] = []
         if transcript_path:
-            files_touched = self._parse_transcript(transcript_path)
+            try:
+                files_touched = self._parse_transcript(transcript_path)
+            except TranscriptReadError:
+                await self._record_correction("unauditable_session")
+                await self._emit_event(
+                    "autonomy.audit.unauditable",
+                    session_id=session_id,
+                    caller_context=caller_context,
+                    transcript_path=transcript_path,
+                )
+                return AuditResult(success=False)
 
         # Cross-reference against protected paths
         violations = self._check_protected_paths(files_touched)
@@ -182,11 +196,37 @@ class PostExecutionAuditor:
                         entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    except (ValueError, RecursionError) as err:
+                        # A plain ValueError here is Python's integer-string
+                        # digit limit (default 4,300 digits), and a
+                        # RecursionError is a deeply nested JSON line: neither
+                        # is a JSONDecodeError, and neither may escape
+                        # `_parse_transcript` (the caller in direct_session
+                        # only logs and suppresses it, silently disabling the
+                        # whole audit, including any valid Write already
+                        # collected above). Convert both to TranscriptReadError
+                        # so `audit_session` records the session unauditable
+                        # rather than passing it clean.
+                        logger.error(
+                            "Failed to decode transcript line: %s", path, exc_info=True
+                        )
+                        raise TranscriptReadError(path) from err
 
-                    if entry.get("type") != "assistant":
+                    # A successfully READ line whose JSON shape is not an
+                    # assistant entry is malformed evidence, not a read
+                    # failure: skip it (as a JSONDecodeError line is skipped)
+                    # rather than crash now that only read/decode failures
+                    # raise TranscriptReadError below. An empty or wholly
+                    # unparseable transcript therefore reads as "inspected,
+                    # no Write/Edit entries found" — distinct from a
+                    # transcript that could not be read at all.
+                    if not isinstance(entry, dict) or entry.get("type") != "assistant":
                         continue
 
-                    content = entry.get("message", {}).get("content", [])
+                    message = entry.get("message", {})
+                    if not isinstance(message, dict):
+                        continue
+                    content = message.get("content", [])
                     if not isinstance(content, list):
                         continue
 
@@ -214,11 +254,18 @@ class PostExecutionAuditor:
                         # a mechanism that bounds the SUBCOMMAND, not the binary.
                         if block.get("name") not in ("Write", "Edit"):
                             continue
-                        fp = block.get("input", {}).get("file_path", "")
-                        if fp:
+                        tool_input = block.get("input", {})
+                        if not isinstance(tool_input, dict):
+                            continue
+                        fp = tool_input.get("file_path", "")
+                        if isinstance(fp, str) and fp:
                             files.append(fp)
-        except Exception:
-            logger.error("Failed to parse transcript: %s", path, exc_info=True)
+        except UnicodeDecodeError as err:
+            logger.error("Failed to decode transcript: %s", path, exc_info=True)
+            raise TranscriptReadError(path) from err
+        except OSError as err:
+            logger.error("Failed to open transcript: %s", path, exc_info=True)
+            raise TranscriptReadError(path) from err
 
         return files
 

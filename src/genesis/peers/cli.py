@@ -66,7 +66,7 @@ async def _collected(args: argparse.Namespace, registry: PeerRegistry) -> None:
         # Local and owner-only: the one way to read or forward a held text.
         print(json.dumps({"messages": await remotes.show(registry, args.peer_id, args.message)}))
     elif step in ("release", "drop"):
-        marked = await remotes.mark(registry, args.peer_id, step, args.message)
+        marked = await remotes.mark(registry, args.peer_id, step, args.message, args.epoch)
         print(json.dumps({"marked": marked, "carried_out_by": "the collector's next tick"}))
     else:
         raise ValueError("unknown collected command")
@@ -144,4 +144,5 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         which = command.add_mutually_exclusive_group(required=True)
         which.add_argument("--message")
         which.add_argument("--all", action="store_true")
+        command.add_argument("--epoch", help="With --message: the epoch `show` lists for it")
     parser.set_defaults(func=_cmd)

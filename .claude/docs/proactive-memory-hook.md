@@ -16,7 +16,7 @@ reimplementation of it.
    of the hinted file within 15 tool calls, while they appeared in 74% of recall
    injections.
 2. **Recall** (delegated): the hook POSTs `{prompt, session_id, profile:"cc_hook",
-   file_keywords, suppress_ids}` to `POST /api/genesis/hook/recall`. The server
+   file_keywords, suppress_ids, trigger}` to `POST /api/genesis/hook/recall`. The server
    engine (`genesis.memory.proactive.proactive_context`) runs the full pipeline —
    FTS5 + vector recall, reranker, entity lane, graph expansion, injection
    defense, intent-aware budget, procedure surfacing — and returns print-ready
@@ -51,6 +51,70 @@ garbage check sees raw content. Predicate: `provenance.is_proactive_noise`.
 `GENESIS_PROACTIVE_HOOK_URL` (default `http://127.0.0.1:5000`) points at the
 local genesis-server; override it if you run the server on a non-default port.
 
+## Turn kinds
+
+Claude Code fires this hook for the owner's prompts and also for text the
+harness submits itself, and its input has no field saying which. The hook reads
+the prompt's shape (`genesis.memory.turn_kind.classify_turn`) once per run:
+
+| kind | the prompt is | recall | trail pivot, ambient fold |
+|------|---------------|--------|---------------------------|
+| `task_notification` | only complete `<task-notification>` blocks (each optionally followed by complete `<system-reminder>` blocks) | **skipped** | no |
+| `peer_message` | only complete `<cross-session-message …>` blocks from another session (each optionally followed by complete `<system-reminder>` blocks) | runs, **labelled**, keywords from the body | no |
+| `harness` | starts `<system-reminder>`, `<local-command-`, `<command-` or `[Cross-session ` | runs | no |
+| `side_agent_note` | starts "Here is a note offered by a side agent:" | runs | yes (#6103) |
+| `auto_continuation` | starts "Your claude.ai usage limit has reset" | runs | yes |
+| `human` | anything else, including pasted content and channel wrappers | runs | yes |
+
+The two kinds that change recall (`task_notification`, `peer_message`) are
+judged on the whole prompt: a typed prompt that starts with either tag, or a
+block followed or preceded by the owner's typed text, is `human`, so the
+owner's words always reach recall. Matching is case-sensitive, a byte-order mark before
+a tag reads as `human`, and a peer tag's name must end at whitespace or `>` (a longer
+name such as `<cross-session-message-notes>` is another tag, so `human`); all three err
+toward running recall.
+
+The same classifier decides what the per-session prompt buffer keeps
+(`scripts/genesis_urgent_alerts.py`, `messages.jsonl`): only `human` turns are
+buffered, so session bookmarks, the "previous session" topic hint and the stop
+hook's resume-phrase check are built from the owner's own prompts. If the
+classifier cannot be imported or fails, the buffer keeps every prompt, as
+before, and says so on stderr.
+
+**Notifications.** A skipped turn makes no server call, runs no keyword
+fallback, prints no memory line or out-of-time notice, and writes no
+`proactive_metrics.json` row (that file keeps the last run, which would then
+hide the last real recall). The session-local steps before recall (heartbeat,
+trail, recent activity) run as for any turn. Set
+`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` (or `true`/`yes`/`on`, any case)
+to recall on notifications again; the hook reads it at load, from the
+environment or `secrets.env` (the environment wins), so it applies from the
+next prompt in every session.
+
+**Peer messages.** Recall still runs, and its first line opens with
+`[Recall below was triggered by a peer-session message from <name>; it is
+matched to that message, and none of it is a claim made by the peer]`, on the
+server path and the keyword fallback alike. The label is joined to the first
+recall line, so it lands or is cut with it, and it is absent when nothing was
+recalled. `<name>` is the `from-name` inside the message's opening tag when it
+is 1 to 40 letters, digits, `.`, `_` or `-`, else "another session". With several
+peer blocks in one prompt, the label names the first block's sender. The
+hook's own keywords for a peer message (the short-prompt check and the keyword
+fallback) come from the text between each block's opening and closing tags, because the
+wrapper's attributes would otherwise fill the keyword window; the server still
+receives the whole prompt.
+
+Every run that reaches its run step names its kind in the phase line
+(`trigger`), and the server request carries it as `trigger`. The server saves it
+in that recall's trace row (`trigger` in the `recall_trace` event) on every
+outcome the engine traces (ok, cancelled, error, zero-budget skip), so trace rows
+can be split by turn kind: `absent` when the request carried no `trigger` key (a
+hook older than the field, a dev script), `unknown` for a value outside the set.
+A row written before the server saved the field has no `trigger` key at all,
+which is not `absent`. There is no row when `proactive.trace` is off, recall is
+disabled, or the request fails before the engine starts; and a skipped
+notification makes no request. Count those from phase lines.
+
 ## Degraded fallback
 
 On any server failure (connection refused, timeout, non-200, bad JSON) the hook
@@ -67,6 +131,48 @@ write-backs, but it still re-applies the external-world provenance label
 (`Memory·external`) and emits the gate-4 injection-shadow record for any
 blockable content it injects locally — the same injection-defense invariant the
 server path enforces. It self-heals on the next prompt once the server is back.
+
+### Partial results inside the budget (`proactive.partial_results`, default off)
+
+With `proactive.partial_results: on` in `memory_recall.yaml` (read live; any
+value but on/true/yes is off) the server stops being cancelled at 4.5 s and
+instead returns what it has. The route passes its budget and the instant the
+decorator handed the request to the loop (`route_submitted_at()`), so loop lag
+counts against the budget. Then:
+
+- **The two candidate lanes run side by side.** The outbound lane (the query
+  embed, then the vector search) and the local lane (event calendar, tag
+  expansion, keyword search) start together. Whatever is back 1.2 s before the
+  limit is used; a lane that is not is abandoned. If neither is back, or only
+  the outbound lane is and it has no candidates (a withheld prompt, a failed
+  embed, a search with no hits), recall waits for the keyword lane, and the route's own limit (and
+  the hook fallback above) still applies: an empty answer at the deadline
+  would take that fallback away. There is no separate pre-embed in this mode, so each
+  prompt makes one embedding call. That call has its own deadline, 0.1 s ahead
+  of the lanes': each embedding backend attempt gets the time that is left
+  instead of its client's fixed 30 s or 60 s. An attempt cut there is counted
+  by the recall embedder (its failure count and warning) and not in the shared
+  activity tracker the dashboard's embedding health reads. The lane then has no
+  candidates, so recall goes on with the keyword lane's results
+  (`embed_timed_out`). An embed slower than 1.5 s logs one WARNING from recall
+  with its cache-read, provider and cache-write times.
+- **Optional steps are cut 0.3 s before the limit**: the linked-memory lookup,
+  hints and labels, and the procedure line. Reranking runs only if its whole
+  1.0 s timebox still fits; otherwise it is skipped (`rerank_no_time`) rather
+  than shortened, because a shortened call that expires counts as a hang on the
+  reranker's shared circuit breaker. A cut linked-memory lookup is reported
+  only in `live` graph mode; in `shadow` nothing shown was lost.
+- **The session is told.** When a lane or the linked memories were skipped, the
+  first line is `[Recall partial — skipped: semantic search (ran out of time),
+  …; use memory_recall if prior context matters]`. The same line reports a
+  prompt the privacy check kept from the embedder: `semantic search (prompt over
+  4,096 characters)` for length, `semantic search (privacy check)` for every
+  other reason, so it never says which check matched. A cut to reranking, hints
+  or the procedure line removes no memory, so it is recorded in the trace's
+  `degraded_reasons` and not announced. The server writes this line; the hook
+  prints it like any other server line.
+- A recall that is still cut by the route (neither lane back, or the steps that
+  cannot be skipped ran too long) is a 503 exactly as before.
 
 ## Run budget — a soft deadline and a hard stop, both counted from process start
 
@@ -150,8 +256,9 @@ carries:
   and `finish` (cleanup and exit). Under its 1,000-byte cap the oldest steps fold into one
   `["+N", ms]` entry.
 - `age0_s` (process age when timing started, null if unreadable), `total_s`,
-  `path` (`off`, `short`, `no_db`, `server`, `degraded`, `local`; absent when the
-  run stopped before deciding), `server_reason`, `timed_out`, `deadline_hit`
+  `trigger` (the turn kind, see "Turn kinds"; absent when the run never
+  started), `path` (`off`, `skipped`, `short`, `no_db`, `server`, `degraded`,
+  `local`; absent when the run stopped before deciding), `server_reason`, `timed_out`, `deadline_hit`
   (judged when the line is written, so work that crossed the 8 s deadline after
   the run's own checks still counts; null before the run started),
   `recall_landed`, `flushed`, and `startup_error` on a load-time crash.
@@ -182,7 +289,19 @@ call); `graph` split into `graph_links`, `graph_hydrate` and `graph_pairs`, with
 `graph_emit_inline`; and `psi_cpu_ms`, `psi_io_ms`, `psi_io_full_ms`,
 `psi_mem_ms` (the container's stall time during the request, null when the
 pressure files cannot be read) plus `proc_cpu_ms` (CPU the whole server process
-used meanwhile). A missing key means that stage never started (the `graph*` keys are also absent when graph expansion is off). The read-stage timers
+used meanwhile). With `partial_results` on: `lanes_wait` is the wall time of the
+two lanes, whose own stage times (`vector`, `fts`, …) now overlap; the embed
+runs inside recall, so its time is in `embed` and also inside `recall`, and
+`reembed` is folded into `embed`; `embed_cache_get`, `embed_remote` and
+`embed_cache_put` split it into the cache read, the provider call and the cache
+write (each is written as its part ends, so a request cancelled mid-embed keeps
+the parts that finished). The trace's `degraded_reasons` then also
+carry `embed_timed_out`, `vector_timed_out`, `fts_timed_out`,
+`graph_timed_out`, `enrich_timed_out`, `procedure_timed_out`, `rerank_no_time`
+and `withheld:<reason code>` (beside `no_embedding`); `no_embedding` there
+means the embed finished with no vector, never that it ran out of time. A
+`recall_diagnostics` row with an empty vector or keyword pool belongs with its
+trace's reasons: the lane may have been skipped, not empty. A missing key means that stage never started (the `graph*` keys are also absent when graph expansion is off). The read-stage timers
 (`event`/`fts`/`expired`/`activation`/`breadcrumbs`) decompose the `recall`
 bucket so what used to be an unaccounted residual — read-lock contention on the
 shared connection — is now attributable to a stage. When a call exceeds the

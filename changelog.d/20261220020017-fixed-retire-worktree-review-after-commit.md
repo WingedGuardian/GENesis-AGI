@@ -1,0 +1,1 @@
+- The managed Git hook retires the committed worktree's review marker after a successful commit and warns when cleanup fails.

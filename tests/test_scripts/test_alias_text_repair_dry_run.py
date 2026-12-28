@@ -594,7 +594,7 @@ def test_the_dry_run_counts_the_waits_the_boot_defers_on(tmp_path, capsys, monke
             return [types.SimpleNamespace(id=i, payload={"source": "session"}) for i in ids]
 
     monkeypatch.setattr(mig, "genesis_db_path", lambda: db_path)
-    monkeypatch.setattr(mig, "get_client", _Client)
+    monkeypatch.setattr(mig, "get_client", lambda **_: _Client())
     monkeypatch.setattr(mig, "_repo", lambda: repo)
     monkeypatch.setattr(mig, "_planning_inputs", lambda repo_, aliases: (list(refs), [], []))
     with pytest.raises(MigrationDependencyUnavailable, match="not yet embedded: 2"):

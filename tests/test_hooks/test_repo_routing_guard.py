@@ -139,6 +139,29 @@ def test_content_marker_new_file_blocks(agi_repo, topology):
     assert r.returncode == 2
 
 
+def test_content_marker_added_from_a_subdirectory_blocks(agi_repo, topology):
+    """git reports staged and untracked paths from the repository root, so the
+    content is read from the root: joining them onto a subdirectory named no
+    file and the marker check was silently skipped (#5858)."""
+    _write(agi_repo, "src/genesis/hardware/driver.py", "# ESP32 pin config\n")
+    cmd = f"cd {agi_repo}/src/genesis && git add hardware/driver.py"
+    r = _run(cmd, agi_repo, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
+def test_content_marker_committed_from_a_subdirectory_with_diff_relative_blocks(agi_repo, topology):
+    """`diff.relative=true` makes `git diff` print subdirectory-relative paths
+    (measured, git 2.43); the hook asks for root-relative ones (`--no-relative`)
+    so the content is still read from the root (#5858)."""
+    _write(agi_repo, "src/genesis/hardware/driver.py", "# ESP32 pin config\n")
+    subprocess.run(["git", "-C", str(agi_repo), "config", "diff.relative", "true"], check=True)
+    subprocess.run(
+        ["git", "-C", str(agi_repo), "add", "src/genesis/hardware/driver.py"], check=True
+    )
+    r = _run(f"cd {agi_repo}/src/genesis && git commit -m x", agi_repo, topology)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
 def test_worktree_dash_C_blocks(agi_repo, topology, tmp_path):
     # Run the guard from an unrelated cwd; target the repo via `git -C`.
     _write(agi_repo, "omi/connector.py")

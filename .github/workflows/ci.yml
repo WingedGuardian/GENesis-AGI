@@ -99,6 +99,15 @@ jobs:
           # that need auditing. Python wheels only; no browser binaries download here.
           pip install -e ".[browser,test,payments]"
           pip install pip-audit
+      - name: Enforce the litellm proxy-free invariant
+        # The --ignore-vuln rationale below rests on Genesis never importing
+        # litellm's proxy server. scripts/ci/check_litellm_proxy_free.py is that
+        # premise as a check: it allowlists the litellm surface src/ and
+        # scripts/ may use (an unlisted spelling fails) and requires every
+        # --ignore-vuln ID to be registered there with its unreachability
+        # argument. Run beside the exemptions it underwrites, so weakening one
+        # is visible where the other lives.
+        run: python scripts/ci/check_litellm_proxy_free.py
       - name: Audit dependencies for known CVEs
         # STEP level, not job level, and the difference is the whole mechanism.
         # MEASURED on this PR's own first run: with `continue-on-error` on the
@@ -117,6 +126,10 @@ jobs:
           #     (pip-audit, 2026-10-13). The twelve litellm IDs this list carried
           #     for the old 1.78.7 pin (all proxy-server surface Genesis never runs)
           #     are fixed by 1.93.2 and were removed with the bump; see git history.
+          #     The proxy-free premise is ENFORCED by
+          #     scripts/ci/check_litellm_proxy_free.py (step above): any litellm
+          #     import outside its allowlist fails before this audit runs, and a
+          #     new --ignore-vuln ID must be registered there.
           #   diskcache 5.6.3 (CVE-2025-69872) — pickle-by-default RCE, no fixed
           #     release. Genesis's only diskcache use (memory/embeddings.py) is a
           #     JSON-only _SafeDisk subclass, so the vulnerable pickle path is unused.
@@ -422,7 +435,7 @@ jobs:
 
   atomic-write-check:
     # An atomic write that orphans its temp on the exception path leaks a file
-    # into a directory nothing sweeps. MEASURED 2026-12-11: 95 sites, 30 dirty --
+    # into a directory nothing sweeps. MEASURED 2026-12-24: 98 sites, 30 dirty --
     # and a 0-byte temp had sat in ~/.genesis for 3.5 months, a root no reaper
     # covers. ALLOWLIST polarity against a shrinking debt ledger, so instance 31
     # cannot arrive silently FROM A NEW FUNCTION while the existing 30 are fixed

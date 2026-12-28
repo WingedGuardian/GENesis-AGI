@@ -468,7 +468,11 @@ def test_charter_ceiling_stays_above_the_degrade_floor(monkeypatch):
         (
             _ctx._session_type_line(mission, source)
             for source in ("compact", "resume")
-            for mission in [f"{t}: x" for t in _ctx._SESSION_TYPE_SKILLS] + [""]
+            for mission in [
+                f"{t}: x"
+                for t in (*_ctx._SESSION_TYPE_SKILLS, *_ctx._SESSION_TYPE_ALIASES, _ctx._MULTI_PURPOSE)
+            ]
+            + [""]
         ),
         key=_ctx.utf16_len,
     )

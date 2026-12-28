@@ -253,13 +253,18 @@ async def test_a_clock_that_went_backwards_does_not_silence_the_canary(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
     # No diagnosis has ever run, so nothing else has written the empty config.
     config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _OK, 0)
     await maybe_run_cc_canary(config, engine, dispatcher)
     no_mcp = tmp_path / "work" / "config" / "no_mcp.json"
     assert json.loads(no_mcp.read_text()) == {"mcpServers": {}}
     assert f"--mcp-config {no_mcp} --strict-mcp-config" in calls.read_text()
+    # No fork subagents, and the variadic flag is followed by an option.
+    deny = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if mode == "prevent" else "Agent(fork)"
+    assert f"--disallowedTools {deny} --mcp-config" in calls.read_text()
 
 
 @pytest.mark.asyncio

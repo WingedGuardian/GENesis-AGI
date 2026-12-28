@@ -13,6 +13,8 @@ import yaml
 from genesis.eval.qualification.evidence import digest
 from scripts.ci.codex_qualification_readback import (
     ACCEPTED_STEER,
+    REFERENCE_BINARIES,
+    REFERENCE_VERSION,
     inventory,
     readback,
     required_cases,
@@ -73,12 +75,22 @@ def packet(tmp_path):
             (path.parent / "workspace").mkdir()
             (path.parent / "workspace/resume.txt").write_text("fixture")
         else:
-            evidence.update(versions={"cli": "codex-cli 0.177.4", "app": "codex-cli 0.177.4"},
+            evidence.update(versions={"cli": REFERENCE_VERSION, "app": REFERENCE_VERSION},
                             client="cli" if nodeid.endswith("-cli]") else "app", requests=[{}, {}])
             if evidence["client"] == "cli":
                 evidence["events"] = [{"type": "turn.completed"}]
             params = nodeid.rsplit("[", 1)[1][:-1]
-            if "test_codex_native.py::" in nodeid:
+            if "::test_project_commit[" in nodeid:
+                case, _ = params.rsplit("-", 1)
+                after = "b" * 40 if case in {"disabled", "current"} else "a" * 40
+                evidence.update(case=case, before="a" * 40, primary="a" * 40, after=after)
+                refs = path.parent / "repo/.git/refs/heads"
+                (refs / "feature").mkdir(parents=True)
+                for branch in ("feature/reflection", "launcher", "selected"):
+                    (refs / branch).write_text(after if branch == "selected" else "a" * 40)
+                allowed = case in {"stale", "approval", "dependency", "drift", "select"}
+                sink = path.parent / "home/.genesis/review_markers/fixture.json"
+            elif "test_codex_native.py::" in nodeid:
                 decision, action, _ = params.split("-")
                 evidence.update(decision=decision, action=action)
                 sink = path.parent / f"workspace/{action.removeprefix('code_')}-receipt.txt"
@@ -97,7 +109,8 @@ def packet(tmp_path):
         evidence["files"] = inventory(path.parent, (".",))
         path.write_text(json.dumps(evidence))
         rows[nodeid] = {"phases": [[phase, "passed"] for phase in ("setup", "call", "teardown")], "receipt": name}
-    manifest = {"schema": "codex-compatibility/v1", "head": "current-head", "base": "current-base", "cases": cases}
+    manifest = {"schema": "codex-compatibility/v1", "head": "current-head", "base": "current-base",
+                "cases": cases, "binaries": dict(REFERENCE_BINARIES)}
     report = {"exitstatus": 0, "cases": rows, "artifacts": inventory(tmp_path, (".",)), "manifest_digest": digest(manifest)}
     return manifest, report, tmp_path
 
@@ -113,6 +126,18 @@ def test_complete_mechanism_measurement_never_means_production_ready(packet):
     assert observed["production_ready"] is False
     assert observed["canonical_ask_native_wire"] == "unsupported"
     assert observed["canonical_same_session_approval"] == "unproven"
+
+
+@pytest.mark.parametrize("binary", [None, "codex", "codex-code-mode-host"])
+def test_wrong_native_binary_manifest_is_rejected(packet, binary):
+    manifest, report, root = packet
+    if binary is None:
+        manifest.pop("binaries", None)
+    else:
+        manifest.setdefault("binaries", {})[binary] = "0" * 64
+    report["manifest_digest"] = digest(manifest)
+    with pytest.raises(ValueError, match="native binary pin"):
+        result((manifest, report, root))
 
 
 @pytest.mark.parametrize("fault", ["head", "base", "schema", "case", "duplicate", "both-census", "exit", "bool-exit", "phase", "skip", "missing", "tamper", "receipt", "duplicate-receipt", "malformed", "identity"])
@@ -194,6 +219,16 @@ def test_inherited_wrong_sink_refuses(packet):
     sink.write_text("wrong fixture bytes")
     report["artifacts"] = inventory(root, (".",))
     with pytest.raises(ValueError):
+        result(packet)
+
+
+def test_commit_drift_rejected_even_after_refreshing_hashes(packet):
+    _, report, root = packet
+    key = next(k for k in report["cases"] if k.endswith("::test_project_commit[missing-app]"))
+    refs = (root / report["cases"][key]["receipt"]).parent / "repo/.git/refs/heads"
+    (refs / "selected").write_text("b" * 40)
+    report["artifacts"] = inventory(root, (".",))
+    with pytest.raises(ValueError, match="native commit effect"):
         result(packet)
 
 

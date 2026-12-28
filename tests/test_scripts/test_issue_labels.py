@@ -55,6 +55,7 @@ def test_the_shipped_values_are_the_ruled_set(axes):
         "area:knowledge",
         "area:eval",
         "area:tooling",
+        "area:gates",
         "area:other",
     }
     assert axes.values["source"] == (

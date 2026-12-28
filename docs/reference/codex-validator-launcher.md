@@ -6,11 +6,16 @@ deploy Genesis, or copy credentials from another Codex home. Run it from the
 deployed main checkout after the launcher and its dependencies have merged,
 deployed and passed native qualification on its recorded reference binary.
 
-The native qualification reference is Codex CLI 0.177.4. Other recognizable
-Codex versions warn and continue to the same startup checks; version inequality
-alone does not refuse admission. Missing, failed or unrecognizable clients
-still refuse. Native results apply to their recorded version and binary hash.
-Unknown versions may change tool dispatch despite passing startup inspection.
+The [qualification pin](../../scripts/ci/codex_qualification_pin.toml) is the
+validator's runtime reference. The validator selects the managed executable
+when its release is installed, then verifies the executable and adjacent
+code-mode companion digests before running the version check. The selected
+version must match the pin. A missing or changed managed binary stops launch.
+
+The owner can pass `--allow-unqualified-binary` for a single invocation. This
+selects Codex from PATH and warns if the executable pair or version differs
+from the qualification reference. Source, profile, trust and launch checks
+still apply. See [managed harness versions](harness-version-pins.md).
 
 The validator profile sets `[features] mcp_connection_sharing = false`, and so does
 the native test fixture. From 0.173.0 that feature is on by default: Codex first
@@ -27,7 +32,7 @@ Adding the key changed the generated profile, so a validator home prepared
 before it fails admission with "Validator profile changed" (the profile must
 match byte for byte). To recover, move the old home aside with
 `python -m genesis.trash put ~/.codex-validator --reason ...`, then run
-`prepare` and `login` again; the login lives in that home, so it is redone. The 0.177.4 version update preserves the generated profile.
+`prepare` and `login` again; the login lives in that home, so it is redone. The version pin keeps the generated profile format.
 A home already prepared with the current profile can be reused.
 
 ## Prepare, log in, check and run
@@ -68,17 +73,21 @@ the flag, linked-worktree launches still refuse; the flag itself refuses in main
 
 The branch entry executes, but policy, child guards, MCP servers and Codex cwd
 all target main. Both hook trees and the closed import inventory are physically
-checked in both trees against the qualified commit. Only the two new launcher
-files are omitted from the main comparison; they are still checked in the
-branch. Both tracked trees must be clean. Inherited Git overrides and local
+checked against the qualified commit. The launcher entry points, harness pin
+loader and Codex pin are checked in the branch that uses them. Both tracked
+trees must be clean. Inherited Git overrides and local
 hook-development selection do not reach the child environment.
 
 Pass the flag and qualified commit to every branch operation, including
 `prepare` and `login`. Those operations also require matching dependencies and
 absence of a detected deployment before creating profile state or launching a
-child. Source checks repeat around inspection and before foreground execution.
-Use the direct Codex binary selected for qualification on PATH. Version drift
-warns; this does not transfer earlier qualification evidence to the new binary.
+child. For `check` and `run` the launcher rechecks sources and deployment after
+executable verification and immediately before native inspection. This
+is a point-in-time check. Source checks repeat around inspection and before
+foreground execution.
+The launcher prefers the qualified managed executable pair. If that release is
+absent, the executable pair resolved from PATH must pass the same check.
+`--allow-unqualified-binary` deliberately selects PATH and reports any drift.
 The branch wrapper needs its own `.venv` entry pointing to the existing main
 venv, never an editable installation targeting the branch.
 

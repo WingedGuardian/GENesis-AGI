@@ -119,6 +119,12 @@ _PAUSE_S = 0.25
 _REPORT_DEFERRAL_AFTER = timedelta(days=7)
 _EMBED_ATTEMPTS = 3
 _EMBED_RETRY_DELAY_S = 2.0
+#: The client library's default request timeout is 5 s; under disk pressure a
+#: point write measured 5-10 s (2026-12-16), and an attempt makes ~2,800 writes
+#: (PC-20). A timed-out write is retried: it sets the same values again.
+_QDRANT_TIMEOUT_S = 60
+_QDRANT_WRITE_ATTEMPTS = 3
+_QDRANT_RETRY_DELAY_S = 2.0
 _STATE_NAME = "alias-text-repair-state.json"
 _BACKUP_RE = re.compile(r"alias-text-repair-(\d{8}T\d{6}Z)-(\d+)\.jsonl")
 _PROC = Path("/proc")
@@ -389,10 +395,30 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
+# Qdrant connection/HTTP errors — only genuine unavailability defers (#5914);
+# programming errors (TypeError, AttributeError, etc.) propagate unchanged.
+_QDRANT_ERRORS: tuple[type[Exception], ...] = (ConnectionError, TimeoutError, OSError)
+try:
+    from qdrant_client.http.exceptions import (
+        ResponseHandlingException,
+        UnexpectedResponse,
+    )
+
+    _QDRANT_ERRORS += (UnexpectedResponse, ResponseHandlingException)
+except ImportError:  # pragma: no cover — safety for minimal installs
+    pass
+try:
+    import httpx
+
+    _QDRANT_ERRORS += (httpx.HTTPError,)
+except ImportError:  # pragma: no cover — safety for minimal installs
+    pass
+
+
 def _client():
     try:
-        return get_client()
-    except Exception as exc:  # noqa: BLE001 - unreachable Qdrant is a retry, not a bug
+        return get_client(timeout=_QDRANT_TIMEOUT_S)
+    except _QDRANT_ERRORS as exc:
         raise MigrationDependencyUnavailable(f"Qdrant unreachable: {exc}") from exc
 
 
@@ -473,20 +499,39 @@ def _embed_new(items: list[tuple[str, str, str, dict]]) -> list:
 
 def _write_point(client, collection: str, mid: str, vector, content) -> bool:
     """Update an existing point's vector and payload ``content`` (never an upsert).
-    False when the point is gone (deleted meanwhile, N-3); any other failure raises
-    ``MigrationDependencyUnavailable``."""
+    False when the point is gone (deleted meanwhile, N-3). A failed write is tried
+    again up to ``_QDRANT_WRITE_ATTEMPTS`` times, the same values each time (PC-20);
+    the "is it gone?" probe after a failure is itself retried, since a Qdrant slow
+    enough to time out a write may time out the probe too. After the last attempt a
+    failure raises ``MigrationDependencyUnavailable``."""
     from qdrant_client.models import PointVectors
 
-    try:
-        client.update_vectors(
-            collection_name=collection, points=[PointVectors(id=mid, vector=vector)]
-        )
-        client.set_payload(collection_name=collection, payload={"content": content}, points=[mid])
-    except Exception as exc:  # noqa: BLE001
-        if not _retrieve(client, collection, [mid], ["content"], False):
-            return False
-        raise MigrationDependencyUnavailable(f"Qdrant write failed: {exc}") from exc
-    return True
+    for attempt in range(1, _QDRANT_WRITE_ATTEMPTS + 1):
+        try:
+            client.update_vectors(
+                collection_name=collection, points=[PointVectors(id=mid, vector=vector)]
+            )
+            client.set_payload(
+                collection_name=collection, payload={"content": content}, points=[mid]
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            try:
+                gone = not _retrieve(client, collection, [mid], ["content"], False)
+            except MigrationDependencyUnavailable:
+                if attempt == _QDRANT_WRITE_ATTEMPTS:
+                    raise
+                gone = False  # unknown: retry the write
+            if gone:
+                return False
+            if attempt == _QDRANT_WRITE_ATTEMPTS:
+                raise MigrationDependencyUnavailable(f"Qdrant write failed: {exc}") from exc
+            logger.warning(
+                "%s: Qdrant write for %s failed (attempt %d of %d): %s",
+                MIGRATION_ID, mid, attempt, _QDRANT_WRITE_ATTEMPTS, exc,
+            )
+            time.sleep(_QDRANT_RETRY_DELAY_S * attempt)
+    return True  # unreachable
 
 
 # ── B1: the per-attempt backup ────────────────────────────────────────────────

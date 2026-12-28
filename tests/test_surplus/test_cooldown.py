@@ -159,6 +159,21 @@ async def test_schedule_maintenance_enqueues_when_cooldown_expired(db):
     assert await queue.active_by_type(TaskType.DISK_CLEANUP) == 1
 
 
+async def test_schedule_maintenance_no_longer_queues_dead_letter_replay(db):
+    """#6119: replay is retired, so maintenance stops queueing it. The other
+    three mechanical tasks are still queued."""
+    sched = _make_scheduler(db, maintenance_hours=24)
+    queue = sched._queue
+
+    await sched.schedule_maintenance()
+
+    assert await queue.active_by_type(TaskType.DEAD_LETTER_REPLAY) == 0
+    for task_type in (
+        TaskType.DISK_CLEANUP, TaskType.BACKUP_VERIFICATION, TaskType.DB_MAINTENANCE,
+    ):
+        assert await queue.active_by_type(task_type) == 1
+
+
 # ── schedule_pipeline with cooldown ──────────────────────────────────
 
 

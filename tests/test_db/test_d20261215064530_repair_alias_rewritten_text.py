@@ -66,9 +66,15 @@ class _Qdrant:
         self.fail_after = fail_set_payload_after
         self.on_set_payload = on_set_payload
         self.set_payloads = 0
+        self.time_outs = 0  # the next N set_payload calls time out
+        self.probe_time_outs = 0  # time out the probe after the next N timed-out writes
+        self.probe_armed = False
         self.backed_up = lambda: frozenset()
 
     def retrieve(self, *, collection_name, ids, with_payload=True, with_vectors=False, **_):
+        if self.probe_armed:  # the read right after a timed-out write: the probe
+            self.probe_armed = False
+            raise TimeoutError("timed out")
         out = []
         for pid in ids:
             p = self.points.get(collection_name, {}).get(pid)
@@ -88,6 +94,12 @@ class _Qdrant:
     def set_payload(self, *, collection_name, payload, points, **_):
         if self.fail_after is not None and self.set_payloads >= self.fail_after:
             raise ConnectionError("qdrant went away")
+        if self.time_outs:
+            self.time_outs -= 1
+            if self.probe_time_outs:
+                self.probe_time_outs -= 1
+                self.probe_armed = True
+            raise TimeoutError("timed out")
         self.set_payloads += 1
         for pid in points:
             self.log.append(("qdrant.set_payload", str(pid)))
@@ -205,7 +217,8 @@ def env(tmp_path, monkeypatch):
     box["proc"].mkdir()
     box["client"].backed_up = lambda: _backed_up(box)
     monkeypatch.setattr(mig, "genesis_db_path", lambda: db_path)
-    monkeypatch.setattr(mig, "get_client", lambda: box["client"])
+    monkeypatch.setattr(mig, "get_client", lambda **_: box["client"])
+    monkeypatch.setattr(mig, "_QDRANT_RETRY_DELAY_S", 0.0)
     monkeypatch.setattr(mig, "_backup_dir", lambda: box["backups"])
     monkeypatch.setattr(mig, "_repo", lambda: tmp_path)
     monkeypatch.setattr(mig, "_planning_inputs", lambda repo, aliases: (REFS, [], []))
@@ -356,7 +369,7 @@ def test_a_dependency_failure_writes_nothing(env, monkeypatch):
     assert _texts(env["db"]) == before
     assert json.dumps(env["client"].points, sort_keys=True) == snapshot
 
-    def down():
+    def down(**_):
         raise ConnectionError("refused")
 
     monkeypatch.setattr(mig, "get_client", down)
@@ -515,6 +528,112 @@ def _load_revert(env=None):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_a_timed_out_qdrant_write_is_retried_and_completes(env):
+    """PC-20: a slow Qdrant write (over the client timeout) is retried with the
+    same values; two time-outs in a row still complete the attempt."""
+    env["client"].time_outs = 2
+    mig.migrate()
+    assert env["client"].time_outs == 0
+    assert mig.verify() is True
+
+
+def test_a_probe_that_times_out_after_a_failed_write_is_retried(env):
+    """PC-20: the "is it gone?" probe after a timed-out write can time out too
+    under the same load; that is unknown, not a deferral, while attempts remain."""
+    env["client"].time_outs = 1
+    env["client"].probe_time_outs = 1
+    mig.migrate()
+    assert env["client"].probe_time_outs == 0
+    assert mig.verify() is True
+
+
+def test_qdrant_writes_that_keep_timing_out_defer(env):
+    """PC-20: after the last attempt the write defers as before (next boot)."""
+    env["client"].time_outs = mig._QDRANT_WRITE_ATTEMPTS
+    with pytest.raises(MigrationDependencyUnavailable, match="Qdrant write failed"):
+        mig.migrate()
+
+
+def test_the_repair_client_has_a_long_timeout(env, monkeypatch):
+    """PC-20: the client the repair builds overrides the library's 5 s default."""
+    seen = {}
+
+    def fake_get_client(**kw):
+        seen.update(kw)
+        return env["client"]
+
+    monkeypatch.setattr(mig, "get_client", fake_get_client)
+    mig._client()
+    assert seen == {"timeout": mig._QDRANT_TIMEOUT_S} and mig._QDRANT_TIMEOUT_S >= 30
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(TypeError("_Client() takes no arguments"), id="type_error"),
+        pytest.param(AttributeError("missing attribute"), id="attribute_error"),
+    ],
+)
+def test_client_programming_errors_propagate_unchanged(env, monkeypatch, exc):
+    """#5914: programming errors in get_client() must fail loudly, not defer."""
+
+    def broken(**_):
+        raise exc
+
+    monkeypatch.setattr(mig, "get_client", broken)
+    with pytest.raises(type(exc)) as client_exc:
+        mig._client()
+    assert client_exc.value is exc
+
+    with pytest.raises(type(exc)) as migrate_exc:
+        mig.migrate()
+    assert migrate_exc.value is exc
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: ConnectionError("refused"), id="connection_error"),
+        pytest.param(lambda: TimeoutError("timed out"), id="timeout_error"),
+        pytest.param(lambda: OSError("network unreachable"), id="os_error"),
+        pytest.param(
+            lambda: __import__("httpx").ConnectError("connect failed"),
+            id="httpx_connect_error",
+        ),
+        pytest.param(
+            lambda: __import__("httpx").TimeoutException("read timeout"),
+            id="httpx_timeout",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "qdrant_client.http.exceptions", fromlist=["ResponseHandlingException"]
+            ).ResponseHandlingException(RuntimeError("bad response")),
+            id="qdrant_response_handling",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "qdrant_client.http.exceptions", fromlist=["UnexpectedResponse"]
+            ).UnexpectedResponse(503, "Service Unavailable", b"down", {}),
+            id="qdrant_unexpected_response",
+        ),
+    ],
+)
+def test_client_unavailability_errors_defer(env, monkeypatch, exc_factory):
+    """#5914: genuine Qdrant connection/HTTP errors still defer via MigrationDependencyUnavailable."""
+    exc = exc_factory()
+
+    def down(**_):
+        raise exc
+
+    monkeypatch.setattr(mig, "get_client", down)
+    with pytest.raises(MigrationDependencyUnavailable, match="Qdrant unreachable"):
+        mig._client()
+
+    env["cutoff"].append((CUTOFF, "again"))
+    with pytest.raises(MigrationDependencyUnavailable, match="Qdrant unreachable"):
+        mig.migrate()
 
 
 def test_revert_restores_byte_for_byte_after_a_partial_then_a_second_attempt(env, monkeypatch):

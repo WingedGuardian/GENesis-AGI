@@ -251,6 +251,19 @@ def test_backup_status_proves_sqlite_artifact_for_this_run(sandbox):
     assert status["failure_class"] == "none"
 
 
+def test_a_warning_from_a_passing_check_does_not_fail_the_backup(sandbox):
+    """The verdict is the CLI's stdout: a healthy database whose last-pass record
+    cannot be written (the CLI warns on stderr) still backs up."""
+    _install_curl(sandbox, _CURL_ABSENT)
+    state = sandbox["home"] / ".genesis"
+    (state / "db_integrity_last_ok.json").mkdir(parents=True)
+    proc, status = _run_backup(sandbox, GENESIS_HOME=str(state))
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert status["db_integrity_status"] == "healthy"
+    assert status["sqlite_backup_verified"] is True
+    assert "integrity check stderr:" in proc.stdout
+
+
 def test_missing_integrity_checker_is_indeterminate_not_raw_fallback(sandbox):
     _install_curl(sandbox, _CURL_ABSENT)
     (sandbox["gd"] / ".venv" / "bin" / "python").unlink()
@@ -407,6 +420,28 @@ def test_corrupt_source_refuses_before_backup_state_changes(sandbox):
     assert prior.read_bytes() == b"last-known-good"
     assert _offsite_files(sandbox) == []
     assert (custom_state / "db_quarantine.json").exists()
+    stopped = sandbox["systemctl_calls"].read_text()
+    assert "stop genesis-server.service" in stopped
+    assert "stop genesis-bridge.service" in stopped
+
+
+def test_corruption_the_marker_cannot_record_still_stops_the_writers(sandbox):
+    """The CLI's exit 3 (corrupt, marker unwritable) contains like a marker
+    would, and removes the clean-stop record so the next boot checks first."""
+    _install_curl(sandbox, _CURL_HEALTHY)
+    db = sandbox["gd"] / "data" / "genesis.db"
+    db.write_bytes(b"not a sqlite database")
+    state = sandbox["home"] / "custom-genesis-home"
+    state.mkdir()
+    (state / "db_quarantine.lock").mkdir()  # the marker write raises
+    (state / "db_clean_stop.json").write_text("{}")
+
+    proc, status = _run_backup(sandbox, GENESIS_HOME=str(state))
+
+    assert proc.returncode != 0, proc.stdout
+    assert status["db_integrity_status"] == "corrupt", status
+    assert not (state / "db_quarantine.json").exists()
+    assert not (state / "db_clean_stop.json").exists()
     stopped = sandbox["systemctl_calls"].read_text()
     assert "stop genesis-server.service" in stopped
     assert "stop genesis-bridge.service" in stopped

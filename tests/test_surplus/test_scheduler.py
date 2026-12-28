@@ -473,9 +473,10 @@ async def test_start_and_stop(db):
     assert sched._scheduler.get_job("surplus_brainstorm_check") is not None
     assert sched._scheduler.get_job("surplus_dispatch") is not None
     # Brainstorm (3) + code index (1) + model_eval (1)
-    # + maintenance (4) + j9_eval_batch (1) + analytical (1: gap_clustering)
-    # + pipeline (2: prompt_effectiveness + anticipatory_research step 1) = 13
-    assert await sched._queue.pending_count() == 13
+    # + maintenance (3: dead_letter_replay is retired and no longer queued)
+    # + j9_eval_batch (1) + analytical (1: gap_clustering)
+    # + pipeline (2: prompt_effectiveness + anticipatory_research step 1) = 12
+    assert await sched._queue.pending_count() == 12
     # Stop should not raise
     await sched.stop()
 
@@ -607,6 +608,34 @@ async def test_run_db_integrity_check_healthy_db_no_alarm(db):
     sched._event_bus.emit.assert_not_called()
     cur = await db.execute("SELECT COUNT(*) FROM observations WHERE type = 'db_integrity_failure'")
     assert (await cur.fetchone())[0] == 0
+
+
+async def test_the_weekly_pass_of_an_in_memory_connection_records_nothing(
+    db, tmp_path, monkeypatch
+):
+    """The last-pass record names the file the job's connection checked; the
+    test scheduler's in-memory connection has none, so nothing is recorded."""
+    record = tmp_path / "last_ok.json"
+    monkeypatch.setattr("genesis.db.integrity.last_ok_path", lambda: record)
+    sched, _ = _make_scheduler(db)
+    sched._event_bus = AsyncMock()
+    await sched.run_db_integrity_check()
+    assert not record.exists()
+
+
+async def test_the_weekly_pass_records_the_connections_own_file(db, tmp_path, monkeypatch):
+    import json
+
+    record = tmp_path / "last_ok.json"
+    monkeypatch.setattr("genesis.db.integrity.last_ok_path", lambda: record)
+    checked = tmp_path / "checked.db"
+    object.__setattr__(db, "_db_path", checked)
+    sched, _ = _make_scheduler(db)
+    sched._event_bus = AsyncMock()
+    await sched.run_db_integrity_check()
+    rec = json.loads(record.read_text())
+    assert rec["source"] == "weekly"
+    assert rec["db_path"] == str(checked.resolve())
 
 
 async def test_start_registers_db_integrity_check(db):

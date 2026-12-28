@@ -100,9 +100,10 @@ async def _alert_dead_letter_accumulation(db: aiosqlite.Connection | None, count
                 f"Dead letter queue has {count} STUCK items — pending past their "
                 f"self-heal TTL (threshold: {_DEAD_LETTER_ALERT_THRESHOLD}). Short-"
                 f"TTL self-healing bursts (e.g. chain_exhausted:judge) are excluded, "
-                f"so this is a genuine backlog: the replay/expire drainer is failing "
-                f"or a provider chain is exhausted. Check circuit breaker state, "
-                f"provider health, and the dead_letter_replay surplus task."
+                f"so this is a genuine backlog: the hourly expiry job is not "
+                f"clearing them, or a provider chain is exhausted and failing "
+                f"faster than rows expire. Check circuit breaker state, provider "
+                f"health, and the dead_letter_expiry job."
             ),
             priority="critical",
             created_at=datetime.now(UTC).isoformat(),

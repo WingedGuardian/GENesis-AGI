@@ -15,6 +15,8 @@ State the question, the decision it informs, the required freshness, and what wo
 
 Depth follows the task. Do not add an extra pass merely because the word “research” appears.
 
+**Budget.** If this request needs research: run at most 8 helpers at once, each about 15 web calls, and no more than needed; start helpers in the foreground, several in one message so they run together, and do not end your turn while a helper is still running; answer the question asked at the depth the time allows; if it is wider than the time allows, answer the most important parts and list what you left out.
+
 ## Gather evidence
 
 1. Decompose substantial work into questions whose results can be checked independently. Parallelize only independent searches; follow-ups that depend on an earlier result stay sequential.
