@@ -18,6 +18,10 @@ left inside the hook wrapper's 10s ceiling for the hook's own session-local
 work. The original 2.0s value was validated on an install that silently ran
 no reranker (missing API key), shadow graph expansion, and half the corpus —
 see the #1169 timeout investigation.
+
+With ``proactive.partial_results`` on, the handler passes that budget and the
+decorator's submit stamp to the engine, which then returns what it has before
+the limit instead of being cancelled at it (P9).
 """
 
 from __future__ import annotations
@@ -26,13 +30,17 @@ import logging
 
 from flask import jsonify, request
 
-from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard._blueprint import _async_route, blueprint, route_submitted_at
 
 logger = logging.getLogger(__name__)
 
 
+# The route's limit. The engine's own budget (partial_results) is derived from it.
+ROUTE_BUDGET_S = 4.5
+
+
 @blueprint.route("/api/genesis/hook/recall", methods=["POST"])
-@_async_route(timeout=4.5)
+@_async_route(timeout=ROUTE_BUDGET_S)
 async def proactive_recall():
     """Build proactive injection context for one prompt (hook backend)."""
     from genesis.runtime import GenesisRuntime
@@ -46,7 +54,11 @@ async def proactive_recall():
     if not prompt:
         return jsonify({"error": "prompt required"}), 400
 
-    from genesis.memory.proactive import proactive_context, proactive_enabled
+    from genesis.memory.proactive import (
+        partial_results_enabled,
+        proactive_context,
+        proactive_enabled,
+    )
 
     if not proactive_enabled():
         # Engine turned off in config — a CLEAN empty answer (status "disabled"),
@@ -69,6 +81,11 @@ async def proactive_recall():
     def _as_str_list(value: object) -> list[str]:
         return [str(v) for v in value if v] if isinstance(value, list) else []
 
+    budget = (
+        {"budget_s": ROUTE_BUDGET_S, "started_at": route_submitted_at()}
+        if partial_results_enabled()
+        else {}
+    )
     try:
         result = await proactive_context(
             prompt=prompt,
@@ -76,6 +93,7 @@ async def proactive_recall():
             profile=str(data.get("profile") or "cc_hook"),
             file_keywords=_as_str_list(data.get("file_keywords")),
             suppress_ids=_as_str_list(data.get("suppress_ids")),
+            **budget,
         )
     except RuntimeError:
         # Memory subsystem not initialized yet (partial boot) — 503 so the hook

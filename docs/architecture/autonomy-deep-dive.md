@@ -76,20 +76,21 @@ def bayesian_level(total_successes: int, total_corrections: int) -> int:
     return 1
 ```
 
-**Why Laplace smoothing?** With zero interactions: `1 / 2 = 0.5` — uninformed
-prior. Prevents immediate promotion after a single success while allowing
-reasonable inference from sparse data.
+**Why Laplace smoothing?** With zero interactions: `1 / 2 = 0.50` — uninformed
+prior. Because `bayesian_level` returns `L1` whenever `total == 0` before
+checking the thresholds, a category starts at `L1` until it accrues evidence,
+while still allowing reasonable inference from sparse data.
 
 **Trust progression:**
 
 | Successes | Corrections | Posterior | Level |
 |-----------|-------------|-----------|-------|
 | 0 | 0 | 0.50 | L1 |
-| 1 | 0 | 0.67 | L2 |
-| 2 | 0 | 0.75 | L3 |
+| 1 | 0 | 0.67 | L3 |
+| 2 | 0 | 0.75 | L4 |
 | 5 | 0 | 0.86 | L4 |
-| 10 | 5 | 0.73 | L3 |
-| 50 | 5 | 0.90 | L4 |
+| 10 | 5 | 0.65 | L3 |
+| 50 | 5 | 0.89 | L4 |
 
 Regression is automatic and uncapped: a single correction can drop multiple
 levels if the posterior crosses a threshold. Promotion is **not** automatic —

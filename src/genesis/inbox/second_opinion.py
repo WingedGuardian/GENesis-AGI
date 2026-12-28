@@ -107,7 +107,7 @@ class Opinion:
     source_only: bool = False
     #: The matched item's position among the evaluation's parsed
     #: recommendations, and that item's own action as its vocabulary spells it
-    #: ("" when it is not a vocabulary word, a BUILD item included).
+    #: (``UNLISTED`` for an action outside the list; "" for BUILD or none).
     index: int = -1
     first: str = ""
 
@@ -118,14 +118,18 @@ class Split:
 
     index: int
     title: str  # the first evaluation's item title
-    first: str  # its action
-    second: str  # the second model's; both are vocabulary words
+    first: str  # its action: a vocabulary word or UNLISTED
+    second: str  # the second model's: a vocabulary word
+    #: The item's first ``**Source:**`` URL in the first evaluation, or "".
+    #: It names the page in the follow-up's dedup key and is shown nowhere.
+    source: str = ""
 
 
 @dataclass(frozen=True)
 class Splits:
     """What follow-up creation may take from the second opinion (D5, D20):
-    vocabulary words and the first evaluation's own titles, never model prose."""
+    vocabulary words, the UNLISTED token and the first evaluation's own titles
+    and Source URLs, never model prose."""
 
     items: tuple[Split, ...]
     #: The response file both recommendations are in.
@@ -586,9 +590,23 @@ async def _parse(
     return tuple(opinions), unanswered
 
 
+#: Shown in place of an item's own action when it is not a word of its
+#: class's list: the evaluation's text never reaches a split line or a
+#: follow-up, only vocabulary words and this fixed token (D5, D19).
+UNLISTED = "(unlisted action)"
+
+
 def _own_word(rec: Recommendation) -> str:
+    """The item's own action as its vocabulary spells it, or ``UNLISTED``.
+
+    D18 compares every item but a capability-build one, so an action outside
+    the list is compared too, under the fixed token. "" for BUILD or none.
+    """
     key = normalise_action(rec.action)
-    return {normalise_action(w): w for w in _VOCABULARY[_class(rec)]}.get(key, "")
+    if not key or key == "build":
+        return ""
+    known = {normalise_action(w): w for w in _VOCABULARY[_class(rec)]}
+    return known.get(key, UNLISTED)
 
 
 def _title_key(title: str) -> str:
@@ -730,8 +748,15 @@ def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
     the same parse follow-up creation uses.
     """
     recs = parse_recommendations(output_text)
+    sources = _item_sources(output_text)
     return tuple(
-        Split(o.index, o.title, o.first, o.recommendation)
+        Split(
+            o.index,
+            o.title,
+            o.first,
+            o.recommendation,
+            sources[o.index] if o.index < len(sources) else "",
+        )
         for o in opinion.opinions
         if o.matched
         and o.first
@@ -739,6 +764,17 @@ def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
         and recs[o.index].item_title == o.title
         and normalise_action(o.first) != normalise_action(o.recommendation)
     )
+
+
+def _item_sources(output_text: str) -> list[str]:
+    """Each parsed recommendation's first Source URL, by position, from its
+    own ``## `` section (the sections ``_items`` reads), or ""."""
+    sources = []
+    for n, section in enumerate(_SECTION_RE.split(output_text)):
+        if parse_recommendations(section if n == 0 else "## " + section):
+            urls = _extract_source_urls(section)
+            sources.append(urls[0] if urls else "")
+    return sources
 
 
 def _split_line(split: Split, output_text: str) -> str:

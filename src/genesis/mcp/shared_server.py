@@ -78,7 +78,7 @@ async def serve_shared(settings, *, resolver, loaded_commit, started_at, db_path
         os.environ.pop("GENESIS_SLOT", None)
         app = await build_http_app(resources.server, config=settings.http, resolver=resolver,
             database=resources.database, tracker=resources.tracker, loaded_commit=loaded_commit,
-            started_at=started_at, enabled=enabled)
+            started_at=started_at, enabled=enabled, status_path=status_path)
         address = urlsplit(settings.http.url)
         config = uvicorn.Config(app, host=address.hostname, port=address.port,
             proxy_headers=False, access_log=False, log_level="warning", lifespan="on",
