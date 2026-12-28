@@ -202,6 +202,7 @@ def test_no_interpreter_for_the_reader_is_pending(genesis_root, tmp_path):
 @pytest.mark.parametrize("path", [
     "scripts/lib/cc_version.sh", "scripts/cc_settings_align.sh",
     "scripts/setup_claude_config.py", "config/cc-global-settings.yaml", ".claude/settings.json",
+    "scripts/ci/codex_qualification_pin.toml", "scripts/lib/antigravity_pin.toml", "scripts/lib/harness_align.py",
 ])
 def test_client_policy_input_requires_activation(genesis_root, path):
     from genesis.observability.snapshots.deploy_health import collect_tier2_pending

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -11,7 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from genesis.cc.direct_session import DirectSessionRequest, DirectSessionRunner
-from genesis.cc.managed_session import _HOLD_PARK_S, prepared_metadata, reconcile_orphans
+from genesis.cc.managed_session import (
+    _HOLD_PARK_S,
+    metadata,
+    prepared_metadata,
+    reconcile_orphans,
+)
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, CCOutput
 from genesis.db.crud import cc_sessions
@@ -89,14 +95,126 @@ async def prepare(db, req, sid=None, **changes):
     return sid
 
 
-async def settled(runner, sid):
+# The settlement cap is a qualification bound, not a product deadline: a hit is
+# evidence about the supervisor, never permission to wait longer. It stays 5 s;
+# a hit now reports what was still pending, so a repeat is attributable to an
+# implementation, fixture or resource cause instead of a bare TimeoutError.
+_SETTLE_CAP_S = 5
+
+
+async def settled(runner, sid, cap=_SETTLE_CAP_S):
     task = runner._active[sid]
-    await asyncio.wait_for(asyncio.shield(task), 5)
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), cap)
+    except TimeoutError:
+        if task.done() and not task.cancelled():
+            if (exc := task.exception()) is not None:
+                # The task's own error. Raise it, not the TimeoutError caught
+                # here: when the task failed as the cap fired, that is the cap's.
+                raise exc from None
+            # The task finished just as the cap fired (a loop stall can land
+            # both at once): it settled, so there is nothing to diagnose.
+            await asyncio.sleep(0)
+            return
+        frames = task.get_stack()
+        where = " | ".join(
+            f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}"
+            f" in {frame.f_code.co_name}"
+            for frame in frames
+        ) or ("no Python frame (task done)" if task.done() else "no Python frame")
+        row = None
+        # The stuck task may be holding the receipt connection: the diagnostic
+        # read must never turn the cap hit into a hang of its own.
+        with contextlib.suppress(Exception):
+            row = await asyncio.wait_for(cc_sessions.get_by_id(runner._session_manager.db, sid), 1)
+        meta = metadata(row) if row else {}
+        raise AssertionError(
+            f"managed receipt {sid[:8]} did not settle within {cap}s "
+            f"(elapsed {time.monotonic() - started:.2f}s); "
+            f"status={row['status'] if row else None} "
+            f"native_state={meta.get('native_state')} error={meta.get('error')} "
+            f"result_committed={meta.get('result_committed')} "
+            f"cleanup_unconfirmed={meta.get('cleanup_unconfirmed')}; pending at {where}"
+        ) from None
     await asyncio.sleep(0)
 
 
 async def reached(event):
     await asyncio.wait_for(event.wait(), 5)
+
+
+async def test_settled_cap_hit_reports_pending(db):
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(asyncio.sleep(30))
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=db),
+    )
+    try:
+        with pytest.raises(AssertionError, match="did not settle within 0.05s") as hit:
+            await settled(runner, sid, cap=0.05)
+        # The diagnostics, not just the prefix: where the task was still pending.
+        assert "pending at " in str(hit.value)
+        assert " in sleep" in str(hit.value)
+    finally:
+        task.cancel()
+
+
+async def test_settled_reraises_task_timeout():
+    async def task_timeout():
+        raise TimeoutError
+
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(task_timeout())
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+    with pytest.raises(TimeoutError):
+        await settled(runner, sid)
+
+
+async def test_settled_treats_a_task_done_as_the_cap_fires_as_settled(monkeypatch):
+    """A loop stall can land the cap's TimeoutError after the task already
+    finished successfully: that is a settled task, not a cap hit."""
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(asyncio.sleep(0))
+    await task
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+
+    async def cap_fires(aw, timeout):
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", cap_fires)
+    await settled(runner, sid)
+
+
+async def test_settled_raises_the_task_error_when_it_fails_as_the_cap_fires(monkeypatch):
+    """The same race with a failed task: its own error surfaces, not the cap's
+    TimeoutError."""
+
+    async def boom():
+        raise ValueError("the task's own failure")
+
+    sid = str(uuid.uuid4())
+    task = asyncio.ensure_future(boom())
+    with contextlib.suppress(ValueError):
+        await task
+    runner = SimpleNamespace(
+        _active={sid: task},
+        _session_manager=SimpleNamespace(db=None),
+    )
+
+    async def cap_fires(aw, timeout):
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", cap_fires)
+    with pytest.raises(ValueError, match="the task's own failure"):
+        await settled(runner, sid)
 
 
 async def test_adopt_registers_before_start_hook_and_keeps_receipt(db, native):
@@ -125,6 +243,32 @@ async def test_adopt_registers_before_start_hook_and_keeps_receipt(db, native):
     assert meta["native_state"] == "succeeded"
     assert meta["result_committed"] is True
     assert invoker.run_streaming.await_count == 1
+
+
+async def test_launch_carries_the_stored_deadline_not_the_request(db, native):
+    """#5933 A-1/A-7: the LAUNCH prompt names the stored deadline and the budget,
+    a same-owner turn gets the wrap-up env and the managed-turn marker, and the
+    request (hence the receipt fingerprint) is untouched."""
+    from genesis.cc import turn_deadline as td
+    from genesis.cc.managed_session import fingerprint
+
+    runner, _manager, invoker = native
+    req = request(system_prompt="SAME-OWNER BASE")
+    sid = await prepare(db, req)
+    stored = json.loads((await cc_sessions.get_by_id(db, sid))["metadata"])
+    assert await runner.adopt(sid, req) == sid
+    await settled(runner, sid)
+    launched = invoker.run_streaming.await_args.args[0]
+    deadline = datetime.fromisoformat(stored["deadline_at"])
+    assert f"{deadline:%Y-%m-%d %H:%M} UTC" in launched.system_prompt
+    assert td.BUDGET_PARAGRAPH in launched.system_prompt
+    assert launched.managed_turn is True
+    assert datetime.fromisoformat(launched.env_overrides[td.DEADLINE_ENV]) == deadline
+    assert (
+        launched.env_overrides[td.WRAPUP_ENV] == td.wrapup_at(deadline, req.timeout_s).isoformat()
+    )
+    assert req.system_prompt == "SAME-OWNER BASE"
+    assert fingerprint(req) == stored["managed_fingerprint"]
 
 
 async def test_cancel_before_first_step_has_no_effects(db, native):
@@ -1259,33 +1403,29 @@ async def test_a_launch_failure_frees_the_slot_and_fails_the_receipt(db, native)
     assert runner._semaphore._value == free
 
 
-async def test_usage_is_written_with_the_terminal_state(db, native, monkeypatch):
-    """The usage totals ride in the terminal metadata, before set_turn_totals."""
+async def test_usage_and_totals_land_in_one_statement(db, native, monkeypatch):
+    """#5933 AM-1: the totals columns are written in the same statement as the
+    terminal metadata (they used to follow it as a second write, which a crash in
+    between could lose), so no separate totals write runs on this path. A FAILED
+    run, so the check does not lean on the success path's status write."""
     runner, _, invoker = native
-    invoker.run_streaming.return_value = output(cost_usd=0.3, input_tokens=5, output_tokens=9)
-    failed, release = asyncio.Event(), asyncio.Event()
-    original = cc_sessions.set_turn_totals
-    calls = 0
+    invoker.run_streaming.return_value = output(
+        cost_usd=0.3, input_tokens=5, output_tokens=9, is_error=True, error_message="synthetic"
+    )
 
-    async def flaky_totals(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            failed.set()
-            await release.wait()
-            raise RuntimeError("synthetic: died before totals")
-        return await original(*args, **kwargs)
+    async def separate_write(*_a, **_k):
+        raise AssertionError("totals must ride in the terminal metadata statement")
 
-    monkeypatch.setattr(cc_sessions, "set_turn_totals", flaky_totals)
+    monkeypatch.setattr(cc_sessions, "set_turn_totals", separate_write)
     req = request()
     sid = await prepare(db, req)
     await runner.adopt(sid, req)
-    await reached(failed)
-    meta = json.loads((await cc_sessions.get_by_id(db, sid))["metadata"])
-    assert meta["native_state"] == "succeeded"
-    assert meta["usage"] == {"cost_usd": 0.3, "input_tokens": 5, "output_tokens": 9}
-    release.set()
     await settled(runner, sid)
+    row = await cc_sessions.get_by_id(db, sid)
+    meta = json.loads(row["metadata"])
+    assert meta["native_state"] == "failed"
+    assert meta["usage"] == {"cost_usd": 0.3, "input_tokens": 5, "output_tokens": 9}
+    assert (row["cost_usd"], row["input_tokens"], row["output_tokens"]) == (0.3, 5, 9)
 
 
 async def _relay_run(db, native, tool_names, *, report=None, **changes):

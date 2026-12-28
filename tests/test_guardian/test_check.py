@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +26,7 @@ from genesis.guardian.diagnosis import DiagnosisEngine, DiagnosisResult, Recover
 from genesis.guardian.health_signals import HealthSnapshot, PauseState, SignalResult
 from genesis.guardian.pool import StoragePoolStatus
 from genesis.guardian.state_machine import ConfirmationStateMachine, GuardianState
+from tests.test_guardian._gate_driver import FakeGateChannel, drive_gates, ran_ok
 
 
 @pytest.fixture(autouse=True)
@@ -1202,28 +1204,27 @@ class TestGuardianAlertOnce:
         assert len(restored) == 1, f"expected exactly one restored ping; titles={titles}"
 
 
-def _mock_gate_channel(poll_returns: object) -> MagicMock:
-    """Mock TelegramAlertChannel for the approval gate.
-
-    `send_text` returns a truthy message_id (the poll target is mocked, so the
-    exact id is irrelevant); `send_gate`, the prompt with buttons, records into
-    the same mock so the messages read in order. `poll_for_keyword` yields
-    `poll_returns` — a single str (every gate gets it) or a list (one value
-    consumed per gate).
-    """
-    channel = MagicMock()
-    channel.send_text = channel.send_gate = AsyncMock(return_value=1)
-    channel.close_gate = AsyncMock()
-    if isinstance(poll_returns, (list, tuple)):
-        channel.poll_for_keyword = AsyncMock(side_effect=list(poll_returns))
-    else:
-        channel.poll_for_keyword = AsyncMock(return_value=poll_returns)
-    return channel
+def _drive_patches(channel, signals=None, diagnosis=None):
+    """What both gates touch: the channel, the signals, the second diagnosis."""
+    return (
+        patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
+        patch(
+            "genesis.guardian.check.collect_all_signals",
+            signals or AsyncMock(return_value=_dead_snapshot()),
+        ),
+        patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
+        patch("genesis.guardian.check.write_diagnosis_result"),
+        patch.object(
+            DiagnosisEngine, "diagnose", AsyncMock(return_value=diagnosis or _proposed_diagnosis())
+        ),
+    )
 
 
 class TestTwoGateApproval:
-    """`_execute_recovery_with_approval` — gate everything: no recovery without an
-    APPROVE reply to BOTH gates; self-cancel on genuine recovery; no fixed timeout."""
+    """`_execute_recovery_with_approval` opens Gate 1 and returns; each later
+    tick services the saved question (#5348). Gate everything: no recovery
+    without an APPROVE of BOTH gates; stand down on genuine recovery; no answer
+    times out. The span-of-ticks behaviour itself is in test_gate_spans_ticks.py."""
 
     def _sm(self, config: GuardianConfig) -> ConfirmationStateMachine:
         sm = ConfirmationStateMachine(config)
@@ -1232,44 +1233,42 @@ class TestTwoGateApproval:
         sm._state.first_failure_at = _now_iso()
         return sm
 
+    @staticmethod
+    def _engine() -> MagicMock:
+        engine = MagicMock()
+        engine.execute = AsyncMock(return_value=ran_ok())
+        return engine
+
     @pytest.mark.asyncio
     async def test_approve_then_approve_executes(self, config: GuardianConfig) -> None:
         """APPROVE at both gates → the proposed action runs exactly once."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "APPROVE"])
+        channel = FakeGateChannel()
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine, "diagnose", AsyncMock(return_value=_proposed_diagnosis())
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(channel):
+                stack.enter_context(p)
+            await drive_gates(
                 config,
                 sm,
                 dispatcher,
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                ["APPROVE", "APPROVE"],
             )
 
         recovery_engine.execute.assert_awaited_once()
-        assert channel.poll_for_keyword.await_count == 2  # one reply per gate
-        all_sent = " ".join(str(c.args[0]) for c in channel.send_text.await_args_list)
-        assert "explicitly reauthorizes" not in all_sent
+        assert channel.reads == 2  # one read per gate, each on its own tick
+        assert "explicitly reauthorizes" not in " ".join(channel.texts)
         # _execute_recovery_with_approval delegates flag-clearing to the recovery
         # engine (which clears only on VERIFIED recovery). On APPROVE it must NOT
         # clear the flag itself — recovery_engine is mocked here, so it stays set.
         assert sm.state.down_alert_sent is True
+        assert sm.state.open_gate is None
 
     @pytest.mark.asyncio
     async def test_revert_redirected_to_rollback_when_git_unhealthy(
@@ -1281,49 +1280,41 @@ class TestTwoGateApproval:
         approves (and the engine executes) the action that actually runs — never a
         silent post-approval action swap."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "APPROVE"])
+        channel = FakeGateChannel()
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine,
-                "diagnose",
-                AsyncMock(return_value=_proposed_diagnosis(RecoveryAction.REVERT_CODE)),
-            ),
-            patch(
-                "genesis.guardian.git_watch.container_git_supports_revert",
-                AsyncMock(return_value=False),
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(
+                channel, diagnosis=_proposed_diagnosis(RecoveryAction.REVERT_CODE)
+            ):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.git_watch.container_git_supports_revert",
+                    AsyncMock(return_value=False),
+                )
+            )
+            await drive_gates(
                 config,
                 sm,
                 dispatcher,
                 recovery_engine,
                 _proposed_diagnosis(RecoveryAction.REVERT_CODE),
+                channel,
+                ["APPROVE", "APPROVE"],
             )
 
         recovery_engine.execute.assert_awaited_once()
         executed = recovery_engine.execute.await_args.args[0]
         assert executed.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK
         # The Gate-2 approval prompt must name the redirected action, not the revert.
-        all_sent = " ".join(str(c.args[0]) for c in channel.send_text.await_args_list)
+        all_sent = " ".join(channel.texts)
         assert "SNAPSHOT_ROLLBACK" in all_sent
         assert "REVERT_CODE" not in all_sent
         assert "Approving explicitly reauthorizes those saved peers" in all_sent
-        gate2 = next(
-            c.args[0] for c in channel.send_text.await_args_list if "Proposed:" in c.args[0]
-        )
+        gate2 = next(t for t in channel.texts if "Proposed:" in t)
         assert gate2.index("saved peer permissions") < gate2.index("Tap Approve</b> to execute")
 
     @pytest.mark.asyncio
@@ -1334,40 +1325,34 @@ class TestTwoGateApproval:
         """REVERT_CODE proposal + healthy container git → executed as REVERT_CODE
         (no redirect); the user approves exactly what runs."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "APPROVE"])
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine,
-                "diagnose",
-                AsyncMock(return_value=_proposed_diagnosis(RecoveryAction.REVERT_CODE)),
-            ),
-            patch(
-                "genesis.guardian.git_watch.container_git_supports_revert",
-                AsyncMock(return_value=True),
-            ),
-            patch(
-                "genesis.guardian.recovery.container_on_live",
-                AsyncMock(return_value=False),
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(
+                channel, diagnosis=_proposed_diagnosis(RecoveryAction.REVERT_CODE)
+            ):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.git_watch.container_git_supports_revert",
+                    AsyncMock(return_value=True),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.recovery.container_on_live",
+                    AsyncMock(return_value=False),
+                )
+            )
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(RecoveryAction.REVERT_CODE),
+                channel,
+                ["APPROVE", "APPROVE"],
             )
 
         executed = recovery_engine.execute.await_args.args[0]
@@ -1382,40 +1367,34 @@ class TestTwoGateApproval:
         ladder's next rung, RESTART_CONTAINER, before Gate 2, so the user
         approves what runs; its server start runs the boot repair."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "APPROVE"])
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine,
-                "diagnose",
-                AsyncMock(return_value=_proposed_diagnosis(RecoveryAction.REVERT_CODE)),
-            ),
-            patch(
-                "genesis.guardian.git_watch.container_git_supports_revert",
-                AsyncMock(return_value=True),
-            ),
-            patch(
-                "genesis.guardian.recovery.container_on_live",
-                AsyncMock(return_value=True),
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(
+                channel, diagnosis=_proposed_diagnosis(RecoveryAction.REVERT_CODE)
+            ):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.git_watch.container_git_supports_revert",
+                    AsyncMock(return_value=True),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.recovery.container_on_live",
+                    AsyncMock(return_value=True),
+                )
+            )
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(RecoveryAction.REVERT_CODE),
+                channel,
+                ["APPROVE", "APPROVE"],
             )
 
         executed = recovery_engine.execute.await_args.args[0]
@@ -1434,147 +1413,121 @@ class TestTwoGateApproval:
         """HEAD on `live` with no deploy manifest: the predicate says `other`,
         but the branch alone keeps the revert from running."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "APPROVE"])
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
         async def container(*args, **kwargs):
             if "symbolic-ref" in args[-1]:
                 return (0, "refs/heads/live\n", "")
             return (1, "other\n", "")  # live_checkout.py, no manifest
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine,
-                "diagnose",
-                AsyncMock(return_value=_proposed_diagnosis(RecoveryAction.REVERT_CODE)),
-            ),
-            patch(
-                "genesis.guardian.git_watch.container_git_supports_revert",
-                AsyncMock(return_value=True),
-            ),
-            patch("genesis.guardian.recovery._run_subprocess", container),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(
+                channel, diagnosis=_proposed_diagnosis(RecoveryAction.REVERT_CODE)
+            ):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch(
+                    "genesis.guardian.git_watch.container_git_supports_revert",
+                    AsyncMock(return_value=True),
+                )
+            )
+            stack.enter_context(patch("genesis.guardian.recovery._run_subprocess", container))
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(RecoveryAction.REVERT_CODE),
+                channel,
+                ["APPROVE", "APPROVE"],
             )
 
         executed = recovery_engine.execute.await_args.args[0]
         assert executed.recommended_action == RecoveryAction.RESTART_CONTAINER
-        gate2 = next(
-            c.args[0] for c in channel.send_text.await_args_list if "Proposed:" in c.args[0]
-        )
+        gate2 = next(t for t in channel.texts if "Proposed:" in t)
         assert "RESTART_CONTAINER" in gate2
         assert "REVERT_CODE" not in gate2
 
     @pytest.mark.asyncio
     async def test_deny_at_gate1_does_not_execute(self, config: GuardianConfig) -> None:
-        """DENY at Gate 1 → never diagnose, never execute, episode flag cleared."""
+        """DENY at Gate 1 → never diagnose, never execute; the Deny holds for this
+        outage (#5348: no re-ask until it ends or another signal fails)."""
         sm = self._sm(config)
-        channel = _mock_gate_channel("DENY")
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch.object(DiagnosisEngine, "diagnose", AsyncMock()) as diag,
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(channel):
+                stack.enter_context(p)
+            diag = stack.enter_context(patch.object(DiagnosisEngine, "diagnose", AsyncMock()))
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                ["DENY"],
             )
 
         recovery_engine.execute.assert_not_called()
         diag.assert_not_called()  # DENY at gate 1 → no diagnosis run
-        assert sm.state.down_alert_sent is False  # episode closed → next tick re-diagnoses
+        assert sm.state.open_gate is None
+        assert sm.state.denied_incident == sm.state.first_failure_at
+        assert sm.state.down_alert_sent is True  # the latch stays: no re-ask this outage
 
     @pytest.mark.asyncio
     async def test_deny_at_gate2_does_not_execute(self, config: GuardianConfig) -> None:
         """APPROVE Gate 1 (diagnose) then DENY Gate 2 → action NOT executed."""
         sm = self._sm(config)
-        channel = _mock_gate_channel(["APPROVE", "DENY"])
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine, "diagnose", AsyncMock(return_value=_proposed_diagnosis())
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(channel):
+                stack.enter_context(p)
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                ["APPROVE", "DENY"],
             )
 
         recovery_engine.execute.assert_not_called()
-        assert sm.state.down_alert_sent is False
+        assert sm.state.open_gate is None and sm.state.denied_incident is not None
 
     @pytest.mark.asyncio
     async def test_self_recovery_stands_down_without_executing(
         self,
         config: GuardianConfig,
     ) -> None:
-        """Health returns while waiting at Gate 1 → stand down: no poll, no
-        execution, flag cleared (the no-timeout self-cancel)."""
+        """Health returns while Gate 1 is open → stand down at the next tick: no
+        read, no execution, flag cleared, the message edited (no timeout)."""
         sm = self._sm(config)
-        channel = _mock_gate_channel("APPROVE")  # would approve, but never polled
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_healthy_snapshot()),
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(channel, signals=AsyncMock(return_value=_healthy_snapshot())):
+                stack.enter_context(p)
+            await drive_gates(
                 config,
                 sm,
-                dispatcher,
+                MagicMock(send=AsyncMock()),
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                ["APPROVE"],
             )
 
         recovery_engine.execute.assert_not_called()
-        channel.poll_for_keyword.assert_not_awaited()  # recovered before reading a reply
-        assert sm.state.down_alert_sent is False
+        assert channel.reads == 0  # recovered before reading a reply
+        assert sm.state.down_alert_sent is False and sm.state.open_gate is None
+        assert "recovered" in channel.edits[0][1].lower()
 
     @pytest.mark.asyncio
     async def test_escalate_executes_without_a_gate(self, config: GuardianConfig) -> None:
@@ -1626,128 +1579,124 @@ class TestTwoGateApproval:
             )
 
         recovery_engine.execute.assert_not_called()
+        assert sm.state.open_gate is None
         titles = _alert_titles(dispatcher)
         assert any(
             "approval gate unavailable" in t.lower() or "no telegram" in t.lower() for t in titles
         ), f"expected manual-intervention alert; got {titles}"
 
     @pytest.mark.asyncio
-    async def test_gate1_send_failure_clears_flag_for_retry(
+    async def test_gate1_send_failure_keeps_the_question_and_retries(
         self,
         config: GuardianConfig,
     ) -> None:
-        """A failed Gate-1 prompt send must NOT permanently mute the Guardian: a
-        failed delivery isn't a successful 'alert once', so the flag is cleared and
-        the next cycle retries (recovers from a transient Telegram failure)."""
+        """A failed Gate-1 send keeps the saved question (write-ahead) and says
+        so once; every later tick retries the send, never re-diagnosing."""
         sm = self._sm(config)
-        channel = MagicMock()
-        channel.send_text = channel.send_gate = AsyncMock(return_value=None)  # send fails
-        channel.poll_for_keyword = AsyncMock()
-        channel.close_gate = AsyncMock()
+        channel = FakeGateChannel(send_fails=1)
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            for p in _drive_patches(channel):
+                stack.enter_context(p)
+            await drive_gates(
                 config,
                 sm,
                 dispatcher,
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                [],
             )
+            assert sm.state.open_gate["message_id"] is None
+            assert channel.reads == 0  # never reached the read
+            assert any("could not send" in t.lower() for t in _alert_titles(dispatcher))
+            await drive_gates_tick(config, sm, dispatcher, recovery_engine)
 
         recovery_engine.execute.assert_not_called()
-        channel.poll_for_keyword.assert_not_awaited()  # never reached the poll
-        assert sm.state.down_alert_sent is False  # cleared → next cycle retries
+        assert sm.state.open_gate["message_id"] is not None  # sent on the retry
+        assert len(_alert_titles(dispatcher)) == 1  # said once, not every tick
 
     @pytest.mark.asyncio
-    async def test_gate2_send_failure_clears_flag_for_retry(
+    async def test_gate2_send_failure_keeps_the_question_and_retries(
         self,
         config: GuardianConfig,
     ) -> None:
-        """APPROVE Gate 1, then the Gate-2 prompt send fails → no execution, and
-        the flag is cleared so the next cycle retries instead of going silent."""
+        """APPROVE Gate 1, then the Gate-2 send fails → nothing runs; the saved
+        Gate 2 is sent at the next tick (no second diagnosis)."""
         sm = self._sm(config)
-        channel = MagicMock()
-        # gate1 prompt ok, "Diagnosing…" ok, gate2 prompt FAILS (None)
-        channel.send_text = channel.send_gate = AsyncMock(side_effect=[1, 111, None])
-        channel.poll_for_keyword = AsyncMock(return_value="APPROVE")
-        channel.close_gate = AsyncMock()
+        channel = FakeGateChannel(fail_sends_at=(1,))
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine, "diagnose", AsyncMock(return_value=_proposed_diagnosis())
-            ),
-        ):
-            await _execute_recovery_with_approval(
+        with ExitStack() as stack:
+            patches = _drive_patches(channel)
+            for p in patches:
+                stack.enter_context(p)
+            await drive_gates(
                 config,
                 sm,
                 dispatcher,
                 recovery_engine,
                 _proposed_diagnosis(),
+                channel,
+                ["APPROVE"],
             )
+            assert sm.state.open_gate["stage"] == "gate2"
+            assert sm.state.open_gate["message_id"] is None
+            await drive_gates_tick(config, sm, dispatcher, recovery_engine)
 
         recovery_engine.execute.assert_not_called()
-        assert sm.state.down_alert_sent is False
+        assert sm.state.open_gate["message_id"] is not None
+        assert len(channel.sends) == 3  # Gate 1, the failed Gate 2, its retry
 
     @pytest.mark.asyncio
     async def test_both_gates_carry_buttons_and_lose_them_when_answered(
         self,
         config: GuardianConfig,
     ) -> None:
-        """Gate 1 and Gate 2 go out through send_gate (Approve/Deny buttons), and
-        each gate's buttons are removed once its wait ends."""
+        """Gate 1 and Gate 2 go out through send_gate with their own nonce (Approve/
+        Deny buttons); Gate 1 loses its buttons when approved, Gate 2 is edited
+        (no buttons) when denied."""
         sm = self._sm(config)
-        channel = MagicMock()
-        channel.send_text = AsyncMock(return_value=1)
-        channel.send_gate = AsyncMock(side_effect=[10, 20])
-        channel.close_gate = AsyncMock()
-        channel.poll_for_keyword = AsyncMock(side_effect=["APPROVE", "DENY"])
-        dispatcher = MagicMock()
-        dispatcher.send = AsyncMock()
-        recovery_engine = MagicMock()
-        recovery_engine.execute = AsyncMock()
+        channel = FakeGateChannel(first_id=10)
+        recovery_engine = self._engine()
 
-        with (
-            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
-            patch(
-                "genesis.guardian.check.collect_all_signals",
-                AsyncMock(return_value=_dead_snapshot()),
-            ),
-            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
-            patch("genesis.guardian.check.write_diagnosis_result"),
-            patch.object(
-                DiagnosisEngine, "diagnose", AsyncMock(return_value=_proposed_diagnosis())
-            ),
-        ):
-            await _execute_recovery_with_approval(
-                config, sm, dispatcher, recovery_engine, _proposed_diagnosis(),
+        with ExitStack() as stack:
+            for p in _drive_patches(channel):
+                stack.enter_context(p)
+            await drive_gates(
+                config,
+                sm,
+                MagicMock(send=AsyncMock()),
+                recovery_engine,
+                _proposed_diagnosis(),
+                channel,
+                ["APPROVE", "DENY"],
             )
 
-        gate1, gate2 = (c.args[0] for c in channel.send_gate.await_args_list)
+        (gate1, nonce1, mid1), (gate2, nonce2, mid2) = channel.sends
         assert "Tap Approve" in gate1 and "Tap Approve" in gate2
-        assert not any("Tap Approve" in c.args[0] for c in channel.send_text.await_args_list)
-        assert [c.args[0] for c in channel.close_gate.await_args_list] == [10, 20]
+        assert nonce1 and nonce2 and nonce1 != nonce2
+        assert channel.closed == [mid1]
+        assert [m for m, _ in channel.edits] == [mid2]
         recovery_engine.execute.assert_not_called()  # Gate 2 denied
+
+
+async def drive_gates_tick(config, sm, dispatcher, engine) -> None:
+    """One more tick's service of the open question."""
+    from genesis.guardian import check
+
+    await check._service_gate(
+        config,
+        sm,
+        dispatcher,
+        engine,
+        await check.collect_all_signals(config),
+    )
 
 
 class TestHealthySnapshotWiring:

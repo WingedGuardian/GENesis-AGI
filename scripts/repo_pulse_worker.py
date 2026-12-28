@@ -395,6 +395,12 @@ def _print_verification_log(db_path: str | None, pr_number: int | None) -> None:
 #: is incomplete by construction. MEASURED 2026-10-29 over the last 8 weeks:
 #: 7-day windows held 47-114 merged PRs, so the cap is far from binding here.
 _NEXT_WINDOW_LIMIT = 1000
+# Global cap on 7-day windows per pick, counted across ALL repos: the window
+# loop is sequential and nested per-repo, so a per-repo cap would still scale
+# unboundedly with repo count. 12 windows cover ~3 months of scan depth at a
+# worst case of 12 sequential gh calls; a deeper need fails closed rather
+# than ranking a partial scan (#3839).
+_SCAN_WINDOW_BUDGET = 12
 
 #: `gh pr list --json` fields the pick needs: base and merge commit decide
 #: deployment, the body carries the `E2E:` plan.
@@ -634,6 +640,12 @@ def _print_next_for_validation(
             listed: dict[int, dict] = {}
             k = 0
             while True:
+                if tally["windows"] >= _SCAN_WINDOW_BUDGET:
+                    return (
+                        f"the scan hit its {_SCAN_WINDOW_BUDGET}-window budget "
+                        f"(~{_SCAN_WINDOW_BUDGET} weeks) with rows still unreached — "
+                        f"ranking a partial scan picks the wrong row"
+                    )
                 until = day - timedelta(days=7 * k)
                 since = until - timedelta(days=7)
                 res = await repo_pulse_gh.list_merged_prs(
@@ -662,7 +674,17 @@ def _print_next_for_validation(
                 # merged on it is judged there, where the listing is sure to hold it,
                 # unless this is the last window.
                 floor = since.isoformat() if last else (since + timedelta(days=1)).isoformat()
-                for n in [n for n, r in pending.items() if str(r["merged_at"])[:10] >= floor]:
+                # The floor defers a boundary-day row to the next window because the
+                # listing there is sure to hold it — but only its ABSENCE is uncertain
+                # here. A row the listing already holds carries the same data in either
+                # window, and when the window budget is reached there is no next window:
+                # deferring its judgement would fail a scan whose decisive pick is in
+                # hand (Devin Review BUG on #5977).
+                for n in [
+                    n
+                    for n, r in pending.items()
+                    if str(r["merged_at"])[:10] >= floor or n in listed
+                ]:
                     row = pending.pop(n)
                     pr = listed.get(n)
                     if pr is None:

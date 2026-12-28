@@ -200,6 +200,17 @@ def _emit(notes: list[str | None]) -> None:
         print("genesis_stop_hook: ^ that oversize advisory was this hook", file=sys.stderr)
 
 
+def _stamped_for_another_turn(messages_file: Path, line_timestamp: object) -> bool:
+    """Whether the prompt hook stamped this turn with a time other than the
+    buffer line's: the line was then written by an earlier turn. False when the
+    stamp file is missing, empty or unreadable."""
+    try:
+        stamp = messages_file.with_name("last_prompt_time").read_text().strip()
+    except (OSError, ValueError):  # ValueError: bytes that are not text
+        return False
+    return bool(stamp) and stamp != line_timestamp
+
+
 def main() -> None:
     if not _FLAG.exists():
         return
@@ -232,6 +243,13 @@ def main() -> None:
             if lines:
                 last = json.loads(lines[-1])
                 last_user_msg = last.get("text", "")
+                # The buffer holds only the owner's prompts, so its last line
+                # can be from an earlier turn (this turn's was a task
+                # notification, say). It is this turn's when its timestamp is
+                # the one the prompt hook stamped for this turn; with no
+                # readable stamp the line is read as it always was.
+                if _stamped_for_another_turn(messages_file, last.get("timestamp")):
+                    last_user_msg = ""
         except (json.JSONDecodeError, OSError):
             pass
 

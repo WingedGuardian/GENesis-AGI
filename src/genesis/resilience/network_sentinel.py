@@ -232,7 +232,8 @@ class NetworkSentinel:
         # green: it is the correct fail-OPEN default — with zero connectivity
         # data we must not take degraded-mode actions. Routing to DEGRADED/OFFLINE
         # would make the WATCHDOG suppress zombie restarts (and, at OFFLINE, pause
-        # DLQ replay) on a mere config typo — strictly worse than doing nothing.
+        # the embedding drain) on a mere config typo — strictly worse than doing
+        # nothing.
         if not tuning.dns_tcp_anchors and not tuning.ip_anchors:
             logger.warning(
                 "Network sentinel has zero probe anchors configured — cannot "

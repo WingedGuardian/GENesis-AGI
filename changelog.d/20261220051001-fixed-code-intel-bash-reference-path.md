@@ -1,0 +1,1 @@
+- Skip the optional Python caller hint for Bash searches explicitly targeting non-Python files.

@@ -211,11 +211,21 @@ def test_commented_keys_remain_registered(key):
     )
 
 
-def test_uncommented_keys_are_unaffected(  ):
-    """The control: ordinary assignments must still register exactly as before."""
-    keys = {d.key for d in _parse_example_file()}
-    for key in ("API_KEY_DEEPINFRA", "GENESIS_ENABLE_OLLAMA", "OLLAMA_URL"):
-        assert key in keys, key
+def test_uncommented_keys_are_unaffected():
+    """The control: ordinary assignments must still register exactly as before.
+
+    Every key named here must be shipped UNCOMMENTED in ``secrets.env.example``.
+    ``OLLAMA_URL`` and ``GENESIS_ENABLE_OLLAMA`` were used here previously, but
+    both are commented (optional overrides), so the control exercised the
+    commented path it was meant to contrast with.
+    """
+    by_key = {d.key: d for d in _parse_example_file()}
+    for key in ("API_KEY_DEEPINFRA", "API_KEY_GROQ", "TELEGRAM_BOT_TOKEN"):
+        assert key in by_key, key
+        assert by_key[key].is_optional_override is False, (
+            f"{key} is commented in secrets.env.example, so it no longer "
+            "exercises the uncommented control this test names"
+        )
 
 
 def test_prose_is_not_mistaken_for_a_key():

@@ -459,7 +459,7 @@ _QUEUE_COMMENTS_QUERY = """query($owner:String!, $name:String!, $number:Int!, $a
       comments(first:100, after:$after) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes {
-          authorAssociation body createdAt updatedAt author { login __typename }
+          authorAssociation body createdAt updatedAt lastEditedAt author { login __typename }
           reactions(content:EYES, first:20) { nodes { user { login } } }
         }
       }

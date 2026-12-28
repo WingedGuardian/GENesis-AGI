@@ -13,7 +13,7 @@ from typing import Protocol
 
 import httpx
 
-from genesis.cc.child_env import FUNCTION_HOOKS_ENV
+from genesis.cc.child_env import FUNCTION_HOOKS_ENV, deny_for, single_turn_env
 from genesis.cc.types import CCModel, EffortLevel, model_supports_effort
 from genesis.modules.external.config import IPCConfig
 from genesis.security.output_scanner import (
@@ -317,17 +317,25 @@ class SshIPCAdapter:
         if self._remote_working_dir:
             parts.append(f"cd {shlex.quote(self._remote_working_dir)} &&")
         # A remote Claude Code session is dispatched too: function hooks off
-        # (genesis.cc.child_env), as an env assignment on the remote command.
+        # and, in the headless_background lever's prevent mode, one turn per run
+        # (genesis.cc.child_env), as env assignments on the remote command. The
+        # values come from child_env when the command is built, so no copy
+        # lives here. A remote Claude Code that does not know a name ignores it.
+        # One read of the lever for both the assignments and the deny.
+        one_turn = single_turn_env()
+        assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in one_turn.items())
         parts.append(
-            f"{FUNCTION_HOOKS_ENV}=0 {shlex.quote(self._remote_claude_path)} -p"
+            f"{FUNCTION_HOOKS_ENV}=0 {assignments + ' ' if assignments else ''}"
+            f"{shlex.quote(self._remote_claude_path)} -p"
             f" --model {shlex.quote(model)}"
             f" --output-format json"
             f"{effort_seg}"
             f" --max-turns {turns}"
             f" --dangerously-skip-permissions"
-            # No fork subagents in a dispatched session (genesis.cc.invoker.FORK_DENY).
+            # No fork subagents, and no tool that schedules a later turn
+            # (genesis.cc.child_env.deny_for), as one comma-joined value.
             # Last on the line: the flag is variadic, and the prompt goes in on stdin.
-            f" --disallowedTools {shlex.quote('Agent(fork)')}"
+            f" --disallowedTools {shlex.quote(','.join(deny_for(one_turn)))}"
         )
         return " ".join(parts)
 
