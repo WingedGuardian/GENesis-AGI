@@ -233,8 +233,8 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
             {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": head + "\n\n-----\n\n" + pages},
         ],
-        # An exhausted chain must not queue the owner's note and fetched pages
-        # for a later replay.
+        # An exhausted chain must not store the owner's note and fetched pages
+        # in the dead-letter table.
         suppress_dead_letter=True,
         response_format={"type": "json_object"},
         max_tokens=TOKENS_PER_ITEM * len(items),

@@ -125,6 +125,13 @@
       "type": "Hex High Entropy String",
       "sha1": "b29a7d93acdc1db9d252daef5fea2eabbfa9b721",
       "reason": "Public Antigravity 1.6.2 Linux x64 executable SHA-256 in PR 6055, verified against the release pin in PR 6077."
+    },
+    {
+      "commit": "b96baee0c0d8aca9e0c9ca7271fc4767b510f07f",
+      "path": "COMMIT_MESSAGE",
+      "type": "Hex High Entropy String",
+      "sha1": "971c86c1c3e85928aeaf632ec8a4ff8c17204122",
+      "reason": "Public head commit ID of merged PR 5489, in a merge message on PR 5493's branch. Its SHA-1 matches the detector digest."
     }
   ]
 }

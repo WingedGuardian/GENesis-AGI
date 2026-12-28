@@ -257,7 +257,30 @@ def report_status(home: Path, pin: Pin, *, probe_unmanaged: bool = False) -> str
     return f"{pin.name} pin {pin.version}, managed {managed_version}, PATH {path_state}"
 
 
+def _exec_codex(args: list[str]) -> int:
+    """Dispatch without installing a release or running a PATH command."""
+    if os.environ.get("GENESIS_CC_SESSION") != "1":
+        print("Refusing unmarked Codex dispatch", file=sys.stderr)
+        return 1
+    try:
+        pin = codex_pin()
+        home = Path.home().resolve()
+        release = release_dir(home, pin)
+        selected = _selected_launch(managed_root(home) / "bin/codex", release.parent)
+        if selected != release / "launch":
+            raise ValueError("managed Codex selection does not match pin")
+        verify_binaries(release, pin)
+        binary = str(release / pin.executable)
+        argv = [binary, "--no-daemon", "-c", NATIVE_CODEX_CONFIG, "exec", *args]
+        os.execv(binary, argv)  # noqa: S606 - absolute executable verified above
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        print(f"Managed Codex unavailable: {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--exec-codex"]:
+        return _exec_codex(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--status", action="store_true", help="report versions without installing")
     parser.add_argument("--antigravity", action="store_true", help="install Antigravity on this host")

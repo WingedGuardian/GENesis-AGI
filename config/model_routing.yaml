@@ -1280,19 +1280,26 @@ retry:
   # without timing out (a 503 at ~60s) spends the whole run retrying
   # itself before the walk can reach a fallback. This profile buys
   # fallback instead of retry, like desk_interactive: one attempt per
-  # provider, with the 30s per-attempt timeout the observer passes
-  # (_PER_ATTEMPT_TIMEOUT_SECONDS in session_observer.py), so the
-  # 5-provider chain is 5 x 30s = 150s of attempts inside the 240s run,
-  # leaving headroom for rate-gate waits. max_total_s is the router's
-  # between-attempts gate; a provider admitted just inside it still
-  # finishes its 30s attempt (150 + 30 < 240), so route_call returns —
-  # recording every attempted provider's failure — instead of the run
-  # budget cancelling it mid-call.
+  # provider, with the per-attempt timeout the observer passes (the
+  # setting session_observer.attempt_timeout_s: default 60s, 10 to 70,
+  # config/session_observer.yaml). max_total_s is the router's
+  # between-attempts gate; a provider admitted just inside it, and let
+  # through at once by its rate gate, still finishes the longest allowed
+  # attempt (170 + 70 = 240), so route_call returns — recording every
+  # attempted provider's failure — instead of the run budget cancelling
+  # it mid-call. At the default there are 10s of slack (170 + 60); at 70
+  # there are none. A wait at the provider's rate gate comes AFTER this
+  # gate (60/rpm seconds for each caller queued ahead) and is not covered: the run budget can
+  # then cut the attempt off with its failure unrecorded (#6154). This
+  # holds for a run's first call: a later call gets at most half of what
+  # is left of the run per attempt, which still reaches one fallback. A provider that
+  # hangs to its timeout therefore costs up to 60s, so a call walks at
+  # most three such providers; one that refuses at once costs nothing.
   session_observer:
     max_retries: 0
     base_delay_ms: 300
     max_delay_ms: 5000
-    max_total_s: 150
+    max_total_s: 170
   background:
     max_retries: 4
     base_delay_ms: 1000
