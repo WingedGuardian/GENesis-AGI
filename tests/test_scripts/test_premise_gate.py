@@ -1288,3 +1288,37 @@ def test_rule5_every_label_the_workflow_admits_runs_the_label_job(name: str) -> 
     # skipping the label job (a no-op run can displace a pending real one).
     plan = gate.decide(_event("labeled", "Just a bug report.", labels=[name], label=name))
     assert "premises-missing" in plan.add, name
+
+
+# -- rule 5, 2026-12-16: area:gates is maintainers-only, always ----------------------
+
+
+@pytest.mark.parametrize("invite", ["help wanted", "good first issue", "needs-genesis-instance"])
+@pytest.mark.parametrize("area", ["area:gates", "Area:Gates"])
+def test_rule5_an_invitation_on_a_gates_issue_is_removed_on_open(invite: str, area: str) -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=[invite, "kind:defect", area]))
+    assert invite in plan.remove
+
+
+def test_rule5_design_decided_does_not_reopen_a_gates_issue() -> None:
+    labels = ["help wanted", "kind:defect", "area:gates", "design-decided"]
+    plan = gate.decide(_event("opened", _COMPLETE, labels=labels))
+    assert "help wanted" in plan.remove
+
+
+def test_rule5_moving_an_issue_into_gates_removes_its_invitation() -> None:
+    labels = ["help wanted", "kind:defect", "area:gates"]
+    plan = gate.decide(_event("labeled", _COMPLETE, labels=labels, label="area:gates"))
+    assert "help wanted" in plan.remove
+
+
+def test_rule5_adding_an_invitation_to_a_gates_issue_removes_it() -> None:
+    labels = ["good first issue", "kind:docs", "area:gates"]
+    plan = gate.decide(_event("labeled", _COMPLETE, labels=labels, label="good first issue"))
+    assert "good first issue" in plan.remove
+
+
+def test_rule5_another_area_keeps_its_invitation() -> None:
+    labels = ["help wanted", "kind:defect", "area:tooling"]
+    plan = gate.decide(_event("opened", _COMPLETE, labels=labels))
+    assert "help wanted" not in plan.remove
