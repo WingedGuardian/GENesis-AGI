@@ -1022,8 +1022,13 @@ async def proactive_context(
     suppress_ids: frozenset[str] | list[str] | None = None,
     budget_s: float | None = None,
     started_at: float | None = None,
+    trigger: str = "absent",
 ) -> dict:
     """Build the proactive injection context for one prompt.
+
+    ``trigger`` is the hook's turn kind (``genesis.memory.turn_kind``), saved in
+    the recall trace and used for nothing else; ``absent`` when the caller sent
+    none.
 
     ``budget_s`` / ``started_at`` (P9, the route passes them only with
     ``proactive.partial_results`` on): the route's limit and the monotonic
@@ -1100,6 +1105,7 @@ async def proactive_context(
                     "trace_id": new_trace_id(),
                     "caller": "proactive_endpoint",
                     "profile": profile,
+                    "trigger": trigger,
                     "stance": stance,
                     "budget": budget,
                     "outcome": "skipped:zero_budget",
@@ -1150,6 +1156,7 @@ async def proactive_context(
             "trace_id": new_trace_id(),
             "caller": "proactive_endpoint",
             "profile": profile,
+            "trigger": trigger,
             "stance": stance,
             "budget": budget,
         }
