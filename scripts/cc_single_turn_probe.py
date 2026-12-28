@@ -15,8 +15,11 @@ in a `--settings` env block whose `permissions.deny` is the launch deny list.
 Run 8 uses the command sites' form: the assignments in the process env only and
 the deny as one `--disallowedTools` value. The values are `child_env`'s
 constants, never this install's `headless_background` lever. The env is the
-caller's minus what marks it as a Claude Code or Genesis session or a routed
-model, as a server-launched session's is.
+caller's minus the route pins, every `GENESIS_*` variable, the Claude Code
+session markers and the two inherited defaults that would change what a run
+measures (`BASH_DEFAULT_TIMEOUT_MS`, `CLAUDE_CODE_DISABLE_CRON`), with
+function hooks off, so the session shell it is started from does not shape
+the switches under test.
 
 Each run gets its own folder under `~/tmp/cc-single-turn-probe/<UTC time>-<random>/`
 with its command line, the env values it set, its stream, its stderr and its
@@ -29,9 +32,10 @@ after every run.
 
 Exit status:
   0  every one of the eight runs had exactly one result and exit status 0,
-     listed a readable `init` tool list holding none of the seven watched tools
-     (Workflow and the six future-turn tools), did not time out, and the
-     default-limit run's Bash result was a timeout error. The pin-bump pass.
+     had a readable `init` tool list that names Bash and the deferred CronList
+     and holds none of the seven watched tools (Workflow and the six
+     future-turn tools), did not time out, and the default-limit run's Bash
+     result was a timeout error. The pin-bump pass.
   1  a run failed; the report names it and why.
   2  the binary cannot be run at all, or there is no systemd user manager.
   4  the script itself failed (a traceback is printed) or was stopped: not a verdict.

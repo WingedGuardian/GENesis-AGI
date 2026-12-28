@@ -1,4 +1,4 @@
-"""The pin-bump one-turn probe (#5948, spec D10 and A12 as amended by AM-4).
+"""The pin-bump one-turn probe (#5948, spec D10 and A12 as restated by AM-17 and AM-18).
 
 Every test works on synthetic stream lines; nothing here launches Claude Code.
 """
