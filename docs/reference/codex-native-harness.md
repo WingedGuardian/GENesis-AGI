@@ -8,8 +8,8 @@ with its recorded base and the Linux x64 package named in the
 checks the archive SHA-512 before extraction and checks the SHA-256 of the
 executables in their package layout. Both contained workflows use this image
 and their independent readers require both pinned executable hashes. The
-qualification pin selects a test binary. The validator launcher has a separate
-runtime reference until candidate qualification and installer alignment finish.
+qualification pin also selects the managed Codex release for the
+[installer and updater](harness-version-pins.md).
 
 Execution is inside a read-only, unprivileged container with no network, host
 bind mounts, credentials or capabilities. A unique owned Docker volume retains
@@ -253,9 +253,9 @@ overrides above to select the contained reference. Earlier receipts remain
 historical evidence, and each version change requires fresh qualification.
 The standalone launcher-discovery, role, constructor and shared-quote probes
 still use their 0.177.4 reference. The shared-quote test also binds both binary
-SHA-256 values explicitly. The launcher warns on recognizable versions outside
-its reference and runs startup inspection. Inspection alone cannot establish
-actual tool denial on another version.
+SHA-256 values explicitly. The [validator launcher](codex-validator-launcher.md)
+checks the managed pair before startup inspection. Inspection alone cannot
+establish actual tool denial on another version.
 
 An owned copy of the reference executable also needs the bundled
 `codex-code-mode-host` beside it for `functions.exec` dispatch. Preserve that
@@ -435,3 +435,18 @@ are not relabelled as adapter replays. Review the complete exception list rather
 than adding direct-suite passes to the replay count. Receipts contain local
 fixture paths and belong outside the repository. This is subprocess compatibility
 qualification, separate from the pinned native-client harness above.
+
+### Codex 0.180.0 qualification
+
+The candidate changes the default approval reviewer for eligible workspace
+sessions. Check the effective reviewer with explicit user policy, the owner
+profile and the dispatched profile. Preserve the previous release's evidence
+separately. Both contained workflows and their independent readbacks must
+pass on the candidate before promotion. A local version probe or successful
+validator startup cannot substitute for that evidence.
+
+Voice installations additionally need a matching full package and relay.
+Verify both native files against the pin, use the launcher's interpreter for
+bridge status, and test audio against an isolated server of the same build.
+Require an attended spoken exchange in the candidate terminal before adopting
+the new command. Keep the previous launcher if any check fails.

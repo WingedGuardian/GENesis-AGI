@@ -251,8 +251,9 @@ class WatchdogChecker:
             # Check for zombie schedulers: process alive but scheduler dead.
             zombie = self._check_scheduler_heartbeats(status)
             if zombie:
-                # Don't restart during heavy workload — staleness is expected
-                # (dream cycle runs 15-35 min, during which surplus doesn't dispatch).
+                # Don't restart during heavy workload — staleness is expected.
+                # A weekly dream run takes an hour or more and keeps renewing the
+                # flag while it works, for at most 6 hours (#6092).
                 heavy = status.get("heavy_workload")
                 if heavy:
                     logger.info(

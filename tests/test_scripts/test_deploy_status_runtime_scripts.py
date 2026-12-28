@@ -102,6 +102,10 @@ EXEMPT: dict[tuple[str, str], str] = {
         "loaded afresh by the shared MCP service (genesis_mcp_server.py "
         "--shared-service), a separate process; genesis-server never imports it"
     ),
+    ("mcp/shared_settings.py", "scripts/genesis_mcp_server.py"): (
+        "the ordinary health launcher path, compared against the candidate "
+        "argv; never imported, run or read"
+    ),
     ("cc/invoker.py", "scripts/hooks/cc_span_hook.py"): (
         "registered as a PostToolUse hook for the Claude Code sessions the server "
         "launches; it runs inside those sessions, never in the server"
@@ -145,6 +149,9 @@ EXEMPT: dict[tuple[str, str], str] = {
     ("observability/snapshots/deploy_health.py", "scripts/update.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/hooks"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/lib/cc_version.sh"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/ci/codex_qualification_pin.toml"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/lib/antigravity_pin.toml"): _TIER2,
+    ("observability/snapshots/deploy_health.py", "scripts/lib/harness_align.py"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/install_guardian.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/guardian-gateway.sh"): _TIER2,
     ("observability/snapshots/deploy_health.py", "scripts/lib/host_swap.sh"): _TIER2,
@@ -421,6 +428,9 @@ def _named_by_listed(listed: list[str]) -> set[str]:
         source = (REPO / path).read_text(encoding="utf-8")
         if path.endswith(".py"):
             tree = ast.parse(source)
+            # Managed dispatch reads the pin from the scripts root on every exec.
+            if path == "scripts/lib/harness_align.py" and "ci/codex_qualification_pin.toml" in _chains(REPO / path):
+                named.add("scripts/ci/codex_qualification_pin.toml")
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     tops = [a.name.split(".")[0] for a in node.names]
@@ -683,6 +693,8 @@ _RELOAD = (
     "scripts/hooks/secret_scrub.py",
 )
 _FRESH = (
+    "scripts/lib/harness_align.py",
+    "scripts/ci/codex_qualification_pin.toml",
     "scripts/disk_reclaim.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
@@ -703,6 +715,7 @@ _FRESH = (
     "scripts/hooks/main_checkout_guard.py",
     "scripts/hooks/hook_input.py",
     "scripts/hooks/hook_output.py",
+    "scripts/hooks/turn_deadline_hook.py",
     "scripts/hooks/resume_mark_strip.py",
     "scripts/lib/disk_guardian.sh",
     "scripts/tmp_watchgod.sh",

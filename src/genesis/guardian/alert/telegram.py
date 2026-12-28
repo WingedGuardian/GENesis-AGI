@@ -374,8 +374,8 @@ class TelegramAlertChannel(AlertChannel):
             })
         if result and len(result) >= 100:
             logger.warning(
-                "getUpdates returned its 100-update maximum: a gate tap may be past it "
-                "(a typed reply still reaches the Guardian)",
+                "getUpdates returned its 100-update maximum: a gate tap or typed reply "
+                "past it is not read until older updates are acknowledged or expire",
             )
         return False, taps
 

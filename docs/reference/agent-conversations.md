@@ -194,6 +194,36 @@ session, so the caller writes a self-contained brief. A completed task whose rep
 a credential comes back with `replyError: disclosure_refused` and no text; the
 client says so rather than returning an empty answer.
 
+When a call fails, the result says where:
+
+| Result | Meaning |
+|---|---|
+| `"error": "client"`, with `detail` | The client itself failed before or while talking to Genesis; `detail` is the exception. Genesis may be fine. |
+| the same, with `note` | A file or module the client needs is missing: usually its own environment was removed while it ran, less often a file it was pointed at (a CA bundle, say) does not exist. Reconnect the MCP server in the harness; retrying the call will not help. |
+| `"error": "transport"`, with `detail` | The request or its response was lost. It may still have taken effect on Genesis. |
+| `"status": <n>`, with `error` | Genesis answered with that HTTP status; `error` is its body. |
+
+A failed `genesis_ask` still carries its `message_id` (and the `context_id` it
+was given), so the retry reuses them. `genesis_health` adds `step` to a failure:
+`client`, `transport`, `credential` (401 or 403) or `http` (any other status).
+A `genesis_inbox` call that fails part-way may already have acknowledged some
+ids; passing them again is safe. The client writes the traceback of a client
+error to its stderr, where the harness keeps MCP server logs. A failure inside
+the MCP library itself (argument validation, serializing the result) is outside
+the client's reach: it comes back as the library's own tool error, or, if the
+library's error path fails too, as the harness's internal error.
+
+On a machine that has a Genesis checkout, launch the client with that
+checkout's venv Python instead of `uv run --script`:
+
+```bash
+claude mcp add --scope user genesis-peer -e GENESIS_PEER_URL=https://YOUR-HOST/v1/agent/a2a -e GENESIS_PEER_TOKEN=<value> -- /path/to/checkout/.venv/bin/python /path/to/checkout/scripts/genesis_peer_mcp.py
+```
+
+`uv run --script` keeps the client's environment in uv's cache. If that cache is
+cleaned while the server runs, the next call fails with the `note` above until
+the server is reconnected; the venv has the same libraries and is not a cache.
+
 ## Collect from another Genesis (automatic)
 
 Two Genesis installs owned by the same person can converse with no person in
@@ -262,6 +292,11 @@ acted, so it is never retried by itself: it is kept as `limited` (detail
 `interrupted`) with one alert, its conversation pauses behind it, and
 `peers collected release` runs it again (`drop` discards it). A turn the restart
 caught before it started (no child process ran) gets the ordinary retry. A
+turn cut off at its deadline after its child started is not retried either: its
+partial answer is the reply, and when that partial cannot be served the asker
+is told the request was cut off at its deadline and nothing could be returned,
+and the owner gets one alert (it says so when the partial was too large). One cut off at its
+deadline before its child started gets the ordinary retry. A
 canceled turn is not retried and gets no reply. Each state change and its owner
 alert are written together, so a held message always comes with its alert.
 
@@ -409,6 +444,21 @@ rechecks its existing breaker and ceiling before hooks or execution. Native
 profile/roster model selection still applies; interact currently pins Opus before
 normal roster handling, so a requested tier is not a guaranteed provider/model.
 
+A turn knows its deadline (#5933). At launch its system prompt names the deadline
+(receipt time plus `timeout_s`) and the wrap-up time: 25% of the time before the
+deadline and at least 10 minutes before it, or half the turn for a turn of 10
+minutes or less. The line is built after the provider readiness checks, as the
+last step before the launch; a time under two minutes away is given in seconds.
+A turn with
+tools also gets a research budget (at most 8 helpers at once, about 15 web calls
+each, foreground helpers, do not end the turn while one runs). A same-owner turn
+additionally runs with at most 8 helpers at once, no nested helpers, no Workflow
+tool and at most 120 WebSearch calls (per turn, in its injected settings), and a
+hook tells its main agent and each
+helper to stop gathering after the wrap-up time and again at 10 and 5 minutes
+left. A contained turn gets the deadline line only. None of this enters the
+request, so a retried message still matches its receipt.
+
 An enrolled same-owner voice integration with `owner_relay=allow` may set the
 send request's top-level `metadata.voiceProvenance` to `"owner_live_voice"`.
 Send one nonblank text part of at most 4,096 UTF-8 bytes, containing the live
@@ -512,8 +562,12 @@ messages are always summaries of native metadata, never labeled full results.
 
 Full result fetch checks the derived UUID artifact, file type, symlinks, UTF-8,
 a 2 MiB disclosure limit and the SHA-256 committed at finalization.
-Missing/partial/uncommitted/oversized or rewritten artifacts are explicitly
-unavailable; a truncated metadata head is never returned as full.
+Missing, uncommitted, oversized or rewritten artifacts are explicitly
+unavailable, and so is a partial one, with one exception: the partial answer a
+turn cut off at its deadline commits (metadata `deadline_partial`) is served
+under the same checks and marked `replyIsPartial` in the task metadata, which
+the client returns as `reply_is_partial`. A truncated metadata head is never
+returned as full.
 Whole result and summary disclosure use bounded credential/path scanning,
 including decoded and embedded JSON. Malformed plausible JSON and compound JSON
 mapping keys may be refused. This is the existing deterministic pattern policy,

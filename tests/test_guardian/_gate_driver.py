@@ -24,7 +24,8 @@ class FakeGateChannel:
     dest_fingerprint = "fake-dest"
 
     def __init__(
-        self, sm=None, *, send_fails: int = 0, fail_sends_at=(), first_id: int = 100,
+        self, sm=None, *, send_fails: int = 0, fail_sends_at=(), lost_ids_at=(),
+        first_id: int = 100,
     ) -> None:
         self.sm = sm
         self.sends: list[tuple[str, str | None, int | None]] = []  # (text, nonce, message id)
@@ -39,6 +40,8 @@ class FakeGateChannel:
         self.edit_ok = True
         self._send_fails = send_fails
         self._fail_at = set(fail_sends_at)  # 0-based indexes of send_gate calls that fail
+        # Delivered, but the answer never came back (a timeout after delivery).
+        self._lost_at = set(lost_ids_at)
         self._gate_sends = 0
         self._ids = itertools.count(first_id)
         self._update_ids = itertools.count(5000)
@@ -53,7 +56,7 @@ class FakeGateChannel:
             return None
         mid = next(self._ids)
         self.sends.append((text, nonce, mid))
-        return mid
+        return None if index in self._lost_at else mid
 
     async def send_text(self, text: str) -> int | None:
         self.texts.append(text)

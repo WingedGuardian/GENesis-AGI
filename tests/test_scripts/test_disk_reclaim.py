@@ -172,6 +172,14 @@ class TestLastResortTier:
         ):
             return _mod.main()
 
+    def test_uv_cache_is_never_a_target(self):
+        # Running `uv run`/`uvx` tools load files from it (#6030). A target
+        # inside it, or an ancestor of it (~/.cache), would delete it too.
+        uv = (_mod.HOME / ".cache" / "uv").resolve()
+        for t in _mod._CACHE_TARGETS:
+            p = t.path.resolve()
+            assert p != uv and uv not in p.parents and p not in uv.parents, t
+
     def test_index_caches_are_last_resort_tier(self):
         tiers = {
             t.tier

@@ -330,11 +330,12 @@ async def schedule_maintenance(sched: SchedulerContext) -> None:
     """Enqueue mechanical infrastructure maintenance tasks if none active."""
     from genesis.surplus.types import ComputeTier, TaskType
 
-    # Mechanical tasks only — no LLM needed, run every maintenance_hours
+    # Mechanical tasks only — no LLM needed, run every maintenance_hours.
+    # DEAD_LETTER_REPLAY is retired and no longer queued (its executor is a
+    # no-op kept for tasks queued before the upgrade).
     maintenance_tasks = [
         (TaskType.DISK_CLEANUP, 0.4, "preservation"),
         (TaskType.BACKUP_VERIFICATION, 0.7, "preservation"),
-        (TaskType.DEAD_LETTER_REPLAY, 0.5, "cooperation"),
         (TaskType.DB_MAINTENANCE, 0.3, "competence"),
     ]
     for task_type, priority, drive in maintenance_tasks:

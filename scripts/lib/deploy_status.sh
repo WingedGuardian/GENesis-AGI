@@ -38,6 +38,8 @@ _RUNTIME_RELOAD_SCRIPTS=(
 )
 # Read or run afresh on every use, so a new copy is live at once, no restart:
 _RUNTIME_FRESH_SCRIPTS=(
+    scripts/lib/harness_align.py            # run by util/codex_cli.py on every managed dispatch
+    scripts/ci/codex_qualification_pin.toml # read by that child before executing Codex
     scripts/disk_reclaim.py               # run by autonomy/remediation.py
     scripts/cc-slot.sh                    # run by board/launcher (a systemd-run unit per launch)
     scripts/premise_gate.py               # run by board/launcher/probes.py per Build move
@@ -58,6 +60,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/hooks/main_checkout_guard.py  # registered by cc/invoker.py for dispatched sessions
     scripts/hooks/hook_input.py           # imported by main_checkout_guard.py on every run
     scripts/hooks/hook_output.py          # imported by main_checkout_guard.py to emit a note
+    scripts/hooks/turn_deadline_hook.py   # registered by cc/turn_deadline.py (through cc/invoker.py) for same-owner managed turns; run afresh on every tool call
     scripts/hooks/resume_mark_strip.py    # imported by cc/resume_marker/sweep.py in each morning sweep's child process
     scripts/lib/disk_guardian.sh          # sourced by util/disk_headroom.py on every free-space check
     scripts/tmp_watchgod.sh               # sourced by util/disk_headroom.py for the watchdog's tiers

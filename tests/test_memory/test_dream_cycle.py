@@ -2376,3 +2376,77 @@ class TestCrossWingScan:
 
         assert mock_vec.call_args.args[1] == ["alpha-0", "alpha-1", "beta-0", "beta-1"]
         assert (findings, errors) == ([], {})
+
+
+@pytest.mark.asyncio
+async def test_a_clustering_chunk_renews_only_when_most_of_its_searches_answered(db, monkeypatch):
+    """Real clustering code, fake search: progress follows the majority rule (#6092)."""
+    from genesis.memory import dream_cycle
+
+    buckets = {
+        ("memory", "ok"): ["ok1", "ok2", "ok3"],  # 3 of 3 answer: renews
+        ("memory", "dead"): ["dead1", "dead2", "dead3"],  # all fail: no renewal
+        ("memory", "mostly"): ["ok4", "dead4", "dead5"],  # 1 answers, 2 fail: none
+        ("memory", "half"): ["ok5", "ok6", "dead6"],  # 2 answer, 1 fails: renews
+        ("memory", "tie"): ["ok7", "dead7"],  # 1 answers, 1 fails: a tie does not renew
+    }
+    ids = [pid for pids in buckets.values() for pid in pids]
+    by_vector = {float(i): pid for i, pid in enumerate(ids)}
+    events: list[str] = []
+    on_loop_thread: list[bool] = []
+
+    def fake_search(_client, *, query_vector, **_kwargs):
+        pid = by_vector[query_vector[0]]
+        events.append(pid)
+        if pid.startswith("dead"):
+            raise TimeoutError("timed out")
+        return []
+
+    def progress():
+        on_loop_thread.append(threading.current_thread() is threading.main_thread())
+        events.append("progress")
+
+    async def fake_entity_resolution(**kwargs):
+        assert kwargs["progress"] is progress  # the same callback is handed on
+        events.append("entity_resolution")
+        return {}
+
+    monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
+    monkeypatch.setattr(dream_cycle, "MAX_BUCKET_SIZE", 3)
+    monkeypatch.setattr(dream_cycle, "_read_mem_available_mb", lambda: None)
+    monkeypatch.setattr(
+        dream_cycle, "_scroll_and_group",
+        AsyncMock(return_value={key: [{"id": pid} for pid in pids] for key, pids in buckets.items()}),
+    )
+    monkeypatch.setattr(
+        dream_cycle, "_batch_get_vectors",
+        lambda _q, point_ids, **_k: {pid: [float(ids.index(pid)), 0.0] for pid in point_ids},
+    )
+    monkeypatch.setattr("genesis.qdrant.collections.search", fake_search)
+    monkeypatch.setattr(dream_cycle, "_cross_wing_scan", AsyncMock(return_value=([], {})))
+    monkeypatch.setattr(
+        "genesis.memory.dream_entity_scan.run_entity_resolution", fake_entity_resolution,
+    )
+    for path in (
+        "dream_link_repair.run_link_repair",
+        "dream_orphan_detection.run_orphan_detection",
+        "dream_centrality.run_centrality_recompute",
+    ):
+        monkeypatch.setattr(f"genesis.memory.{path}", AsyncMock(return_value={}))
+
+    report = await run(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=AsyncMock(), dry_run=True,
+        progress=progress,
+    )
+
+    assert events == [
+        "ok1", "ok2", "ok3", "progress",
+        "dead1", "dead2", "dead3",
+        "ok4", "dead4", "dead5",
+        "ok5", "ok6", "dead6", "progress",
+        "ok7", "dead7",
+        "entity_resolution",
+    ]
+    assert on_loop_thread == [True, True]
+    assert report["clustering"]["failure_counts"] == {"search/TimeoutError": 7}
+
