@@ -62,6 +62,15 @@ UNSET_SENTINELS = ("", "None", "NA")
 # Provider types that need NO API key (local backends) — excluded from the LLM leg.
 _KEYLESS_PROVIDER_TYPES = frozenset({"ollama", "lmstudio"})
 
+# Provider types wired only as LATE FALLBACKS — excluded from the LLM leg. They
+# are chain-referenced, but only at the tail of some free chains (NVIDIA NIM),
+# so an install holding only that key has no provider on most call sites and
+# must not pass the floor. This is the one hand-kept exception to deriving the
+# leg from the chains, so a test fails the day an excluded type is no longer
+# behind a keyed provider on every chain it sits in (then it is no longer
+# fallback-only and the entry must go).
+_FALLBACK_ONLY_PROVIDER_TYPES = frozenset({"nvidia_nim"})
+
 # Only used if the routing config can't be loaded: the key names for the currently
 # chain-referenced cloud provider types, so the floor degrades to "reasonable",
 # never "empty". (The live path derives this from the merged config.)
@@ -196,7 +205,8 @@ def _chain_referenced_cloud_provider_types() -> tuple[str, ...]:
     install-local ``model_routing.local.yaml`` overlay + env expansion are honored,
     exactly as the runtime sees them), then reduced to the provider types referenced
     by at least one call-site ``chain`` — a declared-but-unchained provider is never
-    routed, so its key must not satisfy the floor. Local/keyless types are excluded.
+    routed, so its key must not satisfy the floor. Local/keyless types and
+    fallback-only types (``_FALLBACK_ONLY_PROVIDER_TYPES``) are excluded.
 
     Cached — the routing config is static at runtime. Returns ``()`` on any load
     failure, which signals the static fallback.
@@ -218,7 +228,11 @@ def _chain_referenced_cloud_provider_types() -> tuple[str, ...]:
     types: set[str] = set()
     for name in referenced:
         prov = cfg.providers.get(name)  # cfg.providers holds only ENABLED providers
-        if prov is not None and prov.provider_type not in _KEYLESS_PROVIDER_TYPES:
+        if (
+            prov is not None
+            and prov.provider_type not in _KEYLESS_PROVIDER_TYPES
+            and prov.provider_type not in _FALLBACK_ONLY_PROVIDER_TYPES
+        ):
             types.add(prov.provider_type)
     return tuple(sorted(types))
 

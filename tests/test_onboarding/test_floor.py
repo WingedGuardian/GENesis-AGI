@@ -137,9 +137,9 @@ def test_anthropic_key_does_not_satisfy_llm_leg(monkeypatch):
 
 
 def test_nvidia_only_does_not_satisfy_llm_leg(monkeypatch):
-    # nvidia-nim-deepseek is still declared and enabled, but since 2026-10-07 no
-    # call-site chain references it (the account never answered), so an NVIDIA-only
-    # install has no usable cloud LLM: the same rule as the Qwen case below.
+    # NVIDIA NIM is wired only as a late fallback on a few free chains
+    # (_FALLBACK_ONLY_PROVIDER_TYPES), so an NVIDIA-only install has no provider
+    # on most call sites and does not satisfy the LLM leg.
     _oauth(monkeypatch, True)
     assert compute_floor({"API_KEY_NVIDIA_NIM": "x"}).llm_key_present is False
 
@@ -210,9 +210,37 @@ def test_config_derivation_only_chain_referenced_cloud_types():
     # Declared+enabled but referenced by NO chain → excluded:
     assert "qwen" not in types and "openai" not in types
     assert "xai" not in types and "minimax" not in types
+    # Chain-referenced, but only as a late fallback → excluded:
     assert "nvidia_nim" not in types
     # Disabled providers are absent from cfg.providers entirely:
     assert "github" not in types
+
+
+def test_fallback_only_exclusions_stay_behind_a_keyed_provider():
+    """_FALLBACK_ONLY_PROVIDER_TYPES is a hand-kept exception to deriving the LLM
+    leg from the chains, so it must not go stale: wherever a listed type sits in
+    a chain, a key-requiring provider of a counted type sits before it. The day
+    that fails (a listed type heads a chain, or only keyless or excluded
+    providers precede it) it is a primary route there, and its key should
+    satisfy the floor like any other."""
+    from genesis.routing.config import load_config
+
+    excluded = floor_mod._FALLBACK_ONLY_PROVIDER_TYPES
+    uncounted = excluded | floor_mod._KEYLESS_PROVIDER_TYPES
+    cfg = load_config(floor_mod._ROUTING_CONFIG_PATH, check_api_keys=False)
+    for name, call_site in cfg.call_sites.items():
+        types = [
+            cfg.providers[p].provider_type
+            for p in (getattr(call_site, "chain", ()) or ())
+            if p in cfg.providers
+        ]
+        first = next((i for i, t in enumerate(types) if t in excluded), None)
+        if first is None:
+            continue
+        assert any(t not in uncounted for t in types[:first]), (
+            f"{name}: a {types[first]} provider is not behind any counted keyed "
+            "provider; drop it from _FALLBACK_ONLY_PROVIDER_TYPES"
+        )
 
 
 def test_key_pattern_parity_with_runtime(monkeypatch):
