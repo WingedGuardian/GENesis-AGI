@@ -9,11 +9,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from genesis.campaigns import runner as runner_mod
 from genesis.campaigns.runner import CampaignRunner, _check_session_status
 from genesis.db.crud import campaigns as crud
 from genesis.db.crud import cc_sessions
 
 pytestmark = pytest.mark.asyncio
+
+
+_NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _NOW.astimezone(tz)
+
+
+@pytest.fixture(autouse=True)
+def frozen_clock(monkeypatch):
+    monkeypatch.setattr(runner_mod, "datetime", _FrozenDatetime)
 
 
 @pytest.fixture
@@ -24,7 +39,7 @@ def runner(db):
 
 
 async def _session(db, sid, status, *, reason=None, metadata=None):
-    now = datetime.now(UTC).isoformat()
+    now = _NOW.isoformat()
     await cc_sessions.create(
         db, id=sid, session_type="background_task", model="sonnet",
         effort="medium", source_tag="campaign", started_at=now, last_activity_at=now,
@@ -39,7 +54,7 @@ async def _session(db, sid, status, *, reason=None, metadata=None):
 async def _pending_campaign(db, tmp_path, *, age=timedelta(hours=1)):
     doc = tmp_path / "strategy.md"
     doc.write_text("# Test strategy\n")
-    started = (datetime.now(UTC) - age).isoformat()
+    started = (_NOW - age).isoformat()
     await crud.create_campaign(
         db, id="camp", name="camp", strategy_doc_path=str(doc),
         cron_cadence="0 */6 * * *", created_at=started, pre_checks="[]",
@@ -102,7 +117,7 @@ async def test_expired_session_still_held_by_runner_is_waited_on(db, runner, tmp
 
 
 async def test_expired_park_delivery_reads_as_failure(db):
-    now = datetime.now(UTC).isoformat()
+    now = _NOW.isoformat()
     await _session(db, "sess-old", "failed", metadata={"park_id": "rlp-1"})
     await db.execute(
         """INSERT INTO cc_rate_limit_parks
@@ -161,7 +176,7 @@ async def test_short_wait_stays_quiet(db, runner, tmp_path):
 
 async def test_expired_session_with_open_park_is_waited_on(db):
     # park_id was stored but the write of `failed` was lost, so the row expired.
-    now = datetime.now(UTC).isoformat()
+    now = _NOW.isoformat()
     await _session(db, "sess-old", "expired", reason="expired_idle", metadata={"park_id": "rlp-1"})
     await db.execute(
         """INSERT INTO cc_rate_limit_parks
