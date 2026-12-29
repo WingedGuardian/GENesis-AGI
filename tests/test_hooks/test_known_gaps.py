@@ -94,6 +94,31 @@ def test_state_reads_the_section_as_the_convention_defines_it(body, kind, readab
     assert _kind(body, readable) == kind
 
 
+TRAILER_LABELS = (
+    "Opened-by-session",
+    "Opened-by-session-correction",
+    "Ledger",
+    "Follow-up",
+    "E2E",
+    "Spec",
+    "Spec check",
+    "Amended",
+    "Departures",
+    "Shape",
+    "Replaces",
+    "Split",
+    "Outcome",
+    "Review lane",
+    "Skip list",
+)
+
+
+@pytest.mark.parametrize("label", TRAILER_LABELS)
+def test_each_trailer_label_ends_the_section_and_its_bullet_is_an_entry(label, readable):
+    assert _kind(f"## Known gaps\n\n{label}: x\n", readable) == "empty"
+    assert _kind(f"## Known gaps\n\n- {label}: x\n", readable) == "stated"
+
+
 def test_the_untouched_pr_template_reads_as_a_heading_with_nothing_under_it(readable):
     assert "## Known gaps" in TEMPLATE.read_text(encoding="utf-8")
     assert _kind(TEMPLATE.read_text(encoding="utf-8"), readable) == "empty"
