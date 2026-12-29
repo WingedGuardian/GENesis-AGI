@@ -1,1 +1,0 @@
-- Schema preparation no longer resets operator-tuned signal weights: the legacy signal-weight rewrites in the base migration path now run only while a row still has its pre-migration feeds, so a tuned weight survives re-runs of `create_all_tables` (including from the operator extraction scripts).
