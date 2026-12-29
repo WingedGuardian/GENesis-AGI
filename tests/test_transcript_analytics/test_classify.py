@@ -263,3 +263,40 @@ def test_parse_hook_block_without_tool_and_non_hook_text():
         and h["hook_script"] == "y.py"
     )
     assert parse_hook_block("Exit code 1") is None
+
+
+def test_absent_flag_mcp_diagnostic_failure_envelopes():
+    """Omitted-flag MCP failure envelopes with diagnostic context are still classified as mcp_error."""
+    import json
+
+    recon_read_err = json.dumps({
+        "ok": False,
+        "error": "requested path is not a file",
+        "metadata": {"type": "dir", "path": "src"},
+    })
+    assert classify(recon_read_err, is_error=None, denial_kind=None, tool_name="mcp__genesis_recon__recon_github_read") == ("mcp_error", "text")
+
+    recon_action_err = json.dumps({
+        "success": False,
+        "error": "Database not initialized",
+    })
+    assert classify(recon_action_err, is_error=None, denial_kind=None, tool_name="mcp__genesis_recon__recon_finding_action") == ("mcp_error", "text")
+
+    web_fetch_err = json.dumps({
+        "url": "https://example.com",
+        "error": "TinyFish fetch failed or unavailable",
+        "backend_used": "tinyfish",
+    })
+    assert classify(web_fetch_err, is_error=None, denial_kind=None, tool_name="mcp__genesis_health__web_fetch") == ("mcp_error", "text")
+
+    # Successful child-status lookup carrying a child error stays non-failure
+    child_status = json.dumps({
+        "session_id": "child-1",
+        "status": "failed",
+        "output": "done",
+        "error": "child exited with status 1",
+    })
+    assert classify(child_status, is_error=None, denial_kind=None, tool_name="mcp__genesis_health__direct_session_status") == (None, None)
+
+    # Non-MCP Read returning an ok:false JSON file stays non-failure
+    assert classify(recon_read_err, is_error=None, denial_kind=None, tool_name="Read") == (None, None)

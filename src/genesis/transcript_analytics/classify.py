@@ -174,6 +174,9 @@ def _hook_script(command: str) -> str:
 
 
 _FAILURE_ENVELOPE_OPTIONAL_KEYS = frozenset({"ok", "code", "message"})
+_FETCH_ERROR_ENVELOPE_KEYS = frozenset(
+    {"url", "backend_used", "status", "status_code", "latency_ms", "truncated", "soft_block", "total_chars", "offset"}
+)
 _JSONRPC_ENVELOPE_OPTIONAL_KEYS = frozenset({"jsonrpc", "id"})
 
 
@@ -195,16 +198,32 @@ def _is_error_value(value) -> bool:
 
 
 def _is_failure_envelope(obj: object) -> bool:
-    """A minimal failure envelope: nonempty string ``error`` plus at most ``ok: False``, ``code``, ``message``."""
+    """Recognize an MCP tool failure envelope without flagging status/data payloads.
+
+    Matches:
+    - Explicit failure boolean (``ok: False`` or ``success: False``) with a nonempty string ``error``
+      (even when diagnostic keys such as ``metadata`` are included).
+    - Minimal failure envelope: nonempty string ``error`` with at most ``ok: False``, ``code``, ``message``.
+    - Fetch failure envelope: nonempty string ``error`` with ``url`` and ``backend_used`` context
+      (and only fetch diagnostic keys, with no ``content``/``text``/``output`` payload).
+    """
     if not isinstance(obj, dict):
         return False
     err = obj.get("error")
     if not isinstance(err, str) or not err.strip():
         return False
-    extra_keys = set(obj.keys()) - {"error"}
-    if not extra_keys.issubset(_FAILURE_ENVELOPE_OPTIONAL_KEYS):
+    if obj.get("ok") is False or obj.get("success") is False:
+        return True
+    if obj.get("ok") is True or obj.get("success") is True:
         return False
-    return not ("ok" in obj and obj["ok"] is not False)
+    extra_keys = set(obj.keys()) - {"error"}
+    if extra_keys.issubset(_FAILURE_ENVELOPE_OPTIONAL_KEYS):
+        return True
+    return (
+        "url" in obj
+        and "backend_used" in obj
+        and extra_keys.issubset(_FETCH_ERROR_ENVELOPE_KEYS)
+    )
 
 
 def _is_jsonrpc_failure_envelope(obj: object) -> bool:
