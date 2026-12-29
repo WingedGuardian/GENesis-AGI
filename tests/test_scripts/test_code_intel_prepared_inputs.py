@@ -3,7 +3,6 @@
 import runpy
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 from tests.test_scripts.test_code_intel_gitnexus_metadata import selection as selection
 from tests.test_scripts.test_code_intel_owner_admission import runtime_case
@@ -68,7 +67,7 @@ def test_gn_metadata_needs_no_claim_or_cbm_settings_and_executes_nothing(selecti
         claim_id="b" * 32,
     )
     future = modules["queue"]._native.expected_unit(context)
-    selected = namespace["policy"](modules, "gitnexus", "fast", SimpleNamespace(), {})
+    selected = namespace["policy"](modules, "gitnexus", "fast", {}, "app.slice")
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(modules["unit"], "systemctl_env", lambda: dict(environment))
     monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(environment))

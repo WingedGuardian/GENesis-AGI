@@ -626,6 +626,13 @@ _CALL_SITE_META: dict[str, dict] = {
         "model_tier": "frontier",
         "wired": True,
     },
+    "inbox_second_opinion": {
+        "description": "Inbox second opinion (#2802): after an inbox evaluation passes its URL checks, a second model reads the item's source pages, the owner's note and the evaluation's facts (never its recommendation, summary or Gap column) and gives its own recommendation as JSON. Rendered into the response file only. Live caller: inbox/second_opinion.py, called from inbox/batch_runner.py run_one_batch.",
+        "category": "classification",
+        "frequency": "Per completed inbox evaluation",
+        "model_tier": "frontier",
+        "wired": True,
+    },
     "autonomous_executor_reasoning": {
         "description": "Non-tooling reasoning for autonomous executor steps (research/analysis/synthesis). API-first via AutonomousDispatchRouter.",
         "category": "reasoning",

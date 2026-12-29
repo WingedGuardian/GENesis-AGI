@@ -93,7 +93,9 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
     install = shared_install
     cases = cases_for(tmp_path, service, install)
     (tmp_path / "tool-cases.json").write_text(json.dumps(cases))
-    env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted")
+    staging = tmp_path / "pageindex-tmp"
+    env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted",
+               GENESIS_BIG_TMP=str(staging))
     headers = {"Authorization": "Bearer " + "f" * 43,
                "X-Genesis-Caller": json.dumps({"dispatched": True, "supervised": False,
                                               "origin": "external_untrusted"})}
@@ -123,7 +125,7 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
             if service == "health":
                 assert [row["status"] for row in oracle[:4]] == ["ok", "ok", "ok", "pending"], oracle
             else:
-                assert oracle[0]["status"] == "indexed" and "error" not in oracle[1], oracle
+                assert oracle[0].get("status") == "indexed" and "error" not in oracle[1], oracle
                 assert oracle[4]["combined_output"] == "CALLER resume", oracle
             frontend = await asyncio.create_subprocess_exec(
                 sys.executable, str(Path(__file__).with_name("shared_forwarder_child.py")),
@@ -176,14 +178,22 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                     rows = await (await db.execute("SELECT outputs FROM task_states")).fetchall()
                 assert rows == [(str((tmp_path / "caller/plan.md").resolve()),)] * 2
             else:
-                assert expected_events["index"] == [{"event": "upload", "text": "CALLER synthetic PageIndex upload"}]
+                assert expected_events["index"] == [
+                    {"event": "ingest-input", "origin": "caller/index.pdf", "require_home": False},
+                    {"event": "origin-reserved"},
+                    {"event": "staged-upload", "name": "index.pdf", "text": "CALLER synthetic PageIndex upload"},
+                ]
+                assert list(staging.iterdir()) == []
                 assert expected_events["file-resume"][-1]["text"] == "CALLER resume"
                 assert expected_events["raw-resume"][-1]["text"] == "literal-resume"
                 for index, case in enumerate(cases):
-                    if case["label"].startswith("claimed-"):
+                    label = case["label"]
+                    if label.startswith("claimed-"):
                         assert "file origin" in oracle[index]["error"]
                         assert "reconcile_source --source" in oracle[index]["error"]
-                        assert expected_events[case["label"]] == []
+                        expected = ([{"event": "cached-origin-check", "source": "claimed-cached.pdf"}]
+                                    if label == "claimed-query" else [])
+                        assert expected_events[label] == expected
             (tmp_path / "tool-path-receipts.json").write_text(json.dumps(receipts, indent=2))
             frontend.stdin.close()
             assert await asyncio.wait_for(frontend.wait(), 30) == 0

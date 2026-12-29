@@ -36,6 +36,7 @@ def fix_repo(tmp_path, monkeypatch):
     repo.mkdir()
     home = tmp_path / "genesis_home"
     monkeypatch.setenv("GENESIS_HOME", str(home))
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     def git(*args, check=True):
         return subprocess.run(
@@ -54,6 +55,8 @@ def fix_repo(tmp_path, monkeypatch):
     dst = hooks_dir / "post-commit"
     dst.write_text(HOOK_PATH.read_text())
     dst.chmod(0o755)
+    helper = HOOK_PATH.with_name("review_marker_storage.py")
+    (hooks_dir / helper.name).write_bytes(helper.read_bytes())
 
     return {"repo": repo, "home": home, "git": git}
 

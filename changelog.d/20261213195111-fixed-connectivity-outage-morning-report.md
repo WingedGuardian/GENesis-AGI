@@ -1,0 +1,1 @@
+- A runtime-minted connectivity observation no longer leads the morning report as an urgent outage: `connectivity_outage` is an internal observation type excluded by the morning report, dashboard and outreach scheduler, with its own 3-day TTL so writes no longer log an unknown-type warning. Refs #2325.

@@ -1434,6 +1434,100 @@ def test_an_overlay_profile_without_the_universal_list_still_denies_edge_transcr
     assert _EDGE_TRANSCRIPTS in inv.disallowed_tools and "Bash" in inv.disallowed_tools
 
 
+# --- Protected denies hold on every profile, overlay or shipped -------------
+# The deny for these tools must not depend on a profile composing its list
+# from _UNIVERSAL_DISALLOW: _build_invocation adds them to the EFFECTIVE
+# disallow list whatever the stored profile list contains. Hardcoded tool
+# names, so the test is not tautological against the constants it checks.
+
+_PROTECTED_TOOLS = (
+    # Entity-merge human gate (_NO_ENTITY_ADJUDICATION_WRITE)
+    "mcp__genesis-memory__entity_adjudication_approve",
+    "mcp__genesis-memory__entity_adjudication_apply",
+    "mcp__genesis-memory__entity_adjudication_reject",
+    # Open-question owner authority (_NO_OPEN_QUESTION_AUTHORITY)
+    "mcp__genesis-health__open_question_resolve",
+    "mcp__genesis-health__open_question_block",
+    # Owner-private edge transcripts (_NO_EDGE_TRANSCRIPTS)
+    "mcp__genesis-health__edge_transcripts",
+    # Recursive spawn
+    "mcp__genesis-health__direct_session_run",
+    # Pending-queue controls (_NO_OUTREACH_QUEUE_CONTROL): allowed set is empty
+    "mcp__genesis-outreach__outreach_pending",
+    "mcp__genesis-outreach__outreach_cancel",
+)
+
+_MARKETING_TOOLS = (
+    "mcp__genesis-outreach__marketing_send",
+    "mcp__genesis-outreach__marketing_prospects_list",
+)
+
+
+def test_a_bare_overlay_profile_still_denies_every_protected_tool(overlay_ctx, monkeypatch):
+    """Register an overlay through the real add_profile path with a bare
+    disallow list (no _UNIVERSAL_DISALLOW composition): every protected
+    tool must still land in the effective disallow list."""
+    from genesis.cc import direct_session as ds
+
+    overlay_ctx.add_profile("ztest-bare-protected", disallow=["Bash"], addendum="x")
+    monkeypatch.setattr(
+        ds, "VALID_PROFILES", ds.VALID_PROFILES | {"ztest-bare-protected"}
+    )
+    runner = _make_runner()
+    req = DirectSessionRequest(
+        prompt="t", profile="ztest-bare-protected", model=CCModel.SONNET
+    )
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in (*_PROTECTED_TOOLS, *_MARKETING_TOOLS) if tool not in denied]
+    assert not missing, f"bare overlay profile can reach protected tool(s) {missing}"
+    # The overlay's own list is still honoured alongside the protected denies.
+    assert "Bash" in denied
+
+
+def test_a_bare_overlay_cannot_re_enable_protected_tools_via_exceptions(monkeypatch):
+    """Same guarantee through the direct-registration route and against
+    tool_exceptions: a bare overlay plus exceptions naming every protected
+    tool still denies all of them."""
+    from genesis.cc import direct_session as ds
+
+    monkeypatch.setitem(PROFILES, "overlay-bare", ["Bash"])
+    monkeypatch.setattr(ds, "VALID_PROFILES", frozenset(PROFILES))
+    runner = _make_runner()
+    req = DirectSessionRequest(
+        prompt="t",
+        profile="overlay-bare",
+        model=CCModel.SONNET,
+        tool_exceptions=(*_PROTECTED_TOOLS, *_MARKETING_TOOLS),
+    )
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in (*_PROTECTED_TOOLS, *_MARKETING_TOOLS) if tool not in denied]
+    assert not missing, f"tool_exceptions re-enabled protected tool(s) {missing}"
+
+
+@pytest.mark.parametrize("profile", sorted(_SHIPPED_PROFILE_NAMES))
+def test_every_shipped_profile_effectively_denies_protected_tools(profile):
+    """The effective (invocation) disallow list of every shipped profile
+    contains every protected tool; marketing tools are denied everywhere
+    except campaign, their one intended caller."""
+    runner = _make_runner()
+    req = DirectSessionRequest(prompt="t", profile=profile, model=CCModel.SONNET)
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in _PROTECTED_TOOLS if tool not in denied]
+    assert not missing, f"{profile} can reach protected tool(s) {missing}"
+    if profile == "campaign":
+        assert not [tool for tool in _MARKETING_TOOLS if tool in denied], (
+            "campaign is the intended marketing caller and must keep the tools"
+        )
+    else:
+        missing_marketing = [tool for tool in _MARKETING_TOOLS if tool not in denied]
+        assert not missing_marketing, (
+            f"{profile} can reach marketing tool(s) {missing_marketing}"
+        )
+
+
 # --- Peer-turn sessions (#5502) -------------------------------------------------
 # A managed request is a turn an enrolled peer's message started. It must not
 # reach owner-authority control tools; owner and ego dispatches keep them.

@@ -54,6 +54,66 @@ def test_strict_cli_converts_explicitly_and_readiness_replay_is_read_only(queue,
         )
 
 
+@pytest.mark.parametrize(("table", "key"), [
+    ("provider_state", ",\n PRIMARY KEY(hash,provider)"),
+    ("pending", ", PRIMARY KEY(hash,provider)"),
+    ("failed", " PRIMARY KEY(hash,provider),"),
+    ("executions", " PRIMARY KEY AUTOINCREMENT"),
+    ("executions", " UNIQUE(hash,protocol,entry_kind,claim_id),"),
+    ("inflight", " PRIMARY KEY"),
+    ("repo_state", " PRIMARY KEY"),
+    ("legacy_imports", ",\n PRIMARY KEY(source_name_bytes,content_sha256,source_mtime_ns)"),
+    ("queue_meta", " PRIMARY KEY"),
+])
+def test_ready_and_repeat_cutover_refuse_missing_table_key(queue, table, key):
+    assert _cli("strict-cutover").returncode == 0
+    with closing(sqlite3.connect(queue.database_path())) as db, db:
+        definition = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE name=?", (table,)
+        ).fetchone()[0]
+        assert definition.count(key) == 1
+        indexes = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type='index' AND sql IS NOT NULL",
+            (table,),
+        ).fetchall()
+        rows = db.execute(f"SELECT * FROM {table}").fetchall()
+        db.execute(f"DROP TABLE {table}")
+        db.execute(definition.replace(key, "", 1))
+        for index, in indexes:
+            db.execute(index)
+        if rows:
+            placeholders = ",".join("?" for _ in rows[0])
+            db.executemany(f"INSERT INTO {table} VALUES({placeholders})", rows)
+    assert_refuses_damaged_write_key(queue, table)
+
+
+@pytest.mark.parametrize("index", ["executions_observation", "failed_unassigned"])
+def test_ready_and_repeat_cutover_refuse_missing_partial_key(queue, index):
+    assert _cli("strict-cutover").returncode == 0
+    with closing(sqlite3.connect(queue.database_path())) as db, db:
+        db.execute(f"DROP INDEX {index}")
+    assert_refuses_damaged_write_key(queue, index)
+
+
+def test_ready_and_repeat_cutover_refuse_whole_table_in_place_of_partial_key(queue):
+    assert _cli("strict-cutover").returncode == 0
+    with closing(sqlite3.connect(queue.database_path())) as db, db:
+        db.execute("DROP INDEX executions_observation")
+        db.execute("CREATE UNIQUE INDEX executions_observation ON executions(hash,provider,nonce_origin) "
+                   "WHERE entry_kind='claim'")
+        db.execute("CREATE UNIQUE INDEX substitute ON executions(hash,provider,nonce_origin)")
+    assert_refuses_damaged_write_key(queue, "executions_observation")
+
+
+def assert_refuses_damaged_write_key(queue, name):
+    original = _inventory(queue.marker_dir())
+    for verb in ("automatic-ready", "strict-cutover"):
+        result = _cli(verb)
+        assert result.returncode == 2, result.stdout.decode()
+        assert name in result.stderr.decode()
+        assert _inventory(queue.marker_dir()) == original
+
+
 @pytest.mark.parametrize("version", [0, 1, 2])
 @pytest.mark.parametrize(
     "fault", ["ready1", "malformed-ready", "empty-ready", "completion", "valid-old-completion"]

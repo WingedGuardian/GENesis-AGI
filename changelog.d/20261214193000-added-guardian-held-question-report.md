@@ -1,0 +1,1 @@
+- Genesis now tells you when the host Guardian has held an approval question or your Deny for over 6 hours while Genesis's server is running, and names the signals the Guardian still sees failing. For a question, asking Genesis to pause the Guardian stands it down; for a Deny, the Sentinel is asked to find out why the signals fail. One message per hold.

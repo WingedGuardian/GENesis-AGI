@@ -816,6 +816,82 @@ async def test_an_UNCHANGED_board_keeps_the_SAME_hash(captured_alert):
     assert a == b
 
 
+# ── The surfacing carry must be AWAITED, before the supersede ────────────────
+#
+# `_keep_surfacing` must be awaited by both alert writers, after the create and
+# before the supersede. A dropped await makes the writer's except return early,
+# so the supersede never runs and obsolete alert rows stay open. The fake below
+# implements exactly the coroutines the writer awaits, so a dropped await fails
+# here.
+
+
+@pytest.fixture
+def surfacing_writes(monkeypatch):
+    """Record the alert-row writes `_maintain_alert` makes, without a database."""
+    import genesis.db.crud as crud_pkg
+
+    calls: dict[str, list] = {"carry": [], "refresh": [], "supersede": [], "order": []}
+    state = {"created": "new-id"}
+
+    class _FakeObservations:
+        @staticmethod
+        async def create(db, **kw):
+            calls["order"].append("create")
+            return state["created"]
+
+        @staticmethod
+        async def carry_surfacing(db, **kw):
+            calls["order"].append("carry")
+            calls["carry"].append(kw)
+
+        @staticmethod
+        async def refresh_open_expiry(db, **kw):
+            calls["order"].append("refresh")
+            calls["refresh"].append(kw)
+
+        @staticmethod
+        async def supersede_except_hash(db, **kw):
+            calls["order"].append("supersede")
+            calls["supersede"].append(kw)
+            return 0
+
+        @staticmethod
+        async def resolve_by_source_and_type(db, **kw):
+            return 0
+
+    monkeypatch.setattr(crud_pkg, "observations", _FakeObservations)
+    return calls, state
+
+
+async def _write_alert(findings):
+    return await w._maintain_alert(
+        None,
+        cfg={"max_listed": 10, "alert_priority": "medium"},
+        findings=findings,
+        total=len(findings),
+        coverage="all classes swept",
+    )
+
+
+async def test_a_CHANGED_alert_carries_surfacing_and_then_SUPERSEDES(surfacing_writes):
+    calls, _state = surfacing_writes
+    assert await _write_alert([_finding()]) == "created"
+    assert calls["carry"] and calls["carry"][0]["to_id"] == "new-id"
+    assert calls["carry"][0]["type"] == w.ALERT_TYPE
+    assert not calls["refresh"]
+    assert calls["order"] == ["create", "carry", "supersede"]
+
+
+async def test_a_DEDUPLICATED_alert_REFRESHES_expiry_and_text(surfacing_writes):
+    calls, state = surfacing_writes
+    state["created"] = None
+    assert await _write_alert([_finding()]) == "unchanged"
+    assert calls["refresh"], "a re-confirmed row must have its TTL restarted"
+    assert calls["refresh"][0]["content"] and calls["refresh"][0]["content_hash"]
+    assert not calls["carry"]
+    assert calls["order"] == ["create", "refresh", "supersede"]
+
+
 async def test_the_blindness_denominator_counts_REGISTERED_worktrees(env, db_path):
     """ "N of M unreadable" must use the M the sweep set out to read.
 

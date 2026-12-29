@@ -168,37 +168,141 @@ class TestBackupVerification:
 
 class TestDeadLetterReplay:
     @pytest.mark.asyncio
-    async def test_empty_queue(self):
-        """Reports empty when no pending items."""
-        dlq = AsyncMock()
-        dlq.get_pending_count = AsyncMock(return_value=0)
-        router = MagicMock()
+    async def test_the_retired_executor_completes_without_doing_anything(self, caplog):
+        """#6119: a replay task queued before the upgrade is completed by an
+        executor that holds no queue and no router, so it can make no model
+        call; it writes one log line and reports success."""
+        executor = DeadLetterReplayExecutor()
+        assert vars(executor) == {}  # nothing to replay with
 
-        executor = DeadLetterReplayExecutor(dead_letter=dlq, router=router)
-        result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
+        with caplog.at_level("INFO", logger="genesis.surplus.maintenance"):
+            result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
+
         assert result.success is True
-        assert "empty" in result.content.lower()
+        assert result.insights == []
+        assert "retired" in result.content
+        assert [r.getMessage() for r in caplog.records] == [
+            "Dead-letter replay task test-task-001 completed as a no-op: replay is retired"
+        ]
 
-    @pytest.mark.asyncio
-    async def test_replays_pending(self):
-        """Replays pending items and reports results."""
-        dlq = AsyncMock()
-        dlq.get_pending_count = AsyncMock(side_effect=[3, 1])
-        dlq.expire_old = AsyncMock(return_value=1)
-        dlq.redispatch = AsyncMock(return_value=(1, 1))
-        router = MagicMock()
-
-        executor = DeadLetterReplayExecutor(dead_letter=dlq, router=router)
-        result = await executor.execute(_make_task(TaskType.DEAD_LETTER_REPLAY))
-        assert result.success is True
-        assert "1 succeeded" in result.content
-        assert "1 failed" in result.content
-        assert result.insights[0]["dlq_succeeded"] == 1
+    def test_the_retired_task_type_still_loads(self):
+        """A stored row of the retired type must still parse."""
+        assert TaskType("dead_letter_replay") is TaskType.DEAD_LETTER_REPLAY
 
 
 # ── DbMaintenanceExecutor ───────────────────────────────────────────────
 
 class TestDbMaintenance:
+    @pytest.mark.asyncio
+    async def test_check_does_not_hold_the_shared_connection(self, tmp_path, monkeypatch):
+        import asyncio
+        import threading
+
+        import aiosqlite
+
+        from genesis.db import integrity
+
+        path = tmp_path / "test.db"
+        started = threading.Event()
+        release = threading.Event()
+        check = integrity.quick_check
+
+        def slow_check(db_path):
+            assert db_path == path.resolve()
+            started.set()
+            assert release.wait(5)
+            return check(db_path)
+
+        monkeypatch.setattr(integrity, "quick_check", slow_check)
+        async with aiosqlite.connect(path) as db:
+            await db.execute("CREATE TABLE observations (id INTEGER)")
+            await db.commit()
+            executor = DbMaintenanceExecutor(db=db)
+            task = asyncio.create_task(executor.execute(_make_task(TaskType.DB_MAINTENANCE)))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                rows = await asyncio.wait_for(db.execute_fetchall("SELECT 1"), timeout=1)
+                assert rows == [(1,)]
+                assert not task.done()
+            finally:
+                release.set()
+                result = await task
+            assert "Integrity: ok" in result.content
+
+    @pytest.mark.asyncio
+    async def test_checks_the_connected_main_database(self, tmp_path, monkeypatch):
+        import aiosqlite
+
+        from genesis import env
+        from genesis.db import integrity
+
+        path = tmp_path / "runtime.db"
+        other = tmp_path / "configured.db"
+        monkeypatch.setattr(env, "genesis_db_path", lambda: other)
+        scan = MagicMock(wraps=integrity.quick_check)
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(path) as db:
+            await db.execute("ATTACH DATABASE ? AS other", (str(other),))
+            await db.execute("CREATE TABLE other.memories (id INTEGER)")
+            await db.execute("CREATE TABLE main.observations (id INTEGER)")
+            await db.commit()
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        scan.assert_called_once_with(path.resolve())
+        assert "memories:" not in result.content
+        assert "observations: 0" in result.content
+        assert "Integrity: ok" in result.content
+
+    @pytest.mark.asyncio
+    async def test_memory_database_does_not_scan_configured_file(self, tmp_path, monkeypatch):
+        import aiosqlite
+
+        from genesis import env
+        from genesis.db import integrity
+
+        monkeypatch.setattr(env, "genesis_db_path", lambda: tmp_path / "configured.db")
+        scan = MagicMock()
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE observations (id INTEGER)")
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        scan.assert_not_called()
+        assert "observations: 0" in result.content
+        assert "Integrity check skipped" in result.content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("when", ["before", "during"])
+    async def test_quarantine_prevents_a_clean_report(self, tmp_path, monkeypatch, when):
+        import aiosqlite
+
+        from genesis.db import integrity
+
+        path = tmp_path / "runtime.db"
+        monkeypatch.setattr(integrity, "genesis_home", lambda: tmp_path)
+
+        def mark():
+            integrity.quarantine_database(path, source="test", detail="after open")
+
+        def scan_and_quarantine(db_path):
+            mark()
+            return integrity.IntegrityResult(True, "ok")
+
+        scan = MagicMock(side_effect=scan_and_quarantine)
+        monkeypatch.setattr(integrity, "quick_check", scan)
+        async with aiosqlite.connect(path) as db:
+            if when == "before":
+                mark()
+            result = await DbMaintenanceExecutor(db=db).execute(_make_task(TaskType.DB_MAINTENANCE))
+
+        if when == "before":
+            scan.assert_not_called()
+        else:
+            scan.assert_called_once_with(path.resolve())
+        assert "database quarantined" in result.content
+        assert "Integrity: ok" not in result.content
+        assert integrity.database_is_quarantined(path)
+
     @pytest.mark.asyncio
     async def test_reports_stats(self, tmp_path):
         """Generates a DB health report."""

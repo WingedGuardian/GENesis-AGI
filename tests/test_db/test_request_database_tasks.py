@@ -11,6 +11,7 @@ import pytest
 from genesis.db import request_database as scoped
 from genesis.db.connection import get_db
 from genesis.db.schema import create_all_tables
+from genesis.memory.query_embedding import _decision as authorized_decision
 
 pytestmark = pytest.mark.asyncio
 
@@ -121,7 +122,7 @@ async def test_activity_and_embedding_heartbeat_use_independent_units(database):
         async with database.unit_of_work():
             await database.execute("INSERT INTO samples VALUES ('partial')")
             tracker.record("synthetic", latency_ms=1, success=True)
-            assert await retriever._embed_query("synthetic") == ([.1, .2], True)
+            assert await retriever._embed_query(authorized_decision("synthetic", "synthetic")) == ([.1, .2], True)
             raise ValueError("parent fails")
     await tracker._flush_task
     # This is a scratch test: wait for the manager's owned jobs, not shutdown
@@ -267,7 +268,7 @@ async def test_heartbeat_refusal_does_not_fail_a_successful_embedding(database):
         qdrant_client=None, db=database,
     )
     try:
-        assert await retriever._embed_query('synthetic') == ([.1, .2], True)
+        assert await retriever._embed_query(authorized_decision("synthetic", "synthetic")) == ([.1, .2], True)
     finally:
         release.set()
         await asyncio.gather(*blockers)

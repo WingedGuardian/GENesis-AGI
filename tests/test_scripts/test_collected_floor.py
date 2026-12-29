@@ -1085,7 +1085,7 @@ class TestWorkflowContract:
 
     def test_selection_flags_match_the_test_job(self):
         jobs = self._jobs()
-        test_flags = self._flags(jobs["test"])
+        test_flags = self._flags(jobs["test-shard"])
         assert test_flags, "precondition: the test job's selection flags were found"
         assert self._flags(jobs["collected-floor"]) == test_flags
 
@@ -1127,7 +1127,7 @@ class TestWorkflowContract:
         # still collects the base's extra-dependent tests (pip only warns
         # about an extra the base tree does not declare).
         jobs = self._jobs()
-        (test_extras,) = self._extras(jobs["test"])
+        (test_extras,) = self._extras(jobs["test-shard"])
         assert "test" in test_extras.split(","), "precondition: the test job's install was found"
         assert self._extras(jobs["collected-floor"]) == [test_extras, test_extras]
 
@@ -1141,5 +1141,5 @@ class TestWorkflowContract:
         # floor (#2743) and the skip ceiling (#5025, now the skip-floor job).
         jobs = self._jobs()
         assert jobs["skip-floor"]["needs"] == "test"
-        runs = "\n".join(s.get("run", "") for s in jobs["test"]["steps"])
+        runs = "\n".join(s.get("run", "") for job in ("test-plan", "test-shard", "test") for s in jobs[job]["steps"])
         assert "--min-collected" not in runs and "--ceiling" not in runs

@@ -75,6 +75,25 @@ def test_select_executor_falls_back_when_registered_none():
     assert dispatch._select_executor(ctx, _Task(TaskType.DISK_CLEANUP)) is default
 
 
+def test_a_queued_replay_task_gets_the_retired_executor_not_the_default():
+    """#6119: a dead_letter_replay task queued before the upgrade must not fall
+    to the default executor, which would make a model call. The executors the
+    runtime wires, with no dead-letter queue and no router at all, still hand
+    it the retired no-op."""
+    from genesis.runtime.init.surplus import _maintenance_executors
+    from genesis.surplus.maintenance import DeadLetterReplayExecutor
+    from genesis.surplus.scheduler import SurplusScheduler
+
+    default = object()
+    ctx = _make_ctx(executor=default)
+    rt = types.SimpleNamespace(_db=None, _dead_letter_queue=None, _router=None)
+    SurplusScheduler.set_maintenance_executors(ctx, **_maintenance_executors(rt))
+
+    chosen = dispatch._select_executor(ctx, _Task(TaskType.DEAD_LETTER_REPLAY))
+    assert isinstance(chosen, DeadLetterReplayExecutor)
+    assert chosen is not default
+
+
 # ── dispatch_once: the failure asymmetry ────────────────────────────
 
 async def test_executor_exception_marks_failed_and_emits_task_failed():

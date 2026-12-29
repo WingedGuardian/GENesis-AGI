@@ -519,7 +519,7 @@ def test_snapshot_exemption_is_bound_to_the_measured_repository(
     }
     monkeypatch.setattr(rr, "REFLECTION_CUTOVER_ISO", "2026-10-22T00:00:00+00:00")
     monkeypatch.setattr(rr, "owed_from_budget", lambda *a, **k: state)
-    monkeypatch.setattr(_gate, "_canonical_public_repo", lambda: "AnotherOwner/GENesis-AGI")
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "AnotherOwner/GENesis-AGI")
     verdict, message = _rule(_budget(pr=3535, repo=repo))
     assert verdict == want, message
     if want == "deny":
