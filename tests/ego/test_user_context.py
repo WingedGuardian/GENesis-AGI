@@ -527,6 +527,43 @@ class TestUserEgoContextBuilder:
         assert "possibly superseded" not in new_line
 
     @pytest.mark.asyncio
+    async def test_escalations_same_source_different_category_not_flagged(
+        self, db, mock_health_data, capabilities,
+    ):
+        """A newer escalation from the same source in a different category must
+        not flag an unrelated older escalation as possibly superseded."""
+        now = datetime.now(UTC)
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_cat_old", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Outreach scheduler stalled on channel A", "high", 0,
+                (now - timedelta(hours=20)).isoformat(),
+            ),
+        )
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_cat_new", "genesis_ego", "escalation_to_user_ego", "dispatch",
+                "Dispatch worker queue depth grew", "medium", 0,
+                (now - timedelta(hours=1)).isoformat(),
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        result = await builder.build()
+
+        old_line = next(line for line in result.splitlines() if "Outreach scheduler stalled" in line)
+        new_line = next(line for line in result.splitlines() if "Dispatch worker queue" in line)
+        assert "possibly superseded" not in old_line
+        assert "possibly superseded" not in new_line
+
+    @pytest.mark.asyncio
     async def test_escalations_newer_correction_retained_past_display_limit(
         self, db, mock_health_data, capabilities,
     ):

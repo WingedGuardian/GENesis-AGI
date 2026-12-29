@@ -854,7 +854,7 @@ class UserEgoContextBuilder:
 
         try:
             cursor = await self._db.execute(
-                "SELECT id, source, content, priority, created_at, retrieved_count "
+                "SELECT id, source, content, priority, created_at, retrieved_count, category "
                 "FROM observations "
                 "WHERE resolved = 0 "
                 "AND type = 'escalation_to_user_ego' "
@@ -921,47 +921,49 @@ class UserEgoContextBuilder:
             # *displayed* (post-filter) rows and retaining them alongside
             # those rows keeps conflicting entries together, even when that
             # takes the section past ten rows.
-            oldest_by_source: dict[str, datetime] = {}
-            for _id, source, _content, _priority, created_at, _retrieved in rows:
+            oldest_by_key: dict[tuple[str, str | None], datetime] = {}
+            for _id, source, _content, _priority, created_at, _retrieved, category in rows:
                 ts = self._parse_ts(created_at)
+                key = (source, category)
                 if ts is not None and (
-                    source not in oldest_by_source or ts < oldest_by_source[source]
+                    key not in oldest_by_key or ts < oldest_by_key[key]
                 ):
-                    oldest_by_source[source] = ts
+                    oldest_by_key[key] = ts
 
-            if oldest_by_source:
-                source_placeholders = ", ".join("?" for _ in oldest_by_source)
+            if oldest_by_key:
+                key_clauses = " OR ".join("(source = ? AND category IS ?)" for _ in oldest_by_key)
+                key_params = [val for pair in oldest_by_key for val in pair]
                 id_placeholders = ", ".join("?" for _ in primary_ids)
                 try:
                     peer_cursor = await self._db.execute(
                         "SELECT id, source, content, priority, created_at, "
-                        "retrieved_count "
+                        "retrieved_count, category "
                         "FROM observations "
                         "WHERE resolved = 0 "
                         "AND type = 'escalation_to_user_ego' "
                         "AND created_at >= datetime('now', '-48 hours') "
-                        f"AND source IN ({source_placeholders}) "
+                        f"AND ({key_clauses}) "
                         f"AND id NOT IN ({id_placeholders}) "
                         "ORDER BY created_at DESC",
-                        [*oldest_by_source, *primary_ids],
+                        [*key_params, *primary_ids],
                     )
                     peers = await peer_cursor.fetchall()
                 except Exception:
                     logger.debug(
-                        "Failed to fetch newer same-source escalations",
+                        "Failed to fetch newer same-source/category escalations",
                         exc_info=True,
                     )
                     peers = []
 
                 # "Newer" is judged with the same parser as the supersession
                 # marks below, and only against the oldest displayed row of
-                # the same source — a peer older than every displayed row of
-                # its source cannot supersede any of them.
+                # the same (source, category) — a peer from another category
+                # or older than every displayed row cannot supersede it.
                 peers = [
                     p for p in peers
                     if (peer_ts := self._parse_ts(p[4])) is not None
-                    and p[1] in oldest_by_source
-                    and peer_ts > oldest_by_source[p[1]]
+                    and (p[1], p[6]) in oldest_by_key
+                    and peer_ts > oldest_by_key[(p[1], p[6])]
                 ]
                 if peers:
                     await _record_receipts(peers)
@@ -997,20 +999,23 @@ class UserEgoContextBuilder:
         # because the reader may otherwise read the older claim as current.
         # This is a marker, not a resolution: without a contradiction signal
         # (which the writer cannot currently set) both stay visible.
-        newest_by_source: dict[str, datetime] = {}
-        for _id, source, _content, _priority, created_at, _retrieved in rows:
+        newest_by_key: dict[tuple[str, str | None], datetime] = {}
+        for _id, source, _content, _priority, created_at, _retrieved, category in rows:
             ts = self._parse_ts(created_at)
             if ts is None:
                 continue
-            if source not in newest_by_source or ts > newest_by_source[source]:
-                newest_by_source[source] = ts
+            key = (source, category)
+            if key not in newest_by_key or ts > newest_by_key[key]:
+                newest_by_key[key] = ts
 
-        def supersession_note(source: str, created_at: str | None) -> str:
+        def supersession_note(
+            source: str, category: str | None, created_at: str | None
+        ) -> str:
             ts = self._parse_ts(created_at)
-            newest = newest_by_source.get(source)
+            newest = newest_by_key.get((source, category))
             if ts is None or newest is None or ts >= newest:
                 return ""
-            return " · possibly superseded: a newer escalation from this source is listed"
+            return " · possibly superseded: a newer escalation from this source and category is listed"
 
         if depth == "light":
             crit = sum(1 for r in rows if r[3] == "critical")
@@ -1023,13 +1028,13 @@ class UserEgoContextBuilder:
             return f"## Genesis Ego Escalations\n{', '.join(parts)}.\n"
 
         lines.append(f"**{len(rows)} escalations** needing your attention:\n")
-        for _id, source, content, priority, created_at, _retrieved in rows:
+        for _id, source, content, priority, created_at, _retrieved, category in rows:
             age = self._escalation_age(created_at)
             short = content[:300] + "..." if len(content) > 300 else content
             short = short.replace("\n", " ")
             lines.append(
                 f"- [{age}] [{priority}] [{source}] {short}"
-                f"{supersession_note(source, created_at)}"
+                f"{supersession_note(source, category, created_at)}"
             )
 
         lines.append(
