@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import random
-import sys
+import subprocess
 from pathlib import Path
+import sys
 
 _MODULE_PATH = Path(__file__).resolve().parent.parent.parent / "scripts" / "pr_shape.py"
 _spec = importlib.util.spec_from_file_location("pr_shape", _MODULE_PATH)
