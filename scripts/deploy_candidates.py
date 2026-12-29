@@ -50,6 +50,17 @@ Commands:
         checkout once, and only when something changed; sync the git hooks;
         fast-forward local main. It does NOT restart the server: it prints the
         next step.
+  rebuild --to <commit>
+        (#5949) Build on <commit> instead of the fetched tip, under the rule in
+        scripts/lib/pin_target.py: it must be the fetched tip or an ancestor of
+        it and a descendant of HEAD; at or behind HEAD is nothing to do (exit
+        0). Only for a `live` with no candidates: a listed candidate, or a
+        rebuild merge on `live`'s tip (what `drop --no-rebuild` leaves), refuses
+        with `candidates present: <branches>` before any fetch. Spelled in
+        full, once, as a full commit id. Under --to a documented wait exits 200
+        (a held deploy marker, a busy checkout lock, a fact that could not be
+        established, a serving commit that cannot be read now); every other
+        refusal stays 1.
   rebuild / drop [--expect-branch B --expect-head C]
         Both or neither. The checkout must be on B at C (update.sh passes where
         it verified it), or nothing changes. With or without them, the branch,
@@ -176,7 +187,8 @@ git 2.43).
 Exit codes: 0 done, 1 refused or failed (the message says which; a refusal
 changes nothing), 2 usage, 4 the Guardian's drop is done but its restart was
 not queued, 5 done but the restart enqueue got no answer, so it may have been
-queued (above). The entry adds 200: update.lock still held after the wait.
+queued (above), 200 a documented wait under `rebuild --to` (see it above). The
+entry adds 200: update.lock still held after the wait.
 """
 
 import os  # noqa: E402  (os and sys are preloaded by the interpreter; see below)
@@ -259,6 +271,27 @@ from deploy_candidates_core import (  # noqa: E402
     Unknown,
     out,
 )
+
+#: The exit `rebuild --to` gives a documented wait (a busy checkout, a fact that
+#: could not be established now, a serving commit that cannot be read): the same
+#: code the shell entry gives a held lock, and a live deploy's marker under --to
+#: (#5949).
+WAIT_RC = 200
+
+
+def _pin_target():
+    """scripts/lib/pin_target.py, the `--to` rule deploy_code_only.sh also runs,
+    loaded by path from this directory and only on the `--to` path, so `drop` (the
+    repair path) never depends on it."""
+    spec = importlib.util.spec_from_file_location(
+        "_genesis_pin_target", os.path.join(_SCRIPT_DIR, "lib", "pin_target.py")
+    )
+    if spec is None or spec.loader is None:
+        raise Refusal("scripts/lib/pin_target.py cannot be loaded; nothing changed.")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
 
 #: update.sh names its own pid here when it runs the rebuild after its stop: its
 #: "merging" row is then its restart guard, and where the move is recorded.
@@ -718,8 +751,8 @@ class Engine(Repo):
             )
 
     @staticmethod
-    def _print_plan(p: core.Plan, retired: list[str] | None = None) -> None:
-        out(f"  base: origin/main {p.base[:12]}")
+    def _print_plan(p: core.Plan, retired: list[str] | None = None, pinned: bool = False) -> None:
+        out(f"  base: {p.base[:12]} (--to)" if pinned else f"  base: origin/main {p.base[:12]}")
         for b, head in p.merged:
             out(f"  live:     {b} ({head[:12]})")
         for b in p.contained:
@@ -1366,10 +1399,13 @@ class Engine(Repo):
         out(base)
         return 0
 
-    def cmd_rebuild(self, expect: tuple[str, str] | None = None) -> int:
+    def cmd_rebuild(self, expect: tuple[str, str] | None = None, to: str | None = None) -> int:
         self.require_update_lock()
         source = self._expected_source(expect)
         data = self._move_preflight(need_manifest=True, source=source)
+        if to is not None:
+            # Before the fetch: a `live` carrying candidates is never moved by --to.
+            self._refuse_candidates_present(data)
         rebuild_id = core.now().strftime("%Y%m%dT%H%M%SZ")
         out(f"deploy_candidates rebuild {rebuild_id}")
         ok, why = self.fetch(f"+refs/heads/{BASE_BRANCH}:{BASE_REF}")
@@ -1380,10 +1416,20 @@ class Engine(Repo):
         base = self.resolve(BASE_REF)
         if not base:
             raise Refusal(f"{BASE_REF} does not resolve; nothing changed.")
-        self.refuse_foreign(base)
+        fetched = base
+        if to is not None:
+            base = self._pin(fetched, to)
+            if base is None:
+                return 0
+        # Judged against the fetched tip: main commits between a --to target and
+        # a `live` ref that is ahead of it are main's, never foreign (D3).
+        self.refuse_foreign(fetched)
         fails = gate.readiness_failures(self, base)
         if fails:
-            raise Refusal(
+            # Only a serving commit that cannot be read now is a wait (AM-7);
+            # main() gives it 200 under --to, 1 otherwise.
+            only_serving = all(f.startswith(gate.SERVING_UNKNOWN) for f in fails)
+            raise (core.Wait if only_serving else Refusal)(
                 "this install is not ready to run candidates on `live`; nothing changed:\n  - "
                 + "\n  - ".join(fails)
             )
@@ -1408,7 +1454,7 @@ class Engine(Repo):
             (c["branch"], c["verified_head"]) for c in data["candidates"] if c["branch"] not in gone
         ]
         p = self._attributed_plan(base, cands, rebuild_id, sticky, data)
-        self._print_plan(p, sorted(gone))
+        self._print_plan(p, sorted(gone), pinned=to is not None)
         self._refuse_blockers(p.tip, "nothing was retired")
         # Retired under the checkout lock, past its refusals (#5007).
         moved = plan.move_checkout(self, p, source, self._retire_harmless_update_state)
@@ -1426,6 +1472,61 @@ class Engine(Repo):
         )
         _restart_advice(moved)
         return 0
+
+    def _refuse_candidates_present(self, data: dict) -> None:
+        """`rebuild --to` moves only a `live` with no candidates: none listed, and
+        no rebuild merge on `live`'s tip, which `drop --no-rebuild` leaves behind
+        with an empty manifest (AM-9). Merges are found by shape, from the tip
+        down, so no base is needed before the fetch. A read git cannot answer
+        refuses: whether candidates are there is not known, so nothing moves."""
+        names = {c["branch"] for c in data["candidates"]}
+        try:
+            tip = self.resolve(LIVE_REF)
+            while tip:
+                parents, committer, msg = self.read_commits([tip])[tip]
+                if not self.is_rebuild_merge(parents, committer, msg):
+                    break
+                names.add(
+                    next(
+                        (m.group(1) for ln in self.body_lines(msg) if (m := core.CANDIDATE_LINE.match(ln))),
+                        "?",
+                    )
+                )
+                tip = parents[0]
+        except Unknown as exc:
+            raise Refusal(
+                f"{exc}; whether `live` carries candidate merges is not known, so nothing changed."
+            ) from None
+        if names:
+            raise Refusal(
+                f"{core.CANDIDATES_PRESENT}: {', '.join(sorted(names))}; `rebuild --to` "
+                "moves only a `live` with no candidates (drop them, or rebuild without --to). "
+                "Nothing changed."
+            )
+
+    def _pin(self, fetched: str, to: str) -> str | None:
+        """`--to`: the commit to build on, or None when the checkout already holds
+        it. The rule is scripts/lib/pin_target.py's, with HEAD as what the
+        checkout holds (on a `live` with no rebuild merge, HEAD is its base)."""
+        held = self.resolve("HEAD")
+        if not held:
+            raise Refusal("HEAD does not resolve; nothing changed.")
+        pin = _pin_target()
+
+        def run_git(*args: str) -> tuple[int, str]:
+            p = self.git(*args, check=False)
+            return p.returncode, p.stdout
+
+        try:
+            verdict, reason = pin.decide(run_git, fetched, to, held)
+        except pin.GitError as exc:
+            raise Refusal(f"--to: {exc}; nothing changed.") from None
+        if verdict == "noop":
+            out(f"  --to: {reason}; nothing to do.")
+            return None
+        if verdict != "move":
+            raise Refusal(f"--to: {reason}; nothing changed.")
+        return to
 
     def _retirements_held(
         self, base: str, candidates: list[dict], retiring: set[str]
@@ -1696,6 +1797,8 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("branch")
     d.add_argument("--no-rebuild", action="store_true")
     rb = sub.add_parser("rebuild")
+    # #5949: build on this commit instead of the fetched tip (spelled in full).
+    rb.add_argument("--to", action="append", metavar="COMMIT")
     # update.sh names where it left the checkout (#3492); both or neither.
     for moving in (d, rb):
         moving.add_argument("--expect-branch", metavar="BRANCH")
@@ -1740,6 +1843,21 @@ def main(
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 0) if exc.code in (0, None) else 2
+    to = getattr(args, "to", None)
+    if to is not None:
+        # argparse expands an unambiguous abbreviation (--t); --to is a contract
+        # a timer parses, so it must be spelled in full.
+        tokens = sys.argv[1:] if argv is None else list(argv)
+        if not any(t == "--to" or t.startswith("--to=") for t in tokens):
+            _err("deploy_candidates: spell --to in full")
+            return 2
+        if len(to) != 1:
+            _err("deploy_candidates: give --to once")
+            return 2
+        to = to[0].lower()
+        if not core.HEX40.fullmatch(to):
+            _err("deploy_candidates: --to takes a full 40-character commit id")
+            return 2
     expect = (getattr(args, "expect_branch", None), getattr(args, "expect_head", None))
     if (expect[0] is None) != (expect[1] is None):
         _err("deploy_candidates: --expect-branch and --expect-head go together")
@@ -1776,6 +1894,14 @@ def main(
     engine = Engine(
         Path(root) if root else Path(__file__).resolve().parents[1], env, gh=gh, serving=serving
     )
+    def waiting(exc: Exception) -> bool:
+        """Under --to, a documented wait exits 200 (#5949): a fact that could not
+        be established, a busy checkout, a serving commit that cannot be read.
+        Never once the move has started (the checkout may have changed)."""
+        if to is None or getattr(engine, "move_started", False):
+            return False
+        return isinstance(exc, Unknown | core.Busy | core.Wait)
+
     try:
         as_json = args.cmd == "list" and args.json
         engine.place(args.cmd, note=_err if as_json else out)
@@ -1793,19 +1919,22 @@ def main(
                 args.branch, args.no_rebuild, expect, candidate, args.restart_server, leaving
             )
         if args.cmd == "rebuild":
-            return engine.cmd_rebuild(expect)
+            return engine.cmd_rebuild(expect, to)
         if args.cmd == "restore-hooks":
             return engine.cmd_restore_hooks(args.before, args.after)
         if args.cmd == "live-shaped":
             return engine.cmd_live_shaped(args.commit)
     except Unknown as exc:
-        _err(
-            f"ERROR: {exc}\nThis could not be established, so nothing changed; retry once it can be."
-        )
-        return 1
+        if to is not None and getattr(engine, "move_started", False):
+            _err(f"ERROR: {exc}\nThe checkout move had started: check `git status` before retrying.")
+        else:
+            _err(
+                f"ERROR: {exc}\nThis could not be established, so nothing changed; retry once it can be."
+            )
+        return WAIT_RC if waiting(exc) else 1
     except Refusal as exc:
         _err(f"ERROR: {exc}")
-        return 1
+        return WAIT_RC if waiting(exc) else 1
     except Exception as exc:  # noqa: BLE001 - an unexpected failure still exits 1, with the facts
         try:
             tip = engine.resolve(LIVE_REF)
