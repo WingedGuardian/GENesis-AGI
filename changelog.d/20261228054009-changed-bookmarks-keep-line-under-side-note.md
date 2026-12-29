@@ -1,0 +1,1 @@
+- When you forward a side-agent note and type a line under it, that line now reaches session bookmarks, the "previous session" topic and the resume-phrase check. Before, the per-session prompt buffer kept only the note's opening (or, since the last change, nothing), so what you typed was lost.

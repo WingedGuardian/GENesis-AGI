@@ -238,7 +238,7 @@ def _oomd_user_slice_kill(etc_root: Path) -> bool:
 # pids.max (verified live: 33% of a 4000 root budget = 1320). The 1.05 factor is
 # a rounding margin above that default: it absorbs systemd's %→count rounding so a
 # slice sitting exactly on the stock default reads as un-raised, while ANY
-# deliberate operator override above ~35% (the docs allow lowering below the 60%
+# deliberate operator override above ~35% (the docs allow lowering below the 80%
 # floor in consultation) reads as provisioned — the posture check must not nag a
 # conscious choice, only a silent stock default.
 _STOCK_TASKSMAX_FRACTION = 0.33
@@ -377,7 +377,7 @@ def _pid_ceiling_effective_ok(sys_root: Path, uid: int | None = None) -> bool | 
     with the provisioned user-.slice drop-in. True when the slice has no sub-cap
     (`pids.max == "max"`), or the container root budget is uncapped (the % default
     then resolves huge, not a risk), or the effective cap is above the stock 33%
-    default by the rounding margin — so ANY deliberate raise (the genesis 60% floor
+    default by the rounding margin — so ANY deliberate raise (the genesis 80% floor
     OR a lower operator override, e.g. 40%) reads as provisioned. False ONLY when
     the slice is still on the stock 33% default. None when it can't be determined
     (unreadable / malformed) — the posture check treats None as silent."""
@@ -400,7 +400,7 @@ def _pid_ceiling_effective_ok(sys_root: Path, uid: int | None = None) -> bool | 
         return None
     if root_max <= 0:
         return None
-    # Raised = above systemd's stock 33% default (not "at the genesis 60% floor"):
+    # Raised = above systemd's stock 33% default (not "at the genesis 80% floor"):
     # a deliberate lower override is a conscious choice, not an unprovisioned box.
     return slice_max > root_max * _STOCK_TASKSMAX_FRACTION * _RAISED_TASKSMAX_MARGIN
 

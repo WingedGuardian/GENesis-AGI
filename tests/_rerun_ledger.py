@@ -114,6 +114,9 @@ def pytest_sessionfinish(session, exitstatus):
         "judged_by": "ids" if _collected else "count",
         "rerun_passed": sorted(n for n in _retried if _final.get(n) == "passed"),
         "rerun_failed": sorted(n for n in _retried if _final.get(n) not in (None, "passed")),
+        # Every id that reached an outcome: the CI shard check (#5030) proves no test
+        # ran in two shards and every shard ran exactly what it collected.
+        "final_ids": sorted(_final),
     }
     try:
         with open(os.environ[LEDGER_ENV], "w", encoding="utf-8", errors="surrogateescape") as fh:

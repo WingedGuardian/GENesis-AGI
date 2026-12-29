@@ -671,6 +671,17 @@ _CR_SOURCE_FOOTER_RE = re.compile(r"_Sources?: [^_]+_")
 _CR_BODY_FINDINGS_RE = re.compile(
     r"<summary>[^<\n]{0,40}?(?:Outside diff range|Duplicate) comments \((\d+)\)</summary>"
 )
+# Devin, too, can deliver findings in its review BODY with no inline comment
+# (#5789, PR #5787): a `devin-review-body-findings <hash> <N>` marker, then one
+# `devin-review-comment` metadata tag per finding. Its heading says "not directly
+# in the diff", but #5787's finding sat inside the diff, so these are not treated
+# as off-diff. The hash is bounded and holds no space, and the count is a plain
+# digit run, so the scan stays linear on a third-party body.
+_DEVIN_BODY_FINDINGS_RE = re.compile(r"<!-- devin-review-body-findings [^\s>]{1,200} ([0-9]+) -->")
+# A count written with more digits than this saturates rather than reaching
+# int(): a run past 4,300 digits makes int() raise, and the round counter
+# already bounds the count before formatting it (`review_budget._round_source`).
+_BODY_COUNT_MAX_DIGITS = 12
 # What each known format writes in a review body when it posted findings. A
 # review that declares findings but has no top-level comment left had them
 # DELETED, and must not read as a clean review. MEASURED 2026-10-01 over 368 PRs:
@@ -678,7 +689,9 @@ _CR_BODY_FINDINGS_RE = re.compile(
 _DECLARES_FINDINGS = {
     "codex-badge": re.compile(r"\A\s*### 💡 Codex Review"),
     "coderabbit-header": re.compile(r"\*\*Actionable comments posted: [1-9]\d*\*\*"),
-    "devin-marker": re.compile(r"\*\*Devin Review\*\* found [1-9]\d* (?:new )?potential issues?"),
+    # The group is the count `stated_inline_count` reads; `declares_findings`
+    # only searches, so it changes nothing there.
+    "devin-marker": re.compile(r"\*\*Devin Review\*\* found ([1-9]\d*) (?:new )?potential issues?"),
 }
 # Codex sometimes posts findings as an ISSUE comment ("💡 Codex Review" with P1/P2
 # badges and permalinks) rather than a review. It names no `Reviewed commit:`;
@@ -789,12 +802,83 @@ def is_blocking(login: str, body: str) -> bool | None:
 
 
 def body_finding_count(login: str, body: str) -> int:
-    """Findings a known reviewer delivered in its review BODY (CodeRabbit's
-    outside-diff and duplicate sections). Zero for every other format."""
+    """Findings a known reviewer delivered in its review BODY: CodeRabbit's
+    outside-diff and duplicate sections, and Devin's body findings. Zero for
+    every other format.
+
+    For Devin (``_devin_body_counts``) the count is its body-findings marker
+    sum when that equals its metadata tag count (Devin's real shape: one tag
+    per body finding), the tag count when there is no marker, and the larger of
+    the two when they disagree: an over-count only opens a round, never hides
+    one."""
     fmt = _format_of(login)
-    if fmt is None or fmt.parser != "coderabbit-header":
+    if fmt is None:
         return 0
-    return sum(int(m.group(1)) for m in _CR_BODY_FINDINGS_RE.finditer(body))
+    if fmt.parser == "devin-marker":
+        marked, tags = _devin_body_counts(body)
+        return tags if marked is None else max(marked, tags)
+    if fmt.parser != "coderabbit-header":
+        return 0
+    return sum(_bounded_count(m.group(1)) for m in _CR_BODY_FINDINGS_RE.finditer(body))
+
+
+def _devin_body_counts(body: str) -> tuple[int | None, int]:
+    """``(marker sum or None with no marker, metadata tag count)`` of a Devin
+    body, read outside fenced code blocks (``cr_masks``' fence half), so text
+    quoted in a fence counts as neither. The ``<details>`` half is not used:
+    Devin's real tags sit inside a ``<details>`` section. A marker or tag
+    quoted elsewhere (inline code, a blockquote) still reads; the consistency
+    rule in ``stated_inline_count`` is what keeps that from hiding a deletion."""
+    fence_mask, _ = cr_masks(body)
+    visible = "\n".join(
+        "" if masked else line for line, masked in zip(body.split("\n"), fence_mask, strict=True)
+    )
+    markers = [m.group(1) for m in _DEVIN_BODY_FINDINGS_RE.finditer(visible)]
+    marked = sum(_bounded_count(digits) for digits in markers) if markers else None
+    return marked, visible.count(DEVIN_META_PREFIX)
+
+
+def _bounded_count(digits: str) -> int:
+    """A reviewer-written digit run as an int, saturating instead of reaching
+    int() past ``_BODY_COUNT_MAX_DIGITS`` (int() raises past 4,300 digits)."""
+    if len(digits) > _BODY_COUNT_MAX_DIGITS:
+        return 10**_BODY_COUNT_MAX_DIGITS
+    return int(digits)
+
+
+def stated_inline_count(login: str, body: str) -> int | None:
+    """How many INLINE comments a Devin review body says it posted: its one
+    "found N" count less the findings its body-findings markers say it
+    delivered in the body itself (#5789).
+
+    The marker is trusted only when its sum equals the body's metadata tag
+    count (Devin's real shape, #5787: marker 1, one tag). A marker that
+    disagrees with the tags, such as one quoted from a reviewed file, makes the
+    body inconsistent and this None, so a planted large count cannot explain
+    away a deleted inline comment. With no marker nothing is subtracted:
+    tags alone still count as body findings (``body_finding_count``), but
+    quoted tags must not explain away a deletion either.
+
+    None also when the body states no single count, and for every other
+    reviewer: CodeRabbit's count is not read here (its own body sections and
+    posted count are separate, and left as they are).
+
+    The round counter reads a positive value, or a None from a Devin body that
+    declares findings and has body findings, with no surviving top-level
+    comment as deleted findings; with some comment surviving it stays a
+    readable round (partial deletion is not caught, as for every reviewer).
+    The merge gate's ``[possibly deleted]`` note compares a non-None value
+    with the comments present."""
+    fmt = _format_of(login)
+    if fmt is None or fmt.parser != "devin-marker":
+        return None
+    counts = _DECLARES_FINDINGS["devin-marker"].findall(body)
+    if len(counts) != 1:
+        return None
+    marked, tags = _devin_body_counts(body)
+    if marked is not None and marked != tags:
+        return None
+    return max(0, _bounded_count(counts[0]) - (marked or 0))
 
 
 def declares_findings(login: str, body: str) -> bool:

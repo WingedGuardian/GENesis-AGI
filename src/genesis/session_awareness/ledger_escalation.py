@@ -280,6 +280,7 @@ async def _reconcile(db: aiosqlite.Connection) -> tuple[int, bool]:
         )
 
     reconciled = 0
+    failed = False
     for follow_up in escalations:
         row = disposed_keys.get(follow_up.get("dedup_key") or "")
         if row is None:
@@ -300,12 +301,13 @@ async def _reconcile(db: aiosqlite.Connection) -> tuple[int, bool]:
                 "ledger escalation: failed to complete follow-up %s",
                 follow_up.get("id"),
             )
+            failed = True
     if reconciled:
         logger.info(
             "Ledger escalation: completed %d follow-up(s) whose row was disposed",
             reconciled,
         )
-    return reconciled, False
+    return reconciled, failed
 
 
 async def run_sweep(

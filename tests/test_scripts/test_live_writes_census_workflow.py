@@ -11,7 +11,7 @@ import yaml
 
 def _steps():
     path = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
-    steps = yaml.safe_load(path.read_text())["jobs"]["test"]["steps"]
+    steps = yaml.safe_load(path.read_text())["jobs"]["test-shard"]["steps"]
     return {step["id"]: step for step in steps if "id" in step}, steps
 
 
@@ -40,6 +40,8 @@ def test_measurement_steps_are_advisory_and_keep_the_existing_test_population():
     assert upload["path"] == "${{ steps.census_prepare.outputs.directory }}/"
     assert upload["retention-days"] == 14
     assert "github.run_attempt" in upload["name"] and "github.run_id" in upload["name"]
+    # Four shards upload in one attempt; without the index three uploads collide.
+    assert "-shard${{ matrix.shard }}-" in upload["name"]
     assert "steps.census_readback.outcome" in upload["name"]
 
 

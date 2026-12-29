@@ -794,6 +794,58 @@ async def test_a_post_send_history_failure_does_not_escape_deliver(
     adapter.send_message.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_deliver_records_history_and_timestamp_in_one_write(
+    config, db, mock_drafter, mock_formatter, mock_channel, monkeypatch
+):
+    """Issue #4144: a confirmed send is recorded with its delivered_at in the
+    single create() insert. The old record_delivery second commit must not be
+    consulted at all, so even a failing record_delivery cannot strand a
+    committed success row with a NULL timestamp."""
+    from genesis.outreach import pipeline as pipeline_mod
+
+    captured: dict = {}
+    real_create = pipeline_mod.outreach_crud.create
+
+    async def spy_create(db_, **kwargs):
+        captured.update(kwargs)
+        return await real_create(db_, **kwargs)
+
+    async def boom(*a, **k):
+        raise RuntimeError("record_delivery must not be the second commit")
+
+    monkeypatch.setattr(pipeline_mod.outreach_crud, "create", spy_create)
+    monkeypatch.setattr(pipeline_mod.outreach_crud, "record_delivery", boom)
+
+    gate = GovernanceGate(config, db)
+    pipeline = OutreachPipeline(
+        governance=gate,
+        drafter=mock_drafter,
+        formatter=mock_formatter,
+        channels={"telegram": mock_channel},
+        db=db,
+        config=config,
+        recipients={"telegram": "12345"},
+    )
+    req = OutreachRequest(
+        category=OutreachCategory.BLOCKER,
+        topic="Atomic history",
+        context="Verify one-write recording",
+        salience_score=1.0,
+        signal_type="atomic_history",
+    )
+    result = await pipeline.submit_raw("Pre-formatted alert text", req)
+
+    assert result.status == OutreachStatus.DELIVERED
+    assert captured.get("delivered_at")  # the timestamp rode the insert itself
+    row = await pipeline_mod.outreach_crud.get_by_id(db, result.outreach_id)
+    assert row is not None
+    assert row["delivered_at"] == captured["delivered_at"]
+    assert await pipeline_mod.outreach_crud.delivered_topic_exists(
+        db, signal_type="atomic_history", topic="Atomic history",
+    ) is True
+
+
 # ── verbatim (factual notifications skip the LLM drafter) ──────────────────
 
 

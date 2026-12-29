@@ -56,7 +56,9 @@ def test_the_checks_ruleset_requires_exactly_the_agreed_contexts():
     # collected-floor joined by owner ruling (2026-10-12, #3270): it replaced the
     # collected-count floor that `test` used to enforce, so leaving it advisory
     # would have dropped that enforcement for every merge outside the merge gate.
-    assert contexts == {"test", "leak-detector", "lint", "collected-floor"}, (
+    # skip-floor joined the same way (owner ruling 2026-12-06, #5025), replacing
+    # the skip ceiling `test` used to enforce.
+    assert contexts == {"test", "leak-detector", "lint", "collected-floor", "skip-floor"}, (
         "adding a required context makes a red result block every merge until a "
         "human disables the ruleset by hand — that is a decision, not a tweak"
     )
@@ -438,9 +440,7 @@ def test_the_labeler_globs_cover_every_hook_surface_path():
             globs.update(patterns["any-glob-to-any-file"])
     missing = [f for f in files if f not in globs]
     missing += [p for p in prefixes if f"{p}**" not in globs]
-    assert not missing, (
-        "these hook-surface paths get no gate-surface label: " + ", ".join(missing)
-    )
+    assert not missing, "these hook-surface paths get no gate-surface label: " + ", ".join(missing)
 
 
 def test_codeowners_covers_every_hook_surface_path():
@@ -488,9 +488,7 @@ def test_the_live_read_fetches_each_ruleset_in_full(mod, monkeypatch):
     live = mod._live_definitions("owner/name")
     assert len(calls) == 2, f"expected a listing then a by-id fetch, got {calls}"
     assert calls[0].startswith("repos/owner/name/rulesets"), calls[0]
-    assert "includes_parents=false" in calls[0], (
-        "the listing must exclude inherited org rulesets"
-    )
+    assert "includes_parents=false" in calls[0], "the listing must exclude inherited org rulesets"
     assert calls[1] == "repos/owner/name/rulesets/7", (
         "each ruleset must be re-fetched by id, not read from the list view"
     )
@@ -691,6 +689,10 @@ def test_the_documentation_rule_is_one_clause_over_the_classifier_sets():
 
     lowered = glob.lower()
     missing_exts = [e for e in doc_exts if f".{e}" not in lowered and e not in lowered]
-    assert not missing_exts, f"prose extensions the classifier accepts are unmatched: {missing_exts}"
+    assert not missing_exts, (
+        f"prose extensions the classifier accepts are unmatched: {missing_exts}"
+    )
     missing_stems = [st for st in doc_stems if st not in lowered]
-    assert not missing_stems, f"documentation stems the classifier accepts are unmatched: {missing_stems}"
+    assert not missing_stems, (
+        f"documentation stems the classifier accepts are unmatched: {missing_stems}"
+    )

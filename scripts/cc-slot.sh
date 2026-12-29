@@ -259,7 +259,7 @@ fi
 # limit rather than a hole: the capture is scrubbed either way, and the failure
 # direction is the safe one — a missed bypass costs a slot, while a FALSE bypass
 # would drop an interactive session on SSH disconnect.
-_CC_EPHEMERAL=(auth auto-mode doctor import install kill logs mcp plugin plugins project respawn rm setup-token stop update upgrade)
+_CC_EPHEMERAL=(auth auto-mode doctor import install kill logs mcp plugin plugins project purge respawn rm setup-token stop update upgrade)
 _CC_KEEPS_A_SLOT=(agents attach gateway ultrareview)
 
 # Resolve a USABLE temp directory into an exported TMPDIR, or leave both names

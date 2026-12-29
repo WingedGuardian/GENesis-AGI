@@ -52,8 +52,10 @@ def _qdrant_hit(mid: str, score: float) -> dict:
 def _build_retriever():
     embed = MagicMock()
     embed.embed = AsyncMock(return_value=[0.1] * 1024)
-    db = MagicMock(spec_set=["execute", "commit"])
+    # The recall privacy check reads held reference values; none are stored.
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
     db.execute = AsyncMock()
+    db.execute_fetchall = AsyncMock(return_value=[])
     db.commit = AsyncMock()
     return HybridRetriever(
         embedding_provider=embed,

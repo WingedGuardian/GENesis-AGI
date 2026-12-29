@@ -241,15 +241,6 @@ class ScopeManager:
             raise ValueError("manager unit identity changed during observation")
         return first, properties, path
 
-    def owner_slice(self, pid):
-        if type(pid) is not int or not 0 < pid < 2**32:
-            raise ValueError("invalid actual owner pid")
-        _, properties, _ = self._snapshot("GetUnitByPID", ("u", str(pid)))
-        result = self.property(properties, "Slice", "s")
-        if re.fullmatch(r"[A-Za-z0-9_.\\-]+\.slice", result) is None:
-            raise ValueError("actual owner slice unavailable")
-        return result
-
     def require_slice_capacity(self, name, observe):
         """Observe a loaded active destination; never load or start a slice."""
         if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_.\\-]+\.slice", name) is None:

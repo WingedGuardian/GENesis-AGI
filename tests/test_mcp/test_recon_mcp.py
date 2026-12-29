@@ -856,3 +856,82 @@ async def test_store_finding_with_source_url(tools):
     )
     findings = await tools["recon_findings"].fn()
     assert "https://example.com" in findings[0]["content"]
+
+
+async def test_github_read_file_pages_multibyte_adjacent_windows(tools, monkeypatch):
+    import base64
+    import json
+
+    text = "alpha-éñ漢🚀-omega"
+    raw = text.encode("utf-8")
+
+    async def fake(*args, **kwargs):
+        return True, json.dumps({
+            "type": "file",
+            "size": len(raw),
+            "sha": "abc123",
+            "html_url": "https://github.com/o/r/blob/main/utf8.txt",
+            "download_url": "https://raw.example/utf8.txt",
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode(),
+        })
+
+    monkeypatch.setattr("genesis.mcp.recon_mcp._github_public_api", fake)
+
+    # Unchanged no-offset call returns the first window.
+    first = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="utf8.txt", max_chars=6,
+    )
+    assert first["ok"] is True
+    assert first["content"] == text[:6]
+    assert first["truncated"] is True
+    assert first["total_chars"] == len(text)
+    assert first["size"] == len(raw)
+
+    # Middle window advances by characters across multibyte runes.
+    second = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="utf8.txt", max_chars=6, offset=6,
+    )
+    assert second["ok"] is True
+    assert second["content"] == text[6:12]
+    assert second["truncated"] is True
+    assert second["total_chars"] == len(text)
+
+    # Exact last page sets truncated=False.
+    remaining = len(text) - 12
+    last = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="utf8.txt", max_chars=remaining, offset=12,
+    )
+    assert last["ok"] is True
+    assert last["content"] == text[12:]
+    assert last["truncated"] is False
+    assert last["total_chars"] == len(text)
+    assert first["content"] + second["content"] + last["content"] == text
+
+    # Offset at or past the end returns empty content with truncated=False.
+    at_end = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="utf8.txt", max_chars=6, offset=len(text),
+    )
+    assert at_end["ok"] is True
+    assert at_end["content"] == ""
+    assert at_end["truncated"] is False
+    assert at_end["total_chars"] == len(text)
+
+    past_end = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="utf8.txt", max_chars=6, offset=len(text) + 50,
+    )
+    assert past_end["ok"] is True
+    assert past_end["content"] == ""
+    assert past_end["truncated"] is False
+    assert past_end["total_chars"] == len(text)
+
+
+async def test_github_read_file_rejects_negative_offset_before_transport(tools, monkeypatch):
+    async def unexpected(*_args, **_kwargs):
+        raise AssertionError("transport must not run")
+
+    monkeypatch.setattr("genesis.mcp.recon_mcp._github_public_api", unexpected)
+    result = await tools["recon_github_read"].fn(
+        repository="o/r", operation="file", path="a.txt", offset=-1,
+    )
+    assert result == {"ok": False, "error": "offset must be >= 0"}

@@ -458,6 +458,14 @@ def test_builder_settings_carry_both_caps():
     assert int(env["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"]) >= 1
 
 
+def test_builder_settings_deny_fork_subagents_only():
+    """A detached builder has no owner present: forks are denied, and only forks
+    (a bare "Agent" would remove every subagent the builder uses)."""
+    import json
+
+    assert json.loads(_SETTINGS.read_text())["permissions"] == {"deny": ["Agent(fork)"]}
+
+
 def test_builder_prompt_template_names_its_fields():
     text = (_REPO_ROOT / "config" / "BUILDER_PROMPT.md").read_text()
     for field in ("{issue}", "{snapshot}", "{worktree}"):

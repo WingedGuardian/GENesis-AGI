@@ -825,6 +825,23 @@ def test_exec_start_and_module_are_rendered_not_hardcoded():
     assert "/usr/bin/redis-server" not in _exec_argv(unit)
 
 
+def test_the_thread_pools_are_sized_not_left_at_the_core_count():
+    """Both pools default to the host's core count, and every thread counts
+    against the user's task budget (180 threads on a 22-core host). They are
+    load-time module arguments, so they sit after the module path."""
+    home = "/home/op"
+    unit = _render(home, "/e/redis-server", "/e/redis-cli", "/e/falkordb.so")
+    argv = _systemd_words(_directive(unit, "ExecStart"), home)
+    module = argv.index("--loadmodule")
+    assert argv[module + 1 : module + 6] == [
+        "/e/falkordb.so",
+        "THREAD_COUNT",
+        "4",
+        "OMP_THREAD_COUNT",
+        "2",
+    ], argv
+
+
 def test_the_server_waits_for_the_engine_but_does_not_require_it():
     """Wants=, never Requires=: the engine is optional and arms nothing."""
     server = REPO_ROOT / "scripts" / "systemd" / "genesis-server.service.template"

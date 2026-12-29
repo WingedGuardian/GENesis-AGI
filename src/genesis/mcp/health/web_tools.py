@@ -743,7 +743,8 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
+            logger.warning("tavily search failed", exc_info=True)
             return _explicit_search_failure(query, "tavily", f"Tavily unavailable: {type(exc).__name__}")
 
     elif backend == "exa":
@@ -782,7 +783,8 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
+            logger.warning("exa search failed", exc_info=True)
             return _explicit_search_failure(query, "exa", f"Exa unavailable: {type(exc).__name__}")
 
     elif backend == "perplexity":
@@ -805,7 +807,8 @@ async def _impl_web_search(
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
-        except (ImportError, ValueError) as exc:
+        except Exception as exc:
+            logger.warning("perplexity search failed", exc_info=True)
             return _explicit_search_failure(query, "perplexity", f"Perplexity unavailable: {type(exc).__name__}")
 
     else:
@@ -936,6 +939,20 @@ _KNOWN_FIELDS = frozenset({
     "video_error", "video_tls_verified", "video_transcript", "video_transcript_total_chars", "video_transcript_truncated",
     "youtube_error",
 })
+
+
+async def fetch_pages(urls: list[str], max_chars: int = 50000) -> dict:
+    """URLs through the ``web_fetch`` tool's own path and wrapping, in one call.
+
+    For in-process callers that need pages as the tool returns them (the inbox
+    second opinion, #2802), without importing this module's private names. One
+    URL takes the tool's single-URL fallback chain; several take its batch path
+    (at most 10, YouTube and LinkedIn transcripts overlaid), whose result holds
+    ``results[]`` and ``errors[]``.
+    """
+    if len(urls) == 1:
+        return _wrap_fetch_result(await _web_fetch_unwrapped(urls[0], None, "auto", max_chars))
+    return _wrap_fetch_result(await _web_fetch_unwrapped("", urls, "auto", max_chars))
 
 
 async def _web_fetch_unwrapped(

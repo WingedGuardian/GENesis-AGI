@@ -45,6 +45,28 @@ async def _degraded(rt: GenesisRuntime, component: str, error: str = "failed to 
     await record_init_degradation(rt._db, rt._event_bus, "surplus", component, error)
 
 
+def _maintenance_executors(rt: GenesisRuntime) -> dict:
+    """The dedicated executors for the mechanical maintenance task types.
+
+    ``dead_letter_replay`` is retired but stays registered, with an executor
+    that does nothing: a task of that type queued before the upgrade would
+    otherwise fall through to the default executor, which makes a model call.
+    """
+    from genesis.surplus.maintenance import (
+        BackupVerificationExecutor,
+        DbMaintenanceExecutor,
+        DeadLetterReplayExecutor,
+        DiskCleanupExecutor,
+    )
+
+    return {
+        "disk_cleanup": DiskCleanupExecutor(),
+        "backup_verification": BackupVerificationExecutor(),
+        "db_maintenance": DbMaintenanceExecutor(db=rt._db),
+        "dead_letter_replay": DeadLetterReplayExecutor(),
+    }
+
+
 def _wire_memory_extraction_job(
     scheduler: AsyncIOScheduler,
     *,
@@ -325,23 +347,7 @@ async def init(rt: GenesisRuntime) -> None:
             logger.error("Unexpected error wiring FreshSessionTestExecutor", exc_info=True)
 
         try:
-            from genesis.surplus.maintenance import (
-                BackupVerificationExecutor,
-                DbMaintenanceExecutor,
-                DeadLetterReplayExecutor,
-                DiskCleanupExecutor,
-            )
-            maint_kwargs: dict = {
-                "disk_cleanup": DiskCleanupExecutor(),
-                "backup_verification": BackupVerificationExecutor(),
-                "db_maintenance": DbMaintenanceExecutor(db=rt._db),
-            }
-            # DLQ replay needs both dead_letter_queue and router
-            if rt._dead_letter_queue is not None and rt._router is not None:
-                maint_kwargs["dead_letter_replay"] = DeadLetterReplayExecutor(
-                    dead_letter=rt._dead_letter_queue, router=rt._router,
-                )
-            rt._surplus_scheduler.set_maintenance_executors(**maint_kwargs)
+            rt._surplus_scheduler.set_maintenance_executors(**_maintenance_executors(rt))
             logger.info("Maintenance executors wired to surplus scheduler")
         except (ImportError, AttributeError):
             logger.error("Failed to wire maintenance executors", exc_info=True)

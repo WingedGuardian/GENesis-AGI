@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from genesis.autonomy import task_unblock
 from genesis.autonomy.executor.types import TaskPhase
 from genesis.autonomy.task_unblock_config import TASK_UNBLOCK_ACTION_TYPE
 
@@ -97,11 +98,15 @@ class TaskDispatcher:
         executor: Any,
         event_bus: Any | None = None,
         exec_semaphore: asyncio.Semaphore | None = None,
+        outreach_pipeline: Any | None = None,
     ) -> None:
         self._db = db
         self._executor = executor
         self._event_bus = event_bus
         self._exec_semaphore = exec_semaphore
+        # Sends the owner's card for a blocked task (task_unblock.ensure_card).
+        self._outreach = outreach_pipeline
+        self._no_pipeline_logged: set[str] = set()  # ERROR once per task
         self._dispatched: set[str] = set()  # in-memory dedup guard
         # Tasks with a live _guarded_execute. Added before the semaphore
         # acquire, so it also covers a dispatch still QUEUED on the semaphore —
@@ -149,11 +154,11 @@ class TaskDispatcher:
 
         So a spent claim that did not resume is reported here — with the task
         and the approval named — rather than disappearing. Re-ASKING is not
-        done here on purpose: nothing produces a ``task_unblock`` approval yet,
-        and inventing a re-ask path with no producer would be a second
-        unreviewed mechanism. The contract this establishes, which the producer
-        must honour: **a claim is spent whether or not the dispatch
-        succeeds, and the producer owns re-asking.**
+        done here: the contract is **a claim is spent whether or not the
+        dispatch succeeds, and the producer owns re-asking.** The producer
+        (``task_unblock.ensure_card``, run by Path 1c each cycle) honours it:
+        a task still BLOCKED whose newest card for its block is a spent claim
+        gets a fresh card.
         """
         ok = False
         try:
@@ -420,6 +425,7 @@ class TaskDispatcher:
             dispatched += 1
 
         # --- Path 1b: Resume BLOCKED tasks with approved approvals ---
+        claimed_now: set[str] = set()
         for task in active:
             task_id = task["task_id"]
             phase = task.get("current_phase", "")
@@ -459,11 +465,28 @@ class TaskDispatcher:
                 task_id, claimed,
             )
             self._dispatched.add(task_id)
+            claimed_now.add(task_id)
             tracked_task(
                 self._resume_claimed(task_id, claimed),
                 name=f"task-{task_id}-resume",
             )
             dispatched += 1
+
+        # --- Path 1c: every other BLOCKED task has its owner card ---
+        # Before Path 2, which returns early when its query fails.
+        for task in active:
+            task_id = task["task_id"]
+            if (
+                task.get("current_phase", "") != TaskPhase.BLOCKED.value
+                or task_id in self._dispatch_inflight
+                or task_id in claimed_now
+            ):
+                continue
+            await self._ensure_card(task)
+        try:
+            await task_unblock.stand_down(self._db)
+        except Exception:
+            logger.error("Failed to stand down blocked-task cards", exc_info=True)
 
         # --- Path 2: Observation-based task pickup ---
         try:
@@ -618,9 +641,10 @@ class TaskDispatcher:
                     )
                     recovered += 1
                 else:
-                    # Still blocked, just mark as known
+                    # Still blocked: make sure the owner has its card (#2083).
                     logger.info("Found blocked task %s, re-notifying", task_id)
                     self._dispatched.add(task_id)
+                    await self._ensure_card(task)
                     recovered += 1
                 continue
 
@@ -651,6 +675,27 @@ class TaskDispatcher:
             logger.info("Recovered %d incomplete tasks", recovered)
 
         return recovered
+
+    async def _ensure_card(self, task: dict) -> None:
+        """Make or re-send a blocked task's owner card; never raises."""
+        task_id = task["task_id"]
+        if self._outreach is None:
+            if task_id not in self._no_pipeline_logged:
+                self._no_pipeline_logged.add(task_id)
+                logger.error(
+                    "Blocked task %s gets no owner card: no outreach pipeline",
+                    task_id,
+                )
+            return
+        try:
+            await task_unblock.ensure_card(
+                self._db, self._outreach, task, executor=self._executor,
+            )
+        except Exception:
+            logger.error(
+                "Failed to ensure the card for blocked task %s", task_id,
+                exc_info=True,
+            )
 
     async def _resolve_observation(
         self, obs_id: str, notes: str,

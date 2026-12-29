@@ -10,7 +10,9 @@ from tests.conftest import private_module
 _ROOT = Path(__file__).resolve().parents[2]
 sync = private_module("sync_issue_labels_under_test", _ROOT / "scripts" / "sync_issue_labels.py")
 labels = private_module("issue_labels_for_sync_test", _ROOT / "scripts" / "issue_labels.py")
-ALL = [n for names in labels.load().values.values() for n in names]
+ALL = [n for names in labels.load().values.values() for n in names] + list(
+    sync.WORKFLOW_LABELS
+)
 
 
 class FakeGh:
@@ -39,7 +41,7 @@ def test_the_listing_reads_every_page():
 
 
 def test_only_the_missing_labels_are_created_with_their_file_colours():
-    gh = FakeGh([n for n in ALL if n != "kind:gap"] + ["bug", "help wanted"])
+    gh = FakeGh([n for n in ALL if n != "kind:gap"] + ["bug"])
     assert sync.main(["--repo", "o/r"], gh) == 0
     assert _creates(gh) == ["kind:gap"]
     color, description = labels.load().defs["kind:gap"]
@@ -101,3 +103,27 @@ def test_an_unreadable_label_file_exits_2(monkeypatch):
 
     monkeypatch.setattr(issue_labels, "load", broken)
     assert sync.main(["--repo", "o/r"], FakeGh([])) == 2
+
+
+def test_a_missing_workflow_label_is_created_with_its_colours():
+    gh = FakeGh([n for n in ALL if n != "maintainers-only"])
+    assert sync.main(["--repo", "o/r"], gh) == 0
+    assert _creates(gh) == ["maintainers-only"]
+    create = next(c for c in gh.calls if c[1:3] == ["label", "create"])
+    color, description = sync.WORKFLOW_LABELS["maintainers-only"]
+    assert create[4:8] == ["--color", color, "--description", description]
+
+
+def test_every_difficulty_the_filer_accepts_is_provisioned():
+    """A fresh tracker must have every label the filer can emit (the
+    maintainers-only default included), or the filing fails at gh."""
+    fti = private_module("fti_for_sync_test", _ROOT / "scripts" / "file_tracker_issue.py")
+    assert set(sync.WORKFLOW_LABELS) >= fti.DIFFICULTY_LABELS
+    assert "design-decided" in sync.WORKFLOW_LABELS
+
+
+def test_every_workflow_label_colour_is_six_hex_digits():
+    import re
+
+    for name, (color, _description) in sync.WORKFLOW_LABELS.items():
+        assert re.fullmatch(r"[0-9a-fA-F]{6}", color), name

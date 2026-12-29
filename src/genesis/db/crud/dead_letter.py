@@ -115,10 +115,11 @@ async def expire_orphans_by_provider(
     removed from the routing config.
 
     The reserved ``'all'`` sentinel is ALWAYS preserved: the router enqueues
-    chain-exhausted items with ``target_provider='all'`` to mean "retry the
-    WHOLE chain", not a single provider. ``'all'`` is never a real provider
+    chain-exhausted items with ``target_provider='all'`` to mean "the WHOLE
+    chain failed", not a single provider. ``'all'`` is never a real provider
     name, so excluding it here stops every config reload from expiring 100% of
-    chain-exhausted items before the redispatch job can replay them.
+    chain-exhausted items at once: they stay as the failure record, counted by
+    the health snapshot, until their TTL.
 
     Args:
         active_providers: provider names that ARE still in the active

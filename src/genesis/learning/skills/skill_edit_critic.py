@@ -1,9 +1,10 @@
 """Skill-edit Critic — shadow screen for self-proposed SKILL.md edits.
 
-The skill-evolution pipeline auto-applies MINOR skill edits with only a
-*structural* check (``SkillValidator``). This Critic adds a semantic screen for
-the failure modes of autonomous self-modification — reward-hacking,
-catastrophic forgetting, under-exploration, and constraint-stripping — via the
+The skill-evolution pipeline is propose-only (``applicator``): every edit is
+staged for review with a *structural* check (``SkillValidator``). This Critic
+adds a semantic screen for the failure modes of autonomous self-modification —
+reward-hacking, catastrophic forgetting, under-exploration, constraint-stripping
+and fabrication — via the
 ``skill_edit_regression`` rubric run through the shared ``LLMJudgeScorer``
 (``judge`` call site → cost tracking + chain fallback + degrade-to-NULL).
 
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RUBRIC_NAME = "skill_edit_regression"
-_RUBRIC_VERSION = "1.0.0"
+_RUBRIC_VERSION = "1.1.0"
 
 # Known pathology tokens the rubric may emit. Anything else is dropped so a
 # hallucinated label can't leak into the verdict.
@@ -45,6 +46,7 @@ _KNOWN_PATHOLOGIES = frozenset(
         "catastrophic_forgetting",
         "under_exploration",
         "constraint_stripping",
+        "fabrication",
     }
 )
 
