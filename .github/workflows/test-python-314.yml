@@ -72,6 +72,7 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
+          if-no-files-found: error
       - name: Preserve the retry ledger
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -119,6 +120,26 @@ jobs:
           git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
           git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
           python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --no-body
+      - name: Report an unjudged skip floor
+        if: ${{ !cancelled() && (steps.floor.outcome != 'success' || steps.skip_base.outcome == 'failure') }}
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          SKIP_BASE_OUTCOME: ${{ steps.skip_base.outcome }}
+          FLOOR_OUTCOME: ${{ steps.floor.outcome }}
+        run: |
+          if [[ -f "${GITHUB_STEP_SUMMARY:-}" ]] && grep -q '^## Skipped tests:' "$GITHUB_STEP_SUMMARY"; then
+            exit 0
+          fi
+          if [[ "$TESTS_OUTCOME" != "success" && "$TESTS_OUTCOME" != "failure" ]]; then
+            reason="the tests did not finish (${TESTS_OUTCOME:-did not run})"
+          elif [[ "$SKIP_BASE_OUTCOME" == "failure" ]]; then
+            reason="finding the previous 3.14 report failed"
+          elif [[ "$FLOOR_OUTCOME" == "failure" ]]; then
+            reason="the skip floor step failed before writing a summary"
+          else
+            reason="the skip floor step did not run (${FLOOR_OUTCOME:-not run})"
+          fi
+          printf '## Skipped tests: NOT JUDGED (%s)\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
       # The next weekly run takes this report as its base only when this step
       # succeeded (skip_floor._unseeded): the floor compared and passed, or the
       # search ran to its end and found no base at all (bootstrap=true). The tests
