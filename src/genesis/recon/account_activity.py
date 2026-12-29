@@ -43,9 +43,9 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 import aiosqlite
 
