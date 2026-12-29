@@ -84,12 +84,29 @@ class TestBuildRemoteCommandMaxTurns:
         cmd = self._adapter()._build_remote_command("sonnet", "high")
         assert "--max-turns 25" in cmd
 
-    def test_remote_session_runs_with_function_hooks_off(self):
+    @pytest.mark.parametrize("mode", ["prevent", "allow"])
+    def test_remote_session_denies_fork_subagents_last(self, monkeypatch, mode):
+        """The exact fork rule, shell-quoted, and last: the flag is variadic and
+        the prompt arrives on stdin, so nothing follows it to swallow."""
+        monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
+        cmd = self._adapter()._build_remote_command("sonnet", "high")
+        deny = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if mode == "prevent" else "Agent(fork)"
+        assert cmd.endswith(f" --disallowedTools '{deny}'")
+
+    @pytest.mark.parametrize("mode", ["prevent", "allow"])
+    def test_remote_session_runs_with_function_hooks_off(self, monkeypatch, mode):
         """The remote claude is a dispatched session like any other
         (genesis.cc.child_env): the flag is an env assignment on its command,
         after the cd so the cd guard is unchanged."""
+        monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
         cmd = self._adapter()._build_remote_command("sonnet", "high")
-        assert "&& CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=0 /usr/local/bin/claude -p" in cmd, cmd
+        one_turn = (
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 CLAUDE_CODE_DISABLE_WORKFLOWS=1 "
+            "BASH_MAX_TIMEOUT_MS=7200000 "
+            if mode == "prevent"
+            else ""
+        )
+        assert f"&& CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=0 {one_turn}/usr/local/bin/claude -p" in cmd, cmd
 
     def test_explicit_max_turns_passes_through(self):
         cmd = self._adapter()._build_remote_command("sonnet", "high", 80)

@@ -48,6 +48,13 @@ _DEDUP_WINDOWS: dict[str, int] = {
     # Volume is bounded by the per-cycle question cap + the ego's own judgment.
     "ego_question": 0,
     "cli_approval": 0,  # Never dedup — every approval request must be delivered
+    # A blocked task's owner card (autonomy/task_unblock.py). The topic is fixed
+    # per task, so any window would drop the 4 h reminder or the card for a
+    # later block of the same task. The card's own row (delivery_id,
+    # last_sent_at) is what limits re-sends. The 4 h reminder goes out as
+    # blocked_task_reminder, a type off the voice allowlist (never spoken).
+    "task_unblock": 0,
+    "blocked_task_reminder": 0,
     # Provisioning approvals + outcomes — same "must always deliver" class as
     # cli_approval (#143). A synchronous, user-initiated grow approval that
     # times out UNANSWERED still leaves a delivered_at row; at the 24h default
@@ -60,12 +67,23 @@ _DEDUP_WINDOWS: dict[str, int] = {
     "provision_approval": 0,
     "provision_outcome": 0,
     "ambient_health": 0,  # Never dedup — the monitor's state machine gates re-alerts/recovery
-    # Approval-gate disable notice (dashboard _notify_gate_disabled, category
-    # ALERT). Every disable of the mandatory autonomous-CLI gate is a distinct
-    # security event the owner MUST see. ALERT bypasses salience/quiet-hours but
-    # still runs _is_duplicate; without a 0-window this fell to the 24h default
-    # and a 2nd disable within a day was silently dropped. The sole submitter is
-    # the user-confirmed dashboard PUT — no autonomous re-asker, so 0 can't spam.
+    # Telegram start retry (hosting/_telegram_startup.py): retry_start tells the
+    # owner at most once per reason per boot and once on recovery, so a time
+    # window could only drop a second boot's outage (or its recovery). By design
+    # a token that stays rejected alerts once per server start.
+    "telegram_start_failed": 0,
+    "telegram_token_rejected": 0,
+    "telegram_start_recovered": 0,
+    # Approval-gate disable notices (category ALERT), from two dashboard
+    # senders in routes/settings.py: _notify_gate_disabled (the gate turned off
+    # in force) and _notify_gate_disabled_latent (a disable written to a file
+    # the gate falls back to). Every disable of the mandatory autonomous-CLI
+    # gate is a distinct security event the owner MUST see. ALERT bypasses
+    # salience/quiet-hours but still runs _is_duplicate; without a 0-window this
+    # fell to the 24h default and a 2nd disable within a day was silently
+    # dropped. Both are sent only after a user-confirmed dashboard save (the
+    # settings page or the config editor), never by an autonomous re-asker, so
+    # 0 can't spam.
     "approval_gate_disabled": 0,
     # Critical-observations pages (scheduler._critical_observations_job, via
     # submit_raw with topic="Critical Observations"). Its own state machine —

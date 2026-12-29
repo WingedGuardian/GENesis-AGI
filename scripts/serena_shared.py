@@ -2,7 +2,7 @@
 """Opt-in, fixed-main Serena services; linked worktrees retain native stdio.
 
 No provider or MCP implementation lives here. Native Serena owns HTTP and
-Terse owns the stdio transport. Changes to provider snapshots require configure.
+Terse or the provider SDK owns stdio. Provider snapshot changes require configure.
 """
 
 import argparse
@@ -86,7 +86,7 @@ def launch(context: str, project: Path | None) -> None:
         fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
         command, shared = launch_command(context, project)
         if shared:
-            # Native Terse keeps this descriptor until exit, including initialization.
+            # Both transports inherit this descriptor through exec.
             os.set_inheritable(lock.fileno(), True)
         else:
             lock.close()  # Worktree/native readers do not prevent reconfiguration.
@@ -103,6 +103,13 @@ def launch_command(context: str, project: Path | None) -> tuple[list[str], bool]
             raise ValueError(f"{unit} unavailable; restore the managed service or disable sharing")
         if active_project(unit) != project:
             raise ValueError(f"{unit} serves a different checkout; disable stale sharing settings")
+        if context == "claude-code" and os.getenv("GENESIS_SERENA_SDK_STDIO") == "1":
+            return [
+                provider_python(binary("serena")),
+                "-I",
+                str(Path(__file__).resolve().with_name("serena_stdio.py")),
+                str(PORTS[context]),
+            ], True
         command = [
             binary("terse"),
             "proxy",

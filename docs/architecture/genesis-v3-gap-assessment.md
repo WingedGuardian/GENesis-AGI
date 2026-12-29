@@ -242,8 +242,9 @@ progresses. Stalled tasks block the queue silently.
 
 ### R5. Code Execution Economics
 
-> **Resolved (2026-03-07):** The dual-runtime architecture
-> (`docs/plans/2026-03-07-agentic-runtime-design.md`) resolves this gap. Claude Code
+> **Resolved (2026-03-07):** The dual-runtime architecture (originally specified in
+> `2026-03-07-agentic-runtime-design.md`, removed in #499; see
+> `docs/architecture/CURRENT.md`) resolves this gap. Claude Code
 > (Max subscription) replaces Claude SDK as the code execution engine at flat rate —
 > no per-token cost, no cost estimation needed, no user confirmation for routine work.
 > OpenCode is deferred to V5. The three-engine cost routing below is superseded.

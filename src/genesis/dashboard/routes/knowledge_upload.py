@@ -14,6 +14,7 @@ from pathlib import Path
 from flask import jsonify, request
 
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard._gate_paths import _touches_gate, created_by_mkdir
 from genesis.memory.reference_ops import REFERENCE_PROJECT
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,12 @@ async def knowledge_upload():
     safe_name = _sanitize_filename(file.filename)
     upload_id = str(uuid.uuid4())
     upload_dir = _UPLOAD_DIR / upload_id
+    # Creating a missing knowledge/ or inbox/ can wake a dormant gate overlay
+    # link that runs through it, as for the file-browser upload.
+    if any(_touches_gate(path) for path in created_by_mkdir(upload_dir)):
+        return jsonify(
+            {"error": "the approval gate's policy files are changed on the settings page, not via an upload"}
+        ), 403
     upload_dir.mkdir(parents=True, exist_ok=True)
     file_path = upload_dir / safe_name
 

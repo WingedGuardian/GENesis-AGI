@@ -436,3 +436,11 @@ async def test_context_cursor_page_total_and_legacy_trust(bridge, same_owner, le
         following, tail, following_total = await b.service.list(identity, 20, token, context)
         assert len(following) == 2 and tail == "" and following_total == 3
         assert {r["id"] for r in rows + following} == target
+
+
+
+async def test_an_omitted_profile_gives_a_shared_peer_observe_and_admits_it(bridge):
+    """D6/A13: with no `profile`, a cross-owner caller runs observe and is not refused."""
+    identity = await foreign(bridge)
+    done = await settle(bridge, await bridge.service.send(identity, incoming(message())))
+    assert json.loads(done["metadata"])["profile"] == "observe"

@@ -27,6 +27,8 @@ _spec = importlib.util.spec_from_file_location("full_suite_guard", _SCRIPT)
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 
+import shell_parse as sp  # noqa: E402 — scripts/hooks is on sys.path after _mod loads
+
 
 class TestTargetsSpecificTest:
     """Pure-function matrix: does an arg list target a specific test (allow) or is
@@ -133,6 +135,22 @@ class TestLegacyPyTestSpelling:
     )
     def test_targeted_legacy_spelling_is_allowed(self, cmd):
         assert _run_guard(cmd).returncode == 0, f"OVER-BLOCK: {cmd!r} was refused"
+
+    def test_bounds_blind_leg_misses_the_legacy_spelling(self):
+        """The fail-closed leg for a parse cut short by a bound (main(), guarded on
+        `mentions(cmd, "pytest")`) never fires for `py.test`, because that literal
+        is not a substring of "py.test" (#1914). The command below is otherwise the
+        exact shape that leg exists to refuse: padded past MAX_COMMAND_CHARS so the
+        parser returns no segments, carrying an unresolved-carrier `py.test` run
+        that would itself block if the parser could see it."""
+        filler = "x" * (sp.MAX_COMMAND_CHARS + 10)
+        cmd = f"echo {filler}; uv --color always run py.test"
+        r = _run_guard(cmd)
+        assert r.returncode == 2, (
+            f"FAIL-OPEN: a bounds-blind command naming the legacy `py.test` spelling "
+            f"was allowed (returncode={r.returncode!r}); the fail-closed leg only "
+            f"checks for the literal 'pytest' substring"
+        )
 
 
 class TestEndToEnd:

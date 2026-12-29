@@ -387,6 +387,20 @@ def _blocking_files(git: _Git, abs_paths: list[str]) -> tuple[str, list[str]] | 
     return None
 
 
+def is_tracked_checkout_write(git: _Git, root: Path, path: Path) -> bool:
+    """Check a resolved checkout's index for the destination or its final link target.
+
+    Antigravity protects tracked files even when the deploy script tolerates
+    edits to that path. Check both targets because a write can replace a link
+    or write through it.
+    """
+    destinations = {path.parent.resolve() / path.name, path.resolve()}
+    relative = sorted(
+        str(target.relative_to(root)) for target in destinations if target.is_relative_to(root)
+    )
+    return bool(relative and git.tracked(str(root), relative))
+
+
 # ── messages ──────────────────────────────────────────────────────────────────
 
 

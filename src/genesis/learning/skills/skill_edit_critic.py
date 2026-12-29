@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RUBRIC_NAME = "skill_edit_regression"
-_RUBRIC_VERSION = "1.0.0"
+_RUBRIC_VERSION = "1.1.0"
 
 # Known pathology tokens the rubric may emit. Anything else is dropped so a
 # hallucinated label can't leak into the verdict.
@@ -46,6 +46,7 @@ _KNOWN_PATHOLOGIES = frozenset(
         "catastrophic_forgetting",
         "under_exploration",
         "constraint_stripping",
+        "fabrication",
     }
 )
 

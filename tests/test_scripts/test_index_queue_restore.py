@@ -453,10 +453,18 @@ def require_extra_meta_column(queue, tmp_path):  # noqa: F811
     db.close()
 
 
-# Both pass integrity, foreign key, column and key checks; strict cutover rejects both.
-@pytest.mark.parametrize("damage", [reject_receipt_digest, require_extra_meta_column],
-                         ids=["v1-receipt-digest", "meta-not-null-column"])
-def test_never_certifies_a_queue_strict_cutover_rejects(queue, tmp_path, damage):  # noqa: F811
+def remove_provider_state_key(queue, tmp_path):  # noqa: F811
+    queue.strict_cutover()
+    strip_constraints(queue.database_path(), "provider_state")
+
+
+# Each still passes SQLite integrity and foreign key checks.
+@pytest.mark.parametrize(("damage", "diagnostic"), [
+    (reject_receipt_digest, "production strict-cutover refused the restored queue"),
+    (require_extra_meta_column, "production strict-cutover refused the restored queue"),
+    (remove_provider_state_key, "incomplete queue primary key: provider_state"),
+], ids=["v1-receipt-digest", "meta-not-null-column", "provider-state-key"])
+def test_never_certifies_a_queue_strict_cutover_rejects(queue, tmp_path, damage, diagnostic):  # noqa: F811
     damage(queue, tmp_path)
     bundle, destination = (tmp_path / name for name in ("bundle", "scratch"))
     original = files(queue.marker_dir())
@@ -464,9 +472,11 @@ def test_never_certifies_a_queue_strict_cutover_rejects(queue, tmp_path, damage)
     assert capture.returncode == 0, capture.stderr
     restore = run("restore", str(bundle), str(destination))
     assert restore.returncode == 2, restore.stdout
-    assert "production strict-cutover refused the restored queue" in restore.stderr
+    assert diagnostic in restore.stderr
     assert not (destination / "restore-verified").exists()
-    assert files(destination / "index-requests") == files(bundle / "index-requests") == original
+    captured = {name: content for name, content in original.items() if restore_tool.owned(name)}
+    assert files(destination / "index-requests") == files(bundle / "index-requests") == captured
+    assert files(queue.marker_dir()) == original
 
 
 def test_replays_retained_spool_without_duplicating_its_receipt(queue, tmp_path, monkeypatch):  # noqa: F811

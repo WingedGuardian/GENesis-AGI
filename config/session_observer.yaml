@@ -1,0 +1,32 @@
+# Session observer settings (settings domain `session_observer`).
+#
+# The observer (src/genesis/memory/session_observer.py) reads this file once at
+# the start of each run that has observations waiting, so a change takes effect
+# on the next run with no restart. Change values through `settings_update`,
+# which writes ~/.genesis/config/session_observer.local.yaml; that overlay wins
+# over this file.
+#
+# A missing key means its default. An invalid value means its default too, and
+# is logged once.
+
+# Seconds one provider attempt may take before it is cut off and the call moves
+# to the next provider in the chain. A number from 10 to 70; default 60.
+#
+# The ceiling follows from the run's budget: the `session_observer` retry
+# profile (config/model_routing.yaml) admits a provider until 170 s into a
+# call, and 170 + 70 is the run budget of 240 s. The guarantee that an admitted
+# attempt finishes inside the run covers a run's first call, when the
+# provider's rate gate lets it through at once: a wait at that gate comes after
+# admission and is not covered (#6154). At 70 there is no slack left. A call
+# that starts later in a run gets at most half of what is left of the run, so
+# that it can still reach one fallback provider.
+attempt_timeout_s: 60
+
+# Days a waiting observation may sit in a session's backlog before it is
+# dropped. Checked when a run settles; the run's summary line reports how many
+# lines were dropped for age, and a line with no usable timestamp is kept. A
+# whole number; 0 means no age limit; default 14. An install whose providers
+# cannot keep up with arrivals can set 0 in its local overlay so that nothing
+# waiting is dropped, at the cost of an unbounded backlog file. If this file
+# or its overlay exists but cannot be read, the limit is off until it can be.
+backlog_max_age_days: 14

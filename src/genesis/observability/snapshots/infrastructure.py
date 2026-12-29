@@ -266,7 +266,55 @@ def _scope_label(d: str) -> str:
     return "container-root" if _same_path(d, _CGROUP_ROOT) else os.path.basename(d.rstrip("/"))
 
 
-def _collect_pid_budget(base_dir: str | None = None) -> dict:
+def _outside_child_cap(level: dict, child: tuple[int, int] | None) -> dict:
+    """Judge a user-slice level by the share a capped child slice cannot take,
+    when that reads LOWER than the slice's own fill.
+
+    ``child`` is the ``(current, max)`` of a child slice that has its own task
+    cap (the Claude Code sessions' slice). The child can never hold more than
+    its cap, so the rest of the user slice keeps ``max - child max`` for
+    everything else. A slice that is filling because the child filled its cap
+    is that cap working, not a squeeze on the rest; a slice that is filling
+    while the child has room to spare is judged on its own fill, as before. So
+    the level's ``pct`` and ``status`` become the lower of the two readings,
+    and ``outside`` records the share that was judged (``current`` and ``max``
+    stay the slice's own).
+
+    The lower reading never hides a slice that is out of room: the slice is
+    full only when the child is at most at its cap and the rest holds at least
+    its whole share, so both readings are 100% or more together.
+
+    Returned unchanged when there is no child reading, the level is not a
+    ``user-<uid>.slice``, its numbers are not finite, the child's cap leaves no
+    share, or the slice's own fill is the lower reading.
+    """
+    scope, cur, mx, pct = level.get("scope"), level.get("current"), level.get("max"), level.get("pct")
+    if (
+        child is None
+        or not (isinstance(scope, str) and scope.startswith("user-") and scope.endswith(".slice"))
+        or not isinstance(cur, int)
+        or not isinstance(mx, int)
+        or not isinstance(pct, (int, float))
+    ):
+        return level
+    child_cur, child_max = child
+    rest_max = mx - child_max
+    if child_max <= 0 or rest_max <= 0:
+        return level
+    # A child read above its cap (the cap was just lowered) still counts as its cap.
+    rest_cur = max(0, cur - min(child_cur, child_max))
+    rest_pct = round(rest_cur / rest_max * 100, 1)
+    if rest_pct >= pct:
+        return level
+    return {
+        **level,
+        "pct": rest_pct,
+        "status": _pid_status(rest_pct),
+        "outside": {"current": rest_cur, "max": rest_max},
+    }
+
+
+def _collect_pid_budget(base_dir: str | None = None, *, sessions: tuple[int, int] | None = None) -> dict:
     """Report the EFFECTIVE PID/task budget for this process by walking its cgroup
     chain and returning the BINDING (highest-utilization) level.
 
@@ -291,6 +339,11 @@ def _collect_pid_budget(base_dir: str | None = None) -> dict:
 
     ``base_dir`` overrides the starting leaf (tests); production derives it from
     ``/proc/self/cgroup``, falling back to the user-slice path if that is unparsable.
+
+    ``sessions`` is the ``(current, max)`` of the Claude Code sessions' own
+    capped slice. When given, the user slice enters the ranking on its
+    effective reading (``_outside_child_cap``), so a slice the sessions filled
+    cannot outrank, and so hide, another level that is nearer its own ceiling.
     """
     leaf = base_dir if base_dir is not None else _self_cgroup_leaf_dir()
     if leaf is None:
@@ -345,15 +398,14 @@ def _collect_pid_budget(base_dir: str | None = None) -> dict:
     # exactly that masking: it answers "how many more forks can THIS process do", a
     # different question from this %-threshold monitor's "which level is nearest its
     # ceiling". max() keeps the first (innermost) level on % ties.
-    pct, current, max_pids, scope, path = max(candidates, key=lambda c: c[0])
-    return {
-        "status": _pid_status(pct),
-        "current": current,
-        "max": max_pids,
-        "pct": pct,
-        "scope": scope,
-        "path": path,
-    }
+    levels = [
+        _outside_child_cap(
+            {"current": current, "max": max_pids, "pct": pct, "scope": scope, "path": path}, sessions
+        )
+        for pct, current, max_pids, scope, path in candidates
+    ]
+    level = max(levels, key=lambda lv: lv["pct"])
+    return {**level, "status": _pid_status(level["pct"])}
 
 
 # Module-level state for delta-based CPU reading (no blocking sleep)

@@ -80,7 +80,7 @@ class Supervisor:
             prior = self._current_grant(
                 h, data["provider"]
             )  # Never implicitly converts an older queue.
-            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
+            environment, runner_slice = modules["unit"].runner_configuration()  # never the caller's (#5497)
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call,
                 modules["unit"].typed_property,
@@ -88,7 +88,7 @@ class Supervisor:
                 + admission.wall_seconds(modules, data["run_mode"], environment),
             )
             policy = admission.policy(
-                modules, data["provider"], data["run_mode"], manager, environment
+                modules, data["provider"], data["run_mode"], environment, runner_slice
             )
             manager.require_no_batch(modules["unit"].cgroup_empty)
             nonce = queue.secrets.token_hex(16)
@@ -128,7 +128,7 @@ class Supervisor:
                 if prior and prior["status"] == "spent":
                     try:
                         old_policy = admission.policy(
-                            modules, prior["provider"], prior["run_mode"], manager, environment
+                            modules, prior["provider"], prior["run_mode"], environment, runner_slice
                         )
                         old_unit = queue._native.expected_unit(prior["trial"])
                         with admission.prepared_inputs(
@@ -200,11 +200,11 @@ class Supervisor:
                 raise ValueError("selected claim does not name the current grant")
             if grant["status"] == "spent":
                 return dict(state="already_claimed", trial=grant["trial"], launch_authority=False)
-            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
+            environment, runner_slice = modules["unit"].runner_configuration()  # never the caller's (#5497)
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call, modules["unit"].typed_property,
                 deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], environment))
-            policy = admission.policy(modules, data["provider"], grant["run_mode"], manager, environment)
+            policy = admission.policy(modules, data["provider"], grant["run_mode"], environment, runner_slice)
             if actual_owner != queue._recovery.owner_identity():
                 raise ValueError("actual selected owner changed during policy lookup")
             manager.require_no_batch(modules["unit"].cgroup_empty)
@@ -269,17 +269,14 @@ class Supervisor:
             if row["launch_reservation"] is None:
                 raise ValueError("acceptance trial has no retained reservation")
             reserved = native.reservation(json.loads(row["launch_reservation"]), grant["trial"])
-            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
-            manager = modules["scope"].ScopeManager(
-                modules["unit"].bus_call, modules["unit"].typed_property,
-                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], environment))
+            environment, runner_slice = modules["unit"].runner_configuration()  # never the caller's (#5497)
 
-            def current_policy(runner):  # the observation's own runner read (#5497)
-                return admission.policy(modules, data["provider"], grant["run_mode"], manager, runner)
+            def current_policy(runner, slice_name):  # the observation's own runner read (#5497)
+                return admission.policy(modules, data["provider"], grant["run_mode"], runner, slice_name)
 
             with admission.prepared_inputs(snapshot, modules, repo, data["provider"], grant["run_mode"],
-                    data["managed_config"], current_policy(environment), unit=reserved["unit"], recovery=True,
-                    with_observer=True, observe_policy=current_policy) as inputs:
+                    data["managed_config"], current_policy(environment, runner_slice), unit=reserved["unit"],
+                    recovery=True, with_observer=True, observe_policy=current_policy) as inputs:
                 def observe():
                     value = inputs["observe"]()
                     return dict(source=value["source"], policy_sha256=value["policy_sha256"])

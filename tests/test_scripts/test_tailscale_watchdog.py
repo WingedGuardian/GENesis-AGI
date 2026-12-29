@@ -12,10 +12,11 @@ import importlib.util
 import json
 import stat
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
+
+from tests._mono_clock_shim import mono_offset_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / "scripts" / "systemd" / "genesis-tailscale-watchdog.py"
@@ -795,16 +796,9 @@ esac
 def test_the_real_file_heals_with_stub_binaries(tmp_path):
     # tailscaled must look started over a rate-limit window ago on the SAME
     # clock the helper reads. The stub says it started at boot (1 us: the helper
-    # refuses 0), and the rate limit cannot go below 300 s, so this needs that
-    # much uptime. A freshly booted machine (a CI runner) may not have it, and
-    # there the watchdog rightly declines to restart; the skip states the uptime.
-    min_uptime_s = 330  # the rate-limit floor (300 s), with a margin
-    mono = time.clock_gettime(time.CLOCK_MONOTONIC)
-    if mono < min_uptime_s:
-        pytest.skip(
-            f"this machine booted too recently ({mono:.0f}s < {min_uptime_s}s) to show a daemon "
-            "that started long ago"
-        )
+    # refuses 0), and the rate limit cannot go below 300 s. A freshly booted
+    # machine (a CI runner) has not been up that long, so the helper runs with
+    # an offset monotonic clock (sitecustomize on its PYTHONPATH): no uptime needed.
     for name, body in (("tailscale", _TAILSCALE_STUB), ("systemctl", _SYSTEMCTL_STUB)):
         stub = tmp_path / name
         stub.write_text(body)
@@ -823,6 +817,7 @@ def test_the_real_file_heals_with_stub_binaries(tmp_path):
         "NETWD_TS_STATE_FILE": str(tmp_path / "state.json"),
         "NETWD_TS_STATUS_SNAPSHOT": str(tmp_path / "snap.json"),
         "NETWD_BOOT_ID_FILE": str(tmp_path / "boot_id"),
+        **mono_offset_env(tmp_path),
     }
     result = subprocess.run(
         ["/usr/bin/python3", str(HELPER)], env=env, capture_output=True, text=True, timeout=60
