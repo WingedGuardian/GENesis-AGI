@@ -465,6 +465,15 @@ def _unfinished_text(row: dict) -> str:
     return f"session ended {row['status']} without finishing" + (f" ({reason})" if reason else "")
 
 
+def _held_sessions(live_session_ids) -> frozenset[str]:
+    """Sessions the runner still holds. Read BEFORE the row: the idle sweep can
+    expire a session that is still queued or running, and capturing it then
+    would let the campaign dispatch the same work twice. With no runner to ask,
+    nothing is held, so an expired row cannot stall the campaign."""
+    ids = live_session_ids() if callable(live_session_ids) else live_session_ids
+    return frozenset(ids or ())
+
+
 async def _parks_live_retry(db: Any, park_id: str, live_session_ids=None) -> bool:
     """Is the park's re-dispatched retry still queued or running? A read failure
     counts as live: the cost is one more tick of waiting, never a double run."""
@@ -575,8 +584,9 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
             # Find the re-dispatched session that delivered (its metadata
             # carries caller_context "rate_limit_resume:<park_id>"; the
             # closing quote pins the id boundary inside the JSON string).
+            held = _held_sessions(live_session_ids)
             cursor = await db.execute(
-                """SELECT status, cost_usd, metadata, outcome_reason FROM cc_sessions
+                """SELECT id, status, cost_usd, metadata, outcome_reason FROM cc_sessions
                    WHERE metadata LIKE ?
                    ORDER BY started_at DESC LIMIT 1""",
                 (f'%rate_limit_resume:{park_id}"%',),
@@ -602,6 +612,8 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
             if dstatus not in cc_sessions.TERMINAL_STATUSES:
                 return None  # delivering session still running
             if dstatus not in ("completed", "failed"):
+                if deliv["id"] in held:
+                    return None  # expired, but its task may still run
                 return {
                     "success": False,
                     "output_text": _unfinished_text(deliv),
@@ -643,11 +655,13 @@ async def _check_session_status(
     If the session is not found in the DB (pruned, lost), returns a
     synthetic failure result so the campaign doesn't stall permanently.
     Every terminal status is a result: one other than completed or failed
-    (expired) is a failure that names its reason.
+    (expired) is a failure that names its reason, once the runner no longer
+    holds that session.
     """
     try:
         from genesis.db.crud import cc_sessions
 
+        held = _held_sessions(live_session_ids)
         row = await cc_sessions.get_by_id(db, session_id)
         if not row:
             # Session not found — treat as completed with error to avoid
@@ -665,6 +679,8 @@ async def _check_session_status(
 
         status = row.get("status", "")
         if status in cc_sessions.TERMINAL_STATUSES and status not in ("completed", "failed"):
+            if session_id in held:
+                return None  # expired, but its task may still run
             return {
                 "success": False,
                 "output_text": _unfinished_text(row),

@@ -80,6 +80,27 @@ async def test_tick_captures_expired_session_with_its_reason(db, runner, tmp_pat
     assert "expired" in run["summary"] and "expired_idle" in run["summary"]
 
 
+async def test_expired_session_still_held_by_runner_is_waited_on(db, runner, tmp_path):
+    await _session(db, "sess-old", "expired", reason="expired_idle")
+    await _pending_campaign(db, tmp_path)
+    sessions = runner._session_runner
+    sessions.active_session_ids.return_value = frozenset({"sess-old"})
+
+    await runner._reap_pending_sessions()
+    result = await runner.campaign_tick("camp")
+
+    assert result["skip_reason"] == "pending_session_still_running"
+    assert (await crud.get_run(db, "run-old"))["outcome"] == "pending"
+    assert (await _state(db))["_pending_session_id"] == "sess-old"
+    sessions.spawn.assert_not_called()
+
+    sessions.active_session_ids.return_value = frozenset()
+    result = await runner.campaign_tick("camp")
+
+    assert result["outcome"] == "dispatched"
+    assert (await crud.get_run(db, "run-old"))["outcome"] == "error"
+
+
 async def test_expired_park_delivery_reads_as_failure(db):
     now = datetime.now(UTC).isoformat()
     await _session(db, "sess-old", "failed", metadata={"park_id": "rlp-1"})
@@ -94,7 +115,12 @@ async def test_expired_park_delivery_reads_as_failure(db):
         metadata={"caller_context": "rate_limit_resume:rlp-1"},
     )
 
-    result = await _check_session_status(db, "sess-old")
+    held = await _check_session_status(
+        db, "sess-old", live_session_ids=lambda: frozenset({"sess-retry"}),
+    )
+    assert held is None
+
+    result = await _check_session_status(db, "sess-old", live_session_ids=frozenset())
 
     assert result is not None
     assert result["success"] is False
