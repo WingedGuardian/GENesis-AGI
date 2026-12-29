@@ -671,8 +671,10 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             # bootstrap does not wait for them; the scheduler delays them past the
             # first health checks (surplus/scheduler.py, _DEFAULT_BOOT_DELAY_S).
             # Only on a complete bootstrap: an incomplete one's shutdown() returns
-            # before stopping the scheduler, so the task would outlive it.
-            if self._surplus_scheduler is not None:
+            # before stopping the scheduler, so the task would outlive it. Only in
+            # full mode: a readonly bootstrap after a failed full one finds that
+            # failed run's scheduler still here, and boot work is not readonly work.
+            if _full and self._surplus_scheduler is not None:
                 try:
                     self._surplus_scheduler.kick_boot_jobs()
                 except Exception:

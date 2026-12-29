@@ -724,7 +724,9 @@ class SurplusScheduler:
         A boot run still in its settle delay ends without running a step. One
         already running finishes its current step, within _BOOT_STOP_GRACE_S, and
         starts no other: cancelling a step midway could cut a memory write between
-        its vector and its metadata row. The scheduler is paused meanwhile so no
+        its vector and its metadata row. That makes such a cut less likely, not
+        impossible: a step past the grace is cancelled (#6235 makes the store itself
+        safe against it). The scheduler is paused meanwhile so no
         cron job starts. APScheduler's own shutdown cancels a running cron job;
         it does not wait for it.
         """

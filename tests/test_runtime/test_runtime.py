@@ -295,6 +295,34 @@ class TestBootstrap:
         sched.kick_boot_jobs.assert_not_called()
 
 
+    @pytest.mark.asyncio
+    async def test_readonly_bootstrap_after_a_failed_full_one_does_not_kick(self):
+        """A failed full bootstrap keeps its running surplus scheduler and stays
+        unbootstrapped; a readonly bootstrap that then completes must not start
+        the boot jobs on it: they belong to full mode only."""
+        rt = GenesisRuntime.instance()
+        sched = MagicMock()
+
+        with _patched_bootstrap(rt) as mocks:
+            async def fake_init_surplus():
+                rt._surplus_scheduler = sched
+            mocks["_init_surplus"].side_effect = fake_init_surplus
+
+            def no_router():
+                rt._router = None
+            mocks["_init_router"].side_effect = no_router
+            await rt.bootstrap()
+            assert rt.is_bootstrapped is False
+
+            def router_ok():
+                rt._router = MagicMock()
+            mocks["_init_router"].side_effect = router_ok
+            await rt.bootstrap(mode="readonly")
+
+        assert rt.is_bootstrapped is True
+        assert rt._surplus_scheduler is sched
+        sched.kick_boot_jobs.assert_not_called()
+
 class TestShutdown:
     @pytest.mark.asyncio
     async def test_shutdown_stops_all_subsystems(self):
