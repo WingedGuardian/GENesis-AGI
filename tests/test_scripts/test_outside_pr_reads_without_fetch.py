@@ -61,10 +61,14 @@ ARCHITECT_ROUTE = (
 # saying it never happens), no git command that brings its commits here or reads
 # them locally, and no checkout or clone.
 BANNED = (
-    re.compile(r"\b(?:may|can|could|should|will)\s+(?:`?git\s+)?fetch\b"),
+    re.compile(
+        r"\b(?:may|can|could|should|will|must|shall|(?:need|needs|have|has)\s+to)\s+(?:`?git\s+)?fetch\b"
+    ),
     re.compile(r"read-only fetch for review is allowed"),
     re.compile(r"pull/[^\s`]*/head"),
-    re.compile(r"\bgit\s+(?:fetch|show|worktree|clone|checkout|switch)\b"),
+    re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:fetch|show|worktree|clone|checkout|switch|pull)\b"),
+    re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?remote\s+(?:add|update)\b"),
+    re.compile(r"\bFETCH_HEAD\b"),
     re.compile(r"\bgh\s+(?:co|pr\s+checkout|repo\s+clone)\b"),
 )
 # Spellings the ban must catch, and sentences the skill keeps that it must not.
@@ -78,6 +82,14 @@ BANNED_HITS = (
     "gh co 123",
     "gh pr checkout 123",
     "gh repo clone someone/genesis",
+    "You must fetch the head before reading.",
+    "you need to fetch the head",
+    "git diff FETCH_HEAD",
+    "git log FETCH_HEAD",
+    "git pull fork feature-branch",
+    "git remote update",
+    "git remote add fork https://example.invalid/fork.git",
+    "git -C ../w fetch origin",
 )
 BANNED_MISSES = (
     "It never fetches the PR's commits into a local repository either",

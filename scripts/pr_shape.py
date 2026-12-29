@@ -31,8 +31,10 @@ in the local repository, as for an outside contributor's PR. GitHub computes tha
 diff server-side, so no local attribute or driver can shrink it. A file that
 cannot be read, is empty, or holds no ``diff --git`` line exits 2 for the same
 reason: a failed ``gh pr diff > file`` leaves an empty file, not a small change.
-So does a file diff that does not parse, the mark of a download cut off part way;
-a cut that lands exactly between two hunks or two files still parses.
+So do text that ends part way through a line and a file diff that does not parse
+(a hunk short of its counted lines, or headers with no hunk), the marks of a
+download cut off part way; a cut that lands exactly between two hunks or two
+files, or among a file's header lines before `---`, still parses. The file is read as bytes, so a lone CR stays inside its line.
 """
 
 from __future__ import annotations
@@ -252,6 +254,7 @@ class _FileState:
         self.old_path: str | None = None
         self.rename_to: str | None = None
         self.binary = self.unparseable = self.in_hunk = self.seen_hunk = False
+        self.headers = False  # a `---` or `+++` line, which git writes only before hunks
         self.old_rem = self.new_rem = 0
         self.added: list[str] = []
         self.removed: list[str] = []
@@ -265,6 +268,12 @@ class _FileState:
         return self.new_path or self.old_path or self.rename_to or self.fallback
 
 
+def _headers_without_hunk(f: _FileState) -> bool:
+    # git writes `---`/`+++` only for a file with text hunks; binary, rename-only,
+    # mode-only and empty files carry neither.
+    return f.headers and not f.seen_hunk and not f.binary
+
+
 def count_diff(diff_text: str) -> dict:
     files: list[_FileState] = []
     current: _FileState | None = None
@@ -272,13 +281,18 @@ def count_diff(diff_text: str) -> dict:
     # splitlines() would break on Unicode separators (U+2028, U+2029…) — a
     # line containing one must stay ONE line, so split on "\n" only and strip
     # at most one trailing "\r" per line.
-    for line in diff_text.split("\n"):
+    lines = diff_text.split("\n")
+    if lines and lines[-1] == "":
+        # The final "\n" ends the last line; the empty token after it is not a
+        # line, and read as one it could stand in for a missing context line.
+        lines.pop()
+    for line in lines:
         if line.endswith("\r"):
             line = line[:-1]
         if line.startswith("diff --git "):
             # A new file while hunk counts remain: the previous file is
             # unparseable (its hunk was truncated).
-            if current is not None and current.in_hunk:
+            if current is not None and (current.in_hunk or _headers_without_hunk(current)):
                 current.unparseable = True
             _a, b = _diff_git_paths(line[len("diff --git ") :])
             files.append(_FileState(b if b is not None else line[len("diff --git ") :]))
@@ -328,11 +342,13 @@ def count_diff(diff_text: str) -> dict:
             current.rename_to = _unquote(line[len("rename to ") :].strip())
             continue
         if line.startswith("--- "):
+            current.headers = True
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.old_path = path[2:] if path.startswith("a/") else path
             continue
         if line.startswith("+++ "):
+            current.headers = True
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.new_path = path[2:] if path.startswith("b/") else path
@@ -354,8 +370,9 @@ def count_diff(diff_text: str) -> dict:
             current.unparseable = True
             continue
 
-    # A file still inside a hunk at EOF was truncated mid-hunk.
-    if current is not None and current.in_hunk:
+    # A file still inside a hunk at EOF was truncated mid-hunk; one whose
+    # headers reached no hunk was cut between them.
+    if current is not None and (current.in_hunk or _headers_without_hunk(current)):
         current.unparseable = True
 
     # Each side of a rename is excluded on its OWN path: a test-bound half
@@ -463,12 +480,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.diff_file == "-":
                 stdin = getattr(sys.stdin, "buffer", None)
                 diff = (
-                    stdin.read().decode("utf-8", errors="replace")
+                    stdin.read().decode("utf-8", errors="surrogateescape")
                     if stdin is not None
                     else sys.stdin.read()
                 )
             else:
-                diff = Path(args.diff_file).read_text(encoding="utf-8", errors="replace")
+                # Bytes, not read_text: newline translation would turn a lone CR
+                # inside a line into a line break, so a forged `diff --git` line
+                # could move code under an uncounted path. count_diff splits on
+                # "\n" only, as git's output does. surrogateescape keeps distinct
+                # invalid bytes distinct, so two different lines never read as a move.
+                diff = Path(args.diff_file).read_bytes().decode("utf-8", errors="surrogateescape")
         except OSError as exc:
             print(f"pr_shape: could not read {args.diff_file}: {exc.strerror}", file=sys.stderr)
             return 2
@@ -476,6 +498,13 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"pr_shape: {args.diff_file} is not a unified diff (no `diff --git` line); "
                 "a failed `gh pr diff` leaves an empty file, so check that read",
+                file=sys.stderr,
+            )
+            return 2
+        if not diff.endswith("\n"):
+            print(
+                f"pr_shape: {args.diff_file} ends part way through a line; a cut-off "
+                "download reads small, so read the diff again",
                 file=sys.stderr,
             )
             return 2

@@ -633,7 +633,8 @@ def test_diff_file_cut_off_part_way_exits_2(tmp_path, capsys):
     header says; counting the rest would report a broken read as a small change."""
     whole = _diff_with_adds("src/genesis/a.py", 3) + _diff_with_adds("src/genesis/b.py", 40)
     saved = tmp_path / "pr.diff"
-    saved.write_text(whole[: len(whole) - 200])
+    part = whole[: len(whole) - 200]
+    saved.write_text(part[: part.rindex("\n") + 1])  # cut at a line end
     assert ps.main(["--diff-file", str(saved)]) == 2
     assert "does not parse (src/genesis/b.py)" in capsys.readouterr().err
     saved.write_text(whole)
@@ -645,7 +646,8 @@ def test_diff_file_cut_inside_an_uncounted_file_exits_2(path, tmp_path, capsys):
     """A cut inside a file the count leaves out still drops every file after it
     (GitHub lists files in path order), so it refuses like any other cut."""
     whole = _diff_with_adds(path, 40) + _diff_with_adds("src/genesis/z.py", 5)
-    cut = whole[: whole.index("diff --git a/src/genesis/z.py") - 200]
+    part = whole[: whole.index("diff --git a/src/genesis/z.py") - 200]
+    cut = part[: part.rindex("\n") + 1]  # cut at a line end
     saved = tmp_path / "pr.diff"
     saved.write_text(cut)
     assert ps.main(["--diff-file", str(saved)]) == 2
@@ -659,6 +661,88 @@ def test_diff_file_from_stdin_that_is_not_utf8(monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
     assert ps.main(["--diff-file", "-"]) == 0
     assert capsys.readouterr().out.strip().startswith("2 ")
+
+
+def test_diff_file_keeps_a_lone_carriage_return_inside_its_line(tmp_path, monkeypatch, capsys):
+    """A lone CR inside an added line is content, as git and stdin read it; read as a
+    line break it would forge a docs file header over the code lines after it."""
+    import io
+
+    forged = "+x = 1\r" + "diff --git a/docs/a.md b/docs/a.md"
+    raw = _diff("src/genesis/x.py", _hunk([forged] + [f"+y{i} = 1" for i in range(6)]))
+    expected = ps.count_diff(raw)["counted"]
+    saved = tmp_path / "pr.diff"
+    saved.write_bytes(raw.encode())
+    assert ps.main(["--diff-file", str(saved)]) == 0
+    from_file = capsys.readouterr().out.split()[0]
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw.encode()), encoding="utf-8"))
+    assert ps.main(["--diff-file", "-"]) == 0
+    from_stdin = capsys.readouterr().out.split()[0]
+    assert int(from_file) == int(from_stdin) == expected == 7
+
+
+def test_diff_file_cut_inside_a_line_exits_2(tmp_path, capsys):
+    """A cut inside a hunk's last line still satisfies its line count, so the
+    refusal is that a complete diff ends with a newline."""
+    whole = _diff_with_adds("src/genesis/a.py", 3)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(whole.rstrip("\n")[:-2])
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert "ends part way through a line" in capsys.readouterr().err
+
+
+def test_the_token_after_the_final_newline_is_not_a_missing_context_line():
+    """A download that stops right after a line still owes the hunk's last
+    context line; the empty string after the final newline must not pay it."""
+    diff = (
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+        "@@ -1,2 +1,3 @@\n ctx\n+added = 1\n"
+    )
+    assert ps.count_diff(diff)["unparseable"] == ["src/a.py"]
+    complete = diff + " last\n"
+    assert ps.count_diff(complete)["unparseable"] == []
+    assert ps.count_diff(complete)["counted"] == 1
+
+
+def test_a_complete_hunk_ending_in_a_blank_context_line_still_parses():
+    """The dropped token is only the one after the final newline: a real blank
+    context line at the end of the last hunk, as " " or as a bare empty line,
+    still pays its count."""
+    head = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,3 @@\n a\n+b = 1\n"
+    for ending in (" \n", "\n\n"):
+        result = ps.count_diff(head + ending)
+        assert result["unparseable"] == [], repr(ending)
+        assert result["counted"] == 1
+
+
+def test_headers_that_reach_no_hunk_are_a_cut():
+    cut = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n"
+    assert ps.count_diff(cut)["unparseable"] == ["src/a.py"]
+    tail = cut + _diff_with_adds("src/b.py", 2)
+    assert ps.count_diff(tail)["unparseable"] == ["src/a.py"]
+    # Files git writes with no headers and no hunk are complete.
+    for whole in (
+        "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n",
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n",
+        "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/x.png b/x.png\nindex 1..2 100644\nBinary files a/x.png and b/x.png differ\n",
+    ):
+        assert ps.count_diff(whole)["unparseable"] == [], whole
+
+
+def test_diff_file_keeps_distinct_invalid_bytes_distinct(tmp_path, capsys):
+    """Two lines that differ only in invalid UTF-8 bytes are a change, not a move:
+    a lossy decode would make them equal and the move pairing would drop them."""
+    import json
+
+    hunk = _hunk(["-const x = 'caf\xe9';", "+const x = 'caf\xea';"])
+    raw = _diff("src/genesis/x.js", hunk).encode("latin-1")
+    saved = tmp_path / "pr.diff"
+    saved.write_bytes(raw)
+    assert ps.main(["--diff-file", str(saved), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["moved"] == 0
+    assert result["counted"] == ps.count_diff(raw.decode("latin-1"))["counted"]
 
 
 def test_diff_file_reads_no_git(tmp_path, monkeypatch):
