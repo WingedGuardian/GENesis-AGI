@@ -1162,16 +1162,14 @@ def test_entrypoint_exists_and_is_executable():
 
 def test_runner_is_the_sole_entrypoint_caller():
     """After the queue conversion the idle-gated runner is the ONLY thing that
-    invokes the locked entrypoint; every former trigger just enqueues a marker."""
+    invokes the locked entrypoint for supervised refresh."""
     runner = _REPO_ROOT / "scripts" / "code_intel_runner.sh"
     assert "code_intel_index.sh" in runner.read_text()
 
 
-def test_triggers_enqueue_markers_and_do_not_spawn():
-    """Coverage guardrail (don't trust the design's call-site list): every former
-    spawn site now writes an index-request marker and must NOT invoke the
-    entrypoint directly — a per-commit/setup spawn is what stormed the box."""
+def test_retired_triggers_neither_enqueue_nor_spawn():
     for rel in (
+        "scripts/bootstrap.sh",
         "scripts/setup_claude_config.py",
         "scripts/hooks/post-commit",
         "scripts/install.sh",
@@ -1179,22 +1177,17 @@ def test_triggers_enqueue_markers_and_do_not_spawn():
         "scripts/disk_reclaim.py",
     ):
         text = (_REPO_ROOT / rel).read_text()
-        assert "index_marker" in text, f"{rel} must enqueue a marker"
-        assert ('tools="cbm"' if rel.endswith(".py") else "--tools cbm") in text
-        assert "tools both" not in text and 'tools="both"' not in text
-        assert "code_intel_index.sh" not in text, (
-            f"{rel} must NOT spawn the entrypoint directly — enqueue a marker"
-        )
+        assert "index_marker" not in text, rel
+        assert "code_intel_index.sh" not in text, rel
+        assert "code_intel_runner.sh" not in text, rel
 
 
-def test_installer_does_not_claim_queue_success_after_writer_failure():
-    text = (_REPO_ROOT / "scripts/install.sh").read_text()
-    queue = text.split("# Queue initial code intelligence indexing", 1)[1].split(
-        "# ═", 1
-    )[0]
-    assert "index_marker.py\" write" in queue
-    assert "|| true" not in queue
-    assert "WARNING: could not queue initial code intelligence index" in queue
+@pytest.mark.parametrize("name", ["install.sh", "bootstrap.sh"])
+def test_setup_skips_automatic_index_timer(name):
+    text = (_REPO_ROOT / "scripts" / name).read_text()
+    loop = text.split('for template in "$SYSTEMD_TEMPLATE_DIR"/*.timer.template;', 1)[1]
+    assert "genesis-code-intel.timer) continue" in loop.split("esac", 1)[0]
+    assert "initial index queued" not in text
 
 
 @pytest.mark.parametrize("path", ["scripts/codebase_managed.py", "tests/test_scripts/test_codebase_managed_uninstall.py"])

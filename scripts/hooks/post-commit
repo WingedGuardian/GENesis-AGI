@@ -37,23 +37,6 @@ if [[ -z "$COMMIT_SHA" || -z "$COMMIT_SUBJECT" ]]; then
     exit 0
 fi
 
-# ─── Code intelligence reindex REQUEST (every commit) ─────────────────────
-# Drop an index-request marker instead of spawning an indexer. A fire-and-forget
-# full-mode index on every commit was the second index-storm's trigger (host
-# load 136, 70 D-state procs): with the index DB missing, each "incremental" was
-# a full 0->100 rebuild saturating the read throttle. The idle-gated runner
-# (genesis-code-intel.timer -> scripts/code_intel_runner.sh) consumes the marker
-# and reindexes politely when the box is idle. Worktrees are never indexed
-# (their .git is a FILE), so they write no marker. Fail-open: never block the
-# commit. Backgrounded so python3 startup never adds commit latency.
-_REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
-if [[ -n "$_REPO_ROOT" && -f "$_REPO_ROOT/scripts/lib/index_marker.py" && ! -f "$_REPO_ROOT/.git" ]]; then
-    _CI_LOG="$GENESIS_HOME/code-intelligence-hook.log"
-    ( python3 "$_REPO_ROOT/scripts/lib/index_marker.py" write \
-        --repo "$_REPO_ROOT" --tools cbm --mode fast >> "$_CI_LOG" 2>&1 ) &
-    disown 2>/dev/null || true
-fi
-
 # ─── Stale-branch cleanup on public releases ──────────────────────────────
 # When a commit with subject matching `Genesis v...public release` lands,
 # most feature branches whose work was squash-merged become orphaned. Run
@@ -80,6 +63,7 @@ fi
 # .local.yaml files are gitignored and only exist in the main checkout.
 # In worktrees, git-common-dir points to the main .git, whose parent is the
 # main repo root.
+_REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 if [[ -n "$_REPO_ROOT" ]]; then
     _GIT_COMMON=$(git rev-parse --git-common-dir 2>/dev/null || echo "")
     if [[ -n "$_GIT_COMMON" && "$_GIT_COMMON" != ".git" ]]; then

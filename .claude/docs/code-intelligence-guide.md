@@ -32,15 +32,10 @@ Config: `.serena/project.yml`
 ## GitNexus (Knowledge Graph)
 
 LadybugDB-backed graph pinned to GitNexus 1.6.12.
-Index: `.gitnexus/lbug` (LadybugDB). Refresh through the managed entrypoint:
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`.
-
-**Snapshot-based — reindex when freshness matters.** The index reflects the
-commit it was built at; its auto-reindex fires on local commit, NOT on
-`git pull` of merged PRs, so it drifts after merges. Run
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`
-before trusting `impact`/flows for a load-bearing decision; for live "who calls
-X" during active editing, Serena (LSP) is always current.
+The snapshot in `.gitnexus/lbug` can drift after a commit, pull or deploy.
+Automatic refresh is retired. Use Serena on the target checkout or read
+the live source. Consult the [operator guide](../../docs/reference/codebase-managed.md#gitnexus-retirement-and-rollback)
+for supervised rollback.
 
 The managed indexer deliberately skips linked worktrees. Do not interpret its
 successful skip as a refreshed branch graph; use Serena for live worktree truth.

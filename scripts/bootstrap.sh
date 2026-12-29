@@ -1334,12 +1334,7 @@ _register_mcp_http "grep-app" "user" "$GENESIS_GREP_MCP_URL"
 echo
 
 # --- Code Intelligence Indexing ---
-# No indexer spawns here: setup_claude_config.py (invoked earlier) queues an
-# index-request marker (scripts/lib/index_marker.py) that the idle-gated runner
-# (genesis-code-intel.timer -> scripts/code_intel_runner.sh) consumes when the
-# box is quiet. Inline full-mode spawns on every bootstrap once wedged the
-# container in a D-state I/O storm; all indexing now flows through the queue.
-echo "--- Code intelligence indexing: queued for the idle-gated runner ---"
+echo "  External code indexes require a supervised refresh."
 echo
 
 # --- Timezone ---
@@ -1965,6 +1960,7 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         timer_name=$(basename "$template" .template)
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step — see note below
+            genesis-code-intel.timer) continue ;;  # supervised refresh only
         esac
         if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
             transcript_analytics_apply_timer "$VENV_DIR" "$GENESIS_ROOT"

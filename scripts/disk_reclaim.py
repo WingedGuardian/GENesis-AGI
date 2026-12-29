@@ -10,16 +10,8 @@ Tiers, cleared in order until the disk is comfortable:
                 (package-manager download caches).
   MEDIUM      — cleared only when disk usage >= ``--if-above`` PCT. Rebuild is
                 expensive, so we only pay it under genuine pressure.
-  LAST_RESORT — the code-intel index DBs. Deleting these turns every later
-                "incremental" index into a full 0->100 rebuild, which read-
-                saturates the container and storms it (2026-07 incident). So
-                they are cleared ONLY at >= ``--last-resort-above`` PCT, and
-                clearing one drops an index-request marker so the rebuild runs
-                idle-gated via the code-intel runner, never as an unthrottled
-                reactive spawn. The default is 101 (never): only a caller that
-                names a threshold clears them, and the one that does is the
-                disk guardian's RED pass (``disk_hygiene.sh --pressure
-                last-resort``, which passes 0).
+  LAST_RESORT — report held graph caches at the requested threshold. Without
+                automatic rebuilds, preserve them even under pressure.
   SYSTEM      — best-effort, needs sudo + write access to /var. Silently
                 skipped when unavailable (e.g. inside the hardened systemd
                 service, which runs with NoNewPrivileges + ProtectSystem=strict).
@@ -34,9 +26,7 @@ Usage:
     disk_reclaim.py                         # dry-run (report only) — default
     disk_reclaim.py --apply                 # clear CHEAP tier
     disk_reclaim.py --apply --if-above 90   # also clear MEDIUM tier if >= 90%
-    disk_reclaim.py --apply --last-resort-above 0   # also clear index DBs (the
-                                                    #   guardian's RED pass; never
-                                                    #   cleared without the flag)
+    disk_reclaim.py --apply --last-resort-above 0   # signal held graph caches
 
 Note: ~/.genesis/output is intentionally NOT touched — those are generated
 deliverables (not regenerable cache), managed by the user, not this tool.
@@ -51,13 +41,10 @@ Stdlib-only (no genesis imports) so it runs even when the server is unhealthy.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import os
-import pathlib
 import shutil
 import subprocess
 import sys
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -263,47 +250,6 @@ def _mount_at_or_below(resolved: Path, mounts: list[Path]) -> Path | None:
 # ─── Reclaim operations ──────────────────────────────────────────────────
 
 
-def _drop_index_marker() -> bool:
-    """Queue an idle-gated reindex of ~/genesis before wiping a code-intel DB.
-
-    Deleting an index DB forces a from-scratch rebuild; routing it through a
-    request marker means the idle-gated runner rebuilds it politely, instead of
-    the next random commit spawning an unthrottled full index (the 2026-07
-    read storm). Imports the marker module BY PATH so disk_reclaim keeps its
-    stdlib-only, no-genesis-imports property (runs even when the venv/server is
-    unhealthy). Never raises — a marker failure must not block reclamation.
-    """
-    try:
-        lib = str(pathlib.Path(__file__).resolve().parent / "lib")
-        if lib not in sys.path:
-            sys.path.insert(0, lib)
-        import index_marker  # stdlib-only sibling
-
-        index_marker.write_marker(str(HOME / "genesis"), tools="cbm", mode="fast")
-        _log(f"Queued idle reindex marker for {HOME / 'genesis'} before index DB clear")
-        return True
-    except Exception as exc:  # noqa: BLE001 — best-effort, never block reclaim
-        _log(f"WARN: could not drop index-request marker: {exc}")
-        return False
-
-
-def _try_code_intel_runner_lock():
-    """Acquire the runner's canonical lock, or return None without blocking."""
-    base = Path(os.environ.get("GENESIS_HOME") or HOME / ".genesis")
-    lock_dir = base / "locks"
-    lock = None
-    try:
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock = (lock_dir / "code-intel-runner.lock").open("a")
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock
-    except OSError:
-        if lock is not None:
-            with suppress(OSError):
-                lock.close()
-        return None
-
-
 def _clear_cache(target: CacheTarget, *, apply: bool) -> int:
     """Remove a cache directory. Returns bytes actually reclaimed.
 
@@ -401,10 +347,7 @@ def main() -> int:
                         help="Also clear MEDIUM tier when disk usage >= PCT "
                              "(default 101 = never)")
     parser.add_argument("--last-resort-above", type=float, default=101.0, metavar="PCT",
-                        help="Also clear LAST_RESORT tier (code-intel index DBs) "
-                             "when disk usage >= PCT (default 101 = never). "
-                             "Clearing one drops an index-request marker for an "
-                             "idle rebuild.")
+                        help="Report held indexes and escalate on apply if disk usage stays at or above PCT.")
     parser.add_argument("--fail-above", type=float, default=101.0, metavar="PCT",
                         help="Exit non-zero if usage is still >= PCT after "
                              "applying (signals 'cleaned but still critical' to "
@@ -423,45 +366,21 @@ def main() -> int:
          f"last_resort_tier={'ON' if include_last_resort else 'OFF'} @>={args.last_resort_above})")
 
     total = 0
-    dropped_marker = False
     last_resort_deferred = False
-    runner_lock = None
-    try:
-        for target in _CACHE_TARGETS:
-            if target.tier == "medium" and not include_medium:
-                if target.path.exists():
-                    _log(f"HOLD [medium] {target.description}: disk {pct:.1f}% "
-                         f"< {args.if_above}% threshold ({target.path})")
-                continue
-            if target.tier == "last_resort" and not include_last_resort:
-                if target.path.exists():
-                    _log(f"HOLD [last_resort] {target.description}: disk {pct:.1f}% "
-                         f"< {args.last_resort_above}% threshold ({target.path})")
-                continue
-            if apply and target.tier == "last_resort" and target.path.exists():
-                # Queue a rebuild only when this call can actually delete index
-                # bytes. An empty or unsafe target must not create expensive
-                # work, and skipping it before the marker also closes the race
-                # where new bytes appear after a zero-size preflight.
-                if not _is_safe_target(target.path) or _dir_size(target.path) == 0:
-                    continue
-                if runner_lock is None:
-                    runner_lock = _try_code_intel_runner_lock()
-                if runner_lock is None:
-                    _log(f"HOLD [last_resort] {target.description}: code-intel runner is active")
+    for target in _CACHE_TARGETS:
+        if target.tier == "medium" and not include_medium:
+            if target.path.exists():
+                _log(f"HOLD [medium] {target.description}: disk {pct:.1f}% "
+                     f"< {args.if_above}% threshold ({target.path})")
+            continue
+        if target.tier == "last_resort":
+            # A graph cache is no longer automatically rebuilt. Never count it as freeable.
+            if target.path.exists():
+                _log(f"HOLD [last_resort] {target.description}: supervised refresh only")
+                if include_last_resort and _is_safe_target(target.path) and _dir_size(target.path):
                     last_resort_deferred = True
-                    continue
-                if not dropped_marker:
-                    dropped_marker = _drop_index_marker()
-                if not dropped_marker:
-                    _log(f"HOLD [last_resort] {target.description}: rebuild request unavailable")
-                    last_resort_deferred = True
-                    continue
-            reclaimed = _clear_cache(target, apply=apply)
-            total += reclaimed
-    finally:
-        if runner_lock is not None:
-            runner_lock.close()
+            continue
+        total += _clear_cache(target, apply=apply)
 
     if args.system:
         total += _system_clean(apply=apply)
@@ -479,7 +398,7 @@ def main() -> int:
     if apply and last_resort_deferred and new_pct >= args.last_resort_above:
         _log(
             f"STILL CRITICAL: disk {new_pct:.1f}% >= {args.last_resort_above}% "
-            "and last-resort reclaim was deferred — retry required (exit 2)"
+            "and graph caches are held for operator review (exit 2)"
         )
         return 2
     return 0

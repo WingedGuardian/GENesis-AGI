@@ -227,7 +227,7 @@ reclaim_unlock() { { exec 8>&-; } 2>/dev/null || true; }
 # the disk itself is in trouble (its ORANGE tier; RED adds --last-resort). Only
 # the steps that FREE space, and each one more aggressive than the daily run:
 # caches regardless of the usage gate, ~/tmp at 4 days instead of 7 (2 at RED),
-# and at RED the code-intel indexes too. ORANGE can start on a disk that still
+# with held graph caches reported at RED. ORANGE can start on a disk that still
 # has room (a write burst lifts a YELLOW floor one level), so it leaves recent
 # ~/tmp work alone; RED needs at least an ORANGE floor (under 8 % free), where
 # space comes first. Deliberately NOT the worktree reaper (it moves
@@ -246,7 +246,7 @@ pressure_main() {
     # disk_reclaim.py's own default now (#2567), but it stays explicit: an
     # ORANGE pass that inherited the old 95 % default deleted the code-intel
     # indexes before RED ever fired (review finding, #2521 item 1). Only the
-    # last-resort (RED) pass clears them.
+    # last-resort (RED) pass signals that these caches require operator attention.
     local -a reclaim=(--apply --if-above 0 --fail-above 101 --last-resort-above 101)
     if (( lr )); then
         reclaim=(--apply --if-above 0 --fail-above 101 --last-resort-above 0)
@@ -804,9 +804,7 @@ maintenance_main() {
     fi
     if [ "$reclaim_locked" -eq 1 ]; then
     echo "--- cache reclamation ---"
-    # --last-resort-above 101: the code-intel indexes are cleared only by the
-    # guardian's RED (last-resort) pass, never by the daily groom on a disk
-    # that happens to be at 95 % (review finding on #2521 item 1).
+    # The daily groom never asks for escalation on held graph caches.
     "$VENV_PY" "$REPO_DIR/scripts/disk_reclaim.py" --apply --if-above 90 \
         --fail-above 95 --last-resort-above 101 || disk_reclaim_rc=$?
     if [ "$disk_reclaim_rc" -ne 0 ]; then

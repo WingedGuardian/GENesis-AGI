@@ -29,9 +29,16 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def consumer(queue, tmp_path, monkeypatch):
-    # Existing protocol cases exercise both legs, including supervised rollback.
+    # Keep the existing two-leg fault matrix exercising the queue and owner.
+    # Only this synthetic checkout selects CBM alongside GitNexus. The shipped
+    # selector and one-shot CLI run unmodified in test_supervised_cbm.py.
     monkeypatch.setenv("GENESIS_GITNEXUS_INDEXING", "1")
-    return build_consumer(queue, tmp_path, monkeypatch, install_provider)
+    case = build_consumer(queue, tmp_path, monkeypatch, install_provider)
+    script = case.runner.read_text()
+    selector = '_selected "$provider" "$listed_repo" || continue'
+    assert script.count(selector) == 1
+    case.runner.write_text(script.replace(selector, '[[ "$provider" == cbm ]] || ' + selector))
+    return case
 
 
 def _history(consumer):
@@ -41,7 +48,7 @@ def _history(consumer):
 
 
 @pytest.mark.parametrize("value", [None, "0", "invalid"])
-def test_retired_gitnexus_reconciles_without_claiming_or_blocking_cbm(consumer, monkeypatch, value):
+def test_retired_gitnexus_reconciles_without_blocking_simulated_cbm(consumer, monkeypatch, value):
     if value is None:
         monkeypatch.delenv("GENESIS_GITNEXUS_INDEXING")
     else:

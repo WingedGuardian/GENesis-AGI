@@ -466,42 +466,6 @@ def configure_global_settings(genesis_root: Path, dry_run: bool) -> None:
         print(f"  These are also helpful to have: {', '.join(missing_helpful)}")
 
 
-def trigger_indexing(genesis_root: Path, dry_run: bool) -> None:
-    """Queue a Codebase Memory index request (non-blocking, idle-gated).
-
-    Writes an index-request marker (scripts/lib/index_marker.py); the
-    genesis-code-intel.timer runner reindexes when the box is idle. We do NOT
-    spawn an indexer here — fire-and-forget full-mode spawns at setup/commit
-    helped storm the container (D-state I/O), and a guardrail test bans raw
-    spawns. Worktrees are never indexed (Serena covers them live).
-    """
-    if dry_run:
-        print("\nCode intelligence: (dry run — skipping index request)")
-        return
-
-    if (genesis_root / ".git").is_file():
-        print("\nCode intelligence: worktree detected — no index request (use Serena here)")
-        return
-
-    marker_helper = genesis_root / "scripts" / "lib" / "index_marker.py"
-    if not marker_helper.exists():
-        print("\nCode intelligence: marker helper missing — skipping index request")
-        return
-
-    import sys as _sys
-
-    lib = str((genesis_root / "scripts" / "lib").resolve())
-    if lib not in _sys.path:
-        _sys.path.insert(0, lib)
-    try:
-        import index_marker  # stdlib-only
-
-        index_marker.write_marker(str(genesis_root), tools="cbm", mode="fast")
-        print("\nCode intelligence: initial index queued (idle-gated runner)")
-    except Exception as exc:  # noqa: BLE001 — never fail setup on a queue write
-        print(f"\nCode intelligence: could not queue index request ({exc})")
-
-
 def main():
     parser = argparse.ArgumentParser(description="Set up Claude Code config for this machine")
     parser.add_argument("--genesis-root", type=Path, help="Override genesis root path")
@@ -574,9 +538,6 @@ def main():
     if args.do_global:
         print()
         configure_global_settings(genesis_root, args.dry_run)
-
-    # Trigger code intelligence indexing (background, non-blocking)
-    trigger_indexing(genesis_root, args.dry_run)
 
     if args.dry_run:
         print("\n(dry run — no files written)")

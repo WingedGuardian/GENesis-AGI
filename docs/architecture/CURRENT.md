@@ -2382,8 +2382,11 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: db68d6165 2026-12-19
+verified: 6d45d2727 2026-12-29
 ```
+
+The December 29 verification covers graph refresh selection and retirement of
+the automatic producers. Native provider qualification remains separate.
 
 Scoped verification covers `mcp/shared_http` composition. It receives
 initialized request-owned resources and supplies SDK transport limits, app-wide
@@ -2636,9 +2639,10 @@ the shared banner is not an assertion about all concurrent sessions.
   or unattended resource-failure readiness. See
   `docs/reference/codebase-managed.md`.
   The prepared typed timer tail calls the captured original owner and accepts
-  only complete, context-bound native outcomes. Automated requests target
-  Codebase Memory. GitNexus recovery still reconciles existing work, but new
-  timer claims require `GENESIS_GITNEXUS_INDEXING=1` for supervised rollback.
+  only complete, context-bound native outcomes. Default ticks reconcile without
+  dispatching graph jobs. Explicit `--refresh-cbm` selects one configured main
+  checkout under strict idle admission. GitNexus rollback requires
+  `GENESIS_GITNEXUS_INDEXING=1` on a separate tick.
   GitNexus selection captures
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared

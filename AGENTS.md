@@ -297,9 +297,9 @@ This repo is indexed by GitNexus. The MCP tools (`impact`, `query`,
 and execution-flow answers that grep can't. Use them when they fit the
 question — **none is a mandatory pre-edit gate** (see CLAUDE.md → Code
 Intelligence for the tool-selection matrix; Serena is the live-symbol
-default, GitNexus is snapshot-based. From the main checkout, run
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when freshness matters;
-linked worktrees deliberately skip indexing, so use Serena for live branch truth).
+default, GitNexus is snapshot-based. When a snapshot is stale,
+check live source on the target checkout. Keep GitNexus indexing for
+[supervised rollback](docs/reference/codebase-managed.md#gitnexus-retirement-and-rollback)).
 
 Useful entry points:
 

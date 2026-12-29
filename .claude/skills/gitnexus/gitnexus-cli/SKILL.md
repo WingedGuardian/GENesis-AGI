@@ -10,20 +10,11 @@ package resolution can write an index format the reviewed binary cannot read.
 
 ## Commands
 
-### analyze — Build or refresh the index
+### Supervised rollback only
 
-```bash
-scripts/lib/code_intel_index.sh "$PWD" gitnexus fast
-```
-
-Run from the project root. The managed entrypoint provides single-flight and
-resource caps while GitNexus refreshes `.gitnexus/`.
-It deliberately skips linked worktrees; use Serena for live worktree truth.
-
-The managed entrypoint accepts Genesis's `fast`, `moderate`, or `full` mode as
-its final argument. It deliberately does not forward arbitrary GitNexus flags.
-
-**When to run:** First time in a project, after major code changes, or when `gitnexus://repo/{name}/context` reports the index is stale. In Claude Code, a PostToolUse hook detects staleness after `git commit` and `git merge` and notifies the agent to run `analyze` — the hook does not run analyze itself, to avoid blocking the agent for up to 120s and risking index corruption on timeout.
+Genesis has retired automatic GitNexus refresh. For a stale graph, use
+live source on the intended checkout. See the [rollback procedure](../../../../docs/reference/codebase-managed.md#gitnexus-retirement-and-rollback)
+before requesting any indexing. Preserve the existing database.
 
 ### status — Check index freshness
 
@@ -39,7 +30,7 @@ Shows whether the current repo has a GitNexus index, when it was last updated, a
 .claude/mcp/run-gitnexus clean
 ```
 
-Deletes the `.gitnexus/` directory and unregisters the repo from the global registry. Use before re-indexing if the index is corrupt or after removing GitNexus from a project.
+Deletes the `.gitnexus/` directory and unregisters the repo from the global registry. Keep the rollback copy intact unless the owner separately requests cleanup.
 
 | Flag      | Effect                                            |
 | --------- | ------------------------------------------------- |

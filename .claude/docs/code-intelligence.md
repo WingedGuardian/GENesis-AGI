@@ -115,11 +115,7 @@ inherit the ignored project `.mcp.json`. Verify the root or use local search.
 **codebase-memory-mcp** — Tree-sitter code graph, SQLite index (~48MB for
 Genesis). Supports 66 languages. Managed execution disables visualization,
 watching and automatic indexing.
-Reindexed by the idle-gated runner, not inline on every commit — a commit
-queues a request marker and the runner rebuilds when the box is quiet (see
-below). If you need a fresh index, queue a marker; do NOT call the
-`index_repository` MCP tool directly for `~/genesis` (it bypasses the lock +
-host freeze — see the storm warning below).
+Routine changes leave the graph untouched. Verify freshness separately.
 `.claude/mcp/run-codebase-memory` selects the installed interpreter through literal
 absolute `VENV_PATH` or the primary checkout `.venv`, without a system-Python
 fallback. Empty/unset HOME uses the passwd home before managed path selection.
@@ -141,11 +137,9 @@ Canonical repository-lock failure refuses managed work. These mechanisms do
 not establish production capacity or unattended resource-failure readiness.
 
 **GitNexus** — LadybugDB graph (v1.6.12). Snapshot-based: correct only when the
-indexed files match the working tree. Local commits and code-only deployments
-that advance the checkout queue work for the idle runner. A queued request
-does not establish freshness. From main, request a refresh with
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when necessary.
-Use local verification while waiting. `query` (FTS) may be unavailable depending on the LadybugDB
+indexed files match the working tree. Commits and deployments no longer
+queue refreshes. Verify results against live source. Reserve indexing for
+[supervised rollback](../../docs/reference/codebase-managed.md#gitnexus-retirement-and-rollback). `query` (FTS) may be unavailable depending on the LadybugDB
 extension — it degrades gracefully (skips FTS, no crash).
 
 **Grep/Glob/Read** — Always available, zero overhead. Preferred for config
@@ -160,26 +154,10 @@ container's disk-write throttle and wedged the whole container in a D-state
 I/O storm. In a worktree session, use Serena only when attached to that
 tree. Treat main graphs as leads.
 
-Indexing flows through a **request queue, not per-commit spawns** (fire-and-forget
-full indexes on every commit stormed the container twice in 2026-07). Triggers
-(post-commit hook, setup, a code-only deploy or pull that moves HEAD, the gitnexus
-surplus job, disk_reclaim) drop a marker
-via `scripts/lib/index_marker.py`; the idle-gated runner
-(`genesis-code-intel.timer` → `scripts/code_intel_runner.sh`) is the ONLY thing
-that consumes a marker and invokes `scripts/lib/code_intel_index.sh` — the single
-entrypoint enforcing worktree-skip, a per-repo single-flight lock, memory/CPU
-caps, and a **pressure watchdog** that pauses the index (cgroup freeze — the only
-working I/O throttle here) under load and kills a run that can't make headway. A
-guardrail test (`tests/test_scripts/test_code_intel_index.py`) fails the build on
-any new raw spawn site. `CODE_INTEL_INDEX_DISABLE=1` skips indexing entirely.
-
-**Automatic consumption is currently paused.** Until the queue protocol's
-explicit strict cutover lands, the runner observes readiness first and defers
-each tick that reaches it (exit 0, logged "automatic queue protocol incomplete"), so markers
-accumulate and no index refreshes on its own, including a fresh install's first
-index. Refresh by hand when freshness matters:
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` (the manual entrypoint is
-not fenced).
+Automatic graph refresh is retired. Keep the timer disabled. Existing
+requests remain available for supervised work. Use live source for current
+answers. Follow the [supervised refresh procedure](../../docs/reference/codebase-managed.md#supervised-codebase-memory-refresh)
+for a configured main checkout. A fast request can still run a full build.
 
 **Emergency kill-switch — `genesis-code-intel-freeze`.** A managed systemd USER
 unit (`scripts/code_intel_freeze.sh`) that holds BOTH single-flight locks (the
@@ -195,14 +173,7 @@ systemctl --user enable  genesis-code-intel-freeze    # arm across reboots too
 systemctl --user stop    genesis-code-intel-freeze    # disarm
 ```
 
-For a single index run, `CODE_INTEL_INDEX_DISABLE=1` or stopping
-`genesis-code-intel.timer` are lighter alternatives.
-
-**Do NOT call CBM's `index_repository` MCP tool for a fresh full index of
-`~/genesis`.** It runs in-process and bypasses the lock, the caps, AND the
-freeze kill-switch — a from-scratch full index that way is exactly what
-read-saturated the container. Queue a marker instead and let the idle runner do it:
-`python3 scripts/lib/index_marker.py write --repo ~/genesis --tools both --mode fast`.
+Never call `index_repository` directly. It bypasses managed admission.
 
 ---
 

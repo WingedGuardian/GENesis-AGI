@@ -29,17 +29,7 @@ _RUNTIME_RELOAD_SCRIPTS=(
 # Read or run afresh on every use, so a new copy is live at once, no restart:
 _RUNTIME_FRESH_SCRIPTS=(
     scripts/disk_reclaim.py               # run by autonomy/remediation.py
-    # disk_reclaim imports the queue in its own process. No surplus job retains it.
-    scripts/lib/index_marker.py
-    scripts/lib/index_marker_cli.py
-    scripts/lib/index_marker_legacy.py
-    scripts/lib/index_marker_legs.py
-    scripts/lib/index_marker_retry.py
-    scripts/lib/index_marker_recovery.py
-    scripts/lib/index_marker_execution.py
-    scripts/lib/code_intel_execution.py    # report validator imported by the queue
-    scripts/lib/code_intel_scope.py        # on-demand collector loaded by queue gates
-    scripts/lib/code_intel_cbm_admission.py # used by the report validator and managed commands
+    scripts/lib/code_intel_cbm_admission.py # imported by managed commands independently of the queue
     scripts/cc-slot.sh                    # run by board/launcher (a systemd-run unit per launch)
     scripts/premise_gate.py               # run by board/launcher/probes.py per Build move
     scripts/cc_exit_capture.sh            # run in every cc-slot.sh pane when claude exits

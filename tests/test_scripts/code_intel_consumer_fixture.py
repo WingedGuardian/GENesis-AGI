@@ -188,12 +188,12 @@ def build_consumer(queue, tmp_path, monkeypatch, provider_setup):
         env.pop("CODE_INTEL_ENTRYPOINT", None)
         return env
 
-    def run(**extra):
+    def run(*arguments, **extra):
         _commit_fixture(root)
         snapshot = source.capture(root, "runner", first.buffers[source.SELF])
         with snapshot.sealed() as fd:
             return subprocess.run(
-                snapshot.resume_command("shell", "runner"),
+                snapshot.resume_command("shell", "runner", *arguments),
                 stdin=fd,
                 capture_output=True,
                 text=True,

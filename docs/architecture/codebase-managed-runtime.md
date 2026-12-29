@@ -174,14 +174,11 @@ outcome only to its matching inflight generation. Duplicate identical outcomes
 are idempotent; conflicting outcomes fail closed to one bounded retry rather
 than choosing a winner by file order. Database corruption and non-contention I/O
 errors still propagate instead of being mislabeled as lock pressure. The
-GitNexus scheduling job has been retired. The runner reconciles prior work
-and leaves GitNexus requests pending unless the operator explicitly enables
-[rollback](../reference/codebase-managed.md#gitnexus-retirement-and-rollback).
-Last-resort disk reclamation preserves the GitNexus store and establishes a
-durable SQLite or spool rebuild request before deleting an index cache;
-installation reports queue failure instead of claiming success if neither can
-be recorded. It preflights target safety and nonzero size before queueing, so an
-empty index directory cannot schedule a needless rebuild.
+automatic producers have been retired. A plain runner reconciles previous
+work and leaves requests pending. The [supervised refresh](../reference/codebase-managed.md#supervised-codebase-memory-refresh)
+selects a single Codebase Memory leg. A separate [rollback](../reference/codebase-managed.md#gitnexus-retirement-and-rollback)
+tick can select GitNexus. Last-resort disk reclamation preserves graph caches
+and reports an unresolved threshold for operator intervention.
 
 A second claim cannot replace an existing inflight row. A new request written
 while indexing remains a separate pending row and therefore survives consume.

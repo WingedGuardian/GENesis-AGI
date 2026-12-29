@@ -1,5 +1,5 @@
 [Unit]
-Description=Genesis Code-Intelligence Runner — idle-gated index-request consumer
+Description=Genesis Code-Intelligence Runner — queue reconciliation
 After=genesis-server.service
 
 [Service]
@@ -8,10 +8,8 @@ Type=oneshot
 # indexers select their repository cwd explicitly.
 WorkingDirectory=/
 ExecStart=:/bin/sh -c 'exec "$@"' -- "__VENV_EXEC__/bin/python" -I "__REPO_EXEC__/scripts/lib/code_intel_source.py" shell runner runner
-# The runner runs the index FOREGROUND under a pressure watchdog whose full-mode
-# wall cap is 4h; keep the unit timeout comfortably above that so a legitimately
-# throttled (duty-cycled) full rebuild is never SIGTERMed mid-flight. A wedged
-# runner is still bounded by its own self-flock (one tick at a time).
+# Ordinary ticks only reconcile and validate. Keep the rollback budget for
+# operators explicitly restoring GitNexus dispatch under the pressure watchdog.
 TimeoutStartSec=16200
 # PATH MUST include BOTH tool dirs: gitnexus lives in ~/.npm-global/bin, and
 # codebase-memory-mcp installs to ~/.local/bin (the vendor install.sh default,

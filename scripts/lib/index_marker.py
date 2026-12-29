@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Transactional code-intel index-request queue.
 
-Triggers enqueue work here; ``code_intel_runner.sh`` is the only consumer that
+``code_intel_runner.sh`` enqueues supervised requests and is the only consumer that
 invokes the capped index entrypoint. Queue ownership, remembered outcomes, the
 failure budget, and full-index timing live in one SQLite database so a process,
 container, or host failure cannot expose a half-finished multi-file transition.
 
-The module is stdlib-only because ``disk_reclaim.py`` imports it when the venv
-may be unavailable. SQLite uses rollback journaling and ``synchronous=FULL``.
+The queue CLI uses only the standard library so it can run without a venv.
+SQLite uses rollback journaling and ``synchronous=FULL``.
 Do not switch to WAL until every supported SQLite contains the WAL-reset fix
 (3.51.3 or an official backport); Ubuntu's current Python runtime is older.
 

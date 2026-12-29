@@ -22,17 +22,13 @@
 #      is unavailable; GitNexus retains its legacy nice/ionice + address-space
 #      rlimit fallback.
 #
-# The script runs the requested tools SEQUENTIALLY in the foreground and
-# exits when done — but it is NOT meant to be called on every commit anymore.
-# Triggers write an index-request marker (scripts/lib/index_marker.py) and the
-# idle-gated runner (scripts/code_intel_runner.sh) is the only caller that
-# consumes a marker and invokes this entrypoint, when the box is idle. A
-# fire-and-forget spawn here was the second index-storm's trigger.
+# Keep batch indexing supervised. Commits and deployments no longer enqueue
+# work. Use scripts/code_intel_runner.sh --refresh-cbm from a configured
+# installation with the physical main checkout as the argument. The captured
+# runner owns queue claims, idle admission and recovery.
 #
-# MODE (3rd arg, default fast): fast = filtered files, no similarity/semantic
-# edges — cheap, the routine default. full = all files + similarity/semantic,
-# the expensive pipeline that saturated the container's read throttle; reserve
-# it for the runner's weekly-full window. GitNexus is incremental regardless.
+# A fast request can still become a full rebuild through the queue's timing
+# policy or to preserve provider coverage. Allow for full cost before launch.
 #
 # Exit codes: 0 success · 1 hard error · 3 a REQUESTED tool was missing from
 # PATH (nothing indexed — the runner must NOT treat this as success, or a

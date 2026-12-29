@@ -503,20 +503,48 @@ runtime. Current-install tests are not a separate Python 3.10 runtime qualificat
 
 ## Queued indexing
 
+### Supervised Codebase Memory refresh
+
+Setup, hooks, deploys and disk reclamation no longer request external indexes.
+Keep `genesis-code-intel.timer` disabled. Installation and bootstrap still
+render the units for diagnostics and rollback. On older installations add
+the timer name on its own line in `~/.genesis/config/disabled_timers` so a
+subsequent bootstrap respects the pause. Preserve existing entries.
+
+Before stopping an existing timer check the queue schema, pending requests,
+execution spools, active jobs, locks and recovery obligations. Use read-only
+`automatic-ready` and `status-recovery` on supported queues. Inspect legacy
+queues without migrating them. Wait for an idle point, record the original
+unit state, then stop and disable just the timer and recheck for races.
+The emergency freeze stops running scopes. Leave active clients and the
+query service alone. A plain runner invocation reconciles previous executions
+and validates pending legs on a ready queue. Neither provider runs by default.
+Retained requests do not consume attempts for being skipped.
+
+From the physical main checkout with an enabled managed provider and a ready
+queue, explicitly request one refresh only when a full build is acceptable.
+
+```bash
+scripts/code_intel_runner.sh --refresh-cbm "$(pwd -P)"
+```
+
+The runner requests fast mode for that root under its normal lock. Coalescing,
+escalation and provider coverage can require full mode. Strict idle checks
+apply even for old work. A busy or unready queue, disabled backend, held
+request or incomplete outcome cannot report success. Exit 0 requires a
+consumed CBM outcome and a clean recovery observation. It does not attest
+that a graph matches the current checkout. Inspect the runner log and
+`status-recovery` before requesting another attempt. No authorization survives
+the invocation. A pending request alone never authorizes a refresh.
+Do not call a provider's raw indexing tool.
+
 ### GitNexus retirement and rollback
 
-Installation, Claude setup, post-commit, code-only deploys that advance
-the checkout and last-resort cache reclaim request only Codebase Memory.
-The surplus scheduler no longer requests GitNexus reindexes. The hourly
-and startup marker cleanup remains available for older installations and
-does not invoke GitNexus. Last-resort cache reclaim preserves the GitNexus
-database because the runner no longer rebuilds it automatically.
-
-The runner reconciles previous executions and validates the entire queue
-before skipping pending GitNexus legs. A mixed request can still run its
-Codebase leg. Pending GitNexus work stays visible in `list-legs`, with no
-new attempt, completion or provider-held alert from the skip. An already
-running worker can finish. Inspect `status-recovery` before rollback.
+The surplus schedule no longer requests GitNexus. Legacy marker cleanup
+does not invoke it. Last-resort disk reclamation holds graph caches for
+operator attention. A CBM refresh excludes GitNexus even during rollback.
+Inspect recovery evidence and the pending backlog before any rollback.
+Restoring a persistent timer can immediately trigger a missed tick.
 
 For supervised rollback, the exact setting `GENESIS_GITNEXUS_INDEXING=1`
 in the runner environment permits claiming **all** eligible retained

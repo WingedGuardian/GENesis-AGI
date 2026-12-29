@@ -364,10 +364,8 @@ def _disk_reclaim_command() -> list[str]:
     always clears.
     ``--fail-above 90`` makes the script exit non-zero if the disk is still
     critical afterwards, so the registry escalates via max_attempts.
-    ``--last-resort-above 101`` keeps the code-intel index DBs out of this
-    path at every disk level: deleting them forces full re-index storms, and
-    that call belongs only to the disk guardian's RED pass (#2567). Passed
-    explicitly rather than relying on the script's default.
+    ``--last-resort-above 101`` leaves escalation for held graph caches to
+    the disk guardian's RED pass. Both paths preserve the caches.
     """
     from genesis.env import repo_root
 

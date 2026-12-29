@@ -557,7 +557,7 @@ def test_listed_sibling_helper_calls_bind_only_the_declared_literal_shape(tmp_pa
     assert _named_by_listed(['scripts/lib/facade.py']) == ({'scripts/lib/helper.py'} if expected else set())
 
 
-def test_every_queue_facade_sibling_is_recognized_and_read_afresh():
+def test_every_queue_facade_sibling_is_recognized_but_outside_server_runtime():
     facade = 'scripts/lib/index_marker.py'
     tree = ast.parse((REPO/facade).read_text())
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
@@ -572,7 +572,8 @@ def test_every_queue_facade_sibling_is_recognized_and_read_afresh():
         declared.add(Path(facade).with_name(filename).as_posix())
     assert 'scripts/lib/code_intel_scope.py' in declared  # Includes the on-demand declaration.
     assert _named_by_listed([facade]) == declared
-    assert {facade, *declared} <= set(_bash_array('_RUNTIME_FRESH_SCRIPTS'))
+    assert {facade, *declared} == set(_QUEUE_ONLY)
+    assert set(_QUEUE_ONLY).isdisjoint(_listed())
 
 
 def test_every_listed_script_is_consumed_and_exists():
@@ -675,8 +676,7 @@ _RELOAD = (
     "scripts/hooks/worktree_claim.py",
     "scripts/hooks/secret_scrub.py",
 )
-_FRESH = (
-    "scripts/disk_reclaim.py",
+_QUEUE_ONLY = (
     "scripts/lib/index_marker.py",
     "scripts/lib/index_marker_cli.py",
     "scripts/lib/index_marker_legacy.py",
@@ -686,6 +686,9 @@ _FRESH = (
     "scripts/lib/index_marker_execution.py",
     "scripts/lib/code_intel_execution.py",
     "scripts/lib/code_intel_scope.py",
+)
+_FRESH = (
+    "scripts/disk_reclaim.py",
     "scripts/lib/code_intel_cbm_admission.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
@@ -859,9 +862,20 @@ def test_status_from_a_worktree_uses_the_main_checkouts_lists(station, tmp_path)
     )
 
 
-def test_a_pull_of_an_unlisted_script_leaves_the_bracket_valid(station):
-    """The control: scripts/ as a whole is not server code."""
-    start, _ = _change(station, "scripts/some_tool.py")
+@pytest.mark.parametrize("path", ("scripts/some_tool.py", *_QUEUE_ONLY))
+def test_a_pull_of_an_unlisted_script_leaves_the_bracket_valid(station, path):
+    """The server no longer loads the queue via surplus or disk reclaim."""
+    start, result = _change(station, path)
+    assert "PENDING" not in result.stdout
+    assert _verify(station, start)
+
+
+@pytest.mark.parametrize("path", _QUEUE_ONLY)
+def test_an_uncommitted_queue_edit_leaves_the_server_bracket_valid(station, path):
+    _seed(station, path)
+    start = _bracket(station)
+    assert start.startswith("b1-")
+    (station["root"] / path).write_text("# edited in place\n")
     assert _verify(station, start)
 
 
@@ -878,8 +892,8 @@ def test_a_deploy_of_an_imported_script_restarts(station, reload_path):
 
 
 @pytest.mark.parametrize("path", ["scripts/disk_reclaim.py", "scripts/lib/index_marker.py"])
-def test_a_deploy_of_a_script_run_afresh_does_not_restart(station, path):
-    """disk_reclaim and its queue facade load in a new process on each run."""
+def test_a_deploy_of_reclaim_or_the_queue_does_not_restart(station, path):
+    """Reclaim runs afresh and the server does not use the queue."""
     _seed(station, path)
     tip = _advance_upstream(station, "script", {path: "# v2\n"})
     r = _run(station, env=_env(station, GIT_COMMITTER_DATE=_later(station, 180)))

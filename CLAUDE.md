@@ -101,8 +101,7 @@ Camoufox engine and Chromium they pin, and their system libraries; see
 `inbox_monitor.sync_remote` into the inbox and pushes responses back; exits at
 once where none is set, and the awareness loop alerts when its heartbeat goes
 stale; see `scripts/inbox_sync.sh`),
-`genesis-code-intel.timer` (idle-gated code-intel
-index-request consumer; see `scripts/code_intel_runner.sh`) with
+`genesis-code-intel.timer` (leave disabled, see [supervised indexing](docs/reference/codebase-managed.md#supervised-codebase-memory-refresh)) with
 `genesis-code-intel-freeze.service` as its on-demand kill-switch (rendered but
 NOT auto-enabled — `systemctl --user start/stop genesis-code-intel-freeze` to
 arm/disarm; holds both index locks so nothing indexes while armed; see

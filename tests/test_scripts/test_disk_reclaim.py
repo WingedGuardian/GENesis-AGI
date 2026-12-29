@@ -8,7 +8,6 @@ the remediation registry relies on to escalate a stuck disk.
 import fcntl
 import importlib.util
 import os
-import sqlite3
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -215,16 +214,15 @@ class TestLastResortTier:
         assert lr.path.exists()
         assert not (home / "index-requests").exists()
 
-    def test_cleared_at_last_resort_threshold_drops_marker(self, tmp_path):
+    def test_critical_pressure_escalates_without_deleting_or_enqueuing(self, tmp_path):
         lr = _make_cache(tmp_path, "lr2", "last_resort")
+        cheap = _make_cache(tmp_path, "cheap", "cheap")
         home = tmp_path / ".genesis"
-        with patch.object(_mod, "_CACHE_TARGETS", [lr]):
-            self._run(["--apply", "--last-resort-above", "95"], disk_pct=96.0, home=home)
-        assert not lr.path.exists()  # cleared at 96%
-        with sqlite3.connect(home / "index-requests" / "queue.sqlite3") as db:
-            assert db.execute("SELECT provider FROM pending ORDER BY provider").fetchall() == [
-                ("cbm",),
-            ]
+        with patch.object(_mod, "_CACHE_TARGETS", [cheap, lr]):
+            rc = self._run(["--apply", "--last-resort-above", "95"], disk_pct=96.0, home=home)
+        assert rc == 2
+        assert lr.path.exists() and not cheap.path.exists()
+        assert not (home / "index-requests").exists()
 
     def test_empty_last_resort_cache_does_not_drop_rebuild_marker(self, tmp_path):
         empty = _mod.CacheTarget("empty index", tmp_path / "empty-index", "last_resort")
@@ -242,55 +240,12 @@ class TestLastResortTier:
         assert empty.path.exists()
         assert not (home / "index-requests").exists()
 
-    def test_busy_queue_spools_rebuild_before_last_resort_cache_clear(self, tmp_path):
-        lr = _make_cache(tmp_path, "lr-busy", "last_resort")
-        home = tmp_path / ".genesis"
-        marker_dir = home / "index-requests"
-        with patch.dict(_mod.os.environ, {"GENESIS_HOME": str(home)}):
-            assert _mod._drop_index_marker()
-        lock = sqlite3.connect(marker_dir / "queue.sqlite3", isolation_level=None)
-        lock.execute("BEGIN IMMEDIATE")
-        try:
-            with patch.object(_mod, "_CACHE_TARGETS", [lr]):
-                self._run(["--apply", "--last-resort-above", "95"], disk_pct=96.0, home=home)
-            spools = list(marker_dir.glob(".spool-*.spool"))
-            assert len(spools) == 1, "the rebuild request must be durable before deletion"
-            assert not lr.path.exists()
-        finally:
-            lock.rollback()
-            lock.close()
-        with patch.dict(_mod.os.environ, {"GENESIS_HOME": str(home)}):
-            import index_marker
-
-            assert {row["provider"] for row in index_marker.list_markers()} == {"cbm"}
-        assert not spools[0].exists()
-
-    def test_runner_cannot_consume_marker_during_last_resort_deletion(self, tmp_path):
-        lr = _make_cache(tmp_path, "lr-race", "last_resort")
-        home = tmp_path / ".genesis"
-        runner_lock = home / "locks" / "code-intel-runner.lock"
-        original_clear = _mod._clear_cache
-        runner_acquired = []
-
-        def racing_clear(target, *, apply):
-            with runner_lock.open("a") as lock:
-                try:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    runner_acquired.append(True)
-                except BlockingIOError:
-                    runner_acquired.append(False)
-            return original_clear(target, apply=apply)
-
-        with (
-            patch.object(_mod, "_CACHE_TARGETS", [lr]),
-            patch.object(_mod, "_clear_cache", side_effect=racing_clear),
-        ):
-            self._run(["--apply", "--last-resort-above", "95"], disk_pct=96.0, home=home)
-        assert runner_acquired == [False]
-        with sqlite3.connect(home / "index-requests" / "queue.sqlite3") as db:
-            assert db.execute("SELECT provider FROM pending ORDER BY provider").fetchall() == [
-                ("cbm",),
-            ]
+    def test_held_indexes_are_never_counted_as_reclaimable(self, tmp_path):
+        lr = _make_cache(tmp_path, "lr-held", "last_resort")
+        with patch.object(_mod, "_CACHE_TARGETS", [lr]), patch.object(_mod, "_clear_cache") as clear:
+            rc = self._run(["--last-resort-above", "0"], disk_pct=96.0, home=tmp_path / ".genesis")
+        assert rc == 0 and lr.path.exists()
+        clear.assert_not_called()
 
     def test_active_runner_at_critical_threshold_returns_failure_signal(self, tmp_path):
         lr = _make_cache(tmp_path, "lr-active", "last_resort")

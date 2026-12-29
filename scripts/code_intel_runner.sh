@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # code_intel_runner.sh — idle-gated consumer of code-intel index requests.
 #
-# Run every ~5 min by genesis-code-intel.timer. Triggers (post-commit hook,
-# setup, deploy and disk_reclaim) queue only Codebase Memory. They
-# drop a marker via scripts/lib/index_marker.py. THIS runner is the only thing
+# A plain tick reconciles existing work. Use --refresh-cbm /absolute/main
+# to request a single supervised refresh. This runner is the only thing
 # that consumes a marker and invokes the locked+capped entrypoint — and only
 # when the box is idle, so a reindex can never storm the container the way the
 # per-commit fire-and-forget spawns did (host load 136, 70 D-state procs).
@@ -12,6 +11,27 @@
 # Old GitNexus requests stay pending for supervised rollback.
 
 set -u
+
+refresh_repo=""
+if (( $# )); then
+    if (( $# != 2 )) || [[ $1 != --refresh-cbm || $2 != /* ]] ||
+        ! /usr/bin/python3 -I -S -c 'import os, sys
+p = sys.argv[1]
+sys.exit(not (os.path.isdir(p) and os.path.realpath(p, strict=True) == p))' "$2"; then
+        echo "usage: $0 [--refresh-cbm ABSOLUTE_CONFIGURED_MAIN]" >&2
+        exit 64
+    fi
+    refresh_repo="$2"
+fi
+
+# A rollback tick and a one-shot refresh never authorize one another.
+_selected() {
+    if [[ -n "$refresh_repo" ]]; then
+        [[ "$1" == cbm && "$2" == "$refresh_repo" ]]
+    else
+        [[ "$1" == gitnexus && "${GENESIS_GITNEXUS_INDEXING:-}" == 1 ]]
+    fi
+}
 
 # Resolve HOME when unset: stripped-env/systemd/sandbox invocations can leave
 # HOME unset, which under `set -u` aborts at the first ${HOME} use. Fall back
@@ -123,7 +143,7 @@ _cbm_disabled() {
 _idle_ok() {
     local age_s="$1" sample claude_cpu phase=idle
     local load_max="$IDLE_LOAD" iowait_max="$IDLE_IOWAIT"
-    if [ "$age_s" -ge "$RELAX_AFTER_S" ]; then
+    if [ -z "$refresh_repo" ] && [ "$age_s" -ge "$RELAX_AFTER_S" ]; then
         phase=starved
         load_max="$RELAX_LOAD"
         iowait_max="$RELAX_IOWAIT"
@@ -157,12 +177,14 @@ lock_rc=0
 flock -n -E 75 8 || lock_rc=$?
 if [ "$lock_rc" -eq 75 ]; then
     _log "another runner tick is in progress — exiting"
+    [ -z "$refresh_repo" ] || exit 75
     exit 0
 elif [ "$lock_rc" -ne 0 ]; then
     _log "runner lock acquisition failed — deferring"
     exit 75
 fi
 
+refresh_complete=0
 TICK_OUTCOME=unobserved
 TICK_PHASE=startup
 QUEUE_OUTPUT=""
@@ -181,6 +203,10 @@ _finish_tick() {
         if [ "$observer_rc" -ne 0 ]; then
             _log "tick health observation incomplete (rc=$observer_rc) — original status retained"
         fi
+    fi
+    if [[ -n "$refresh_repo" && "$original_rc" == 0 && "$refresh_complete" == 0 ]]; then
+        echo "CBM refresh deferred or unverified. Inspect $LOG_FILE and status-recovery." >&2
+        exit 75
     fi
     exit "$original_rc"
 }
@@ -217,8 +243,10 @@ if ! declare -F _ci_owner >/dev/null; then
     _log "entering captured runner before typed queue dispatch"
     TICK_OUTCOME=unobserved
     exec 8>&-
+    # The captured invocation owns the refresh result and its exit trap.
+    trap - EXIT
     capture_rc=0
-    /usr/bin/python3 -I -S "$SCRIPT_DIR/lib/code_intel_source.py" shell runner runner || capture_rc=$?
+    /usr/bin/python3 -I -S "$SCRIPT_DIR/lib/code_intel_source.py" shell runner runner "$@" || capture_rc=$?
     case "$capture_rc" in 0|75|76) exit "$capture_rc" ;;
         *) _log "captured runner startup failed — stopping tick"; exit 76 ;;
     esac
@@ -256,8 +284,16 @@ case "$reconcile_rc" in
     *) _log "owner-loss reconciliation failed — stopping tick without claiming new work"; exit 76 ;;
 esac
 
-list_rc=0
 TICK_PHASE=pending-list
+if [ -n "$refresh_repo" ]; then
+    if _cbm_disabled "$refresh_repo" || ! _idle_ok 0; then
+        TICK_OUTCOME=nonbusy
+        exit 0
+    fi
+    _marker write --repo "$refresh_repo" --tools cbm --mode fast >> "$LOG_FILE" 2>&1 || exit 76
+fi
+
+list_rc=0
 _queue_capture list-legs --nul || list_rc=$?
 if [ "$list_rc" -eq 75 ]; then
     _log "queue busy at pending-list — deferring"
@@ -288,9 +324,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     provider="${_MARKERS[i+4]}"
     age="${_MARKERS[i+5]}"
     # Retain legacy legs without charging attempts or skipping recovery above.
-    if [ "$provider" = gitnexus ] && [ "${GENESIS_GITNEXUS_INDEXING:-}" != 1 ]; then
-        continue
-    fi
+    _selected "$provider" "$listed_repo" || continue
     if [ "$provider" = cbm ] && _cbm_disabled "$listed_repo"; then
         _log "CBM unavailable — leaving request pending (reason above): $listed_repo"
         continue
@@ -339,7 +373,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     fi
     if ! [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == claim &&
             "${_WIRE[2]}" == "$hash" && "${_WIRE[4]}" == "$provider" &&
-            -n "${_WIRE[3]}" && -n "${_WIRE[6]}" ]] || ! _wire_mode "${_WIRE[5]}"; then
+            "${_WIRE[3]}" == "$listed_repo" && -n "${_WIRE[6]}" ]] || ! _wire_mode "${_WIRE[5]}"; then
         _log "invalid claimed ownership snapshot — stopping tick"
         exit 76
     fi
@@ -415,6 +449,17 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
         exit 76
     fi
     _log "native request ${_WIRE[5]}: $repo (tools=$provider mode=$run_mode)"
+    if [[ -n "$refresh_repo" && "${_WIRE[5]}" == consumed ]]; then
+        # Consumption alone can coexist with an independent provider or cleanup hold.
+        _queue_capture status-recovery --repo "$repo" --provider cbm || exit 76
+        /usr/bin/python3 -I -S -c 'import json, sys
+s = json.load(sys.stdin)
+sys.exit(not (s.get("state") == "observed" and all(s.get(k) is False for k in
+    ("recorded_provider_hold", "recorded_physical_or_control_hold", "evidence_pending"))))' \
+            < "$QUEUE_OUTPUT" || exit 76
+        refresh_complete=1
+        echo "CBM refresh completed ($run_mode requested). Verify graph freshness before use."
+    fi
     if [ "${_WIRE[5]}" = pending ]; then
         deferred_rc=0
         _queue_capture deferral-age --hash "$hash" --provider "$provider" --nul || deferred_rc=$?
@@ -432,6 +477,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
             fi
         fi
     fi
+    [ -z "$refresh_repo" ] || break
 done
 
 TICK_OUTCOME=nonbusy

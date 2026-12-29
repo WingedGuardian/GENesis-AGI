@@ -1223,23 +1223,7 @@ if command -v claude &>/dev/null; then
     _register_mcp_http "grep-app" "user" "$GENESIS_GREP_MCP_URL"
 fi
 
-# Queue initial code intelligence indexing — write an index-request marker for
-# the idle-gated runner (genesis-code-intel.timer) instead of spawning an
-# indexer inline. A fire-and-forget full-mode index at setup helped storm the
-# container (D-state I/O); a guardrail test bans raw spawns. The runner does the
-# first (full, no recorded full success) rebuild at its first idle window, under watchdog.
-CI_LOG="$HOME/.genesis/code-intelligence-setup.log"
-mkdir -p "$(dirname "$CI_LOG")"
-if [ -f "$REPO_DIR/scripts/lib/index_marker.py" ]; then
-    if python3 "$REPO_DIR/scripts/lib/index_marker.py" write \
-        --repo "$REPO_DIR" --tools cbm --mode fast >> "$CI_LOG" 2>&1; then
-        echo "    + code intelligence: initial index queued (idle-gated runner)"
-    else
-        echo "    WARNING: could not queue initial code intelligence index (see $CI_LOG)"
-        setup_warn "initial code intelligence index could not be queued (see $CI_LOG)"
-    fi
-fi
-
+echo "  External code indexes require a supervised refresh."
 
 # ══════════════════════════════════════════════════════════════
 #  Step 10 — Infrastructure services (Qdrant + Ollama)
@@ -1486,6 +1470,7 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
         timer_name=$(basename "$template" .template)
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step
+            genesis-code-intel.timer) continue ;;  # supervised refresh only
         esac
         if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
             transcript_analytics_apply_timer "$VENV_PATH" "$REPO_DIR"

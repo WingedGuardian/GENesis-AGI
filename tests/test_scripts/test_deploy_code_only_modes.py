@@ -485,25 +485,22 @@ _INDEX_STUB = (
 )
 
 
-def test_a_pull_that_moves_head_queues_a_code_intel_reindex_without_the_lock(station):
-    """The stub exists only upstream, so it ran from the merged tree."""
+def test_a_pull_that_moves_head_never_queues_reindex(station):
     log = station["tmp"] / "index.log"
     _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
     r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log)))
     assert r.returncode == 0, r.stderr
-    root = str(station["root"])
-    assert log.read_text().splitlines() == [
-        f"ran write --repo {root} --tools cbm --mode fast", "lock-fds=0"], log.read_text()
-    assert "Code-intel reindex queued" in r.stdout
+    assert not log.exists()
+    assert "Code-intel reindex queued" not in r.stdout
 
 
-def test_a_deploy_that_moves_head_queues_a_code_intel_reindex(station):
+def test_a_deploy_that_moves_head_never_queues_reindex(station):
     log = station["tmp"] / "index.log"
     _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
     r = _run(station, env=_env(station, INDEX_LOG=str(log), GIT_COMMITTER_DATE=_later(station)))
     assert r.returncode == 0, r.stderr
-    assert log.read_text().splitlines()[0].startswith("ran write --repo "), log.read_text()
-    assert "Code-intel reindex queued" in r.stdout
+    assert not log.exists()
+    assert "Code-intel reindex queued" not in r.stdout
 
 
 def test_a_pull_at_the_tip_queues_no_reindex(station):
@@ -513,14 +510,6 @@ def test_a_pull_at_the_tip_queues_no_reindex(station):
     r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log)))
     assert r.returncode == 0, r.stderr
     assert not log.exists(), "a pull that moved nothing queued a reindex"
-
-
-def test_a_failed_reindex_request_is_reported_not_fatal(station):
-    log = station["tmp"] / "index.log"
-    _advance_upstream(station, "reindex", {"scripts/lib/index_marker.py": _INDEX_STUB})
-    r = _run(station, "pull", env=_env(station, INDEX_LOG=str(log), INDEX_RC="2"))
-    assert r.returncode == 0, r.stderr
-    assert "code-intel reindex request was not queued" in r.stdout, r.stdout
 
 
 def test_restart_queues_no_reindex(station):

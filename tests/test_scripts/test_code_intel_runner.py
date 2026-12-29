@@ -257,20 +257,21 @@ def test_protocol_fence_preserves_each_durable_queue_state(tmp_path, tools, stat
 def test_existing_idle_predicate_keeps_its_strict_and_relaxed_contract(
     tmp_path, age, load, iowait, cpu, expected
 ):
-    # Exercise the actual unchanged predicate, without its fenced caller.
+    # Age belongs to the predicate. Pass the runner its normal CLI arguments.
     prefix, separator, _ = _RUNNER.read_text().partition("# Runner self-lock:")
     assert separator
     script = tmp_path / "idle.sh"
-    script.write_text(prefix + '\n_idle_ok "$1"\n')
+    script.write_text(prefix + '\n_idle_ok "$TEST_IDLE_AGE"\n')
     (tmp_path / "lib").symlink_to(_RUNNER.parent / "lib")
     result = subprocess.run(
-        ["bash", str(script), str(age)],
+        ["bash", str(script)],
         capture_output=True,
         text=True,
         timeout=10,
         env={
             **os.environ,
             "GENESIS_HOME": str(tmp_path / "owned-state"),
+            "TEST_IDLE_AGE": str(age),
             "CODE_INTEL_FAKE_LOADAVG": load,
             "CODE_INTEL_FAKE_IOWAIT": iowait,
             "CODE_INTEL_FAKE_CLAUDE_CPU": cpu,

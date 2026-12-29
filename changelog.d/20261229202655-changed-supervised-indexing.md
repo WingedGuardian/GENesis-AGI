@@ -1,0 +1,1 @@
+- External graph indexing is now supervised. Setup, commits, pulls and disk cleanup no longer request Codebase Memory rebuilds. Disk cleanup preserves graph caches. See [supervised refresh and rollback](docs/reference/codebase-managed.md#supervised-codebase-memory-refresh).
