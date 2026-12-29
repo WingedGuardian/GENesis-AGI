@@ -4,6 +4,9 @@
 # Closes a runaway page once every writer it named has exited and the file is
 # gone or has stopped growing. Pure helpers; sourced by watchgod_runaway.sh.
 
+# shellcheck source=scripts/lib/gnu_timeout.sh
+. "$(dirname "${BASH_SOURCE[0]}")/gnu_timeout.sh"
+
 _rw_gen_holders() {
     # $1 generation ("dev:ino:birth"). One "pid fd" line per descriptor still
     # leading to that file and open FOR WRITING, whatever its size: the scan's

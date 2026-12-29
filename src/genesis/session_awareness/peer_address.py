@@ -8,7 +8,7 @@ registry, ``<config dir>/sessions/<pid>.json``. The stdlib watchgod helper
 runaway writer's owning session without importing Genesis; this module is the
 only Genesis reader and the place where the format is checked for messaging.
 The format is Claude Code's and is undocumented, so every field it relies on
-is checked here and nowhere else.
+is checked at the registry-reader boundary (here and in ``scripts/lib/wg_proc.py``).
 
 The selection follows Claude Code's own ``findLivePeerBySessionId`` (read from
 the 2.1.280 binary). The candidates are the entries whose ``sessionId`` is the
