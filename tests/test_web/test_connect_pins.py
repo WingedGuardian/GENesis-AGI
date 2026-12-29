@@ -537,7 +537,11 @@ async def test_curl_behind_an_env_proxy_skips_pins_and_logs_once(
         first = await _get("https://public.example/")
         second = await _get("https://public.example/")
     assert first.status_code == second.status_code == 200
-    assert all(r["pin"] is None and r["trust_env"] is True for r in _requests(curl))
+    # Python chose the proxy, so curl is handed it and reads no environment itself.
+    assert all(
+        r["pin"] is None and r["trust_env"] is False and r["proxy"] == "http://proxy.example:3128"
+        for r in _requests(curl)
+    )
     notes = [r for r in caplog.records if "proxy" in r.getMessage()]
     assert len(notes) == 1 and notes[0].levelno == logging.INFO
 
@@ -577,14 +581,172 @@ async def test_curl_behind_an_env_proxy_does_not_need_a_resolved_name(resolver, 
 def test_curl_env_proxy_reading_follows_libcurl(monkeypatch, env, url, proxied):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert connect_pins.curl_env_proxied(url) is proxied
+    assert (connect_pins.curl_env_proxy(url) == "http://p:1") is proxied
+    assert (connect_pins.curl_env_proxy(url) is None) is not proxied
 
 
 async def test_curl_an_explicit_proxy_argument_skips_pins(resolver, curl):
     resolver.table["public.example"] = [[PUBLIC]]
     curl(lambda request: FakeResponse(primary_ip="203.0.113.50"))
     await _get("https://public.example/", {**ARGS, "proxy": "http://proxy.example:3128"})
-    assert _requests(curl)[0]["pin"] is None
+    [request] = _requests(curl)
+    assert request["pin"] is None
+    assert request["proxy"] == "http://proxy.example:3128"
+    assert request["trust_env"] is False
+    assert "proxies" not in request
+
+
+# ── Python decides each hop's route; curl follows that decision exactly ──
+
+
+async def test_curl_a_host_python_proxies_goes_to_the_proxy_whatever_libcurl_reads(
+    resolver, curl, monkeypatch
+):
+    # Python's no_proxy reading keeps one.invalid proxied; libcurl's own reading of
+    # the trailing-dot entry would bypass the proxy and connect directly, unpinned.
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("NO_PROXY", "one.invalid.")
+    resolver.table["one.invalid"] = [[PUBLIC]]
+    curl(lambda request: FakeResponse(primary_ip="203.0.113.50"))
+    await _get("https://one.invalid/")
+    [request] = _requests(curl)
+    assert request["proxy"] == "http://proxy.example:3128"
+    assert request["trust_env"] is False  # libcurl never reads the proxy environment
+    assert request["pin"] is None
+
+
+async def test_curl_explicit_proxies_without_this_scheme_leave_the_hop_pinned(resolver, curl):
+    resolver.table["public.example"] = [[PUBLIC]]
+    await _get("https://public.example/", {**ARGS, "proxies": {"http": "http://proxy.example:1"}})
+    [request] = _requests(curl)
+    assert request["pin"] == f"::{PUBLIC}:"
+    assert request.get("proxy") is None and "proxies" not in request
+    assert request["trust_env"] is False
+
+
+@pytest.mark.parametrize(
+    ("proxies", "url", "expected"),
+    [
+        ({"https": "http://p:1"}, "https://x.example/", "http://p:1"),
+        ({"all": "http://p:2"}, "https://x.example/", "http://p:2"),
+        ({"https": "http://p:1", "all": "http://p:2"}, "https://x.example/", "http://p:1"),
+        (
+            {"all": "http://p:2", "https://x.example": "http://p:3"},
+            "https://x.example/",
+            "http://p:3",
+        ),
+        ({"all://x.example": "http://p:4"}, "https://x.example/", "http://p:4"),
+        ({"http": "http://p:1"}, "https://x.example/", None),
+    ],
+)
+def test_curl_explicit_proxies_are_chosen_as_curl_cffi_chooses(proxies, url, expected):
+    assert connect_pins.hop_proxy(url, {"proxies": proxies}) == expected
+
+
+@pytest.mark.parametrize(
+    ("proxy", "expected"),
+    [
+        ("socks5://p:1080", "socks5h://p:1080"),
+        ("SOCKS5://p:1080", "socks5h://p:1080"),
+        ("socks4://p:1080", "socks4a://p:1080"),
+        ("socks://p:1080", "socks5h://p:1080"),
+        ("socks5h://p:1080", "socks5h://p:1080"),
+        ("http://p:3128", "http://p:3128"),
+    ],
+)
+def test_curl_a_socks_proxy_resolves_the_name_itself(proxy, expected):
+    """With socks5:// or socks4:// curl would look the name up locally and hand
+    the proxy an address no check saw; the proxy-resolving variant is used."""
+    assert connect_pins.hop_proxy("https://x.example/", {"proxy": proxy}) == expected
+
+
+def _real_session_options():
+    """Options that make a real curl fail before sending anything: the target's
+    name is answered from the handle's own DNS cache and the interface cannot
+    bind (45). A proxy with a scheme curl does not support fails first (7), so
+    the error code says which route curl took."""
+    from curl_cffi import CurlOpt
+
+    return {
+        CurlOpt.RESOLVE: ["one.invalid:443:198.51.100.9"],
+        CurlOpt.INTERFACE: b"if!nosuchif0",
+    }
+
+
+_UNUSABLE_PROXY = "unsupported-scheme://192.0.2.1:3128"
+
+
+async def test_real_curl_takes_the_proxy_python_chose_despite_libcurls_no_proxy(
+    resolver, monkeypatch
+):
+    from curl_cffi.curl import CurlError
+
+    monkeypatch.setenv("HTTPS_PROXY", _UNUSABLE_PROXY)
+    monkeypatch.setenv("NO_PROXY", "one.invalid.")
+    monkeypatch.setattr(connect_pins, "_RETRY_DELAY_S", 0)
+    resolver.table["one.invalid"] = [[PUBLIC]]
+    real = connect_pins._new_curl_session
+    monkeypatch.setattr(
+        connect_pins,
+        "_new_curl_session",
+        lambda **kw: real(curl_options=_real_session_options(), **kw),
+    )
+    with pytest.raises(CurlError) as info:
+        await _get("https://one.invalid/", {"timeout": 3})
+    assert info.value.code == 7, str(info.value)  # the proxy, not a direct connect (45)
+
+
+async def test_real_pinned_session_empties_noproxy_on_every_handle(monkeypatch):
+    # The session's own layer, independent of curl_cffi's trust_env handling: even
+    # a session that trusts the environment cannot let no_proxy bypass the proxy.
+    from curl_cffi.curl import CurlError
+
+    monkeypatch.setenv("NO_PROXY", "one.invalid")
+    session = connect_pins._new_curl_session(
+        trust_env=True, timeout=3, curl_options=_real_session_options()
+    )
+    try:
+        with pytest.raises(CurlError) as info:
+            await session.get("https://one.invalid/", proxy=_UNUSABLE_PROXY)
+    finally:
+        await session.close()
+    assert info.value.code == 7, str(info.value)
+
+
+# ── A pin that cannot be allocated stops the request ──
+
+
+def test_a_failed_pin_allocation_is_refused(monkeypatch):
+    from curl_cffi import Curl
+    from curl_cffi._wrapper import ffi
+
+    monkeypatch.setattr(connect_pins, "_slist_append", lambda entry: ffi.NULL)
+    handle = Curl()
+    try:
+        with pytest.raises(RuntimeError, match="pin"):
+            connect_pins._set_connect_to(handle, "::93.184.216.34:")
+        assert connect_pins._set_connect_to(handle, None) == 0  # no allocation asked for
+    finally:
+        handle.close()
+
+
+async def test_a_failed_pin_allocation_releases_the_handle_and_sends_nothing(monkeypatch):
+    from curl_cffi._wrapper import ffi
+
+    monkeypatch.setattr(connect_pins, "_slist_append", lambda entry: ffi.NULL)
+    session = connect_pins._new_curl_session(impersonate="chrome")
+    released = []
+    real_release = session.release_curl
+    monkeypatch.setattr(
+        session, "release_curl", lambda handle: (released.append(handle), real_release(handle))
+    )
+    try:
+        session.pin = "::93.184.216.34:"
+        with pytest.raises(RuntimeError, match="pin"):
+            await session.pop_curl()
+    finally:
+        await session.close()
+    assert len(released) == 1
 
 
 def test_connect_to_entries():
@@ -963,3 +1125,155 @@ def test_httpx_client_refuses_arguments_that_bypass_the_pin(name):
     value = {"all://": None} if name == "mounts" else "http://proxy.invalid:3128"
     with pytest.raises(TypeError, match=name):
         connect_pins.guarded_httpx_client(**{name: value})
+
+
+# ── The guard's lookup on a redirect hop is bounded by the fetch's deadline ──
+
+
+async def test_curl_a_stalled_lookup_on_a_redirect_hop_is_a_timeout(curl, monkeypatch):
+    import asyncio
+    import time
+
+    from curl_cffi.requests.exceptions import Timeout
+
+    never = asyncio.Event()
+
+    async def resolve(host, port):
+        if host == "stall.example":
+            await never.wait()
+        return [PUBLIC]
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    curl(lambda request: FakeResponse(302, {"Location": "https://stall.example/"}))
+    start = time.monotonic()
+    with pytest.raises(Timeout):
+        await _get("https://public.example/", {**ARGS, "timeout": 0.2})
+    assert time.monotonic() - start < 2
+    assert [r["url"] for r in _requests(curl)] == ["https://public.example/"]
+
+
+async def test_httpx_a_stalled_lookup_is_a_connect_timeout(monkeypatch):
+    import asyncio
+
+    never = asyncio.Event()
+
+    async def resolve(host, port):
+        await never.wait()
+        return [PUBLIC]
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    inner = RecordingBackend([])
+    backend = connect_pins.PinnedNetworkBackend(inner)
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend.connect_tcp("stall.example", 443, timeout=0.05)
+    assert inner.connects == []
+
+
+# ── Redirect targets: RFC 3986 reference resolution, as curl resolves them ──
+
+_RFC3986_BASE = "http://a/b/c/d;p?q"
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [
+        # RFC 3986 section 5.4.1, normal examples.
+        ("g:h", "g:h"),
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"),
+        ("g#s", "http://a/b/c/g#s"),
+        ("g?y#s", "http://a/b/c/g?y#s"),
+        (";x", "http://a/b/c/;x"),
+        ("g;x", "http://a/b/c/g;x"),
+        ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../", "http://a/"),
+        ("../../g", "http://a/g"),
+        # Section 5.4.2, abnormal examples (strict parser).
+        ("../../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        (".g", "http://a/b/c/.g"),
+        ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/./x", "http://a/b/c/g?y/./x"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/./x", "http://a/b/c/g#s/./x"),
+        ("g#s/../x", "http://a/b/c/g#s/../x"),
+        ("http:g", "http:g"),
+    ],
+)
+def test_reference_resolution_follows_rfc3986(reference, expected):
+    assert connect_pins.resolve_reference(_RFC3986_BASE, reference) == expected
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [
+        ("objects/a//b", "https://example.com/dir/objects/a//b"),  # empty segments kept
+        ("?", "https://example.com/dir/start?"),  # an empty query replaces the old one
+        ("?#", "https://example.com/dir/start?#"),
+        ("#", "https://example.com/dir/start?old=1#"),
+        ("//other.example", "https://other.example"),
+    ],
+)
+def test_reference_resolution_keeps_what_urljoin_drops(reference, expected):
+    base = "https://example.com/dir/start?old=1"
+    assert connect_pins.resolve_reference(base, reference) == expected
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("objects/a//b", "https://example.com/dir/objects/a//b"),
+        ("?", "https://example.com/dir/start?"),
+    ],
+)
+async def test_curl_follows_a_relative_location_as_curl_would(resolver, curl, location, expected):
+    resolver.table["example.com"] = [[PUBLIC]]
+    curl(
+        lambda request: (
+            FakeResponse(302, {"Location": location})
+            if request["url"] == "https://example.com/dir/start?old=1"
+            else FakeResponse()
+        )
+    )
+    await _get("https://example.com/dir/start?old=1")
+    assert [r["url"] for r in _requests(curl)] == ["https://example.com/dir/start?old=1", expected]
+
+
+async def test_httpx_proxy_hook_bounds_its_lookup_by_the_connect_timeout(monkeypatch):
+    import asyncio
+
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stalled(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stalled)
+    request = httpx.Request("GET", "https://stall.example/", extensions={"timeout": {"connect": 0.05}})
+    with pytest.raises(egress.GuardTimeout):
+        await connect_pins._check_request(request)

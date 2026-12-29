@@ -276,6 +276,9 @@ def _refusal(url: str, reason: str) -> dict:
 
 
 _BROWSER_UNAVAILABLE = "the browser backend (crawl4ai) is not available in this version"
+# The guard's lookup before a fetch gets the fetch's own bound: WebFetcher's
+# default timeout (genesis.web.fetch._DEFAULT_TIMEOUT), which _get_fetcher uses.
+_CHECK_TIMEOUT_S = 20.0
 
 
 async def _impl_web_fetch(
@@ -290,12 +293,15 @@ async def _impl_web_fetch(
     url = with_scheme(url)
     if backend == "crawl4ai":
         return {"url": url, "error": _BROWSER_UNAVAILABLE, "backend_used": "crawl4ai"}
-    from genesis.web.egress import BlockedDestination, check_url
+    from genesis.web.egress import BlockedDestination, GuardTimeout, check_url
 
     try:
-        checked = await check_url(url)
+        checked = await check_url(url, timeout=_CHECK_TIMEOUT_S)
     except BlockedDestination as exc:
         return _refusal(url, exc.reason)
+    except GuardTimeout as exc:
+        # The fetch never started: a timeout, not a refusal.
+        return {"url": url, "error": str(exc), "backend_used": None}
     url = checked.url
 
     start = time.monotonic()
@@ -380,7 +386,7 @@ async def _impl_web_fetch_multi(
     if not os.environ.get("API_KEY_TINYFISH"):
         return {"error": "Multi-URL fetch requires API_KEY_TINYFISH"}
 
-    from genesis.web.egress import BlockedDestination, check_url
+    from genesis.web.egress import BlockedDestination, GuardTimeout, check_url
 
     # Every URL is checked, all at once. An allowed one is sent in its original
     # spelling, not the checked URL: this backend fetches from its own network,
@@ -388,9 +394,12 @@ async def _impl_web_fetch_multi(
     # spelling. A refused one, or one whose check fails, becomes an errors row.
     async def refusal(u: str) -> dict | None:
         try:
-            await check_url(u)
+            await check_url(u, timeout=_CHECK_TIMEOUT_S)
         except BlockedDestination as exc:
             return {"url": u, "error": f"destination not allowed: {exc.reason}"}
+        except GuardTimeout as exc:
+            # The fetch never started: a timeout, not a refusal.
+            return {"url": u, "error": str(exc)}
         except Exception:
             logger.warning("web_fetch batch could not check a URL", exc_info=True)
             return {"url": u, "error": "destination not allowed: destination could not be checked"}

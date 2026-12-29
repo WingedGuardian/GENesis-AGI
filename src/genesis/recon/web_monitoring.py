@@ -20,6 +20,8 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 _SOURCES_PATH = Path.home() / ".genesis" / "web_monitoring_sources.json"
+# One bound for a source's fetch: the guard's lookup and the request itself.
+_FETCH_TIMEOUT_S = 30.0
 
 
 class WebMonitoringJob:
@@ -76,8 +78,10 @@ class WebMonitoringJob:
         try:
             # The fetch destination guard: the listed URL is checked, and every
             # connect (each redirect hop included) goes only to a checked address.
-            checked = await check_url(url)
-            async with guarded_httpx_client(timeout=30, follow_redirects=True) as client:
+            checked = await check_url(url, timeout=_FETCH_TIMEOUT_S)
+            async with guarded_httpx_client(
+                timeout=_FETCH_TIMEOUT_S, follow_redirects=True
+            ) as client:
                 resp = await client.get(checked.url)
                 if resp.status_code != 200:
                     logger.warning("Web monitoring: %s returned %d", url, resp.status_code)

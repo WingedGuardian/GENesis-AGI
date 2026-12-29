@@ -39,6 +39,18 @@ class BlockedDestination(Exception):
         self.reason = reason
 
 
+class GuardTimeout(TimeoutError):
+    """The guard's lookup did not answer within the caller's timeout.
+
+    Not a refusal: the destination was not judged, so nothing is connected to and
+    the fetch fails as a timeout.
+    """
+
+    def __init__(self, host: str, timeout: float) -> None:
+        super().__init__(f"Operation timed out: looking up {host} took over {timeout:g} s")
+        self.host = host
+
+
 # Refused outright. Pinned here rather than left to ipaddress.is_global, whose
 # membership has moved between CPython versions.
 _V4_REFUSED = tuple(
@@ -68,12 +80,20 @@ _V6_REFUSED = tuple(
         "ff00::/8",
         "::ffff:0:0:0/96",  # IPv4-translated (SIIT)
         "64:ff9b:1::/48",  # local-use NAT64
+        # Marked not globally reachable in the IANA IPv6 special-purpose registry
+        # and missed by CPython 3.12's is_global.
+        "100:0:0:1::/64",  # dummy prefix (RFC 9780)
+        "3fff::/20",  # documentation (RFC 9637)
+        "5f00::/16",  # SRv6 SIDs (RFC 9602)
     )
 )
 # IPv6 ranges that carry an IPv4 address: the embedded v4 is judged instead.
 _V4_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 _SIX_TO_FOUR = ipaddress.IPv6Network("2002::/16")
+#: Every public IPv6 address is global unicast; IETF-reserved space outside it
+#: is not reachable on the internet, whatever the runtime's is_global says.
+_V6_GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -125,7 +145,7 @@ def is_public(ip: str) -> bool:
     embedded = _embedded_v4(addr)
     if embedded is not None:
         return _v4_is_public(embedded, trusted)
-    return addr.is_global
+    return addr in _V6_GLOBAL_UNICAST and addr.is_global
 
 
 async def _system_resolve(host: str, port: int) -> list[str]:
@@ -144,6 +164,21 @@ async def _system_resolve(host: str, port: int) -> list[str]:
 
 # Replaceable seam: tests swap in a fake so nothing resolves over the network.
 _resolve = _system_resolve
+
+
+async def _resolve_within(name: str, port: int, timeout: float | None) -> list[str]:
+    """``_resolve``, bounded by ``timeout`` seconds when one is given.
+
+    On timeout the caller stops waiting and GuardTimeout is raised. The system
+    resolver's getaddrinfo runs in an executor thread, which cannot be cancelled:
+    it finishes (or stays stalled) in the background and its answer is dropped.
+    """
+    if timeout is None:
+        return await _resolve(name, port)
+    try:
+        return await asyncio.wait_for(_resolve(name, port), timeout)
+    except TimeoutError:
+        raise GuardTimeout(name, timeout) from None
 
 
 def _ascii_host(host: str) -> str:
@@ -246,7 +281,7 @@ def _canonical_host(host: str) -> tuple[str, str | None]:
     return literal or name, literal
 
 
-def _remove_dot_segments(path: str) -> str:
+def remove_dot_segments(path: str) -> str:
     """RFC 3986 section 5.2.4: ``.`` and ``..`` segments removed, nothing decoded.
 
     A climb above the root stays at the root, so no backend that joins this
@@ -275,8 +310,9 @@ def _remove_dot_segments(path: str) -> str:
     return "".join(output)
 
 
-async def _judge(host: str, port: int) -> tuple[str, list[str]]:
-    """``host`` as judged, and its addresses; BlockedDestination if any is refused."""
+async def _judge(host: str, port: int, timeout: float | None = None) -> tuple[str, list[str]]:
+    """``host`` as judged, and its addresses; BlockedDestination if any is refused,
+    GuardTimeout if the lookup takes longer than ``timeout``."""
     name, literal = _canonical_host(host)
     if literal is not None:
         if not is_public(literal):
@@ -284,22 +320,22 @@ async def _judge(host: str, port: int) -> tuple[str, list[str]]:
         return name, [literal]
     if name == "localhost" or name.endswith(".localhost"):  # RFC 6761
         raise BlockedDestination("not a public address")
-    addresses = await _resolve(name, port)
+    addresses = await _resolve_within(name, port, timeout)
     if any(not is_public(a) for a in addresses):
         raise BlockedDestination(f"{name} resolves to a non-public address")
     return name, addresses
 
 
-async def public_addresses(host: str, port: int) -> list[str]:
+async def public_addresses(host: str, port: int, timeout: float | None = None) -> list[str]:
     """The addresses ``host`` resolves to, refused if any is not public.
 
     An IP literal, or a name a URL parser reads as one, is judged directly; a
     ``localhost`` name is refused unresolved. A name that does not resolve
-    returns [].
+    returns []. A lookup longer than ``timeout`` seconds raises GuardTimeout.
     """
     try:
-        return (await _judge(host, port))[1]
-    except BlockedDestination:
+        return (await _judge(host, port, timeout))[1]
+    except (BlockedDestination, GuardTimeout):
         raise
     except Exception as exc:
         logger.warning("fetch guard could not check a host", exc_info=True)
@@ -323,22 +359,34 @@ _RAW_AUTHORITY = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?://)?([^/?#]*)")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-async def check_url(url: str) -> CheckedURL:
+async def check_url(url: str, timeout: float | None = None) -> CheckedURL:
     """``url`` rebuilt from its checked parts, or BlockedDestination.
 
-    Nothing else leaves it, whatever the string, and its result checks again to
-    itself: ``check_url(check_url(u).url)`` gives the same ``CheckedURL``.
+    Nothing else leaves it, whatever the string, except GuardTimeout when the
+    host's lookup takes longer than ``timeout`` seconds. Its result checks again
+    to itself: ``check_url(check_url(u).url)`` gives the same ``CheckedURL``. An
+    empty query or fragment (``?``, ``#``) is kept, as curl keeps it.
     """
     try:
-        return await _check_url(url)
-    except BlockedDestination:
+        return await _check_url(url, timeout)
+    except (BlockedDestination, GuardTimeout):
         raise
     except Exception as exc:
         logger.warning("fetch guard could not read a URL", exc_info=True)
         raise BlockedDestination("unreadable URL") from exc
 
 
-async def _check_url(url: str) -> CheckedURL:
+def _unsplit(scheme: str, netloc: str, path: str, query: str | None, fragment: str | None) -> str:
+    """``urlunsplit``, except that a query or fragment present but empty is kept."""
+    url = urlunsplit((scheme, netloc, path, "", ""))
+    if query is not None:
+        url += "?" + query
+    if fragment is not None:
+        url += "#" + fragment
+    return url
+
+
+async def _check_url(url: str, timeout: float | None) -> CheckedURL:
     raw = _RAW_AUTHORITY.match(url.strip())
     if raw and _AMBIGUOUS_AUTHORITY.search(raw.group(1)):
         raise BlockedDestination("ambiguous host in URL")
@@ -361,16 +409,19 @@ async def _check_url(url: str) -> CheckedURL:
     # that is not IPv6 (``[v1.x]``) is refused rather than re-serialised bare.
     bracketed = f"[{parts.hostname}]" if hostport.startswith("[") else parts.hostname
     effective_port = port if port is not None else _DEFAULT_PORTS[scheme]
-    host, addresses = await _judge(bracketed, effective_port)
+    host, addresses = await _judge(bracketed, effective_port, timeout)
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
     if userinfo:
         netloc = f"{userinfo}@{netloc}"
+    # urlsplit returns "" for an absent query and for an empty one; the URL says which
+    # (it splits at the first "#", then at the first "?", as urlsplit does).
+    before_fragment, has_fragment, _ = url.partition("#")
+    query = parts.query if parts.query or "?" in before_fragment else None
+    fragment = parts.fragment if has_fragment else None
     return CheckedURL(
-        url=urlunsplit(
-            (scheme, netloc, _remove_dot_segments(parts.path), parts.query, parts.fragment)
-        ),
+        url=_unsplit(scheme, netloc, remove_dot_segments(parts.path), query, fragment),
         host=host,
         port=effective_port,
         addresses=tuple(addresses),

@@ -757,3 +757,68 @@ async def test_web_fetch_resolves_once_and_hands_the_verdict_down(backend, monke
     checked = get_fetcher.return_value.fetch.call_args.kwargs["checked"]
     assert checked.addresses == ("93.184.216.34",)
     assert calls == ["example.com"]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_guard_lookup_is_a_timeout_before_any_backend(monkeypatch):
+    import asyncio
+    import time
+
+    from genesis.mcp.health import web_tools
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stall)
+    monkeypatch.setattr(web_tools, "_CHECK_TIMEOUT_S", 0.05)
+    with (
+        patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock) as tinyfish,
+        patch(f"{_WT}._get_fetcher") as get_fetcher,
+    ):
+        get_fetcher.return_value.fetch = AsyncMock()
+        start = time.monotonic()
+        result = await _impl_web_fetch("https://stall.example/", "auto", 50000)
+    assert time.monotonic() - start < 1
+    assert "timed out" in result["error"]
+    assert not result["error"].startswith("destination not allowed")
+    tinyfish.assert_not_awaited()
+    get_fetcher.return_value.fetch.assert_not_awaited()
+
+
+def test_the_guard_lookup_bound_is_the_fetchers_timeout():
+    import importlib
+
+    from genesis.mcp.health import web_tools
+
+    fetch_module = importlib.import_module("genesis.web.fetch")
+    assert web_tools._CHECK_TIMEOUT_S == fetch_module._DEFAULT_TIMEOUT
+
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_a_stalled_lookup_is_a_timeout_not_a_refusal(monkeypatch):
+    import asyncio
+
+    from genesis.mcp.health import web_tools
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stalled(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stalled)
+    monkeypatch.setattr(web_tools, "_CHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={"results": [], "errors": []})
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["stall.example"])
+    assert len(out["errors"]) == 1
+    assert "destination not allowed" not in out["errors"][0]["error"]
+    fetch.assert_not_awaited()

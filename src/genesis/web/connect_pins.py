@@ -11,11 +11,13 @@ the check and the connect, cannot move a fetch off the addresses judged public.
   wildcard-host form (``::<address>:``), so curl connects to the checked address
   whatever host it parses from the URL; TLS and the Host header still use the
   URL's name. The connection's ``primary_ip`` is checked after each response.
-  The request's timeout bounds the whole loop, and credential headers go only
-  to the origin of the URL asked for.
+  The request's timeout bounds the whole loop, the guard's lookup on each hop
+  included, and credential headers go only to the origin of the URL asked for.
+  A redirect's Location is resolved as RFC 3986 section 5.2 says, as curl does.
 - httpx (the fallback backend): an httpcore network backend whose
-  ``connect_tcp`` asks the guard about the host it is given and connects only
-  to a checked address, so every hop httpx follows is judged at connect time.
+  ``connect_tcp`` asks the guard about the host it is given, within the connect
+  timeout, and connects only to a checked address, so every hop httpx follows
+  is judged at connect time.
 
 A name the guard could not resolve is not connected to at all; the fetch fails
 as an ordinary name-resolution failure, not as a refusal.
@@ -23,7 +25,11 @@ as an ordinary name-resolution failure, not as a refusal.
 Behind a proxy (an environment proxy or an explicit ``proxy``), a request the
 proxy settings send to the proxy is judged by its URL, every redirect hop
 included, and the proxy makes the connection (logged once at INFO). Every other
-request, a host the settings exempt included, is pinned as above.
+request, a host the settings exempt included, is pinned as above. On the curl
+path Python reads the settings and decides each hop's route (``hop_proxy``):
+curl is handed that one proxy with an empty no-proxy list and never reads the
+proxy environment itself, so a hop goes either to the proxy Python chose or,
+pinned, to a checked address.
 """
 
 from __future__ import annotations
@@ -32,15 +38,23 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import time
 import urllib.request
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpcore
 import httpx
 
-from genesis.web.egress import BlockedDestination, CheckedURL, check_url, public_addresses
+from genesis.web.egress import (
+    BlockedDestination,
+    CheckedURL,
+    GuardTimeout,
+    check_url,
+    public_addresses,
+    remove_dot_segments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,27 +121,79 @@ def redirect_method(status: int, method: str) -> str:
 # ── curl ──────────────────────────────────────────────────────────────────
 
 
-def curl_env_proxied(url: str) -> bool:
-    """Whether libcurl would send ``url`` through an environment proxy.
+def curl_env_proxy(url: str) -> str | None:
+    """The environment proxy for ``url``, or None when it goes direct.
 
-    libcurl's reading: ``http_proxy`` (lower case only) for http, otherwise
-    ``<scheme>_proxy`` in either case, then ``all_proxy``/``ALL_PROXY``, unless
-    ``no_proxy``/``NO_PROXY`` covers the host.
+    The variables are the ones libcurl reads: ``http_proxy`` (lower case only)
+    for http, otherwise ``<scheme>_proxy`` in either case, then
+    ``all_proxy``/``ALL_PROXY``. ``no_proxy``/``NO_PROXY`` is read by Python
+    (``urllib.request.proxy_bypass_environment``). This reading is the decision:
+    curl is handed the proxy it names and never reads the environment itself, so
+    a ``no_proxy`` entry the two parsers read differently cannot send a hop
+    Python judged as proxied straight to the network unpinned.
     """
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     names = ["http_proxy"] if scheme == "http" else [f"{scheme}_proxy", f"{scheme.upper()}_PROXY"]
     names += ["all_proxy", "ALL_PROXY"]
-    if not any(os.environ.get(name) for name in names):
-        return False
+    proxy = next((os.environ[name] for name in names if os.environ.get(name)), None)
+    if proxy is None:
+        return None
     no_proxy = os.environ.get("no_proxy") or os.environ.get("NO_PROXY")
     host = parts.hostname or ""
-    return not (no_proxy and urllib.request.proxy_bypass_environment(host, {"no": no_proxy}))
+    if no_proxy and urllib.request.proxy_bypass_environment(host, {"no": no_proxy}):
+        return None
+    return proxy
+
+
+def hop_proxy(url: str, explicit: dict) -> str | None:
+    """The proxy one hop is sent through, or None for a direct, pinned connect.
+
+    ``explicit`` holds the caller's ``proxy``/``proxies`` arguments. A ``proxy``
+    is used for every hop. From ``proxies`` the entry is chosen as curl_cffi
+    chooses it (``requests/utils.py``, ``set_curl_options``): the URL's scheme,
+    else ``all``, overridden by a ``<scheme>://<host>`` or ``all://<host>`` key.
+    With no explicit entry for the hop, the environment decides (curl_env_proxy).
+    """
+    if explicit.get("proxy"):
+        return _proxy_resolves_names(explicit["proxy"])
+    proxies = explicit.get("proxies") or {}
+    parts = urlsplit(url)
+    proxy = proxies.get(parts.scheme, proxies.get("all"))
+    if parts.hostname:
+        proxy = (
+            proxies.get(
+                f"{parts.scheme}://{parts.hostname}", proxies.get(f"all://{parts.hostname}")
+            )
+            or proxy
+        )
+    return _proxy_resolves_names(proxy or curl_env_proxy(url))
+
+
+#: SOCKS schemes where curl resolves the name itself and sends the proxy an
+#: address, mapped to the variant where the proxy resolves it, so a proxied hop
+#: is judged by its URL like any other proxied hop and no local lookup is used.
+_REMOTE_RESOLVING = {"socks5": "socks5h", "socks4": "socks4a", "socks": "socks5h"}
+
+
+def _proxy_resolves_names(proxy: str | None) -> str | None:
+    if not proxy or "://" not in proxy:
+        return proxy
+    scheme, rest = proxy.split("://", 1)
+    remote = _REMOTE_RESOLVING.get(scheme.lower())
+    return f"{remote}://{rest}" if remote else proxy
 
 
 def connect_to_entry(address: str) -> str:
     """A CONNECT_TO entry sending any host and port to ``address``, same port."""
     return f"::[{address}]:" if ":" in address else f"::{address}:"
+
+
+def _slist_append(entry: bytes) -> Any:
+    """A new one-entry curl string list; NULL when libcurl could not allocate it."""
+    from curl_cffi._wrapper import ffi, lib
+
+    return lib.curl_slist_append(ffi.NULL, entry)
 
 
 def _set_connect_to(curl: Any, entry: str | None) -> int:
@@ -136,7 +202,8 @@ def _set_connect_to(curl: Any, entry: str | None) -> int:
     curl_cffi's ``setopt`` builds string lists only for headers and RESOLVE, so
     the list is built here with curl_cffi's own libcurl bindings. The list stays
     referenced from the handle until the next call replaces it; curl_cffi resets
-    the handle (dropping curl's pointer to it) when the request ends.
+    the handle (dropping curl's pointer to it) when the request ends. A list
+    libcurl could not allocate raises: a NULL list would install no pin.
     """
     from curl_cffi import CurlOpt
     from curl_cffi._wrapper import ffi, lib
@@ -144,10 +211,29 @@ def _set_connect_to(curl: Any, entry: str | None) -> int:
     if entry is None:
         slist = ffi.NULL
     else:
-        slist = ffi.gc(lib.curl_slist_append(ffi.NULL, entry.encode()), lib.curl_slist_free_all)
+        raw = _slist_append(entry.encode())
+        if raw == ffi.NULL:
+            raise RuntimeError("curl could not allocate the connect pin")
+        slist = ffi.gc(raw, lib.curl_slist_free_all)
     ret = lib._curl_easy_setopt(curl._curl, CurlOpt.CONNECT_TO, slist)
     curl._genesis_connect_to = slist  # keeps the list alive while curl may read it
     return ret
+
+
+def _pin_handle(curl: Any, entry: str | None) -> None:
+    """Pin the handle to ``entry`` and empty its no-proxy list, or raise.
+
+    The empty NOPROXY means a proxy handed to curl is used for every host: the
+    route is decided in Python (hop_proxy), never by libcurl's no_proxy reading.
+    curl_cffi also empties it for a session that does not trust the environment;
+    setting it here keeps that true whatever the session's settings.
+    """
+    from curl_cffi import CurlOpt
+
+    if _set_connect_to(curl, entry) != 0:
+        raise RuntimeError("curl refused the connect pin")
+    if curl.setopt(CurlOpt.NOPROXY, "") != 0:
+        raise RuntimeError("curl refused the empty no-proxy list")
 
 
 _curl_session_class: type | None = None
@@ -164,9 +250,11 @@ def _new_curl_session(**kwargs: Any) -> Any:
 
             async def pop_curl(self):
                 curl = await super().pop_curl()
-                if _set_connect_to(curl, self.pin) != 0:
-                    self.release_curl(curl)
-                    raise RuntimeError("curl refused the connect pin")
+                try:
+                    _pin_handle(curl, self.pin)
+                except BaseException:
+                    self.release_curl(curl)  # the request is not sent
+                    raise
                 return curl
 
         _curl_session_class = PinnedCurlSession
@@ -220,16 +308,20 @@ async def _send_pinned(
     session: Any,
     method: str,
     hop: CheckedURL,
-    proxied: bool,
+    proxy: str | None,
     args: dict,
     deadline: float | None = None,
 ) -> Any:
-    """One hop: each checked address in turn, Scrapling's retry count at least,
-    every attempt within the fetch's ``deadline`` (a ``_clock`` time)."""
+    """One hop: through ``proxy`` when Python chose one, otherwise to each checked
+    address in turn; Scrapling's retry count at least, every attempt within the
+    fetch's ``deadline`` (a ``_clock`` time)."""
     from curl_cffi.curl import CurlError
 
-    entries = [None] if proxied else [connect_to_entry(a) for a in hop.addresses]
-    session.trust_env = proxied  # when pinned, an env proxy must not take over
+    entries = [None] if proxy else [connect_to_entry(a) for a in hop.addresses]
+    # libcurl never reads the proxy environment: the route is the one chosen here.
+    session.trust_env = False
+    if proxy:
+        args = {**args, "proxy": proxy}
     attempts = max(_RETRIES, len(entries))
     timeout = args.get("timeout")
     total = _total_timeout(timeout)
@@ -246,6 +338,70 @@ async def _send_pinned(
                 raise
             logger.debug("curl attempt %d for %s failed: %s", attempt + 1, hop.url, exc)
     raise RuntimeError("unreachable: the last attempt returns or raises")
+
+
+# RFC 3986 Appendix B: splits any string into its five components; a group that
+# did not take part (None) is an absent component, "" an empty one.
+_URI_REFERENCE = re.compile(
+    r"(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?", re.S
+)
+
+
+def _components(reference: str) -> tuple[str | None, str | None, str, str | None, str | None]:
+    match = _URI_REFERENCE.fullmatch(reference)
+    if match is None:  # every string matches; kept as a guard against an edit
+        raise ValueError("unreadable URI reference")
+    scheme, authority, path, query, fragment = match.groups()
+    return scheme, authority, path, query, fragment
+
+
+def resolve_reference(base: str, reference: str) -> str:
+    """``reference`` resolved against ``base`` (RFC 3986 section 5.2, strict).
+
+    Unlike ``urllib.parse.urljoin``, empty path segments are kept and an empty
+    query (``?``) replaces the base's query, as curl resolves a redirect.
+    """
+    b_scheme, b_authority, b_path, b_query, _ = _components(base)
+    if b_scheme is None:
+        raise ValueError("the base URL has no scheme")
+    scheme, authority, path, query, fragment = _components(reference)
+    if scheme is None:
+        scheme = b_scheme
+        if authority is None:
+            authority = b_authority
+            if path == "":
+                path = b_path
+                query = b_query if query is None else query
+            elif not path.startswith("/"):
+                # Section 5.2.3, merge: the reference replaces the base's last segment.
+                if b_authority is not None and b_path == "":
+                    path = "/" + path
+                else:
+                    path = b_path[: b_path.rfind("/") + 1] + path
+    path = remove_dot_segments(path)
+    # Section 5.3, recomposition.
+    target = f"{scheme}:"
+    if authority is not None:
+        target += f"//{authority}"
+    target += path
+    if query is not None:
+        target += f"?{query}"
+    if fragment is not None:
+        target += f"#{fragment}"
+    return target
+
+
+async def _check_hop(target: str, deadline: float | None, total: float | None) -> CheckedURL:
+    """``check_url`` for a redirect hop, its lookup bounded by the time left."""
+    if deadline is None or total is None:
+        return await check_url(target)
+    remaining = deadline - _clock()
+    if remaining < _MIN_TIMEOUT_S:
+        raise _timed_out(total)
+    try:
+        return await check_url(target, timeout=remaining)
+    except GuardTimeout:
+        raise _timed_out(total) from None
 
 
 def _origin(hop: CheckedURL) -> tuple[str, str, int]:
@@ -287,7 +443,8 @@ async def curl_request(
     max_redirects = args.pop("max_redirects", DEFAULT_MAX_REDIRECTS)
     if max_redirects is None or max_redirects < 0:
         max_redirects = DEFAULT_MAX_REDIRECTS
-    explicit_proxy = bool(args.get("proxy") or args.get("proxies"))
+    # Each hop's route is decided in Python (hop_proxy) and handed to curl as one proxy.
+    explicit = {name: args.pop(name) for name in ("proxy", "proxies") if name in args}
     # One deadline for the whole fetch: every hop and retry gets only what is left.
     total = _total_timeout(args.get("timeout"))
     deadline = None if total is None else _clock() + total
@@ -299,8 +456,8 @@ async def curl_request(
     session = None
     try:
         for redirects in range(max_redirects + 1):
-            proxied = explicit_proxy or curl_env_proxied(hop.url)
-            if proxied:
+            proxy = hop_proxy(hop.url, explicit)
+            if proxy:
                 log_proxy_once()
             elif not hop.addresses:
                 raise NameNotResolved(hop.host)
@@ -312,11 +469,11 @@ async def curl_request(
                 session,
                 method,
                 hop,
-                proxied,
+                proxy,
                 {**hop_args, "data": data, "allow_redirects": False},
                 deadline,
             )
-            if not proxied and not _connected_to_judged(response.primary_ip, judged):
+            if not proxy and not _connected_to_judged(response.primary_ip, judged):
                 raise BlockedDestination("connected to an address the guard did not check")
             location = response.headers.get("location")
             if response.status_code not in REDIRECT_STATUSES or not location:
@@ -328,10 +485,10 @@ async def curl_request(
                 data = None
             method = next_method
             try:
-                target = urljoin(hop.url, location)
+                target = resolve_reference(hop.url, location)
             except ValueError:
                 raise BlockedDestination("the redirect location cannot be read") from None
-            hop = await check_url(target)
+            hop = await _check_hop(target, deadline, total)
         raise TooManyRedirects(f"Maximum ({max_redirects}) redirects followed")
     finally:
         if session is not None:
@@ -366,7 +523,11 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        addresses = await public_addresses(host, port)
+        try:
+            # The connect timeout bounds the guard's lookup too, as it bounds httpx's own.
+            addresses = await public_addresses(host, port, timeout=timeout)
+        except GuardTimeout as exc:
+            raise httpcore.ConnectTimeout(str(exc)) from exc
         if not addresses:
             raise httpcore.ConnectError(f"Could not resolve host: {host}")
         if len(addresses) > 1:  # tried in turn: a dead one costs a short bound
@@ -420,8 +581,10 @@ def pinned_httpx_transport(
 
 
 async def _check_request(request: httpx.Request) -> None:
-    """Judge each request's URL, the first and every redirect hop."""
-    await check_url(str(request.url))
+    """Judge each request's URL, the first and every redirect hop, within the
+    request's own connect timeout."""
+    timeout = (request.extensions.get("timeout") or {}).get("connect")
+    await check_url(str(request.url), timeout=timeout)
 
 
 def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:

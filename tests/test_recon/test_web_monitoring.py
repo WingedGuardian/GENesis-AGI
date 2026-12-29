@@ -132,3 +132,25 @@ async def test_a_public_page_is_fetched_through_the_pin_and_hashed(network, db):
     assert changed is False  # first sight is the baseline
     assert backend.connects == [(PUBLIC, 80), (PUBLIC, 80)]
     assert await _stored(db, "http://watched.example/") is not None
+
+
+async def test_a_stalled_guard_lookup_ends_within_the_fetch_timeout(network, db, monkeypatch):
+    import asyncio
+    import time
+
+    from genesis.recon import web_monitoring
+
+    _, backend = network
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stall)
+    monkeypatch.setattr(web_monitoring, "_FETCH_TIMEOUT_S", 0.05)
+    start = time.monotonic()
+    changed = await WebMonitoringJob(db=db)._check_source({"url": "http://stall.example/"})
+    assert time.monotonic() - start < 1
+    assert changed is False
+    assert backend.connects == []

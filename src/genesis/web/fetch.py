@@ -8,7 +8,7 @@ import httpx
 
 from genesis.security import ContentSanitizer, ContentSource
 from genesis.web import connect_pins
-from genesis.web.egress import BlockedDestination, CheckedURL, check_url
+from genesis.web.egress import BlockedDestination, CheckedURL, GuardTimeout, check_url
 from genesis.web.types import FetchResult
 
 logger = logging.getLogger(__name__)
@@ -117,19 +117,23 @@ class WebFetcher:
 
         ``checked`` is the guard's verdict on ``url`` when the caller already has
         it; the fetch then connects to the addresses it judged without resolving
-        the name again.
+        the name again. Otherwise the guard's lookup gets the fetch's timeout, and
+        running out of it fails the fetch as a timeout.
         """
         limit = max_chars or self._max_chars
         actual_client = "scrapling" if _HAS_SCRAPLING and client != "httpx" else "httpx"
 
         try:
             if checked is None or checked.url != url:
-                checked = await check_url(url)
+                checked = await check_url(url, timeout=self._timeout_s)
         except BlockedDestination as exc:
             return FetchResult(
                 url=url, text="", error=f"destination not allowed: {exc.reason}",
                 client=actual_client,
             )
+        except GuardTimeout as exc:
+            logger.warning("Fetch failed for %s: %s", url, exc)
+            return FetchResult(url=url, text="", error=str(exc), client=actual_client)
         url = checked.url
 
         if actual_client == "scrapling":

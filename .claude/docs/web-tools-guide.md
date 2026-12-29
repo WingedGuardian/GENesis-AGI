@@ -156,10 +156,14 @@ URL Genesis is asked to read goes through it, `web_fetch` included.
   the first request and on every redirect hop.
 - A name the guard cannot resolve is not connected to; the fetch fails as an
   ordinary DNS failure.
+- For a fetch made from this machine (Scrapling, httpx), the guard's lookups
+  count against the fetch's timeout; a lookup that does not answer in time
+  fails the fetch as a timeout, and nothing is connected to.
 - With a proxy configured (proxy environment variables), a request the proxy
   settings send to the proxy is judged by its URL, every redirect hop included,
   and the proxy makes the connection; every other request, a host the settings
-  exempt included, is pinned.
+  exempt included, is pinned. Genesis reads the proxy settings and decides each
+  request's route; curl follows that decision rather than its own reading.
 - TinyFish and Firecrawl fetch from their own cloud networks, not this
   machine; the URL asked for is checked first. The YouTube and LinkedIn caption
   routes are limited to their own hosts by name.

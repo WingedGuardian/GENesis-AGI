@@ -37,6 +37,10 @@ REFUSED_OUTRIGHT = {
     # IPv4-translated (::ffff:0:0:0/96), refused even when the v4 is public.
     "::ffff:0:0:0/96": ["::ffff:0:808:808", "::ffff:0:127.0.0.1"],
     "64:ff9b:1::/48": ["64:ff9b:1::1", "64:ff9b:1:ffff::1"],
+    # IANA marks these not globally reachable; CPython 3.12's is_global misses them.
+    "100:0:0:1::/64": ["100:0:0:1::1", "100::1:ffff:ffff:ffff:ffff"],  # RFC 9780 dummy prefix
+    "3fff::/20": ["3fff::1", "3fff:fff:ffff:ffff::1"],  # RFC 9637 documentation
+    "5f00::/16": ["5f00::1", "5f00:ffff:ffff::1"],  # RFC 9602 SRv6 SIDs
 }
 # IPv6 forms that carry a v4 address: the v4 decides.
 REFUSED_EMBEDDED = {
@@ -52,7 +56,9 @@ REFUSED_EMBEDDED = {
 }
 # Not in the fixed list, but not globally routable either.
 REFUSED_NOT_GLOBAL = {
-    "not-global": ["192.0.2.1", "198.51.100.7", "203.0.113.5", "2001:db8::1", "100::1"]
+    "not-global": ["192.0.2.1", "198.51.100.7", "203.0.113.5", "2001:db8::1", "100::1"],
+    # IETF-reserved IPv6 outside global unicast (2000::/3): never on the internet.
+    "outside-2000::/3": ["100:0:0:2::1", "4000::1", "e000::1", "1000::1"],
 }
 PUBLIC = [
     "8.8.8.8",
@@ -63,7 +69,37 @@ PUBLIC = [
     "::ffff:8.8.8.8",
     "64:ff9b::808:808",
     "2002:808:808::1",
+    "3fff:1000::1",  # just past the 3fff::/20 documentation range
 ]
+
+# The IANA IPv6 Special-Purpose Address Registry (last updated 2025-10-09): one
+# address from every block marked not globally reachable, each refused whatever
+# the running CPython's is_global says. (2001::/23 lists globally reachable
+# exceptions; those are not refusals of this table.)
+IANA_V6_NOT_GLOBALLY_REACHABLE = {
+    "::1/128": "::1",
+    "::/128": "::",
+    "::ffff:0:0/96": "::ffff:10.0.0.1",
+    "64:ff9b:1::/48": "64:ff9b:1::1",
+    "100::/64": "100::1",
+    "100:0:0:1::/64": "100:0:0:1::1",
+    "2001::/23": "2001:100::1",
+    "2001:2::/48": "2001:2::1",
+    "2001:10::/28": "2001:10::1",  # deprecated ORCHID, no value listed
+    "2001:db8::/32": "2001:db8::1",
+    "3fff::/20": "3fff::1",
+    "5f00::/16": "5f00::1",
+    "fc00::/7": "fd00::1",
+    "fe80::/10": "fe80::1",
+}
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [pytest.param(ip, id=block) for block, ip in IANA_V6_NOT_GLOBALLY_REACHABLE.items()],
+)
+def test_every_iana_v6_block_not_globally_reachable_is_refused(ip):
+    assert is_public(ip) is False
 
 
 def _cases(*tables):
@@ -565,3 +601,67 @@ async def test_a_5000_digit_host_is_refused_not_raised(resolver):
 async def test_dot_segments_are_removed_from_the_checked_path(resolver, path, expected):
     checked = await check_url(f"https://public.example{path}?q=../x#..")
     assert checked.url == f"https://public.example{expected}?q=../x#.."
+
+
+# ── The guard's lookup is bounded by the caller's timeout ──────────────
+
+
+@pytest.fixture
+def stalled_resolver(monkeypatch):
+    """A resolver that never answers: it waits on an event nothing sets."""
+    import asyncio
+
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stall)
+
+
+async def test_a_stalled_lookup_times_out_within_the_timeout(stalled_resolver):
+    import time
+
+    start = time.monotonic()
+    with pytest.raises(egress.GuardTimeout) as info:
+        await check_url("https://stall.example/", timeout=0.05)
+    assert time.monotonic() - start < 1
+    assert isinstance(info.value, TimeoutError)
+    assert not isinstance(info.value, BlockedDestination)
+    assert "timed out" in str(info.value)
+
+
+async def test_public_addresses_takes_the_timeout_too(stalled_resolver):
+    with pytest.raises(egress.GuardTimeout):
+        await public_addresses("stall.example", 443, timeout=0.05)
+
+
+async def test_a_lookup_within_its_timeout_is_unchanged(resolver):
+    resolver.table["example.com"] = ["93.184.216.34"]
+    checked = await check_url("https://example.com/", timeout=5)
+    assert checked.addresses == ("93.184.216.34",)
+
+
+async def test_a_literal_needs_no_lookup_so_no_timeout(stalled_resolver):
+    checked = await check_url("https://93.184.216.34/", timeout=0.05)
+    assert checked.addresses == ("93.184.216.34",)
+
+
+# ── An empty query or fragment is kept, as curl keeps it ───────────────
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://public.example/a?", "https://public.example/a?"),
+        ("https://public.example/a?#", "https://public.example/a?#"),
+        ("https://public.example/a#", "https://public.example/a#"),
+        ("https://public.example?", "https://public.example?"),
+        ("https://public.example/a//b?q", "https://public.example/a//b?q"),
+    ],
+)
+async def test_an_empty_query_or_fragment_is_kept(resolver, url, expected):
+    checked = await check_url(url)
+    assert checked.url == expected
+    assert (await check_url(checked.url)) == checked

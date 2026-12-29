@@ -294,6 +294,17 @@ def _fetch_module():
     return importlib.import_module("genesis.web.fetch")
 
 
+def _stub_scrapling_args(monkeypatch):
+    """Scrapling's request arguments without its fetcher extra (CI shards do not
+    install it): the guard, the redirect loop and the pins under test are this
+    repo's code, so they run unchanged."""
+    monkeypatch.setattr(
+        _fetch_module(),
+        "_scrapling_request_args",
+        lambda url, timeout: {"impersonate": "chrome", "timeout": timeout, "max_redirects": 30},
+    )
+
+
 @pytest.fixture
 def public_resolver(monkeypatch):
     """Names resolve to a scripted list of answers (the last one repeats)."""
@@ -348,6 +359,7 @@ async def test_scrapling_unresolved_name_is_a_dns_failure_not_a_refusal(fetcher:
         raise AssertionError("no connect may be attempted")
 
     monkeypatch.setattr(connect_pins, "_new_curl_session", no_session)
+    _stub_scrapling_args(monkeypatch)
     result = await fetcher.fetch("https://nowhere.example/")
     assert result.error == "Could not resolve host: nowhere.example"
     assert result.status_code == 0
@@ -387,6 +399,7 @@ async def test_scrapling_rebinding_answer_never_reaches_loopback(fetcher: WebFet
             pass
 
     monkeypatch.setattr(connect_pins, "_new_curl_session", lambda **_kw: Session())
+    _stub_scrapling_args(monkeypatch)
     monkeypatch.setattr(
         _fetch_module(), "_scrapling_response",
         lambda raw: _make_scrapling_response(b"ok", content_type="text/plain"),
@@ -470,3 +483,33 @@ async def test_fetch_a_proxy_httpx_cannot_use_is_an_ordinary_failure(fetcher: We
     result = await fetcher.fetch("https://example.com")
     assert result.text == ""
     assert result.error is not None and "fetch unavailable" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [None, "httpx"])
+async def test_a_stalled_guard_lookup_is_a_timeout_within_the_fetch_timeout(monkeypatch, client):
+    import asyncio
+    import time
+
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stall)
+    fetcher = WebFetcher(timeout_s=0.05)
+    with (
+        patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling,
+        patch.object(fetcher, "_fetch_httpx", new_callable=AsyncMock) as plain,
+    ):
+        start = time.monotonic()
+        result = await fetcher.fetch("https://stall.example/", client=client)
+    assert time.monotonic() - start < 1
+    assert "timed out" in result.error
+    assert not result.error.startswith("destination not allowed")
+    assert result.status_code == 0 and result.text == ""
+    scrapling.assert_not_called()
+    plain.assert_not_called()

@@ -2389,10 +2389,12 @@ read against the code; other intake evidence keeps its dated basis.
   tailnet and similar ranges however spelled, before any backend);
   `connect_pins.py` makes curl and httpx connect only to checked addresses on
   the first request and every redirect hop (one timeout for the whole redirect
-  loop; credential headers stay with the first origin). A name the guard cannot
+  loop, the guard's lookups included; credential headers stay with the first
+  origin). A name the guard cannot
   resolve is not connected to and fails as a DNS failure; behind a configured
   proxy a request sent to the proxy is judged by its URL (every hop) and every
-  other request is pinned. TinyFish and Firecrawl fetch from their own
+  other request is pinned; each hop's route is decided in Python and curl is
+  handed that proxy alone. TinyFish and Firecrawl fetch from their own
   clouds after the up-front check. The Ladder backend is removed; the browser
   backend (Crawl4AI) is not available in this version (`backend="crawl4ai"`
   errors, the provider reports unavailable). Callers: `mcp/health/web_tools.py`,
