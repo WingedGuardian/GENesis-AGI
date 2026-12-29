@@ -413,9 +413,11 @@ def _read_strategy_doc(path: str) -> str:
         return ""
 
 
-# Sentinel: _follow_park could not produce a verdict (no park row / lookup
-# error) — the caller falls through to the session's own failed result.
+# Sentinels: _follow_park could not produce a verdict (no park row / lookup
+# error) — the caller falls through to the session's own failed result. An
+# expired session keeps waiting after a lookup error.
 _NO_PARK_VERDICT = object()
+_PARK_UNREADABLE = object()
 
 # How long a campaign will wait on an open (parked/resuming) rate-limit park
 # before treating the work as failed. Generous — real capacity droughts span
@@ -496,7 +498,8 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
             (park resumed + a finished re-dispatched session found), or a
             failure when the park itself went terminal (needs_user /
             cancelled / expired).
-        _NO_PARK_VERDICT — park row missing/unreadable: no opinion.
+        _NO_PARK_VERDICT — park row missing: no opinion.
+        _PARK_UNREADABLE — the lookup failed: no opinion either.
     """
     try:
         from genesis.db.crud import cc_sessions
@@ -640,7 +643,7 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
         }
     except Exception:
         logger.warning("Failed to follow park %s", park_id, exc_info=True)
-        return _NO_PARK_VERDICT
+        return _PARK_UNREADABLE
 
 
 async def _check_session_status(
@@ -697,7 +700,9 @@ async def _check_session_status(
             park_id = metadata.get("park_id")
             if status != "completed" and park_id:
                 park_result = await _follow_park(db, str(park_id), live_session_ids)
-                if park_result is not _NO_PARK_VERDICT:
+                if unfinished and park_result is _PARK_UNREADABLE:
+                    return None  # the park may still be open; ask again later
+                if park_result is not _NO_PARK_VERDICT and park_result is not _PARK_UNREADABLE:
                     return park_result
 
             if unfinished:

@@ -192,3 +192,18 @@ async def test_expired_session_with_open_park_is_waited_on(db):
     await db.commit()
     result = await _check_session_status(db, "sess-old")
     assert result["success"] is False and "cancelled" in result["output_text"]
+
+
+async def test_expired_session_waits_when_its_park_cannot_be_read(db):
+    await _session(db, "sess-old", "expired", reason="expired_idle", metadata={"park_id": "rlp-1"})
+
+    result = await _check_session_status(db, "sess-old")
+    assert result["success"] is False and "expired_idle" in result["output_text"]
+
+    class FlakyDb:
+        async def execute(self, sql, *args):
+            if "FROM cc_rate_limit_parks" in sql:
+                raise RuntimeError("database is locked")
+            return await db.execute(sql, *args)
+
+    assert await _check_session_status(FlakyDb(), "sess-old") is None
