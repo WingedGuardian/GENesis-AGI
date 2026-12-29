@@ -2138,7 +2138,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: d141c68133cb 2026-12-22
+verified: 6898fb0b40f9 2026-12-26
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2212,7 +2212,11 @@ read against the code; other intake evidence keeps its dated basis.
   scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
   its prose rules are in `security/prose_scrub.py`).
   Every failure is a labelled absence and
-  the item completes. Lever: `second_opinion_enabled`. See
+  the item completes. Where the two recommendations differ the file starts
+  with a "Split verdict" line, the evaluation's own follow-up says so, and an
+  item it leaves without a visible row while the second model recommends
+  acting gets one `[SPLIT]` follow-up (only the recommendation word crosses).
+  Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;
