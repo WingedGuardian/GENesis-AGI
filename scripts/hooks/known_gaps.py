@@ -74,9 +74,12 @@ LABEL = re.compile(
     r"(?:Opened-by-session(?:-correction)?|(?i:ledger|follow-?up)|E2E|Spec|Spec check"
     r"|Amended|Departures|Shape|PR-shape|Replaces|Supersedes|Split|Outcome|Review lane"
     r"|Skip list|Skip-added|Collected-drop|Main-fix|CC-Gate-[A-Za-z-]+)[ \t]*:"
-    r"|(?i:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|part of)[ \t]*:?[ \t]+"
-    r"(?:[\w.-]+/[\w.-]+)?#\d+(?:[ \t]*[,;]?[ \t]*(?:and[ \t]+)?(?:[\w.-]+/[\w.-]+)?#\d+)*[ \t]*\.?$"
+    r"|(?i:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|part of)(?:[ \t]*:)?[ \t]+"
+    r"(?:[\w.-]+/[\w.-]+)?#\d+(?:[ \t]*(?:[,;][ \t]*)?(?:and[ \t]+)?(?:[\w.-]+/[\w.-]+)?#\d+)*"
+    r"[ \t]*\.?$"
 )
+# A label line is short; a longer line is text and never reaches LABEL.
+_LABEL_MAX = 500
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TAG = re.compile(r"<[^>\n]*>")
 _NONE = re.compile(r"none\.?", re.IGNORECASE)
@@ -132,7 +135,7 @@ def state(body: str | None, parse: Callable[[str], list] | None) -> tuple[str, s
         if level and tok.type == "inline":
             top = i > 0 and tokens[i - 1].type == "paragraph_open" and tokens[i - 1].level == 0
             for line in _inline_text(tok).split("\n"):
-                if top and LABEL.match(line.strip()):
+                if top and len(line) <= _LABEL_MAX and LABEL.match(line.strip()):
                     level = 0
                     break
                 if text := _text(line):

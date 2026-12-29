@@ -167,6 +167,21 @@ def test_state_reads_the_body_as_it_renders(body, kind, parse):
     assert _kind(body, parse) == kind
 
 
+def test_the_label_pattern_runs_in_linear_time():
+    """A closing-keyword line with many issue numbers once backtracked
+    exponentially; run it in a child so a regression fails instead of hanging."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import known_gaps as k; "
+        "k.LABEL.match('Closes ' + '#1 ' * 2000 + 'x')"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, str(REPO_ROOT / "scripts" / "hooks")], check=True, timeout=20
+    )
+
+
 def test_the_parser_sees_at_most_githubs_body_limit(parse):
     seen = []
 
