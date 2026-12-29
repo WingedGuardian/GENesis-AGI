@@ -412,6 +412,58 @@ Easy-to-forget mechanisms:
   half of what is left of the run when that is less. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  Each note carries an `outcome:` tag (`completed`, `attempted` or `observed`;
+  missing means `observed`) under an evidence rule in the prompt. The model also
+  lists each pull request the note says was merged or closed as a claim
+  `{pr, repo or null, action: merged|closed}`. A claim holds when its repo is the
+  configured one (null means that; a claim on any other repository never holds
+  and is not asked about) and `gh pr view` shows the pull request MERGED with
+  `mergedAt` (a close: CLOSED with `closedAt` and no `mergedAt`), asked within the
+  run's time budget, at a time inside the batch's window. A time before the
+  window means the statement is true but predates this activity: the note is
+  not marked, and a `completed` one is stored as `observed`. A time after it,
+  or no such state, means the claim does not hold. The window runs from
+  720 s before the batch's first recorded observation (a Bash call runs at most
+  600 s, plus 120 s clock slack) to 120 s after its last, the last capped at now.
+  No shell text is read, so a transition someone else made inside the window is
+  credited. Every note's prose is checked against its claims, whatever its
+  outcome. Each pull request a sentence names (lists joined by commas, "and",
+  "&", "+" or "/" included, a list separated only by spaces is not read;
+  "issue #N", "fixes #N", "closes #N" and "resolves #N" are not pull requests)
+  is bound by every state word between it and its neighbouring PR numbers (a
+  list member with no word of its own, by every word before it, or by every
+  word in the sentence when none comes before it): if any is
+  "merged" ("merged", "landed", "shipped", a merge "completed" or "succeeded")
+  it needs a `merged` claim, else a `merged` or `closed` claim; a state sentence
+  naming no number needs a claim of its kind. Each pull request also has a
+  repository: the one its own form carries (`owner/name#N`, a
+  `github.com/owner/name/pull/N` URL), else one the words around it name ("PR #N
+  in owner/name", "owner/name PR #N"; a longer file path is not a repository),
+  else the configured one; the covering claim must be on that repository (a null
+  claim means the configured one). So a note whose claim or readable wording
+  places a pull request in another repository is marked `[unconfirmed]`. Negated
+  or future wording ("not merged", "never merged", "to be merged", "will be
+  merged", "once merged", "until merged", for example) and a base branch merged
+  into a PR branch ("merged main into", "merged upstream into") are not claims.
+  A note whose statements do not hold (an uncovered sentence, a claim on another
+  repository, a claim GitHub shows reached after the window or not at all, a
+  malformed claim list on a `completed` note, a batch with no usable timestamp,
+  an unreachable forge, no budget left) has its text marked `[unconfirmed]`
+  after its type (in place of `[attempted]`), and a `completed` one is stored as
+  `observed`. Known limits: attribution is not checked. The hook records no
+  checkout, so a session working in another repository whose note gives no
+  repository ("Merged PR #45", claim repo null), or names it in wording these
+  patterns do not read ("In owner/name, merged PR #45"), is checked against the
+  configured repo's #45: confirmed if that pull request happened to merge or
+  close inside the batch's window, and left unmarked if it did so earlier,
+  which for a low number is the usual case; this is the one known way a false
+  statement ends unmarked (tracked with the hook-side fix). A branch name after
+  a pull request ("merged PR #N to origin/main") is read as its repository, so
+  that true note is marked. Wording outside these patterns ("went through", "is
+  in main") is not read as a claim.
+  Server-path recall labels these notes `Memory·observed` (from the
+  `session_note` tag, which `RetrievalResult.tags` now carries for keyword-only
+  hits too).
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)

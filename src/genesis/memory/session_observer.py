@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -109,9 +110,23 @@ For each batch of tool uses below, produce a JSON object with:
 - "notes": array of structured notes, each with:
   - "title": one-line summary (under 80 chars)
   - "type": one of: decision, bugfix, feature, refactor, discovery, investigation, configuration
+  - "outcome": one of: completed, attempted, observed
+    - completed: the activity shows the command that did it AND its success output
+    - attempted: it was tried and failed, or the result is not shown
+    - observed: it was read, reviewed, discussed or planned, not done
+  - "claims": one entry per pull request the note says was merged or closed
+    (also when worded as landed or shipped):
+    {"pr": <number>, "repo": "<owner/name>" or null, "action": "merged" or "closed"};
+    repo null means this repository; [] when it says none was. Fixing a merge
+    conflict, reviewing or opening a pull request is not such a claim.
   - "narrative": 1-3 sentence description of what happened and why
   - "files": array of file paths involved (deduplicated)
   - "concepts": array of key technical concepts/terms (max 5)
+
+Evidence rule: never write that something was merged, closed, pushed,
+deployed, fixed or passed unless the activity shows the command that did it
+and its success output. Reading a pull request, its review comments or a
+diff is "observed", not "completed"; say what was actually seen.
 
 Focus on SUBSTANCE:
 - What files were read/modified and why
@@ -128,9 +143,11 @@ Respond with JSON inside triple backticks:
 {
   "notes": [
     {
-      "title": "Fixed memory_recall compact mode filtering",
+      "title": "Over-fetch 3x when memory_recall filters are active",
       "type": "bugfix",
-      "narrative": "Wing/room post-retrieval filter was returning too few results because it filtered after limiting. Fixed by over-fetching 3x when filters are active.",
+      "outcome": "completed",
+      "claims": [],
+      "narrative": "Wing/room post-retrieval filter returned too few results because it filtered after limiting. Edited core.py to over-fetch 3x when filters are active; the test run shown passed.",
       "files": ["src/genesis/mcp/memory/core.py"],
       "concepts": ["memory_recall", "post-retrieval filtering", "wing/room taxonomy"]
     }
@@ -181,6 +198,11 @@ class SessionNote:
     narrative: str
     files: list[str] = field(default_factory=list)
     concepts: list[str] = field(default_factory=list)
+    # completed | attempted | observed; anything else is stored as observed.
+    outcome: str = "observed"
+    # (pr, repo or None, "merged" | "closed") per merge/close the note claims;
+    # None when the model's list was malformed.
+    claims: list[tuple[int, str | None, str]] | None = field(default_factory=list)
 
 
 @dataclass
@@ -294,6 +316,8 @@ def _parse_notes(response_text: str) -> list[SessionNote]:
             narrative=item.get("narrative", ""),
             files=[str(f) for f in _as_list(item.get("files")) if f],
             concepts=[str(c) for c in _as_list(item.get("concepts")) if c],
+            outcome=_outcome(item.get("outcome")),
+            claims=_claims(item.get("claims")),
         ))
     if notes_data and not notes:
         # A non-empty notes list with nothing usable in it is not "no notes":
@@ -473,6 +497,7 @@ async def process_pending_observations(
                     observations, session.session_id, store=store, router=router,
                     result=result, timeout_s=MAX_PROCESSING_TIME_S - elapsed,
                     attempt_limit_s=settings.attempt_timeout_s,
+                    deadline=start + MAX_PROCESSING_TIME_S,
                 ):
                     # Keep this session's batch for a later run and move on: one
                     # batch that keeps failing must not hold up other sessions.
@@ -668,6 +693,260 @@ def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
         backlog.unlink(missing_ok=True)
 
 
+_OUTCOMES = frozenset({"completed", "attempted", "observed"})
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# A sentence that says a pull request ("PR", "pull request", ".../pull/N", "#N"
+# but not "issue #N" or an issue link such as "fixes #N") was merged or closed
+# claims its state: the note's claims must cover every PR it names, with a
+# matching action, or the note is marked unconfirmed.
+_MERGED_RE = re.compile(
+    r"\b(?:squash-|rebase-)?merged\b|\blanded\b|\bshipped\b"
+    r"|\bmerge\s+(?:of\s+\S+(?:\s+\S+)?\s+)?(?:was\s+|is\s+|has\s+been\s+)?"
+    r"(?:completed?|succeeded|successful(?:ly)?|done|finished)\b",
+    re.IGNORECASE,
+)
+_CLOSED_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
+# Not a state claim: a negation or future ("not merged", "to be merged"), or a
+# base branch merged into a PR branch to update it ("merged main into ...").
+_NOT_A_CLAIM_RE = re.compile(
+    r"\b(?:not|never|yet to be|to be|will be|ready to be|once|until)\s+(?:been\s+)?"
+    r"(?:merged|closed|landed|shipped)\b"
+    r"|\bmerged\s+(?:main|master|origin/main|origin/master|upstream)\s+into\b",
+    re.IGNORECASE,
+)
+_HASH_REF = r"(?<!issue )(?<!fixes )(?<!closes )(?<!resolves )#"
+_PR_MENTION_RE = re.compile(
+    rf"\bPRs?\b|\bpull[ -]requests?\b|/pull/\d|{_HASH_REF}\d", re.IGNORECASE
+)
+# Every number a sentence names as a pull request, lists included
+# ("PRs 5391, 5392, and 5393", "PR #1 & #2", "#5391 and 5392", "PRs (1, 2)").
+# A bare space is not a separator, so a date after a number is not read as one.
+_LIST_SEP = r"(?:\s*,\s*(?:and\s+|&\s*)?|\s+and\s+|\s*[&/+]\s*)"
+_NUM_LIST = rf"#?\d{{1,7}}(?:{_LIST_SEP}#?\d{{1,7}})*"
+_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+# Each alternative names its pull requests and, where the form carries it, their
+# repository: "PR(s) <list>", a github.com/<repo>/pull/N URL, a bare /pull/N,
+# "<repo>#N", or "#<list>".
+_PR_LIST_RE = re.compile(
+    rf"(?:\bPRs?|\bpull[ -]requests?)\s*\(?\s*(?P<words>{_NUM_LIST})\b"
+    rf"|github\.com/(?P<urlrepo>{_REPO})/pull/(?P<url>\d{{1,7}})\b"
+    rf"|/pull/(?P<pull>\d{{1,7}})\b"
+    rf"|(?<![\w./-])(?P<hashrepo>{_REPO})#(?P<repohash>{_NUM_LIST})\b"
+    rf"|{_HASH_REF}(?P<hash>{_NUM_LIST})\b",
+    re.IGNORECASE,
+)
+# A list's repository from the words around it: "PR #5 in owner/name" after it,
+# or "owner/name PR #5" right before it.
+_REPO_AFTER_RE = re.compile(rf"\s+(?:in|on|of|from|to|at)\s+({_REPO})(?![\w/-])", re.IGNORECASE)
+_REPO_BEFORE_RE = re.compile(rf"(?<![\w./-])({_REPO})\s+$")
+# A merge the forge records a little after the last recorded activity is still it.
+_CLOCK_SLACK_S = 120.0
+# The hook stamps a tool call when it ends and a Bash call runs at most this long,
+# so the batch's activity began at most this long before its first stamp.
+_MAX_COMMAND_S = 600.0
+
+
+def _outcome(value: object) -> str:
+    """The model's outcome, or ``observed`` (the weaker claim) when missing or unknown."""
+    text = str(value or "").strip().lower()
+    return text if text in _OUTCOMES else "observed"
+
+
+def _claims(value: object) -> list[tuple[int, str | None, str]] | None:
+    """The note's ``claims`` as (pr, repo or None, action); [] when it has none,
+    None when any entry is malformed (the note then cannot keep ``completed``)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return None
+    claims = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        pr, repo, action = item.get("pr"), item.get("repo"), item.get("action")
+        if (
+            type(pr) is not int
+            or pr <= 0
+            or action not in ("merged", "closed")
+            or not (repo is None or (isinstance(repo, str) and _REPO_RE.fullmatch(repo)))
+        ):
+            return None
+        claims.append((pr, repo, action))
+    return claims
+
+
+def _pr_numbers(sentence: str) -> list[tuple[int, int, str | None]]:
+    """(number, position, repository or None) for every pull request the sentence
+    names. The repository is the one its own form carries ("owner/name#N", a pull
+    URL), else one the words around a list name ("in owner/name", "owner/name PR"),
+    else None: the configured repository."""
+    found: list[tuple[int, int, str | None]] = []
+    for m in _PR_LIST_RE.finditer(sentence):
+        group = next(g for g in ("words", "url", "pull", "repohash", "hash") if m.group(g))
+        repo = m.group("urlrepo") or m.group("hashrepo")
+        if group in ("words", "hash"):
+            after = _REPO_AFTER_RE.match(sentence, m.end())
+            before = _REPO_BEFORE_RE.search(sentence[: m.start()])
+            repo = (after or before).group(1).rstrip(".") if (after or before) else None
+        for d in re.finditer(r"\d{1,7}", m.group(group)):
+            found.append((int(d.group()), m.start(group) + d.start(), repo))
+    return found
+
+
+def _unclaimed_in_prose(note: SessionNote, default_repo: str | None = None) -> bool:
+    """A sentence of the note says a pull request was merged or closed and the
+    claims do not cover it. Each PR number is bound by every state word between
+    it and its neighbouring PR numbers (a list member with no word of its own by
+    every word before it, else by every word in the sentence): if any is "merged"
+    it needs a ``merged`` claim, else a ``merged`` or ``closed`` claim (a merged
+    PR is closed). The claim must also be on the PR's own repository
+    (``_pr_numbers``; a null claim and an unnamed repository both mean
+    ``default_repo``), so a claim cannot be pointed at another repository's
+    same-numbered pull request. A state sentence naming no number needs a claim
+    of its strictest kind."""
+
+    def key(repo: str | None) -> str:
+        return (repo or default_repo or "").lower()
+
+    claims = note.claims or []
+    for s in re.split(r"[.!?;]\s|\n", f"{note.title}\n{note.narrative}"):
+        text = _NOT_A_CLAIM_RE.sub(" ", s)
+        states = [(m.start(), "merged") for m in _MERGED_RE.finditer(text)]
+        states += [(m.start(), "closed") for m in _CLOSED_RE.finditer(text)]
+        if not states or not _PR_MENTION_RE.search(text):
+            continue
+        numbers = _pr_numbers(text)
+        if not numbers:
+            strict = any(kind == "merged" for _at, kind in states)
+            allowed = {"merged"} if strict else {"merged", "closed"}
+            if not any(action in allowed for _pr, _repo, action in claims):
+                return True
+            continue
+        numbers.sort(key=lambda nar: nar[1])
+        for i, (n, at, repo) in enumerate(numbers):
+            prev = numbers[i - 1][1] if i else -1
+            upto = numbers[i + 1][1] if i + 1 < len(numbers) else len(text)
+            # Every state word between this PR and its neighbours binds it; a
+            # list member with no word of its own takes every word before it.
+            kinds = {kind for pos, kind in states if prev < pos < upto}
+            if not kinds:
+                kinds = {kind for pos, kind in states if pos < at} or {kind for _p, kind in states}
+            allowed = {"merged"} if "merged" in kinds else {"merged", "closed"}
+            if not any(
+                pr == n and action in allowed and key(crepo) == key(repo)
+                for pr, crepo, action in claims
+            ):
+                return True
+    return False
+
+
+def _batch_window(observations: list[dict]) -> tuple[float, float] | None:
+    """The time the batch's recorded activity spans, widened for a command's run
+    time before the first stamp and the forge's clock after the last (capped at
+    now): (start, end), or None when no observation carries a usable stamp."""
+    stamps = [
+        ts
+        for obs in observations
+        if isinstance(ts := obs.get("ts"), (int, float))
+        and not isinstance(ts, bool)
+        and math.isfinite(ts)
+    ]
+    if not stamps:
+        return None
+    start = min(stamps) - _MAX_COMMAND_S - _CLOCK_SLACK_S
+    end = min(max(stamps), time.time()) + _CLOCK_SLACK_S
+    return start, end
+
+
+async def _claims_verdict(
+    note: SessionNote,
+    window: tuple[float, float] | None,
+    deadline: float | None = None,
+) -> str | None:
+    """What the note's merge/close statements amount to: ``confirmed``,
+    ``earlier``, ``unconfirmed``, or None when the note makes none.
+
+    A claim (pr, repo, action) is on the configured repository (null means that)
+    and GitHub (``gh pr view``) shows the pull request MERGED with ``mergedAt``
+    (for ``merged``) or CLOSED with ``closedAt`` and no ``mergedAt`` (for
+    ``closed``). Where that time falls against the batch's window
+    (``_batch_window``) decides it: inside, the transition happened while the
+    session's recorded activity ran (``confirmed``); before it, the statement is
+    true but the transition predates this activity (``earlier``: the note is not
+    kept ``completed``, and is not marked either); after it, the note said so
+    before it was so (``unconfirmed``). No shell text is read: whoever made the
+    transition, the statement about the pull request is then true.
+
+    ``unconfirmed`` also for: a claim on another repository; a malformed claim
+    list on a ``completed`` note; a sentence saying a pull request was merged or
+    closed that the claims do not cover; a batch with no usable timestamp; a
+    pull request GitHub does not show in the claimed state; the forge
+    unreachable or its answer unreadable; no run budget left to ask
+    (``deadline``, a ``time.monotonic()`` value).
+    """
+    from genesis.env import github_public_repo, github_user
+
+    default_repo = f"{github_user()}/{github_public_repo()}"
+    if note.claims is None:
+        if note.outcome == "completed" or _unclaimed_in_prose(note, default_repo):
+            return "unconfirmed"
+        return None
+    if _unclaimed_in_prose(note, default_repo):
+        return "unconfirmed"
+    if not note.claims:
+        return None
+    # Only the configured repository is confirmed. Which repository a note means
+    # is read from its prose, and prose has no end of phrasings, so a claim on
+    # any other repository fails closed rather than being asked about.
+    if any(repo and repo.lower() != default_repo.lower() for _pr, repo, _a in note.claims):
+        return "unconfirmed"
+    if window is None:
+        return "unconfirmed"
+    from genesis.recon.gh_cli import run_gh_checked
+
+    start, end = window
+    earlier = False
+    for number, _claim_repo, action in note.claims:
+        timeout = 15.0
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                return "unconfirmed"
+        ok, out = await run_gh_checked(
+            "gh",
+            "pr",
+            "view",
+            str(number),
+            f"--repo={default_repo}",
+            "--json",
+            "state,mergedAt,closedAt",
+            timeout=timeout,
+        )
+        if not ok:
+            return "unconfirmed"
+        try:
+            pr = json.loads(out or "{}")
+            state = str(pr.get("state") or "").upper()
+            if action == "merged":
+                when = pr.get("mergedAt") if state == "MERGED" else None
+            else:
+                when = pr.get("closedAt") if state == "CLOSED" and not pr.get("mergedAt") else None
+            at = _epoch(when) if when else None
+        except (ValueError, TypeError, AttributeError):
+            return "unconfirmed"
+        if at is None or at > end:
+            return "unconfirmed"
+        if at < start:
+            earlier = True
+    return "earlier" if earlier else "confirmed"
+
+
+def _epoch(iso: str) -> float:
+    from datetime import datetime
+
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
 def _session_id(processing_path: Path, lines: list[str]) -> str:
     """The session a file belongs to: the hook writes one file per session,
     at ``sessions/<session_id>/tool_observations.jsonl``, and stamps each line."""
@@ -690,6 +969,7 @@ async def _send_batch(
     result: ProcessingResult,
     timeout_s: float | None = None,
     attempt_limit_s: float,
+    deadline: float | None = None,
 ) -> bool:
     """One model call over one session's observations; store its notes.
 
@@ -700,6 +980,8 @@ async def _send_batch(
     of the run is left, so the router still records that provider's breaker
     failure and advances the chain to a fallback within the run (see
     ``_attempt_timeout_seconds`` and the ``session_observer`` retry profile).
+    ``deadline`` (a ``time.monotonic()`` value) bounds the forge checks of the
+    notes' claims.
     False when the call did not succeed, ran out of time, or its reply was not
     the asked-for JSON, so the caller keeps the batch. That kept batch, in the
     session's backlog file, is the only retry path: the call asks the router
@@ -743,10 +1025,28 @@ async def _send_batch(
         result.errors += 1
         return False
     result.notes_extracted += len(notes)
+    unconfirmed: set[int] = set()
+    window = _batch_window(observations)
+    for note in notes:
+        # Every note is checked: one tagged observed or attempted whose text
+        # still says a pull request merged or closed gets the marker too. A
+        # transition that predates the batch is true, so it is not marked, but
+        # it is not this batch's doing either, so the note is not kept completed.
+        verdict = await _claims_verdict(note, window, deadline)
+        if verdict == "unconfirmed":
+            unconfirmed.add(id(note))
+        if verdict in ("unconfirmed", "earlier") and note.outcome == "completed":
+            note.outcome = "observed"
     for note in notes:
         try:
-            content = f"[{note.note_type}] {note.title}\n{note.narrative}"
-            tags = ["session_note", note.note_type]
+            if id(note) in unconfirmed:
+                marker = "[unconfirmed] "  # the text claims more than the batch shows
+            elif note.outcome == "attempted":
+                marker = "[attempted] "
+            else:
+                marker = ""
+            content = f"[{note.note_type}] {marker}{note.title}\n{note.narrative}"
+            tags = ["session_note", note.note_type, f"outcome:{note.outcome}"]
             tags.extend(note.concepts[:3])
             await store.store(
                 content=content,

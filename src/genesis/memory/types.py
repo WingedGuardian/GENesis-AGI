@@ -70,6 +70,9 @@ class RetrievalResult:
     # source_pipeline) re-derivation in security.immunity_shadow.
     origin_class: str | None = None
     relay_voice_peer: str | None = None
+    # Stored tags, from the vector payload or the FTS row (keyword-only hits
+    # carry no payload); recall reads `session_note` to label observer notes.
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
