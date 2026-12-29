@@ -45,8 +45,8 @@ from pathlib import Path
 # accepted retry warnings, traceback lines ending in "in 0.10s", and FAILED
 # report lines, so a truncated log could pass as complete (Devin/Codex/
 # CodeRabbit on #6217).  Framing must match at both ends or be absent at both.
-_RESULT_ITEM = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?)"
-_RESULT_EXTRA = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?|warnings?)"
+_RESULT_ITEM = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?|warnings?)"
+_RESULT_EXTRA = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?|warnings?|subtests?\s+(?:passed|failed|skipped))"
 _SUMMARY_RE = re.compile(
     r"(?P<open>=+\s*)?"
     r"(?:(?:" + _RESULT_ITEM + r")(?:,\s*" + _RESULT_EXTRA + r")*|no tests ran)"

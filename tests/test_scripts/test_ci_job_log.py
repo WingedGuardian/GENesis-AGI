@@ -315,6 +315,9 @@ def test_skipped_only_and_quiet_summaries_count_as_complete(tmp_path, capsys, mo
         "1 skipped in 0.01s",
         "2 passed, 1 warning in 0.42s",
         "no tests ran in 0.01s",
+        "=== 1 warning, 1 error in 0.10s ===",
+        "1 passed, 2 subtests passed in 0.29s",
+        "=== 2 failed, 1 subtest failed, 3 subtests skipped in 1.00s ===",
     ]):
         log = _ts("tests/test_x.py::test_a SKIPPED", 1) + "\n" + _ts(summary, 2) + "\n"
         before = set(tmp_path.glob("*.log"))
