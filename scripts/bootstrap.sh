@@ -17,11 +17,6 @@ set -euo pipefail
 SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GENESIS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Shared CPU probe for prebuilt binaries (#4730): check_avx2 lives in
-# lib/cpu_probe.sh so bootstrap and host-setup probe identically.
-# shellcheck source=lib/cpu_probe.sh
-. "$SCRIPT_DIR/lib/cpu_probe.sh"
-
 # HOME may be unset in some container environments; derive from passwd (uid,
 # not whoami — robust when the name lookup is missing) and fail closed rather
 # than proceed with HOME="" (which `set -u` would not catch).
@@ -1013,19 +1008,6 @@ OCLI_SHA256_x64="6a29c598a789b57c92c03e560907d3f131a4bd0a068785b1d338a86fc31a58a
 OCLI_SHA256_arm64="c50298e4698fcd1b15fe1a0f096405ad260b5c84d4440882582d0bba1e57bd49"  # pragma: allowlist secret  (public release checksum, not a secret)
 if [[ -z "$OCLI_ARCH" ]]; then
     echo "  OfficeCLI: unsupported arch $(uname -m) — skipping (deliverable-builder uses pandoc/CSV)"
-elif ! check_avx2; then
-    # Optional binary: a CPU that cannot run it skips like an unsupported
-    # arch (above), never aborts the whole bootstrap for it. SIGILL is
-    # never the error message — the requirement is named here (#4730).
-    # Quarantine an already-installed copy: the runtime selects the pinned
-    # path by existence + exec-bit + checksum alone, so leaving a verified
-    # binary in place would still report OfficeCLI ok on a CPU that
-    # SIGILLs on it. Remove it, as the checksum/smoke refusals below do.
-    rm -f "$OCLI_DIR/officecli-linux-$OCLI_ARCH"
-    echo "  OfficeCLI: skipping — needs AVX2 (x86-64-v3); this CPU lacks it (deliverable-builder uses pandoc/CSV)"
-    # Survives update.sh's tail of this output (see the Python path below),
-    # so an update run still names the refusal.
-    echo "OfficeCLI unavailable: needs AVX2 (x86-64-v3); this CPU lacks it, so no OfficeCLI binary was kept or installed (deliverable-builder uses pandoc/CSV)." >> "$GENESIS_DEPLOY_SUMMARY" || true
 else
     OCLI_BIN="$OCLI_DIR/officecli-linux-$OCLI_ARCH"
     _ocli_sha_var="OCLI_SHA256_$OCLI_ARCH"; OCLI_SHA256="${!_ocli_sha_var}"
