@@ -835,3 +835,35 @@ def test_sensor_rows_leave_the_writer_only_columns_null(monkeypatch, tmp_path):
     finally:
         conn.close()
     assert rows == [("toolu_canon", None, None)]
+
+
+def test_utc_overflow_timestamp_is_skipped_without_aborting_batch(
+    monkeypatch, sensor_db, tmp_path
+):
+    """A stamp like 0001-01-01T00:00:00+01:00 raises OverflowError in astimezone(UTC).
+
+    That record must be skipped without substituting the current time and without
+    dropping subsequent valid records in the same transcript batch.
+    """
+    overflow_result = _tool_result("toolu_overflow", is_error=True)
+    overflow_result["timestamp"] = "0001-01-01T00:00:00+01:00"
+    valid_result = _tool_result("toolu_valid", is_error=True)
+    valid_result["timestamp"] = _fresh_ts()
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _tool_use("toolu_overflow", file_path="/tmp/a.py"),
+            overflow_result,
+            _tool_use("toolu_valid", file_path="/tmp/b.py"),
+            valid_result,
+        ],
+    )
+    _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+    conn = sqlite3.connect(sensor_db)
+    try:
+        rows = conn.execute(
+            "SELECT tool_use_id FROM tool_call_outcomes ORDER BY tool_use_id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("toolu_valid",)]

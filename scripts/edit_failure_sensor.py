@@ -40,7 +40,6 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-
 # Retention horizons copied from ``genesis.db.crud.tool_call_outcomes``
 # (``ROW_RETENTION_DAYS`` / ``SNIPPET_RETENTION_DAYS`` there) so that module
 # load needs no genesis import; keep the values in step with that module.
@@ -445,7 +444,12 @@ def _scan_transcript_outcomes(data: dict) -> None:
         # cannot raise TypeError; an unparseable stamp (None) still inserts
         # (fail-open) and keeps its snippet.
         ts = rec.get("timestamp")
-        parsed_ts = _parse_ts(ts)
+        try:
+            parsed_ts = _parse_ts(ts)
+        except OverflowError:
+            # A parsed time outside the UTC range cannot be stored; skip the
+            # record rather than substituting now or aborting the batch.
+            continue
         now = datetime.now(UTC)
         if isinstance(ts, str) and ts.strip():
             if parsed_ts is not None and parsed_ts < now - timedelta(days=ROW_RETENTION_DAYS):
