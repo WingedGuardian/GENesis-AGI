@@ -1,7 +1,8 @@
-from types import SimpleNamespace
 """Tests for triage calibration cycle."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 from dataclasses import dataclass
 from pathlib import Path
