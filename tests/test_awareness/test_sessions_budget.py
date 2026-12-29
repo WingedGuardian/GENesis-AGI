@@ -289,6 +289,64 @@ async def test_a_failed_refresh_is_retried_on_the_next_tick(created):
 
 
 @pytest.mark.asyncio()
+async def test_a_failed_note_write_is_retried_on_the_next_tick(created):
+    """The hour is spent only by a note that was found or written: a failed
+    write would otherwise hide the warning for up to an hour."""
+    from genesis.db.crud import observations
+
+    mock, clock = created
+    create = observations.create
+    create.side_effect = RuntimeError("database is locked")
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert create.await_count == 1
+    assert loop._last_sessions_alert == 0.0
+    create.side_effect = None
+    clock[0] += 60
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert create.await_count == 2  # retried, not held for the hour
+    clock[0] += 60
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert create.await_count == 2  # succeeded: now within the hour
+
+
+@pytest.mark.asyncio()
+async def test_a_failed_open_note_lookup_is_retried_on_the_next_tick(created):
+    """A lookup that raises has not found the open note, so the hour is not
+    spent on it either: the next tick looks again."""
+    from genesis.db.crud import observations
+
+    mock, clock = created
+    lookup = observations.has_unresolved_matching
+    lookup.side_effect = RuntimeError("database is locked")
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert lookup.await_count == 1
+    assert mock.await_count == 0
+    assert loop._last_sessions_alert == 0.0
+    lookup.side_effect = None
+    clock[0] += 60
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert lookup.await_count == 2  # retried, not held for the hour
+    assert mock.await_count == 1
+
+
+@pytest.mark.asyncio()
+async def test_an_open_note_spends_the_hour(created):
+    """Finding the open note is the outcome the hour is for: the next ticks
+    inside it neither look again nor write."""
+    from genesis.db.crud import observations
+
+    mock, clock = created
+    lookup = observations.has_unresolved_matching
+    lookup.return_value = True
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert lookup.await_count == 1
+    clock[0] += 60
+    await loop._check_sessions_budget(object(), (1700, 1800))
+    assert lookup.await_count == 1  # within the hour
+    assert mock.await_count == 0
+
+
+@pytest.mark.asyncio()
 async def test_a_breakdown_that_raises_still_writes_the_note(created, monkeypatch, tmp_path):
     from genesis.observability import pid_breakdown
 
