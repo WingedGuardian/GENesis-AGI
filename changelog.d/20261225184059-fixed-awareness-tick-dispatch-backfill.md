@@ -1,0 +1,1 @@
+- A restart no longer marks awareness ticks as dispatched when their reflection was throttled or blocked, so those attempts stay out of the reflection floor and ceiling counts.

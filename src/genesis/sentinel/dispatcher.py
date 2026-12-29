@@ -132,9 +132,8 @@ _RESOLVED_COOLDOWN_S = 15 * 60  # 15 minutes
 _ALARM_CLEAR_TICKS = 2
 
 # Tools disallowed when a Sentinel session runs DEGRADED (MCP config
-# unavailable). Without the genesis MCP servers the session cannot call
-# outreach_send_and_wait to self-gate its actions, so under skip_permissions it
-# must not act directly — block every mutation/action tool while keeping read
+# unavailable). Without the genesis MCP servers the session runs with fewer
+# tools but still under skip_permissions, so it must not act directly — block every mutation/action tool while keeping read
 # tools (Read/Grep/Glob) for diagnosis. proposed_actions still flow (they are
 # parsed from the session OUTPUT, not an MCP tool) and the parent approval gate
 # executes them. See _dispatch_cc_session / _escalate_mcp_config_unavailable.
@@ -279,6 +278,9 @@ class SentinelResult:
     # trust its self-reported resolution — including the no-action-phrase
     # heuristic in _finalize_dispatch.
     degraded: bool = False
+    # True when the request was accepted and parked awaiting the owner's
+    # approval: not dispatched yet, but a caller must not ask again for it.
+    parked: bool = False
 
 
 def _record_execution(
@@ -450,6 +452,9 @@ class SentinelDispatcher:
         # until the user intervenes. Value = iso timestamp of escalation.
         # Cleared on process restart or resolved dispatch of the same pattern.
         self._escalated_patterns: dict[str, str] = {}
+        # A missing approval gate is a property of this process (a degraded
+        # boot), not of one alarm: tell the owner once, not per refused dispatch.
+        self._no_gate_alerted = False
 
         # Resolved-pattern cooldown (in-memory; resets on restart).
         # key = pattern string, value = monotonic timestamp of resolution.
@@ -647,6 +652,45 @@ class SentinelDispatcher:
                 "Sentinel MCP-unavailable escalation failed to send", exc_info=True
             )
 
+    async def _alert_no_approval_gate(self, request: SentinelRequest) -> None:
+        """Tell the owner, once per process, that dispatches are refused for
+        want of an approval gate. "Once" counts only an alert that was
+        delivered or queued for delivery; a refused or failed send is tried
+        again at the next refused dispatch."""
+        if self._outreach_pipeline is None or self._no_gate_alerted:
+            return
+        try:
+            from genesis.outreach.pipeline import OutreachCategory, OutreachRequest
+            from genesis.outreach.types import OutreachStatus
+
+            msg = (
+                "⚠️ Sentinel could not ask for your approval: its approval gate "
+                "is not running (Genesis started degraded), so it fixes nothing "
+                "until genesis-server restarts. First problem it could not "
+                f"handle: {request.trigger_source} — {request.trigger_reason}. "
+                "This is said once; later ones are only logged. A restart of "
+                "genesis-server usually restores the gate; the logs name what "
+                "failed at startup."
+            )
+            result = await self._outreach_pipeline.submit_raw(
+                msg,
+                OutreachRequest(
+                    category=OutreachCategory.BLOCKER,
+                    topic="Sentinel approval gate unavailable",
+                    context=msg,
+                    salience_score=1.0,
+                    signal_type="sentinel_approval_gate_unavailable",
+                    source_id=f"sentinel-no-gate:{int(time.time())}",
+                ),
+            )
+            status = getattr(result, "status", None)
+            if status in (OutreachStatus.DELIVERED, OutreachStatus.PENDING):
+                self._no_gate_alerted = True
+            else:
+                logger.warning("Sentinel no-gate alert not sent (%s); will retry", status)
+        except Exception:
+            logger.error("Sentinel no-gate alert failed to send", exc_info=True)
+
     async def _gated_dispatch(self, request: SentinelRequest) -> SentinelResult:
         """Gate checks and dispatch, protected by asyncio.Lock."""
         # Gate 1: Bootstrap grace
@@ -729,7 +773,8 @@ class SentinelDispatcher:
           Phase 1: ensure_approval(sentinel_dispatch) → park if pending
           Phase 2: CC session → get diagnosis + proposed actions
           Phase 3: ensure_approval(sentinel_action) → park if pending, then execute
-        Legacy path (approval_gate is None): blocking Telegram approval.
+        No approval gate (a degraded boot): refuse and alert while manual
+        approval is required; proposed actions never run without a gate.
         """
         start = time.monotonic()
 
@@ -767,24 +812,8 @@ class SentinelDispatcher:
                     )
                     return SentinelResult(
                         dispatched=False,
+                        parked=True,
                         reason=f"Dispatch approval pending: {reason}",
-                        duration_s=time.monotonic() - start,
-                    )
-                if status == "rejected":
-                    expiry = (datetime.now(UTC) + timedelta(hours=24)).isoformat()
-                    self._state.rejected_patterns[pattern] = expiry
-                    self._state.clear_pending()
-                    self._state.transition(SentinelState.HEALTHY, reason="dispatch rejected via approval gate")
-                    save_state(self._state)
-                    append_log({"event": "dispatch_rejected", "request_id": request_id})
-                    await self._emit_event(
-                        "INFO", "sentinel.dispatch_rejected",
-                        f"Sentinel dispatch rejected by user ({pattern}) — "
-                        f"pattern suppressed 24h",
-                    )
-                    return SentinelResult(
-                        dispatched=False,
-                        reason="User rejected Sentinel dispatch",
                         duration_s=time.monotonic() - start,
                     )
                 if status != "approved":
@@ -820,31 +849,11 @@ class SentinelDispatcher:
                     reason="Dispatch approval mechanism failed",
                     duration_s=time.monotonic() - start,
                 )
-        elif self._require_approval and self._outreach_pipeline:
-            # Legacy blocking path
-            try:
-                approved = await self._request_dispatch_approval(request)
-                if not approved:
-                    expiry = (datetime.now(UTC) + timedelta(hours=24)).isoformat()
-                    self._state.rejected_patterns[pattern] = expiry
-                    self._state.transition(SentinelState.HEALTHY, reason="dispatch rejected by user")
-                    save_state(self._state)
-                    return SentinelResult(
-                        dispatched=False,
-                        reason="User rejected Sentinel dispatch via Telegram",
-                        duration_s=time.monotonic() - start,
-                    )
-            except Exception:
-                logger.error("Sentinel dispatch approval failed", exc_info=True)
-                return SentinelResult(
-                    dispatched=False,
-                    reason="Dispatch approval mechanism failed",
-                    duration_s=time.monotonic() - start,
-                )
         elif self._require_approval:
-            # Approval is required but no mechanism is wired (no gate, no
-            # outreach pipeline: a degraded boot). FAIL CLOSED: never start an
-            # unapproved remediation session.
+            # Approval is required but the approval gate is missing (a degraded
+            # boot: autonomy init failed before building it). FAIL CLOSED: never
+            # start an unapproved remediation session. There is no blocking
+            # fallback ask: a wait that times out cannot honour a later answer.
             logger.error(
                 "Sentinel dispatch refused: approval required but no approval "
                 "mechanism is available",
@@ -852,9 +861,10 @@ class SentinelDispatcher:
             append_log({"event": "dispatch_refused_no_approval_mechanism"})
             await self._emit_event(
                 "WARNING", "sentinel.dispatch_refused",
-                "Sentinel dispatch refused: approval is required but no approval "
-                "mechanism is wired (approval gate and outreach pipeline both missing)",
+                "Sentinel dispatch refused: approval is required but the approval "
+                "gate is not wired (degraded boot)",
             )
+            await self._alert_no_approval_gate(request)
             return SentinelResult(
                 dispatched=False,
                 reason="No approval mechanism available — dispatch refused",
@@ -963,13 +973,19 @@ class SentinelDispatcher:
                     return await self._finalize_dispatch(
                         request, result, pattern=pattern, start=start,
                     )
-            elif self._outreach_pipeline:
-                # Legacy blocking path
-                try:
-                    executed = await self._approve_and_execute_actions(result)
-                    _record_execution(result, result.proposed_actions, executed)
-                except Exception:
-                    logger.error("Sentinel action approval/execution failed", exc_info=True)
+            else:
+                # No approval gate (degraded boot, or manual approval turned off
+                # with no gate built): proposed actions are never executed
+                # without one. The result stays unresolved and escalates.
+                logger.warning(
+                    "Sentinel proposed %d action(s) but no approval gate is wired "
+                    "— not executed", len(result.proposed_actions),
+                )
+                append_log({
+                    "event": "actions_not_executed_no_gate",
+                    "actions": len(result.proposed_actions),
+                })
+                _record_execution(result, result.proposed_actions, [])
 
             # Execute approved actions (gated path)
             if self._approval_gate is not None and result.proposed_actions and not result.resolved:
@@ -986,8 +1002,10 @@ class SentinelDispatcher:
     ) -> SentinelResult | None:
         """Phase 3 approval gate for proposed actions.
 
-        Returns SentinelResult if pending/rejected (caller should return it).
-        Returns None if approved (caller should proceed to execute actions).
+        Returns SentinelResult if pending, or if an approval granted earlier
+        (a reused row) meets alarms that have since cleared (caller should
+        return it). Returns None if approved (caller should proceed to execute
+        actions).
         Raises ValueError if the approval cannot be used (unknown status, or
         an approval already consumed); the caller fails closed.
         """
@@ -1024,21 +1042,6 @@ class SentinelDispatcher:
                 reason=f"Action approval pending: {reason}",
             )
 
-        if status == "rejected":
-            self._state.clear_pending()
-            self._state.transition(
-                SentinelState.ESCALATED,
-                reason="user rejected proposed actions",
-            )
-            save_state(self._state)
-            append_log({"event": "actions_rejected", "request_id": request_id})
-            return SentinelResult(
-                dispatched=True,
-                session_id=result.session_id,
-                diagnosis=result.diagnosis,
-                reason="User rejected Sentinel actions",
-            )
-
         if status != "approved":
             # Not a status this gate knows: never read it as approval. The
             # caller's handler fails closed (nothing executes).
@@ -1048,6 +1051,24 @@ class SentinelDispatcher:
         # already-used row raises into the caller's fail-closed handler.
         if request_id and not await self._approval_gate.mark_consumed(request_id):
             raise ValueError(f"sentinel_action approval {request_id} already used")
+
+        # Defensive: the approval key carries this session's id, so a reused
+        # approved row is not expected here. If one ever appears, act only
+        # while the alarms it answers still hold, as a resumed approval does.
+        if request_id and not await self._re_verify_alarms(request):
+            self._state.clear_pending()
+            self._state.transition(
+                SentinelState.HEALTHY,
+                reason="alarms cleared before approved actions ran — not executed",
+            )
+            save_state(self._state)
+            append_log({"event": "actions_skipped_alarms_cleared", "request_id": request_id})
+            return SentinelResult(
+                dispatched=True,
+                session_id=result.session_id,
+                diagnosis=result.diagnosis,
+                reason="Original alarms cleared — approved actions not executed",
+            )
 
         # Approved — return None so caller executes actions
         logger.info("Sentinel actions approved (%s)", request_id)
@@ -1529,78 +1550,6 @@ class SentinelDispatcher:
 
         return None
 
-    async def _request_dispatch_approval(self, request: SentinelRequest) -> bool:
-        """Send Telegram approval request with inline buttons and wait.
-
-        Returns True if approved, False if rejected or timed out.
-        Primary UX: Approve/Reject inline keyboard buttons.
-        Fallback: quote-reply with approve/reject text.
-        """
-        import uuid as _uuid
-
-        from genesis.autonomy.autonomous_dispatch import _reply_decision
-        from genesis.outreach.pipeline import OutreachCategory, OutreachRequest
-
-        tier_label = f"Tier {request.tier}" if request.tier else "Unknown tier"
-        message = (
-            f"🛡️ <b>Sentinel Activation Request</b>\n\n"
-            f"The Sentinel detected a <b>{tier_label}</b> fire alarm and wants to "
-            f"investigate and fix the issue.\n\n"
-            f"<b>Trigger:</b> {request.trigger_source}\n"
-            f"<b>Reason:</b> {request.trigger_reason}"
-        )
-
-        # Build inline keyboard buttons
-        waiter_key = str(_uuid.uuid4())
-        try:
-            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("Approve", callback_data=f"approve:{waiter_key}"),
-                InlineKeyboardButton("Reject", callback_data=f"reject:{waiter_key}"),
-            ]])
-        except ImportError:
-            keyboard = None
-            waiter_key = None  # Fall back to text-only
-            message += (
-                "\n\nReply <b>approve</b> (or yes/ok/go) to activate, "
-                "or <b>reject</b> (or no) to cancel."
-            )
-
-        outreach_result, reply = await self._outreach_pipeline.submit_raw_and_wait(
-            message,
-            OutreachRequest(
-                category=OutreachCategory.BLOCKER,
-                topic=f"Sentinel: {request.trigger_reason[:60]}",
-                context=message,
-                salience_score=1.0,
-                signal_type="sentinel_approval",
-                source_id=f"sentinel-dispatch:{request.trigger_source}:{int(time.time())}",
-            ),
-            timeout_s=300.0,
-            reply_markup=keyboard,
-            waiter_key=waiter_key,
-        )
-
-        if not reply:
-            logger.warning("Sentinel dispatch approval timed out (no response in 300s)")
-            append_log({"event": "dispatch_approval_timeout", "trigger": request.trigger_source})
-            return False
-
-        decision = _reply_decision(reply)
-        if decision == "approved":
-            logger.info("Sentinel dispatch approved by user: %r", reply)
-            append_log({"event": "dispatch_approved", "reply": reply})
-            return True
-        if decision == "rejected":
-            logger.info("Sentinel dispatch rejected by user: %r", reply)
-            append_log({"event": "dispatch_rejected", "reply": reply})
-            return False
-
-        # Ambiguous reply — treat as rejection for safety
-        logger.warning("Sentinel dispatch: ambiguous reply %r — treating as rejection", reply)
-        append_log({"event": "dispatch_ambiguous", "reply": reply})
-        return False
-
     async def _dispatch_cc_session(self, request: SentinelRequest) -> SentinelResult:
         """Dispatch the actual CC background session."""
         from genesis.cc.types import (
@@ -1635,8 +1584,8 @@ class SentinelDispatcher:
         except FileNotFoundError:
             system_prompt = (
                 "You are the Sentinel — Genesis's internal health guardian. "
-                "Diagnose the problem and fix it. Use outreach_send_and_wait "
-                "to get approval before taking any action."
+                "Diagnose the problem and return proposed_actions; the "
+                "dispatcher asks the owner and runs only what they approve."
             )
 
         # Append the operational brief (orientation + architecture doc pointers)
@@ -1679,8 +1628,7 @@ class SentinelDispatcher:
 
             degraded = mcp_path is None
             if degraded:
-                # No genesis MCP servers → the session cannot call
-                # outreach_send_and_wait to self-gate. Under skip_permissions it
+                # No genesis MCP servers. Under skip_permissions the session
                 # could still mutate via Bash WITHOUT the approval gate, so drop
                 # to a propose-only posture (disallow mutation/action tools) and
                 # surface the failure loudly. Diagnose+propose still works and the
@@ -1826,115 +1774,6 @@ class SentinelDispatcher:
             reason=reason,
             degraded=degraded,
         )
-
-    async def _approve_and_execute_actions(self, result: SentinelResult) -> list[dict]:
-        """Send proposed actions to user via Telegram with inline buttons.
-
-        Returns the list of actions that were executed, or empty list.
-        """
-        import asyncio
-        import uuid as _uuid
-
-        if not self._outreach_pipeline or not result.proposed_actions:
-            return []
-
-        from genesis.autonomy.autonomous_dispatch import _reply_decision
-        from genesis.outreach.pipeline import OutreachCategory, OutreachRequest
-
-        # Format the actions for the user
-        action_lines = []
-        for i, action in enumerate(result.proposed_actions, 1):
-            desc = action.get("description", "Unknown action")
-            cmd = action.get("command", "")
-            safe = "safe" if action.get("safe") else "potentially unsafe"
-            action_lines.append(f"{i}. {desc}\n   <code>{cmd}</code> ({safe})")
-
-        message = (
-            f"🛡️ <b>Sentinel Action Approval</b>\n\n"
-            f"<b>Diagnosis:</b> {result.diagnosis[:200]}\n\n"
-            f"<b>Proposed actions:</b>\n" +
-            "\n".join(action_lines)
-        )
-
-        # Build inline keyboard buttons
-        waiter_key = str(_uuid.uuid4())
-        try:
-            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("Approve", callback_data=f"approve:{waiter_key}"),
-                InlineKeyboardButton("Reject", callback_data=f"reject:{waiter_key}"),
-            ]])
-        except ImportError:
-            keyboard = None
-            waiter_key = None
-            message += "\n\nReply <b>approve</b> to execute all, or <b>reject</b> to cancel."
-
-        outreach_result, reply = await self._outreach_pipeline.submit_raw_and_wait(
-            message,
-            OutreachRequest(
-                category=OutreachCategory.BLOCKER,
-                topic=f"Sentinel actions: {result.diagnosis[:40]}",
-                context=message,
-                salience_score=1.0,
-                signal_type="sentinel_action_approval",
-                source_id=f"sentinel-action:{int(time.time())}",
-            ),
-            timeout_s=300.0,
-            reply_markup=keyboard,
-            waiter_key=waiter_key,
-        )
-
-        if not reply:
-            logger.warning("Sentinel action approval timed out")
-            append_log({"event": "action_approval_timeout", "actions": len(result.proposed_actions)})
-            return []
-
-        decision = _reply_decision(reply)
-        if decision != "approved":
-            logger.info("Sentinel actions rejected by user: %r", reply)
-            append_log({"event": "actions_rejected", "reply": reply})
-            return []
-
-        logger.info("Sentinel actions approved — executing %d actions", len(result.proposed_actions))
-        append_log({"event": "actions_approved", "reply": reply, "count": len(result.proposed_actions)})
-
-        # Execute each approved action
-        executed = []
-        for action in result.proposed_actions:
-            cmd = action.get("command", "")
-            if not cmd:
-                continue
-            try:
-                logger.info("Sentinel executing: %s", cmd)
-                proc = await asyncio.create_subprocess_shell(
-                    cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=60.0,
-                )
-                success = proc.returncode == 0
-                action["success"] = success
-                action["stdout"] = stdout.decode("utf-8", errors="replace")[:500]
-                action["stderr"] = stderr.decode("utf-8", errors="replace")[:500]
-                executed.append(action)
-                if success:
-                    logger.info("Sentinel action succeeded: %s", cmd)
-                else:
-                    logger.error(
-                        "Sentinel action failed (rc=%d): %s — %s",
-                        proc.returncode, cmd, stderr.decode("utf-8", errors="replace")[:200],
-                    )
-            except TimeoutError:
-                logger.error("Sentinel action timed out: %s", cmd)
-                action["success"] = False
-                action["stderr"] = "Timed out after 60s"
-                executed.append(action)
-            except OSError as exc:
-                logger.error("Sentinel action OS error: %s — %s", cmd, exc)
-
-        return executed
 
     async def _create_observation(self, request: SentinelRequest, result: SentinelResult) -> None:
         """Create an observation for the ego to process."""

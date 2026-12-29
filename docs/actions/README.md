@@ -41,7 +41,7 @@ docs/actions/
 ### What Does NOT Go Here
 
 - Architecture decisions → `docs/architecture/`
-- Design documents → `docs/plans/`
+- Design documents → `docs/architecture/`
 - Historical records → `docs/history/`
 - Session learnings → memory system (MEMORY.md + memory files)
 

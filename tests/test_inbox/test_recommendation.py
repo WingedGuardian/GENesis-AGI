@@ -500,6 +500,20 @@ class TestParseRecommendations:
         assert parse_recommendations("") == []
         assert parse_recommendations(None) == []  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize(
+        "bad_line", ["timeline: 2026-13-01", "effort: " + "[" * 5000 + "]" * 5000]
+    )
+    def test_an_unbuildable_value_skips_its_block_keeps_good(self, bad_line):
+        """YAML that parses but cannot build a value (a date with month 13
+        raises ValueError, deep nesting RecursionError) is skipped like a
+        malformed block, never raised."""
+        text = MALFORMED_YAML.replace(
+            'next_step: "unbalanced quote\neffort: [invalid', f'next_step: "x"\n{bad_line}'
+        )
+        assert text != MALFORMED_YAML
+        recs = parse_recommendations(text)
+        assert [r.item_title for r in recs] == ["Good Item"]
+
     def test_malformed_yaml_skips_bad_keeps_good(self):
         recs = parse_recommendations(MALFORMED_YAML)
         # The malformed block should be skipped, good one kept

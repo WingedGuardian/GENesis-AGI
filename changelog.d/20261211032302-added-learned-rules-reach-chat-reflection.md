@@ -1,0 +1,1 @@
+- Rules Genesis learns from your corrections now reach Genesis chat (in new conversations; a resumed conversation keeps the prompt it started with), deep reflection and perception, right after your own steering, once the `learned_rules` setting is switched to `live`. The default `shadow` still only stores them. Leave it on `shadow` until consolidation and the undo page arrive.

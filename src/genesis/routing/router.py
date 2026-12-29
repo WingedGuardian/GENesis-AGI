@@ -45,11 +45,9 @@ class _AuthorizationStopped(Exception):
         self.error = error
 
 # Sentinel error prefix returned by route_call() when the call_site_id does
-# not exist in the current routing config. The dead-letter replay loop uses
-# this to distinguish "stale call_site_id after config reload" (expire)
-# from ordinary provider-exhaustion failures (retry). Tested to stay in sync
-# between router and dead_letter — changing this string requires updating
-# dead_letter.redispatch() and the matching test.
+# not exist in the current routing config (a stale id after a config reload,
+# or a caller's typo), as distinct from an ordinary provider-exhaustion
+# failure.
 UNKNOWN_CALL_SITE_ERROR_PREFIX = "Unknown call site:"
 
 # How many provider names an exhaustion line names before it summarises. A
@@ -217,11 +215,8 @@ class Router:
         Intended to be called immediately after ``reload_config()`` from
         async contexts (dashboard async routes, scheduled jobs).
 
-        Complements the reactive call_site_id cleanup that already runs
-        inside ``DeadLetterQueue.redispatch``: that one catches items
-        whose *call_site_id* was renamed/removed; this one catches items
-        whose *target_provider* was removed. Different orphan key,
-        different trigger — both are needed.
+        An item whose *call_site_id* was renamed or removed is not an orphan
+        here: nothing replays dead letters, so it simply expires by its TTL.
 
         Returns:
             Count of orphans expired, or 0 if no DLQ is wired.
@@ -279,10 +274,23 @@ class Router:
                 span.set_attr("attempts", result.attempts)
                 span.set_attr("fallback_used", result.fallback_used)
             elif result.attempts == 0:
-                # Deliberately not run (degradation shed / unknown site / empty
-                # chain) — NOT a failure. Keep status 'ok'; record why.
-                span.set_attr("not_run", True)
-                span.set_attr("reason", result.error)
+                # Distinguish intentional non-execution (unknown site,
+                # degradation shed, empty chain after filtering) from
+                # failed logical exhaustion (all providers were in the
+                # chain but all were skipped without any attempt, e.g.
+                # missing API key, open breaker, budget spent). The
+                # latter must surface as an error, not be silenced as
+                # not_run.
+                if result.failed_providers or result.deadline_exceeded:
+                    span.set_status_error(
+                        result.error or "all providers exhausted"
+                    )
+                    span.set_attr("attempts", result.attempts)
+                else:
+                    # Intentional non-execution: keep status 'ok';
+                    # record why the call was not run.
+                    span.set_attr("not_run", True)
+                    span.set_attr("reason", result.error)
             else:
                 # A real attempt that exhausted every provider in the chain.
                 span.set_status_error(result.error or "all providers exhausted")
@@ -370,10 +378,12 @@ class Router:
             else None
         )
 
+        deadline_exceeded = False
         for provider_name in chain:
             # Out of aggregate budget — stop walking the chain. The primary
             # provider always gets a shot; later providers are gated.
             if deadline is not None and time.monotonic() >= deadline:
+                deadline_exceeded = True
                 break
             provider_cfg = config.providers[provider_name]
 
@@ -411,6 +421,16 @@ class Router:
                 skipped.append((provider_name, "daily budget spent"))
                 continue
 
+            # Skip a provider under a rate-limit hold: it kept answering 429,
+            # or a 429's headers said to stay away (daily_budget.py). Like the
+            # budget check above it is deselection, not a breaker trip, and it
+            # comes before the rate gate so we never sleep for a provider we
+            # will not call.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold"))
+                continue
+
             # Skip paid providers if budget exceeded (unless override)
             if (
                 not provider_cfg.is_free
@@ -439,6 +459,12 @@ class Router:
                 # Same reason as the pre-gate branch: a provider deselected
                 # here is a SKIP with a cause, not an anonymous failure.
                 skipped.append((provider_name, "daily budget spent (after rate gate)"))
+                continue
+            # The same recheck for the hold: a caller queued at the gate can
+            # resume after another caller's 429 has started one.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold (after rate gate)"))
                 continue
 
             # Try with retry (timed for activity tracking)
@@ -717,6 +743,7 @@ class Router:
             failed_providers=tuple(failed_providers),
             error="All providers exhausted",
             dead_lettered=dead_lettered,
+            deadline_exceeded=deadline_exceeded,
         )
 
     def _filter_chain(self, site, config: RoutingConfig | None = None) -> list[str]:

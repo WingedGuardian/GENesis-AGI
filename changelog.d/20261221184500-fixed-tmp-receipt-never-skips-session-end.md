@@ -1,0 +1,2 @@
+- A ~/tmp snapshot or queued receipt that is not valid UTF-8 is now treated as absent, and any other error while building the end-of-session ~/tmp receipt no longer stops the session-end hook before it writes the last-session metadata, the pending bookmark and the transcript backup.
+- Both ~/tmp scans read the top-level listing lazily and give up, staying silent, once it passes a fixed cap, instead of listing every name first. Each session start retires the previous snapshot before taking its own, so an end-of-session receipt never diffs against an earlier run's baseline.

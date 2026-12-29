@@ -1,0 +1,1 @@
+- `session_charter_update` no longer reports a pointer removal that did not happen. When `remove_pointer` matches no stored pointer, nothing is removed, `updated` leaves it out, and the result names the value under `not_found`, so a session knows the pointer is still there.

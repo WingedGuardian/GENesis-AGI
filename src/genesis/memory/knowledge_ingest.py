@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from genesis.db.crud import knowledge as knowledge_crud
 from genesis.knowledge.lifetime import unreferenced, writer
+from genesis.memory import legacy_credentials
 from genesis.memory.classification import CLASS_WEIGHTS
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
@@ -183,6 +184,25 @@ async def ingest_knowledge_unit(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+async def migrate_inline_credential(*, store: MemoryStore, db: aiosqlite.Connection, row: dict) -> str:
+    """Re-ingest the exact legacy revision observed by the migration."""
+    from genesis.security.immunity import effective_origin_class
+
+    value, detail = legacy_credentials.legacy_fields(row)
+    return await _ingest_once(
+        store=store, db=db, content=row["body"], project="reference", domain=knowledge_crud.CREDENTIAL_DOMAIN,
+        entry_key=row["concept"], held_value=value, held_detail=detail,
+        tags_json=row.get("tags"), confidence=row["confidence"], memory_class="fact",
+        origin_class=effective_origin_class(row.get("origin_class")),
+        provenance={
+            "source_pipeline": row.get("source_pipeline"), "source_doc": row.get("source_doc"),
+            "platform": row.get("source_platform"), "section_title": row.get("section_title"),
+            "source_date": row.get("source_date"),
+        },
+        collection=_REFERENCE_COLLECTION, memory_type=_REFERENCE_MEMORY_TYPE, legacy_snapshot=row,
+    )
+
+
 async def _ingest_once(
     *,
     store: MemoryStore,
@@ -208,6 +228,7 @@ async def _ingest_once(
     held_detail: str | None = None,
     relationships: list | dict | None = None,
     caveats: list | dict | None = None,
+    legacy_snapshot: dict | None = None,
 ) -> str:
     """One ingest attempt (see ``ingest_knowledge_unit``)."""
     # A credential's value is held out of every indexed store (#2426) HERE, at the
@@ -301,14 +322,18 @@ async def _ingest_once(
         if entry_key is not None:
             if insert_only:
                 raise ValueError("entry_key is for trusted writes only (#2426)")
-            keyed = await knowledge_crud.observe_credential_key(
+            entry_key, keyed = await knowledge_crud.resolve_credential_update_key(
                 db, project_type=project, domain=domain, concept=entry_key,
             )
             stored = None if keyed.absent else await knowledge_crud.get(db, keyed.unit_id)
             if stored is None:
                 raise UnknownEntryKey("no credential entry has this key (#2426)")
+            if legacy_snapshot is not None and not legacy_credentials.same_revision(stored, legacy_snapshot):
+                raise knowledge_crud.CredentialKeyChanged("legacy credential changed during discovery")
             # The full name the entry records (its meta), never the key.
             flat = reference_ops.recorded_name(entry_key, stored["body"], keyed.meta)
+            if keyed.secret_ref is None:
+                flat = " ".join(redact_text(flat).splitlines())
             carded = False
             meta.pop("identifier", None)
             if flat:
@@ -406,6 +431,8 @@ async def _ingest_once(
     # no other publisher can dedup onto, or retire, a point between this write's
     # store, its reference commit and its cleanup.
     async with writer(db):
+        legacy = None
+        new_key = None
         if credential:
             # The plan above was built from the entries the name resolved to,
             # and the key, as read before the lock. Another write of this name
@@ -428,6 +455,11 @@ async def _ingest_once(
             # The entries a value-less carded write could have meant, from the
             # read the plan stands on (it was stored as a new entry).
             candidates = _ambiguous(list(plan.seen), name_read[1], carded=carded, insert_only=insert_only)
+            legacy = plan.legacy
+            if legacy_snapshot is not None and not legacy_credentials.same_revision(legacy, legacy_snapshot):
+                raise knowledge_crud.CredentialKeyChanged("legacy credential changed before storage")
+            if legacy is not None:
+                new_key, _ = await _mint_key(db, project, domain)
         # Decided under the lock too, against the observation the
         # compare-and-swap commits against.
         held_by = await knowledge_crud.check_credential_write(
@@ -537,9 +569,15 @@ async def _ingest_once(
             name_origin=write_identity[1] if write_identity else None,
         )
         try:
-            actual_id, inserted = await knowledge_crud.upsert(
-                db, insert_only=insert_only, **upsert_kwargs,
-            )
+            if legacy is not None:
+                actual_id, inserted = await legacy_credentials.publish(
+                    db, legacy=legacy, new_key=new_key, upsert_kwargs=upsert_kwargs,
+                )
+                resolved_concept = new_key
+            else:
+                actual_id, inserted = await knowledge_crud.upsert(
+                    db, insert_only=insert_only, **upsert_kwargs,
+                )
             if insert_only and not inserted:
                 # The key was taken, with this value, between the check and the
                 # write: the unit is unchanged, and so is the point it names.
@@ -566,7 +604,7 @@ async def _ingest_once(
         # so once no unit names the old point, no later write can name it again.
         # ``unreferenced`` is that global check; a failed lookup logs and skips the
         # cleanup rather than deleting a point it could not prove unnamed.
-        if (old_qdrant_id and old_qdrant_id != qdrant_memory_id
+        if (legacy is None and old_qdrant_id and old_qdrant_id != qdrant_memory_id
                 and await unreferenced(db, [old_qdrant_id])):
             try:
                 res = await store.delete(old_qdrant_id)
@@ -680,6 +718,7 @@ class _CredentialPlan(NamedTuple):
     #: line, and the secrets it masks: a rebuild under the lock keeps both.
     headers: tuple = ()
     also: tuple = ()
+    legacy: dict | None = None
 
     def fields(self) -> tuple:
         return (
@@ -752,7 +791,11 @@ async def _credential_plan(
         # An update keeps the full name the entry records (the same name,
         # perhaps in another case or spacing), from its meta as observed:
         # the one snapshot the compare-and-swap commits against.
+        from genesis.security.card_redaction import redact_text
+
         recorded = reference_ops.recorded_name(target.concept, target.body, observed.meta)
+        if observed.secret_ref is None:
+            recorded = " ".join(redact_text(recorded).splitlines())
         if recorded:
             flat = meta["identifier"] = recorded
     else:
@@ -762,11 +805,22 @@ async def _credential_plan(
         reference_ops.UNTRUSTED if insert_only else reference_ops.UNNAMED if nameless
         else reference_ops.CARDED if carded else reference_ops.TRUSTED,
     )
-    if secret_value == "" and observed.value is not None:
+    legacy = None
+    old_value, old_detail = observed.value, observed.detail
+    alias = knowledge_crud.credential_legacy_digest(observed.meta)
+    if not observed.absent and observed.secret_ref is None:
+        preceding = await knowledge_crud.get(db, observed.unit_id)
+        if (preceding is None or preceding["secret_ref"] is not None
+                or preceding["qdrant_id"] != observed.qdrant_id or preceding["concept"] != concept):
+            raise knowledge_crud.CredentialKeyChanged("legacy credential changed before masking")
+        legacy = preceding
+        old_value, old_detail = legacy_credentials.legacy_fields(legacy)
+        alias = knowledge_crud.legacy_key_digest(concept)
+    if secret_value == "" and old_value is not None:
         # An empty value line on a key that holds one keeps it.
         secret_value = None
-    known_secret = (secret_value if secret_value is not None else observed.value) or ""
-    known_detail = secret_detail if secret_detail is not None else observed.detail
+    known_secret = (secret_value if secret_value is not None else old_value) or ""
+    known_detail = secret_detail if secret_detail is not None else old_detail
     # Whether the value the probes are built from was free prose: this
     # write's, or the stored one it keeps.
     value_prose = prose if secret_value is not None else knowledge_crud._meta_fields(observed.meta)[3]
@@ -777,6 +831,8 @@ async def _credential_plan(
     # masked with it. The pure-Python work runs off the event loop when any
     # value it reads is large.
     also = _secrets_of(observed, entries, known_secret, value_prose)
+    if legacy is not None:
+        also += legacy_credentials.legacy_mask_inputs(flat, legacy, old_value, old_detail)
     if prior is not None:
         # Every secret the plan this one replaces masked stays masked, even
         # one this read no longer holds (rotated away in between).
@@ -806,21 +862,23 @@ async def _credential_plan(
         "masked_spans": list(dict.fromkeys(span for span in recorded if span.strip())),
         "value_is_prose": value_prose,
     }
+    if alias is not None:
+        meta[knowledge_crud.IDENTITY_META]["legacy_key_digest"] = alias
     secret_meta = json.dumps(meta, sort_keys=True, ensure_ascii=False, default=str)
     content = f"[{knowledge_crud.CREDENTIAL_DOMAIN}] {name}" + content[len(header):]
-    if secret_value is None and observed.value is not None and (
-        secret_detail is not None or secret_meta != observed.meta
+    if secret_value is None and old_value is not None and (
+        legacy is not None or secret_detail is not None or secret_meta != observed.meta
     ):
         # A new description or new metadata with the value placeholder: the
         # stored value beside them, together, as a new secret row.
-        secret_value = observed.value
-    if secret_value is None and observed.value is None:
+        secret_value = old_value
+    if secret_value is None and old_value is None:
         # Nothing to keep and nothing given: an ordinary entry whose held
         # value is empty, never a refusal.
         secret_value = ""
     if secret_value is not None and secret_detail is None:
         # The stored description stays beside a new value, in the new row.
-        secret_detail = observed.detail if observed.detail is not None else ""
+        secret_detail = old_detail if old_detail is not None else ""
     mask_tags = functools.partial(reference_ops.mask_value_tags, strict, tags_json, content)
     tags_json, content = await asyncio.to_thread(mask_tags) if large else mask_tags()
     return _CredentialPlan(
@@ -829,6 +887,7 @@ async def _credential_plan(
         # The value masked as this write's own is a secret a rebuild masks
         # too: it is dropped there again only if it is still the write's own.
         tuple(dict.fromkeys([*also, *([(known_secret, known_detail, value_prose)] if known_secret else [])])),
+        legacy=legacy,
     )
 
 
@@ -856,7 +915,7 @@ async def _mint_key(
     so a write that takes it first makes this one retry rather than update it."""
     for _ in range(_MINT_TRIES):
         key = f"cred-{secrets.token_hex(6)}"
-        observed = await knowledge_crud.observe_credential_key(
+        _, observed = await knowledge_crud.resolve_credential_update_key(
             db, project_type=project, domain=domain, concept=key,
         )
         if observed.absent:

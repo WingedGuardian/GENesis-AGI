@@ -1,0 +1,7 @@
+# The contained Linux x64 qualification reference.
+version = "0.180.0"
+archive_sha512 = "27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242"  # pragma: allowlist secret
+
+[binaries]
+codex = "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"  # pragma: allowlist secret
+codex-code-mode-host = "9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012"  # pragma: allowlist secret
