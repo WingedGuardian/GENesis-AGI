@@ -173,6 +173,20 @@ class TestWebFetch:
         assert result["backend_used"] == "scrapling"
         assert result["status_code"] == 403
         assert result["content"] == "cloudflare challenge"
+        assert "needs a browser" in result["error"] and "not available" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_auto_an_ordinary_page_carries_no_browser_note(self):
+        ok = FetchResult(
+            url="https://example.com", text="A" * 1000, title="", status_code=200, client="scrapling"
+        )
+        with (
+            patch("genesis.mcp.health.web_tools._get_fetcher") as mock_fetcher,
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", return_value=None),
+        ):
+            mock_fetcher.return_value.fetch = AsyncMock(return_value=ok)
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["error"] is None
 
     @pytest.mark.asyncio
     async def test_the_ladder_backend_is_retired(self):
@@ -584,7 +598,7 @@ _NON_PUBLIC = [
 
 def _assert_refusal(result: dict) -> None:
     assert result["error"].startswith("destination not allowed: ")
-    # A 403/429/503 would make the auto chain escalate to another backend.
+    # A refusal is not a page: an anti-bot status would read as one that needs a browser.
     assert result.get("status_code") not in (403, 429, 503)
 
 

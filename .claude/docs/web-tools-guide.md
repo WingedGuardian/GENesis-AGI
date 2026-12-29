@@ -156,9 +156,10 @@ URL Genesis is asked to read goes through it, `web_fetch` included.
   the first request and on every redirect hop.
 - A name the guard cannot resolve is not connected to; the fetch fails as an
   ordinary DNS failure.
-- With a proxy configured (proxy environment variables), the proxy makes the
-  connection, so the URL asked for and every redirect hop are judged by their
-  URL, and the connection is not pinned.
+- With a proxy configured (proxy environment variables), a request the proxy
+  settings send to the proxy is judged by its URL, every redirect hop included,
+  and the proxy makes the connection; every other request, a host the settings
+  exempt included, is pinned.
 - TinyFish and Firecrawl fetch from their own cloud networks, not this
   machine; the URL asked for is checked first. The YouTube and LinkedIn caption
   routes are limited to their own hosts by name.

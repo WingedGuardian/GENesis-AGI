@@ -441,9 +441,8 @@ def test_httpx_client_keeps_an_env_proxy_and_logs_once(monkeypatch, caplog):
         WebFetcher()._get_httpx_client()
     mounted = [t for t in first._mounts.values() if t is not None]
     assert mounted, "the env proxy must stay in effect"
-    assert not isinstance(
-        getattr(first._transport._pool, "_network_backend", None), connect_pins.PinnedNetworkBackend
-    )
+    # Routes the proxy does not take still use the pinned default transport.
+    assert isinstance(first._transport._pool._network_backend, connect_pins.PinnedNetworkBackend)
     assert len([r for r in caplog.records if "proxy" in r.getMessage()]) == 1
 
 
@@ -452,6 +451,20 @@ def test_httpx_client_keeps_an_env_proxy_and_logs_once(monkeypatch, caplog):
 async def test_fetch_fails_closed_when_the_pinned_transport_cannot_be_built(fetcher: WebFetcher):
     def broken():
         raise RuntimeError("httpx transport has no _network_backend")
+
+    fetcher._get_httpx_client = broken
+    result = await fetcher.fetch("https://example.com")
+    assert result.text == ""
+    assert result.error is not None and "fetch unavailable" in result.error
+
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", False)
+@pytest.mark.parametrize("error", [ImportError("socksio is not installed"), ValueError("bad proxy scheme")])
+async def test_fetch_a_proxy_httpx_cannot_use_is_an_ordinary_failure(fetcher: WebFetcher, error):
+    def broken():
+        raise error
 
     fetcher._get_httpx_client = broken
     result = await fetcher.fetch("https://example.com")

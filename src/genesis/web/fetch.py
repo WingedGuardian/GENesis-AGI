@@ -95,8 +95,9 @@ class WebFetcher:
 
     def _get_httpx_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            # Pinned: every connect, redirect hops included, goes to an address the
-            # guard judged (the default transport when a proxy is configured).
+            # Pinned: every direct connect, redirect hops included, goes to an
+            # address the guard judged; a route the proxy settings send to a proxy
+            # is judged by its URL.
             self._client = connect_pins.guarded_httpx_client(
                 timeout=self._timeout_s,
                 follow_redirects=True,
@@ -205,9 +206,9 @@ class WebFetcher:
         """
         try:
             client = self._get_httpx_client()
-        except RuntimeError as exc:
-            # The pinned transport could not be built (an httpx/httpcore change):
-            # fail closed, as an ordinary fetch failure.
+        except (RuntimeError, ImportError, ValueError) as exc:
+            # The client could not be built (an httpx/httpcore change, or a proxy
+            # httpx cannot use): fail closed, as an ordinary fetch failure.
             logger.error("httpx fetch unavailable: %s", exc)
             return "", 0, "", f"fetch unavailable: {exc}"
         try:

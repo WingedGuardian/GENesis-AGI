@@ -911,3 +911,55 @@ async def test_real_curl_connects_to_the_pinned_address_not_the_name(address):
 
     assert await code(connect_pins.connect_to_entry(address)) == 45
     assert await code(None) == 6
+
+
+async def test_httpx_proxy_exempt_host_is_still_pinned_against_rebinding(resolver, monkeypatch):
+    """Only HTTP_PROXY is set, so an https URL goes direct. The name answers
+    public to the up-front check and loopback at connect time: the pinned
+    backend refuses the connect."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setattr(connect_pins, "_proxy_logged", True)
+    resolver.table["rebind.example"] = [[PUBLIC], ["127.0.0.1"]]
+    attempts = []
+
+    class Recording(httpcore.AsyncNetworkBackend):
+        async def connect_tcp(
+            self, host, port, timeout=None, local_address=None, socket_options=None
+        ):
+            attempts.append(host)
+            raise httpcore.ConnectError("no network in tests")
+
+        async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+            raise httpcore.ConnectError("no unix sockets")
+
+        async def sleep(self, seconds):
+            return None
+
+    real = connect_pins.pinned_httpx_transport
+    monkeypatch.setattr(
+        connect_pins, "pinned_httpx_transport", lambda inner=None: real(Recording())
+    )
+    async with connect_pins.guarded_httpx_client() as client:
+        with pytest.raises(BlockedDestination):
+            await client.get("https://rebind.example/")
+    assert "127.0.0.1" not in attempts
+
+
+def test_httpx_proxy_routes_keep_the_proxy_and_direct_routes_are_pinned(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NO_PROXY", "internal.example")
+    monkeypatch.setattr(connect_pins, "_proxy_logged", True)
+    client = connect_pins.guarded_httpx_client()
+    proxied = client._transport_for_url(httpx.URL("http://public.example/"))
+    exempt = client._transport_for_url(httpx.URL("http://internal.example/"))
+    https = client._transport_for_url(httpx.URL("https://public.example/"))
+    assert proxied is not client._transport
+    assert exempt is client._transport and https is client._transport
+    assert isinstance(client._transport._pool._network_backend, connect_pins.PinnedNetworkBackend)
+
+
+@pytest.mark.parametrize("name", ["proxy", "proxies", "mounts"])
+def test_httpx_client_refuses_arguments_that_bypass_the_pin(name):
+    value = {"all://": None} if name == "mounts" else "http://proxy.invalid:3128"
+    with pytest.raises(TypeError, match=name):
+        connect_pins.guarded_httpx_client(**{name: value})

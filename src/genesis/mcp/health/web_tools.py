@@ -271,7 +271,7 @@ def _explicit_search_failure(
 
 
 def _refusal(url: str, reason: str) -> dict:
-    # No status_code: a 403/429/503 would send the auto chain to the next backend.
+    # No status_code: a refusal is not a page, and must not read as one that needs a browser.
     return {"url": url, "error": f"destination not allowed: {reason}", "backend_used": None}
 
 
@@ -307,10 +307,18 @@ async def _impl_web_fetch(
         if tf_result:
             return tf_result
 
-        # Fallback: Scrapling/httpx via WebFetcher. A challenge page is returned
-        # as it is: the browser backend is not available in this version.
+        # Fallback: Scrapling/httpx via WebFetcher. A page that needs a browser
+        # (a challenge or an anti-bot status) is returned with a note saying so:
+        # the browser backend is not available in this version.
         result = await fetcher.fetch(url, max_chars=max_chars, checked=checked)
         latency = (time.monotonic() - start) * 1000
+        error = result.error
+        if _is_challenge_response(result.text, result.status_code):
+            # An anti-bot status says so; a short page that only mentions a
+            # challenge or a captcha may be an ordinary page.
+            needs = "needs" if result.status_code in (403, 429, 503) else "may need"
+            note = f"the page {needs} a browser; {_BROWSER_UNAVAILABLE}"
+            error = f"{error}; {note}" if error else note
 
         # Return WebFetcher result (even if partial)
         return {
@@ -320,7 +328,7 @@ async def _impl_web_fetch(
             "backend_used": result.client,
             "status_code": result.status_code,
             "truncated": result.truncated,
-            "error": result.error,
+            "error": error,
             "latency_ms": round(latency, 1),
         }
 

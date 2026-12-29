@@ -2391,7 +2391,8 @@ read against the code; other intake evidence keeps its dated basis.
   the first request and every redirect hop (one timeout for the whole redirect
   loop; credential headers stay with the first origin). A name the guard cannot
   resolve is not connected to and fails as a DNS failure; behind a configured
-  proxy each request's URL is judged and the connection is not pinned. TinyFish and Firecrawl fetch from their own
+  proxy a request sent to the proxy is judged by its URL (every hop) and every
+  other request is pinned. TinyFish and Firecrawl fetch from their own
   clouds after the up-front check. The Ladder backend is removed; the browser
   backend (Crawl4AI) is not available in this version (`backend="crawl4ai"`
   errors, the provider reports unavailable). Callers: `mcp/health/web_tools.py`,

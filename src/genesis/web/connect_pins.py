@@ -20,11 +20,10 @@ the check and the connect, cannot move a fetch off the addresses judged public.
 A name the guard could not resolve is not connected to at all; the fetch fails
 as an ordinary name-resolution failure, not as a refusal.
 
-Behind a proxy (an environment proxy or an explicit ``proxy``) the proxy makes
-the connection, so pins cannot apply: connect-time enforcement is off (logged
-once at INFO) and each request's URL is judged before it is sent (the curl loop
-checks each hop; the httpx client does it with a request hook). A host the proxy
-settings exempt is then reached directly, after its URL was judged.
+Behind a proxy (an environment proxy or an explicit ``proxy``), a request the
+proxy settings send to the proxy is judged by its URL, every redirect hop
+included, and the proxy makes the connection (logged once at INFO). Every other
+request, a host the settings exempt included, is pinned as above.
 """
 
 from __future__ import annotations
@@ -86,13 +85,13 @@ _proxy_logged = False
 
 
 def log_proxy_once() -> None:
-    """Note, once per process, that a proxy turned connect-time enforcement off."""
+    """Note, once per process, that a proxy makes some connections, judged by URL only."""
     global _proxy_logged
     if not _proxy_logged:
         _proxy_logged = True
         logger.info(
-            "web fetch: a proxy is configured, so connect-time destination enforcement "
-            "is off; the URL asked for is still checked before it is requested"
+            "web fetch: a proxy is configured; requests sent to it are judged by URL "
+            "on every hop, and every other connect is still pinned"
         )
 
 
@@ -404,8 +403,8 @@ def pinned_httpx_transport(
     parameter for the backend, so the pool's backend is wrapped after
     construction (httpcore 1.0's ``network_backend``, stored on the pool and
     handed to each connection it creates). A transport passed to a client
-    turns off httpx's environment proxies; callers keep the default transport
-    when a proxy is configured.
+    turns off httpx's environment proxies; guarded_httpx_client rebuilds them
+    as mounts over this transport.
     """
     transport = httpx.AsyncHTTPTransport()
     pool = getattr(transport, "_pool", None)
@@ -425,18 +424,45 @@ async def _check_request(request: httpx.Request) -> None:
     await check_url(str(request.url))
 
 
-def guarded_httpx_client(**kwargs: Any) -> httpx.AsyncClient:
-    """An httpx client whose every connect is pinned, unless a proxy is configured.
+def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:
+    """httpx's own reading of the proxy environment, as explicit mounts.
 
-    A custom transport turns off httpx's environment proxies, so with one
-    configured the default transport stays and that is logged once. Each
-    request's URL (every redirect hop included) is then judged before it is
-    sent, as the curl path does behind a proxy: a host the proxy settings
-    exempt is reached directly.
+    A proxied route gets a proxy transport; a route the proxy settings exempt
+    maps to None, which httpx sends through the client's default transport (the
+    pinned one). Passing a transport turns httpx's environment reading off, so
+    it is rebuilt here from httpx's own helper; without that helper the client
+    is not built (fail closed).
     """
+    try:
+        from httpx._utils import get_environment_proxies
+    except ImportError as exc:
+        raise RuntimeError("web fetch: httpx has no proxy-environment reader") from exc
+    return {
+        pattern: (httpx.AsyncHTTPTransport(proxy=url) if url else None)
+        for pattern, url in get_environment_proxies().items()
+    }
+
+
+def guarded_httpx_client(**kwargs: Any) -> httpx.AsyncClient:
+    """An httpx client whose every direct connect is pinned.
+
+    With no proxy configured every connect goes through the pinned backend.
+    With one, requests the proxy settings route to a proxy are sent through it
+    (logged once) and every other route, a host the settings exempt included,
+    still uses the pinned transport. Behind a proxy each request's URL, every
+    redirect hop included, is also judged before it is sent, as the curl path
+    does.
+    """
+    for name in ("proxy", "proxies", "mounts"):
+        if kwargs.get(name):
+            raise TypeError(f"guarded_httpx_client does not take {name}= (it would bypass the pin)")
+    transport = kwargs.pop("transport", None) or pinned_httpx_transport()
     if httpx_env_proxied():
         log_proxy_once()
         hooks = dict(kwargs.pop("event_hooks", None) or {})
         hooks["request"] = [_check_request, *hooks.get("request", [])]
-        return httpx.AsyncClient(event_hooks=hooks, **kwargs)
-    return httpx.AsyncClient(transport=pinned_httpx_transport(), **kwargs)
+        kwargs.pop("mounts", None)
+        return httpx.AsyncClient(
+            transport=transport, mounts=_proxy_mounts(), event_hooks=hooks, **kwargs
+        )
+    return httpx.AsyncClient(transport=transport, **kwargs)
