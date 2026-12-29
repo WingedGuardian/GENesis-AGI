@@ -27,7 +27,8 @@ def _build_retriever(*, embed_side_effect=None):
     else:
         embed_provider.embed = AsyncMock(return_value=[0.1] * 1024)
     qdrant_client = MagicMock()
-    db = MagicMock(spec_set=["execute", "commit"])
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
+    db.execute_fetchall = AsyncMock(return_value=[])
     return HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=qdrant_client,

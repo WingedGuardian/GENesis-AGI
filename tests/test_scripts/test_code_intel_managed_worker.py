@@ -50,7 +50,7 @@ def managed(tmp_path, monkeypatch):
         "native_env": lambda cfg: {"CBM_CACHE_DIR": cfg["cache"]},
     }
     monkeypatch.setattr(worker, "load_managed", lambda: namespace, raising=False)
-    monkeypatch.setattr(worker, "verify_scope", lambda env: 8 * 1024**3)
+    monkeypatch.setattr(worker, "verify_scope", lambda env, **kwargs: 8 * 1024**3)
     marker = tmp_path / "refusal"
     monkeypatch.setenv("CODE_INTEL_CHILD_REFUSAL_MARKER", str(marker))
     args = SimpleNamespace(repo_path=str(tmp_path), mode="full", persistence="true")
@@ -132,7 +132,7 @@ def test_other_repository_refuses_before_spawn(managed, monkeypatch):
 @pytest.mark.parametrize("cap", [4 * 1024**3, 9 * 1024**3])
 def test_noncanonical_job_cap_refuses(managed, monkeypatch, cap):
     namespace, config, events, lock, marker, args = managed
-    monkeypatch.setattr(worker, "verify_scope", lambda env: cap)
+    monkeypatch.setattr(worker, "verify_scope", lambda env, **kwargs: cap)
     monkeypatch.setattr(worker.subprocess, "Popen", Mock(side_effect=AssertionError("spawn")))
     assert invoke(args) == 111
     assert marker.read_text() == "refused\n"

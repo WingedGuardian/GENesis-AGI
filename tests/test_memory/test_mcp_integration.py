@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -200,7 +200,11 @@ async def test_memory_recall_delegates(mock_deps, tools):
         # MEM-003: the MCP layer passes an event-id sink so it can enrich the
         # retriever's single recall_fired event instead of emitting a 2nd.
         event_id_sink=[],
+        # The request's one outbound decision, shared with every later stage.
+        prepared=ANY,
     )
+    prepared = memory_mcp._retriever.recall.await_args.kwargs["prepared"]
+    assert prepared.text == "query"
 
 
 @pytest.mark.asyncio
@@ -765,12 +769,14 @@ async def test_memory_expand_empty_result_reports_not_found(mock_deps, tools):
 @pytest.mark.asyncio
 async def test_memory_expand_non_hex_short_ids_skip_resolution(mock_deps, tools):
     """Short non-hex IDs (e.g. test fixtures like 'ep1') bypass the prefix
-    lookup entirely — no DB call, passed through to Qdrant unchanged."""
+    lookup entirely — passed through to Qdrant unchanged. The only DB read is
+    the relayed-voice attribution lookup, which runs for every expanded point
+    because attribution comes from SQLite, never from the payload."""
     from types import SimpleNamespace
 
     _init_with_mocks(mock_deps)
     db = MagicMock()
-    db.execute_fetchall = MagicMock()
+    db.execute_fetchall = AsyncMock(return_value=[])
     memory_mcp._db = db
     memory_mcp._qdrant.retrieve = MagicMock(
         side_effect=lambda collection_name, ids, with_payload: (
@@ -785,7 +791,10 @@ async def test_memory_expand_non_hex_short_ids_skip_resolution(mock_deps, tools)
 
     results = await tools["memory_expand"].fn(memory_ids=["ep1"])
     assert any(r.get("memory_id") == "ep1" for r in results)
-    db.execute_fetchall.assert_not_called()
+    # No prefix lookup (LIKE) and no origin enrichment: only the attribution read.
+    [(sql, params)] = [c.args for c in db.execute_fetchall.await_args_list]
+    assert "LIKE" not in sql and "relay_voice_receipt_id" in sql
+    assert params == ["ep1"]
 
 
 @pytest.mark.asyncio

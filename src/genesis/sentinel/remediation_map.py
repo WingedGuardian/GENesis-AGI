@@ -270,6 +270,16 @@ UNMAPPED_BY_DESIGN: dict[str, str] = {
         "source (same posture as the other ledger alarms). WARNING-level "
         "observability."
     ),
+    "session_observer:stuck:": (
+        "A session-observer batch that has not succeeded for 12+ runs in a "
+        "row stays stuck behind the same failing batch. The causes are a "
+        "provider/API outage, exhausted credits, or a model reply with no "
+        "usable note — none of which a container restart repairs "
+        "(restarting would only reset the in-process failure streak and "
+        "retry the same batch sooner). WARNING-level observability for the "
+        "developer/ego to fix at the source, same posture as the ledger:* "
+        "alarms; the alert auto-resolves when the session makes progress."
+    ),
     "job_never_succeeded:": (
         "A scheduled job that has run and failed repeatedly but never once "
         "succeeded is failing on a config/auth/code defect (e.g. an expired "

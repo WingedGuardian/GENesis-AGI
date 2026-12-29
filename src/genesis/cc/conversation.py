@@ -328,16 +328,19 @@ def _fence_recent_conversation(recap: str, prompt_text: str) -> str:
 
 
 # Nudge for dispatched, delivery-addressable (Telegram) channels: route long research/bg work
-# durable direct_session lane instead of an inline Workflow, which the CC bg-wait ceiling
-# kills after ~10min with nothing left to report back (the 2026-07-20 silent-death class).
+# durable direct_session lane instead of running it inline: a channel turn ends with its
+# reply, has a time limit, and since #5948 runs one turn with no background tasks or
+# Workflow (genesis.cc.child_env), so long inline work keeps the user waiting or is cut
+# off with nothing left to report back (the 2026-07-20 silent-death class).
 # Pairs with the merged delivery model (PR #1192): deliver_to_origin=true sends the
 # finished outcome back to THIS conversation, so the "I'll report back" promise is kept
 # instead of a successful background run going silent (the deferral condition in d7aedfdf).
 _BG_RESEARCH_ROUTING = (
     "\n\n## Dispatching long-running work from this channel\n"
-    "Your turn here ends after you reply, and any deep-research or Workflow you run "
-    "inline is force-killed after about 10 minutes with only a partial result, with no "
-    "live session left to report back. So when a request needs deep or multi-source "
+    "Your turn here ends after you reply, nothing you start in it is waited for after "
+    "that, and the turn has a time limit, so long work done inline keeps the user "
+    "waiting or is cut off with at most a partial result and no live session left to "
+    "report back. So when a request needs deep or multi-source "
     "research, or background work likely to run more than a few minutes, do NOT run it "
     "inline. Call the `mcp__genesis-health__direct_session_run` tool "
     '(profile="research", deliver_to_origin=true) with a clear task prompt, then reply '

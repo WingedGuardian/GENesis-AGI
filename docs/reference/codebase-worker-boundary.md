@@ -15,8 +15,9 @@ do not replace this authority.
 The durable queue, worktree skip, single-flight locks, physical resource caps,
 child admission, OOM priority 1000 and cgroup watchdog continue to apply.
 
-The adapter supports exactly the v0.11.0 Linux x86_64 portable executable with
-SHA-256 `ce11c141431aeadd788506c3a7e6942db8fd438dec369d0707a39ec9fd8c6510`.
+The adapter supports exactly the qualified Linux x86_64 portable executables:
+v0.11.0 with SHA-256 `ce11c141431aeadd788506c3a7e6942db8fd438dec369d0707a39ec9fd8c6510`
+and v0.12.1 with SHA-256 `77745491f0a9c346d6da23eed4d92b5feaa31a27a883c9faa4fa9f47c8183705`.
 It hashes and executes the same opened inode. Unknown builds refuse; there is no
 fallback through PATH to an ordinary daemon-backed CLI. This uses internal ABI,
 not a stable public CLI contract. Re-run acceptance before changing the pin.

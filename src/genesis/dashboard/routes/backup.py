@@ -211,6 +211,28 @@ def _timer_state() -> dict:
     return state
 
 
+DROPIN_WAKES_GATE_ERROR = (
+    "the backup schedule's systemd drop-in, or a directory it would create, is on the path "
+    "the approval gate loads its policy through; fix that link first"
+)
+
+
+def _dropin_wakes_gate() -> bool:
+    """Writing the drop-in would change what the gate loads: creating its
+    missing directories wakes a gate lookup link, or the drop-in entry itself
+    is on the gate's chain (a link to it, or it a link into the policy).
+    Unresolvable: True."""
+    from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
+
+    if any(wakes_gate(d) for d in created_by_mkdir(_TIMER_DROPIN.parent)):
+        return True
+    try:
+        named = _TIMER_DROPIN.parent.resolve() / _TIMER_DROPIN.name
+    except (OSError, RuntimeError):
+        return True
+    return on_gate_chain(named)
+
+
 def _set_timer_schedule(interval_key: str) -> bool:
     """Write the OnCalendar drop-in for a preset and reload systemd.
 
@@ -222,6 +244,14 @@ def _set_timer_schedule(interval_key: str) -> bool:
     """
     calendar = _INTERVAL_TO_CALENDAR.get(interval_key)
     if calendar is None:
+        return False
+    # Creating the drop-in dir can wake a dormant approval-gate lookup link
+    # that walks through it; refuse before anything is created. The route asks
+    # first (a 403); this repeats it for any other caller.
+    if _dropin_wakes_gate():
+        logger.warning(
+            "Refused backup timer drop-in: its directory is on the approval gate's lookup path"
+        )
         return False
     try:
         _TIMER_DROPIN.parent.mkdir(parents=True, exist_ok=True)
@@ -896,6 +926,11 @@ def backup_config_set():
 
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 422
+
+    # A schedule write that would create a drop-in dir waking a gate link is
+    # refused here, before any side effect, as a refusal rather than a failure.
+    if schedule_action is not None and schedule_action[1] and _dropin_wakes_gate():
+        return jsonify({"error": DROPIN_WAKES_GATE_ERROR}), 403
 
     if env_updates:
         try:

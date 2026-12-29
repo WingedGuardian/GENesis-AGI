@@ -80,7 +80,10 @@ The threshold alert and activation rule continue to run while inventory
 events record both a legacy threshold comparison and a shadow evidence verdict.
 The threshold comparison uses all managed processes in the sample. The shadow
 verdict uses the daemon verified through the control socket. Each event
-records the configured threshold used for both comparisons. An unavailable
+records the line used for both comparisons: 4096 MB of RAM+swap, the alert's
+line before it moved to proportional memory. The alert itself now fires on
+`codex_mcp_stop.propose_at_mb` MB of Pss + SwapPss, so the legacy comparison
+records the earlier rule, not the live one. An unavailable
 sample is recorded even when its daemon identity cannot be verified.
 Observe at least 48 hours of shadow results before considering an enforcement change.
 Include normal editor and terminal release, a threshold crossing, incomplete

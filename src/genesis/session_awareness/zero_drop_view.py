@@ -25,7 +25,7 @@ THREE RULES, each of which a surface here would otherwise get wrong:
    the same reason.
 
 3. **A stale source is not a measured zero.** The detector's own reader
-   contract (``zero_drop_worker.read_last_run``) is explicit that an empty
+   contract (``zero_drop_runrecord.read_last_run``) is explicit that an empty
    result means "has not run", never "nothing is stranded". The PR cache is
    held to the same standard here: past its TTL it reports ``stale`` and NO
    count, because a dead worker's snapshot presented as a number is exactly the

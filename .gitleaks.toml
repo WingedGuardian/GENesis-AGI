@@ -26,13 +26,16 @@ tags = ["cloud", "genesis"]
 
 # Global allowlist — paths that legitimately contain credential-shaped data
 # (test fixtures) or embed pattern regexes as data (scanner definitions).
+# Each entry is anchored at the start of the repo-relative path, and a file
+# entry at its end too: an unanchored `tests/` allowed every directory of that
+# name anywhere in the tree. A contract test keeps them anchored.
 [allowlist]
 paths = [
-    '''tests/''',
-    '''\.github/workflows/''',
-    '''src/genesis/contribution/sanitize\.py''',
-    '''scripts/hooks/commit-msg''',
-    '''scripts/check_portability\.sh''',
-    '''\.gitleaks\.toml''',
-    '''secrets\.env\.example''',
+    '''^tests/''',
+    '''^\.github/workflows/''',
+    '''^src/genesis/contribution/sanitize\.py$''',
+    '''^scripts/hooks/commit-msg$''',
+    '''^scripts/check_portability\.sh$''',
+    '''^\.gitleaks\.toml$''',
+    '''^secrets\.env\.example$''',
 ]

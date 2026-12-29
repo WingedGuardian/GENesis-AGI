@@ -14,6 +14,9 @@ from packaging.version import InvalidVersion, Version
 
 from genesis.cc.types import CCModel, EffortLevel
 
+PEER_RECEIPT_TEXT_BYTES = 4096
+OWNER_LIVE_VOICE = "owner_live_voice"
+
 
 def validate_version(header: str | None) -> None:
     # A missing header means 0.3. The spec (3.6.2) requires matching Major.Minor
@@ -132,7 +135,15 @@ def parse_send(body: bytes) -> Incoming:
             "effort",
             "timeout_s",
             "inReplyTo",
+            "voiceProvenance",
         }:
+            raise ValueError
+        if "voiceProvenance" in options and (
+            options["voiceProvenance"] != OWNER_LIVE_VOICE
+            or len(msg.parts) != 1
+            or msg.parts[0].WhichOneof("content") != "text"
+            or len(msg.parts[0].text.encode("utf-8")) > PEER_RECEIPT_TEXT_BYTES
+        ):
             raise ValueError
         if options.get("profile", "observe") not in {"observe", "interact"}:
             raise ValueError

@@ -95,8 +95,10 @@ _watchdog() {
     local kind="$1" target="$2" job_pid="$3"
     local wall start now bad=0 paused=0 pause_start=0 _WD_STOP_REASON=''
     wall="$(_wall_cap)"; start="$(date +%s)"
-    local have_sampler=1
-    command -v pressure_loadavg1 >/dev/null 2>&1 || have_sampler=0
+    local pressure=""
+    if [ "$kind" != nosig ] && declare -F pressure_source >/dev/null; then
+        pressure="${4:-$(pressure_source)}"
+    fi
     while _wd_alive "$job_pid"; do
         now="$(date +%s)"
         if [ "$(( now - start ))" -ge "$wall" ]; then
@@ -113,19 +115,19 @@ _watchdog() {
         if [ "$(( now - start ))" -lt "$_WD_WARMUP_S" ]; then
             interval="$_WD_WARMUP_INTERVAL"; need=1   # burst window: freeze on first bad sample
         fi
-        if [ "$have_sampler" = 1 ] && [ "$kind" != "nosig" ]; then
-            local load iow
-            load="$(pressure_loadavg1)"; iow="$(pressure_iowait_pct)"
-            if pressure_gt "$load" "$_WD_LOAD_MAX" || pressure_gt "$iow" "$_WD_IOWAIT_MAX"; then
+        if [ -n "$pressure" ]; then
+            local sample
+            if ! sample="$(pressure_sample "$pressure" "$kind" "$_WD_LOAD_MAX" "$_WD_IOWAIT_MAX" \
+                "$target" "${CPU_QUOTA:-200%}")"; then
                 bad="$(( bad + 1 ))"
                 if [ "$bad" -ge "$need" ] && [ "$paused" = 0 ]; then
-                    _log "watchdog: pressure (load=$load iowait=$iow%) — pausing index"
+                    _log "watchdog: pressure ($sample) — pausing index"
                     _wd_pause "$kind" "$target"; paused=1; pause_start="$now"
                 fi
             else
                 bad=0
                 if [ "$paused" = 1 ]; then
-                    _log "watchdog: calm (load=$load iowait=$iow%) — resuming index"
+                    _log "watchdog: calm ($sample) — resuming index"
                     _wd_resume "$kind" "$target"; paused=0
                 fi
             fi

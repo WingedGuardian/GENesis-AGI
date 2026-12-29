@@ -385,6 +385,13 @@ async def run_db_integrity_check(sched: SchedulerContext) -> None:
         status = await check_db_integrity(sched._db)
         if status == "ok":
             logger.info("Weekly DB integrity check passed")
+            # The file the job's connection checked, not the default path: a
+            # connection with no path on record (in memory) records nothing.
+            path = getattr(sched._db, "_db_path", None)
+            if path is not None:
+                from genesis.db.integrity import mark_last_ok
+
+                mark_last_ok(path, source="weekly")
         else:
             logger.error("DB integrity check FAILED: %s", status[:500])
             await sched._alarm_db_integrity(status)
@@ -473,3 +480,12 @@ async def run_memory_extraction(sched: SchedulerContext) -> None:
                 **failure_details(exc=exc),
             )
         record_failure("memory_extraction", str(exc))
+
+    try:
+        from genesis.memory.relay_voice import project_relay_voice
+
+        relay_summary = await project_relay_voice(sched._db)
+        if any(relay_summary.values()):
+            logger.info("Relay voice projection results: %s", relay_summary)
+    except Exception as exc:
+        logger.warning("Relay voice projection unavailable (%s)", type(exc).__name__)

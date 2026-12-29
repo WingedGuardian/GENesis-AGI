@@ -15,6 +15,7 @@ import sysconfig
 import tarfile
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 
@@ -142,6 +143,20 @@ def crypt(source, target, password, decrypt=False):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+
+
+@contextmanager
+def decrypted_payload(source, scratch, password):
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-decrypted-") as temp:
+        plain = Path(temp) / "payload"
+        crypt(source, plain, password, decrypt=True)
+        yield plain
+
+
+def verify_capture(source, name, scratch, password):
+    with decrypted_payload(source, scratch, password) as plain:
+        if name.endswith(".tar.gpg"):
+            restore(plain, plain.parent / "validation", name, dry_run=True)
 
 
 def fingerprint(st):
@@ -343,11 +358,7 @@ def _attest_capture(source, scratch, password, document, checkpoint=None):
     invalidated = validated.pop(source.name, None)
     if invalidated is not None and checkpoint is not None:
         checkpoint.changed(authorization=False)
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="capture-check-") as temp:
-        plain = Path(temp) / "capture"
-        crypt(source, plain, password, decrypt=True)
-        if source.name.startswith("v2-"):
-            restore(plain, Path(temp) / "validation", source.name, dry_run=True)
+    verify_capture(source, source.name, scratch, password)
     if fingerprint(source.stat()) != before or checksum(source) != digest:
         raise ValueError("capture changed during authentication")
     with source.open("rb") as encrypted:
@@ -384,6 +395,9 @@ def attest_captures(directory, scratch, password, document, checkpoint=None):
 
 def backup(root, destination, scratch, password, project=None):
     _durable_directory(destination)
+    # Respect a frozen seed input even for accounts that can bypass mode bits.
+    if not destination.stat().st_mode & 0o222:
+        raise ValueError("capture destination is read-only")
     failures, count = [], 0
     document, authenticated = capture_index(destination, scratch, password)
     index = document["sources"]
@@ -581,6 +595,28 @@ def same_legacy_and_v2(legacy, v2):
     return True
 
 
+def warn_restore_conflict(directory, rows, project, scratch, password):
+    """Match the reader's original-project mapping without exposing transcript names."""
+    names = {row[0] for row in rows}
+    for name in sorted(names):
+        if not name.endswith(".jsonl.gpg"):
+            continue
+        v2 = object_name(project + "/" + name.removesuffix(".gpg"))
+        if v2 not in names:
+            continue
+        with (
+            decrypted_payload(directory / name, scratch, password) as flat,
+            decrypted_payload(directory / v2, scratch, password) as archive,
+        ):
+            if not same_legacy_and_v2([flat], archive):
+                print(
+                    "WARNING: retained flat and v2 transcripts differ. Both versions are kept. "
+                    "Restore requires --transcript-preference for each conflicting path.",
+                    file=sys.stderr,
+                )
+                return
+
+
 def restore_set(
     directory,
     root,
@@ -706,6 +742,50 @@ _POOL_OBJECT = re.compile(r"([0-9]+)-([a-f0-9]{64})\.gpg\Z")
 _CAPTURE_NAME = re.compile(r"(?:v2-[a-f0-9]{64}\.tar|[A-Za-z0-9._-]+\.jsonl)\.gpg\Z")
 _POOL_PARTIAL = re.compile(r"\.partial-([0-9]+)-[0-9]+-[0-9]+-[0-9]+\Z")
 _POOL_GENERATION = re.compile(r"[a-f0-9]{32}")
+_POOL_HOST = re.compile(r"Genesis/[A-Za-z0-9][A-Za-z0-9._-]*")
+_POOL_BACKEND_ID = re.compile(r"[a-f0-9]{64}")
+
+
+def pool_authority_record(kind, host, backend_id, generation):
+    if (
+        kind not in ("locator", "generation")
+        or not _POOL_HOST.fullmatch(host or "")
+        or not _POOL_BACKEND_ID.fullmatch(backend_id or "")
+        or not _POOL_GENERATION.fullmatch(generation or "")
+    ):
+        raise ValueError("invalid transcript pool authority binding")
+    return {
+        "version": 1,
+        "kind": kind,
+        "host": host,
+        "backend_id": backend_id,
+        "generation": generation,
+    }
+
+
+def pool_write_authority(target, kind, host, backend_id, generation, scratch, password):
+    record = pool_authority_record(kind, host, backend_id, generation)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-authority-") as temp:
+        plain = Path(temp) / "authority.json"
+        plain.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        crypt(plain, target, password)
+
+
+def pool_read_authority(source, kind, host, backend_id, generation, scratch, password):
+    if kind == "generation" and generation is None:
+        raise ValueError("a generation record requires the expected generation id")
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-authority-") as temp:
+        plain = Path(temp) / "authority.json"
+        crypt(source, plain, password, decrypt=True)
+        data = plain.read_text(encoding="utf-8")
+    record = json.loads(data)
+    if not isinstance(record, dict) or not isinstance(record.get("generation"), str):
+        raise ValueError("invalid transcript pool authority")
+    expected_generation = record["generation"] if generation is None else generation
+    expected = pool_authority_record(kind, host, backend_id, expected_generation)
+    if data != json.dumps(expected, sort_keys=True, separators=(",", ":")):
+        raise ValueError("mismatched transcript pool authority")
+    return expected["generation"]
 
 
 def pool_marker_generation(marker: bytes) -> str | None:
@@ -747,9 +827,16 @@ def pool_rows(document, snapshot, *, generation=None):
         ))
     ):
         raise ValueError("invalid or mismatched transcript manifest")
+    return capture_rows(document["captures"])
+
+
+def capture_rows(captures):
+    """Validate and return rows shared by dated and seed inventories."""
+    if not isinstance(captures, list):
+        raise ValueError("invalid transcript capture inventory")
     seen = set()
     rows = []
-    for row in document["captures"]:
+    for row in captures:
         if (
             not isinstance(row, list)
             or len(row) != 3
@@ -767,7 +854,7 @@ def pool_rows(document, snapshot, *, generation=None):
     return rows
 
 
-def pool_manifest(directory, target, snapshot, scratch, password):
+def pool_manifest(directory, target, snapshot, scratch, password, *, generation=None):
     document, authenticated = capture_index(directory, scratch, password)
     checkpoint = CaptureCheckpoint(directory, scratch, password, document, authenticated)
     _, failures = attest_captures(directory, scratch, password, document, checkpoint)
@@ -776,7 +863,10 @@ def pool_manifest(directory, target, snapshot, scratch, password):
     if failures:
         raise ValueError("; ".join(failures))
     rows = []
-    for source in sorted(directory.glob("*.gpg")):
+    selected = sorted(source for source in directory.iterdir() if source.suffix == ".gpg")
+    if {source.name for source in selected} != document["captures"].keys():
+        raise ValueError("transcript capture inventory changed after authentication")
+    for source in selected:
         if source.is_symlink() or not source.is_file() or not _CAPTURE_NAME.fullmatch(source.name):
             raise ValueError("invalid local transcript capture")
         before = fingerprint(source.stat())
@@ -789,7 +879,9 @@ def pool_manifest(directory, target, snapshot, scratch, password):
             raise ValueError("capture changed while building manifest")
         rows.append([source.name, object_id, before[2]])
     document = {"version": 1, "snapshot": snapshot, "captures": rows}
-    pool_rows(document, snapshot)
+    if generation is not None:
+        document.update(version=2, host=snapshot.rsplit("/", 1)[0], generation=generation)
+    pool_rows(document, snapshot, generation=generation)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-manifest-") as temp:
         plain = Path(temp) / "manifest.json"
         plain.write_text(json.dumps(document))
@@ -798,9 +890,7 @@ def pool_manifest(directory, target, snapshot, scratch, password):
 
 
 def pool_read(source, snapshot, scratch, password, *, generation=None):
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-manifest-") as temp:
-        plain = Path(temp) / "manifest.json"
-        crypt(source, plain, password, decrypt=True)
+    with decrypted_payload(source, scratch, password) as plain:
         return pool_rows(json.loads(plain.read_text()), snapshot, generation=generation)
 
 
@@ -870,6 +960,8 @@ def main():
             "pool-verify",
             "pool-gc",
             "pool-missing",
+            "pool-write-authority",
+            "pool-read-authority",
         ),
     )
     parser.add_argument("source")
@@ -879,6 +971,9 @@ def main():
     parser.add_argument("--project")
     parser.add_argument("--snapshot")
     parser.add_argument("--generation")
+    parser.add_argument("--host")
+    parser.add_argument("--backend-id")
+    parser.add_argument("--record-kind", choices=("locator", "generation"))
     parser.add_argument("--object-id")
     parser.add_argument("--size", type=int)
     parser.add_argument("--selected", type=Path)
@@ -912,17 +1007,32 @@ def main():
             print(generation)
         return 0
     password = sys.stdin.buffer.read()
+    if args.operation in ("pool-write-authority", "pool-read-authority"):
+        authority_args = (
+            Path(args.source), args.record_kind, args.host, args.backend_id, args.generation,
+            args.scratch, password,
+        )
+        if args.operation == "pool-write-authority":
+            pool_write_authority(*authority_args)
+        else:
+            print(pool_read_authority(*authority_args))
+        return 0
     if args.operation in ("pool-manifest", "pool-read"):
         if args.operation == "pool-manifest":
             rows = pool_manifest(
-                Path(args.source), args.destination, args.snapshot, args.scratch, password
+                Path(args.source), args.destination, args.snapshot, args.scratch, password,
+                generation=args.generation,
             )
+            if args.project is not None:
+                warn_restore_conflict(Path(args.source), rows, args.project, args.scratch, password)
         else:
             rows = pool_read(
                 Path(args.source), args.snapshot, args.scratch, password, generation=args.generation
             )
         for row in rows:
             print("\t".join(map(str, row)))
+        if args.operation == "pool-manifest" and args.generation is not None:
+            print(".")
         return 0
     if args.operation == "backup":
         return backup(Path(args.source), args.destination, args.scratch, password, args.project)

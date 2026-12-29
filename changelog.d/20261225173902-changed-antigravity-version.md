@@ -1,0 +1,1 @@
+- Pin the optional managed Antigravity Linux x64 release to 1.6.2.

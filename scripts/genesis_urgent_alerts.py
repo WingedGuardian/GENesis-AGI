@@ -8,7 +8,9 @@ maintains session-scoped state files:
 2. Charter drift tag ([Charter: … | open: N]; chartered sessions only)
 3. MCP recorded-revision nudge — when its captured revision differs from the
    configured runtime checkout; loaded bytes remain unverified; throttled
-4. Rolling buffer of the last few user messages (for session bookmarks)
+4. Rolling buffer of the owner's last few prompts (for session bookmarks),
+   including the lines typed under a forwarded side-agent note; task
+   notifications, peer messages and other harness turns are not buffered
 5. /shelve|/unshelve soft hint
 
 This hook does NOT inject Telegram-style OUTREACH alerts into the prompt —
@@ -155,8 +157,41 @@ def _emit_temporal_context(session_id: str, now: datetime) -> None:
     _say(f"[{' | '.join(parts)}]")
 
 
+def _owner_text(prompt: str) -> str:
+    """The part of ``prompt`` the owner wrote: typed, pasted or sent through a
+    channel, or the lines typed under a forwarded side-agent note; "" when none
+    of it is theirs.
+
+    Judged on the whole prompt, before it is cut for the buffer (a cut
+    notification has no closing tag and would read as the owner's). A task
+    notification, a peer session's message, a side-agent note with nothing
+    typed under it, a usage-limit continuation and a harness line are not the
+    owner's. The whole prompt when the classifier cannot be used, which buffers
+    every prompt as before it existed; stderr says so, so a buffer filling with
+    harness text again is explained.
+    """
+    try:
+        from genesis.memory.turn_kind import owner_text
+
+        return owner_text(prompt)
+    except Exception as exc:  # noqa: BLE001 - any failure falls back to buffering
+        print(
+            f"genesis_urgent_alerts: turn kind unavailable ({type(exc).__name__}); "
+            "buffering every prompt",
+            file=sys.stderr,
+        )
+        return prompt
+
+
 def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
-    """Append user message to session-scoped rolling buffer."""
+    """Stamp this turn's time, and append the owner's prompt to the
+    session-scoped rolling buffer.
+
+    Only the owner's own text is buffered (``_owner_text``): session
+    end builds its bookmark and topic from this file, and the stop hook reads
+    its last line as this turn's prompt when the line's timestamp equals the
+    stamp written here.
+    """
     session_dir = _session_dir(session_id)
     if session_dir is None:
         return
@@ -169,9 +204,13 @@ def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
     with contextlib.suppress(OSError):
         last_prompt_file.write_text(now.isoformat())
 
+    text = _owner_text(prompt)
+    if not text:
+        return
+
     # Append truncated message to rolling buffer
     entry = json.dumps({
-        "text": prompt[:_MAX_MSG_LENGTH],
+        "text": text[:_MAX_MSG_LENGTH],
         "timestamp": now.isoformat(),
     })
 
@@ -328,7 +367,10 @@ def _emit_charter_tag(session_id: str) -> None:
         finally:
             conn.close()
         mission, origin, compactions = row[0], row[1], row[2] or 0
-        label = (mission or "").strip()
+        # One line, like the ledger rows below: any session may write a
+        # foreground session's mission, and a kept newline would print a line
+        # of its own that reads as Genesis's.
+        label = " ".join((mission or "").split())
         first_line = next((ln for ln in (origin or "").strip().splitlines() if ln.strip()), "")
         if not label and not first_line:
             # A STUB row: the PreCompact hook creates the row and fills the
@@ -587,7 +629,7 @@ def main() -> None:
         # 1b. MCP recorded-revision difference (throttled; read failure is silent).
         _emit_staleness_nudge(session_id, now)
 
-    # 2. Buffer user message for bookmarks
+    # 2. Stamp the turn; buffer the prompt for bookmarks when it is the owner's
     if session_id and prompt:
         _buffer_message(session_id, prompt, now)
 
