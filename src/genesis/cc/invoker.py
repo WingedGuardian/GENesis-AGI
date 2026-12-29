@@ -4236,10 +4236,6 @@ class CCInvoker:
             output = replace(
                 output,
                 tools_used=None if oversized_dropped else tuple(tools_seen),
-                # The last assistant stop reason on the wire outranks one the
-                # result line asserted; with neither, output.stop_reason
-                # (from the result) already stands.
-                stop_reason=last_stop_reason or output.stop_reason,
             )
             # When CC uses extended thinking, the result field can be empty
             # but the actual response was emitted as text events during streaming
@@ -4385,7 +4381,6 @@ class CCInvoker:
             bg_truncated=bg_truncated,
             tools_used=tuple(tools_seen),
             stream_lines_dropped=oversized_dropped,
-            stop_reason=last_stop_reason,
         )
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
@@ -4479,7 +4474,6 @@ class CCInvoker:
             model_requested=str(inv.model),
             downgraded=downgraded,
             via_proxy=bool(inv.anthropic_base_url),
-            stop_reason=_clean_stop_reason(result_data.get("stop_reason")),
         )
 
     def _parse_output(self, raw: str, inv: CCInvocation, elapsed_ms: int) -> CCOutput:
