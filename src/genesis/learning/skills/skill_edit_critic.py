@@ -1,15 +1,17 @@
 """Skill-edit Critic — shadow screen for self-proposed SKILL.md edits.
 
-Under propose-only, autonomous skill-evolution never writes a skill file.
-Every proposal — MINOR or larger — is staged for human review through the
-normal worktree/PR flow. The structural validator result, the MODERATE+ apply
-recommendation, and the shadow Critic verdict all ride the staged proposal (with
-the full proposed content) so a reviewer can decide.
+The skill-evolution pipeline is propose-only (``applicator``): every edit is
+staged for review with a *structural* check (``SkillValidator``). This Critic
+adds a semantic screen for the failure modes of autonomous self-modification —
+reward-hacking, catastrophic forgetting, under-exploration, constraint-stripping
+and fabrication — via the
+``skill_edit_regression`` rubric run through the shared ``LLMJudgeScorer``
+(``judge`` call site → cost tracking + chain fallback + degrade-to-NULL).
 
 SHADOW BY CONSTRUCTION (WS1): :func:`run_critic` only *computes* a verdict; the
-caller (``applicator.apply``) logs it as an observation BEFORE the proposal
-is staged, and never gates it. Never raises — a judge problem must never
-disturb the skill-evolution pass. This mirrors the battle-tested
+caller (``applicator.apply``) logs it as an observation AFTER the edit has
+already been written, and never blocks on it. Never raises — a judge problem
+must never disturb the skill-evolution pass. This mirrors the battle-tested
 ``surplus.quality_judge.run_quality_judge`` wrapper.
 
 Levers: env ``GENESIS_SKILL_EVOLUTION_GATE_OFF`` (hard kill, checked first) and
@@ -56,7 +58,6 @@ def _removed_lines(current_content: str, proposed_content: str) -> str:
     """Lines the edit REMOVED (present in current, absent in proposed).
 
     The primary constraint-strip evidence, computed over the whole documents;
-    the caller caps only this highlight (``_REMOVED_CHAR_BUDGET``), never the
     documents themselves.
     """
     diff = difflib.unified_diff(
