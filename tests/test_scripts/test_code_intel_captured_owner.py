@@ -147,6 +147,8 @@ def verified_binary(path,build,**kwargs): return open('/dev/null','rb')
 def runner_environment():
  # Fixture: this process plays the timer; the unit also carries a private value into the frozen env.
  return dict(os.environ, XDG_RUNTIME_DIR='/run/user/capsule-fixture-private-value')
+def runner_configuration():
+ return runner_environment(),'app.slice'
 ''')
     owner = root / 'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text() + '''

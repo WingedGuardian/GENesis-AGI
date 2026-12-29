@@ -919,8 +919,8 @@ def test_tagged_command_keeps_slash_prefixed_arguments():
 
 
 def test_spec_session_is_not_nudged_by_a_prompt_that_only_mentions_a_spec():
-    """A spec session is the default for an unstated foreground type, decided by
-    the router, so a prompt that merely mentions a spec must not fire the nudge;
+    """Which type a session is, is the router's call (it asks the owner when the
+    type is unnamed), so a prompt that merely mentions a spec must not fire the nudge;
     a PRD prompt still does. Real scorer, this repo's own skill catalog."""
     import generate_skill_catalog as gen
     import skill_injection_hook as hook

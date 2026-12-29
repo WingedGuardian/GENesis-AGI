@@ -1,0 +1,1 @@
+- The Guardian's diagnosis now reports whether genesis-server and qdrant are really running. It had been listing both as "dead" in every diagnosis, because systemd prints the requested properties in its own order.

@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import asdict
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from genesis.memory import graph_expansion
 from genesis.memory.activation import compute_activation
@@ -21,10 +22,14 @@ from genesis.memory.provenance import (
     provenance_descriptor,
     wrap_external_recall,
 )
+from genesis.memory.query_embedding import RecallQuery, prepare_recall_query
 from genesis.security import immunity_shadow
 
 from ..memory import mcp
 from ._scoring import DEFAULT_KB_FLOOR_RATIO, relative_kb_floor
+
+if TYPE_CHECKING:
+    from genesis.memory.retrieval import RecallDeadlines
 
 
 def _memory_mod():
@@ -172,6 +177,9 @@ async def memory_recall(
         source = "both"
 
     pipeline_used = mode  # track which pipeline actually ran
+    # One decision about what of the query may leave the box, shared by the
+    # embedding, the reranker, the DRIFT fallback and corrective grading.
+    recall_query = await prepare_recall_query(query, memory_mod._db)
 
     # Explicit time_range: query event calendar and merge IDs into results
     event_boost_ids: set[str] = set()
@@ -211,6 +219,7 @@ async def memory_recall(
             min_activation=min_activation,
             include_subsystem=include_subsystem,
             only_subsystem=only_subsystem,
+            prepared=recall_query,
         )
         _increment_retrieved(memory_mod._qdrant, results)
     else:
@@ -231,6 +240,7 @@ async def memory_recall(
             rerank=rerank and graph_expansion.reranker_enabled(),
             include_deprecated=include_deprecated,
             event_id_sink=recall_event_sink,
+            prepared=recall_query,
         )
         pipeline_used = "standard"
 
@@ -250,13 +260,13 @@ async def memory_recall(
                     min_activation=min_activation,
                     include_subsystem=include_subsystem,
                     only_subsystem=only_subsystem,
+                    prepared=recall_query,
                 )
                 if len(drift_results) > len(results):
                     logger.info(
-                        "drift_recall fallback: standard=%d → drift=%d results (query=%r)",
+                        "drift_recall fallback: standard=%d → drift=%d results",
                         len(results),
                         len(drift_results),
-                        query[:80],
                     )
                     results = drift_results
                     _increment_retrieved(memory_mod._qdrant, drift_results)
@@ -369,7 +379,8 @@ async def memory_recall(
 
             recall_event_id = await emit_recall_fired(
                 memory_mod._db,
-                query=query,
+                query=recall_query.outbound,
+                query_withheld=recall_query.withheld,
                 result_count=len(results),
                 top_scores=_top_scores,
                 memory_ids=_memory_ids,
@@ -593,6 +604,7 @@ async def memory_recall(
             path="memory",
             pipeline_used=pipeline_used,
             recall_event_id=recall_event_id,
+            prepared=recall_query,
         )
     # Graph expansion (benchmark-proven +12.6pp): merge 1-hop linked neighbors
     # of the recalled top-K — seeded from the retriever's results exactly like
@@ -966,7 +978,9 @@ async def memory_expand(
     from genesis.db.crud import memory as memory_crud
 
     try:
-        attribution = await memory_crud.relay_voice_by_ids(memory_mod._db, [str(p.id) for p in points])
+        attribution = await memory_crud.relay_voice_by_ids(
+            memory_mod._db, [str(p.id) for p in points]
+        )
     except Exception:
         logger.debug("memory_expand relay voice attribution failed", exc_info=True)
     if _no_origin:
@@ -1297,8 +1311,19 @@ async def _proactive_impl(
     stats: dict | None = None,
     defer_side_effects: bool = False,
     trace: dict | None = None,
+    prepared: RecallQuery | None = None,
+    deadlines: RecallDeadlines | None = None,
 ) -> list[dict]:
     """Cross-session context injection for prompts — shared engine.
+
+    ``deadlines``: the prompt-time budget, from the proactive endpoint only
+    (``proactive.partial_results`` on). Forwarded to ``recall`` (its lanes run
+    side by side; rerank runs only if its timebox fits) and to graph expansion (the
+    neighbour lookup is cut at ``deadlines.final``). None is today's behaviour.
+
+    ``prepared``: the request's decision about ``current_message`` when the
+    caller already made it (the proactive endpoint embeds first); ``recall()``
+    makes it otherwise.
 
     ``limit`` bounds the ORGANIC (query-ranked) results. When graph expansion
     is live, up to ``proactive_max_neighbors`` (default 2, settings-capped)
@@ -1362,6 +1387,8 @@ async def _proactive_impl(
         extra_fts_terms=extra_fts_terms,
         defer_side_effects=defer_side_effects,
         trace=trace,
+        prepared=prepared,
+        **({"deadlines": deadlines} if deadlines is not None else {}),
         skip_writeback=lambda r: (
             immunity_shadow.should_enforce_drop(
                 gate="injection",
@@ -1473,6 +1500,7 @@ async def _proactive_impl(
         # tool (defer_side_effects=False) keeps the inline write.
         defer_metric=defer_side_effects,
         stats=stats,
+        **({"deadline": deadlines.final} if deadlines is not None else {}),
     )
     if trace is not None:
         trace["graph_mode"] = graph_expansion.expansion_mode()

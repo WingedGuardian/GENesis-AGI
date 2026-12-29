@@ -97,6 +97,8 @@ def _orchestrate(
     fake.chmod(0o755)
     fields = {f for _, f, _, _ in string.Formatter().parse(updates._ORCHESTRATOR_TEMPLATE) if f}
     values = dict.fromkeys(fields, "x")
+    # The values the script spreads into a launch env must be mappings.
+    values.update(single_turn_env={}, update_shell_env={}, disallowed_tools="Agent(fork)")
     values.update(
         summary_file=str(summary),
         escalation_file=str(escalation),

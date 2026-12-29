@@ -1,0 +1,1 @@
+- An aborted entity-resolution pass still refreshes the in-memory graph when an earlier chunk already wrote a merge or a contradiction link, so readers in the same process do not keep the picture from before those writes.

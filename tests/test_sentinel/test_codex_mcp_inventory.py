@@ -74,6 +74,25 @@ async def test_sample_records_failed_or_absent_inventory(monkeypatch, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("alarm_line", "shadow_line"), [(3000, 4096), (2048, 4096), (None, None)])
+async def test_the_shadow_comparison_keeps_its_ram_swap_line(monkeypatch, alarm_line, shadow_line):
+    """The shadow evidence measures RAM+swap, so it is compared with its own
+    RAM+swap line whatever the alarm's (proportional) line is set to, and with
+    none when the alarm is off."""
+    monkeypatch.delenv("GENESIS_CODEX_MCP_INVENTORY_DISABLED", raising=False)
+    monkeypatch.setattr(codex_mcp_inventory, "_latest", None)
+    monkeypatch.setattr(codex_mcp_stop, "load_mode", lambda: "propose_only")
+    monkeypatch.setattr(codex_mcp_stop, "load_propose_at_mb", lambda: alarm_line)
+    monkeypatch.setattr(codex_mcp_inventory, "collect", AsyncMock(return_value=Inventory("fixture", "absent")))
+    bus = AsyncMock()
+
+    await codex_mcp_inventory.sample(bus)
+
+    assert bus.emit.call_args.kwargs["paging"]["threshold_mb"] == shadow_line
+    assert codex_mcp_stop.SHADOW_RAM_SWAP_LINE_MB == 4096
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("same_daemon", [True, False])
 async def test_inventory_reads_only_the_scanned_daemon(tmp_path, monkeypatch, same_daemon):
     path = tmp_path / "fixture.sock"

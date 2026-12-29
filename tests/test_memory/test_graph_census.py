@@ -407,7 +407,7 @@ def test_an_unloadable_history_reader_leaves_every_server_without_a_verdict(
 ):
     r, _, _ = repo
     _proc(proc_root, 54, [*MCP, "memory"], started=_reflog_times(r)[0][0] + 60)
-    monkeypatch.setattr(census, "_load_serving_commit", lambda: None)
+    monkeypatch.setattr(census.head_reflog, "load_reader", lambda: None)
 
     m = census.build_census(r, proc_root=proc_root)
 
@@ -884,12 +884,12 @@ def test_an_empty_reflog_window_means_head_held_only_head(repo):
     unknown: HEAD held only HEAD."""
     from genesis.memory import graph_census as gc
 
-    reader = gc._load_serving_commit()
+    reader = gc.head_reflog.load_reader()
     r, old, new = repo
-    assert gc._window_held(reader, "", 0.0, new, 0) == [new]
+    assert gc._window_held(gc.head_reflog.HeadReflog("", 0, reader), 0.0, new) == [new]
     reflog = (r / ".git" / "logs" / "HEAD").read_text()
-    assert gc._window_held(reader, reflog, 9e12, new, 0) == [new]  # window after every move
-    held = gc._window_held(reader, reflog, 0.0, new, 0)  # window before every move
+    assert gc._window_held(gc.head_reflog.HeadReflog(reflog, 0, reader), 9e12, new) == [new]  # window after every move
+    held = gc._window_held(gc.head_reflog.HeadReflog(reflog, 0, reader), 0.0, new)  # window before every move
     assert held[-1] == new and old in held
 
 
@@ -956,17 +956,17 @@ def test_a_reflog_gap_or_a_foreign_end_inside_the_window_is_unknown(repo):
     end at HEAD cannot be trusted to list every commit HEAD held."""
     from genesis.memory import graph_census as gc
 
-    reader = gc._load_serving_commit()
+    reader = gc.head_reflog.load_reader()
     a, b, c, d = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
     gap = _reflog_line(a, b, 100) + _reflog_line(c, d, 200)
-    with pytest.raises(reader._Unknown):
-        gc._window_held(reader, gap, 50.0, d, 0)
-    assert gc._window_held(reader, gap, 150.0, d, 0) == [c, d]  # the gap lies before the window
-    with pytest.raises(reader._Unknown):
-        gc._window_held(reader, _reflog_line(a, b, 100), 50.0, c, 0)  # HEAD is not b
+    with pytest.raises(gc.head_reflog.ReflogUnknown):
+        gc._window_held(gc.head_reflog.HeadReflog(gap, 0, reader), 50.0, d)
+    assert gc._window_held(gc.head_reflog.HeadReflog(gap, 0, reader), 150.0, d) == [c, d]  # the gap lies before the window
+    with pytest.raises(gc.head_reflog.ReflogUnknown):
+        gc._window_held(gc.head_reflog.HeadReflog(_reflog_line(a, b, 100), 0, reader), 50.0, c)  # HEAD is not b
     backwards = _reflog_line(a, b, 200) + _reflog_line(b, c, 100)
-    with pytest.raises(reader._Unknown):
-        gc._window_held(reader, backwards, 150.0, c, 0)
+    with pytest.raises(gc.head_reflog.ReflogUnknown):
+        gc._window_held(gc.head_reflog.HeadReflog(backwards, 0, reader), 150.0, c)
 
 
 def test_an_unreadable_history_window_is_never_clean(proc_root, repo, tmp_path, main_venv):
@@ -1014,11 +1014,11 @@ def test_a_window_reaching_past_reflog_expiry_is_unknown(repo):
     that starts before the expiry cutoff cannot be proven complete."""
     from genesis.memory import graph_census as gc
 
-    reader = gc._load_serving_commit()
+    reader = gc.head_reflog.load_reader()
     _, _, new = repo
-    assert gc._window_held(reader, "", 100.0, new, 50) == [new]
-    with pytest.raises(reader._Unknown):
-        gc._window_held(reader, "", 100.0, new, 150)
+    assert gc._window_held(gc.head_reflog.HeadReflog("", 50, reader), 100.0, new) == [new]
+    with pytest.raises(gc.head_reflog.ReflogUnknown):
+        gc._window_held(gc.head_reflog.HeadReflog("", 150, reader), 100.0, new)
 
 
 def test_a_python_naming_the_worker_as_an_argument_is_not_a_worker(
@@ -1157,10 +1157,10 @@ def test_a_detour_in_the_windows_boundary_second_is_counted(repo):
     a window that starts at 100.4."""
     from genesis.memory import graph_census as gc
 
-    reader = gc._load_serving_commit()
+    reader = gc.head_reflog.load_reader()
     a, b = "a" * 40, "b" * 40
     detour = _reflog_line(a, b, 100) + _reflog_line(b, a, 100)
-    assert b in gc._window_held(reader, detour, 100.4, a, 0)
+    assert b in gc._window_held(gc.head_reflog.HeadReflog(detour, 0, reader), 100.4, a)
 # ── carry-forward: a secrets.env edit no longer leaves every server unknown ──
 # A server's switch and database come partly from secrets.env, proven only when
 # the file is unchanged since the server started. Any later edit, even to an

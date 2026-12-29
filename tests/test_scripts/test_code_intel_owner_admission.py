@@ -1,7 +1,7 @@
 """Initial owner policy is read without provider/version/readiness subprocesses."""
 import json
-import os
 import runpy
+import shlex
 import sys
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
@@ -21,45 +21,56 @@ def prepared(tmp_path, monkeypatch):
     modules = snapshot.assemble()
     path = Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_owner_admission.py'
     assert path.is_file(), 'initial owner admission must precede physical launch'
-    namespace = runpy.run_path(str(path))
-    calls = []
-    manager = SimpleNamespace(owner_slice=lambda pid: calls.append(pid) or 'app.slice')
-    return namespace, modules, manager, calls
+    return runpy.run_path(str(path)), modules
 
 
 @pytest.mark.parametrize('provider,route,slice_name', [('cbm', 'inherit', 'app.slice'),
                                                     ('gitnexus', 'capped', 'app-capped.slice')])
 @pytest.mark.parametrize('mode,wall', [('fast', 3600), ('moderate', 3600), ('full', 14400)])
 def test_default_policy_preserves_existing_effective_controls(tmp_path, monkeypatch, provider, route, slice_name, mode, wall):
-    namespace, modules, manager, calls = prepared(tmp_path, monkeypatch)
-    value = namespace['policy'](modules, provider, mode, manager, {})
+    namespace, modules = prepared(tmp_path, monkeypatch)
+    value = namespace['policy'](modules, provider, mode, {}, 'app.slice')
     assert (value['route'], value['slice'], value['wall_seconds']) == (route, slice_name, wall)
     assert value['io_weight'] == '20' and value['cpu_quota'] == '200%'
     assert value['sibling_reserve_bytes'] == value['cache_reserve_bytes'] == 2 * 1024**3
     assert value['watchdog'] == dict(interval='15', warmup_interval='5', warmup_seconds='30',
         load_max='4', iowait_max='25', bad_samples='2', continuous_pause_max='600')
-    assert calls == ([os.getpid()] if provider == 'cbm' else [])
 
 
 @pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
 def test_workload_route_needs_no_scope_probe(tmp_path, monkeypatch, provider):
-    namespace, modules, manager, calls = prepared(tmp_path, monkeypatch)
-    value = namespace['policy'](modules, provider, 'full', manager,
-        {'CODE_INTEL_WORKLOAD_SLICE': '1', 'CODE_INTEL_INDEX_IO_WEIGHT': '100'})
+    namespace, modules = prepared(tmp_path, monkeypatch)
+    value = namespace['policy'](modules, provider, 'full',
+        {'CODE_INTEL_WORKLOAD_SLICE': '1', 'CODE_INTEL_INDEX_IO_WEIGHT': '100'}, 'app.slice')
     assert value['route'] == 'workload' and value['slice'] == 'genesis-workload.slice'
-    assert value['io_weight'] == '100' and not calls
+    assert value['io_weight'] == '100'
+
+
+def test_native_launch_explicitly_targets_the_slice_in_the_policy(tmp_path, monkeypatch):
+    namespace, modules = prepared(tmp_path, monkeypatch)
+    policy = namespace['policy'](modules, 'cbm', 'fast', {}, 'app.slice')
+    reserved = {'route': policy['route'], 'slice': policy['slice'], 'unit': 'fixture',
+                'cap_bytes': 8 * 1024**3, 'wall_seconds': policy['wall_seconds']}
+    runtime = {'reservation': reserved, 'policy': policy}
+    monkeypatch.setattr(modules['queued'], 'runtime_inputs', lambda *args: (runtime, None))
+    monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: {})
+    monkeypatch.setattr(modules['systemd'], 'literal_scope_args', lambda **kwargs: [])
+    snapshot = SimpleNamespace(resume_command=lambda *args: ['fixture-reporter', *args])
+    shell = modules['owner'].scope_command(snapshot, modules, 5)
+    argv = shlex.split(shell[-1])
+    assert [arg for arg in argv if arg.startswith('--slice')] == ['--slice=app.slice']
 
 
 @pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
 @pytest.mark.parametrize('field', ['CODE_INTEL_SIBLING_RESERVE_BYTES', 'CODE_INTEL_FILE_CACHE_RESERVE_BYTES'])
 @pytest.mark.parametrize('amount', [0, 2**31 - 1, 2**31 + 1])
 def test_environment_reserves_cannot_lower_the_existing_floor(tmp_path, monkeypatch, provider, field, amount):
-    namespace, modules, manager, _ = prepared(tmp_path, monkeypatch)
+    namespace, modules = prepared(tmp_path, monkeypatch)
     if amount < 2**31:
         with pytest.raises(ValueError):
-            namespace['policy'](modules, provider, 'full', manager, {field: str(amount)})
+            namespace['policy'](modules, provider, 'full', {field: str(amount)}, 'app.slice')
     else:
-        selected = namespace['policy'](modules, provider, 'full', manager, {field: str(amount)})
+        selected = namespace['policy'](modules, provider, 'full', {field: str(amount)}, 'app.slice')
         key = 'sibling_reserve_bytes' if field == 'CODE_INTEL_SIBLING_RESERVE_BYTES' else 'cache_reserve_bytes'
         assert selected[key] == amount
 
@@ -71,9 +82,9 @@ def test_environment_reserves_cannot_lower_the_existing_floor(tmp_path, monkeypa
     ('CODE_INTEL_WATCHDOG_INTERVAL', 'nan'), ('CODE_INTEL_SIBLING_RESERVE_BYTES', '-1'),
     ('CODE_INTEL_INDEX_DISABLE', '1')])
 def test_invalid_or_disabled_policy_cannot_reach_reservation(tmp_path, monkeypatch, field, value):
-    namespace, modules, manager, _ = prepared(tmp_path, monkeypatch)
+    namespace, modules = prepared(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
-        namespace['policy'](modules, 'cbm', 'full', manager, {field: value})
+        namespace['policy'](modules, 'cbm', 'full', {field: value}, 'app.slice')
 
 
 def test_scope_control_environment_uses_full_reserved_inputs(tmp_path, monkeypatch):
@@ -94,7 +105,7 @@ def test_scope_control_environment_uses_full_reserved_inputs(tmp_path, monkeypat
     assert 'CODE_INTEL_CHILD_REFUSAL_MARKER' not in selected
 
 
-def runtime_case(queue, tmp_path, monkeypatch):
+def runtime_case(queue, tmp_path, monkeypatch, *, stub_runner=True):
     root, source, snapshot = case(tmp_path, monkeypatch, 'runner')
     # Use ONE captured module universe, never the earlier setup importer.
     # case() selects a new scratch GENESIS_HOME; explicitly upgrade only it.
@@ -129,10 +140,11 @@ def runtime_case(queue, tmp_path, monkeypatch):
     monkeypatch.setattr(modules['managed'], 'lifecycle_lock', lambda **kwargs: nullcontext())
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(PATH='/usr/bin:/bin',
         INVOCATION_ID='a' * 32, SYNTHETIC_RUNTIME_VALUE='caller-only'))
-    monkeypatch.setattr(modules['unit'], 'runner_environment',
-                        lambda: dict(PATH='/fixture-hidden/bin:/usr/bin:/bin', HOME=str(tmp_path)))
-    manager = SimpleNamespace(owner_slice=lambda pid: 'app.slice')
-    selected = namespace['policy'](modules, 'cbm', 'fast', manager, {})
+    if stub_runner:
+        runner = dict(PATH='/fixture-hidden/bin:/usr/bin:/bin', HOME=str(tmp_path))
+        monkeypatch.setattr(modules['unit'], 'runner_environment', lambda: dict(runner))
+        monkeypatch.setattr(modules['unit'], 'runner_configuration', lambda: (dict(runner), 'app.slice'))
+    selected = namespace['policy'](modules, 'cbm', 'fast', {}, 'app.slice')
     return namespace, snapshot, modules, claimed, settings, selected, streams
 
 
@@ -232,26 +244,65 @@ def test_policy_lookup_is_bracketed_by_original_owner_birth(queue, tmp_path, mon
                                        else original_owner[field][:-1] + ('0' if original_owner[field][-1] != '0' else '1'))}
     calls = []
 
-    def owner_slice(pid):
-        assert pid == original_owner['pid']
+    def select_policy(modules, provider, mode, environment, runner_slice):
+        # Isolate the main's identity bracket; policy/locks have separate tests.
+        assert runner_slice == 'app.slice'
         calls.append('lookup')
         monkeypatch.setattr(queue._recovery, 'owner_identity', lambda: changed)
-        return 'app.slice'
-
-    def select_policy(modules, provider, mode, manager, environment):
-        # Isolate the main's identity bracket; policy/locks have separate tests.
-        assert manager.owner_slice(os.getpid()) == 'app.slice'
         return selected
 
     globals_ = namespace['main'].__globals__
     monkeypatch.setitem(globals_, 'repository_lock', lambda *args: nullcontext())
     monkeypatch.setitem(globals_, 'policy', select_policy)
-    monkeypatch.setattr(modules['scope'], 'ScopeManager', lambda *args, **kwargs:
-                        SimpleNamespace(owner_slice=owner_slice))
+    monkeypatch.setattr(modules['scope'], 'ScopeManager', lambda *args, **kwargs: SimpleNamespace())
     monkeypatch.setitem(globals_, 'reserve_runtime', lambda *args, **kwargs: pytest.fail('changed birth reached CAS'))
     assert namespace['main'](snapshot, modules, json.dumps(claimed['context']), 'fast', str(settings)) == 76
     assert calls == ['lookup']
     assert queue.execution_status(claimed['context'])['launch_reservation'] is None
+
+
+def test_one_runner_read_supplies_the_switches_and_the_slice(queue, tmp_path, monkeypatch):
+    """Devin on #5780: a reload between two reads cannot mix runner generations."""
+    namespace, snapshot, modules, claimed, settings, _, _ = runtime_case(
+        queue, tmp_path, monkeypatch, stub_runner=False)
+    runner, reads, decisions = 'genesis-code-intel.service', [], []
+    generations = [([], 'app.slice'), (['CODE_INTEL_INDEX_DISABLE=1'], 'reloaded.slice')]
+
+    def strings(data):
+        return {'type': 'as', 'data': data}
+
+    def bus(path, interface, method, *args, timeout=30):
+        if method == 'LoadUnit':
+            assert args == ('s', runner)
+            return {'type': 'o', 'data': ['/org/freedesktop/systemd1/unit/runner']}
+        if method == 'Get':
+            return {'type': 'v', 'data': [strings(['PATH=/usr/bin:/bin'])]}
+        assert method == 'GetAll'
+        if args[1].endswith('.Unit'):
+            return {'type': 'a{sv}', 'data': [{'Id': {'type': 's', 'data': runner},
+                'LoadState': {'type': 's', 'data': 'loaded'}, 'InvocationID': {'type': 'ay', 'data': []}}]}
+        assert args[1].endswith('.Service')
+        environment, slice_name = generations[min(len(reads), 1)]
+        reads.append(slice_name)  # each Service read is a later daemon-reload generation
+        return {'type': 'a{sv}', 'data': [{'Environment': strings(environment), 'UnsetEnvironment': strings([]),
+            'EnvironmentFiles': {'type': 'a(sb)', 'data': []}, 'PassEnvironment': strings([]),
+            'Slice': {'type': 's', 'data': slice_name}}]}
+
+    globals_ = namespace['main'].__globals__
+    original = globals_['policy']
+
+    def recorded(*args):
+        try:
+            decisions.append(original(*args)['slice'])
+        except ValueError as error:
+            decisions.append(error)
+        raise ValueError('decision recorded')
+
+    monkeypatch.setattr(modules['unit'], 'bus_call', bus)
+    monkeypatch.setitem(globals_, 'repository_lock', lambda *args: nullcontext())
+    monkeypatch.setitem(globals_, 'policy', recorded)
+    assert namespace['main'](snapshot, modules, json.dumps(claimed['context']), 'fast', str(settings)) == 76
+    assert (decisions, reads) == (['app.slice'], ['app.slice'])
 
 
 @pytest.mark.parametrize('fault', [None, 'runtime', 'random', 'signal'])

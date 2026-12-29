@@ -477,6 +477,10 @@ class CCInvocation:
     no_session_persistence: bool = False
     # Server-only containment policy; never populated from a peer payload.
     peer_segment: object | None = field(default=None, repr=False)
+    # A same-owner managed peer turn (#5933): its span settings variant pins the
+    # helper caps and registers the wrap-up hook (cc/turn_deadline.py). Set only
+    # by the managed runner at launch; a contained segment refuses it.
+    managed_turn: bool = False
 
     def __post_init__(self) -> None:
         if self.peer_segment is not None:
@@ -561,6 +565,12 @@ class CCOutput:
     # user and/or a cc.bg_truncated observability event — so the silent-death
     # class (2026-07-20 deep-research) can never recur unremarked.
     bg_truncated: bool = False
+    # Set when the run showed signs of a later turn (#5948): "later_result"
+    # (the result taken is not the run's first) or "background_task" (the
+    # stream listed a background task before it). Empty otherwise. Reported by
+    # the invoker as one WARNING and one cc.later_turn event
+    # (genesis.cc.later_turn); it changes nothing else about the output.
+    later_turn: str = ""
     # Tool names the RUNTIME observed, in first-seen order, from the stream's
     # `tool_use` events. Out-of-band by construction: the model's own text
     # cannot write this, whereas scraping tool names out of `text` cannot tell

@@ -1,0 +1,1 @@
+- **A background-ceiling fallback no longer reports a partial tool list as complete.** When a streamed session is cut off at the background wait ceiling after an oversized event was dropped, the run now reports no tool inventory instead of only the tools that survived the drop — so triage is no longer told a truncated list is the whole list (or that no tools ran when some did).

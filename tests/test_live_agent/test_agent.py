@@ -150,6 +150,8 @@ async def test_options_keep_claude_codes_prompt_and_every_settings_source(tmp_pa
     assert "--system-prompt" not in cmd  # an empty one would wipe Claude Code's prompt
     assert not any(a.startswith("--setting-sources") for a in cmd)
     assert "--resume=abc" in cmd
+    # No fork subagents, and only forks: the exact rule reaches the CLI.
+    assert cmd[cmd.index("--disallowedTools") + 1] == "Agent(fork)"
 
 
 async def test_refuses_any_initiator_but_the_owner_cli(tmp_path):

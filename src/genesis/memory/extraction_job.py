@@ -26,12 +26,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aiosqlite
 
+from genesis.db.schema._tables import TABLES as _SCHEMA_TABLES
 from genesis.env import cc_project_dir, voice_transcript_dir
 from genesis.learning.corrections import messages_before as correction_lookback
 from genesis.learning.corrections import owner_turns
@@ -143,23 +145,153 @@ async def _lesson_cap_left(
     valid JSON is not counted (the CASE keeps ``json_extract``, which would
     raise, off it).
     ``shadow`` also counts the lessons shadow mode recorded for the session, so
-    shadow makes the same number of builder calls live would.
+    shadow makes the same number of builder calls live would. Live reservations
+    held by a concurrent builder (#4965, see ``_reserve_lesson_cap``) also count
+    as used, so a caller checking the cap does not spend a slot another worker
+    is already building against.
     """
-    since = datetime.now(UTC) - _LESSON_CAP_WINDOW
+    now = datetime.now(UTC)
+    since = now - _LESSON_CAP_WINDOW
     cursor = await db.execute(
-        "SELECT COUNT(*) FROM procedural_memory"
-        " WHERE COALESCE(created_session_id, CASE WHEN json_valid(source)"
-        " THEN json_extract(source, '$.session_id') END) = ?"
-        " AND datetime(created_at) >= datetime(?)",
+        "SELECT COUNT(*) FROM procedural_memory" + _CAP_COUNT_WHERE,  # noqa: S608
         (cc_session_id, since.isoformat()),
     )
     row = await cursor.fetchone()
     used = row[0] if row else 0
+    used += await _active_reserved_slots(db, cc_session_id, now)
     if shadow:
         from genesis.learning.procedural.lesson_builder_config import shadow_count
 
         used += await asyncio.to_thread(shadow_count, cc_session_id, since)
     return max(0, cap - used)
+
+
+async def _active_reserved_slots(
+    db: aiosqlite.Connection, cc_session_id: str, now: datetime,
+) -> int:
+    """Slots live reservations currently hold for the session. A database that
+    predates the reservations table has none held, rather than failing a cap
+    check that worked before the table existed."""
+    try:
+        cursor = await db.execute(
+            "SELECT COALESCE(SUM(slots), 0) FROM lesson_cap_reservations"
+            " WHERE cc_session_id = ? AND datetime(expires_at) > datetime(?)",
+            (cc_session_id, now.isoformat()),
+        )
+        row = await cursor.fetchone()
+    except Exception as exc:
+        if "lesson_cap_reservations" not in str(exc):
+            raise
+        return 0
+    return int(row[0]) if row else 0
+
+
+# The cap's count of one session's stored lessons in the window, shared by
+# ``_lesson_cap_left`` and the reservation guard below so the two cannot drift.
+# A constant with bound placeholders only -- never interpolated with input.
+_CAP_COUNT_WHERE = (
+    " WHERE COALESCE(created_session_id, CASE WHEN json_valid(source)"
+    " THEN json_extract(source, '$.session_id') END) = ?"
+    " AND datetime(created_at) >= datetime(?)"
+)
+
+# How long a cap reservation may outlive its builder call. One call is bounded
+# by JUDGE_TIMEOUT_SECS (300s); this covers that plus a transcript parse/model
+# stall either side of it, and frees a crashed holder's slots at expiry instead
+# of leaking them for the whole cap window.
+_LESSON_CAP_RESERVATION_TTL = timedelta(minutes=15)
+
+
+async def _reserve_lesson_cap(
+    db: aiosqlite.Connection, cc_session_id: str, cap: int, *, shadow: bool = False,
+) -> tuple[str | None, int]:
+    """Atomically reserve this session's remaining lesson-cap slots (#4965).
+
+    Returns ``(token, slots)``; ``slots`` is 0 (and the token None) when the cap
+    is spent or another worker already holds the slots that are left. The
+    guard is one ``INSERT ... SELECT`` counting stored lessons plus live
+    reservations, so two workers on separate connections cannot both take the
+    last slot: SQLite serialises the write and the second statement sees the
+    first's row. Non-blocking by design: the loser learns "cap spent" now and
+    leaves its rebuild queued (whole drain) or held (incremental) for a later
+    cycle, instead of waiting on a builder call that may run for minutes.
+    ``shadow`` also counts the session's shadow records as used, as
+    ``_lesson_cap_left`` does. The caller deletes the reservation with
+    :func:`_release_lesson_cap` when its builder call ends; stored lessons
+    then count against the cap themselves.
+
+    The ``commit()`` below is load-bearing, and it is not free: it publishes
+    the reservation to other connections before the minutes-long builder
+    call, and it commits anything else the caller left pending on this
+    connection. A caller must therefore hold no uncommitted writes it
+    expects to stay uncommitted across the call. That holds at every call
+    site today: the whole-session cycle reaches here only after the
+    watermark, session-index and tool-outcome writes above each self-commit
+    (the deferred ``memory_events`` inserts included, per the note in the
+    builder's ``except`` handler); the rebuild drain reserves before its
+    ``claim_pending`` with only reads before it in that iteration; and the
+    incremental judge commits each part's stored lessons and marker advance
+    before reserving for the next. A future caller with writes in flight
+    must commit or roll them back before reserving.
+    """
+    if not cc_session_id or cap <= 0:
+        return None, 0
+    now = datetime.now(UTC)
+    since = now - _LESSON_CAP_WINDOW
+    extra = 0
+    if shadow:
+        from genesis.learning.procedural.lesson_builder_config import shadow_count
+
+        extra = await asyncio.to_thread(shadow_count, cc_session_id, since)
+    token = uuid.uuid4().hex
+    # Belt for pre-migration databases (kept deliberately): the table arrives
+    # with create_all_tables/migration 20261212184531, but a database created
+    # before either must not fail the build it guards.
+    await db.execute(_SCHEMA_TABLES["lesson_cap_reservations"])
+    await db.execute(
+        "DELETE FROM lesson_cap_reservations"
+        " WHERE datetime(expires_at) <= datetime(?)",
+        (now.isoformat(),),
+    )
+    # Run and consume the RETURNING statement as one operation: on the shared
+    # server connection, execute() releases the lock before a separate fetch,
+    # and another coroutine's commit would then meet a statement in progress.
+    rows = await db.execute_fetchall(
+        "WITH counts(used) AS (SELECT"  # noqa: S608
+        " (SELECT COUNT(*) FROM procedural_memory" + _CAP_COUNT_WHERE + ")"
+        " + ?"
+        " + (SELECT COALESCE(SUM(slots), 0) FROM lesson_cap_reservations"
+        "   WHERE cc_session_id = ? AND datetime(expires_at) > datetime(?)))"
+        " INSERT INTO lesson_cap_reservations"
+        " (token, cc_session_id, slots, created_at, expires_at)"
+        " SELECT ?, ?, ? - used, ?, ? FROM counts WHERE ? - used > 0"
+        " RETURNING slots",
+        (
+            cc_session_id, since.isoformat(), extra,
+            cc_session_id, now.isoformat(),
+            token, cc_session_id, cap, now.isoformat(),
+            (now + _LESSON_CAP_RESERVATION_TTL).isoformat(), cap,
+        ),
+    )
+    await db.commit()
+    if not rows:
+        return None, 0
+    return token, int(rows[0][0])
+
+
+async def _release_lesson_cap(db: aiosqlite.Connection, token: str | None) -> None:
+    """Free a reservation from :func:`_reserve_lesson_cap`; never raises.
+
+    A failed release only delays the slots until ``expires_at``, so it is
+    logged and swallowed rather than failing a build that already stored.
+    """
+    if not token:
+        return
+    try:
+        await db.execute("DELETE FROM lesson_cap_reservations WHERE token = ?", (token,))
+        await db.commit()
+    except Exception:
+        logger.warning("Lesson cap reservation release failed for %s", token, exc_info=True)
 
 
 async def _segment_shadow(
@@ -887,31 +1019,86 @@ async def run_extraction_cycle(
                 )
                 shadow = builder_mode == "shadow"
                 cap_left = 0
+                reservation_token: str | None = None
                 if builder_mode != "off":
-                    cap_left = await _lesson_cap_left(
-                        db, cc_session_id, max_procedures_per_session, shadow=shadow,
+                    # Reserve atomically (#4965): a plain count is stale while
+                    # another worker's builder is still running on this session.
+                    # Snapshot live reservations first: a holder that releases
+                    # between this read and a failed reserve must still count
+                    # as contention below, not as a genuinely exhausted cap.
+                    contended = (
+                        await _active_reserved_slots(db, cc_session_id, datetime.now(UTC)) > 0
                     )
-                    if cap_left == 0:
-                        logger.info(
-                            "Procedure builder skipped for %s: %d lessons already "
-                            "built from it in the last 24h",
-                            session_id, max_procedures_per_session,
+                    try:
+                        reservation_token, cap_left = await _reserve_lesson_cap(
+                            db, cc_session_id, max_procedures_per_session, shadow=shadow,
                         )
+                    except aiosqlite.OperationalError as exc:
+                        if shadow or "locked" not in str(exc).lower():
+                            raise
+                        reservation_token, cap_left = None, 0
+                        await _enqueue_procedure_rebuild(
+                            db, session_id, cc_session_id,
+                            trigger="candidates" if session_candidates else "score",
+                        )
+                        logger.warning(
+                            "Procedure builder skipped for %s: lesson cap reservation "
+                            "hit transient SQLite lock; re-queued for rebuild",
+                            session_id,
+                        )
+                    else:
+                        if cap_left == 0:
+                            # Distinguish temporary reservation contention from a
+                            # genuinely exhausted cap. The watermark already
+                            # advanced above, so a cycle that merely skips while
+                            # another worker holds the slots loses the newer
+                            # content for good (later cycles with no new messages
+                            # never reach the builder). On contention, enqueue a
+                            # live rebuild so the session is reconsidered once the
+                            # holder releases -- as the incremental path does on
+                            # ``held:cap``. Shadow is never queued: the drain runs
+                            # only live and would store what shadow must not (see
+                            # the ``except`` handler below).
+                            contended = contended or (
+                                await _active_reserved_slots(
+                                    db, cc_session_id, datetime.now(UTC),
+                                ) > 0
+                            )
+                            if contended and not shadow:
+                                await _enqueue_procedure_rebuild(
+                                    db, session_id, cc_session_id,
+                                    trigger="candidates" if session_candidates else "score",
+                                )
+                            elif contended:
+                                logger.info(
+                                    "Procedure builder skipped for %s: another worker "
+                                    "holds its remaining cap slots; not queued (shadow)",
+                                    session_id,
+                                )
+                            else:
+                                logger.info(
+                                    "Procedure builder skipped for %s: %d lessons already "
+                                    "built from it in the last 24h; cap genuinely exhausted",
+                                    session_id, max_procedures_per_session,
+                                )
                 if cap_left:
-                    from genesis.learning.procedural.judge import (
-                        JUDGE_TIMEOUT_SECS,
-                        judge_multi_procedure,
-                    )
+                    try:
+                        from genesis.learning.procedural.judge import (
+                            JUDGE_TIMEOUT_SECS,
+                            judge_multi_procedure,
+                        )
 
-                    stored_ids = await asyncio.wait_for(
-                        judge_multi_procedure(
-                            db, spine, haystack, struggle_score, router,
-                            source_session_id=cc_session_id,
-                            max_new=cap_left,
-                            shadow=shadow,
-                        ),
-                        timeout=JUDGE_TIMEOUT_SECS,
-                    )
+                        stored_ids = await asyncio.wait_for(
+                            judge_multi_procedure(
+                                db, spine, haystack, struggle_score, router,
+                                source_session_id=cc_session_id,
+                                max_new=cap_left,
+                                shadow=shadow,
+                            ),
+                            timeout=JUDGE_TIMEOUT_SECS,
+                        )
+                    finally:
+                        await _release_lesson_cap(db, reservation_token)
                     if shadow:
                         summary["shadow_lessons"] = (
                             summary.get("shadow_lessons", 0) + len(stored_ids)
@@ -1170,15 +1357,30 @@ async def _drain_procedure_rebuilds(
         # The session's cap is spent for now: leave the item pending, with no
         # attempt spent, so a later cycle rebuilds it once the window moves on.
         # Checked before the transcript search, which touches the filesystem.
+        # A whole-session rebuild reserves the cap atomically here (#4965):
+        # ``claim_pending`` below only protects this one item, so a second
+        # worker holding a different item for the same session passed its own
+        # cap check while the first builder was still running and stored over
+        # the cap. The reservation is held until that builder ends; the loser
+        # spends no attempt. Incremental rebuilds reserve per judged part in
+        # ``_judge_from_marker``, so for them this stays the plain early count.
         if cc_session_id in capped:
             continue
-        cap_left = (
-            await _lesson_cap_left(db, cc_session_id, max_procedures_per_session)
-            if cc_session_id else 0
-        )
-        if cc_session_id and cap_left == 0:
-            capped.add(cc_session_id)
-            continue
+        reservation_token: str | None = None
+        if not cc_session_id:
+            cap_left = 0
+        elif incremental:
+            cap_left = await _lesson_cap_left(db, cc_session_id, max_procedures_per_session)
+            if cap_left == 0:
+                capped.add(cc_session_id)
+                continue
+        else:
+            reservation_token, cap_left = await _reserve_lesson_cap(
+                db, cc_session_id, max_procedures_per_session,
+            )
+            if cap_left == 0:
+                capped.add(cc_session_id)
+                continue
 
         transcript_path = (
             _find_transcript(transcript_dir, cc_session_id)
@@ -1187,6 +1389,7 @@ async def _drain_procedure_rebuilds(
         )
         if not transcript_path:
             # Transcript rotated/gone — nothing to rebuild from.
+            await _release_lesson_cap(db, reservation_token)
             await queue.mark_discarded(item_id, "transcript not found")
             continue
 
@@ -1196,6 +1399,7 @@ async def _drain_procedure_rebuilds(
         if not await dw_crud.claim_pending(
             db, item_id, last_attempt_at=datetime.now(UTC).isoformat(),
         ):
+            await _release_lesson_cap(db, reservation_token)
             continue
         processed += 1
         if incremental:
@@ -1261,6 +1465,8 @@ async def _drain_procedure_rebuilds(
                 cc_session_id, exc_info=True,
             )
             await queue.mark_discarded(item_id, "rebuild raised non-retryable error")
+        finally:
+            await _release_lesson_cap(db, reservation_token)
 
 
 async def _exhaust_procedure_rebuild(db: aiosqlite.Connection, queue, item: dict) -> None:

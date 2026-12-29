@@ -19,6 +19,24 @@ logger = logging.getLogger(__name__)
 # (b) bookmark_enrichment via the alias mapping in router.py:405.
 _CALL_SITE = "33_skill_refiner"
 
+#: Standing rules for every proposal (owner ruling 2026-12-13, #5356): the
+#: evolver evolves a skill; it does not maul it. It rewords or adds, and removes
+#: only what is certainly obsolete or what added content replaces.
+_EVOLVE_RULES = (
+    "## Rules: evolve the skill, do not maul it\n"
+    "- Keep every existing rule, guard, boundary, example, reference, path and "
+    "section. You may reword for clarity or add content.\n"
+    "- Remove something only when it is certainly obsolete, or when you add "
+    "content that covers the same ground. Name each removal and what replaces "
+    "it in the rationale.\n"
+    "- Never invent facts: no made-up numbers, dates, URLs, versions, tools or "
+    "libraries anywhere in the proposal.\n"
+    "- Keep the file's characters: do not swap plain hyphens, quotes or dashes "
+    "for typographic ones, and keep every file path and name exactly as written.\n"
+    "- Base the change on why the skill failed. If the report gives no failure "
+    "pattern, prefer a minor, additive change."
+)
+
 
 class SkillRefiner:
     """Proposes skill improvements via LLM analysis."""
@@ -93,15 +111,18 @@ class SkillRefiner:
         if lines > 500:  # noqa: PLR2004
             notes.append(
                 "IMPORTANT: This skill is over 500 lines. Consider restructuring "
-                "into a shorter SKILL.md with references/ for detailed content."
+                "into a shorter SKILL.md with references/ for detailed content. "
+                "Restructuring MOVES content; it never drops it."
             )
 
-        # Encourage examples if missing
+        # An example helps only when it is grounded; an invented one teaches
+        # invented facts (owner ruling 2026-12-13, #5356).
         if "## Example" not in current_content and "## Examples: Not Required" not in current_content:
             notes.append(
-                "NOTE: This skill lacks an Examples section. Include at least one "
-                "realistic input→output example in your proposed content to anchor "
-                "expected behavior and prevent output drift."
+                "NOTE: This skill lacks an Examples section. Add one only if you can "
+                "build it entirely from what the skill itself says, and only if a "
+                "missing example plausibly explains the failures. Never invent "
+                "numbers, dates, URLs, versions, tools or libraries in an example."
             )
 
         notes_block = "\n\n".join(notes)
@@ -116,6 +137,7 @@ class SkillRefiner:
 
         return (
             f"Analyze this skill and propose improvements.\n\n"
+            f"{_EVOLVE_RULES}\n\n"
             f"## Skill Report\n"
             f"- Name: {report.skill_name}\n"
             f"- Usage: {report.usage_count} sessions\n"

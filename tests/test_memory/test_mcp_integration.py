@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -200,7 +200,11 @@ async def test_memory_recall_delegates(mock_deps, tools):
         # MEM-003: the MCP layer passes an event-id sink so it can enrich the
         # retriever's single recall_fired event instead of emitting a 2nd.
         event_id_sink=[],
+        # The request's one outbound decision, shared with every later stage.
+        prepared=ANY,
     )
+    prepared = memory_mcp._retriever.recall.await_args.kwargs["prepared"]
+    assert prepared.text == "query"
 
 
 @pytest.mark.asyncio

@@ -382,6 +382,25 @@ def test_process_reaper_would_kill_ttl_registered(caplog):
     )
 
 
+def test_connectivity_outage_internal_and_ttl_registered(caplog):
+    """#2325: a runtime-minted connectivity observation must neither surface
+    via the generic observation surfacers (morning report, dashboard,
+    scheduler) nor log the recurring 'Unknown observation type' warning on
+    every write — so it needs BOTH registrations, like
+    `test_process_reaper_would_kill_ttl_registered` above."""
+    import logging
+    from datetime import timedelta
+
+    assert "connectivity_outage" in observations.INTERNAL_OBS_TYPES
+    assert "connectivity_outage" in observations._TTL_BY_TYPE
+    with caplog.at_level(logging.WARNING, logger="genesis.db.crud.observations"):
+        ttl = observations._compute_ttl("connectivity_outage")
+    assert ttl == timedelta(days=3)
+    assert not any("Unknown observation type" in r.getMessage() for r in caplog.records), (
+        "a registered type must not trigger the unknown-type warning"
+    )
+
+
 def test_skill_proposal_ttl_is_60d_not_the_14d_default():
     """The propose-only human-review queue (`skill_proposal`) must NOT sit at the
     14-day default: `resolve_expired` runs live and would auto-resolve unreviewed
@@ -840,6 +859,314 @@ async def test_reopen_clears_the_resolution_and_keeps_surfaced_at(db):
     assert await observations.reopen(db, "missing") is False
 
 
+async def _resume(db, content_hash="hash-a"):
+    return await observations.resume_period(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash=content_hash,
+    )
+
+
+async def _set_notes(db, row_id, notes):
+    """Resolve *row_id* with exactly *notes* (NULL included, which
+    :func:`observations.resolve` cannot write)."""
+    await db.execute(
+        "UPDATE observations SET resolved = 1, resolved_at = '2026-01-04T00:00:00', "
+        "resolution_notes = ? WHERE id = ?",
+        (notes, row_id),
+    )
+    await db.commit()
+
+
+async def _rekey(db, **kw):
+    return await observations.rekey(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        from_hash="old-id",
+        to_hash="new-id",
+        **kw,
+    )
+
+
+async def _hash_of(db, row_id):
+    return (await observations.get_by_id(db, row_id))["content_hash"]
+
+
+async def test_resume_period_with_no_row_is_a_new_period(db):
+    assert await _resume(db, "hash-none") is False
+
+
+async def test_resume_period_with_the_newest_row_open_creates_nothing(db):
+    await _hashed(db, "r1", "hash-a")
+    assert await _resume(db) is True
+    assert await _open(db, "r1")
+
+
+@pytest.mark.parametrize("notes", ["auto-expired (TTL)", "auto-expired (TTL, migration sweep)"])
+async def test_resume_period_reopens_a_ttl_closed_row_keeping_its_surfacing(db, notes):
+    await _hashed(db, "r1", "hash-a")
+    await observations.mark_surfaced(db, ["r1"], "2026-01-01T01:00:00")
+    surfaced = (await observations.get_by_id(db, "r1"))["surfaced_at"]
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 0
+    assert row["resolved_at"] is None and row["resolution_notes"] is None
+    assert row["expires_at"] > "2026-01-04"  # one TTL from now
+    assert row["surfaced_at"] == surfaced  # already paged: does not page again
+    assert row["surfaced_count"] == 1
+
+
+@pytest.mark.parametrize("notes", ["", None, "seen", "merged", "gate re-enabled via a tick"])
+async def test_resume_period_reopens_a_row_closed_before_it_was_surfaced(db, notes):
+    """Whatever closed it, a row that never paged is reopened unsurfaced, so
+    it still pages."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 0 and row["resolution_notes"] is None
+    assert row["surfaced_at"] is None
+
+
+@pytest.mark.parametrize("notes", ["", None, "seen", "merged", "gate re-enabled via a tick"])
+async def test_resume_period_keeps_a_row_closed_after_it_was_surfaced_quiet(db, notes):
+    """Any close after the page silences the rest of the period, whoever
+    closed it and whatever its notes say (owner ruling)."""
+    await _hashed(db, "r1", "hash-a")
+    await observations.mark_surfaced(db, ["r1"], "2026-01-01T01:00:00")
+    await _set_notes(db, "r1", notes)
+
+    assert await _resume(db) is True  # same period: the caller creates nothing
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["resolved"] == 1
+    assert row["resolution_notes"] == notes
+
+
+async def test_resume_period_looks_only_at_the_newest_row(db):
+    await _hashed(db, "old", "hash-a", created_at="2026-01-01T00:00:00")
+    await _hashed(db, "new", "hash-a", created_at="2026-01-03T00:00:00")
+    await observations.mark_surfaced(db, ["old", "new"], "2026-01-03T01:00:00")
+    await _set_notes(db, "old", "auto-expired (TTL)")
+    await _set_notes(db, "new", "seen")
+    assert await _resume(db) is True
+    assert not await _open(db, "old")  # an older TTL-closed row is not reopened
+    assert not await _open(db, "new")
+
+    # The other way round: a TTL-closed newest row is reopened over an older
+    # closed one.
+    await _hashed(db, "newest", "hash-a", created_at="2026-01-05T00:00:00")
+    await _set_notes(db, "newest", "auto-expired (TTL)")
+    assert await _resume(db) is True
+    assert await _open(db, "newest")
+    assert not await _open(db, "new")
+
+
+async def test_rekey_moves_only_rows_of_the_priority(db):
+    await _hashed(db, "crit", "old-id")
+    await _hashed(db, "low", "old-id", priority="low")
+    await _set_notes(db, "crit", "seen")
+
+    assert await _rekey(db, priority="critical") == 1
+
+    crit = await observations.get_by_id(db, "crit")
+    assert crit["content_hash"] == "new-id" and crit["resolution_notes"] == "seen"
+    assert await _hash_of(db, "low") == "old-id"
+
+
+async def test_rekey_open_only_leaves_closed_rows(db):
+    await _hashed(db, "open", "old-id")
+    await _hashed(db, "closed", "old-id")
+    await _set_notes(db, "closed", "auto-expired (TTL)")
+
+    assert await _rekey(db, open_only=True) == 1
+
+    assert await _hash_of(db, "open") == "new-id"
+    assert await _hash_of(db, "closed") == "old-id"
+
+
+async def test_rekey_unfiltered_moves_every_row_keeping_its_state(db):
+    await _hashed(db, "open", "old-id")
+    await _hashed(db, "closed", "old-id", priority="low")
+    await observations.mark_surfaced(db, ["closed"], "2026-01-01T01:00:00")
+    await _set_notes(db, "closed", "seen")
+    await _hashed(db, "other", "other-id")
+
+    assert await _rekey(db) == 2
+
+    assert await _hash_of(db, "open") == "new-id" and await _open(db, "open")
+    closed = await observations.get_by_id(db, "closed")
+    assert closed["content_hash"] == "new-id"
+    assert closed["resolution_notes"] == "seen" and closed["surfaced_at"] is not None
+    assert await _hash_of(db, "other") == "other-id"
+    # Nothing is left under the old identity: the next period starts clean.
+    assert await _resume(db, "old-id") is False
+
+
+class _Interleaved:
+    """A connection whose first statement starting with *before* is preceded by
+    one write from elsewhere: what another process does between two statements
+    of a helper that commits after each one."""
+
+    def __init__(self, db, before, elsewhere):
+        self._db, self._before, self._elsewhere = db, before, elsewhere
+        self.statements: list[str] = []
+        self.fired = False
+
+    async def execute(self, sql, params=()):
+        if not self.fired and sql.lstrip().startswith(self._before):
+            self.fired = True
+            await self._elsewhere(self._db)
+        self.statements.append(sql)
+        return await self._db.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+async def _end(db):
+    return await observations.end_period(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash="live-id",
+        ended_hash="ended-id",
+        resolved_at="2026-01-06T00:00:00",
+        resolution_notes="condition cleared",
+    )
+
+
+async def test_end_period_closes_the_open_rows_and_moves_every_row(db):
+    await _hashed(db, "open", "live-id")
+    await observations.mark_surfaced(db, ["open"], "2026-01-01T01:00:00")
+    await _hashed(db, "closed", "live-id")
+    await _set_notes(db, "closed", "seen")
+    await _hashed(db, "other-hash", "other-id")
+    await _hashed(db, "other-source", "live-id", source="other_monitor")
+    await _hashed(db, "other-type", "live-id", type="observation")
+
+    assert await _end(db) == 2
+
+    row = await observations.get_by_id(db, "open")
+    assert row["content_hash"] == "ended-id" and row["resolved"] == 1
+    assert row["resolved_at"] == "2026-01-06T00:00:00"
+    assert row["resolution_notes"] == "condition cleared"
+    assert row["surfaced_at"] is not None and row["surfaced_count"] == 1
+    # A row that was already closed keeps who closed it and when.
+    row = await observations.get_by_id(db, "closed")
+    assert row["content_hash"] == "ended-id" and row["resolved"] == 1
+    assert row["resolved_at"] == "2026-01-04T00:00:00" and row["resolution_notes"] == "seen"
+    for untouched in ("other-hash", "other-source", "other-type"):
+        assert await _open(db, untouched)
+    assert await _hash_of(db, "other-source") == "live-id"
+    # Nothing is left under the live identity: the next period starts clean.
+    assert await _resume(db, "live-id") is False
+
+
+async def test_end_period_closes_an_open_row_left_under_the_ended_identity(db):
+    """A row an earlier two-statement period end moved while it was still open
+    is closed by the next period end; closed history there is not rewritten."""
+    await _hashed(db, "stranded", "ended-id")
+    await _hashed(db, "history", "ended-id")
+    await _set_notes(db, "history", "seen")
+
+    assert await _end(db) == 1
+
+    row = await observations.get_by_id(db, "stranded")
+    assert row["resolved"] == 1 and row["resolution_notes"] == "condition cleared"
+    row = await observations.get_by_id(db, "history")
+    assert row["resolved_at"] == "2026-01-04T00:00:00" and row["resolution_notes"] == "seen"
+
+
+async def test_end_period_is_one_statement(db):
+    """Nothing can commit between the close and the move when they are one
+    statement: a second one is where a row created in between was moved open."""
+    await _hashed(db, "open", "live-id")
+    recorder = _Interleaved(db, "no statement starts like this", None)
+    await observations.end_period(
+        recorder,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash="live-id",
+        ended_hash="ended-id",
+        resolved_at="2026-01-06T00:00:00",
+        resolution_notes="condition cleared",
+    )
+    assert len(recorder.statements) == 1, recorder.statements
+
+
+_REOPEN = "UPDATE observations SET resolved = 0"
+
+
+async def test_resume_period_leaves_a_row_whose_period_ended_under_it(db):
+    """Another writer ends the period between the read and the reopen: the row
+    has left the identity it was read under and stays closed."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", "auto-expired (TTL)")
+
+    async def _period_ends(real):
+        await observations.rekey(
+            real,
+            source="tunnel_monitor",
+            type="infrastructure_alert",
+            from_hash="hash-a",
+            to_hash="hash-a:ended",
+        )
+
+    racing = _Interleaved(db, _REOPEN, _period_ends)
+    assert await _resume(racing) is True  # the caller creates nothing this time
+    assert racing.fired, "the reopen statement was never reached"
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["content_hash"] == "hash-a:ended"
+    assert row["resolved"] == 1 and row["resolution_notes"] == "auto-expired (TTL)"
+
+
+async def test_resume_period_does_not_reopen_beside_a_row_opened_under_it(db):
+    """Another writer opens this period's row between the read and the reopen:
+    one open row, not two (two unsurfaced critical rows are two pages)."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", "seen")  # closed before it was surfaced
+
+    async def _another_writer_opens(real):
+        await _hashed(
+            real, "r2", "hash-a", created_at="2026-01-05T00:00:00", skip_if_duplicate=True
+        )
+
+    racing = _Interleaved(db, _REOPEN, _another_writer_opens)
+    assert await _resume(racing) is True
+    assert racing.fired, "the reopen statement was never reached"
+
+    assert not await _open(db, "r1")
+    assert await _open(db, "r2")
+
+
+async def test_refresh_open_expiry_priority_filter(db):
+    await _hashed(db, "crit", "hash-a", expires_at="2026-01-02T00:00:00")
+    await _hashed(db, "low", "hash-a", priority="low", expires_at="2026-01-02T00:00:00")
+
+    assert (
+        await observations.refresh_open_expiry(
+            db,
+            source="tunnel_monitor",
+            type="infrastructure_alert",
+            content_hash="hash-a",
+            priority="critical",
+        )
+        == 1
+    )
+
+    assert (await observations.get_by_id(db, "crit"))["expires_at"] > "2026-01-04"
+    assert (await observations.get_by_id(db, "low"))["expires_at"] == "2026-01-02T00:00:00"
+
+
 async def test_set_expires_at_moves_only_an_open_row(db):
     await _hashed(db, "e1", "hash-a")
     assert await observations.set_expires_at(db, "e1", "2026-01-09T00:00:00") is True
@@ -862,3 +1189,27 @@ async def test_update_content_rewrites_only_an_open_row_and_keeps_surfacing(db):
     assert await observations.update_content(db, "c1", "new text") is False  # unchanged
     await observations.resolve(db, "c1", resolved_at="2026-01-02T00:00:00", resolution_notes="x")
     assert await observations.update_content(db, "c1", "later") is False
+
+
+async def test_unsurfaced_among_reads_committed_state_on_the_shared_connection(tmp_path):
+    """A mark written and not yet committed on the shared connection is not a
+    mark yet: a rollback from another coroutine can still discard it (#4511)."""
+    from genesis.db.connection import get_db
+    from genesis.db.schema import create_all_tables
+
+    db = await get_db(tmp_path / "shared.db", foreign_keys=False)
+    try:
+        await create_all_tables(db)
+        await db.commit()
+        await observations.create(db, id="o1", **{**_COMMON, "priority": "critical"})
+        await db.execute(
+            "UPDATE observations SET surfaced_at = ? WHERE id = ?", ("2026-01-01T00:05:00", "o1")
+        )
+        cur = await db.execute("SELECT surfaced_at FROM observations WHERE id = ?", ("o1",))
+        assert (await cur.fetchone())[0] is not None, "the mark of the fixture is not pending"
+
+        assert await observations.unsurfaced_among(db, ["o1", "no-such-row"]) == ["o1"]
+        await db.commit()
+        assert await observations.unsurfaced_among(db, ["o1"]) == []
+    finally:
+        await db.close()
