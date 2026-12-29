@@ -1,0 +1,1 @@
+- Server start-up no longer runs the one-time `memory_metadata` backfill check on every boot; the backfill now runs once per install as a data migration. Removing links to deleted memories moves from the start-up schema pass to the maintenance cleanup, which runs after each boot and daily. On a busy disk the two had added over four minutes to a start.

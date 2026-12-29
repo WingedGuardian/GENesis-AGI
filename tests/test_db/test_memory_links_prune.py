@@ -82,3 +82,32 @@ async def test_prune_weak_boundary_strength(db):
     )
     pruned = await memory_links.prune_weak(db, max_strength=0.3, min_age_days=30)
     assert pruned == 1
+
+
+async def _memory(db, memory_id: str) -> None:
+    await db.execute(
+        "INSERT INTO memory_metadata (memory_id, created_at) VALUES (?, ?)",
+        (memory_id, _recent_date()),
+    )
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_purge_orphans_deletes_links_to_missing_memories(db):
+    """A link whose source or target memory is gone is deleted; a link between
+    two existing memories is kept, and a second run deletes nothing."""
+    for mid in ("m1", "m2"):
+        await _memory(db, mid)
+    await memory_links.create(db, source_id="m1", target_id="m2", link_type="supports", created_at=_recent_date())
+    await memory_links.create(db, source_id="gone", target_id="m2", link_type="supports", created_at=_recent_date())
+    await memory_links.create(db, source_id="m1", target_id="gone", link_type="supports", created_at=_recent_date())
+
+    assert await memory_links.purge_orphans(db) == 2
+    rows = await db.execute_fetchall("SELECT source_id, target_id FROM memory_links")
+    assert [tuple(r) for r in rows] == [("m1", "m2")]
+    assert await memory_links.purge_orphans(db) == 0
+
+
+@pytest.mark.asyncio
+async def test_purge_orphans_on_an_empty_table(db):
+    assert await memory_links.purge_orphans(db) == 0

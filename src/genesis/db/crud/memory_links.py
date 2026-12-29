@@ -415,6 +415,30 @@ async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str) -> int:
     return cursor.rowcount
 
 
+async def purge_orphans(db: aiosqlite.Connection) -> int:
+    """Delete links whose source or target memory no longer exists. Returns count.
+
+    ``delete_by_memory`` cascades a single delete, but some delete paths still
+    leave links behind (5 found on one live install in the week to 2026-12-28).
+    Run by the maintenance cleanup; it used to run in the boot schema pass.
+    """
+    cursor = await db.execute(
+        "DELETE FROM memory_links "
+        "WHERE source_id NOT IN (SELECT memory_id FROM memory_metadata) "
+        "   OR target_id NOT IN (SELECT memory_id FROM memory_metadata)"
+    )
+    await db.commit()
+    purged = cursor.rowcount
+    if purged:
+        try:
+            from genesis.memory.graph import invalidate_graph_cache
+
+            invalidate_graph_cache()
+        except ImportError:
+            pass
+    return purged
+
+
 async def prune_weak(
     db: aiosqlite.Connection,
     *,
