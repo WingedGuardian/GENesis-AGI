@@ -122,6 +122,8 @@ OUTCOMES = frozenset(
 #: The outcome a terminal status implies when the writer judged nothing, so a
 #: terminal row can never be left unjudged by a writer that forgot the field.
 _DEFAULT_OUTCOME = {"completed": "unreported", "failed": "failed", "expired": "expired"}
+#: Every status in which a session has ended.
+TERMINAL_STATUSES = frozenset(_DEFAULT_OUTCOME)
 
 
 async def update_status(
@@ -173,7 +175,7 @@ async def update_status(
         outcome_reason = outcome_reason or f"invalid_outcome:{outcome}"
         outcome = None
     guard = " AND status = 'active'" if only_if_active else ""
-    if status in ("completed", "failed", "expired"):
+    if status in TERMINAL_STATUSES:
         cursor = await db.execute(
             "UPDATE cc_sessions SET status = ?, completed_at = ?, outcome = ?,"
             " outcome_reason = ? WHERE id = ?" + guard,

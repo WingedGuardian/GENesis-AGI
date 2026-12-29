@@ -39,6 +39,9 @@ _REAPER_INTERVAL_SECONDS = 120
 # Protects a run that was just created but whose state pointer is still being
 # written (the create_run -> update_campaign_state dispatch window).
 _ORPHAN_GRACE_SECONDS = 300
+# A tick that skips on a session pending longer than this says so (#6238).
+# It only reports: a rate-limit park may legitimately wait for days.
+_LONG_WAIT = timedelta(days=1)
 
 # Campaign names the runner cannot host, because it registers a job of its OWN
 # under the same derived scheduler id.
@@ -164,14 +167,19 @@ class CampaignRunner:
         from genesis.runtime import GenesisRuntime
 
         try:
-            await self.campaign_tick(campaign_id)
+            result = await self.campaign_tick(campaign_id)
         except Exception as exc:
             logger.exception("Campaign tick failed for %s", campaign_id)
             with contextlib.suppress(Exception):
                 GenesisRuntime.instance().record_job_failure(job_id, exc=exc)
             return
         with contextlib.suppress(Exception):
-            GenesisRuntime.instance().record_job_success(job_id)
+            runtime = GenesisRuntime.instance()
+            if result.get("long_wait"):
+                # No retry: another tick would only skip again.
+                runtime.record_job_failure(job_id, result["long_wait"], retry=False)
+            else:
+                runtime.record_job_success(job_id)
 
     async def campaign_tick(
         self,
@@ -207,6 +215,9 @@ class CampaignRunner:
 
             if session_result is None:
                 # Session still running — skip this tick
+                long_wait = await _long_wait_note(
+                    self._db, campaign, pending_session_id, pending_run_id,
+                )
                 run_id = str(uuid.uuid4())
                 await crud.create_run(
                     self._db, id=run_id, campaign_id=campaign_id,
@@ -215,9 +226,14 @@ class CampaignRunner:
                 await crud.complete_run(
                     self._db, run_id, outcome="skip",
                     skip_reason="pending_session_still_running",
+                    summary=long_wait,
                     finished_at=now_iso,
                 )
-                return {"outcome": "skip", "skip_reason": "pending_session_still_running"}
+                skipped = {"outcome": "skip", "skip_reason": "pending_session_still_running"}
+                if long_wait:
+                    logger.warning("Campaign %s: %s", campaign["name"], long_wait)
+                    skipped["long_wait"] = long_wait
+                return skipped
 
             # Session completed — capture results
             await _capture_session_results(
@@ -425,6 +441,30 @@ def _parse_iso(raw: str) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
+async def _long_wait_note(
+    db: Any, campaign: dict, session_id: str, run_id: str | None,
+) -> str | None:
+    """What to report once a campaign has waited over a day on one session."""
+    from genesis.db.crud import campaigns as crud
+
+    run = await crud.get_run(db, run_id) if run_id else None
+    since = _parse_iso((run or {}).get("started_at") or campaign.get("last_run_at") or "")
+    if since is None:
+        return None
+    waited = datetime.now(UTC) - since
+    if waited <= _LONG_WAIT:
+        return None
+    hours = int(waited.total_seconds() // 3600)
+    return f"still waiting on session {session_id} after {hours} hours"
+
+
+def _unfinished_text(row: dict) -> str:
+    """The summary of a session that ended without a result of its own."""
+    # Braces would let _extract_json read the reason as a session result.
+    reason = str(row.get("outcome_reason") or "").translate(str.maketrans("{}", "()"))
+    return f"session ended {row['status']} without finishing" + (f" ({reason})" if reason else "")
+
+
 async def _parks_live_retry(db: Any, park_id: str, live_session_ids=None) -> bool:
     """Is the park's re-dispatched retry still queued or running? A read failure
     counts as live: the cost is one more tick of waiting, never a double run."""
@@ -450,6 +490,8 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
         _NO_PARK_VERDICT — park row missing/unreadable: no opinion.
     """
     try:
+        from genesis.db.crud import cc_sessions
+
         cursor = await db.execute(
             "SELECT status, created_at, claimed_at, updated_at "
             "FROM cc_rate_limit_parks WHERE id = ?",
@@ -534,7 +576,7 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
             # carries caller_context "rate_limit_resume:<park_id>"; the
             # closing quote pins the id boundary inside the JSON string).
             cursor = await db.execute(
-                """SELECT status, cost_usd, metadata FROM cc_sessions
+                """SELECT status, cost_usd, metadata, outcome_reason FROM cc_sessions
                    WHERE metadata LIKE ?
                    ORDER BY started_at DESC LIMIT 1""",
                 (f'%rate_limit_resume:{park_id}"%',),
@@ -557,8 +599,14 @@ async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | N
                 }
             deliv = dict(deliv_row)
             dstatus = str(deliv.get("status", ""))
-            if dstatus not in ("completed", "failed"):
+            if dstatus not in cc_sessions.TERMINAL_STATUSES:
                 return None  # delivering session still running
+            if dstatus not in ("completed", "failed"):
+                return {
+                    "success": False,
+                    "output_text": _unfinished_text(deliv),
+                    "cost_usd": deliv.get("cost_usd", 0.0) or 0.0,
+                }
             dmeta = {}
             with contextlib.suppress(json.JSONDecodeError, TypeError):
                 dmeta = json.loads(deliv.get("metadata") or "{}")
@@ -594,6 +642,8 @@ async def _check_session_status(
 
     If the session is not found in the DB (pruned, lost), returns a
     synthetic failure result so the campaign doesn't stall permanently.
+    Every terminal status is a result: one other than completed or failed
+    (expired) is a failure that names its reason.
     """
     try:
         from genesis.db.crud import cc_sessions
@@ -614,6 +664,12 @@ async def _check_session_status(
             }
 
         status = row.get("status", "")
+        if status in cc_sessions.TERMINAL_STATUSES and status not in ("completed", "failed"):
+            return {
+                "success": False,
+                "output_text": _unfinished_text(row),
+                "cost_usd": row.get("cost_usd", 0.0) or 0.0,
+            }
         if status in ("completed", "failed"):
             metadata = {}
             raw_meta = row.get("metadata", "")
