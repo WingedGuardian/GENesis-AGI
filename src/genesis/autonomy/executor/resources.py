@@ -25,7 +25,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_CATALOG_PATH = Path.home() / ".genesis" / "skill_catalog.json"
+_DEFAULT_CATALOG_PATH = Path.home() / ".genesis" / "skill_catalog.json"
+_CATALOG_PATH = _DEFAULT_CATALOG_PATH
+
+
+def _catalog_path() -> Path:
+    """Return the active skill catalog path under ``genesis_home()`` (or a monkeypatched override)."""
+    if _CATALOG_PATH != _DEFAULT_CATALOG_PATH:
+        return _CATALOG_PATH
+    return genesis_home() / "skill_catalog.json"
 # resources.py lives at <repo>/src/genesis/autonomy/executor/ — five levels deep.
 # parents[4] is the repo root; parents[3] is src/. Catalog skill paths are
 # repo-root-relative (e.g. ".claude/skills/<name>"), so this MUST be the repo
@@ -262,11 +270,11 @@ async def _search_observations(
 
 def _load_skill_catalog() -> str | None:
     """Load skill catalog and format as resource list."""
-    if not _CATALOG_PATH.exists():
+    if not _catalog_path().exists():
         return None
 
     try:
-        data = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(_catalog_path().read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
 
@@ -293,16 +301,20 @@ def _load_skill_catalog() -> str | None:
 
 _skill_catalog_cache: dict | None = None
 _skill_name_index: dict[str, dict] | None = None
+_skill_catalog_cache_path: Path | None = None
 
 
 def _get_skill_catalog() -> dict:
     """Load and cache skill catalog."""
-    global _skill_catalog_cache, _skill_name_index
-    if _skill_catalog_cache is not None:
+    global _skill_catalog_cache, _skill_name_index, _skill_catalog_cache_path
+    cat_path = _catalog_path()
+    if _skill_catalog_cache is not None and (
+        _skill_catalog_cache_path is None or _skill_catalog_cache_path == cat_path
+    ):
         return _skill_catalog_cache
     try:
         data = json.loads(
-            _CATALOG_PATH.read_text(encoding="utf-8"),
+            cat_path.read_text(encoding="utf-8"),
         )
         if not isinstance(data, dict):
             return {}
@@ -315,6 +327,7 @@ def _get_skill_catalog() -> dict:
                 if isinstance(name, str):
                     _skill_name_index[name.lower()] = skill
         _skill_catalog_cache = data
+        _skill_catalog_cache_path = cat_path
         return _skill_catalog_cache
     except (ValueError, OSError, RecursionError):
         pass
