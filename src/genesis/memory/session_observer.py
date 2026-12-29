@@ -13,7 +13,11 @@ This processor:
 3. Extracts structured notes via router (call site 21_session_observer)
 4. Stores results in memory with source_pipeline="session_observer", the
    session id and self_inference provenance
-5. Keeps every line not yet sent in the session's file for a later run
+5. Keeps every line not yet sent in the session's file for a later run,
+   until it is older than ``session_observer.backlog_max_age_days``
+
+Observations of the Genesis memory tools are dropped when a session's lines are
+loaded: they are lookups of what memory already holds, not new activity.
 """
 
 from __future__ import annotations
@@ -30,6 +34,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from genesis.memory import session_observer_config
+from genesis.memory.session_observer_lines import (
+    drop_aged,
+    is_memory_lookup,
+    tool_class_tags,
+)
 
 if TYPE_CHECKING:
     from genesis.memory.store import MemoryStore
@@ -197,6 +206,8 @@ class ProcessingResult:
     observations_sent: int = 0  # reached a model call that succeeded
     observations_kept: int = 0  # written back for a later tick
     invalid_lines: int = 0  # unparseable lines, dropped
+    aged_out: int = 0  # waited longer than backlog_max_age_days, dropped at settle
+    memory_lookups_skipped: int = 0  # memory-tool observations, dropped at load
 
 
 def _sessions_dir() -> Path:
@@ -352,14 +363,16 @@ async def process_pending_observations(
     # settings_update applies from the next run with no restart. Read here,
     # before anything is renamed: nothing below may await between the renames
     # and the try/finally that settles them. A read that fails must not stop
-    # the observer, so the run goes on with the defaults.
+    # the observer, so the run goes on with the defaults, except that it drops
+    # nothing for age: the limit this install chose is unknown.
     try:
         settings = await asyncio.to_thread(_load_settings)
     except Exception:
         logger.warning(
-            "Session observer settings could not be read; using defaults", exc_info=True,
+            "Session observer settings could not be read; using defaults with no "
+            "backlog age limit", exc_info=True,
         )
-        settings = session_observer_config.ObserverSettings()
+        settings = session_observer_config.ObserverSettings(backlog_max_age_days=0)
 
     # Atomic rename: move each JSONL to .processing so the hook creates
     # a fresh file for new writes.  This prevents race conditions where
@@ -436,7 +449,9 @@ async def process_pending_observations(
         ]
         # File reads stay off the event loop: a backlog can be large after an outage.
         sessions.extend(await asyncio.to_thread(_load_sessions, ordered))
-        result.observations_read = sum(len(s.lines) for s in sessions)
+        # Lines read, counted before the memory-lookup skip.
+        result.observations_read = sum(len(s.lines) + s.memory_skipped for s in sessions)
+        result.memory_lookups_skipped = sum(s.memory_skipped for s in sessions)
 
         for session in sessions:
             name = session.processing_path.parent.name
@@ -498,18 +513,24 @@ async def process_pending_observations(
         # Settle every session read, also on cancellation, off the event loop
         # (file lock, fsync, unlink). Shielded: a cancel arriving now lets the
         # settlement finish in its thread instead of leaving files half-moved.
-        result.observations_kept += await asyncio.shield(
-            asyncio.to_thread(_settle_all, sessions, dict(sent_upto), processing_files)
+        # 0 days means no age limit.
+        max_age_s = settings.backlog_max_age_days * 86400 or None
+        kept, aged = await asyncio.shield(
+            asyncio.to_thread(
+                _settle_all, sessions, dict(sent_upto), processing_files, max_age_s
+            )
         )
+        result.observations_kept += kept
+        result.aged_out += aged
 
     result.files_processed = len(sessions)
     result.elapsed_s = time.monotonic() - start
     logger.info(
-        "Session observer: read %d, sent %d, kept %d, invalid %d; %d notes stored, "
-        "%d LLM calls, %d errors (%.1fs)",
+        "Session observer: read %d, sent %d, kept %d, invalid %d, aged out %d, "
+        "memory lookups skipped %d; %d notes stored, %d LLM calls, %d errors (%.1fs)",
         result.observations_read, result.observations_sent, result.observations_kept,
-        result.invalid_lines, result.notes_stored, result.llm_calls, result.errors,
-        result.elapsed_s,
+        result.invalid_lines, result.aged_out, result.memory_lookups_skipped,
+        result.notes_stored, result.llm_calls, result.errors, result.elapsed_s,
     )
     return result
 
@@ -520,30 +541,52 @@ class _Session:
     session_id: str
     lines: list[str]  # backlog + snapshot, in stamp order
     snapshot: int  # lines read from the renamed hook file (late appends follow them)
+    memory_skipped: int = 0  # memory-tool lines removed from `lines` at load
 
 
 def _load_sessions(paths: list[Path]) -> list[_Session]:
-    """Load each session's waiting lines; one that cannot be read now is
-    skipped and its files are left as they are."""
-    return [s for s in map(_load_session, paths) if s is not None]
+    """Load each session's waiting lines for a run; one that cannot be read now
+    is skipped and its files are left as they are.
+
+    Memory-tool observations are removed here, in memory only: the session's
+    files change when the run settles, through the same single backlog write as
+    every other line, so a crash before then just removes them again next run.
+    """
+    sessions = []
+    for session in map(_load_session, paths):
+        if session is None:
+            continue
+        lines = [raw for raw in session.lines if not is_memory_lookup(raw)]
+        session.memory_skipped = len(session.lines) - len(lines)
+        session.lines = lines
+        sessions.append(session)
+    return sessions
 
 
 def _settle_all(
     sessions: list[_Session],
     sent_upto: dict[Path, int],
     processing_files: list[tuple[Path, Path]],
-) -> int:
+    max_age_s: float | None = None,
+) -> tuple[int, int]:
     """Settle every session read, then put back anything still not settled
-    (an unreadable file) where the hook writes. Returns the lines kept."""
+    (an unreadable file) where the hook writes. Returns the lines kept and
+    the lines dropped for being older than ``max_age_s`` (None: no limit)."""
     total = 0
+    total_aged = 0
+    now = time.time()
     try:
         for session in sessions:
             try:
-                kept = _settle(session, sent_upto.get(session.processing_path, 0))
+                kept, aged = _settle(
+                    session, sent_upto.get(session.processing_path, 0),
+                    max_age_s=max_age_s, now=now,
+                )
             except (OSError, ValueError):
                 logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
                 continue
             total += kept
+            total_aged += aged
             if kept >= BACKLOG_WARN_LINES:
                 logger.warning(
                     "Session observer backlog: %d lines kept for session %s",
@@ -551,7 +594,7 @@ def _settle_all(
                 )
     finally:
         _restore_processing_files(processing_files)
-    return total
+    return total, total_aged
 
 
 def _fold_all_stranded(obs_files: list[Path]) -> set[Path]:
@@ -610,7 +653,7 @@ def _fold_stranded(processing_path: Path) -> bool:
     if session is None:
         return False
     try:
-        _settle(session, 0)
+        _settle(session, 0)  # no age limit here: the run that settles them applies it
     except (OSError, ValueError):
         logger.warning("Failed to fold stranded %s", processing_path, exc_info=True)
         return False
@@ -630,8 +673,16 @@ def _load_session(processing_path: Path) -> _Session | None:
     return _Session(processing_path, _session_id(processing_path, lines), lines, len(fresh))
 
 
-def _settle(session: _Session, sent: int) -> int:
-    """Move everything not sent to the session's backlog; return how many lines.
+def _settle(
+    session: _Session,
+    sent: int,
+    *,
+    max_age_s: float | None = None,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Move everything not sent to the session's backlog, less any line whose
+    hook timestamp is more than ``max_age_s`` before ``now`` (None: no limit).
+    Returns the lines kept and the lines dropped for age.
 
     The hook opens its file and then takes an exclusive flock to append, so a
     hook that opened the file before this run renamed it can still append to the
@@ -646,19 +697,24 @@ def _settle(session: _Session, sent: int) -> int:
     backlog = session.processing_path.with_name(BACKLOG_NAME)
     path = session.processing_path
     if not path.exists():
-        if sent or session.snapshot:  # else nothing sent, nothing new: the file is already this
+        rest, aged = drop_aged(rest, max_age_s, now)
+        # Rewrite only when something changed: a line sent, new lines read, or
+        # lines removed (aged out here, or memory lookups at load). Otherwise
+        # the file already holds exactly `rest`.
+        if sent or session.snapshot or session.memory_skipped or aged:
             _write_backlog(backlog, rest, atomic_write_text)
-        return len(rest)
+        return len(rest), aged
     with open(path, encoding="utf-8", errors="replace") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
-            now = [line.rstrip("\n") for line in f if line.strip()]
-            rest = sorted(rest + now[session.snapshot:], key=_line_ts)
+            appended = [line.rstrip("\n") for line in f if line.strip()]
+            rest = sorted(rest + appended[session.snapshot:], key=_line_ts)
+            rest, aged = drop_aged(rest, max_age_s, now)
             _write_backlog(backlog, rest, atomic_write_text)
             path.unlink(missing_ok=True)
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-    return len(rest)
+    return len(rest), aged
 
 
 def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
@@ -743,11 +799,13 @@ async def _send_batch(
         result.errors += 1
         return False
     result.notes_extracted += len(notes)
+    tool_tags = tool_class_tags(observations)
     for note in notes:
         try:
             content = f"[{note.note_type}] {note.title}\n{note.narrative}"
             tags = ["session_note", note.note_type]
             tags.extend(note.concepts[:3])
+            tags.extend(tool_tags)
             await store.store(
                 content=content,
                 source="session_observer",

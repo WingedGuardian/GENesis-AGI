@@ -20,6 +20,7 @@ from genesis.memory._locks import memory_id_lock, write_memory_ids
 from genesis.memory.classification import classify_memory
 from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableError
 from genesis.memory.linker import MemoryLinker
+from genesis.memory.tag_policy import searchable_tags
 from genesis.memory.taxonomy import WINGS
 from genesis.memory.taxonomy import classify as classify_taxonomy
 from genesis.observability.call_site_recorder import record_last_run
@@ -560,7 +561,9 @@ class MemoryStore:
         embedding_ok = not force_fts5_only
         if embedding_ok:
             try:
-                enriched = EmbeddingProvider.enrich(content, memory_type, resolved_tags)
+                enriched = EmbeddingProvider.enrich(
+                    content, memory_type, searchable_tags(resolved_tags)
+                )
                 vector = await self._embeddings.embed(enriched)
 
                 await record_last_run(
@@ -639,12 +642,13 @@ class MemoryStore:
                 )
 
         # Always write to FTS5 — include tags for keyword searchability
+        # (not the observer's tool-class tags: see searchable_tags)
         await memory_crud.upsert(
             self._db,
             memory_id=memory_id,
             content=content,
             source_type="memory",
-            tags=" ".join(resolved_tags) if resolved_tags else "",
+            tags=" ".join(searchable_tags(resolved_tags)),
             collection=resolved_collection,
         )
 

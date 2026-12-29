@@ -409,9 +409,19 @@ Easy-to-forget mechanisms:
   chain. Each provider attempt is cut off after the `session_observer` settings
   domain's `attempt_timeout_s` (default 60 s, 10 to 70;
   `memory/session_observer_config.py`, read at the start of each run), or after
-  half of what is left of the run when that is less. Notes are
+  half of what is left of the run when that is less. When a run settles, a waiting
+  line whose hook timestamp is older than `backlog_max_age_days` (same domain;
+  a whole number, default 14, 0 = no limit) is dropped; a line with no usable
+  timestamp is kept, and settings that exist but cannot be read turn the limit
+  off for the run. Observations of `mcp__genesis-memory__*` tools are removed
+  when a session's lines are loaded and never sent. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
-  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  class `fact`, tagged `session_note` plus one `obs_tool:<class>` per tool class in
+  the batch (the tool's name; an MCP tool's server). Those tool-class tags stay
+  on the memory's payload for counting but are kept out of the keyword index,
+  the embedding text, query expansion and wing classification
+  (`memory/tag_policy.py`); every run logs
+  read/sent/kept/invalid/aged-out/memory-lookups-skipped counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)

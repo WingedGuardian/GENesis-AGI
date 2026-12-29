@@ -585,8 +585,11 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
             "Session observer (tool activity → memory notes). "
             "`attempt_timeout_s`: seconds one provider attempt may take before "
             "the call moves to the next provider; a number from 10 to 70, "
-            "default 60. An invalid value falls back to the default and is "
-            "logged once. Read at the start of each observer run — no restart."
+            "default 60. `backlog_max_age_days`: a waiting line older than this "
+            "many days is dropped when a run settles, and the run's summary "
+            "counts it; a whole number, 0 = no limit, default 14. An invalid "
+            "value falls back to the default and is logged once. Read at the "
+            "start of each observer run — no restart."
         ),
         config_filename="session_observer.yaml",
         readonly=False,
@@ -2508,17 +2511,23 @@ def _validate_session_observer(changes: dict) -> list[str]:
         ATTEMPT_TIMEOUT_MAX_S,
         ATTEMPT_TIMEOUT_MIN_S,
         parse_attempt_timeout,
+        parse_backlog_max_age_days,
     )
 
     errors: list[str] = []
-    valid_keys = ("attempt_timeout_s",)
+    valid_keys = ("attempt_timeout_s", "backlog_max_age_days")
     for key, value in changes.items():
         if key not in valid_keys:
             errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
-        elif parse_attempt_timeout(value) is None:
+        elif key == "attempt_timeout_s" and parse_attempt_timeout(value) is None:
             errors.append(
                 f"'attempt_timeout_s' must be a number from {ATTEMPT_TIMEOUT_MIN_S} "
                 f"to {ATTEMPT_TIMEOUT_MAX_S}; got {value!r}"
+            )
+        elif key == "backlog_max_age_days" and parse_backlog_max_age_days(value) is None:
+            errors.append(
+                "'backlog_max_age_days' must be a whole number of days, 0 or more "
+                f"(0 = no age limit); got {value!r}"
             )
     return errors
 
