@@ -22,7 +22,6 @@ class TestLearningEvents:
             "calibration.completed",
             "calibration.skipped",
             "calibration.failed",
-            "calibration.rejected",
             "harvesting.completed",
             "capability_gap.recorded",
         }
