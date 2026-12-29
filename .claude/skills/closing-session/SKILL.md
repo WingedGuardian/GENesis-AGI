@@ -528,12 +528,22 @@ comment and label moves it.
    context lines and binary content: they are what shows a line that moved, or
    a binary that changed. With `own() { git diff --binary $(git merge-base "${1}" "$B") "${1}" | grep -v '^index ' | sed -E 's/^@@ -[0-9,]+ \+[0-9,]+ @@.*/@@/'; }`,
    run `diff <(own <old-head>) <(own <new-head>)`, all in one Bash call (shell
-   state does not survive between calls, and an empty `B` gives noise). One
+   state does not survive between calls, and an empty `B` gives noise). On a PR
+   whose branch is in a fork, or when you cannot tell, fetch nothing: the base
+   repository's compare API gives each head's own contribution. In one Bash
+   call, run `set -o pipefail; T=$(mktemp -d -p ~/tmp)`, define
+   `own() { gh api "repos/<owner>/<repo>/compare/<baseRefName>...${1}" -H "Accept: application/vnd.github.diff" | grep -v '^index ' | sed -E 's/^@@ -[0-9,]+ \+[0-9,]+ @@.*/@@/'; }`,
+   then `if own <old-head> > "$T/old" && own <new-head> > "$T/new" && [ -s "$T/old" ] && [ -s "$T/new" ]; then diff "$T/old" "$T/new" && echo UNCHANGED; else echo READ-FAILED; fi`.
+   It prints the interdiff, `UNCHANGED`, or `READ-FAILED`. Never compare these
+   reads inside `<( )`, where two failed reads match. That diff shows a changed
+   binary only as a `Binary files ... differ` line, so re-read any binary the
+   PR touches. One
    blind spot: an edit that moves between two repeated, identical blocks can
    read as unchanged, so when the touched files repeat blocks, re-read.
-   No output means the PR's own change is unchanged and the verdict carries
-   (`diff` exits 1 when there is output; that is not an error); otherwise read
-   that interdiff. If the fetch fails, do a full re-read. Not
+   No output (or `UNCHANGED`) means the PR's own change is unchanged and the
+   verdict carries (`diff` exits 1 when there is output; that is not an error);
+   otherwise read that interdiff. If the fetch fails, or the compare prints
+   anything but an interdiff or `UNCHANGED`, do a full re-read. Not
    `git range-diff`: it skips merge commits, so code added while resolving a
    merge of main shows as `=`. For each acceptance point decide DONE (with the
    added line that does it), PARTIAL, NOT DONE, CHANGED (done differently: does
@@ -999,7 +1009,9 @@ it** (owner ruling, 2026-10-19):
   "Code review after code changes").
 - **Otherwise, a per-PR yes.** Present: what it does, what the review found, what
   you changed, its counted size
-  (`python3 scripts/pr_shape.py --base origin/<PR base> --head <fetched PR ref>`),
+  (`python3 scripts/pr_shape.py --base origin/<PR base> --head <fetched PR ref>`;
+  for a PR whose branch is in a fork, save `gh pr diff <N>` to a file and run
+  `python3 scripts/pr_shape.py --diff-file <file>`),
   and the exact merge command the report printed. Then stop.
 
 **Always the owner's call, per PR, whatever the closing request said:**
@@ -1366,9 +1378,15 @@ on a change the project does not want in that form find defects and never say so
    A gate can judge (a) from labels; only the session can judge (b).
 2. **Reviewer.** A fresh-context `genesis-architect`, read-only. Outside code never
    runs on this host (outside a rebuilt takeover's step 4; see "Finishing a taken-over
-   outside PR"): the reviewer never runs the PR's code, tests or scripts. It may fetch the
-   head (`git fetch origin pull/<N>/head:<ref>`, then confirm the expected head SHA)
-   and size it with `scripts/pr_shape.py`. It reads the issue and its maintainer
+   outside PR"): the reviewer never runs the PR's code, tests or scripts. It never fetches
+   the PR's commits into a local repository either: nothing it does needs them there.
+   It confirms the expected head SHA with `gh pr view <N> --json headRefOid`, saves
+   `gh pr diff <N>` to a file and reads that, and reads a whole file at that head with
+   `gh api "repos/<owner>/<repo>/contents/<path>?ref=<head SHA>" -H "Accept: application/vnd.github.raw"`
+   (the base repository serves the fork's commits; percent-encode the path, `#` as
+   `%23`, or the `?ref=` is lost and the default branch's copy comes back). It sizes
+   the change with `python3 scripts/pr_shape.py --diff-file <that saved diff>`. It
+   reads the issue and its maintainer
    comments, the full diff at that head, and the main-branch code the diff touches,
    and answers one question: should this change exist in this form? It lists
    everything beyond the issue, names any sensitive surface (hooks, gates,
@@ -1440,8 +1458,9 @@ branch. Never push to the contributor's branch. GitHub lets a maintainer change 
 branch only by `git push` ("allow edits by maintainers"). Writes through the REST API
 (git-data commits and the contents endpoint) answer 404, because the maintainer account
 has read-only access to the fork. A push would mean checking out the fork's branch and
-committing on top of its unreviewed history on a maintainer host, which is not done (a
-read-only fetch for review is allowed, as the design pass does). #6108 records the measurement.
+committing on top of its unreviewed history on a maintainer host, which is not done
+(review reads the diff and files through the API, as the design pass does, and never
+fetches the PR's commits). #6108 records the measurement.
 
 **The takeover comment** says the work continues on a maintainer PR, with the
 contributor's credit kept. It never promises commits on the contributor's branch.

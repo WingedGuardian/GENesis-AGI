@@ -18,11 +18,21 @@ subprocess. The one exception is the command line, the single way every doc
 tells a session or builder to size a branch:
 
     python3 scripts/pr_shape.py [--base origin/main] [--head HEAD] [--json]
+    python3 scripts/pr_shape.py --diff-file <path|-> [--json]
 
 It reads the diff through ``review_scope``'s hardened git runner (no external
 diff, no textconv, no attributes file, no replace objects: each of those can
 empty or shrink a diff at exit 0), prints ``<counted> <band>``, and exits 2
 when git fails, so a broken read never reports as a small change.
+
+``--diff-file`` sizes a diff GitHub produced instead (``gh pr diff <N>``, or the
+compare API with the diff media type), for a pull request whose commits are not
+in the local repository, as for an outside contributor's PR. GitHub computes that
+diff server-side, so no local attribute or driver can shrink it. A file that
+cannot be read, is empty, or holds no ``diff --git`` line exits 2 for the same
+reason: a failed ``gh pr diff > file`` leaves an empty file, not a small change.
+So does a file diff that does not parse, the mark of a download cut off part way;
+a cut that lands exactly between two hunks or two files still parses.
 """
 
 from __future__ import annotations
@@ -401,6 +411,9 @@ def count_diff(diff_text: str) -> dict:
         "counted": counted,
         "by_file": by_file,
         "excluded": excluded,
+        # Every file whose diff did not parse, whatever category its path is in:
+        # ``excluded`` keys a test, prose or changelog path under that category.
+        "unparseable": sorted(f.path for f in files if f.unparseable),
         "moved": moved,
         "plain": plain,
         "band": band,
@@ -439,8 +452,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="origin/main", help="merge-base side (default: origin/main)")
     ap.add_argument("--head", default="HEAD", help="branch tip (default: HEAD)")
     ap.add_argument("--json", action="store_true", help="print the full count as JSON")
+    ap.add_argument(
+        "--diff-file",
+        help="size a saved diff GitHub produced (`-` for stdin) instead of reading git; "
+        "--base and --head are then ignored",
+    )
     args = ap.parse_args(argv)
-    diff = branch_diff(args.base, args.head, os.getcwd())
+    if args.diff_file is not None:
+        try:
+            if args.diff_file == "-":
+                stdin = getattr(sys.stdin, "buffer", None)
+                diff = (
+                    stdin.read().decode("utf-8", errors="replace")
+                    if stdin is not None
+                    else sys.stdin.read()
+                )
+            else:
+                diff = Path(args.diff_file).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"pr_shape: could not read {args.diff_file}: {exc.strerror}", file=sys.stderr)
+            return 2
+        if not any(line.startswith("diff --git ") for line in diff.split("\n")):
+            print(
+                f"pr_shape: {args.diff_file} is not a unified diff (no `diff --git` line); "
+                "a failed `gh pr diff` leaves an empty file, so check that read",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        diff = branch_diff(args.base, args.head, os.getcwd())
     if diff is None:
         print(
             f"pr_shape: could not read `git diff {args.base}...{args.head}`; "
@@ -449,6 +489,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     result = count_diff(diff)
+    cut = result["unparseable"]
+    if args.diff_file is not None and cut:
+        print(
+            f"pr_shape: {args.diff_file} holds a file diff that does not parse ({cut[0]}"
+            f"{f' and {len(cut) - 1} more' if len(cut) > 1 else ''}); a cut-off download "
+            "reads small, so read the diff again",
+            file=sys.stderr,
+        )
+        return 2
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

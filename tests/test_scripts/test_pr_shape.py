@@ -7,6 +7,8 @@ import random
 import subprocess
 from pathlib import Path
 
+import pytest
+
 _MODULE_PATH = Path(__file__).resolve().parent.parent.parent / "scripts" / "pr_shape.py"
 _spec = importlib.util.spec_from_file_location("pr_shape", _MODULE_PATH)
 assert _spec and _spec.loader
@@ -586,3 +588,84 @@ def test_random_diffs_never_raise_and_count_nonnegative():
         diff = "\n".join(rng.choice(fragments) for _ in range(rng.randint(0, 40)))
         result = ps.count_diff(diff)
         assert result["counted"] >= 0
+
+
+# --- --diff-file: size a diff GitHub produced, with no local copy of the commits ---
+
+
+def test_diff_file_counts_the_saved_diff(tmp_path, capsys):
+    diff = _diff_with_adds("src/genesis/x.py", 7)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(diff)
+    assert ps.main(["--diff-file", str(saved)]) == 0
+    assert (
+        capsys.readouterr().out.strip()
+        == f"{ps.count_diff(diff)['counted']} {ps.count_diff(diff)['band']}"
+    )
+
+
+def test_diff_file_from_stdin(monkeypatch, capsys):
+    import io
+
+    diff = _diff_with_adds("src/genesis/x.py", 3)
+    monkeypatch.setattr("sys.stdin", io.StringIO(diff))
+    assert ps.main(["--diff-file", "-"]) == 0
+    assert capsys.readouterr().out.strip().startswith("3 ")
+
+
+def test_diff_file_that_is_empty_or_not_a_diff_exits_2(tmp_path, capsys):
+    """An empty file is what a failed `gh pr diff > file` leaves; reading it as
+    `0 ok` would report a broken read as a small change."""
+    for text in ("", "   \n", "HTTP 406: diff exceeded the maximum\n"):
+        saved = tmp_path / "pr.diff"
+        saved.write_text(text)
+        assert ps.main(["--diff-file", str(saved)]) == 2
+        assert "not a unified diff" in capsys.readouterr().err
+
+
+def test_diff_file_missing_exits_2(tmp_path, capsys):
+    assert ps.main(["--diff-file", str(tmp_path / "absent.diff")]) == 2
+    assert "could not read" in capsys.readouterr().err
+
+
+def test_diff_file_cut_off_part_way_exits_2(tmp_path, capsys):
+    """A download cut part way through a file leaves a hunk shorter than its
+    header says; counting the rest would report a broken read as a small change."""
+    whole = _diff_with_adds("src/genesis/a.py", 3) + _diff_with_adds("src/genesis/b.py", 40)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(whole[: len(whole) - 200])
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert "does not parse (src/genesis/b.py)" in capsys.readouterr().err
+    saved.write_text(whole)
+    assert ps.main(["--diff-file", str(saved)]) == 0
+
+
+@pytest.mark.parametrize("path", ["docs/a.md", "tests/test_a.py", "changelog.d/x.md"])
+def test_diff_file_cut_inside_an_uncounted_file_exits_2(path, tmp_path, capsys):
+    """A cut inside a file the count leaves out still drops every file after it
+    (GitHub lists files in path order), so it refuses like any other cut."""
+    whole = _diff_with_adds(path, 40) + _diff_with_adds("src/genesis/z.py", 5)
+    cut = whole[: whole.index("diff --git a/src/genesis/z.py") - 200]
+    saved = tmp_path / "pr.diff"
+    saved.write_text(cut)
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert f"does not parse ({path})" in capsys.readouterr().err
+
+
+def test_diff_file_from_stdin_that_is_not_utf8(monkeypatch, capsys):
+    import io
+
+    raw = _diff("src/genesis/x.py", _hunk(["+a = 1", "+b = 'caf\xe9'"])).encode("latin-1")
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
+    assert ps.main(["--diff-file", "-"]) == 0
+    assert capsys.readouterr().out.strip().startswith("2 ")
+
+
+def test_diff_file_reads_no_git(tmp_path, monkeypatch):
+    def no_git(*_a, **_kw):
+        raise AssertionError("--diff-file must not read the local repository")
+
+    monkeypatch.setattr(ps, "branch_diff", no_git)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_diff_with_adds("src/genesis/x.py", 1))
+    assert ps.main(["--diff-file", str(saved)]) == 0
