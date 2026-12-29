@@ -198,10 +198,10 @@ npx -y @google/design.md@0.4.0 export --format dtcg DESIGN.md > tokens.json
 npx -y @google/design.md@0.4.0 export --format css-vars --prefix brand DESIGN.md > theme-vars.css
 
 # Print the pinned spec and its active lint rules (runtime source of truth)
-npx -y @google/design.md@0.4.0 spec --rules-only --format json
+npx -y @google/design.md@0.4.0 spec --rules --format json
 ```
 
-All commands accept `-` for stdin and emit JSON by default. `lint` warnings
+`lint` and `diff` accept `-` for stdin and emit JSON by default (`spec` defaults to Markdown and takes no input file; `export` requires `--format` and can emit CSS or JSON). `lint` warnings
 alone exit 0. `export` exits 0 on a successful export regardless of lint
 findings in the source — run `lint` separately to gate on those.
 
