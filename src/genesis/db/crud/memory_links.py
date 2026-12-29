@@ -415,17 +415,24 @@ async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str) -> int:
     return cursor.rowcount
 
 
-async def purge_orphans(db: aiosqlite.Connection) -> int:
+async def purge_orphans(db: aiosqlite.Connection, *, min_age_minutes: int = 60) -> int:
     """Delete links whose source or target memory no longer exists. Returns count.
 
     ``delete_by_memory`` cascades a single delete, but some delete paths still
     leave links behind (5 found on one live install in the week to 2026-12-28).
     Run by the maintenance cleanup; it used to run in the boot schema pass.
+
+    Links younger than *min_age_minutes* are kept: ``store()`` publishes a
+    memory before writing its metadata row, and another memory's linking pass
+    can link to it in that gap. The gap is one store call; an hour is ample,
+    and a real orphan is swept at the next run.
     """
+    cutoff = (datetime.now(UTC) - timedelta(minutes=min_age_minutes)).isoformat()
     cursor = await db.execute(
-        "DELETE FROM memory_links "
-        "WHERE source_id NOT IN (SELECT memory_id FROM memory_metadata) "
-        "   OR target_id NOT IN (SELECT memory_id FROM memory_metadata)"
+        "DELETE FROM memory_links WHERE created_at < ? AND ("
+        "source_id NOT IN (SELECT memory_id FROM memory_metadata) "
+        "OR target_id NOT IN (SELECT memory_id FROM memory_metadata))",
+        (cutoff,),
     )
     await db.commit()
     purged = cursor.rowcount

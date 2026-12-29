@@ -98,13 +98,26 @@ async def test_purge_orphans_deletes_links_to_missing_memories(db):
     two existing memories is kept, and a second run deletes nothing."""
     for mid in ("m1", "m2"):
         await _memory(db, mid)
-    await memory_links.create(db, source_id="m1", target_id="m2", link_type="supports", created_at=_recent_date())
-    await memory_links.create(db, source_id="gone", target_id="m2", link_type="supports", created_at=_recent_date())
-    await memory_links.create(db, source_id="m1", target_id="gone", link_type="supports", created_at=_recent_date())
+    await memory_links.create(db, source_id="m1", target_id="m2", link_type="supports", created_at=_old_date(1))
+    await memory_links.create(db, source_id="gone", target_id="m2", link_type="supports", created_at=_old_date(1))
+    await memory_links.create(db, source_id="m1", target_id="gone", link_type="supports", created_at=_old_date(1))
 
     assert await memory_links.purge_orphans(db) == 2
     rows = await db.execute_fetchall("SELECT source_id, target_id FROM memory_links")
     assert [tuple(r) for r in rows] == [("m1", "m2")]
+    assert await memory_links.purge_orphans(db) == 0
+
+
+@pytest.mark.asyncio
+async def test_purge_orphans_spares_a_link_younger_than_an_hour(db):
+    """store() publishes a memory before writing its metadata row, and another
+    memory's linking pass can link to it in that gap: a fresh link whose end has
+    no metadata yet may still be valid, so only links over an hour old go."""
+    await _memory(db, "m1")
+    await memory_links.create(
+        db, source_id="m1", target_id="in-flight", link_type="supports",
+        created_at=_recent_date(),
+    )
     assert await memory_links.purge_orphans(db) == 0
 
 

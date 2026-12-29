@@ -6,7 +6,7 @@ saturated disk); it now runs in the maintenance cleanup, after each boot and dai
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 import pytest
@@ -38,7 +38,7 @@ async def test_maintenance_cleanup_purges_orphaned_links(db):
         target_id="deleted",
         link_type="supports",
         strength=0.9,
-        created_at=now,
+        created_at=(datetime.now(UTC) - timedelta(days=1)).isoformat(),
     )
 
     await _run_maintenance_gc(db)
