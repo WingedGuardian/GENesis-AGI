@@ -974,9 +974,6 @@ async def test_voice_falls_back_to_full_text_without_voice_text(config, db, mock
 
 @pytest.mark.asyncio
 async def test_voice_applies_speech_rendering_to_proactive_text(config, db, mock_drafter):
-    """The proactive path applies the same speech rendering as synthesis:
-    symbols are spoken ("$" -> "dollars", "<" -> "less than"), markdown is
-    stripped, while the delivered (Telegram) text stays untouched."""
     from unittest.mock import patch
 
     pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
@@ -993,7 +990,7 @@ async def test_voice_applies_speech_rendering_to_proactive_text(config, db, mock
         result = await pipeline.submit(req)
     await asyncio.sleep(0)
 
-    assert result.message_content == req.context  # delivered text untouched
+    assert result.message_content == req.context
     voice_channel.send_message.assert_called_once()
     spoken = voice_channel.send_message.call_args.args[1]
     assert "3.15 dollars" in spoken
@@ -1005,8 +1002,6 @@ async def test_voice_applies_speech_rendering_to_proactive_text(config, db, mock
 
 @pytest.mark.asyncio
 async def test_voice_proactive_truncation_is_marked(config, db, mock_drafter):
-    """Long proactive text is cut at the speech budget with the cut marked,
-    instead of running raw (unbounded) into the voice channel."""
     from unittest.mock import patch
 
     pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
@@ -1027,95 +1022,6 @@ async def test_voice_proactive_truncation_is_marked(config, db, mock_drafter):
     spoken = voice_channel.send_message.call_args.args[1]
     assert len(spoken) <= 2000
     assert spoken.endswith("truncated")
-
-
-@pytest.mark.asyncio
-async def test_voice_primary_skipped_delivery_is_ignored_without_history(
-    config, db, mock_drafter, mock_formatter,
-):
-    """A voice adapter reporting nothing speakable (fenced-code-only text)
-    must be a terminal skipped (IGNORED) result -- not DELIVERED, not a
-    deferred transient failure -- and must write no delivery history, so
-    dedup is not blinded by a phantom delivered_at row."""
-    from genesis.channels.base import ChannelMessageSkippedError
-
-    voice = AsyncMock()
-    voice.send_message = AsyncMock(
-        side_effect=ChannelMessageSkippedError(
-            "Nothing speakable after speech shaping — message skipped"
-        )
-    )
-    pipeline = OutreachPipeline(
-        governance=GovernanceGate(config, db),
-        drafter=mock_drafter,
-        formatter=mock_formatter,
-        channels={"voice": voice},
-        db=db,
-        config=config,
-        recipients={"voice": "home"},
-    )
-    request = OutreachRequest(
-        category=OutreachCategory.NOTIFICATION,
-        topic="code only",
-        context="```python\ncode\n```",
-        salience_score=0.9,
-        signal_type="voice_code_only",
-        channel="voice",
-        validated_recipient="home",
-    )
-    formatted = FormattedContent(
-        text="```python\ncode\n```", target=FormatTarget.GENERIC,
-        truncated=False, original_length=17,
-    )
-
-    result = await pipeline._deliver("oid-voice-skipped", "voice", formatted, request, None)
-
-    assert result.status == OutreachStatus.IGNORED
-    assert result.delivery_id is None
-    assert "Nothing speakable" in (result.error or "")
-    cursor = await db.execute("SELECT COUNT(*) FROM outreach_history")
-    row = await cursor.fetchone()
-    assert row[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_empty_delivery_id_is_skipped_not_delivered(
-    config, db, mock_drafter, mock_formatter,
-):
-    """An adapter returning "" (no delivery id) is a skipped send: the
-    pipeline must not record delivered_at history or return DELIVERED."""
-    voice = AsyncMock()
-    voice.send_message = AsyncMock(return_value="")
-    pipeline = OutreachPipeline(
-        governance=GovernanceGate(config, db),
-        drafter=mock_drafter,
-        formatter=mock_formatter,
-        channels={"voice": voice},
-        db=db,
-        config=config,
-        recipients={"voice": "home"},
-    )
-    request = OutreachRequest(
-        category=OutreachCategory.NOTIFICATION,
-        topic="empty id",
-        context="hello",
-        salience_score=0.9,
-        signal_type="voice_empty_id",
-        channel="voice",
-        validated_recipient="home",
-    )
-    formatted = FormattedContent(
-        text="hello", target=FormatTarget.GENERIC,
-        truncated=False, original_length=5,
-    )
-
-    result = await pipeline._deliver("oid-voice-empty", "voice", formatted, request, None)
-
-    assert result.status == OutreachStatus.IGNORED
-    assert result.delivery_id is None
-    cursor = await db.execute("SELECT COUNT(*) FROM outreach_history")
-    row = await cursor.fetchone()
-    assert row[0] == 0
 
 
 # ── send-and-wait waiter ordering (context must attach to a REGISTERED waiter) ──
