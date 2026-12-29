@@ -423,3 +423,90 @@ def test_empty_fetch_does_not_stop_the_matrix_family(tmp_path, capsys, monkeypat
     assert "test-shard (2)" in err and "empty" in err
     assert (tmp_path / "ci-job-99-test-shard-1.log").exists()
     assert (tmp_path / "ci-job-99-test-shard-3.log").exists()
+
+
+def test_bytes_stdout_from_every_gh_call_builds_a_text_log_endpoint(tmp_path, capsys):
+    """The real _gh keeps stdout as bytes. Repository metadata must be decoded
+    before it is formatted into the jobs-logs route (Devin/Codex/CodeRabbit on #6217)."""
+    seen = []
+    jobs = {"jobs": [{"name": "test", "databaseId": 4242}]}
+    body = FULL_LOG.encode("utf-8")
+
+    def gh(argv):
+        if argv[:2] == ["run", "view"]:
+            repo = argv[argv.index("-R") + 1]
+            assert isinstance(repo, str) and repo == "owner/repo", repo
+            return (0, json.dumps(jobs).encode("utf-8"), "")
+        if argv[:2] == ["repo", "view"]:
+            return (0, b"owner/repo\n", "")
+        if argv[0] == "api":
+            seen.append(argv[1])
+            return (0, body, "")
+        raise AssertionError(f"unexpected gh call {argv}")
+
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=gh)
+    assert rc == 0, capsys.readouterr().err
+    assert seen == ["repos/owner/repo/actions/jobs/4242/logs"]
+    assert out.read_bytes() == body
+
+
+def test_non_summary_timed_lines_do_not_count_as_pytest_completion(tmp_path, capsys):
+    """Retry warnings, traceback lines and FAILED report lines end in timed
+    text but are not pytest summaries; unmatched framing is not either
+    (Devin/Codex/CodeRabbit on #6217)."""
+    for index, line in enumerate([
+        "start_polling attempt 1 failed — retrying in 5s",
+        "E       RuntimeError: request failed in 0.10s",
+        "FAILED tests/test_x.py::test_a - failed in 0.01s",
+        "=== 1 passed in 0.10s",
+        "==== 1 passed in 0.10s",
+    ]):
+        log = _ts("some output", 1) + "\n" + _ts(line, 2) + "\n"
+        out = tmp_path / f"log-{index}.txt"
+        rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+        assert rc == 1, (line, capsys.readouterr().err)
+        capsys.readouterr()
+
+
+def test_osc8_hyperlink_keeps_the_failure_node_id(tmp_path, capsys):
+    """An OSC-8 hyperlink ends at ESC-backslash; stripping must remove only the
+    delimiters and keep the visible node ID (CodeRabbit on #6217)."""
+    link = "\x1b]8;;https://example.invalid\x1b\\tests/test_x.py::test_b\x1b]8;;\x1b\\"
+    log = _ts(f"FAILED {link} - boom", 1) + "\n" + _ts(SUMMARY, 2) + "\n"
+    assert _mod._strip_ansi(f"FAILED {link} - boom") == "FAILED tests/test_x.py::test_b - boom"
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 0, capsys.readouterr().err
+    printed = capsys.readouterr().out
+    assert "tests/test_x.py::test_b" in printed
+    assert "\x1b" not in printed
+    assert out.read_text() == log
+
+
+def test_fetch_errors_print_before_a_later_write_failure(tmp_path, capsys, monkeypatch):
+    """A fetch failure message must reach stderr before the next job's write can
+    raise, not in a deferred loop (CodeRabbit on #6217)."""
+    monkeypatch.chdir(tmp_path)
+    ok_log = _ts("== 10 passed in 1s ==", 1) + "\n"
+    for bad, expected in ((RuntimeError("fetch failed"), "fetch failed"), ("", "empty")):
+        calls = {"n": 0}
+        original = _mod._write_new
+
+        def failing_write(path, raw, taken):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("disk full")
+            return original(path, raw, taken)
+
+        monkeypatch.setattr(_mod, "_write_new", failing_write)
+        gh = _fake_multi_gh({4251: bad, 4252: ok_log})
+        try:
+            _mod.main(["99", "test-shard"], gh=gh)
+        except OSError as exc:
+            assert "disk full" in str(exc)
+        else:
+            raise AssertionError("expected OSError from the write")
+        monkeypatch.setattr(_mod, "_write_new", original)
+        err = capsys.readouterr().err
+        assert "test-shard (1)" in err and expected in err

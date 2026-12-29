@@ -40,16 +40,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+# A pytest terminal summary is a counted result list (or the exact "no tests
+# ran" phrase) immediately followed by the elapsed time.  Substring lookaheads
+# accepted retry warnings, traceback lines ending in "in 0.10s", and FAILED
+# report lines, so a truncated log could pass as complete (Devin/Codex/
+# CodeRabbit on #6217).  Framing must match at both ends or be absent at both.
+_RESULT_ITEM = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?)"
+_RESULT_EXTRA = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?|warnings?)"
 _SUMMARY_RE = re.compile(
-    r"^(?:=+\s*)?"
-    r"(?=.*(?:\b(?:passed|failed|error|errors|skipped|xfailed|xpassed|deselected|rerun)\b"
-    r"|no tests ran))"
-    r".*\bin\s+\d+(?:\.\d+)?s(?:\s*\([^)]*\))?"
-    r"(?:\s*=+)?\s*$"
+    r"(?P<open>=+\s*)?"
+    r"(?:(?:" + _RESULT_ITEM + r")(?:,\s*" + _RESULT_EXTRA + r")*|no tests ran)"
+    r"\s+in\s+\d+(?:\.\d+)?s(?:\s*\([^)]*\))?"
+    r"(?P<close>\s*=+)?"
 )
 _SESSION_START_RE = re.compile(r"^=+ test session starts =+$")
 _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
-_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+# OSC sequences end at the first BEL or ST (ESC \\); do not let the body run
+# past an ST into a later BEL, or an OSC-8 hyperlink loses its visible label.
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 # Every line of a jobs-logs body carries the runner's timestamp prefix
 # ("2026-12-21T17:36:15.9139843Z <content>") — anchored extraction patterns
 # must match the content, not the prefix, or they never fire on a real log.
@@ -88,6 +96,22 @@ def _strip_ansi(line: str) -> str:
     return _ANSI_RE.sub("", line)
 
 
+def _is_summary(line: str) -> bool:
+    """True when the line is a pytest terminal summary with matched framing."""
+    match = _SUMMARY_RE.fullmatch(_strip_ansi(line))
+    if match is None:
+        return False
+    return bool(match.group("open")) == bool(match.group("close"))
+
+
+def _text(value: bytes | str) -> str:
+    # _gh keeps stdout as raw bytes for saved logs; metadata (repository name,
+    # run JSON) must be decoded before it is formatted into an API route.
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def _pytest_complete(lines: list[str]) -> tuple[bool, list[str]]:
     """Judge completeness per pytest invocation.
 
@@ -98,13 +122,13 @@ def _pytest_complete(lines: list[str]) -> tuple[bool, list[str]]:
     """
     starts = [i for i, line in enumerate(lines) if _SESSION_START_RE.match(_strip_ansi(line))]
     if not starts:
-        summaries = [line for line in lines if _SUMMARY_RE.match(_strip_ansi(line))]
+        summaries = [line for line in lines if _is_summary(line)]
         return bool(summaries), summaries
     summaries: list[str] = []
     complete = True
     for index, start in enumerate(starts):
         end = starts[index + 1] if index + 1 < len(starts) else len(lines)
-        found = [line for line in lines[start:end] if _SUMMARY_RE.match(_strip_ansi(line))]
+        found = [line for line in lines[start:end] if _is_summary(line)]
         if not found:
             complete = False
         else:
@@ -163,15 +187,15 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
     args = parser.parse_args(argv)
 
     rc, out, err = gh(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
-    if rc != 0 or not out.strip():
+    nwo = _text(out).strip()
+    if rc != 0 or not nwo:
         return _fail(f"cannot resolve the repository (run inside a clone): {err.strip() or f'exit {rc}'}")
-    nwo = out.strip()
 
     rc, out, err = gh(["run", "view", args.run_id, "--json", "jobs", "-R", nwo])
     if rc != 0:
         return _fail(f"cannot read run {args.run_id}: {err.strip() or f'exit {rc}'}")
     try:
-        jobs = json.loads(out)["jobs"]
+        jobs = json.loads(_text(out))["jobs"]
     except (json.JSONDecodeError, KeyError) as exc:
         return _fail(f"unexpected run payload for {args.run_id}: {exc}")
     all_names = sorted({j.get("name", "?") for j in jobs})
@@ -207,15 +231,15 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
     for job, path in targets:
         rc, log, err = _fetch_log(gh, nwo, job["databaseId"])
         if rc != 0:
-            fetch_errors.append(
-                f"cannot fetch the log of {job['name']!r}: {err.strip() or f'exit {rc}'}"
-            )
+            message = f"cannot fetch the log of {job['name']!r}: {err.strip() or f'exit {rc}'}"
+            print(f"ci_job_log: {message}", file=sys.stderr)
+            fetch_errors.append(message)
             continue
         raw = log if isinstance(log, bytes) else log.encode("utf-8", errors="backslashreplace")
         if not raw.strip():
-            fetch_errors.append(
-                f"the jobs-logs route returned an empty body for {job['name']!r}"
-            )
+            message = f"the jobs-logs route returned an empty body for {job['name']!r}"
+            print(f"ci_job_log: {message}", file=sys.stderr)
+            fetch_errors.append(message)
             continue
         text = log.decode("utf-8", errors="replace") if isinstance(log, bytes) else log
         path = _write_new(path, raw, taken)
@@ -233,8 +257,6 @@ def main(argv: list[str] | None = None, *, gh=None) -> int:
         if not complete:
             incomplete.append(job["name"])
 
-    for error in fetch_errors:
-        print(f"ci_job_log: {error}", file=sys.stderr)
     if incomplete:
         print(
             "\nWARNING: no pytest summary line in "
