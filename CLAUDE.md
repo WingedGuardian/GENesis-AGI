@@ -378,7 +378,10 @@ erroring) it degrades to a clearly-labelled keyword-only FTS5 search whose banne
 names the actual cause (`[Memory·degraded …]`) and self-heals next prompt; a
 `[Recall partial — skipped: …]` line means the server returned only part of a
 recall in time (or kept the prompt from semantic search), so recall with
-`memory_recall` when that context matters;
+`memory_recall` when that context matters; recall does not run on a background
+task's completion notice (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
+it), and a `[Recall below was triggered by a peer-session message …]` line means
+the recall matched a peer session's message, not your request;
 `GENESIS_PROACTIVE_HOOK_MODE`
 (`server`/`local`/`off`) gates it. See `.claude/docs/proactive-memory-hook.md`.
 Check these first before doing explicit recall. Ranking comes from the server

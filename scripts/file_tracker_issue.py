@@ -49,7 +49,8 @@ Usage:
         --area area:memory --source source:session --priority priority:normal \\
         [--dry-run]
         (a gap, hardening or tracking issue defaults to --difficulty maintainers-only
-        and refuses an invitation; a maintainer applies design-decided on GitHub)
+        and refuses an invitation; a maintainer applies design-decided on GitHub;
+        an area:gates issue defaults to it and never takes an invitation)
     file_tracker_issue.py --title-file T --body-file B --kind kind:defect \\
         --area area:memory --priority priority:normal --difficulty "help wanted" \\
         --validation-pr N --validation-client codex|claude-code [--dry-run]
@@ -116,6 +117,10 @@ DIFFICULTY_LABELS = frozenset(
 INVITATION_LABELS = DIFFICULTY_LABELS - {"maintainers-only"}
 DESIGN_KINDS = frozenset({"kind:gap", "kind:hardening", "kind:tracking"})
 WAITING_DIFFICULTY = "maintainers-only"
+# Review-gate work is maintainers-only, always (owner, 2026-12-16): no invitation, and
+# no design-decided route back to one. premise_gate.py rule 5 strips an invitation
+# beside these too; a contract test holds the three copies equal.
+MAINTAINER_AREAS = frozenset({"area:gates"})
 WRITE_PERMISSIONS = frozenset({"WRITE", "MAINTAIN", "ADMIN"})
 
 # A fork chain deeper than this is pathological; bound the walk so a cycle or a
@@ -569,8 +574,9 @@ def validate_labels(
     plus the difficulty label. A nonexistent label makes `gh` fail. A validator
     filing is ``source:validation``; any other source with it is refused. A gap,
     hardening or tracking issue (``DESIGN_KINDS``) defaults to ``maintainers-only``
-    and refuses an invitation: its design waits on a maintainer. Other kinds name
-    their difficulty."""
+    and refuses an invitation: its design waits on a maintainer. So does an
+    ``area:gates`` issue (``MAINTAINER_AREAS``), which never takes one. Other kinds
+    name their difficulty."""
     if validation:
         if source is not None and source.casefold() != VALIDATION_LABEL:
             raise Refused(f"a validator filing is {VALIDATION_LABEL}, not {source!r}")
@@ -600,8 +606,9 @@ def validate_labels(
             ).rstrip("\n")
         )
     gated = next((c for c in chosen if c.casefold() in DESIGN_KINDS), None)
+    reserved = next((c for c in chosen if c.casefold() in MAINTAINER_AREAS), None)
     if difficulty is None:
-        if gated is None:
+        if gated is None and reserved is None:
             raise Refused(
                 "--difficulty is required for this kind; one of: "
                 f"{', '.join(sorted(DIFFICULTY_LABELS))}."
@@ -611,6 +618,13 @@ def validate_labels(
         raise Refused(
             f"{difficulty!r} is not a real difficulty/environment label. Allowed: "
             f"{', '.join(sorted(DIFFICULTY_LABELS))}."
+        )
+    if reserved is not None and difficulty in INVITATION_LABELS:
+        raise Refused(
+            f"{reserved} is review-gate work, which is maintainers-only (owner ruling "
+            f"2026-12-16), so it takes --difficulty {WAITING_DIFFICULTY} (the default "
+            f"when omitted), not {difficulty!r}. The premise gate strips an invitation "
+            f"beside {reserved}."
         )
     if gated is not None and difficulty in INVITATION_LABELS:
         raise Refused(
@@ -1267,8 +1281,8 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
     ap.add_argument(
         "--difficulty",
         help=f"one of: {', '.join(sorted(DIFFICULTY_LABELS))} (default "
-        f"{WAITING_DIFFICULTY} for kind:gap/hardening/tracking, which refuse an "
-        "invitation; required for other kinds)",
+        f"{WAITING_DIFFICULTY} for kind:gap/hardening/tracking and area:gates, which "
+        "refuse an invitation; required otherwise)",
     )
     ap.add_argument("--comment-on", type=int, help="positive issue or PR number for a scanned timeline comment")
     ap.add_argument("--validation-pr", type=int, help="merged PR that the filing verifies")

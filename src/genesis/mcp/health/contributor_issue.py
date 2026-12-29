@@ -81,6 +81,7 @@ _AREA_LABELS = frozenset(
         "area:knowledge",
         "area:eval",
         "area:tooling",
+        "area:gates",
         "area:other",
     }
 )
@@ -240,8 +241,8 @@ async def _impl_contributor_issue_propose(
                     f"({', '.join(sorted(_ENV_DIFFICULTY_LABELS))})"
                 ),
             }
-        # An invitation only beside kind:defect/docs; never design-decided (owner
-        # rulings 2026-12-12/13, genesis.issue_invitations). Refused here, before the
+        # An invitation only beside kind:defect/docs, never beside area:gates; never
+        # design-decided (owner rulings 2026-12-12/13/16, genesis.issue_invitations). Refused here, before the
         # hold, so an approved hold never strands on it.
         refusal = invitation_refusal(label_list)
         if refusal:
@@ -419,8 +420,8 @@ async def contributor_issue_propose(
             proposal missing either is ``rejected`` with no row. An invitation (any
             of those but ``maintainers-only``) also needs ``kind:defect`` or
             ``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use
-            ``maintainers-only`` for work waiting on a maintainer. ``design-decided``
-            is refused. ``area:other`` is the cross-cutting escape hatch. A post to
+            ``maintainers-only`` for work waiting on a maintainer. An ``area:gates``
+            proposal never takes one. ``design-decided`` is refused. ``area:other`` is the cross-cutting escape hatch. A post to
             a DIFFERENT repo is not subject to this policy.
         repo: target ``owner/name``. Defaults to this install's public repo.
         source: provenance — "follow_up" (backlog-derived) or "codebase".
@@ -429,7 +430,8 @@ async def contributor_issue_propose(
 
     Returns a status dict: ``held`` (parked + approval created), ``blocked``
     (sanitizer findings, no row), ``rejected`` (missing a required area:* or
-    difficulty/environment label, an invitation without kind:defect/docs, or
+    difficulty/environment label, an invitation without kind:defect/docs or beside
+    area:gates, or
     ``design-decided``; no row), ``duplicate`` / ``backpressure`` (no
     row), ``disabled`` (mode off), or ``error``.
     """

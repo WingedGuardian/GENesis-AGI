@@ -44,23 +44,40 @@ def _write_systemctl(
     active: bool = True,
     stop_rc: int = 0,
     probe_marker_on_stop: bool = False,
+    check_active: bool = False,
+    check_stop_rc: int = 0,
+    probe_db_on_check_stop: Path | None = None,
 ) -> None:
     """Configurable systemctl stub: logs every call; `is-active --quiet` exits 0
     iff ``active`` (the gateway uses the exit code, not output); `stop` exits
-    ``stop_rc``."""
+    ``stop_rc``. The background database check unit has its own state
+    (``check_active``, inactive by default) and stop result (``check_stop_rc``);
+    ``probe_db_on_check_stop`` logs that database's row at the moment of its stop."""
     state_file = calls.with_suffix(".state")
     state_file.write_text("active" if active else "inactive")
+    check_state = calls.with_suffix(".check-state")
+    check_state.write_text("active" if check_active else "inactive")
     marker_probe = ""
     if probe_marker_on_stop:
         marker_probe = (
             f' [ -f "$HOME/.genesis/update_in_progress.pid" ] && '
             f'echo MARKER_PRESENT_AT_STOP >> "{calls}";'
         )
+    db_probe = ""
+    if probe_db_on_check_stop is not None:
+        db_probe = (
+            f' echo "CHECK_STOPPED_WITH_ROW=$(sqlite3 "{probe_db_on_check_stop}" '
+            f'"SELECT x FROM t;")" >> "{calls}";'
+        )
+    unit = "genesis-db-integrity-check.service"
     _make_stub(
         bind / "systemctl",
         "#!/usr/bin/env bash\n"
         f'echo "$*" >> "{calls}"\n'
         'case "$*" in\n'
+        f'  *is-active*{unit}*) grep -qx active "{check_state}"; exit $? ;;\n'
+        f"  *stop*{unit}*){db_probe} [ {check_stop_rc} -eq 0 ] && "
+        f'echo inactive > "{check_state}"; exit {check_stop_rc} ;;\n'
         f'  *is-active*) grep -qx active "{state_file}"; exit $? ;;\n'
         f"  *stop*){marker_probe} [ {stop_rc} -eq 0 ] && "
         f'echo inactive > "{state_file}"; exit {stop_rc} ;;\n'
@@ -459,6 +476,41 @@ def test_restore_refuses_when_stop_fails(sandbox):
     assert proc.returncode == 1, f"{proc.stdout}\n{proc.stderr}"  # warn → failure → exit 1
     assert "could not confirm genesis-server stopped" in proc.stdout
     assert "left stopped" not in proc.stdout, "misleading note after a failed stop"
+    assert (
+        subprocess.run(
+            ["sqlite3", str(db), "SELECT x FROM t;"], capture_output=True, text=True
+        ).stdout.strip()
+        == "1"
+    )
+
+
+def test_a_running_background_check_is_stopped_before_the_swap(sandbox):
+    """The deferred database check holds the database open: it is stopped while
+    the live database still holds its old row."""
+    db = _seed_live_db(sandbox["gd"])
+    _write_systemctl(
+        sandbox["bind"], sandbox["calls"], check_active=True, probe_db_on_check_stop=db,
+    )
+    proc = _run_restore(sandbox)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    calls = _calls(sandbox)
+    assert "--user stop genesis-db-integrity-check.service" in calls
+    assert "CHECK_STOPPED_WITH_ROW=1" in calls
+    assert "Stopping the background database check before SQLite restore" in proc.stdout
+    assert (
+        subprocess.run(
+            ["sqlite3", str(db), "SELECT x FROM t;"], capture_output=True, text=True
+        ).stdout.strip()
+        == "42"
+    )
+
+
+def test_a_background_check_that_will_not_stop_refuses_the_restore(sandbox):
+    _write_systemctl(sandbox["bind"], sandbox["calls"], check_active=True, check_stop_rc=1)
+    db = _seed_live_db(sandbox["gd"])
+    proc = _run_restore(sandbox)
+    assert proc.returncode == 1, f"{proc.stdout}\n{proc.stderr}"
+    assert "could not confirm the background database check stopped" in proc.stdout
     assert (
         subprocess.run(
             ["sqlite3", str(db), "SELECT x FROM t;"], capture_output=True, text=True

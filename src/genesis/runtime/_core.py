@@ -189,6 +189,11 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         # Dedicated read-only pool for recall's read stages (follow-up ac27b693);
         # wired in _init_memory, closed before self._db at shutdown.
         self._db_ro_pool: ReadConnectionPool | None = None
+        # The boot skipped its database check after a clean stop (init/db.py).
+        self._db_check_deferred = False
+        # shutdown() closed the database without error: `genesis serve` may then
+        # record a clean stop for the next boot (genesis.db.clean_stop).
+        self._db_closed_ok = False
         self._event_bus: GenesisEventBus | None = None
         self._awareness_loop: AwarenessLoop | None = None
         self._router: Router | None = None
@@ -825,6 +830,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         if self._db is not None:
             try:
                 await self._db.close()
+                self._db_closed_ok = True
                 logger.info("DB closed")
             except Exception:
                 logger.exception("Failed to close DB")

@@ -1,7 +1,7 @@
 """Proactive recall endpoint — the UserPromptSubmit hook's server backend.
 
 ``POST /api/genesis/hook/recall`` : ``{prompt, session_id, profile,
-file_keywords, suppress_ids}`` in → formatted injection context out (see
+file_keywords, suppress_ids, trigger}`` in → formatted injection context out (see
 :func:`genesis.memory.proactive.proactive_context` for the response shape).
 
 The ``scripts/proactive_memory_hook.py`` thin client calls this over loopback
@@ -59,6 +59,7 @@ async def proactive_recall():
         proactive_context,
         proactive_enabled,
     )
+    from genesis.memory.turn_kind import KINDS
 
     if not proactive_enabled():
         # Engine turned off in config — a CLEAN empty answer (status "disabled"),
@@ -81,6 +82,14 @@ async def proactive_recall():
     def _as_str_list(value: object) -> list[str]:
         return [str(v) for v in value if v] if isinstance(value, list) else []
 
+    def _turn_kind() -> str:
+        # For the recall trace. No key: a hook older than the field, or a dev
+        # script. A value outside the set is a bug in whoever sent it.
+        if "trigger" not in data:
+            return "absent"
+        value = data["trigger"]
+        return value if isinstance(value, str) and value in KINDS else "unknown"
+
     budget = (
         {"budget_s": ROUTE_BUDGET_S, "started_at": route_submitted_at()}
         if partial_results_enabled()
@@ -93,6 +102,7 @@ async def proactive_recall():
             profile=str(data.get("profile") or "cc_hook"),
             file_keywords=_as_str_list(data.get("file_keywords")),
             suppress_ids=_as_str_list(data.get("suppress_ids")),
+            trigger=_turn_kind(),
             **budget,
         )
     except RuntimeError:
