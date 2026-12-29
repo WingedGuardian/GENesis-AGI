@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import re
 from dataclasses import asdict
@@ -348,17 +349,23 @@ async def memory_recall(
     if room is not None and not results and pipeline_used != "drift":
         known_rooms = await _known_rooms(memory_mod._db, wing)
         if room not in known_rooms:
-            if wing:
-                scope = f"known rooms for wing {wing!r}: "
-                known_text = ", ".join(known_rooms) if known_rooms else "(none stored yet)"
+            scope = f"known rooms for wing {wing!r}: " if wing else "known rooms: "
+            suggestions = difflib.get_close_matches(room, known_rooms, n=3, cutoff=0.6)
+            suggestion_text = f" Did you mean {', '.join(suggestions)}?" if suggestions else ""
+            max_listed = 20
+            if not known_rooms:
+                known_text = "(none stored yet)"
+            elif len(known_rooms) > max_listed:
+                extra = len(known_rooms) - max_listed
+                known_text = f"{', '.join(known_rooms[:max_listed])} (+{extra} more)"
             else:
-                scope = "known rooms: "
-                known_text = ", ".join(known_rooms) if known_rooms else "(none stored yet)"
+                known_text = ", ".join(known_rooms)
             return [
                 {
                     "error": (
                         f"unknown room {room!r}: no memories matched this room filter"
-                        f"{f' in wing {wing!r}' if wing else ''}; {scope}{known_text}. "
+                        f"{f' in wing {wing!r}' if wing else ''}.{suggestion_text} "
+                        f"{scope}{known_text}. "
                         "Check the spelling, or omit `room` to search every room."
                     )
                 }
@@ -1143,12 +1150,11 @@ async def _known_rooms(db, wing: str | None) -> list[str]:
     The union of two sources, data first:
 
     * DISTINCT ``room`` values in ``memory_metadata`` for the wing. Rooms
-      are open-vocabulary -- measured at the write path
-      (``memory/store.py``), 18% of live rows carry a room outside the
-      static taxonomy (the shipped ego prompts instruct ``room="ego"``) --
-      so the stored set, not the taxonomy, is what a caller can actually
-      match. This is also what makes the lookup the arbiter in
-      ``memory_recall``: a room present here is known however it got there.
+      are open-vocabulary (for example, ego prompts use ``room="ego"``
+      outside the static taxonomy), so the stored set, not the taxonomy
+      alone, is what a caller can actually match. This is also what makes
+      the lookup the arbiter in ``memory_recall``: a room present here is
+      known however it got there.
     * The static ``ROOMS`` taxonomy for the wing. A freshly classified room
       is always in it, and on an install whose metadata query fails the
       caller still gets a teachable list instead of no answer. Best-effort

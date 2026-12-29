@@ -2401,7 +2401,6 @@ class _FakeMemoryMetadataDB:
 
 # --- memory_recall: `room` is the open-vocabulary sibling of `wing` ---
 # Wing is a closed vocabulary, so a bad value is refused up front. Room is
-# NOT: 18% of live rows carry a room outside the static taxonomy (the ego
 # prompts instruct room="ego"), so refusing unknown rooms would reject
 # legitimate filters. Instead the search runs, and only when it matched
 # nothing AND the room is not a known room for the wing does the caller get
@@ -2566,3 +2565,24 @@ async def test_memory_recall_forwards_the_stripped_room_not_the_raw_one():
         with contextlib.suppress(RuntimeError):
             await tools["memory_recall"].fn(query="q", wing="memory", room="   ")
     assert seen.get("room") is None, seen
+
+
+@pytest.mark.asyncio
+async def test_memory_recall_unknown_room_suggests_close_matches_and_caps_list():
+    """Error leads with close matches for likely typos and caps the list at 20 (+N more)."""
+    from genesis.mcp.memory import core
+
+    tools = await _get_tools()
+    stored = [("memory", f"room_{i:02d}") for i in range(25)]
+    stored.append(("memory", "retrieval"))
+    fake_db = _FakeMemoryMetadataDB(stored)
+    with patch.object(core, "_memory_mod") as mod:
+        mod.return_value._retriever.recall = AsyncMock(return_value=[])
+        mod.return_value._db = fake_db
+        result = await tools["memory_recall"].fn(query="q", wing="memory", room="retreival")
+
+    assert len(result) == 1 and "error" in result[0], result
+    msg = result[0]["error"]
+    assert "Did you mean retrieval?" in msg, msg
+    assert "(+" in msg and " more)" in msg, msg
+    assert "room_24" not in msg, msg
