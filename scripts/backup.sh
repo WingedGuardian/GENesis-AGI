@@ -1416,15 +1416,17 @@ if [ -d "$_CLAUDE_SRC/skills" ]; then
     while IFS= read -r -d '' sdir; do
         # Skip if it's a symlink into the repo
         [ -L "$sdir" ] && continue
-        # Skip if it's a git checkout of the repo
-        git -C "$GENESIS_DIR" -C "$sdir" rev-parse --git-dir 2>/dev/null | grep -qx "$GENESIS_DIR" && continue
+        # Skip if it's a git checkout (any work tree or .git entry)
+        if [ -e "$sdir/.git" ] || [ "$(git -C "$sdir" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ]; then
+            continue
+        fi
         # It's an install-local skill directory. Recurse the whole skill tree:
         # assets such as skills/<name>/references/exemplars/*.md sit levels
         # below the skill directory and are not reconstructable from the repo.
         while IFS= read -r -d '' sf; do
             [ -f "$sf" ] || continue
             _candidate_files+=("$sf")
-        done < <(find "$sdir" -type f -print0 2>/dev/null)
+        done < <(find "$sdir" -type f ! -path '*/.git/*' ! -name '.git' -print0 2>/dev/null)
     # Top-level entries only: each is one skill root (a nested skills/x/y tree
     # is captured whole by that root's recursive find above), so descending
     # every subdirectory as its own root would only collect duplicates.
@@ -1472,10 +1474,17 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
         else
             _claude_listed=$(tr -cd '\0' <"$_claude_list" | wc -c)
             _claude_read=0
+            _claude_modes_tmp="$(mktemp -p "$GENESIS_BIG_TMP" claude-modes.XXXXXX 2>/dev/null || true)"
             while IFS= read -r -d '' src; do
                 _claude_read=$((_claude_read + 1))
                 rel="${src#"$_CLAUDE_SRC"/}"
                 dst="claude_backup/${rel}.gpg"
+                if [ -n "$_claude_modes_tmp" ]; then
+                    _fmode="$(stat -L -c '%a' -- "$src" 2>/dev/null || true)"
+                    if [[ "$_fmode" =~ ^[0-7]{3,4}$ ]]; then
+                        printf '%s\t%s\n' "$_fmode" "$rel" >>"$_claude_modes_tmp"
+                    fi
+                fi
                 # Keep the path relative to ~/.claude, never the basename alone:
                 # skills/a/SKILL.md and skills/b/SKILL.md must not collide on
                 # one claude_backup/SKILL.md.gpg.
@@ -1493,6 +1502,17 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
                     log "WARNING: failed to encrypt Claude config $rel — this snapshot lacks its current copy"
                 fi
             done <"$_claude_list"
+            if [ -n "$_claude_modes_tmp" ] && [ -s "$_claude_modes_tmp" ]; then
+                _modes_dst="claude_backup/modes.manifest.gpg"
+                if [ -f "$_modes_dst" ] && _identity_copy_matches "$_modes_dst" "$_claude_modes_tmp"; then
+                    _claude_proven+=("modes.manifest.gpg")
+                elif encrypt_file "$_claude_modes_tmp" "$_modes_dst" stamp; then
+                    _claude_proven+=("modes.manifest.gpg")
+                else
+                    log "WARNING: failed to encrypt Claude config mode manifest"
+                fi
+            fi
+            [ -n "${_claude_modes_tmp:-}" ] && rm -f -- "$_claude_modes_tmp"
             if [ "$_claude_read" -ne "$_claude_listed" ]; then
                 log "WARNING: read $_claude_read of $_claude_listed Claude Code config names — the rest keep their last copies"
             fi
@@ -1546,7 +1566,9 @@ if [ -f "$_HISTORY_SRC" ]; then
     if ! $_ENCRYPT_READY; then
         log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping prompt history (refusing plaintext)"
     else
-        history_dst="claude_backup/history.jsonl.gpg"
+        mkdir -p claude_history
+        find claude_history -type f ! -name '*.gpg' -delete 2>/dev/null || true
+        history_dst="claude_history/history.jsonl.gpg"
         # Content-verified skip (never mtime alone): a copy made under a previous
         # passphrase must be re-encrypted from the source, not kept indefinitely.
         if [ -f "$history_dst" ] && _identity_copy_matches "$history_dst" "$_HISTORY_SRC"; then
@@ -2339,6 +2361,36 @@ else
             || printf '%s\0' //find-failed)
     fi
 
+    # Upload user-level Claude Code config (§6h) as one flat tar of already-encrypted
+    # .gpg payloads so nested relative paths survive restore.sh's single-level off-site pull.
+    if [ -d claude_backup ] && find claude_backup -type f -name '*.gpg' ! -path '*/unopenable/*' -print -quit 2>/dev/null | grep -q .; then
+        backend_mkdir "${_T2_DIR}/claude_backup"
+        _claude_t2_tar="$(mktemp -p "$GENESIS_BIG_TMP" claude-backup-t2.XXXXXX.tar 2>/dev/null || true)"
+        if [ -n "$_claude_t2_tar" ] && tar -cf "$_claude_t2_tar" --exclude='unopenable' --exclude='*/unopenable' -C claude_backup .; then
+            if backend_put "$_claude_t2_tar" "${_T2_DIR}/claude_backup/claude_backup.tar"; then
+                log "  off-site: uploaded claude_backup/claude_backup.tar"
+            else
+                log "WARNING: off-site upload failed for claude_backup/claude_backup.tar"
+                _T2_OK=false
+            fi
+        else
+            log "WARNING: could not package claude_backup/ for off-site upload"
+            _T2_OK=false
+        fi
+        [ -n "${_claude_t2_tar:-}" ] && rm -f -- "$_claude_t2_tar"
+    fi
+
+    # Upload Claude prompt history (§6k — Tier-2-only, gitignored).
+    if [ -f claude_history/history.jsonl.gpg ]; then
+        backend_mkdir "${_T2_DIR}/claude_history"
+        if backend_put "claude_history/history.jsonl.gpg" "${_T2_DIR}/claude_history/history.jsonl.gpg"; then
+            log "  off-site: uploaded claude_history/history.jsonl.gpg"
+        else
+            log "WARNING: off-site upload failed for claude_history/history.jsonl.gpg"
+            _T2_OK=false
+        fi
+    fi
+
     # Upload opt-in extra-dir archives (§6f). Flat by construction — one file
     # per directory — so restore's single-level off-site pull reads them back.
     # Only the archives THIS run built (never whatever else sits in extra/), so a
@@ -2491,6 +2543,11 @@ if ! grep -qx 'extra/' .gitignore 2>/dev/null; then
     printf 'extra/\n' >> .gitignore
     log "Added extra/ to the Tier 2 .gitignore exclusions"
 fi
+if ! grep -qx 'claude_history/' .gitignore 2>/dev/null; then
+    if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
+    printf 'claude_history/\n' >> .gitignore
+    log "Added claude_history/ to the Tier 2 .gitignore exclusions"
+fi
 if ! grep -qx '.extra-manifest' .gitignore 2>/dev/null; then
     if [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ]; then printf '\n' >> .gitignore; fi
     printf '.extra-manifest\n.extra-manifest.tmp\n' >> .gitignore
@@ -2529,7 +2586,7 @@ while IFS= read -r -d '' _partial; do
     [ "$_ppid" = "$$" ] && continue
     kill -0 "$_ppid" 2>/dev/null && continue
     rm -f -- "$_partial" && log "Removed an encryption partial left by an interrupted run: $_partial"
-done < <(find transcripts memory eval identity user_config data secrets creds -type f \( -name '.genesis-partial.*' \
+done < <(find transcripts memory eval identity user_config claude_backup claude_history data secrets creds -type f \( -name '.genesis-partial.*' \
     ! -name '*.gpg' -o -path 'data/.genesis.sql.gpg.partial.*' \) -print0 2>/dev/null)
 
 # --- Commit and push (Tier 1 only) ---

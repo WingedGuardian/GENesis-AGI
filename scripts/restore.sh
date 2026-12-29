@@ -689,6 +689,8 @@ PYBOUNDARY
     _selected_pull_component eval/golden eval/golden '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component identity identity '^[A-Za-z0-9_][A-Za-z0-9._-]*\.gpg$'
     _selected_pull_component user_config user_config '^[A-Za-z0-9_][A-Za-z0-9._-]*\.gpg$'
+    _selected_pull_component claude_backup claude_backup '^claude_backup\.tar$'
+    _selected_pull_component claude_history claude_history '^history\.jsonl\.gpg$'
     _selected_pull_component creds creds '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component creds/ssh creds/ssh '^[A-Za-z0-9._-]+\.gpg$'
 
@@ -818,6 +820,8 @@ _backup_has_payload() {
     _dir_has_file "$d/eval" && return 0
     _dir_has_flat_gpg "$d/identity" && return 0
     _dir_has_flat_gpg "$d/user_config" && return 0
+    _dir_has_file "$d/claude_backup" && return 0
+    [ -f "$d/claude_history/history.jsonl.gpg" ] && return 0
     # §4c restores these; matched to what §4c reads (`*.tar.gpg`), not any file.
     find "$d/extra" -maxdepth 1 -type f -name '*.tar.gpg' -print -quit 2>/dev/null | grep -q . && return 0
     _dir_has_file "$d/creds" && return 0
@@ -863,7 +867,7 @@ for candidate in "$BACKUP_DIR"/data/genesis.sql.gpg "$BACKUP_DIR"/secrets/secret
 done
 # `|| true`: find exits 1 for any start point that is absent (most backups lack
 # some of these), and under pipefail that status hid a match found further on.
-if { find "$BACKUP_DIR"/transcripts "$BACKUP_DIR"/memory "$BACKUP_DIR"/data/qdrant "$BACKUP_DIR"/extra "$BACKUP_DIR"/identity "$BACKUP_DIR"/user_config "$BACKUP_DIR"/analytics -name '*.gpg' -print -quit 2>/dev/null || true; } | grep -q .; then
+if { find "$BACKUP_DIR"/transcripts "$BACKUP_DIR"/memory "$BACKUP_DIR"/data/qdrant "$BACKUP_DIR"/extra "$BACKUP_DIR"/identity "$BACKUP_DIR"/user_config "$BACKUP_DIR"/claude_backup "$BACKUP_DIR"/claude_history "$BACKUP_DIR"/analytics -name '*.gpg' -print -quit 2>/dev/null || true; } | grep -q . || [ -f "$BACKUP_DIR/claude_backup/claude_backup.tar" ]; then
     _has_encrypted=true
 fi
 if $_has_encrypted && [ -z "$_BACKUP_PASSPHRASE" ]; then
@@ -1722,18 +1726,62 @@ fi
 # An existing local file is kept unless --force, which keeps a copy first
 # (as §4d/§4e); no symlink on the way to the destination is written through.
 log "--- Claude Code config ---"
-if [ -d "$BACKUP_DIR/claude_backup" ]; then
+_CLAUDE_SRC_DIR="$BACKUP_DIR/claude_backup"
+_CLAUDE_UNPACK_TMP=""
+if [ -f "$BACKUP_DIR/claude_backup/claude_backup.tar" ] && ! find "$BACKUP_DIR/claude_backup" -type f -name '*.gpg' ! -path '*/unopenable/*' -print -quit 2>/dev/null | grep -q .; then
+    _CLAUDE_UNPACK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/genesis-claude-unpack.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$_CLAUDE_UNPACK_TMP" ]; then
+        if python3 - "$BACKUP_DIR/claude_backup/claude_backup.tar" "$_CLAUDE_UNPACK_TMP" <<'UNPACK_PY'
+import os, pathlib, sys, tarfile
+
+tar_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
+with tarfile.open(tar_path, "r") as tf:
+    for m in tf.getmembers():
+        if not m.isfile():
+            continue
+        rel = pathlib.PurePosixPath(m.name)
+        parts = [p for p in rel.parts if p != "."]
+        if not parts or rel.is_absolute() or any(p in ("..", "unopenable") for p in parts):
+            continue
+        if not parts[-1].endswith(".gpg"):
+            continue
+        dst = (out_dir / pathlib.Path(*parts)).resolve()
+        if out_dir not in dst.parents:
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tf.extractfile(m) as src_f, open(dst, "wb") as dst_f:
+            dst_f.write(src_f.read())
+UNPACK_PY
+        then
+            _CLAUDE_SRC_DIR="$_CLAUDE_UNPACK_TMP"
+        else
+            warn "claude config: failed to unpack off-site claude_backup.tar"
+        fi
+    fi
+fi
+if [ -d "$_CLAUDE_SRC_DIR" ] || [ -f "$BACKUP_DIR/claude_history/history.jsonl.gpg" ]; then
     _CLAUDE_TARGET="$HOME/.claude"
     _claude_stamp="${_IDENTITY_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
     if [ -L "$_CLAUDE_TARGET" ]; then
         warn "claude config: $_CLAUDE_TARGET is a symlink; not restored through it"
     else
-        while IFS= read -r -d '' src; do
-            rel="${src#"$BACKUP_DIR/claude_backup"/}"
-            rel="${rel%.gpg}"
-            _claude_bad=false
+        declare -A _CLAUDE_MODES=()
+        if [ -f "$_CLAUDE_SRC_DIR/modes.manifest.gpg" ] && [ -n "$_BACKUP_PASSPHRASE" ]; then
+            _claude_modes_dec="$(umask 077 && mktemp "${TMPDIR:-/tmp}/genesis-claude-modes.XXXXXX" 2>/dev/null || true)"
+            if [ -n "$_claude_modes_dec" ] && decrypt_file "$_CLAUDE_SRC_DIR/modes.manifest.gpg" "$_claude_modes_dec"; then
+                while IFS=$'\t' read -r _cmode _crel; do
+                    if [[ "$_cmode" =~ ^[0-7]{3,4}$ ]] && [ -n "$_crel" ]; then
+                        _CLAUDE_MODES["$_crel"]="$_cmode"
+                    fi
+                done <"$_claude_modes_dec"
+            fi
+            [ -n "${_claude_modes_dec:-}" ] && rm -f -- "$_claude_modes_dec"
+        fi
+        _restore_claude_item() {
+            local src="$1" rel="$2"
+            local _claude_bad=false _seg dst _claude_dir _claude_aside _orig_mode
+            local -a _claude_parts=()
             case "$rel" in ''|/*|*/|*[[:cntrl:]]*) _claude_bad=true ;; esac
-            _claude_parts=()
             $_claude_bad || IFS='/' read -r -a _claude_parts <<< "$rel"
             for _seg in "${_claude_parts[@]}"; do
                 case "$_seg" in ''|.|..|unopenable) _claude_bad=true ;; esac
@@ -1744,7 +1792,7 @@ if [ -d "$BACKUP_DIR/claude_backup" ]; then
             esac
             if $_claude_bad; then
                 warn "claude config: unexpected payload $rel; skipped"
-                continue
+                return 0
             fi
             dst="$_CLAUDE_TARGET/$rel"
             _claude_dir="$_CLAUDE_TARGET"
@@ -1754,24 +1802,24 @@ if [ -d "$BACKUP_DIR/claude_backup" ]; then
             done
             if $_claude_bad || [ -L "$dst" ]; then
                 warn "claude config: $rel runs through a symlink; skipped"
-                continue
+                return 0
             fi
             if [ -e "$dst" ] && [ ! -f "$dst" ]; then
                 warn "claude config: $rel is not a regular file here; skipped"
-                continue
+                return 0
             fi
             if [ -f "$dst" ]; then
                 if ! $FORCE; then
                     log "Claude config: $rel is already here; kept (--force replaces it, keeping a copy)"
                     _CLAUDE_KEPT=$(( _CLAUDE_KEPT + 1 ))
-                    continue
+                    return 0
                 fi
                 _claude_aside="$(_backup_core_home)/restore-displaced/$_claude_stamp/claude"
                 if $DRY_RUN; then
                     log "Claude config: would move the local $rel aside to $_claude_aside/$rel"
                 elif ! { mkdir -p -- "$(dirname "$_claude_aside/$rel")" && cp -p -- "$dst" "$_claude_aside/$rel"; }; then
                     warn "claude config: could not keep a copy of $rel; not replaced"
-                    continue
+                    return 0
                 else
                     log "Claude config: the replaced $rel is kept at $_claude_aside/$rel"
                 fi
@@ -1779,17 +1827,35 @@ if [ -d "$BACKUP_DIR/claude_backup" ]; then
             if $DRY_RUN; then
                 log "Claude config: would restore $rel → $dst"
                 _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
-                continue
+                return 0
             fi
-            mkdir -p "$(dirname "$dst")" || { warn "claude config: cannot create the directory for $rel"; continue; }
-            decrypt_file "$src" "$dst" || { warn "claude config decrypt failed: $rel"; continue; }
+            mkdir -p "$(dirname "$dst")" || { warn "claude config: cannot create the directory for $rel"; return 0; }
+            decrypt_file "$src" "$dst" || { warn "claude config decrypt failed: $rel"; return 0; }
+            _orig_mode="${_CLAUDE_MODES[$rel]:-}"
+            if [ -n "$_orig_mode" ]; then
+                chmod "$_orig_mode" "$dst" 2>/dev/null || warn "claude config: could not restore mode $_orig_mode on $rel"
+            elif [[ "$rel" == hooks/* ]] && head -c 2 "$dst" 2>/dev/null | grep -qx '#!'; then
+                chmod u+x "$dst" 2>/dev/null || true
+            fi
             _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
-        done < <(find "$BACKUP_DIR/claude_backup" -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
+        }
+        if [ -d "$_CLAUDE_SRC_DIR" ]; then
+            while IFS= read -r -d '' src; do
+                rel="${src#"$_CLAUDE_SRC_DIR"/}"
+                [ "$rel" = "modes.manifest.gpg" ] && continue
+                rel="${rel%.gpg}"
+                _restore_claude_item "$src" "$rel"
+            done < <(find "$_CLAUDE_SRC_DIR" -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
+        fi
+        if [ -f "$BACKUP_DIR/claude_history/history.jsonl.gpg" ]; then
+            _restore_claude_item "$BACKUP_DIR/claude_history/history.jsonl.gpg" "history.jsonl"
+        fi
         log "Claude Code config: $_CLAUDE_RESTORED restored"
     fi
 else
     log "Claude Code config: no backup directory"
 fi
+[ -n "${_CLAUDE_UNPACK_TMP:-}" ] && rm -rf -- "$_CLAUDE_UNPACK_TMP" 
 
 # ── 4c. Opt-in extra directories (backup.sh §6f) ─────────────────────
 # Each extra/<name>.tar.gpg holds ONE directory, members stored relative to
