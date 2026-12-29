@@ -22,7 +22,6 @@ import pytest
 _LIB = Path(__file__).resolve().parents[2] / "scripts" / "lib" / "disk_guardian.sh"
 UUID = "0f0f0f0f-1111-2222-3333-444444444444"
 MIB = 1024 * 1024
-SLACK_MIB = 16  # free space shifts under parallel tests; see test_a_roomier_quota_does_not_bind
 
 
 def _mount_point(p: Path) -> str:
@@ -88,7 +87,28 @@ def _fixture(
     return target, mountinfo, sysfs
 
 
-def _run(snippet: str, mountinfo: Path, sysfs: Path, tmp_path: Path) -> str:
+def _fixed_statvfs(free_mib: int, total_mib: int) -> str:
+    """A bash ``stat`` that answers ``stat -f`` with fixed figures in 1 MiB blocks
+    and passes every other call through. Free space on the real disk moves while
+    parallel tests write to it, so a test that asserts exact pool figures fixes
+    them instead of bracketing a live reading."""
+    return (
+        "stat() {\n"
+        '  if [[ "${1:-}" == -f ]]; then\n'
+        '    case "${3:-}" in\n'
+        f"      '%a %b %S') echo '{free_mib} {total_mib} {MIB}' ;;\n"
+        "      '%b %S') local p; for p in \"${@:5}\"; do echo '"
+        f"{total_mib} {MIB}'; done ;;\n"
+        '      *) command stat "$@" ;;\n'
+        "    esac\n"
+        "  else\n"
+        '    command stat "$@"\n'
+        "  fi\n"
+        "}\n"
+    )
+
+
+def _run(snippet: str, mountinfo: Path, sysfs: Path, tmp_path: Path, *, statvfs=None) -> str:
     env = dict(
         os.environ,
         DG_MOUNTINFO=str(mountinfo),
@@ -96,48 +116,39 @@ def _run(snippet: str, mountinfo: Path, sysfs: Path, tmp_path: Path) -> str:
         DG_STATE_DIR=str(tmp_path / "state"),
         HOME=str(tmp_path),
     )
+    shim = _fixed_statvfs(*statvfs) if statvfs else ""
     proc = subprocess.run(
-        ["bash", "-c", f"set -euo pipefail\nsource '{_LIB}'\n{snippet}"], env=env, capture_output=True, text=True
+        ["bash", "-c", f"set -euo pipefail\nsource '{_LIB}'\n{shim}{snippet}"], env=env, capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 
 
-def _measure(target, mountinfo, sysfs, tmp_path):
-    out = _run(f"dg_measure '{target}'", mountinfo, sysfs, tmp_path).split()
+def _measure(target, mountinfo, sysfs, tmp_path, *, statvfs=None):
+    out = _run(f"dg_measure '{target}'", mountinfo, sysfs, tmp_path, statvfs=statvfs).split()
     free, total, quota, unalloc, meta, fstype = out[:6]  # 7th: usage for the rate
     return int(free), int(total), int(quota), unalloc, meta, fstype
 
 
 def test_quota_tighter_than_statvfs_wins(tmp_path):
-    # 1 GiB quota with 100 MiB referenced: whatever the real disk has free,
-    # the effective free space is 924 MiB of 1024.
+    # 1 GiB quota with 100 MiB referenced under a roomier pool: the effective
+    # free space is 924 MiB of 1024.
     target, mi, sy = _fixture(tmp_path, quota=(1024 * MIB, 100 * MIB))
-    sv_free, sv_total = _statvfs_mb(target)
-    assert sv_free > 924, "fixture precondition: the real fs must have more room than the quota"
-    free, total, quota, *_ = _measure(target, mi, sy, tmp_path)
+    free, total, quota, *_ = _measure(target, mi, sy, tmp_path, statvfs=(50_000, 80_000))
     assert (free, total, quota) == (924, 1024, 1)
 
 
 def test_no_quota_reports_statvfs(tmp_path):
     target, mi, sy = _fixture(tmp_path)
-    sv_free, sv_total = _statvfs_mb(target)
-    free, total, quota, *_ = _measure(target, mi, sy, tmp_path)
-    after_free, _ = _statvfs_mb(target)
-    assert quota == 0
-    assert total == sv_total
-    # Parallel tests write to this disk: the value lies between the two reads.
-    assert min(sv_free, after_free) - SLACK_MIB <= free <= max(sv_free, after_free) + SLACK_MIB
+    free, total, quota, *_ = _measure(target, mi, sy, tmp_path, statvfs=(50_000, 80_000))
+    assert (free, total, quota) == (50_000, 80_000, 0)
 
 
 def test_quota_larger_than_the_disk_does_not_inflate(tmp_path):
     # A quota bigger than the filesystem must never REPORT more room than statvfs.
     target, mi, sy = _fixture(tmp_path, quota=(10**15, 0))
-    sv_free, sv_total = _statvfs_mb(target)
-    free, total, *_ = _measure(target, mi, sy, tmp_path)
-    after_free, _ = _statvfs_mb(target)
-    assert total == sv_total
-    assert free <= max(sv_free, after_free) + SLACK_MIB
+    free, total, *_ = _measure(target, mi, sy, tmp_path, statvfs=(50_000, 80_000))
+    assert (free, total) == (50_000, 80_000)
 
 
 def test_exceeded_quota_reads_zero_not_negative(tmp_path):
@@ -210,7 +221,7 @@ def test_non_btrfs_skips_every_btrfs_input(tmp_path):
 def test_missing_sysfs_degrades_to_statvfs(tmp_path):
     target, mi, sy = _fixture(tmp_path, quota=(1024 * MIB, 0))
     free, total, quota, unalloc, meta, _ = _measure(target, mi, tmp_path / "nope", tmp_path)
-    sv_free, sv_total = _statvfs_mb(target)
+    _, sv_total = _statvfs_mb(target)
     assert (quota, unalloc, meta, total) == (0, "-", "-", sv_total)
 
 
@@ -400,30 +411,33 @@ def test_a_roomier_quota_does_not_bind(tmp_path):
     """Review finding (round 1): a quota with MORE headroom than the pool under
     it is not the binding limit. The figures, the quota flag and the rate
     input (7th field) must all come from statvfs, or other subvolumes filling
-    the shared pool would never move the growth rate."""
+    the shared pool would never move the growth rate.
+
+    The pool's figures are fixed (``_fixed_statvfs``), so every assertion is
+    exact: a live reading moves while parallel tests write to the disk, and a
+    bracket around it could be fooled by a transient allocation."""
     target, mi, sy = _fixture(tmp_path)
-    sv_free, sv_total = _statvfs_mb(target)
+    pool_free, pool_total = 50_000, 80_000
     # 10 MiB referenced under a limit 1 GiB beyond what the pool has free.
-    lim = (sv_free + 1024) * MIB + 10 * MIB
+    lim = (pool_free + 1024) * MIB + 10 * MIB
     q = sy / UUID / "qgroups" / "0_256"
     _write(q / "max_referenced", lim)
     _write(q / "referenced", 10 * MIB)
     _write(q / "limit_flags", 1)
-    # The suite runs in parallel and other tests write to this disk, so free
-    # space moves while dg_measure runs. Read statvfs on both sides of the call
-    # and require the measured value to fall between the two readings, plus a
-    # slack for writes that come and go inside the call. The slack stays far
-    # below the 1 GiB gap between the pool's figure and the quota's.
-    before_free, _ = _statvfs_mb(target)
-    out = _run(f"dg_measure '{target}'", mi, sy, tmp_path).split()
-    after_free, _ = _statvfs_mb(target)
+    out = _run(f"dg_measure '{target}'", mi, sy, tmp_path, statvfs=(pool_free, pool_total)).split()
     free, total, quota, used = int(out[0]), int(out[1]), int(out[2]), int(out[6])
     assert quota == 0, "the pool binds, not the quota"
-    assert total == sv_total
-    lo, hi = min(before_free, after_free), max(before_free, after_free)
-    assert lo - SLACK_MIB <= free <= hi + SLACK_MIB
-    # used = total - free, so it falls between the matching bounds.
-    assert sv_total - hi - SLACK_MIB <= used <= sv_total - lo + SLACK_MIB, "rate input is the pool's usage, not the qgroup's 10 MiB"
+    assert (free, total) == (pool_free, pool_total)
+    assert used == pool_total - pool_free, "rate input is the pool's usage, not the qgroup's 10 MiB"
+    # Internal consistency, scoped to the pool-binding case (#4976). Today the
+    # pool path DERIVES used = total - free, so this cannot fail — it is a
+    # drift guard for the day any figure is measured independently (the live
+    # incident behind #4976 was a guardian reporting free+used nowhere near
+    # total). NOT valid in the quota-binding path: there free = lim - cur -
+    # rsv while used = cur, so free + used == total - rsv whenever
+    # reservations are nonzero — do not copy this check there without
+    # tolerating rsv.
+    assert free + used == total, "pool figures are internally inconsistent: free + used != total"
 
 
 def test_a_tighter_quota_supplies_every_figure(tmp_path):

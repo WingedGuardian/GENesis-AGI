@@ -65,6 +65,7 @@ But what I can tell you is this: Genesis is far closer to AGI than anything else
 - [Genesis in 30 seconds](#genesis-in-30-seconds)
 - [What this is](#what-this-is)
 - [Getting started](#getting-started)
+- [Your Genesis](#your-genesis)
 - [How it thinks](#how-it-thinks)
 - [Memory](#memory)
 - [Learning](#self-learning)
@@ -72,11 +73,15 @@ But what I can tell you is this: Genesis is far closer to AGI than anything else
 - [The software factory](#the-software-factory)
 - [Keeping itself honest](#keeping-itself-honest)
 - [Infrastructure](#infrastructure)
-- [Real-world integration · Modules](#real-world-integration)
+- [Real-world integration](#real-world-integration)
+- [Modules](#modules)
 - [What's inside](#whats-inside)
+- [How it got here](#how-it-got-here)
 - [Roadmap: V4 & V5](#where-its-headed)
+- [Architecture](#architecture)
 - [Primitives from the Genesis portfolio](#primitives-from-the-genesis-portfolio)
 - [Get involved](#get-involved)
+- [License](#license)
 
 ---
 
@@ -125,7 +130,7 @@ It uses [Claude Code](https://code.claude.com/docs/en/overview) as its reasoning
   <i>"Claude Code already had the brain. We gave it the heart."</i>
 </p>
 
-64 top-level packages in 15 subsystem families. Four MCP servers attached to every session. Three data stores. Every design decision made by one engineer working full-stack across infrastructure, cognition and integration. That's the point: if one developer with the right cognitive infrastructure can build and run a system this complex, imagine what a team can do.
+Three data stores support its memory. Genesis gives interactive Claude Code sessions access to memory, recon, health and outreach through MCP. One engineer made every design decision, working across infrastructure, cognition and integration. That's the point: if one developer with the right cognitive infrastructure can build and run a system this complex, imagine what a team can do.
 
 <p align="center">
   <img src="docs/images/genesis-architecture.png" alt="Genesis cognitive architecture: three concentric rings" width="820">
@@ -158,9 +163,10 @@ These are the requirements for the **host VM**. Genesis runs inside a container 
 | What you need | Why | Where |
 |---|---|---|
 | **Claude account** | Powers the Claude Code agentic sessions, the reasoning Genesis does *as* an agent | [claude.ai](https://claude.ai) |
-| **At least one LLM provider key** | **Required.** Genesis's own cognitive layer (routing, reflection, triage, memory extraction) calls these directly and does *not* run on your Claude subscription. Several have free tiers | see `secrets.env.example` |
+| **At least one LLM provider key** | **Required.** Genesis uses it for routing, reflection, triage and memory extraction | [`secrets.env.example`](secrets.env.example) |
+| **Cloud embedding provider key** | **Required to complete first-run setup.** Powers semantic memory search | Set `API_KEY_DEEPINFRA` or `API_KEY_QWEN` in `secrets.env` |
 | **Telegram bot token** (optional) | Only if you want the Telegram channel: proactive messages, approvals, voice | [@BotFather](https://t.me/botfather) |
-| **Tailscale** (free) | Remote dashboard access from any device, with no port-forwarding | [tailscale.com](https://tailscale.com) |
+| **Tailscale** (optional) | Remote dashboard access | [tailscale.com](https://tailscale.com) |
 
 ### Install
 
@@ -194,10 +200,9 @@ start on its own, run `/setup`. You can also edit `~/genesis/secrets.env` direct
 inside the container. The installer creates it from the template but leaves it to
 you to fill in.
 
-**At minimum, set one LLM provider key.** Without it the cognitive layer (routing,
-reflection, triage, memory extraction) has nothing to call, and those are the parts
-described below. Telegram is optional and configured in the same file
-(`TELEGRAM_BOT_TOKEN` from [@BotFather](https://t.me/botfather), plus
+**To complete first-run setup, sign in to Claude Code and configure an LLM
+provider key and a cloud embedding key.** Telegram is optional and configured in
+the same file (`TELEGRAM_BOT_TOKEN` from [@BotFather](https://t.me/botfather), plus
 `TELEGRAM_ALLOWED_USERS`; message [@userinfobot](https://t.me/userinfobot) for your
 numeric id). Leave both blank to run without that channel.
 
@@ -212,7 +217,7 @@ numeric id). Leave both blank to run without that channel.
 | **Channel integration** | Telegram (proactive outreach, approvals, voice), email recon, browser automation, inbox monitoring |
 | **Background cognition** | Sessions that think, research and audit while you're away: surplus compute, reflection cycles, goal tracking |
 | **Self-healing infrastructure** | Guardian (host VM) and Sentinel (container), two independent systems watching each other in a closed loop |
-| **Claude Code** | CLI with Genesis hooks and four MCP servers attached to every session |
+| **Claude Code** | CLI with Genesis hooks and MCP access to memory, recon, health and outreach |
 
 ### Optional: local models
 
@@ -619,70 +624,29 @@ The `/integrate-module` skill handles onboarding: discovery, connection mapping,
 
 ## What's inside
 
-64 top-level packages, grouped here into seven layers:
+The diagram shows selected packages from [`src/genesis/`](src/genesis/) and where the FalkorDB graph store fits.
 
 ```mermaid
-graph LR
-    subgraph "Cognitive"
-        ego["ego"]
-        awareness
-        reflection
-        perception
-        learning
-        calibration
-        deliberation
-    end
+---
+config:
+  flowchart:
+    nodeSpacing: 26
+    rankSpacing: 24
+    padding: 8
+---
+flowchart TB
+    cognitive["<b>Cognitive</b><br/>ego · perception · learning<br/>awareness · reflection<br/>calibration · deliberation"]
+    memory["<b>Memory</b><br/>memory · knowledge · db<br/>qdrant<br/>FalkorDB graph"]
+    intelligence["<b>Intelligence</b><br/>routing · resilience<br/>providers<br/>cc (Claude Code)"]
+    autonomy["<b>Autonomy</b><br/>autonomy (task executor)<br/>sentinel · guardian<br/>skills · security"]
+    communication["<b>Communication</b><br/>outreach · channels<br/>content · inbox<br/>mail"]
+    operations["<b>Operations</b><br/>surplus · modules · pipeline<br/>browser · research<br/>session_awareness"]
+    infrastructure["<b>Infrastructure</b><br/>dashboard · observability<br/>recon · identity · mcp<br/>eval · ledger"]
 
-    subgraph "Memory"
-        memory
-        knowledge
-        db["db (130+ tables)"]
-        qdrant
-        graph["FalkorDB graph"]
-    end
-
-    subgraph "Intelligence"
-        routing
-        resilience
-        providers
-        CC["CC (Claude Code)"]
-    end
-
-    subgraph "Autonomy"
-        autonomy
-        tasks["task executor"]
-        sentinel
-        guardian
-        skills
-        security
-    end
-
-    subgraph "Communication"
-        outreach
-        channels
-        content
-        inbox
-        mail
-    end
-
-    subgraph "Operations"
-        surplus
-        modules
-        pipeline
-        browser
-        research
-        session_awareness
-    end
-
-    subgraph "Infrastructure"
-        dashboard
-        observability
-        recon
-        identity
-        mcp["mcp (5 servers)"]
-        eval
-        ledger
-    end
+    %% Invisible links keep the cards aligned in rows.
+    cognitive & memory ~~~ intelligence & autonomy
+    intelligence & autonomy ~~~ communication & operations
+    communication & operations ~~~ infrastructure
 ```
 
 ---
@@ -806,7 +770,7 @@ V3 was built solo. V4 and V5 are ambitious enough to need a community. If you've
 - **Memory subsystem:** four-layer hybrid retrieval over SQLite FTS5, Qdrant and FalkorDB. Start at [Memory](#memory) · deep dive: [`memory-deep-dive.md`](docs/architecture/memory-deep-dive.md)
 - **Ego architecture:** the dual-ego autonomous cycle and the earned-autonomy trust model. Start at [How it thinks](#how-it-thinks) and [Earned autonomy](#earned-autonomy) · deep dive: [`autonomy-deep-dive.md`](docs/architecture/autonomy-deep-dive.md)
 - **Skills and modules:** skills in `src/genesis/skills/` that sessions load on demand, and capability modules. Start at [Modules](#modules)
-- **MCP layer:** the MCP servers (memory · recon · health · outreach, plus a Discord bot) that expose Genesis's tools to its reasoning engine. See the [architecture docs](docs/architecture/)
+- **MCP layer:** memory, recon, health and outreach servers for interactive sessions, with a Discord bot for community-responder sessions. See the [architecture docs](docs/architecture/)
 
 **Where to start:**
 - **[Discord](https://discord.gg/Zkc3XMQpJX)**: the hub. Ask questions and share what you're working on

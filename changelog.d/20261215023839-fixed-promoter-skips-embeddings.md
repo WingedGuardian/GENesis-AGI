@@ -1,0 +1,1 @@
+- The hourly procedure promotion no longer reads every procedure's embedding. On a slow disk that read could hold the server's database for up to two minutes, delaying chat replies and approvals.

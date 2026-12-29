@@ -120,6 +120,16 @@ class TestClassify:
         assert r.wing == "general"
         assert r.confidence == 0.1
 
+    def test_tag_skips_observer_tool_class_tags(self):
+        """'obs_tool:' tags name the tool behind a session-observer note, not its
+        subject: obs_tool:genesis-health must not file a note as infrastructure."""
+        r = classify(
+            "Generic content",
+            tags=["obs_tool:genesis-health", "obs_tool:Task", "obs_tool:Skill", "obs_tool:gitnexus"],
+        )
+        assert r.wing == "general"
+        assert r.confidence == 0.1
+
     def test_tag_skips_json_blobs(self):
         """Tags starting with '{' (garbage JSON) are ignored."""
         r = classify("Content", tags=['{"pattern": "something"}'])

@@ -141,6 +141,7 @@ if str(SRC_DIR) not in sys.path:
 # only loaded by the Genesis runtime (bridge/AZ), not by Claude Code.
 from dotenv import load_dotenv  # noqa: E402
 
+from genesis.memory.turn_kind import classify_turn, peer_body, peer_name  # noqa: E402
 from genesis.secrets_location import resolve as _resolve_secrets  # noqa: E402
 
 # Resolved as genesis.env.secrets_path() resolves it.
@@ -297,6 +298,13 @@ def _announce_cut() -> None:
 # Recall delegation to the genesis-server engine (thin-client flip). The hook
 # posts each prompt here; recall logic lives server-side in exactly one place.
 _HOOK_MODE = os.environ.get("GENESIS_PROACTIVE_HOOK_MODE", "server").strip().lower()
+# A background task's completion notice is not the owner's prompt: its text is
+# notification boilerplate, and recall on it mostly matched stored notification
+# text (62.6% of 10,873 proactive recalls on one install were notifications).
+# Recall is skipped on it unless this is set to 1/true/yes/on (owner, 2026-12-24).
+_RECALL_ON_NOTIFICATIONS = os.environ.get(
+    "GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS", ""
+).strip().lower() in {"1", "true", "yes", "on"}
 _SERVER_BASE = os.environ.get(
     "GENESIS_PROACTIVE_HOOK_URL",
     "http://127.0.0.1:5000",
@@ -322,6 +330,9 @@ _RECALL_LANDED = False
 #: Set once the run's output is final (_flush_deferred ran); reset by _run.
 #: Read, with _RECALL_LANDED, by the deadline notice and the hard stop.
 _FLUSHED = False
+#: Set by _run when this turn's recall is skipped on purpose (a task notification);
+#: then no out-of-time notice is owed, since no recall was going to be printed.
+_TURN_SKIPPED = False
 #: The process age main() measured before the run, for the notice text.
 _PROCESS_AGE = 0.0
 
@@ -688,21 +699,34 @@ def _detect_pivot(current_kw: list[str], trail: dict) -> bool:
     return similarity < _PIVOT_SIMILARITY_THRESHOLD
 
 
-# Harness-injected prompt envelopes — task-completion notifications, system
-# reminders, slash-command metadata, and local-command output. These are not
-# user messages; recording them as conversation pivots pollutes the L1 "Active
-# Work" view and the session-trail line with raw <task-notification> blobs.
-_HARNESS_ENVELOPE_PREFIXES = (
-    "<task-notification>",
-    "<system-reminder>",
-    "<local-command-",
-    "<command-",  # name, message, args, flag, and any future <command-*> variant
+# Turn kinds that are not the owner's own message: task-completion notifications,
+# peer-session messages, and the harness's reminders, slash-command metadata,
+# local-command output and cross-session notices (genesis.memory.turn_kind).
+# Recording them as conversation pivots pollutes the L1 "Active Work" view and
+# the session-trail line, and folding them into ambient awareness mistakes them
+# for the owner's topic.
+_ENVELOPE_KINDS = frozenset({"task_notification", "peer_message", "harness"})
+
+_PEER_RECALL_LABEL = (
+    "[Recall below was triggered by a peer-session message from {name}; it is "
+    "matched to that message, and none of it is a claim made by the peer]"
 )
 
 
 def _is_harness_envelope(prompt: str) -> bool:
-    """True if *prompt* is a harness-injected envelope, not genuine user input."""
-    return prompt.lstrip().startswith(_HARNESS_ENVELOPE_PREFIXES)
+    """True if *prompt* is not the owner's own message (see _ENVELOPE_KINDS)."""
+    return classify_turn(prompt) in _ENVELOPE_KINDS
+
+
+def _turn_skipped(kind: str) -> bool:
+    """True when this turn's recall is skipped on purpose: a task notification,
+    unless GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS turns it back on."""
+    return kind == "task_notification" and not _RECALL_ON_NOTIFICATIONS
+
+
+def _peer_label(prompt: str) -> str:
+    """The line that marks recall fired by a peer session's message as such."""
+    return _PEER_RECALL_LABEL.format(name=peer_name(prompt))
 
 
 # WS-3 observation provenance. Literals mirror memory.provenance.ORIGIN_* — kept
@@ -1525,8 +1549,14 @@ async def _call_server(
     session_id: str,
     file_keywords: list[str],
     suppress_ids: frozenset[str],
+    *,
+    trigger: str = "human",
 ) -> tuple[dict | None, str | None]:
     """POST the prompt to the genesis-server proactive recall endpoint.
+
+    ``trigger`` is the turn's kind, sent for the server's recall trace. The
+    route reads named keys only, so a server that does not read it yet ignores
+    it; until one does, the kind is recorded in this hook's phase line only.
 
     Returns ``(data, None)`` with the parsed JSON dict on a 200 (status ``ok`` or
     ``disabled``), or ``(None, reason)`` on ANY failure — where ``reason`` is a
@@ -1543,6 +1573,7 @@ async def _call_server(
         "file_keywords": file_keywords,
         "suppress_ids": list(suppress_ids)[:300],
         "hook_version": 2,
+        "trigger": trigger,
     }
     try:
         timeout = httpx.Timeout(_SERVER_TIMEOUT_S, connect=_SERVER_CONNECT_TIMEOUT_S)
@@ -2151,7 +2182,7 @@ def _hard_stop_notice() -> str | None:
     model has what the run produced). Clipped so stdout stays under the cap the
     harness enforces: the notice, a leading and a trailing newline.
     """
-    if _FLUSHED or _RECALL_LANDED or _HOOK_MODE == "off":
+    if _FLUSHED or _RECALL_LANDED or _TURN_SKIPPED or _HOOK_MODE == "off":
         return None
     # The timer holds STDOUT_LOCK while this runs, so written_units() counts
     # every unit that reached the stream; the writer's own counter can lag a
@@ -2166,9 +2197,12 @@ async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0)
     shrinks by it, because Claude Code's 10 s limit counts from the spawn, not
     from here. main() passes it; a direct caller (a test) gets the full budget.
     """
-    global _RECALL_LANDED, _FLUSHED, _RUN_DEADLINE_AT
+    global _RECALL_LANDED, _FLUSHED, _RUN_DEADLINE_AT, _TURN_SKIPPED
     _RECALL_LANDED = False
     _FLUSHED = False
+    kind = classify_turn(prompt)
+    _PHASES.set(trigger=kind)
+    _TURN_SKIPPED = _turn_skipped(kind)  # read by the hard stop's timer thread too
     deferred_lines: list[str] = []
 
     def _flush_deferred() -> None:
@@ -2196,6 +2230,7 @@ async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0)
                 session_id,
                 deferred_lines,
                 _flush_deferred,
+                kind=kind,
                 deadline=deadline,
             )
     except TimeoutError:
@@ -2209,6 +2244,7 @@ async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0)
         # Captured BEFORE the flush below, which would otherwise make it vacuous.
         owed = (
             _HOOK_MODE != "off"  # recall was silenced on purpose: nothing went missing
+            and not _TURN_SKIPPED  # likewise, for a notification turn
             and not _FLUSHED
             and not _RECALL_LANDED
             and (timed_out or _deadline_expired(deadline))
@@ -2232,9 +2268,10 @@ async def _run_body(
     deferred_lines: list[str],
     _flush_deferred: Callable[[], None],
     *,
+    kind: str,
     deadline: float | None = None,
 ) -> None:
-    """Main async entry point."""
+    """Main async entry point. ``kind`` is the turn's kind (classify_turn)."""
     start = time.monotonic()
 
     # ── Heartbeat ops (BEFORE memory recall — always complete) ─────
@@ -2258,7 +2295,11 @@ async def _run_body(
         return
 
     _PHASES.mark("trail")
-    keywords = _extract_keywords(prompt)
+    # A peer message's keywords come from what the peer wrote: its wrapper tag's
+    # attributes (a socket path, the sender's name) would otherwise fill the
+    # keyword window the short-prompt gate and the keyword fallback read.
+    recall_text = peer_body(prompt) if kind == "peer_message" else prompt
+    keywords = _extract_keywords(recall_text)
 
     # ── Session intent trail (runs on every message, even short ones) ─
     # Buffer these — memories print first (more actionable), then metadata.
@@ -2311,6 +2352,14 @@ async def _run_body(
         )
         return
 
+    # A task notification: no recall, so no server call, no keyword fallback,
+    # and no metrics row (the metrics file keeps the LAST run, which would then
+    # hide the last real recall). The phase line records the skip.
+    if _turn_skipped(kind):
+        _PHASES.set(path="skipped")
+        _flush_deferred()
+        return
+
     # Skip recall only when there's nothing to search on (prompt has no
     # keywords AND no file context) — parity with the old merged-keyword gate.
     #
@@ -2322,7 +2371,7 @@ async def _run_body(
     # not worth answering. Costs one more pass over the prompt string on a path
     # that already walks it; the alternative is deriving eligibility from a list
     # that was filtered for a different purpose.
-    if len(_extract_keywords(prompt, window=False)) < _MIN_PROMPT_WORDS and not file_keywords:
+    if len(_extract_keywords(recall_text, window=False)) < _MIN_PROMPT_WORDS and not file_keywords:
         _PHASES.set(path="short")
         _flush_deferred()
         return
@@ -2360,7 +2409,7 @@ async def _run_body(
         _PHASES.mark("server")
         _t_srv = time.monotonic()
         server_data, server_reason = await _call_server(
-            prompt, session_id, file_keywords, suppress_ids
+            prompt, session_id, file_keywords, suppress_ids, trigger=kind
         )
         _PHASES.set(server_reason=server_reason)
         server_ms = (time.monotonic() - _t_srv) * 1000
@@ -2384,7 +2433,15 @@ async def _run_body(
         _PHASES.mark("server_emit")
         out = _writer()
         server_lines_landed = True
-        for line in server_data.get("lines") or []:
+        server_lines = list(server_data.get("lines") or [])
+        # Only when something was recalled (memories, or a surfaced procedure,
+        # which the server may add when it embedded the prompt): a reply whose
+        # only line is the partial-results notice recalled nothing to label.
+        recalled = server_data.get("results") or server_data.get("procedure")
+        if kind == "peer_message" and recalled and server_lines:
+            # Joined to the first line so the label lands, or is cut, with it.
+            server_lines[0] = _peer_label(prompt) + "\n" + server_lines[0]
+        for line in server_lines:
             if not _emit_tracked(out, line, "server-recall"):
                 server_lines_landed = False
 
@@ -2488,6 +2545,8 @@ async def _run_body(
             reason=server_reason,
             deadline=deadline,
         )
+        if output and kind == "peer_message":
+            output = _peer_label(prompt) + "\n" + output
         # Unambiguous here, unlike the server path: _format_degraded renders the
         # whole set as ONE blob, so if that single emit does not land, NOTHING in
         # `fused` was shown and none of it may be recorded as injected.
@@ -2666,9 +2725,10 @@ def main() -> None:
     stderr write can never land inside it. Inside main(), so the hard stop
     still bounds it.
     """
-    global _RUN_DEADLINE_AT
+    global _RUN_DEADLINE_AT, _TURN_SKIPPED
     _PHASES.reset_run()
     _RUN_DEADLINE_AT = None  # one run per process; reset for callers that run main() again
+    _TURN_SKIPPED = False  # likewise: a stale True would silence the hard stop's notice
     _PHASES.mark("stdin")
     try:
         _main()

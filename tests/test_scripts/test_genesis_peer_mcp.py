@@ -8,9 +8,11 @@ no server runs.
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import json
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
@@ -303,6 +305,37 @@ async def test_failed_task_still_returns_its_committed_report(peer, monkeypatch)
     assert out["reply"] == "full failure report"
 
 
+@pytest.mark.parametrize("head", [True, False])
+async def test_a_deadline_partial_is_returned_marked_partial(peer, monkeypatch, head):
+    """#5933 D6: a task cut off at its deadline fails, and its served partial
+    answer comes back marked as partial, with or without a head in the status."""
+    task = _task("TASK_STATE_FAILED", error="deadline_exceeded", replyIsPartial=True)
+    if head:
+        task["status"]["message"] = {"parts": [{"text": "Stopped at the deadline"}]}
+
+    def handler(request, n):
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, text="Stopped at the deadline; the answer so far")
+        return httpx.Response(200, json=task)
+
+    _bind(peer, monkeypatch, handler)
+    out = await _fn(peer.genesis_check)("task-1", wait_s=0)
+
+    assert out["reply"] == "Stopped at the deadline; the answer so far"
+    assert out["reply_is_partial"] is True and out["error"] == "deadline_exceeded"
+
+
+async def test_an_ordinary_reply_is_not_marked_partial(peer, monkeypatch):
+    def handler(request, n):
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, text="full report")
+        return httpx.Response(200, json=_task("TASK_STATE_COMPLETED", replyIsSummary=True))
+
+    _bind(peer, monkeypatch, handler)
+    out = await _fn(peer.genesis_check)("task-1", wait_s=0)
+    assert "reply_is_partial" not in out
+
+
 async def test_task_listing_forwards_the_page_token(peer, monkeypatch):
     page = {"tasks": [_task("TASK_STATE_COMPLETED")], "totalSize": 11, "nextPageToken": "p2"}
     calls = _bind(peer, monkeypatch, lambda request, n: httpx.Response(200, json=page))
@@ -424,6 +457,159 @@ async def test_server_has_no_task_worker_and_keeps_its_tools(peer):
         assert peer.mcp._docket is None
         assert peer.mcp._worker is None
         assert len(await client.list_tools()) == len(tools)
+
+
+_TOOL_ARGS = {
+    "genesis_ask": {"message": "hi", "context_id": "ctx-9", "message_id": "m-9"},
+    "genesis_cancel": {"task_id": "task-1"},
+    "genesis_check": {"task_id": "task-1"},
+    "genesis_health": {},
+    "genesis_inbox": {},
+    "genesis_tasks": {},
+}
+
+
+def _broken(exc):
+    def client():
+        raise exc
+
+    return client
+
+
+async def _call(mod, name, args):
+    """One tool call through the real MCP layer, as an MCP client makes it."""
+    from fastmcp import Client
+
+    async with Client(mod.mcp) as client:
+        result = await client.call_tool(name, args, raise_on_error=False)
+    assert not result.is_error, result
+    return result.data
+
+
+@pytest.mark.parametrize("name", sorted(_TOOL_ARGS))
+async def test_a_client_side_failure_is_a_structured_result_from_every_tool(
+    peer, monkeypatch, name
+):
+    # An exception that escapes a tool reaches FastMCP, whose own error path
+    # can fail too and leave only "Internal server error" (#6001).
+    assert {t.name for t in await peer.mcp.list_tools()} == set(_TOOL_ARGS)
+    monkeypatch.setattr(peer, "_client", _broken(FileNotFoundError(2, "No such file or directory")))
+    out = await _call(peer, name, _TOOL_ARGS[name])
+    assert out["error"] == "client"
+    assert out["detail"] == "FileNotFoundError: [Errno 2] No such file or directory"
+    assert "reconnect this MCP server" in out["note"]
+
+
+async def test_a_failed_ask_keeps_the_ids_a_retry_needs(peer, monkeypatch):
+    monkeypatch.setattr(peer, "_client", _broken(RuntimeError("boom")))
+    out = await _call(peer, "genesis_ask", _TOOL_ARGS["genesis_ask"])
+    assert out == {
+        "error": "client",
+        "detail": "RuntimeError: boom",
+        "message_id": "m-9",
+        "context_id": "ctx-9",
+    }
+    out = await _call(peer, "genesis_ask", {"message": "hi"})
+    assert uuid.UUID(out["message_id"])
+    assert "context_id" not in out
+
+
+@pytest.mark.parametrize(
+    ("exc", "noted"),
+    [
+        (ModuleNotFoundError("No module named 'rich.traceback'"), True),
+        (ImportError("cannot import name 'x'"), True),
+        (RuntimeError("boom"), False),
+    ],
+)
+async def test_only_a_missing_file_or_module_asks_for_a_reconnect(peer, monkeypatch, exc, noted):
+    monkeypatch.setattr(peer, "_client", _broken(exc))
+    out = await _call(peer, "genesis_check", {"task_id": "task-1"})
+    assert out["detail"] == f"{type(exc).__name__}: {exc}"
+    assert ("note" in out) is noted
+
+
+async def test_a_long_failure_message_is_cut_and_says_so(peer, monkeypatch):
+    monkeypatch.setattr(peer, "_client", _broken(RuntimeError("x" * 301)))
+    out = await _call(peer, "genesis_check", {"task_id": "task-1"})
+    assert out["detail"] == "RuntimeError: " + "x" * 300 + " <cut: 301 characters>"
+    monkeypatch.setattr(peer, "_client", _broken(RuntimeError("x" * 300)))
+    out = await _call(peer, "genesis_check", {"task_id": "task-1"})
+    assert out["detail"] == "RuntimeError: " + "x" * 300
+
+
+async def test_a_client_failure_leaves_its_traceback_on_stderr(peer, monkeypatch, capsys):
+    # The result keeps one line, so the stack must survive somewhere.
+    monkeypatch.setattr(peer, "_client", _broken(RuntimeError("boom")))
+    out = await _fn(peer.genesis_check)(task_id="task-1")
+    assert out["detail"] == "RuntimeError: boom"
+    err = capsys.readouterr().err
+    assert "Traceback (most recent call last)" in err and "RuntimeError: boom" in err
+
+    class Closed:
+        def write(self, _text=""):
+            raise ValueError("I/O operation on closed file")
+
+        flush = write
+
+    # A stderr that cannot be written to never costs the caller the result.
+    monkeypatch.setattr(peer.sys, "stderr", Closed())
+    assert (await _fn(peer.genesis_check)(task_id="task-1"))["error"] == "client"
+    # With no stderr at all, nothing may land on stdout: it is the MCP channel.
+    monkeypatch.setattr(peer.sys, "stderr", None)
+    capsys.readouterr()
+    assert (await _fn(peer.genesis_check)(task_id="task-1"))["error"] == "client"
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("name", ["genesis_ask", "genesis_check", "genesis_health"])
+async def test_cancellation_is_not_turned_into_a_result(peer, monkeypatch, name):
+    monkeypatch.setattr(peer, "_client", _broken(asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
+        await _fn(getattr(peer, name))(**_TOOL_ARGS[name])
+
+
+async def test_guarded_tools_keep_the_schema_of_the_function_they_wrap(peer):
+    from fastmcp import Client, FastMCP
+
+    guarded = sorted(n for n in _TOOL_ARGS if hasattr(_fn(getattr(peer, n)), "__wrapped__"))
+    assert guarded == ["genesis_cancel", "genesis_check", "genesis_inbox", "genesis_tasks"]
+    bare = FastMCP("bare")
+    for name in guarded:
+        bare.tool(_fn(getattr(peer, name)).__wrapped__)
+    async with Client(peer.mcp) as real, Client(bare) as plain:
+        got = {t.name: t for t in await real.list_tools()}
+        want = {t.name: t for t in await plain.list_tools()}
+    for name in guarded:
+        assert got[name].input_schema == want[name].input_schema
+        assert got[name].output_schema == want[name].output_schema
+        assert got[name].description == want[name].description
+
+
+@pytest.mark.parametrize(
+    ("status", "step"), [(401, "credential"), (403, "credential"), (404, "http"), (500, "http")]
+)
+async def test_health_names_the_step_that_failed(peer, monkeypatch, status, step):
+    _bind(peer, monkeypatch, lambda request, n: httpx.Response(status, json={"code": "x"}))
+    out = await _fn(peer.genesis_health)()
+    assert out == {"status": status, "error": {"code": "x"}, "step": step}
+
+
+async def test_health_names_a_lost_request_and_a_client_failure(peer, monkeypatch):
+    def lost(request, n):
+        raise httpx.ConnectError("refused")
+
+    _bind(peer, monkeypatch, lost)
+    out = await _fn(peer.genesis_health)()
+    assert (out["error"], out["step"]) == ("transport", "transport")
+    monkeypatch.setattr(peer, "_client", _broken(RuntimeError("boom")))
+    out = await _fn(peer.genesis_health)()
+    assert out == {"error": "client", "detail": "RuntimeError: boom", "step": "client"}
+
+
+async def test_a_healthy_answer_is_returned_unchanged(peer, monkeypatch):
+    _bind(peer, monkeypatch, lambda request, n: httpx.Response(200, json={"status": "ok"}))
+    assert await _fn(peer.genesis_health)() == {"status": "ok"}
 
 
 def _fastmcp_spec(requirements):

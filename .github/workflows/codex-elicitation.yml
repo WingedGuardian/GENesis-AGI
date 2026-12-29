@@ -7,6 +7,8 @@ on:
       - '.github/test-tools/**'
       - 'scripts/ci/codex_elicitation*'
       - 'scripts/ci/codex_qualification*'
+      - 'scripts/codex_validator_launcher.py'
+      - 'scripts/lib/harness_align.py'
       - 'scripts/ci/ego_owned_processes.py'
       - 'tests/test_hooks/*codex*'
       - 'tests/conftest.py'

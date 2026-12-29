@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -159,10 +159,16 @@ class ProviderActivityTracker:
             return
         try:
             cutoff = (datetime.now(UTC) - timedelta(seconds=self._window)).isoformat()
+            # julianday() on both operands: rows written without an explicit
+            # created_at carry the schema default datetime('now')
+            # ('YYYY-MM-DD HH:MM:SS'), while this tracker writes ISO-8601
+            # ('...T...+00:00'); ' ' sorts before 'T', so a lexical compare
+            # would drop same-day space-format rows regardless of time.
             cursor = await self._db.execute(
                 "SELECT provider, latency_ms, success, cache_hit, created_at "
                 "FROM activity_log "
-                "WHERE created_at >= ? ORDER BY created_at ASC",
+                "WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY julianday(created_at) ASC",
                 (cutoff,),
             )
             rows = await cursor.fetchall()
@@ -174,6 +180,9 @@ class ProviderActivityTracker:
                 # records get evicted sooner (instead of all surviving the full window).
                 try:
                     created_at = datetime.fromisoformat(created_at_str)
+                    if created_at.tzinfo is None:
+                        # Schema-default rows (datetime('now')) are naive UTC.
+                        created_at = created_at.replace(tzinfo=UTC)
                     age_s = (now_wall - created_at).total_seconds()
                     mono_ts = now_mono - max(0, age_s)
                 except (ValueError, TypeError):
@@ -197,8 +206,12 @@ class ProviderActivityTracker:
             return 0
         try:
             cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+            # julianday() both sides — see warm_from_db: a lexical compare
+            # deletes space-format rows from the cutoff calendar day even
+            # when they are still inside the 24-hour retention span.
             cursor = await self._db.execute(
-                "DELETE FROM activity_log WHERE created_at < ?", (cutoff,),
+                "DELETE FROM activity_log WHERE julianday(created_at) < julianday(?)",
+                (cutoff,),
             )
             await self._db.commit()
             return cursor.rowcount
@@ -215,49 +228,118 @@ class ProviderActivityTracker:
             return self._provider_summary(provider)
         return [self._provider_summary(p) for p in sorted(self._calls)]
 
-    async def summary_with_db_fallback(self, *, db_window_hours: int = 24) -> list[dict]:
-        """Return summary, falling back to DB query if in-memory is empty."""
-        mem = self.summary()
-        if mem:
-            return mem
+    async def summary_with_db_fallback(self, *, db_window_hours: int | None = None) -> list[dict]:
+        """Return summary, merging in-memory and DB data over one window.
+
+        Contract (#4183): RAM and DB rows are read over the SAME window —
+        the tracker's rolling window unless ``db_window_hours`` overrides
+        it — so a provider's counts never depend on which source happened
+        to answer.  The result is the union of both sources: a DB row
+        already represented in RAM (warmed at bootstrap or flushed by
+        ``record``) is counted once, matched on its
+        ``(latency_ms, success, cache_hit)`` signature, and every other
+        DB row in the window is counted alongside the RAM records.  A
+        local call therefore cannot hide stored activity — for a
+        different provider, or for the same one.
+
+        Signature matching is exact for warmed/flushed rows (the DB
+        stores the same float/int values ``record`` was given); two
+        distinct calls with identical signatures can collapse into one
+        match, which under-counts by that overlap rather than
+        double-counting or dropping a whole provider.
+        """
+        # Exact-second window: truncating to whole hours made any
+        # sub-hour tracker window a zero-width DB window.
+        window_seconds = (
+            self._window if db_window_hours is None else db_window_hours * 3600
+        )
+        window_hours: int | float = (
+            window_seconds // 3600 if window_seconds % 3600 == 0 else window_seconds / 3600
+        )
+
+        def ram_rows(records_by_provider: dict[str, list[CallRecord]]) -> list[dict]:
+            return [
+                {**self._summarize_records(p, recs), "window_hours": window_hours}
+                for p, recs in sorted(records_by_provider.items())
+            ]
+
+        ram_records: dict[str, list[CallRecord]] = {}
+        # Apply the requested cutoff to a COPY of the RAM records instead
+        # of evicting with it: a db_window_hours narrower than the
+        # tracker's retention window must only bound this response, not
+        # destructively drop records that are still inside retention
+        # (a RAM-only call has no DB copy to recover from, and a later
+        # retention-wide summary must still see it). Eviction here is
+        # therefore limited to records older than BOTH windows, which
+        # keeps the lazy cleanup without letting a narrow query shrink
+        # the tracker. Providers with no in-window records are dropped
+        # from this answer: a list-for-all answer must not gain
+        # zero-call providers.
+        cutoff = time.monotonic() - window_seconds
+        evict_window = max(window_seconds, self._window)
+        for provider in list(self._calls):
+            self._evict(provider, evict_window)
+            recs = [
+                r
+                for r in self._calls.get(provider, deque())
+                if r.timestamp >= cutoff
+            ]
+            if recs:
+                ram_records[provider] = recs
+
         if not self._db:
-            return []
-        # In-memory empty — query DB directly using a wider visibility window.
+            return ram_rows(ram_records)
+
         try:
-            cutoff = (datetime.now(UTC) - timedelta(hours=db_window_hours)).isoformat()
+            cutoff = (datetime.now(UTC) - timedelta(seconds=window_seconds)).isoformat()
+            # julianday() both sides — see warm_from_db: space-format rows
+            # (schema default datetime('now'), e.g. proactive_memory_hook
+            # inserts that omit created_at) must not sort below the ISO
+            # cutoff on the same calendar day.
             cursor = await self._db.execute(
-                "SELECT provider, COUNT(*) as calls, "
-                "SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as errors, "
-                "AVG(latency_ms) as avg_lat, "
-                "SUM(cache_hit) as cache_hits "
-                "FROM activity_log WHERE created_at >= ? "
-                "GROUP BY provider ORDER BY provider",
+                "SELECT provider, latency_ms, success, cache_hit "
+                "FROM activity_log WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY provider, julianday(created_at)",
                 (cutoff,),
             )
-            rows = await cursor.fetchall()
-            result = []
-            for row in rows:
-                prov, calls, errors, avg_lat, cache_hits = row
-                result.append({
-                    "provider": prov,
-                    "calls": calls,
-                    "errors": errors,
-                    "error_rate": round(errors / calls, 4) if calls else 0.0,
-                    "avg_latency_ms": round(avg_lat or 0, 2),
-                    "p95_latency_ms": 0.0,  # can't compute p95 from aggregate
-                    "cache_hits": cache_hits or 0,
-                    "cache_hit_rate": round((cache_hits or 0) / calls, 4) if calls else 0.0,
-                    "window_hours": db_window_hours,
-                })
-            return result
+            db_rows = await cursor.fetchall()
         except Exception:
             logger.debug("activity_log DB fallback query failed", exc_info=True)
-            return []
+            return ram_rows(ram_records)
+
+        # DB rows already represented in RAM (one signature slot each)
+        # are skipped; the rest belong to the union.
+        ram_signatures: dict[str, Counter] = {
+            provider: Counter(
+                (r.latency_ms, r.success, r.cache_hit) for r in recs
+            )
+            for provider, recs in ram_records.items()
+        }
+        db_only: dict[str, list[CallRecord]] = defaultdict(list)
+        for prov, latency_ms, success, cache_hit in db_rows:
+            signature = (latency_ms, bool(success), bool(cache_hit))
+            counter = ram_signatures.get(prov)
+            if counter is not None and counter[signature] > 0:
+                counter[signature] -= 1
+                continue
+            db_only[prov].append(
+                CallRecord(0.0, latency_ms, bool(success), bool(cache_hit))
+            )
+
+        result: list[dict] = []
+        for provider in sorted(set(ram_records) | set(db_only)):
+            records = ram_records.get(provider, []) + db_only.get(provider, [])
+            result.append(
+                {**self._summarize_records(provider, records), "window_hours": window_hours}
+            )
+        return result
 
     def _provider_summary(self, provider: str) -> dict:
         self._evict(provider)
-        records = self._calls.get(provider, deque())
+        return self._summarize_records(provider, self._calls.get(provider, deque()))
 
+    @staticmethod
+    def _summarize_records(provider: str, records) -> dict:
         total = len(records)
         if total == 0:
             return {
@@ -295,9 +377,10 @@ class ProviderActivityTracker:
             "cache_hit_rate": round(cache_hits / total, 4) if total else 0.0,
         }
 
-    def _evict(self, provider: str) -> None:
-        """Remove entries older than window_seconds."""
-        cutoff = time.monotonic() - self._window
+    def _evict(self, provider: str, window_seconds: int | float | None = None) -> None:
+        """Remove entries older than the window (default: the tracker's)."""
+        window = self._window if window_seconds is None else window_seconds
+        cutoff = time.monotonic() - window
         q = self._calls.get(provider)
         if q is None:
             return

@@ -122,7 +122,7 @@ async def _impl_zero_drop_status(db, *, now: datetime, limit: int | None = None)
     """
     from genesis.db.crud import zero_drop as zd
     from genesis.session_awareness.zero_drop import neutralise as _neutralise
-    from genesis.session_awareness.zero_drop_worker import read_last_run
+    from genesis.session_awareness.zero_drop_runrecord import read_last_run
 
     counts = await zd.counts_by_status(db)
     findings = await zd.list_findings(db, statuses=("open", "acked"), limit=limit)

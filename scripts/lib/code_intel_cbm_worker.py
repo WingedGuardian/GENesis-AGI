@@ -24,8 +24,14 @@ from types import MappingProxyType
 
 # v0.11.0 Linux x86_64 portable release, independently matched to release digest.
 BUILD = "ce11c141431aeadd788506c3a7e6942db8fd438dec369d0707a39ec9fd8c6510"  # pragma: allowlist secret (public executable digest, not a secret)
+# v0.12.1 Linux amd64 portable release, natively qualified (#4604). Its discovery
+# limits are about four times the measured eligible corpus.
+BUILD_0_12_1 = "77745491f0a9c346d6da23eed4d92b5feaa31a27a883c9faa4fa9f47c8183705"  # pragma: allowlist secret (public executable digest, not a secret)
 RELEASES = MappingProxyType({
     BUILD: MappingProxyType(dict(version="0.11.0", worker="v0.11.0-stock-worker", index_policy=None)),
+    BUILD_0_12_1: MappingProxyType(dict(
+        version="0.12.1", worker="v0.12.1-stock-worker",
+        index_policy=MappingProxyType({"index_max_files": "21200", "index_max_source_mb": "300"}))),
 })
 INDEX_POLICY_MAX = MappingProxyType({"index_max_files": 10_000_000, "index_max_source_mb": 1_048_576})
 MAX_RESPONSE = 1024 * 1024

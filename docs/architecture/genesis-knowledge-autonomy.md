@@ -7,7 +7,7 @@
 - `post-v3-knowledge-pipeline.md` — technical storage/ingestion design (knowledge base)
 - `genesis-v3-build-phases.md` — Phase 5 (Memory), Phase 8 (Outreach/UI), V4 features
 - `genesis-v3-autonomous-behavior-design.md` — master design reference
-- `docs/plans/2026-03-09-inbox-monitor-plan.md` — current inbox ingestion
+- `CURRENT.md` (Knowledge & Inbox) and `genesis-v3-build-phases.md` (Inbox Monitor addendum) — current inbox ingestion (replaces the standalone `2026-03-09-inbox-monitor-plan.md` removed in #499)
 
 ---
 

@@ -74,6 +74,11 @@ the admin bypass rather than through this rule.
 of the `CI` workflow, matched by the check-run name exactly as the rollup
 reports it.
 
+`test` is the aggregate of `test-plan` and `test-shard (1..4)` (#5030): it
+merges the shards' results and is red when the planner or any shard is red or
+missing. The shard and planner checks are not required here; the local merge
+gate still reads them, so red or pending there blocks a gated merge.
+
 `skip-floor` joined in #5025 (owner ruling 2026-12-06). It carries the skip
 check that used to live inside `test` as a hand-kept `--ceiling` number, so, as
 with `collected-floor`, it is required from the same change. It needs `test`

@@ -732,7 +732,7 @@ class TestTheFireRateGateActuallyRunsInCI:
         import yaml
 
         wf = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
-        steps = wf["jobs"]["test"]["steps"]
+        steps = wf["jobs"]["test-shard"]["steps"]  # the job that runs the suite (#5030)
         checkout = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")]
         assert checkout, "the `test` job does not check out the repository"
         depths = [(s.get("with") or {}).get("fetch-depth") for s in checkout]

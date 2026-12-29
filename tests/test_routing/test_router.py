@@ -164,6 +164,7 @@ async def test_checked_route_refuses_unverified_delegate_before_dispatch(router,
 async def test_checked_route_accounts_for_redirect_before_denial(router, checked_transport):
     router._daily_budget = MagicMock()
     router._daily_budget.exhausted.return_value = False
+    router._daily_budget.held.return_value = False
     router._daily_budget.record.return_value = False
     enqueue = AsyncMock()
     router._dead_letter = SimpleNamespace(enqueue=enqueue)

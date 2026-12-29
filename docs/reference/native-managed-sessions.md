@@ -145,3 +145,99 @@ They are never replayed. A live registered receipt is excluded from the stale
 background reaper. Retained receipts survive normal restart, not deliberate
 database deletion or rollback. Existing output-file retention is independent:
 a connector must verify the artifact exists before promising a full result.
+
+## Partial result at the deadline
+
+A turn cut off at its deadline after its child was spawned commits the answer it
+had so far (#5933). `cc/turn_capture.py` keeps, as the stream arrives, the main
+agent's text since its last tool call, each helper's latest text or final report
+(whichever arrived last), and the files the agents wrote: a write counts once its
+result arrives and is not an error, so a refused or failed write, and one still
+in flight at the cut-off, are not listed. Finalization builds the result from
+them: a header saying the turn stopped at its deadline after N minutes (counted
+from the first stream event), the main text, "Findings so far" with the newest
+first, the whole section within 64 KiB (the newest is kept whole while the result
+is within the result route's size limits, else a line gives its size, and a line
+counts any left out), and "Files written" outside the session's own sandbox. The
+size is one check, `result_fits` in `peers/disclosure_scan.py`, which applies the
+route's two 2 MiB limits: the bytes as stored, and the serialised size after
+credential redaction. It is a size check only: the disclosure check's other
+refusals still apply when the result is served. The row stays
+failed with `deadline_exceeded`; metadata carries `result_partial` and
+`deadline_partial`.
+
+The stream carries only finished messages, so a report still being written at
+the cut-off is not in it, and a main agent cut off between a tool call and its
+next text has none. When nothing had finished, the result is one line saying so,
+and a collected turn still posts it rather than running again for another full
+deadline. This capture cannot recover that case: a turn has to have written
+something before its deadline for there to be anything to return. The main agent's
+text is never cut. If the partial cannot be built or written, or is still over
+those limits (then also marked `partial_too_large`), the row keeps both flags
+with `result_committed` false and `result_unavailable`: a caller polling the
+task sees that failure, unmarked, and a collected turn's asker is told the
+request was cut off at its deadline and nothing could be returned.
+A turn whose child never spawned commits nothing new and keeps the ordinary
+failure; the evidence is the runner's own in-memory record of the spawn, so an
+unreadable spawn record never makes a partial. A worker that returned its own result after the timeout but before the
+cancel took effect keeps that result and its outcome.
+
+## What the session row records
+
+The code: `cc/turn_capture.py` reads the stream as it arrives and the
+transcript files, and `cc/turn_record.py` holds the launch write and the run
+record finalize writes.
+
+A managed turn records what actually ran (#5933). When the stream's first `init`
+event arrives, a background task writes the Claude Code session id to the
+`cc_session_id` column and the id and transcript path to metadata, in one
+transaction on its own connection, so a restart mid-run still leaves them. A
+contained turn runs without a transcript and records the id only. Finalization
+waits up to 5 seconds for that write; past it, it cancels the write and records
+the same values itself. Finalization writes the metadata and the session-row
+columns in one statement: the session id, the model the `init` event reported
+(`model_unverified: true` in metadata when it reported none, or when no `init` was
+recorded) and the token totals. Only a session id in UUID form reaches the row; the
+validated `init` id wins over the run's own. Metadata `model_used` takes the same
+model as the column.
+
+**Tokens.** When Claude Code's result event arrives, the token columns take the
+input and output tokens of its `modelUsage`, summed over every model: that covers
+every agent in the session. The event's own `usage` counts the main agent only,
+and measured runs with helpers showed it at a half to three quarters of the
+total. A cancel that lands after the result event (during the child's cleanup)
+records the same figures.
+
+A run cut off before its result event, or one whose result event lacked a valid
+input and output pair, takes its token columns from the session's transcript and
+its helpers' transcripts, including Workflow workers' files under
+`subagents/workflows/` (latest usage per message id, metadata
+`transcript_usage`). A helper's own file can keep its last message's early
+usage, so that message takes the final usage the main transcript records on the
+helper's Agent tool result. On completed runs these totals matched Claude Code's
+own on all four counts when measured. On a cut-off run they are exact for every
+finished message and miss any message in flight, and a helper with no result yet
+(still running, or started in the background) keeps its file's figure, as does a
+Workflow worker's last message, which never gets a tool result there, so
+`transcript_usage` always carries `lower_bound: true`. Only regular files are
+read, and a count of 2^53 or more is not taken as a count, so no total can
+overflow the integer columns; only a UUID `init` session id is recorded, since it
+names the transcript file.
+
+A contained turn has no transcript; its token columns are left as they were and
+the stream's sums go to metadata `stream_usage` with `lower_bound: true`, because
+a streamed line carries the usage from before its message finished and
+under-counts output tokens. A same-owner turn whose transcript cannot be read is
+recorded the same way, with a warning in the server log.
+
+A turn that was never spawned (no spawn record) and showed no stream made no
+model call: it records zero tokens and cost 0.0 as known figures. A spawned turn
+whose stream showed nothing is treated like any other started run.
+
+**Cost.** The cost column is written only when Claude Code reported a cost. A run
+cut off before its result event, or a result that carried no cost, gets
+`cost_unknown: true` in metadata and the column is not written. The column's
+default is 0.0, so such a row still reads 0.0 there; metadata is where it says
+the cost is unknown (#5964 tracks showing it as unknown where the column is
+read). Metadata `usage` holds null, not 0, for any figure that is unknown, and
+boot reconciliation never writes an unknown cost or token count to the columns.

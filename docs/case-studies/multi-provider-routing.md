@@ -45,8 +45,8 @@ different provider requirements. Each call site has its own ordered list, so a f
 in one call site degrades that path to its next option without affecting others.
 
 When every provider in a chain fails, which happens during large coordinated outages,
-requests go into a dead-letter queue rather than being dropped. They replay when
-providers recover.
+the failed calls are recorded in a dead-letter queue rather than dropped silently.
+The queue shows what failed and why; a job that needs its work done retries it itself.
 
 ---
 

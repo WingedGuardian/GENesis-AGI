@@ -1,0 +1,1 @@
+- Codebase Memory MCP v0.12.1 (Linux amd64 portable) is now a qualified managed release alongside v0.11.0, after native qualification of indexing, containment, supervised recovery and the hold and deferral alerts. It indexes with discovery limits of 21,200 files and 300 MiB of source. Existing settings are not upgraded and no service is activated.

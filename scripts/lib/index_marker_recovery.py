@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from functools import wraps
 from pathlib import Path
@@ -45,6 +46,22 @@ PROVIDER_FIELDS = {
     "accepted_terminal_sha256", "accepted_control_sha256", "accepted_source_identity",
     "accepted_evidence_reference", "grant",
 }
+QUEUE_PRIMARY_KEYS = {
+    "queue_meta": ("key",),
+    "pending": ("hash", "provider"),
+    "executions": ("execution_seq",),
+    "inflight": ("hash",),
+    "failed": ("hash", "provider"),
+    "repo_state": ("hash",),
+    "legacy_imports": ("source_name_bytes", "content_sha256", "source_mtime_ns"),
+    "provider_state": ("hash", "provider"),
+}
+# Additional identities used to deduplicate claims and legacy observations.
+QUEUE_UNIQUE_TARGETS = (
+    ("executions", "hash,protocol,entry_kind,claim_id", "", None),
+    ("executions", "hash,provider,nonce_origin", " WHERE entry_kind='legacy-observation'", "executions_observation"),
+    ("failed", "hash", " WHERE legacy_diagnostic=1", "failed_unassigned"),
+)
 
 _PROVIDER_SCHEMA = """
 CREATE TABLE provider_state (
@@ -212,6 +229,8 @@ def cutover_status(db, native):
     metadata = dict(rows)
     if len(metadata) != len(rows):
         raise RuntimeError("duplicate strict cutover metadata")
+    if version == SCHEMA_VERSION:
+        validate_write_keys(db)
     ready = metadata.get(READY_KEY)
     if CUTOVER_KEY in metadata:
         if version != SCHEMA_VERSION or ready != "1":
@@ -231,6 +250,41 @@ def cutover_status(db, native):
     if version == 1:
         result["receipts_available"] = False
     return result
+
+
+def validate_write_keys(db):
+    for table, expected in QUEUE_PRIMARY_KEYS.items():
+        fields = db.execute(
+            'SELECT name, type FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk', (table,)
+        ).fetchall()
+        if tuple(field[0] for field in fields) != expected:
+            raise RuntimeError(f"incomplete queue primary key: {table}")
+        if table == "executions" and (fields[0][1].upper() != "INTEGER" or db.execute(
+            "SELECT 1 FROM pragma_index_list('executions') WHERE origin='pk'"
+        ).fetchone() is not None):
+            raise RuntimeError("incomplete queue rowid key: executions")
+    for table, columns, predicate, partial in QUEUE_UNIQUE_TARGETS:
+        if partial is not None and db.execute(
+            'SELECT 1 FROM pragma_index_list(?) WHERE name=? AND "unique"=1 AND partial=1', (table, partial)
+        ).fetchone() is None:
+            raise RuntimeError(f"incomplete queue partial unique key: {partial}")
+        if partial is not None and has_conflict_target(db, table, columns, ""):
+            raise RuntimeError(f"queue partial unique key has a whole-table substitute: {partial}")
+        if not has_conflict_target(db, table, columns, predicate):
+            raise RuntimeError(f"incomplete queue unique key: {table}({columns})")
+
+
+def has_conflict_target(db, table, columns, predicate):
+    # SQLite resolves the actual target and predicate without running the INSERT.
+    placeholders = ",".join("NULL" for _ in columns.split(","))
+    try:
+        db.execute(f"EXPLAIN INSERT INTO {table}({columns}) VALUES({placeholders}) "
+                   f"ON CONFLICT({columns}){predicate} DO NOTHING")
+    except sqlite3.OperationalError as error:
+        if "ON CONFLICT clause does not match" not in str(error):
+            raise
+        return False
+    return True
 
 
 def complete_cutover(db, native):
