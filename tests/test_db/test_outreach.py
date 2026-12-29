@@ -102,6 +102,40 @@ async def test_delivered_topic_exists_ignores_the_dedup_window(db):
     assert await outreach.delivered_topic_exists(db, signal_type="pt", topic="T3") is True
 
 
+async def test_create_with_delivered_at_commits_timestamp_with_the_row(db):
+    # Issue #4144: the success path writes row + delivered_at in ONE insert, so
+    # the committed row is immediately visible to delivered_topic_exists. There
+    # is no intermediate committed state with a delivery_id but no timestamp.
+    await outreach.create(
+        db,
+        id="oh_atomic",
+        delivered_at="2020-01-01T00:00:00+00:00",
+        delivery_id="msg-1",
+        **{**_COMMON, "signal_type": "pt", "topic": "T-atomic"},
+    )
+    row = await outreach.get_by_id(db, "oh_atomic")
+    assert row["delivered_at"] == "2020-01-01T00:00:00+00:00"
+    assert await outreach.delivered_topic_exists(db, signal_type="pt", topic="T-atomic") is True
+
+
+async def test_plain_create_without_delivered_at_stays_undelivered(db):
+    # Regression control for the old two-commit stop point (issue #4144): a
+    # plain create is the first commit of the old create-then-record_delivery
+    # pair. Stopping there leaves a row a delivery_id cannot rescue --
+    # delivered_topic_exists deliberately requires delivered_at, and old
+    # ambiguous rows must not be inferred as delivered. Pending/failed
+    # records keep this NULL semantics by omitting delivered_at.
+    await outreach.create(
+        db,
+        id="oh_pending",
+        delivery_id="msg-2",
+        **{**_COMMON, "signal_type": "pt", "topic": "T-pending"},
+    )
+    row = await outreach.get_by_id(db, "oh_pending")
+    assert row["delivered_at"] is None
+    assert await outreach.delivered_topic_exists(db, signal_type="pt", topic="T-pending") is False
+
+
 async def test_delete(db):
     await outreach.create(db, id="oh6", **_COMMON)
     assert await outreach.delete(db, "oh6") is True

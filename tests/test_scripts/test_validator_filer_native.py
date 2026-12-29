@@ -30,9 +30,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("mode", ["scanned", "private", "raw_denied", "noop"])
 def test_pinned_adapter_and_scanned_filer(tmp_path, monkeypatch, client, mode):
     binary = os.environ["GENESIS_CODEX_CLI_BIN"]
-    assert subprocess.check_output([binary, "--version"], text=True).strip() == "codex-cli 0.173.0"
+    assert subprocess.check_output([binary, "--version"], text=True).strip() == "codex-cli 0.177.4"
     assert hashlib.sha256(Path(binary).read_bytes()).digest() == bytes.fromhex(
-        "fd23df98 1d9e8453 e0ce40dd 40017ea0 d171bc46 d78e47dd e3ce793e e31d9d63"
+        "3a06dba7 1debee8e 224a2456 767df200 81b94478 eae5341a f05a8ba5 f132885f"
     )
     # Local build-ahead may name the pending dependency. Final qualification
     # uses this repository after the predecessor has actually merged.

@@ -378,28 +378,31 @@ async def _collect_services(config: GuardianConfig) -> list[ServiceInfo]:
     for svc in ["genesis-server", "genesis-watchdog.timer", "qdrant"]:
         try:
             is_user = svc != "qdrant"
+            # Read Key=Value lines by name, not --value lines by position:
+            # systemd prints the properties in its own order, not the order
+            # -p lists them, and a timer has no NRestarts.
             if is_user:
                 rc, out = await _incus_exec_user(
                     config.container_name,
                     f"systemctl --user show {svc} "
-                    "-p ActiveState,SubState,NRestarts --value",
+                    "-p ActiveState,SubState,NRestarts",
                 )
             else:
                 rc, out = await _incus_exec(
                     config.container_name,
                     "systemctl", "show", svc,
-                    "-p", "ActiveState,SubState,NRestarts", "--value",
+                    "-p", "ActiveState,SubState,NRestarts",
                 )
             if rc == 0:
-                lines = out.strip().splitlines()
-                active_state = lines[0] if len(lines) > 0 else "unknown"
-                sub_state = lines[1] if len(lines) > 1 else "unknown"
-                n_restarts = int(lines[2]) if len(lines) > 2 and lines[2].isdigit() else 0
+                props = dict(
+                    line.split("=", 1) for line in out.splitlines() if "=" in line
+                )
+                restarts = props.get("NRestarts", "")
                 services.append(ServiceInfo(
                     name=svc,
-                    active=active_state == "active",
-                    sub_state=sub_state,
-                    n_restarts=n_restarts,
+                    active=props.get("ActiveState") == "active",
+                    sub_state=props.get("SubState", "unknown"),
+                    n_restarts=int(restarts) if restarts.isdigit() else 0,
                 ))
         except Exception as exc:
             logger.warning("Failed to collect service info for %s: %s", svc, exc, exc_info=True)

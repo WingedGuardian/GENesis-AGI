@@ -8,7 +8,8 @@
 > reflection, task orchestration). AZ retains infrastructure responsibilities: web dashboard,
 > messaging relay, health monitoring, signal collection (awareness loop), and micro/light
 > reflection via API. The `chat_model`/`utility_model` slots below apply only to AZ-resident
-> work. See `docs/plans/2026-03-07-agentic-runtime-design.md` for the full architecture.
+> work. (The standalone runtime design plan `2026-03-07-agentic-runtime-design.md` was
+> removed in #499; see `docs/architecture/CURRENT.md` for the current subsystem map.)
 
 **Status:** Active design document
 **Last updated:** 2026-03-04

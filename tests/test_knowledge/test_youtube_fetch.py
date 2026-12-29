@@ -278,6 +278,45 @@ async def test_fetch_returns_metadata_and_the_chosen_transcript(monkeypatch, tmp
     assert result.errors == []
 
 
+@pytest.mark.parametrize(
+    ("url", "normalized"),
+    [
+        ("youtube.com/watch?next=https://example.com/&v=abc123",
+         "https://youtube.com/watch?next=https://example.com/&v=abc123"),
+        ("youtube.com/live/abc123?next=https://example.com/",
+         "https://youtube.com/live/abc123?next=https://example.com/"),
+        ("youtu.be/abc123?next=https://example.com/",
+         "https://youtu.be/abc123?next=https://example.com/"),
+        ("https://youtu.be/abc123?next=https://example.com/",
+         "https://youtu.be/abc123?next=https://example.com/"),
+        ("youtu.be/abc123", "https://youtu.be/abc123"),
+    ],
+)
+async def test_fetch_normalizes_the_same_source_routing_accepted(monkeypatch, tmp_path, url, normalized):
+    """A nested absolute query value is query data, not the source's scheme: fetch
+    passes the same normalized URL to yt-dlp that can_handle judged eligible."""
+    assert YouTubeProcessor().can_handle(url)
+    seen = []
+
+    async def fake(argv):
+        seen.append(argv[-1])
+        out = argv[argv.index("-o") + 1].replace("%%", "%").replace("video.%(ext)s", "video.")
+        with open(out + "info.json", "w") as fh:
+            json.dump({"title": "T"}, fh)
+        return 0, b"", b""
+
+    monkeypatch.setattr(yt, "_exec", fake)
+    monkeypatch.setattr(yt, "tls_mode", lambda: "verify")
+    monkeypatch.setattr(yt, "big_tmp_dir", lambda: tmp_path)
+
+    async def no_audio(self, result, url, **kw):
+        return None
+
+    monkeypatch.setattr(YouTubeProcessor, "_transcribe_audio", no_audio)
+    result = await YouTubeProcessor().fetch(url, audio_fallback=False)
+    assert seen == [normalized] and result.errors == []
+
+
 async def test_fetch_refuses_a_non_youtube_host_without_running_anything(monkeypatch):
     async def boom(argv):
         raise AssertionError("yt-dlp must not run")

@@ -216,7 +216,8 @@ backup_payment_vault() (
     vault="$1" out="$2" tmproot="$3" stage="" fd="" why="" n="" key=""
     archive="$out/$PAYMENT_VAULT_ARCHIVE"
     tmpname="$out/.$PAYMENT_VAULT_ARCHIVE.tmp"
-    trap '[ -n "$stage" ] && rm -rf -- "$stage"' EXIT
+    # The stage holds plaintext: a failed removal is said on stderr, never silent.
+    trap 'if [ -n "$stage" ]; then rm -rf -- "$stage" || echo "payment vault backup: could not remove its plaintext staging directory $stage" >&2; fi' EXIT
     say() { printf '%s\n' "$*"; exit 0; }
     prior() { [ -e "$archive" ]; }
     # A symlink here (or at its parent) would send the archive outside the

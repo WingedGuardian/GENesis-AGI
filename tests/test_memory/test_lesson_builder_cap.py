@@ -10,6 +10,7 @@ score and the builder call are faked.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -294,6 +295,246 @@ async def test_the_drain_still_processes_at_most_one_batch(db, monkeypatch):
     pending = await _drain(db, monkeypatch, builder)
     assert len(builder.calls) == ej._DRAIN_BATCH
     assert len(pending) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_holds_the_remaining_slots_until_released(db):
+    """#4965: the second reservation gets nothing while the first is held, the
+    stored lessons count against it, and an expired hold frees its slots."""
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots == 1 and token
+    assert await ej._reserve_lesson_cap(db, CC, 7) == (None, 0)
+    assert await ej._lesson_cap_left(db, CC, 7) == 0  # the held slot counts as used
+    await ej._release_lesson_cap(db, token)
+    token2, slots2 = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots2 == 1 and token2 != token
+    await ej._release_lesson_cap(db, token2)
+
+    # An expired row from a crashed holder must not block the cap.
+    await db.execute(
+        "INSERT INTO lesson_cap_reservations VALUES ('stale', ?, 7, ?, ?)",
+        (CC, datetime.now(UTC).isoformat(), (datetime.now(UTC) - timedelta(minutes=1)).isoformat()),
+    )
+    await db.commit()
+    token3, slots3 = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots3 == 1 and token3
+    await ej._release_lesson_cap(db, token3)
+
+
+class _RacingCursor:
+    """Commits on the shared connection the moment the RETURNING row is fetched
+    -- the interleaving another subsystem's commit produces on the server's
+    SerializedConnection, where execute() releases the lock before a separate
+    fetch."""
+
+    def __init__(self, cursor, commit):
+        self._cursor, self._commit = cursor, commit
+
+    async def fetchone(self):
+        await self._commit()
+        return await self._cursor.fetchone()
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _CommitBetweenExecuteAndFetch:
+    """Delegates to a SerializedConnection, but wraps the RETURNING statement's
+    cursor so its first fetch commits first."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def execute(self, sql, parameters=None):
+        result = self._inner.execute(sql, parameters)
+        if "RETURNING" not in sql:
+            return result
+
+        async def _racing():
+            return _RacingCursor(await result, self._inner.commit)
+
+        return _racing()
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_survives_a_commit_between_execute_and_fetch(db):
+    """Codex P1 on #4965: on the shared SerializedConnection, execute() releases
+    its lock before a separate fetchone(), so another subsystem's commit landing
+    in between meets the still-active INSERT ... RETURNING and raises 'cannot
+    commit transaction - SQL statements in progress'. The reservation must run
+    and consume its RETURNING row under one lock (execute_fetchall), as
+    db/crud/cc_sessions.py already does."""
+    from genesis.db.connection import SerializedConnection
+
+    shared = _CommitBetweenExecuteAndFetch(SerializedConnection(db))
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(shared, CC, 7)
+    assert slots == 1 and token
+    await ej._release_lesson_cap(shared, token)
+
+
+async def _file_conn(path):
+    conn = await aiosqlite.connect(path)
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_drains_share_the_last_slot(tmp_path, monkeypatch):
+    """#4965: two drains on separate connections, two different queue items for
+    one session, cap of one. The first pauses inside its builder; the second
+    must not also receive the last slot. It leaves its item pending with no
+    attempt spent, exactly as the serial capped drain does."""
+    _set_mode(monkeypatch, "live")
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def paused_builder(
+        db_, spine, haystack, score, router, *, source_session_id, max_new, shadow=False,
+    ):
+        calls.append(max_new)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        if max_new:
+            await _add_lesson(db_, session=source_session_id)
+            return ["x"]
+        return []
+
+    monkeypatch.setattr(ej, "_find_transcript", lambda d, s: Path("/fake/x.jsonl"))
+    _fake_parse(monkeypatch, paused_builder)
+    path = str(tmp_path / "cap.db")
+    setup = await _file_conn(path)
+    await create_all_tables(setup)
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC)
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC)
+    await setup.close()
+
+    conn1, conn2 = await _file_conn(path), await _file_conn(path)
+    try:
+        async def drain(conn):
+            await ej._drain_procedure_rebuilds(
+                db=conn, router=MagicMock(), transcript_dir=Path("/fake"),
+                summary={}, max_procedures_per_session=1,
+            )
+
+        first = asyncio.create_task(drain(conn1))
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(asyncio.create_task(drain(conn2)), 10)
+        assert calls == [1]  # the second drain never reached its builder
+        release.set()
+        await asyncio.wait_for(first, 10)
+        assert await _lessons(conn1) == 1
+        pending = await dw_crud.query_pending(conn1, work_type="procedure_rebuild", limit=50)
+        assert len(pending) == 1 and pending[0]["attempts"] == 0
+    finally:
+        await conn1.close()
+        await conn2.close()
+
+
+async def _pending_rebuilds(db):
+    return await dw_crud.query_pending(db, work_type="procedure_rebuild", limit=50)
+
+
+@pytest.mark.asyncio
+async def test_cycle_blocked_by_another_workers_reservation_enqueues_a_rebuild(
+    db, tmp_path, monkeypatch,
+):
+    """Codex P2 on #4965: a whole-session cycle that reads newer messages while
+    another worker holds the last slot must re-queue, or the watermark it
+    already advanced leaves the newer content never judged. Once the holder
+    releases, the drain rebuilds it."""
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots == 1 and token  # another worker holds the last slot
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert len(await _pending_rebuilds(db)) == 1
+
+    await ej._release_lesson_cap(db, token)
+    assert await _drain(db, monkeypatch, builder) == []
+    assert builder.calls == [(1, False)]
+    assert await _lessons(db) == 7
+
+
+@pytest.mark.asyncio
+async def test_cycle_at_a_genuinely_exhausted_cap_enqueues_nothing(db, tmp_path, monkeypatch):
+    """No live reservation and no slots: the pre-#4965 skip, with no rebuild
+    queued for a cap that only the rolling window can reopen."""
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    for _ in range(7):
+        await _add_lesson(db)
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
+
+
+@pytest.mark.asyncio
+async def test_shadow_cycle_blocked_by_a_reservation_is_not_queued(
+    db, tmp_path, monkeypatch, out_dir,
+):
+    """Shadow never queues a rebuild (the drain stores, live only), contention
+    included -- the same rule as a failed shadow build."""
+    _set_mode(monkeypatch, "shadow")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7, shadow=True)
+    assert slots == 7 and token
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    await ej._release_lesson_cap(db, token)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
+
+
+@pytest.mark.asyncio
+async def test_live_cycle_reserve_busy_enqueues_a_rebuild(db, tmp_path, monkeypatch):
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    await _seed_session(db, tmp_path)
+
+    async def busy(*_a, **_kw):
+        raise aiosqlite.OperationalError("database is locked")
+
+    monkeypatch.setattr(ej, "_reserve_lesson_cap", busy)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    pending = await _pending_rebuilds(db)
+    assert len(pending) == 1
+    assert json.loads(pending[0]["payload_json"])["trigger"] == "score"
+
+
+@pytest.mark.asyncio
+async def test_shadow_cycle_reserve_busy_is_not_queued(db, tmp_path, monkeypatch, out_dir):
+    _set_mode(monkeypatch, "shadow")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    await _seed_session(db, tmp_path)
+
+    async def busy(*_a, **_kw):
+        raise aiosqlite.OperationalError("database is locked")
+
+    monkeypatch.setattr(ej, "_reserve_lesson_cap", busy)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
 
 
 # ── the lever ───────────────────────────────────────────────────────────────

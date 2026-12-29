@@ -568,8 +568,8 @@ async def _capture(db_path, router, memory, turns, source, counts: Counter[str])
     result = await router.route_call(
         CALL_SITE,
         [{"role": "user", "content": build_prompt(turns, rules)}],
-        # No dead letter: a replay re-sends the prompt but nothing applies its
-        # reply (the turns and checks live here), so it would be paid for nothing.
+        # No dead letter: nothing replays a row or applies a reply (the turns
+        # and checks live here), so it would only store the prompt for nothing.
         suppress_dead_letter=True,
     )
     if not result.success or not result.content:

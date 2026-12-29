@@ -18,8 +18,9 @@ class RecoveryReport:
     items_expired: int = 0
     items_unstuck: int = 0
     embeddings_recovered: int = 0
-    dead_letters_replayed: int = 0
-    dead_letters_failed: int = 0
+    # Counted, never replayed (rows expire by TTL). None = not counted: no
+    # queue is wired, or the count failed. Never read an unmeasured depth as 0.
+    dead_letters_pending: int | None = None
     duration_s: float = 0.0
 
 
@@ -44,20 +45,12 @@ class RecoveryOrchestrator:
         self._deferred_queue = deferred_queue
         self._embedding_worker = embedding_worker
         self._dead_letter = dead_letter
-        self._dispatch_fn = None
         self._health_probes = health_probes or []
         self._event_bus = event_bus
         self._confirmation_probes = confirmation_probes
         self._confirmation_interval_s = confirmation_interval_s
         self._drain_pace_s = drain_pace_s
         self._queue_overflow_threshold = queue_overflow_threshold
-
-    def set_dispatch_fn(self, fn) -> None:
-        """Set the callback for dead letter re-dispatch.
-
-        fn(call_site_id, messages) -> RoutingResult
-        """
-        self._dispatch_fn = fn
 
     async def should_recover(self, old_state, new_state) -> bool:
         """Return True if any axis improved (state got better)."""
@@ -88,7 +81,7 @@ class RecoveryOrchestrator:
         return True
 
     async def run_recovery(self) -> RecoveryReport:
-        """Execute recovery: expire stale -> drain embeddings -> drain work -> replay dead letters."""
+        """Execute recovery: expire stale -> drain embeddings -> count dead letters."""
         start = time.monotonic()
         report = RecoveryReport()
 
@@ -108,16 +101,15 @@ class RecoveryOrchestrator:
             except Exception:
                 logger.warning("Failed to reset failed embeddings", exc_info=True)
 
-        # Re-dispatch (embedding drain + dead-letter replay) re-attempts work against
-        # downstreams (Qdrant, providers). Gate it on a stable system — re-dispatching
-        # into a still-degraded system just churns and re-fails (WS-6: AUTO-RECOV-02).
-        # Housekeeping above (expire stuck/stale, reset-failed) runs unconditionally.
+        # The embedding drain re-attempts work against a downstream (Qdrant). Gate it
+        # on a stable system — re-dispatching into a still-degraded system just churns
+        # and re-fails (WS-6: AUTO-RECOV-02). Housekeeping above (expire stuck/stale,
+        # reset-failed) runs unconditionally.
         if self._state_machine is not None and self._state_machine.is_any_degraded(
             include_tmp_pressure=False
         ):
             logger.info(
-                "Recovery: system still degraded — skipping re-dispatch "
-                "(embedding drain + dead-letter replay) this cycle"
+                "Recovery: system still degraded — skipping the embedding drain this cycle"
             )
         else:
             # 2. Drain pending embeddings — limit=500 to handle a full extraction
@@ -136,15 +128,15 @@ class RecoveryOrchestrator:
             except Exception:
                 logger.warning("Failed to reconcile orphaned metadata", exc_info=True)
 
-            # 3. Re-dispatch dead letters (or mark-only if no dispatch_fn).
-            if self._dispatch_fn is not None and hasattr(self._dead_letter, "redispatch"):
-                succeeded, failed = await self._dead_letter.redispatch(self._dispatch_fn)
-                report.dead_letters_replayed = succeeded
-                report.dead_letters_failed = failed
-            else:
-                report.dead_letters_replayed = await self._dead_letter.replay_pending(
-                    target_provider="all",
-                )
+        # 3. Count dead letters. They are a record of failed calls and are never
+        # replayed: a replayed call's answer reached nobody. A read, so it runs
+        # whether or not the system is degraded; a failed count is logged and
+        # left as None (not counted) rather than failing the housekeeping above.
+        if self._dead_letter is not None:
+            try:
+                report.dead_letters_pending = await self._dead_letter.get_pending_count()
+            except Exception:
+                logger.warning("Failed to count pending dead letters", exc_info=True)
 
         # Deferred work is intentionally LEFT PENDING (WS-6: AUTO-RECOV-01). The old
         # drain marked items completed without executing them — silently dropping
@@ -170,9 +162,10 @@ class RecoveryOrchestrator:
 
         report.duration_s = time.monotonic() - start
         logger.info(
-            "Recovery completed: pending=%d expired=%d embeddings=%d dead_letters=%d (%.1fs)",
+            "Recovery completed: pending=%d expired=%d embeddings=%d "
+            "dead_letters_pending=%s (%.1fs)",
             report.items_pending, report.items_expired,
-            report.embeddings_recovered, report.dead_letters_replayed,
+            report.embeddings_recovered, report.dead_letters_pending,
             report.duration_s,
         )
         return report

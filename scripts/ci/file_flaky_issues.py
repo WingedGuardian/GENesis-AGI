@@ -55,7 +55,7 @@ LIST_LIMIT = 1000
 # One broken shared fixture can make hundreds of tests pass only on retry in a
 # single run; that is one defect, not hundreds of issues. Past this many issue
 # writes in a run the rest are named in the log and left for the next run (the
-# step summary of the test job lists every one).
+# merged retry summary of the `test` job lists every one).
 MAX_WRITES = 20
 # Printable, a tests/ path. Backticks are allowed: the body fences the id
 # with a run longer than any it contains.
@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None, run: Runner = _run) -> int:
     if len(valid) > MAX_WRITES:
         print(
             f"::warning::{len(valid)} tests passed only on retry; filing the first {MAX_WRITES}, "
-            f"{len(valid) - MAX_WRITES} not filed this run (listed in the test job's summary)"
+            f"{len(valid) - MAX_WRITES} not filed this run (listed in the `test` job's merged retry summary)"
         )
         for nodeid in valid[MAX_WRITES:]:
             print(f"not filed this run: {nodeid!r}")

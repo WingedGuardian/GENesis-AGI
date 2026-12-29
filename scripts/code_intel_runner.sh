@@ -290,7 +290,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     provider="${_MARKERS[i+4]}"
     age="${_MARKERS[i+5]}"
     if [ "$provider" = cbm ] && _cbm_disabled "$listed_repo"; then
-        _log "CBM disabled — leaving request pending: $listed_repo"
+        _log "CBM unavailable — leaving request pending (reason above): $listed_repo"
         continue
     fi
     _idle_ok "$age" || continue
@@ -311,6 +311,21 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
             [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == unclaimed &&
                "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" ]]; then
             _log "native request not claimable (held, in flight, or no longer pending): $listed_repo (tools=$provider) - see status-recovery"
+            held_rc=0
+            _queue_capture provider-held --hash "$hash" --provider "$provider" --nul || held_rc=$?
+            if [ "$held_rc" -ne 0 ] || ! _read_wire || [ "${#_WIRE[@]}" -ne 5 ] ||
+                    ! [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == provider-held &&
+                         "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" &&
+                         ( "${_WIRE[4]}" == 0 || "${_WIRE[4]}" == 1 ) ]]; then
+                _log "hold state unavailable: $listed_repo (tools=$provider)"
+            elif [ "${_WIRE[4]}" = 1 ]; then
+                printf -v held_repo_arg '%q' "$listed_repo"
+                if ! queue_alert_try warning code_intel "Code-intel provider held" \
+                        "$provider indexing of $listed_repo is stopped by a recorded safety hold and stays off until supervised recovery. Run status-recovery --repo $held_repo_arg --provider $provider (it also shows a retry grant already open), then request-retry, claim-selected and accept-retry. If request-retry refuses with \"unbound possible writer prevents retry\", supervised retry cannot clear this hold: an indexer event was retained without its registration and needs investigation first." \
+                        "code-intel-held:$hash:$provider"; then
+                    _log "hold alert could not be queued: $listed_repo (tools=$provider)"
+                fi
+            fi
             continue
         fi
         _log "claim predicate lacks a matching acknowledgement — stopping tick"
@@ -337,7 +352,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
             75) TICK_OUTCOME=busy; _log "queue busy reconciling disabled claim — deferring"; exit 0 ;;
             *) _log "disabled claim reconciliation failed — stopping tick"; exit 76 ;;
         esac
-        _log "CBM disabled after claim — restored request: $repo"
+        _log "CBM unavailable after claim — restored request (reason above): $repo"
         continue
     fi
 
