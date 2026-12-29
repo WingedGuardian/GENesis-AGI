@@ -493,7 +493,7 @@ def test_fetch_errors_print_before_a_later_write_failure(tmp_path, capsys, monke
         calls = {"n": 0}
         original = _mod._write_new
 
-        def failing_write(path, raw, taken):
+        def failing_write(path, raw, taken, calls=calls, original=original):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise OSError("disk full")
