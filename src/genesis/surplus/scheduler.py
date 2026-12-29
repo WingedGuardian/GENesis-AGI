@@ -52,6 +52,12 @@ logger = logging.getLogger(__name__)
 # Env-tunable (0 runs them at once; tests use it).
 _DEFAULT_BOOT_DELAY_S = 60.0
 
+# How long stop() lets a running boot step finish before cancelling it. The unit
+# has systemd's default 90 s stop budget; over 30 days to 2026-12-28 the whole
+# stop took 17 s at the median and 55 s at p90 (12 stops), so 25 s keeps a p90
+# stop under 90 s. A cancelled step is logged by name.
+_BOOT_STOP_GRACE_S = 25.0
+
 
 def _boot_delay_s() -> float:
     """Seconds the boot jobs wait after bootstrap, from GENESIS_SURPLUS_BOOT_DELAY_S.
@@ -193,6 +199,8 @@ class SurplusScheduler:
         self._scheduler = AsyncIOScheduler()
         self._job_event_loop: asyncio.AbstractEventLoop | None = None
         self._boot_task: asyncio.Task | None = None
+        self._boot_stop = asyncio.Event()
+        self._boot_step: str | None = None
 
     def set_topic_manager(self, manager) -> None:
         """Set TopicManager for routing surplus reflections to Telegram topics."""
@@ -664,10 +672,13 @@ class SurplusScheduler:
         """Run the jobs that also run once per boot, in order, after *delay_s*.
 
         Without this they would only fire at their next scheduled time. Each step
-        is guarded, so one failing step never stops the ones after it.
+        is guarded, so one failing step never stops the ones after it. A stop()
+        while a step runs lets that step finish and starts no later one.
         """
         if delay_s > 0:
-            await asyncio.sleep(delay_s)
+            # A stop() during the delay ends it at once, and no step runs.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._boot_stop.wait(), delay_s)
         started = time.monotonic()
 
         async def _dream_cycle_check() -> None:
@@ -696,19 +707,42 @@ class SurplusScheduler:
         steps.append(("gitnexus strip", self.run_gitnexus_strip))
 
         for label, step in steps:
+            if self._boot_stop.is_set():
+                logger.info("Surplus boot jobs stopped before %s", label)
+                break
+            self._boot_step = label
             try:
                 await step()
             except Exception:
                 logger.warning("Surplus boot job %s failed", label, exc_info=True)
+        self._boot_step = None
         logger.info("Surplus boot jobs done in %.1fs", time.monotonic() - started)
 
     async def stop(self) -> None:
-        """Stop the scheduler, waiting for any running job to finish."""
+        """Stop the scheduler.
+
+        A boot run still in its settle delay ends without running a step. One
+        already running finishes its current step, within _BOOT_STOP_GRACE_S, and
+        starts no other: cancelling a step midway could cut a memory write between
+        its vector and its metadata row. The scheduler is paused meanwhile so no
+        cron job starts. APScheduler's own shutdown cancels a running cron job;
+        it does not wait for it.
+        """
         task = self._boot_task
         if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            self._boot_stop.set()
+            if self._scheduler.running:
+                self._scheduler.pause()
+            # asyncio.wait never forwards a cancel of stop() itself into the task.
+            done, _ = await asyncio.wait({task}, timeout=_BOOT_STOP_GRACE_S)
+            if not done:
+                logger.warning(
+                    "Surplus boot job %s still running %.0fs into stop; cancelling it",
+                    self._boot_step,
+                    _BOOT_STOP_GRACE_S,
+                )
+                task.cancel()
+                await asyncio.wait({task})
         self._scheduler.shutdown(wait=True)
         logger.info("Surplus scheduler stopped")
 

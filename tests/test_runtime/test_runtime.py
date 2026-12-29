@@ -274,6 +274,26 @@ class TestBootstrap:
         # Every init step had already recorded its result when the kick ran.
         assert kicked_after == list(rt._bootstrap_manifest)
 
+    @pytest.mark.asyncio
+    async def test_incomplete_bootstrap_does_not_kick_the_boot_jobs(self):
+        """An incomplete bootstrap's shutdown returns before stopping the surplus
+        scheduler, so a boot task started there would outlive it: no kick."""
+        rt = GenesisRuntime.instance()
+        sched = MagicMock()
+
+        with _patched_bootstrap(rt) as mocks:
+            async def fake_init_surplus():
+                rt._surplus_scheduler = sched
+            mocks["_init_surplus"].side_effect = fake_init_surplus
+
+            def no_router():
+                rt._router = None
+            mocks["_init_router"].side_effect = no_router
+            await rt.bootstrap()
+
+        assert rt.is_bootstrapped is False
+        sched.kick_boot_jobs.assert_not_called()
+
 
 class TestShutdown:
     @pytest.mark.asyncio

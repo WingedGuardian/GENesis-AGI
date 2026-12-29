@@ -650,17 +650,6 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.warning("Boot data-migration kick failed", exc_info=True)
 
-        # The surplus jobs that also run once per boot (brainstorm check, code
-        # index, recon gather, maintenance cleanup, ...). Started here, after every
-        # init step, rather than awaited inside the surplus init step, so bootstrap
-        # does not wait for them; the scheduler delays them past the first health
-        # checks (surplus/scheduler.py, _DEFAULT_BOOT_DELAY_S).
-        if self._surplus_scheduler is not None:
-            try:
-                self._surplus_scheduler.kick_boot_jobs()
-            except Exception:
-                logger.warning("Surplus boot-job kick failed", exc_info=True)
-
         self._wire_job_retry_registry()
 
         critical_ok = all(
@@ -676,6 +665,18 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             logger.error("Bootstrap incomplete — critical subsystems failed: %s", failed)
         if critical_ok:
             self._bootstrap_completed_at = datetime.now(UTC)
+            # The surplus jobs that also run once per boot (brainstorm check, code
+            # index, recon gather, maintenance cleanup, ...), started after every
+            # init step rather than awaited inside the surplus init step, so
+            # bootstrap does not wait for them; the scheduler delays them past the
+            # first health checks (surplus/scheduler.py, _DEFAULT_BOOT_DELAY_S).
+            # Only on a complete bootstrap: an incomplete one's shutdown() returns
+            # before stopping the scheduler, so the task would outlive it.
+            if self._surplus_scheduler is not None:
+                try:
+                    self._surplus_scheduler.kick_boot_jobs()
+                except Exception:
+                    logger.warning("Surplus boot-job kick failed", exc_info=True)
         ok = sum(1 for v in self._bootstrap_manifest.values() if v == "ok")
         total = len(self._bootstrap_manifest)
         logger.info(

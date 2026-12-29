@@ -2074,11 +2074,14 @@ verified: 46d810374eb0 2026-12-28
   (2026-12-28).** The dream-cycle integrity check, brainstorm check, code
   index, recon gather, maintenance cleanup, J-9/model/analytical scheduling
   and the GitNexus strip run once at boot from `run_boot_jobs()`, which the
-  runtime starts with `kick_boot_jobs()` after every init step, in the
+  runtime starts with `kick_boot_jobs()` after every init step of a complete
+  bootstrap, in the
   background, after a 60 s settle (`GENESIS_SURPLUS_BOOT_DELAY_S`; 0 runs them at once)
   so they do not compete with the deploy's first health checks. Bootstrap
-  used to wait 51-119 s for them. Each step is guarded; `stop()` cancels a
-  pending run.
+  used to wait 51-119 s for them. Each step is guarded. A `stop()` during the
+  delay ends it with no step run; a running step gets up to 25 s to finish
+  (`_BOOT_STOP_GRACE_S`, inside systemd's 90 s stop budget) and no later step
+  starts, with the scheduler paused meanwhile.
 - **`surplus/intake.py`** (intelligence intake: atomize → score → route)
   auto-ingests curated sources into the knowledge base with NO manifest gate —
   an INTENTIONAL bypass of the conversational confirm-first path; don't "fix"

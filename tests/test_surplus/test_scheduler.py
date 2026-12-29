@@ -577,8 +577,124 @@ async def test_boot_jobs_do_not_run_during_the_settle_delay(db, monkeypatch):
         for _ in range(5):
             await asyncio.sleep(0)
         assert [n for n, m in mocks.items() if m.await_count] == []
-        await sched.stop()  # cancels the task still in its delay
+        await asyncio.wait_for(sched.stop(), timeout=5)  # ends the delay at once
+    assert task.done()
+    assert [n for n, m in mocks.items() if m.await_count] == []
+
+
+async def test_stop_before_the_first_run_does_not_wait_the_delay(db, monkeypatch):
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "30")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS}
+    with patch.multiple(sched, **mocks):
+        task = sched.kick_boot_jobs()
+        started = asyncio.get_running_loop().time()
+        await sched.stop()  # same task, no yield first: the boot task has not run yet
+        assert asyncio.get_running_loop().time() - started < 2
+    assert task.done()
+    assert [n for n, m in mocks.items() if m.await_count] == []
+
+
+async def test_stop_cancels_a_step_that_outlasts_the_grace(db, monkeypatch, caplog):
+    """The wait is bounded so a stop stays inside systemd's stop budget."""
+    import logging
+
+    import genesis.surplus.scheduler as scheduler_mod
+
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    monkeypatch.setattr(scheduler_mod, "_BOOT_STOP_GRACE_S", 0.05)
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    entered = asyncio.Event()
+
+    async def stuck():
+        entered.set()
+        await asyncio.Event().wait()
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", stuck),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+        caplog.at_level(logging.WARNING),
+    ):
+        task = sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(sched.stop(), timeout=5)
     assert task.cancelled()
+    assert any("brainstorm check" in r.getMessage() for r in caplog.records)
+
+
+async def test_stop_pauses_the_scheduler_while_it_waits(db, monkeypatch):
+    """No cron job starts while stop() waits for the running boot step."""
+    from apscheduler.schedulers.base import STATE_PAUSED
+
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def slow():
+        entered.set()
+        await release.wait()
+        seen.append(sched._scheduler.state)
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", slow),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+    ):
+        sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        stopping = asyncio.create_task(sched.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(stopping, timeout=5)
+    assert seen == [STATE_PAUSED]
+
+
+async def test_stop_lets_a_running_step_finish_and_starts_no_more(db, monkeypatch):
+    """A stop during the boot jobs must not cut a step off midway (a recon ingest
+    cancelled between its vector and metadata writes leaves a partial record):
+    the running step finishes, and no later step starts."""
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def slow_brainstorm():
+        entered.set()
+        await release.wait()
+        finished.append("brainstorm_check")
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", slow_brainstorm),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+    ):
+        task = sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        stopping = asyncio.create_task(sched.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not stopping.done()  # stop waits for the running step
+        release.set()
+        await asyncio.wait_for(stopping, timeout=5)
+
+    assert finished == ["brainstorm_check"]
+    assert not task.cancelled()
+    assert [n for n, m in mocks.items() if m.await_count] == []
 
 
 async def test_kick_boot_jobs_needs_a_running_scheduler(db):
