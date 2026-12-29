@@ -6,30 +6,34 @@ or saying `None.`. The merge gate reports whether the body has one (an advisory
 row of `--check-pr`, never a block). This module is that reading, so nothing else
 re-derives it.
 
+The body is read AS IT RENDERS: the caller passes a CommonMark parse function (the
+merge gate's `_rework_markdown().parse`, the parser its rework row uses), and this
+module walks the block tokens. A line reader once stood here and misread a heading
+inside a list item, a nested heading and a comment opener in inline code, each a
+construct only a parser knows (owner decision 3f25da1f). This module loads no
+parser itself.
+
 Rules:
-  * What is visible comes from the caller's ``readable`` (the shared body scanner,
-    ``readable_body``): HTML comments and fenced blocks are dropped, so a heading or
-    a line inside either does not count. This module loads no scanner itself.
-  * A section is a visible line matching an ATX heading of level 2 to 6 whose text
-    starts with "Known gaps" (any case; trailing words on the heading line allowed
-    and not read as content). It ends at the next ATX heading of the same or a higher
-    level (a deeper sub-heading groups entries inside it; its own text is not an
-    entry), at a trailer line the tooling and the PR conventions put at the end of a
-    body (`Opened-by-session:`, `Ledger:`, `Follow-up:`, `E2E:`, `Spec:`, `Spec check:`,
-    `Amended:`, `Departures:`, `Shape:`, `Replaces:`, `Split:`, `Outcome:`, `Review lane:`,
-    `Skip list:`), or at the end. So an entry is best written as a bullet: a bare line
-    that starts with one of those labels ends the section. A setext heading, or one
-    inside a quote or a list item, is not a section.
-  * A line under it is text only if, with HTML tags and invisible format characters
-    removed, it still holds a letter or a digit; so a lone `---`, an empty bullet
-    or a bare tag is not text.
+  * A section is an ATX heading of level 2 to 6 at the top level of the body (not
+    inside a list item or a quote) whose text starts with "Known gaps" (any case;
+    trailing words allowed and not read as content). A setext heading never opens one.
+  * It ends at the next top-level heading of the same or a higher level (a deeper
+    heading groups entries inside it, even one that also says "Known gaps"; its own
+    text is not an entry), at a top-level paragraph line that starts with a body
+    label the tooling and the PR conventions write (`LABEL` below: `Ledger:`, `E2E:`,
+    `Main-fix:`, `CC-Gate-*:`, a bare `Closes #N`, ...), or at the end. So an entry
+    is best written as a bullet: a bullet that starts with a label is an entry.
+  * Entries are the visible text inside the section: paragraphs, list items and
+    quotes, and HTML blocks with their comments and tags removed. Code blocks are
+    not entries. A text counts only if, with invisible format characters removed,
+    it holds a letter or a digit; so `---`, an empty bullet or a bare tag is not text.
   * Any section with text decides: an empty heading before a filled one does not
     hide it.
 
-Kinds: ``stated`` (some text other than `None.`), ``none`` (all the text is `None`,
-bullet and emphasis stripped; other phrasings such as `n/a` or `No known gaps` read
-as entries, owner 2026-12-28), ``empty`` (a heading, no text), ``missing`` (no
-heading), ``unchecked`` (the body or the scanner was unavailable, or the scanner
+Kinds: ``stated`` (some text other than `None.`), ``none`` (every text is exactly
+`None` or `None.` once its emphasis is rendered; `n/a` or `No known gaps` read as
+entries, owner 2026-12-28), ``empty`` (a heading, no text), ``missing`` (no
+heading), ``unchecked`` (the body or the parser was unavailable, or the parser
 raised). The text for each kind is fixed: it never echoes body text, and it never
 contains the word that makes the queue sweep count a row as blocking.
 """
@@ -51,60 +55,95 @@ TEXT = {
 # (`_GATE_TEXT_MAX_CHARS`), which cuts a longer line in its middle.
 REMEDY = (
     "List each point of the linked issue or spec that this PR does not build as written,\n"
-    "with the reason, under a `## Known gaps` heading, or write `None.` there.\n"
+    "with the reason, one bullet each, under a `## Known gaps` heading, or write `None.` there.\n"
     'Detail: build-session, "State known gaps in the PR body, with the reason";\n'
     'AGENTS.md, "Say what you knowingly built differently, and why".'
 )
 
-_SPACE = r"[ \t\xa0]"  # a space, a tab or a no-break space
-_SECTION = re.compile(rf"^ {{0,3}}(#{{2,6}}){_SPACE}+known{_SPACE}+gaps\b", re.IGNORECASE)
-_ATX = re.compile(rf"^ {{0,3}}(#{{1,6}})(?:{_SPACE}|$)")
-_TRAILER = re.compile(
-    r"^(?:Opened-by-session(?:-correction)?|Ledger|Follow-up|E2E|Spec|Spec check|Amended"
-    r"|Departures|Shape|Replaces|Split|Outcome|Review lane|Skip list)[ \t]*:"
+# GitHub refuses a PR body longer than this, so the cut never shortens a real body;
+# it bounds the parse of a body that did not come from GitHub.
+MAX_BODY_CHARS = 65_536
+
+_SECTION = re.compile(r"known\s+gaps\b", re.IGNORECASE)
+# A body label that closes the section when a top-level paragraph line starts with
+# it: the trailers the tooling writes, `Main-fix:` (the gate asks a main-repair PR
+# for it), the `CC-Gate-*:` pin receipts, and a bare closing or pointer line. Case
+# matters except where another reader ignores it: `ledger:`/`followup:` (the repo
+# pulse worker) and GitHub's closing keywords.
+LABEL = re.compile(
+    r"(?:Opened-by-session(?:-correction)?|(?i:ledger|follow-?up)|E2E|Spec|Spec check"
+    r"|Amended|Departures|Shape|PR-shape|Replaces|Supersedes|Split|Outcome|Review lane"
+    r"|Skip list|Skip-added|Collected-drop|Main-fix|CC-Gate-[A-Za-z-]+)[ \t]*:"
+    r"|(?i:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|part of)[ \t]*:?[ \t]+"
+    r"(?:[\w.-]+/[\w.-]+)?#\d+(?:[ \t]*[,;]?[ \t]*(?:and[ \t]+)?(?:[\w.-]+/[\w.-]+)?#\d+)*[ \t]*\.?$"
 )
+_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TAG = re.compile(r"<[^>\n]*>")
-_DECORATION = re.compile(r"^(?:[-*+]|\d+[.)])\s+|[*_`~]")
+_NONE = re.compile(r"none\.?", re.IGNORECASE)
+
+
+def _inline_text(inline) -> str:
+    """The rendered text of an inline token; a soft or hard break is a newline."""
+    out = []
+    for child in inline.children or []:
+        if child.type in ("text", "code_inline"):
+            out.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            out.append("\n")
+    return "".join(out)
 
 
 def _text(line: str) -> str:
-    """The line with tags and invisible format characters removed; empty unless it
-    still holds a letter or a digit."""
-    line = _TAG.sub("", line)
+    """The line without invisible format characters; empty unless it holds a
+    letter or a digit."""
     line = "".join(c for c in line if unicodedata.category(c) != "Cf").replace("\xa0", " ")
     return line.strip() if any(c.isalnum() for c in line) else ""
 
 
-def _is_none(text: str) -> bool:
-    return _DECORATION.sub("", text).strip().rstrip(".").strip().lower() == "none"
+def _heading_text(tokens, i: int) -> str:
+    return _inline_text(tokens[i + 1]) if i + 1 < len(tokens) else ""
 
 
-def state(body: str | None, readable: Callable[..., str] | None) -> tuple[str, str]:
+def state(body: str | None, parse: Callable[[str], list] | None) -> tuple[str, str]:
     """(kind, fixed text) for a PR body. See the module docstring for the rules."""
-    if body is None or readable is None:
+    if body is None or parse is None:
         return "unchecked", TEXT["unchecked"]
     try:
-        visible = readable(body.replace("\r\n", "\n").replace("\r", "\n"))
+        tokens = parse(body[:MAX_BODY_CHARS].replace("\r\n", "\n").replace("\r", "\n"))
     except Exception:  # noqa: BLE001 - an unreadable body is reported, never passed
         return "unchecked", TEXT["unchecked"]
     headed = False
     texts: list[str] = []
     level = 0  # the open section's heading level; 0 when no section is open
-    for line in visible.split("\n"):
-        if section := _SECTION.match(line):
-            headed, level = True, len(section.group(1))
-            continue
-        if heading := _ATX.match(line):
-            if len(heading.group(1)) <= level:
-                level = 0
-            continue
-        if _TRAILER.match(line.strip()):
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.type == "heading_open" and tok.level == 0:
+            n = int(tok.tag[1:])
+            if level and n > level:
+                i += 3  # a sub-heading groups entries; its text is not one
+                continue
             level = 0
+            heading = _text(_heading_text(tokens, i))
+            if tok.markup.startswith("#") and 2 <= n <= 6 and _SECTION.match(heading):
+                headed, level = True, n
+            i += 3
             continue
-        if level and (text := _text(line)):
-            texts.append(text)
+        if level and tok.type == "inline":
+            top = i > 0 and tokens[i - 1].type == "paragraph_open" and tokens[i - 1].level == 0
+            for line in _inline_text(tok).split("\n"):
+                if top and LABEL.match(line.strip()):
+                    level = 0
+                    break
+                if text := _text(line):
+                    texts.append(text)
+        elif level and tok.type == "html_block":
+            for line in _TAG.sub("", _COMMENT.sub("", tok.content)).split("\n"):
+                if text := _text(line):
+                    texts.append(text)
+        i += 1
     if texts:
-        kind = "none" if all(_is_none(t) for t in texts) else "stated"
+        kind = "none" if all(_NONE.fullmatch(t) for t in texts) else "stated"
     else:
         kind = "empty" if headed else "missing"
     return kind, TEXT[kind]

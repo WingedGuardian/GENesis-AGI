@@ -14543,18 +14543,18 @@ def _check_known_gaps(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
 
     Returns ``(flagged, message)``. ADVISORY: `check_pr_report` prints the row and
     never counts it, and the merge arm does not read it (a note printed on an
-    allowed merge is never delivered, #2981). The body is read with the same
-    scanner the `e2e-plan` row uses. A body, scanner or module that cannot be read
-    is reported as "could not check", never as ok. The message text is fixed by
-    `known_gaps.TEXT`; it never echoes the body."""
+    allowed merge is never delivered, #2981). The body is parsed as CommonMark with
+    the parser the `rework` row uses (`_rework_markdown`). A body, parser or module
+    that cannot be read is reported as "could not check", never as ok. The message
+    text is fixed by `known_gaps.TEXT`; it never echoes the body."""
     try:
         import known_gaps  # noqa: PLC0415 - scripts/hooks is on sys.path (top of file)
     except Exception:
         return True, "advisory — could not check the PR body"
     try:
-        mod = _load_e2e_declaration()
-        readable = getattr(mod, "readable_body", None) if mod is not None else None
-        kind, text = known_gaps.state(_pr_body_text(pr_num, repo), readable)
+        md = _rework_markdown()
+        parse = md.parse if md is not None else None
+        kind, text = known_gaps.state(_pr_body_text(pr_num, repo), parse)
     except Exception:  # noqa: BLE001 - an advisory row never takes the report down
         return True, "advisory — could not check the PR body"
     if kind in ("missing", "empty"):

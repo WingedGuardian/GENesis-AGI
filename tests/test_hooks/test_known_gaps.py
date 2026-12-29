@@ -38,14 +38,14 @@ TEMPLATE = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 
 
 @pytest.fixture(scope="module")
-def readable():
-    mod = _mod._load_e2e_declaration()
-    assert mod is not None, "the shared body scanner must load in the test tree"
-    return mod.readable_body
+def parse():
+    md = _mod._rework_markdown()
+    assert md is not None, "the CommonMark parser must load in the test tree"
+    return md.parse
 
 
-def _kind(body, readable):
-    return known_gaps.state(body, readable)[0]
+def _kind(body, parse):
+    return known_gaps.state(body, parse)[0]
 
 
 @pytest.mark.parametrize(
@@ -69,7 +69,8 @@ def _kind(body, readable):
         ("## Known gaps and limits\n\n- a gap\n", "stated"),
         ("### Known Gaps\nNone.\n", "none"),
         ("## Known\xa0gaps\nNone.\n", "none"),
-        ("## Known gaps\n##\xa0Testing\n- ran it\n", "empty"),
+        # a no-break space after the hashes is not an ATX heading: it renders as text
+        ("## Known gaps\n##\xa0Testing\n- ran it\n", "stated"),
         ("```\n## Known gaps\nNone.\n```\n", "missing"),
         ("## Known gaps\n\n```\nsomething\n```\n", "empty"),
         ("Known gaps\n----------\nNone.\n", "missing"),
@@ -88,10 +89,94 @@ def _kind(body, readable):
         ("## Known gaps\n\nSplit: PR 1 of 2\n", "empty"),
         ("## Known gaps\n- Spec: item 3 not built, because Z\n", "stated"),
         ("## Known gaps\n\nNo known gaps.\n", "stated"),
+        ("## Known gaps\n\n    None.\n", "empty"),
+        ("## Known gaps\n\n<!--\nlist them\n-->\n", "empty"),
+        ("## Known gaps\n\n<!--\nlist them\n-->\nNone.\n", "none"),
+        ("## Known gaps\n> None.\n", "none"),
     ],
 )
-def test_state_reads_the_section_as_the_convention_defines_it(body, kind, readable):
-    assert _kind(body, readable) == kind
+def test_state_reads_the_section_as_the_convention_defines_it(body, kind, parse):
+    assert _kind(body, parse) == kind
+
+
+# The members of the classes the round-1 review and its class audit found: each
+# reads the body as GitHub renders it.
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        # a heading inside a list item or a quote is not a section
+        ("- Notes:\n  ## Known gaps\n  None.\n", "missing"),
+        ("- Notes:\n   ## Known gaps\n   None.\n", "missing"),
+        ("1. Notes:\n   ## Known gaps\n   None.\n", "missing"),
+        ("- x\n\n  ## Known gaps\n\n  None.\n", "missing"),
+        ("* x\n  ### Known gaps\n  - gap\n", "missing"),
+        # ... and does not end one
+        ("## Known gaps\n-\n  ## Notes\n- a real gap, with reason\n", "stated"),
+        # a deeper heading that also says "Known gaps" groups entries, never reopens
+        ("## Known gaps\n### Known gaps in parser\n### Runtime\n- entry\n", "stated"),
+        ("## Known gaps\n### Known gaps\n### Runtime\n- e\n", "stated"),
+        ("## Known gaps\n#### Known gaps\n### Other\n- e\n", "stated"),
+        ("### Known gaps\n## Known gaps\n- gap\n", "stated"),
+        ("## Known gaps ##\nNone.\n", "none"),
+        ("## Known gaps\n##\n- gap\n", "empty"),
+        # a comment opener that is not a comment hides nothing
+        ("Use `<!--` to open.\n\n## Known gaps\n\nNone.\n", "none"),
+        ("Use ``<!--`` to open.\n\n## Known gaps\n\nNone.\n", "none"),
+        ('<a title="<!--">x</a>\n\n## Known gaps\n\nNone.\n', "none"),
+        ("    <!-- example\n\n## Known gaps\n\nNone.\n", "none"),
+        ("a \\<!-- b\n\n## Known gaps\n\nNone.\n", "none"),
+        ("> ```\n> <!--\n> ```\n\n## Known gaps\n\nNone.\n", "none"),
+        # a real comment still hides, and a raw HTML block is not a heading
+        ("<!-- template\n## Known gaps\nNone.\n", "missing"),
+        ("<pre>\n## Known gaps\nNone.\n</pre>\n", "missing"),
+        # only `None` and `None.` read as none
+        ("## Known gaps\n\nNone...\n", "stated"),
+        ("## Known gaps\n\nNone .\n", "stated"),
+        ("## Known gaps\n\nN_o_n_e\n", "stated"),
+        ("## Known gaps\n\n*None.*\n", "none"),
+        # body labels the tooling writes end the section
+        ("## Known gaps\n\nMain-fix: 12345\n", "empty"),
+        ("## Known gaps\nNone.\nMain-fix: 12345\n", "none"),
+        ("## Known gaps\n\nCC-Gate-Soak: 2.1.246 ok\n", "empty"),
+        ("## Known gaps\n\nNone.\n\nCloses #6000\n", "none"),
+        ("## Known gaps\nNone.\nfixes #123\n", "none"),
+        ("## Known gaps\nNone.\nRefs owner/repo#12\n", "none"),
+        ("## Known gaps\n\nledger: 0123456789abcdef0123456789abcdef\n", "empty"),
+        ("## Known gaps\n\nfollowup: 0123456789abcdef0123456789abcdef\n", "empty"),
+        # ... but prose that merely starts like one is an entry
+        ("## Known gaps\n\nCloses #12 is not built here, because Z\n", "stated"),
+        ("## Known gaps\n\nspec: item 3 not built, because Z\n", "stated"),
+        # every GitHub closing keyword, with a colon or a list of issues
+        ("## Known gaps\nNone.\nFixed #12\n", "none"),
+        ("## Known gaps\nNone.\nClose #12\n", "none"),
+        ("## Known gaps\nNone.\nCloses: #12\n", "none"),
+        ("## Known gaps\nNone.\nCloses #1, #2\n", "none"),
+        ("## Known gaps\nNone.\nResolved owner/repo#3 and #4\n", "none"),
+        # HTML blocks are read for their text, comments and tags removed
+        ("## Known gaps\n\n<div>a gap, because Z</div>\n", "stated"),
+        ("## Known gaps\n\n<div>None.</div>\n", "none"),
+        # the heading must START with "Known gaps"; format characters in it are ignored
+        ("## Our known gaps\nNone.\n", "missing"),
+        ("## Known\u200b gaps\nNone.\n", "none"),
+        # inline code is text; punctuation alone is not
+        ("## Known gaps\n\n- `RETRY_CAP`\n", "stated"),
+        ("## Known gaps\n\n...\n", "empty"),
+    ],
+)
+def test_state_reads_the_body_as_it_renders(body, kind, parse):
+    assert _kind(body, parse) == kind
+
+
+def test_the_parser_sees_at_most_githubs_body_limit(parse):
+    seen = []
+
+    def recording(text):
+        seen.append(len(text))
+        return parse(text)
+
+    body = "## Known gaps\n\nNone.\n\n## Testing\n\n" + "x " * known_gaps.MAX_BODY_CHARS
+    assert _kind(body, recording) == "none"
+    assert seen == [known_gaps.MAX_BODY_CHARS]
 
 
 TRAILER_LABELS = (
@@ -110,18 +195,25 @@ TRAILER_LABELS = (
     "Outcome",
     "Review lane",
     "Skip list",
+    "Main-fix",
+    "CC-Gate-Soak",
+    "CC-Gate-Changelog",
+    "Supersedes",
+    "PR-shape",
+    "Skip-added",
+    "Collected-drop",
 )
 
 
 @pytest.mark.parametrize("label", TRAILER_LABELS)
-def test_each_trailer_label_ends_the_section_and_its_bullet_is_an_entry(label, readable):
-    assert _kind(f"## Known gaps\n\n{label}: x\n", readable) == "empty"
-    assert _kind(f"## Known gaps\n\n- {label}: x\n", readable) == "stated"
+def test_each_trailer_label_ends_the_section_and_its_bullet_is_an_entry(label, parse):
+    assert _kind(f"## Known gaps\n\n{label}: x\n", parse) == "empty"
+    assert _kind(f"## Known gaps\n\n- {label}: x\n", parse) == "stated"
 
 
-def test_the_untouched_pr_template_reads_as_a_heading_with_nothing_under_it(readable):
+def test_the_untouched_pr_template_reads_as_a_heading_with_nothing_under_it(parse):
     assert "## Known gaps" in TEMPLATE.read_text(encoding="utf-8")
-    assert _kind(TEMPLATE.read_text(encoding="utf-8"), readable) == "empty"
+    assert _kind(TEMPLATE.read_text(encoding="utf-8"), parse) == "empty"
 
 
 def test_a_reader_error_inside_the_guard_is_reported_not_raised(monkeypatch):
@@ -135,12 +227,12 @@ def test_a_reader_error_inside_the_guard_is_reported_not_raised(monkeypatch):
     )
 
 
-def test_an_unreadable_body_or_scanner_is_unchecked_never_ok(readable):
-    assert _kind(None, readable) == "unchecked"
+def test_an_unreadable_body_or_parser_is_unchecked_never_ok(parse):
+    assert _kind(None, parse) == "unchecked"
     assert _kind("## Known gaps\nNone.\n", None) == "unchecked"
 
     def broken(_body, **_kw):
-        raise RuntimeError("scanner blew up")
+        raise RuntimeError("parser blew up")
 
     assert _kind("## Known gaps\nNone.\n", broken) == "unchecked"
 
@@ -156,9 +248,9 @@ def test_every_text_is_fixed_and_never_reads_as_a_block():
     assert "block" not in known_gaps.REMEDY.lower()
 
 
-def test_state_returns_only_the_fixed_text_for_its_kind(readable):
+def test_state_returns_only_the_fixed_text_for_its_kind(parse):
     for body in ("## Known gaps\n- secret: hunter2\n", "## Known gaps\nNone.\n", "plain\n"):
-        kind, text = known_gaps.state(body, readable)
+        kind, text = known_gaps.state(body, parse)
         assert text == known_gaps.TEXT[kind]
 
 
@@ -192,14 +284,14 @@ def test_report_row_is_ok_when_the_body_says_none(monkeypatch, capsys):
     assert rc == 0
 
 
-@pytest.mark.parametrize("cause", ["body", "scanner", "module"])
+@pytest.mark.parametrize("cause", ["body", "parser", "module"])
 def test_report_row_says_could_not_check_and_never_ok(monkeypatch, capsys, cause):
     _report_env(monkeypatch, scheduled=_scheduled_marker(HEAD))
     monkeypatch.setenv("_TEST_GH_PR_BODY", "E2E: none — docs only\n\n## Known gaps\nNone.\n")
     if cause == "body":
         monkeypatch.setattr(_mod, "_pr_body_text", lambda n, repo=None: None)
-    elif cause == "scanner":
-        monkeypatch.setattr(_mod, "_load_e2e_declaration", lambda: None)
+    elif cause == "parser":
+        monkeypatch.setattr(_mod, "_rework_markdown", lambda: None)
     else:
         monkeypatch.setitem(__import__("sys").modules, "known_gaps", None)
     rc = _mod.check_pr_report("100", repo=REPO)
