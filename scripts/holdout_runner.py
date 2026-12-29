@@ -155,7 +155,7 @@ _INHERITED_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "USER", "LOGNAME",
 # GitHub's closing keywords only. "Part of #N" and "implements #N" do not link:
 # under a split, every PR but the last is part of the issue and cannot deliver
 # its intent, and charging each would open a false fail-intent per PR.
-_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)[:\s]+#(\d+)\b")
+_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[:\s]+#(\d+)\b")
 
 
 class RunnerError(Exception):
