@@ -485,6 +485,26 @@ class TestReleaseAlreadyInKnowledgeBase:
         intake.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_unit_another_writer_stored_in_the_domain_does_not_count(self, db):
+        """A note a person or tool stored in the release domain can end with the
+        release's own Source line; only the release intake's units count."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        await db.execute(
+            "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
+            "ingested_at) VALUES ('ku-x', 'genesis', 'intelligence.github', 'knowledge_ingest', "
+            "'c', ?, 'now')",
+            (f"A note citing a release\n\nSource: {release['html_url']}",),
+        )
+        await db.commit()
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        intake.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_release_without_url_is_still_ingested(self, db):
         project = {"name": "Sample", "repo": "example/sample"}
         release = {**_fake_releases("example/sample")[0], "html_url": ""}

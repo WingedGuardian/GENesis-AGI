@@ -351,15 +351,19 @@ class ReconGatherer:
         "Source: <html_url>" line, which intake keeps as the body's last line. Only
         that last line counts: a whole-line match keeps v2.1.8 from counting as
         v2.1.80, and the end anchor keeps a "Source:" line inside another
-        release's notes (outside text) from counting at all.
+        release's notes (outside text) from counting at all. Only units the
+        release intake wrote count, so a note another writer stored in the same
+        domain, ending with a release's Source line, never hides that release.
         """
         from genesis.surplus.intake import IntakeSource, _domain_for_source
 
-        domain = _domain_for_source(IntakeSource.GITHUB_LANDSCAPE, "github_releases")
+        source = IntakeSource.GITHUB_LANDSCAPE
+        domain = _domain_for_source(source, "github_releases")
         tail = f"\nSource: {html_url}"
         cursor = await self._db.execute(
-            "SELECT 1 FROM knowledge_units WHERE domain = ? AND substr(body, -length(?)) = ? LIMIT 1",
-            (domain, tail, tail),
+            "SELECT 1 FROM knowledge_units WHERE domain = ? AND source_doc = ? "
+            "AND substr(body, -length(?)) = ? LIMIT 1",
+            (domain, f"intake:{source.value}", tail, tail),
         )
         return await cursor.fetchone() is not None
 
