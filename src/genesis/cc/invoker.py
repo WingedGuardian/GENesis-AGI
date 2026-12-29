@@ -4394,6 +4394,10 @@ class CCInvoker:
             output = replace(
                 output,
                 tools_used=None if dropped_lines else tuple(tools_seen),
+                # The last assistant stop reason on the wire outranks one the
+                # result line asserted; with neither, output.stop_reason
+                # (from the result) already stands.
+                stop_reason=last_stop_reason or output.stop_reason,
             )
             # When CC uses extended thinking, the result field can be empty
             # but the actual response was emitted as text events during streaming
@@ -4551,6 +4555,7 @@ class CCInvoker:
             bg_truncated=bg_truncated,
             tools_used=None if dropped_lines else tuple(tools_seen),
             stream_lines_dropped=dropped_lines,
+            stop_reason=last_stop_reason,
         )
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
@@ -4649,6 +4654,7 @@ class CCInvoker:
             # Non-streaming prints one result line, the run's last; the
             # streaming path adds the background-task sign it alone can see.
             later_turn=mark_for(result_data, saw_task=False),
+            stop_reason=_clean_stop_reason(result_data.get("stop_reason")),
         )
 
     def _parse_output(self, raw: str, inv: CCInvocation, elapsed_ms: int) -> CCOutput:
