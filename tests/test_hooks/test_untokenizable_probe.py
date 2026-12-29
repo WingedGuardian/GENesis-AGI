@@ -301,7 +301,13 @@ class TestCommitGuardFailsClosedOnCrash:
         # ever reached, so the wrapper cannot catch it — see
         # test_import_time_failure_is_a_documented_gap below. To exercise the
         # wrapper the failure has to originate inside main().
-        (hooks / "hook_input.py").write_text((_HOOKS_DIR / "hook_input.py").read_text())
+        # Every real sibling the gate imports, so the exit comes from the induced
+        # crash inside main() and not from a missing module at import time.
+        for dep in ("hook_input.py", "native_approval.py", "git_repo_selection.py"):
+            (hooks / dep).write_text((_HOOKS_DIR / dep).read_text())
+        (scripts / "review_deadline.py").write_text(
+            (_WORKTREE / "scripts" / "review_deadline.py").read_text()
+        )
         # Delegate every name to the real parser and poison exactly one, rather than
         # hand-listing the guard's imports. A hand-written list goes stale the moment
         # the guard imports one more symbol, and it fails in disguise: the import
@@ -337,6 +343,7 @@ class TestCommitGuardFailsClosedOnCrash:
             "a crash in the commit gate must fail CLOSED (exit 2); "
             f"got {r.returncode}\n{r.stdout}{r.stderr}"
         )
+        assert "induced failure inside the real guard" in r.stderr, r.stderr
 
     # test_import_time_failure_is_a_documented_gap was DELETED here, on that test's
     # own written instruction: it asserted exit 1 and said "If this is now 2 the gap
@@ -360,7 +367,8 @@ class TestCommitGuardFailsClosedOnCrash:
         r = _run(_COMMIT_GUARD, f"git {COMMIT} -m x", cwd=str(tmp_path))
         assert r.returncode == 0, r.stdout + r.stderr
 
-    def test_a_broken_review_state_does_not_wall_off_every_commit(self, tmp_path):
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_a_broken_review_state_does_not_wall_off_every_commit(self, tmp_path, strict):
         """The fail-closed wrap must not make the gate block its own repair.
 
         `main()` imports `review_state` inside a try/except. While that caught
@@ -379,7 +387,13 @@ class TestCommitGuardFailsClosedOnCrash:
         hooks = scripts / "hooks"
         hooks.mkdir(parents=True)
         (scripts / _COMMIT_GUARD.name).write_text(_COMMIT_GUARD.read_text())
-        for dep in ("hook_input.py", "shell_parse.py", "shell_words.py", "native_approval.py"):
+        for dep in (
+            "hook_input.py",
+            "shell_parse.py",
+            "shell_words.py",
+            "native_approval.py",
+            "git_repo_selection.py",
+        ):
             (hooks / dep).write_text((_HOOKS_DIR / dep).read_text())
         (scripts / "review_deadline.py").write_text(
             (_WORKTREE / "scripts" / "review_deadline.py").read_text()
@@ -387,6 +401,11 @@ class TestCommitGuardFailsClosedOnCrash:
         # Not an ImportError: the module is present and imports cleanly as a
         # FILE, but fails to compile. That is the case the narrow handler missed.
         (scripts / "review_state.py").write_text("def broken(:\n")
+        env = _child_env()
+        if strict:
+            env["GENESIS_REQUIRE_REVIEW_EPOCH"] = "1"
+        else:
+            env.pop("GENESIS_REQUIRE_REVIEW_EPOCH", None)
         r = subprocess.run(
             [_PY, str(scripts / _COMMIT_GUARD.name)],
             input=json.dumps(
@@ -395,9 +414,12 @@ class TestCommitGuardFailsClosedOnCrash:
             capture_output=True,
             text=True,
             timeout=30,
-            env=_child_env(),
+            env=env,
             cwd=str(tmp_path),
         )
+        if strict:
+            assert r.returncode == 2 and "could not load review_state" in r.stderr
+            return
         assert r.returncode == 0, (
             "a broken review_state hard-blocks every commit, including the one "
             f"that would fix it.\n{r.stdout}{r.stderr}"

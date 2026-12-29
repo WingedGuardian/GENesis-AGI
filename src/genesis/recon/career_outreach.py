@@ -860,11 +860,14 @@ class CareerOutreachMonitor:
             # NOT longer than this job's retry interval (a daily 08:00 cron), so the
             # REJECTED branch below cannot be relied on to catch the crash window at all.
             # NOT airtight, and the residue is worth naming rather than over-trusting:
-            # `pipeline._deliver` writes the history row and then sets `delivered_at` in a
-            # SECOND committed statement, so a crash strictly between the two leaves a
-            # delivered message this lookup cannot see → one re-nudge. That window is far
-            # narrower than the one closed here, and closing it needs a single-transaction
-            # write inside the outreach pipeline (not this module's to make).
+            # `pipeline._deliver` now writes the history row WITH its `delivered_at`
+            # in one atomic insert (issue #4144), so a recorded success can no
+            # longer be left timestamp-less by a crash between two commits. The
+            # residue is the narrower, unavoidable boundary: a crash after the
+            # external send but before that insert commits leaves NO row, so
+            # this lookup cannot see the delivered message → one re-nudge. Old
+            # ambiguous rows (history with NULL delivered_at) are likewise not
+            # inferred as delivered here; only a non-NULL timestamp counts.
             # Runs BEFORE the nudge cap so a recovery is never blocked by it, and consumes
             # no `attempts` (nothing is sent). Bounded by the same scan ceiling as the
             # marker read above.

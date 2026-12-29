@@ -14,8 +14,10 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from genesis.cc import turn_record
 from genesis.db.crud import cc_sessions
 from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+from genesis.peers.disclosure_scan import result_fits
 from genesis.util.atomic import atomic_write_text
 from genesis.util.execution_privacy import private_execution
 
@@ -266,12 +268,18 @@ async def reconcile_orphans(db) -> int:
             continue
         if finished is not None:
             usage = meta.get("usage")
-            if isinstance(usage, dict):
+            # Null tokens are unknown (the stream's lower bound only): keep the
+            # columns. Finalize writes both token figures or neither.
+            if isinstance(usage, dict) and usage.get("input_tokens") is not None:
                 with contextlib.suppress(TypeError, ValueError, OverflowError):
                     await cc_sessions.set_turn_totals(
                         db,
                         row["id"],
-                        cost_usd=float(usage.get("cost_usd") or 0.0),
+                        # A cost never reported stays out of the column (finalize
+                        # sets cost_unknown whenever it leaves the cost out).
+                        cost_usd=None
+                        if meta.get("cost_unknown")
+                        else float(usage.get("cost_usd") or 0.0),
                         input_tokens=int(usage.get("input_tokens") or 0),
                         output_tokens=int(usage.get("output_tokens") or 0),
                     )
@@ -295,11 +303,13 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
     """
     from genesis.cc.direct_session import DirectSessionResult
     from genesis.cc.provider_readiness import isolated_provider
+    from genesis.cc.turn_capture import TurnCapture
 
     db = runner._session_manager.db
     worker = None
     state, error = "failed", "execution_failed"
     result = DirectSessionResult(session_id=sid)
+    capture = TurnCapture()
     isolation = (
         isolated_provider(contained=True) if request.contained_peer else contextlib.nullcontext()
     )
@@ -313,7 +323,7 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
             elif remaining <= 0:
                 error = "deadline_exceeded"
             else:
-                worker = asyncio.create_task(_execute(runner, request, sid))
+                worker = asyncio.create_task(_execute(runner, request, sid, capture))
                 signal = asyncio.create_task(cancel.wait())
                 try:
                     done, _ = await asyncio.wait(
@@ -365,10 +375,17 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
                 # Retrieve all exceptions without printing them.
                 if not worker.cancelled() and worker.exception() is None:
                     result = worker.result()
+                    if error == "deadline_exceeded" and not result.interrupted:
+                        # The worker finished on its own before the cancel took
+                        # effect: it keeps its own outcome, so a complete answer is
+                        # delivered and not retried (#5933, A-7c). Nothing here
+                        # awaits or can raise; the partial is built in _finalize.
+                        state = "succeeded" if result.success else "failed"
+                        error = None if result.success else "execution_failed"
             result.success = state == "succeeded"
             result.error = error
             # Cancellation cannot interrupt the receipt/artifact commit.
-            finalizer = asyncio.create_task(_finalize(runner, request, result, state))
+            finalizer = asyncio.create_task(_finalize(runner, request, result, state, capture))
             while not finalizer.done():
                 try:
                     await asyncio.shield(finalizer)
@@ -381,7 +398,7 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
     return result
 
 
-async def _execute(runner, request, sid):
+async def _execute(runner, request, sid, capture):
     from genesis.cc.direct_session import DirectSessionResult, _bg_session_root, _set_obs_session
 
     _set_obs_session(sid)
@@ -394,6 +411,15 @@ async def _execute(runner, request, sid):
     async def on_event(event):
         for name, _input in event.tool_uses():
             telemetry.append({"name": name})
+        # Never raises and never awaits: an exception here kills the child, and a
+        # slow callback stalls the stream. The one database write goes to a task.
+        if capture.observe(event):
+            try:
+                capture.init_task = asyncio.create_task(
+                    turn_record.record_launch(runner, request, sid, capture.cc_session_id)
+                )
+            except Exception:  # noqa: BLE001 - finalize writes the same values
+                logger.debug("Init-event write not scheduled", exc_info=True)
 
     error = "execution_failed"
     try:
@@ -412,31 +438,73 @@ async def _execute(runner, request, sid):
         error=error,
         tools_called=telemetry,
         duration_s=round(time.monotonic() - start, 1),
+        interrupted=error == "cancelled",
     )
 
 
-async def _finalize(runner, request, result, state):
+async def _finalize(runner, request, result, state, capture):
+    from genesis.cc.direct_session import _bg_session_root
+
+    spawned = await turn_record.was_spawned(runner, result.session_id)
+    try:
+        await turn_record.settle_init_write(capture)
+        columns, record = await turn_record.run_record(
+            request, result, state, capture, spawned=spawned
+        )
+    except Exception as exc:  # noqa: BLE001 - the receipt must commit whatever this hits
+        logger.warning(
+            "Run record unavailable for %s; finalizing with the result's own figures "
+            "(exception=%s)",
+            result.session_id[:8],
+            type(exc).__name__,
+        )
+        # The same rule without the file read; nothing invented if even that fails.
+        try:
+            columns, record = await turn_record.run_record(
+                request, result, state, capture, read_transcript=False, spawned=spawned
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Run record fallback failed for %s", result.session_id[:8], exc_info=True)
+            result.cc_session_id = ""
+            columns, record = {}, {"cost_unknown": True, "model_unverified": True}
     path = Path.home() / ".genesis" / "output" / f"bg-session-{result.session_id}.md"
     committed = False
     try:
+        # Positive evidence only: the spawn record answers "spawned" when it cannot
+        # be read, which suits accounting and would cost a never-launched turn its
+        # retry here. The invoker adds the id to this set when the child spawns.
+        started = result.session_id in getattr(runner, "_spawned_sessions", ())
+        if result.interrupted and result.error == "deadline_exceeded" and started:
+            # D6: a turn cut off at its deadline after its child spawned commits the
+            # answer it had so far, which the peer API serves; one that never
+            # launched keeps the plain failure and its retry. Built here, inside the
+            # shielded finalize: a failure leaves the partial unavailable (D9: no
+            # retry, could-not-process) and never the receipt uncommitted.
+            result.partial = result.deadline_partial = True
+            text = capture.partial_text(datetime.now(UTC), _bg_session_root(result.session_id))
+            if not result_fits(text):
+                # The main text is never cut, so a partial still over the result
+                # route's size limits is not committed: the route would refuse it.
+                record["partial_too_large"] = True
+                raise ValueError("deadline partial over the result size limits")
+            result.output_text = text
         atomic_write_text(path, result.output_text, encoding="utf-8")
         committed = True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - the receipt must commit whatever this hits
+        if result.deadline_partial:
+            logger.warning(
+                "Deadline partial for %s was not committed (exception=%s)",
+                result.session_id[:8],
+                type(exc).__name__,
+            )
         state, result.success, result.error = "failed", False, "result_unavailable"
-    launched = None
+    # Read before _store_result rewrites the metadata: only a run whose child
+    # launched can have stopped with part of its stream unread. execution_started is
+    # written when the child spawns and no later state change clears it, so a cancel
+    # or deadline cannot hide a launch; an unreadable record counts as launched.
+    launched = spawned
     while True:
         try:
-            if launched is None:
-                # Read before _store_result rewrites the metadata: only a run whose
-                # child launched can have stopped with part of its stream unread.
-                row = await cc_sessions.get_by_id(runner._session_manager.db, result.session_id)
-                meta = metadata(row) if row else {}
-                # execution_started is written when the child process spawns, after
-                # its slot and provider were admitted (managed_fallback), and no later
-                # state change clears it, so a cancel or deadline cannot hide a launch.
-                launched = result.session_id in getattr(
-                    runner, "_spawned_sessions", ()
-                ) or bool(meta.get("execution_started"))
             await runner._store_result(
                 result.session_id,
                 request,
@@ -452,22 +520,23 @@ async def _finalize(runner, request, result, state):
                     else None,
                     "stream_lines_dropped": result.stream_lines_dropped,
                     "result_partial": result.partial,
-                    # Written with the terminal state, so a restart before
-                    # set_turn_totals below can still restore them.
+                    # D6: a partial committed for a turn cut off at its deadline,
+                    # which the peer API serves and the collector posts.
+                    **({"deadline_partial": True} if result.deadline_partial else {}),
+                    # Written with the terminal state; reconcile_orphans reads
+                    # it (the columns commit in this same statement).
+                    # Mirrors the columns this statement writes: a figure it
+                    # leaves out is unknown, so it is null here, never 0.
                     "usage": {
-                        "cost_usd": result.cost_usd,
-                        "input_tokens": result.input_tokens,
-                        "output_tokens": result.output_tokens,
+                        name: getattr(result, name) if name in columns else None
+                        for name in ("cost_usd", "input_tokens", "output_tokens")
                     },
+                    **record,
                 },
-            )
-            # Absolute fresh-turn values: retries of finalization do not add cost twice.
-            await cc_sessions.set_turn_totals(
-                runner._session_manager.db,
-                result.session_id,
-                cost_usd=result.cost_usd,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
+                # Absolute fresh-turn values in the same statement as the metadata
+                # (AM-1): retries never add cost twice, and a crash never leaves the
+                # columns behind the metadata that describes them.
+                columns=columns,
             )
             if result.success:
                 outcome, reason = None, result.outcome_reason
@@ -494,11 +563,10 @@ async def _finalize(runner, request, result, state):
                 reason=reason,
             )
             if result.success:
+                # No figures here: the result write above already set the cost and
+                # token columns, and complete() would write an unreported cost as 0.
                 await runner._session_manager.complete(
                     result.session_id,
-                    cost_usd=result.cost_usd,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
                     # The session's own report (cc/final_status.py), via _result.
                     outcome=result.outcome,
                     outcome_reason=result.outcome_reason,

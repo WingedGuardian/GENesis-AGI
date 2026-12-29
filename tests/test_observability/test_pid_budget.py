@@ -16,6 +16,7 @@ import importlib
 from genesis.observability.snapshots.infrastructure import (
     _cgroup_path_from_proc,
     _collect_pid_budget,
+    _outside_child_cap,
     _pid_status,
 )
 
@@ -235,3 +236,116 @@ def test_shape_on_real_box():
     # never raises, even where the cgroup path is absent.
     out = _collect_pid_budget()
     assert out["status"] in {"healthy", "degraded", "error", "unavailable"}
+
+
+def _level(current, maximum, scope="user-1000.slice"):
+    return {
+        "status": infra._pid_status(round(current / maximum * 100, 1)),
+        "current": current,
+        "max": maximum,
+        "pct": round(current / maximum * 100, 1),
+        "scope": scope,
+    }
+
+
+class TestOutsideChildCap:
+    """A user slice is judged by the lower of its own fill and the fill of the
+    share a capped child slice (the Claude Code sessions) cannot take."""
+
+    def test_a_slice_the_child_filled_reads_on_the_rest(self):
+        # 3000/3200 with the child at its 1800 cap: the rest holds 1200 of 1400.
+        out = _outside_child_cap(_level(3000, 3200), (1800, 1800))
+        assert out["pct"] == 85.7 and out["status"] == "degraded"
+        assert out["outside"] == {"current": 1200, "max": 1400}
+        assert (out["current"], out["max"]) == (3000, 3200)  # the slice's own numbers stay
+
+    def test_a_child_with_room_to_spare_leaves_the_slices_own_fill(self):
+        # 1300 of the 1400 outside share is used (92.9%), but the slice as a whole
+        # is at 1500/3200: forks are nowhere near failing, so nothing changes.
+        level = _level(1500, 3200)
+        assert _outside_child_cap(level, (200, 1800)) is level
+
+    def test_a_squeezed_rest_stays_critical(self):
+        out = _outside_child_cap(_level(3080, 3200), (1800, 1800))  # rest 1280/1400
+        assert out["pct"] == 91.4 and out["status"] == "error"
+
+    def test_a_full_slice_is_never_hidden(self):
+        """Whatever the child holds, a slice with no room left reads full."""
+        for child_cur in (0, 900, 1800, 2500):  # 2500: read above its cap
+            out = _outside_child_cap(_level(3200, 3200), (child_cur, 1800))
+            assert out["pct"] == 100.0 and out["status"] == "error", child_cur
+
+    def test_the_lower_reading_is_never_below_the_room_left(self):
+        """Exhaustive on a small grid: the effective fill is under 90% only when
+        at least a tenth of the outside share is still free to fork into."""
+        slice_max, child_max = 320, 180
+        outside_share = slice_max - child_max
+        for child_cur in range(0, child_max + 1, 10):
+            for rest_cur in range(0, outside_share + 1, 5):
+                out = _outside_child_cap(_level(child_cur + rest_cur, slice_max), (child_cur, child_max))
+                free = slice_max - (child_cur + rest_cur)
+                if out["pct"] < 90.0:
+                    assert free > outside_share * 0.1 - 1e-9, (child_cur, rest_cur, out)
+
+    def test_a_child_above_its_cap_counts_as_its_cap(self):
+        out = _outside_child_cap(_level(3000, 3200), (2500, 1800))
+        assert out["outside"] == {"current": 1200, "max": 1400}
+
+    def test_unchanged_without_a_reading_or_off_the_user_slice(self):
+        user = _level(3000, 3200)
+        assert _outside_child_cap(user, None) is user
+        service = _level(550, 600, scope="genesis-server.service")
+        assert _outside_child_cap(service, (1800, 1800)) is service
+        root = _level(3900, 4000, scope="container-root")
+        assert _outside_child_cap(root, (1800, 1800)) is root
+        uncapped = {"status": "healthy", "current": 100, "max": "max", "pct": None}
+        assert _outside_child_cap(uncapped, (1800, 1800)) is uncapped
+        # A child cap that leaves no share (a misconfigured install) changes nothing.
+        assert _outside_child_cap(user, (1800, 3200)) is user
+        assert _outside_child_cap(user, (0, 0)) is user
+
+
+class TestSessionsInTheRanking:
+    """With the sessions' reading, the user slice enters the ranking on its
+    effective fill, so a slice the sessions filled cannot hide another level."""
+
+    def _chain(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        slice_ = root / "user-1000.slice"
+        svc = slice_ / "genesis-server.service"
+        monkeypatch.setattr(infra, "_CGROUP_ROOT", str(root))
+        return root, slice_, svc
+
+    def test_another_level_nearer_its_ceiling_binds(self, tmp_path, monkeypatch):
+        root, slice_, svc = self._chain(tmp_path, monkeypatch)
+        _mk(root, "3100", "4000")
+        _mk(slice_, "3000", "3200")  # 93.8% on its own
+        _mk(svc, "550", "600")  # 91.7%
+        assert _collect_pid_budget(str(svc))["scope"] == "user-1000.slice"
+        out = _collect_pid_budget(str(svc), sessions=(1800, 1800))
+        assert out == {
+            "status": "error",
+            "current": 550,
+            "max": 600,
+            "pct": 91.7,
+            "scope": "genesis-server.service",
+            "path": str(svc),
+        }
+
+    def test_the_user_slice_binds_on_its_effective_fill(self, tmp_path, monkeypatch):
+        root, slice_, svc = self._chain(tmp_path, monkeypatch)
+        _mk(root, "3100", "4000")  # 77.5%
+        _mk(slice_, "3000", "3200")
+        _mk(svc, "100", "600")
+        out = _collect_pid_budget(str(svc), sessions=(1800, 1800))
+        assert out["scope"] == "user-1000.slice" and out["path"] == str(slice_)
+        assert out["pct"] == 85.7 and out["status"] == "degraded"
+        assert out["outside"] == {"current": 1200, "max": 1400}
+
+    def test_without_the_reading_nothing_changes(self, tmp_path, monkeypatch):
+        root, slice_, svc = self._chain(tmp_path, monkeypatch)
+        _mk(root, "3100", "4000")
+        _mk(slice_, "3000", "3200")
+        _mk(svc, "100", "600")
+        out = _collect_pid_budget(str(svc))
+        assert out["pct"] == 93.8 and "outside" not in out

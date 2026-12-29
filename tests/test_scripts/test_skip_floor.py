@@ -745,12 +745,18 @@ def test_the_floor_is_its_own_job_after_test_with_actions_read():
 
 
 def test_the_test_job_no_longer_runs_a_skip_check():
-    job = _jobs("ci.yml")["test"]
-    text = yaml.safe_dump(job)
-    assert "skip_floor" not in text and "check_skip_ceiling" not in text
-    assert "permissions" not in job
+    jobs = _jobs("ci.yml")
+    job = jobs["test"]
+    for name in ("test-plan", "test-shard", "test"):
+        text = yaml.safe_dump(jobs[name])
+        assert "skip_floor" not in text and "check_skip_ceiling" not in text
+    # #5030: the shards run the test code and hold no token; the aggregate runs
+    # none and reads Actions to bind each shard's latest attempt.
+    assert "permissions" not in jobs["test-shard"]
+    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    # The same output keys, so skip-floor reads the merged report unchanged.
     assert job["outputs"] == {
-        "tests_outcome": "${{ steps.tests.outcome }}",
+        "tests_outcome": "${{ steps.gather.outputs.tests_outcome }}",
         "report_artifact": "${{ steps.report.outputs.artifact-id }}",
     }
     floor = _jobs("ci.yml")["skip-floor"]

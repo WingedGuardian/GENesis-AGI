@@ -340,12 +340,20 @@ class TestNoCredentialLeak:
 
     def test_a_real_gate_class_survives(self, log_dir):
         """Positive control: the shape must not reject the values production sends."""
-        for w in ("ci-status", "ci:red", "codex-freshness+base-invariant"):
+        # The stale override's amended labels (#5028b-2): an earlier verdict stood
+        # in (the longest label, 51 characters), or only the base was waived.
+        earlier = "codex-freshness:earlier-" + "0123456789ab" + "+base-invariant"
+        at_head = "codex-freshness:at-head-" + "0123456789ab" + "+base-invariant"
+        for w in ("ci-status", "ci:red", "codex-freshness+base-invariant", earlier,
+                  "base-invariant", at_head):
             _note_and_flush(waived=w, pr="1", repo="o/r")
         assert [r["waived"] for r in _rows(log_dir)] == [
             "ci-status",
             "ci:red",
             "codex-freshness+base-invariant",
+            earlier,
+            "base-invariant",
+            at_head,
         ]
 
     def test_field_set_is_closed(self, log_dir):
@@ -502,7 +510,8 @@ class TestWiredIntoTheMergePath:
                 {
                     "login": "owner",
                     "author_association": "OWNER",
-                    "body": f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
+                    "body": "VERDICT: PASS\n"
+                    f"<!-- genesis-scheduled-review: head={HEAD} kind=code-review -->\n"
                     f"<!-- genesis-scheduled-review: head={HEAD} kind=leaks -->",
                 }
             ),
@@ -647,6 +656,105 @@ class TestWiredIntoTheMergePath:
         # The CI gate never ran, so the row keeps the gate CLASS, not a verdict.
         ci = next(r for r in rows if r["sigil"] == "ci-override")
         assert ci["waived"] == "ci-status"
+
+    # ── a fork PR that changes CI-defining files (see _fork_ci_edit) ─────────
+
+    _WORKFLOW = ".github/workflows/ci.yml"
+
+    def _fork_ci_pr(self, monkeypatch, *, fork=True):
+        monkeypatch.setenv(
+            "_TEST_GH_PR_FILES",
+            json.dumps({"filename": self._WORKFLOW, "previous_filename": None}),
+        )
+        monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", json.dumps({"isCrossRepository": fork}))
+
+    def test_a_fork_ci_edit_blocks_a_green_merge(self, monkeypatch, capsys):
+        self._fork_ci_pr(monkeypatch)
+        rc = self._drive(
+            monkeypatch, f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}"
+        )
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "define CI" in err and self._WORKFLOW in err
+        assert "CI override" in err
+
+    def test_control_the_same_files_from_this_repository_do_not_block(self, monkeypatch, capsys):
+        self._fork_ci_pr(monkeypatch, fork=False)
+        self._drive(monkeypatch, f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}")
+        assert "define CI" not in capsys.readouterr().err
+
+    def test_a_red_fork_ci_edit_names_both_in_one_block(self, monkeypatch, capsys):
+        self._fork_ci_pr(monkeypatch)
+        rc = self._drive(
+            monkeypatch,
+            f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}",
+            ci="FAILURE",
+        )
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert self._WORKFLOW in err and "CI RED" in err
+        # One remedy line, and it names both things the override would waive.
+        remedy = [ln for ln in err.splitlines() if "CI override" in ln]
+        assert len(remedy) == 1
+        assert "reading those changes" in remedy[0] and "CI RED" in remedy[0]
+
+    @pytest.mark.parametrize(("ci", "state"), [("SUCCESS", "green"), ("FAILURE", "red")])
+    def test_the_override_waives_it_and_the_row_says_what(
+        self, monkeypatch, log_dir, capsys, ci, state
+    ):
+        self._fork_ci_pr(monkeypatch)
+        self._drive(
+            monkeypatch,
+            f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}  # ci-override",
+            ci=ci,
+        )
+        (row,) = _rows(log_dir)
+        assert row["waived"] == f"ci:{state}+fork-ci-edit"
+        err = capsys.readouterr().err
+        assert self._WORKFLOW in err and "Merging under the owner's CI override" in err
+
+    def test_an_unreadable_fork_flag_blocks_as_could_not_check(self, monkeypatch, capsys):
+        self._fork_ci_pr(monkeypatch)
+        monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", "__error__")
+        rc = self._drive(
+            monkeypatch, f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}"
+        )
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "could not check" in err
+        # A failed read is retried; there are no changes to read yet.
+        assert "Retry first" in err and "after reading those changes" not in err
+
+    def _list_changes_once_the_head_is_bound(self, monkeypatch):
+        """The ci row reads the file list before the head is bound. Make the list
+        show a CI-defining path only on the SECOND ask, as it would if the first
+        read described an earlier head."""
+        answers = iter([("no", [], "")])
+
+        def fake(pr_num, repo, facts=None):
+            return next(answers, ("yes", [self._WORKFLOW], ""))
+
+        monkeypatch.setattr(_mod, "_fork_ci_edit", fake)
+
+    def test_a_ci_path_seen_only_at_the_bound_head_still_blocks(self, monkeypatch, capsys):
+        self._list_changes_once_the_head_is_bound(monkeypatch)
+        rc = self._drive(
+            monkeypatch, f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}"
+        )
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "define CI" in err and self._WORKFLOW in err and "CI override" in err
+
+    def test_the_override_covers_a_ci_path_seen_only_at_the_bound_head(
+        self, monkeypatch, log_dir
+    ):
+        self._list_changes_once_the_head_is_bound(monkeypatch)
+        self._drive(
+            monkeypatch,
+            f"gh pr merge 77 --squash --admin --match-head-commit {HEAD}  # ci-override",
+        )
+        (row,) = _rows(log_dir)
+        assert row["waived"] == "ci:green+fork-ci-edit"
 
     def test_an_override_that_TAKES_EFFECT_is_recorded_as_allowed(self, monkeypatch, log_dir):
         """The distinction the whole outcome field exists for, asserted E2E.
@@ -847,7 +955,45 @@ class TestOneRuleForEveryWriterAndEveryOwnerSigil:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
         ]
         assert "_is_dispatched" not in called and "_session_kind" not in called
-        assert called.count("_owner_absent") == 2  # the waiver and the departure refusal
+
+        # Each refusal of a TYPED sigil (the waiver, the departure) is an
+        # `if guard._owner_absent():` whose body returns a refusal naming that sigil.
+        def refuses_typed_sigil(node) -> str | None:
+            test = node.test
+            if not (
+                isinstance(test, ast.Call)
+                and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "_owner_absent"
+            ):
+                return None
+            for stmt in node.body:
+                for inner in ast.walk(stmt):
+                    if isinstance(inner, ast.JoinedStr) and len(inner.values) > 1:
+                        head, slot = inner.values[0], inner.values[1]
+                        if (
+                            isinstance(head, ast.Constant)
+                            and head.value == "BLOCKED: `# "
+                            and isinstance(slot, ast.FormattedValue)
+                        ):
+                            return ast.unparse(slot.value)
+            return None
+
+        refused = sorted(
+            s for n in ast.walk(tree) if isinstance(n, ast.If) and (s := refuses_typed_sigil(n))
+        )
+        assert refused == ["DEPARTURE_SIGIL", "SIGIL"]
+
+        # And every refusal builder is told who is present: exactly the three calls
+        # (_refusal, _departure_refusal, _unverified_refusal) pass
+        # `owner_absent=guard._owner_absent()`.
+        passed = [
+            kw
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            for kw in n.keywords
+            if kw.arg == "owner_absent" and ast.unparse(kw.value) == "guard._owner_absent()"
+        ]
+        assert len(passed) == 3
 
     def test_the_pr_open_list_names_the_gate_s_own_sigils(self):
         import re

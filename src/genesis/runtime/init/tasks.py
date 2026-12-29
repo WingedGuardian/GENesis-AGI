@@ -150,6 +150,7 @@ async def init(rt: GenesisRuntime) -> None:
             executor=executor,
             event_bus=rt._event_bus,
             exec_semaphore=exec_semaphore,
+            outreach_pipeline=getattr(rt, "_outreach_pipeline", None),
         )
 
         rt._task_executor = executor

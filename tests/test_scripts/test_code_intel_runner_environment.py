@@ -22,7 +22,8 @@ def unit(monkeypatch):
     return module
 
 
-def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None, files=None, passed=None):
+def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None, files=None, passed=None,
+        slice_name=None):
     unset = {"type": "as", "data": []} if unset is None else unset
     files = {"type": "a(sb)", "data": []} if files is None else files
     passed = {"type": "as", "data": []} if passed is None else passed
@@ -31,6 +32,8 @@ def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None,
         Service={"Environment": service, "UnsetEnvironment": unset,
                  "EnvironmentFiles": files, "PassEnvironment": passed},
     )
+    if slice_name is not None:
+        properties["Service"]["Slice"] = {"type": "s", "data": slice_name}
     monkeypatch.setattr(
         unit,
         "loaded_properties",
@@ -119,6 +122,24 @@ def test_unreadable_or_malformed_runner_environment_refuses(monkeypatch, unit, c
         files=files, passed=passed)
     with pytest.raises(ValueError):
         unit.runner_environment()
+
+
+@pytest.mark.parametrize("slice_name", ["app.slice", "../app.slice", "-.slice", None])
+def test_runner_configuration_reads_the_slice_beside_the_environment(monkeypatch, unit, slice_name):
+    reads = []
+    bus(monkeypatch, unit, manager={"type": "as", "data": ["PATH=/manager/bin"]},
+        service={"type": "as", "data": ["CODE_INTEL_INDEX_DISABLE=0"]}, slice_name=slice_name)
+    loaded = unit.loaded_properties
+    monkeypatch.setattr(unit, "loaded_properties", lambda name, interface: reads.append(interface)
+                        or loaded(name, interface))
+    expected = {"PATH": "/manager/bin", "CODE_INTEL_INDEX_DISABLE": "0"}
+    if slice_name == "app.slice":
+        assert unit.runner_configuration() == (expected, "app.slice")
+    else:
+        with pytest.raises(ValueError):
+            unit.runner_configuration()
+    assert reads.count("Service") == 1
+    assert unit.runner_environment() == expected  # environment-only readers never need Slice
 
 
 def test_bus_failure_is_a_typed_refusal(monkeypatch, unit):

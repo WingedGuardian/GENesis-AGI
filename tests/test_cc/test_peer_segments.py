@@ -244,6 +244,22 @@ def test_peer_environment_preserves_provider_auth_without_owner_authority(
     CCInvoker._launch_env(env, peer_invocation)
 
 
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+def test_a_contained_peer_gets_one_turn_through_its_launch_env(peer_invocation, monkeypatch, mode):
+    """#5948 A4: a contained peer carries no --settings and no --disallowedTools
+    (its tools are its facade), and gets the one-turn assignments in prevent
+    through _launch_env, the step that pins its env."""
+    from genesis.cc.child_env import SINGLE_TURN_ENV
+
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
+    invoker = CCInvoker(claude_path="/fixture/claude")
+    args = invoker._build_args(peer_invocation)
+    assert "--settings" not in args and "--disallowedTools" not in args
+    env = CCInvoker._launch_env(invoker._build_env(peer_invocation), peer_invocation)
+    one_turn = {k: env.get(k) for k in SINGLE_TURN_ENV}
+    assert one_turn == (SINGLE_TURN_ENV if mode == "prevent" else dict.fromkeys(SINGLE_TURN_ENV))
+
+
 @pytest.mark.parametrize("populated", ["0", "1"])
 def test_scope_drain_checks_descendants_not_launcher_pid(
     peer_invocation, tmp_path, monkeypatch, populated

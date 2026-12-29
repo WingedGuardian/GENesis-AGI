@@ -209,3 +209,22 @@ def test_claim_from_another_session_matches_its_grant(selection, tmp_path, monke
     reply = supervisor.claim_selected(data)
     assert reply['state'] == 'open' and reply['launch_authority'] is False and len(calls) == 1
     assert not activity.exists()
+
+
+def test_changed_runner_slice_refuses_claim_and_preserves_the_grant(selection, tmp_path, monkeypatch):
+    supervisor, modules, _, data, activity, _ = supervised_case(selection, tmp_path, monkeypatch, 'cbm')
+    calls = inert_owner(modules, monkeypatch)
+    queue = modules['queue']
+    before = tables(queue)
+    manager, configuration = modules['scope'].ScopeManager, modules['unit'].runner_configuration
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', lambda: (configuration()[0], 'changed.slice'))
+
+    def capacity(self, name, observe):
+        assert name == 'changed.slice'
+        observe('/changed.slice')
+
+    monkeypatch.setattr(manager, 'require_slice_capacity', capacity)
+    with pytest.raises(ValueError, match='selected request or policy changed'):
+        supervisor.claim_selected(data)
+    assert not calls and not activity.exists()
+    assert tables(queue) == before

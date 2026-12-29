@@ -32,6 +32,7 @@ class StatusFileWriter:
         self._write_gate = asyncio.Lock()
         self._publication: asyncio.Future | None = None
         self._closed = False
+        self._startup_progress_cleared = False
 
     def set_extra_data(self, key: str, value) -> None:
         """Merge additional data into the next status write.
@@ -56,7 +57,7 @@ class StatusFileWriter:
                 logger.error("Status file serialization FAILED at %s", self._path, exc_info=True)
                 return
             future = asyncio.get_running_loop().run_in_executor(
-                None, self._publish, self._path, payload,
+                None, self._publish_and_retire_progress, self._path, payload,
             )
             self._publication = future
             future.add_done_callback(self._publication_finished)
@@ -231,9 +232,24 @@ class StatusFileWriter:
 
         return data
 
+    def _publish_and_retire_progress(self, path: Path, payload: bytes) -> None:
+        """Publish, then, after the FIRST successful publish only, end this
+        process's startup progress record (#5988): from here readers judge it by
+        status. Runs in the executor with the publish, since the clear is file
+        work on the disk a slow boot is slow on; the write gate admits one
+        publication at a time, so the flag needs no lock."""
+        if self._publish(path, payload) is True and not self._startup_progress_cleared:
+            from genesis.util import startup_progress
+
+            startup_progress.clear()
+            self._startup_progress_cleared = True
+
     @staticmethod
-    def _publish(path: Path, payload: bytes) -> None:
-        """Perform file I/O only; the caller owns ordering and immutable bytes."""
+    def _publish(path: Path, payload: bytes) -> bool:
+        """Perform file I/O only; the caller owns ordering and immutable bytes.
+
+        True once the file is published; False when the write failed (logged).
+        """
         # Preserve the existing contract: directory-creation errors propagate;
         # failures inside temporary-file publication are logged and nonfatal.
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +271,7 @@ class StatusFileWriter:
                     # os.write may return a successful but incomplete write.
                     handle.write(payload)
                 os.replace(tmp_path, str(path))
+                return True
             except Exception:
                 if handle is None:
                     with contextlib.suppress(OSError):
@@ -268,6 +285,7 @@ class StatusFileWriter:
                 path,
                 exc_info=True,
             )
+            return False
 
     def _get_failing_jobs(self) -> list[str]:
         """Return names of scheduled jobs with 2+ consecutive failures."""

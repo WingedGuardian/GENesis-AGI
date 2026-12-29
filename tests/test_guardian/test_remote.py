@@ -625,3 +625,20 @@ class TestDiskLimits:
             res = await remote.request_disk_limits("scsi1", "iops_rd=500")
         assert res["outcome"] == "refused" and "does not know this verb" in res["error"]
 
+
+
+class TestResetStateRefusal:
+    @pytest.mark.asyncio
+    async def test_a_json_refusal_comes_back_as_its_own_fields(self, remote):
+        """The gateway refuses with JSON on stderr ("busy" while a Guardian check
+        runs); the caller needs that field, not an opaque error string."""
+        refusal = '{"ok": false, "busy": true, "error": "a Guardian check is running"}'
+        with patch.object(remote, "_ssh_command", return_value=(False, refusal)):
+            result = await remote.reset_state()
+        assert result["ok"] is False and result["busy"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_plain_failure_is_still_an_error_string(self, remote):
+        with patch.object(remote, "_ssh_command", return_value=(False, "ssh: timeout")):
+            result = await remote.reset_state()
+        assert result == {"ok": False, "error": "ssh: timeout"}

@@ -1,0 +1,1 @@
+- Cartesia TTS moved off the fully-sunset `sonic-2` model (Cartesia retired all sonic-2 snapshots on 2026-10-20) to `sonic-3.6`, with the API version header updated to the currently documented `2026-08-14` (#2740).

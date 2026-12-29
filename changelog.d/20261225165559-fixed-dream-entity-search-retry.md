@@ -1,0 +1,1 @@
+- The weekly dream cycle no longer abandons its entity-resolution phase when a single vector search stalls: each search is retried, one that still fails is skipped and reported in the run's status, and the phase stops only when several searches fail in a row or ten have been skipped in one run.

@@ -75,20 +75,24 @@ async def campaigns_list():
     from datetime import UTC, datetime
 
     from genesis.db.crud import campaigns as crud
+    from genesis.env import user_timezone
 
     runner = getattr(rt, "_campaign_runner", None)
     today = datetime.now(UTC).isoformat()[:10]
 
     try:
         rows = await crud.list_campaigns(rt.db)
-        # Two grouped queries for all campaigns instead of 2 per campaign.
+        # Grouped/batch queries for all campaigns instead of N queries per campaign.
         counts_all = await crud.count_runs_by_outcome_all(rt.db)
         cost_all = await crud.get_daily_cost_all(rt.db, today)
+        latest_all = await crud.get_latest_runs_all(rt.db)
         items = []
         for c in rows:
             state = parse_state(c.get("state_json"))
             counts = counts_all.get(c["id"], {})
             today_cost = cost_all.get(c["id"], 0.0)
+            latest = latest_all.get(c["id"])
+            last_tick = latest["started_at"] if latest else c.get("last_run_at")
             items.append({
                 "id": c["id"],
                 "name": c["name"],
@@ -105,10 +109,13 @@ async def campaigns_list():
                 "attempts": sum(counts.values()),
                 "run_counts": counts,
                 "last_run_at": c.get("last_run_at"),
+                "last_tick": last_tick,
+                "last_outcome": latest.get("outcome") if latest else None,
+                "last_skip_reason": latest.get("skip_reason") if latest else None,
                 "next_fire": _next_fire(runner, c["name"]),
                 "pending_session": bool(state.get("_pending_session_id")),
             })
-        return jsonify({"campaigns": items, "count": len(items)})
+        return jsonify({"campaigns": items, "count": len(items), "timezone": user_timezone()})
     except Exception:
         logger.exception("Campaigns list failed")
         return jsonify({"error": "Failed to list campaigns"}), 500

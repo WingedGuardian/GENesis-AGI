@@ -5,7 +5,6 @@ import os
 import runpy
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -40,7 +39,7 @@ def test_cbm_observer_refreshes_inputs_inside_one_existing_lease(queue, tmp_path
     current = dict(selected)
     with namespace['prepared_inputs'](snapshot, modules, claimed['repo_path'], 'cbm', 'fast',
             str(settings), selected, unit=modules['native'].expected_unit(claimed['context']),
-            with_observer=True, observe_policy=lambda runner: current) as inputs:
+            with_observer=True, observe_policy=lambda runner, slice_name: current) as inputs:
         observe = inputs['observe']
         before = observe()
         assert leases == [True] and all(stream.closed for stream in streams)
@@ -69,15 +68,15 @@ def test_cbm_observer_refreshes_inputs_inside_one_existing_lease(queue, tmp_path
 def test_gn_observer_notices_changed_binary_without_executing_it(selection, monkeypatch):
     snapshot, modules, environment, cwd, activity, _, node = selection
     namespace = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_owner_admission.py'))
-    selected = namespace['policy'](modules, 'gitnexus', 'full', SimpleNamespace(), {})
+    selected = namespace['policy'](modules, 'gitnexus', 'full', {}, 'app.slice')
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(environment))
-    monkeypatch.setattr(modules['unit'], 'runner_environment', lambda: dict(environment))
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', lambda: (dict(environment), 'app.slice'))
     unit = modules['native'].expected_unit(dict(hash=modules['queue'].marker_hash(str(snapshot.root)),
                                                provider='gitnexus', claim_id='b' * 32))
     with namespace['prepared_inputs'](snapshot, modules, str(snapshot.root), 'gitnexus', 'full',
             '/unused', selected, unit=unit, recovery=True, with_observer=True,
-            observe_policy=lambda runner: selected) as inputs:
+            observe_policy=lambda runner, slice_name: selected) as inputs:
         before = inputs['observe']()
         node.write_text(node.read_text() + '# new bytes\n')
         assert inputs['observe']()['source']['provider_digest'] != before['source']['provider_digest']
@@ -126,6 +125,7 @@ def test_cbm_inputs_use_the_runner_read_their_policy_came_from(queue, tmp_path, 
         raise AssertionError('a second runner read after the policy was computed')
 
     monkeypatch.setattr(modules['unit'], 'runner_environment', changed_since)
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', changed_since)
     unit = modules['native'].expected_unit(claimed['context'])
     with namespace['prepared_inputs'](snapshot, modules, claimed['repo_path'], 'cbm', 'fast',
                                       str(settings), selected, unit=unit, runner=runner) as value:
@@ -133,7 +133,7 @@ def test_cbm_inputs_use_the_runner_read_their_policy_came_from(queue, tmp_path, 
         assert value['environment_recipe']['frozen']['PATH'] == '/usr/bin:/bin'
     with pytest.raises(ValueError, match='observer'), namespace['prepared_inputs'](
             snapshot, modules, claimed['repo_path'], 'cbm', 'fast', str(settings), selected, unit=unit,
-            runner=runner, with_observer=True, observe_policy=lambda runner: selected):
+            runner=runner, with_observer=True, observe_policy=lambda runner, slice_name: selected):
         pass
 
 
@@ -142,30 +142,31 @@ def test_cbm_observer_derives_policy_from_the_same_runner_read(queue, tmp_path, 
     monkeypatch.setattr(modules['managed'], 'show', lambda *a, **k: {'UnitFileState': 'enabled'})
     reads = []
 
-    def runner_environment():
+    def runner_configuration():
         reads.append(dict(PATH='/usr/bin:/bin', HOME=str(tmp_path), XDG_RUNTIME_DIR='/run/user/synthetic',
                           CODE_INTEL_INDEX_PERSISTENCE=('true', 'false')[len(reads) % 2]))
-        return reads[-1]
+        return reads[-1], f'slice-{len(reads)}.slice'
 
     seen = []
 
-    def observe_policy(runner):
-        seen.append(runner)
+    def observe_policy(runner, slice_name):
+        seen.append((runner, slice_name))
         return selected
 
-    monkeypatch.setattr(modules['unit'], 'runner_environment', runner_environment)
+    monkeypatch.setattr(modules['unit'], 'runner_configuration', runner_configuration)
     with namespace['prepared_inputs'](snapshot, modules, claimed['repo_path'], 'cbm', 'fast',
             str(settings), selected, unit=modules['native'].expected_unit(claimed['context']),
             with_observer=True, observe_policy=observe_policy) as inputs:
         second = inputs['observe']()
-    assert len(reads) == 2 and [id(r) for r in seen] == [id(r) for r in reads]
+    assert len(reads) == 2 and [id(r) for r, _ in seen] == [id(r) for r in reads]
+    assert [slice_name for _, slice_name in seen] == ['slice-1.slice', 'slice-2.slice']
     assert second['provider_options']['persistence'] == reads[1]['CODE_INTEL_INDEX_PERSISTENCE']
 
 
 def test_gn_identity_ignores_the_caller_and_follows_the_runner_unit(selection, monkeypatch, tmp_path):
     snapshot, modules, environment, cwd, activity, _, _ = selection
     namespace = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_owner_admission.py'))
-    selected = namespace['policy'](modules, 'gitnexus', 'full', SimpleNamespace(), {})
+    selected = namespace['policy'](modules, 'gitnexus', 'full', {}, 'app.slice')
     monkeypatch.chdir(cwd)
     runner = {key: value for key, value in environment.items() if key != 'INVOCATION_ID'}
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(os.environ, **environment))
