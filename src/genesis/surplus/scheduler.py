@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import math
+import os
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -39,6 +43,36 @@ if TYPE_CHECKING:
     from genesis.routing.router import Router
 
 logger = logging.getLogger(__name__)
+
+# How long after bootstrap the boot jobs wait before running. The deploy scripts
+# judge a restart by /api/genesis/health, which needs a full health snapshot within
+# 15 s on the shared connection; measured 2026-12-28, the first healthy answer came
+# 11 s after bootstrap, while one boot job's statement alone held the connection for
+# 31 s on a cold cache. Same pattern as the data-migration runner's boot settle.
+# Env-tunable (0 runs them at once; tests use it).
+_DEFAULT_BOOT_DELAY_S = 60.0
+
+
+def _boot_delay_s() -> float:
+    """Seconds the boot jobs wait after bootstrap, from GENESIS_SURPLUS_BOOT_DELAY_S.
+
+    Unset, unparseable or non-finite falls back to the default; negative clamps to 0.
+    """
+    raw = os.environ.get("GENESIS_SURPLUS_BOOT_DELAY_S")
+    if raw is None:
+        return _DEFAULT_BOOT_DELAY_S
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("non-finite")
+        return max(0.0, val)
+    except ValueError:
+        logger.warning(
+            "Invalid GENESIS_SURPLUS_BOOT_DELAY_S=%r; using default %.0fs",
+            raw,
+            _DEFAULT_BOOT_DELAY_S,
+        )
+        return _DEFAULT_BOOT_DELAY_S
 
 
 def _pump_surplus_heartbeat(where: str) -> None:
@@ -158,6 +192,7 @@ class SurplusScheduler:
         self._topic_manager = None
         self._scheduler = AsyncIOScheduler()
         self._job_event_loop: asyncio.AbstractEventLoop | None = None
+        self._boot_task: asyncio.Task | None = None
 
     def set_topic_manager(self, manager) -> None:
         """Set TopicManager for routing surplus reflections to Telegram topics."""
@@ -319,7 +354,8 @@ class SurplusScheduler:
         # CronTrigger not IntervalTrigger — a >1h IntervalTrigger resets on every
         # restart (CLAUDE.md trap), so code indexing starves if the server restarts
         # more often than code_index_hours. _code_index_hours stays the
-        # _recently_completed cooldown; the boot run is covered by start()'s await below.
+        # _recently_completed cooldown; the boot run is covered by run_boot_jobs()
+        # (kicked by the runtime after bootstrap, kick_boot_jobs).
         self._scheduler.add_job(
             self.schedule_code_index,
             _restart_safe_hourly(self._code_index_hours, minute=10),
@@ -485,7 +521,8 @@ class SurplusScheduler:
         # restart (CLAUDE.md trap), starving maintenance (surplus TTL, pending_embeddings,
         # heartbeats, weak links, transcript archival) under frequent restarts.
         # _maintenance_hours stays the _recently_completed cooldown (the real cadence
-        # gate); the boot run is covered by the immediate await in start() below.
+        # gate); the boot run is covered by run_boot_jobs() (kicked by the runtime
+        # after bootstrap, kick_boot_jobs).
         self._scheduler.add_job(
             self.schedule_maintenance,
             _restart_safe_hourly(self._maintenance_hours, minute=20),
@@ -578,17 +615,6 @@ class SurplusScheduler:
         except Exception:
             logger.warning("Could not emit initial heartbeat", exc_info=True)
 
-        # Check for incomplete dream cycle runs from previous process.
-        try:
-            from genesis.memory.dream_cycle import check_incomplete_runs
-            from genesis.runtime import GenesisRuntime
-
-            rt = GenesisRuntime.instance()
-            if rt.db is not None:
-                await check_incomplete_runs(rt.db)
-        except Exception:
-            logger.debug("Dream cycle integrity check skipped", exc_info=True)
-
         # Reclaim tasks orphaned by the previous process. Dispatch is
         # single-worker, so any 'running' row at boot is dead — reset it now
         # (no age gate) instead of waiting for the 2h-gated per-cycle sweep,
@@ -603,29 +629,86 @@ class SurplusScheduler:
         except Exception:
             logger.warning("Boot orphan sweep failed", exc_info=True)
 
-        # Run brainstorm check immediately on startup
-        await self.brainstorm_check()
-        # Run remaining jobs immediately on startup —
-        # otherwise they only fire at their next scheduled time.
-        await self.schedule_code_index()
-        await self.run_recon_gather()
-        await self.schedule_maintenance()
-        if self._j9_eval_batch_hours > 0:
-            await self.schedule_j9_eval_batch()
-        if self._model_eval_hours > 0:
-            await self.schedule_model_eval()
-        if self._analytical_hours > 0:
-            await self.schedule_analytical()
-        # Clean any GitNexus block an out-of-band reindex left in CLAUDE.md.
-        await self.run_gitnexus_strip()
+        # The jobs that also run once per boot are NOT awaited here: bootstrap
+        # waited for them (51-119 s measured on 2026-12-28). The runtime starts
+        # them through kick_boot_jobs() once every init step has run.
         logger.info(
             "Surplus scheduler started (dispatch=%dm, brainstorm=%dh)",
             self._dispatch_interval,
             self._brainstorm_interval,
         )
 
+    def kick_boot_jobs(self) -> asyncio.Task | None:
+        """Start the once-per-boot jobs in the background, once.
+
+        Called by the runtime after bootstrap. Returns the task (the same one on a
+        second call), or None when the scheduler is not running: start() failed or
+        never ran, and then the boot jobs did not run before either.
+        """
+        if self._boot_task is not None:
+            return self._boot_task
+        if not self._scheduler.running:
+            logger.warning("Surplus boot jobs not started: the scheduler is not running")
+            return None
+        from genesis.util.tasks import tracked_task
+
+        delay_s = _boot_delay_s()
+        logger.info("Surplus boot jobs start in %.0fs", delay_s)
+        self._boot_task = tracked_task(
+            self.run_boot_jobs(delay_s=delay_s),
+            name="surplus_boot_jobs",
+        )
+        return self._boot_task
+
+    async def run_boot_jobs(self, *, delay_s: float) -> None:
+        """Run the jobs that also run once per boot, in order, after *delay_s*.
+
+        Without this they would only fire at their next scheduled time. Each step
+        is guarded, so one failing step never stops the ones after it.
+        """
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
+        started = time.monotonic()
+
+        async def _dream_cycle_check() -> None:
+            # Incomplete dream-cycle runs left by the previous process.
+            from genesis.memory.dream_cycle import check_incomplete_runs
+            from genesis.runtime import GenesisRuntime
+
+            rt = GenesisRuntime.instance()
+            if rt.db is not None:
+                await check_incomplete_runs(rt.db)
+
+        steps = [
+            ("dream cycle integrity check", _dream_cycle_check),
+            ("brainstorm check", self.brainstorm_check),
+            ("code index", self.schedule_code_index),
+            ("recon gather", self.run_recon_gather),
+            ("maintenance", self.schedule_maintenance),
+        ]
+        if self._j9_eval_batch_hours > 0:
+            steps.append(("j9 eval batch", self.schedule_j9_eval_batch))
+        if self._model_eval_hours > 0:
+            steps.append(("model eval", self.schedule_model_eval))
+        if self._analytical_hours > 0:
+            steps.append(("analytical", self.schedule_analytical))
+        # Clean any GitNexus block an out-of-band reindex left in CLAUDE.md.
+        steps.append(("gitnexus strip", self.run_gitnexus_strip))
+
+        for label, step in steps:
+            try:
+                await step()
+            except Exception:
+                logger.warning("Surplus boot job %s failed", label, exc_info=True)
+        logger.info("Surplus boot jobs done in %.1fs", time.monotonic() - started)
+
     async def stop(self) -> None:
         """Stop the scheduler, waiting for any running job to finish."""
+        task = self._boot_task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         self._scheduler.shutdown(wait=True)
         logger.info("Surplus scheduler stopped")
 

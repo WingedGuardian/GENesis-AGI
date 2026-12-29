@@ -255,6 +255,25 @@ class TestBootstrap:
             await rt.bootstrap(mode=mode)
             await asyncio.wait_for(ran.wait(), timeout=5)
 
+    @pytest.mark.asyncio
+    async def test_bootstrap_kicks_the_surplus_boot_jobs_once_init_is_done(self):
+        """The surplus scheduler's boot jobs are started after every init step,
+        never awaited inside one: bootstrap does not wait for them."""
+        rt = GenesisRuntime.instance()
+        sched = MagicMock()
+        kicked_after: list[str] = []
+        sched.kick_boot_jobs.side_effect = lambda: kicked_after.extend(rt._bootstrap_manifest)
+
+        with _patched_bootstrap(rt) as mocks:
+            async def fake_init_surplus():
+                rt._surplus_scheduler = sched
+            mocks["_init_surplus"].side_effect = fake_init_surplus
+            await rt.bootstrap()
+
+        sched.kick_boot_jobs.assert_called_once_with()
+        # Every init step had already recorded its result when the kick ran.
+        assert kicked_after == list(rt._bootstrap_manifest)
+
 
 class TestShutdown:
     @pytest.mark.asyncio

@@ -2041,7 +2041,7 @@ Note: the *learning* package hosts the other big scheduler (see entry 10).
 ```yaml subsystem-map
 entry: scheduling-background
 modules: [surplus, scheduler, follow_ups]
-verified: a8fa35a358bc 2026-10-23
+verified: 46d810374eb0 2026-12-28
 ```
 
 - **Surplus generators are deliberately BLIND to `infrastructure_alert`
@@ -2070,6 +2070,15 @@ verified: a8fa35a358bc 2026-10-23
   attempt_count (restart ≠ task failure), and the learning init kicks the
   recovery orchestrator at boot. Both assume SINGLE-WORKER dispatch —
   re-gate on worker ownership if v4-parallel-dispatch ships.
+- **Once-per-boot jobs run AFTER bootstrap, never inside `start()`
+  (2026-12-28).** The dream-cycle integrity check, brainstorm check, code
+  index, recon gather, maintenance cleanup, J-9/model/analytical scheduling
+  and the GitNexus strip run once at boot from `run_boot_jobs()`, which the
+  runtime starts with `kick_boot_jobs()` after every init step, in the
+  background, after a 60 s settle (`GENESIS_SURPLUS_BOOT_DELAY_S`; 0 runs them at once)
+  so they do not compete with the deploy's first health checks. Bootstrap
+  used to wait 51-119 s for them. Each step is guarded; `stop()` cancels a
+  pending run.
 - **`surplus/intake.py`** (intelligence intake: atomize → score → route)
   auto-ingests curated sources into the knowledge base with NO manifest gate —
   an INTENTIONAL bypass of the conversational confirm-first path; don't "fix"
