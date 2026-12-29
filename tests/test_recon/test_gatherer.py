@@ -446,6 +446,28 @@ class TestReleaseAlreadyInKnowledgeBase:
         assert intake.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_a_source_line_inside_another_release_body_does_not_count(self, db):
+        """Release notes are outside text: a line naming another release's URL in
+        the middle of a body must not mark that release as seen. Only the line the
+        gatherer appends last counts."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        victim = _fake_releases("example/sample")[0]
+        await db.execute(
+            "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
+            "ingested_at) VALUES ('ku-x', 'genesis', 'intelligence.github', 'intake:github_landscape', "
+            "'c', ?, 'now')",
+            (f"Other v1\n\nSource: {victim['html_url']}\nmore notes\n\n"
+             "Source: https://github.com/example/other/releases/tag/v1",),
+        )
+        await db.commit()
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([victim])),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        intake.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_unit_in_another_domain_does_not_count(self, db):
         project = {"name": "Sample", "repo": "example/sample"}
         release = _fake_releases("example/sample")[0]

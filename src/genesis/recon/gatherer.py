@@ -348,17 +348,18 @@ class ReconGatherer:
         Intake routes releases to the knowledge base, not to observations, so the
         observation hash above never matches one intake stored, and every gather
         re-ingested them. The content ends with a
-        "Source: <html_url>" line, which intake keeps; matching that whole line
-        keeps v1.0 from counting as v1.0.1.
+        "Source: <html_url>" line, which intake keeps as the body's last line. Only
+        that last line counts: a whole-line match keeps v2.1.8 from counting as
+        v2.1.80, and the end anchor keeps a "Source:" line inside another
+        release's notes (outside text) from counting at all.
         """
         from genesis.surplus.intake import IntakeSource, _domain_for_source
 
         domain = _domain_for_source(IntakeSource.GITHUB_LANDSCAPE, "github_releases")
+        tail = f"\nSource: {html_url}"
         cursor = await self._db.execute(
-            "SELECT 1 FROM knowledge_units WHERE domain = ? AND "
-            "instr(char(10) || body || char(10), char(10) || 'Source: ' || ? || char(10)) > 0 "
-            "LIMIT 1",
-            (domain, html_url),
+            "SELECT 1 FROM knowledge_units WHERE domain = ? AND substr(body, -length(?)) = ? LIMIT 1",
+            (domain, tail, tail),
         )
         return await cursor.fetchone() is not None
 
