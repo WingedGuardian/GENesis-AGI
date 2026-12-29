@@ -2731,13 +2731,18 @@ authority over any summary of them elsewhere in this skill.
 `python3 scripts/hooks/git_push_guard.py --check-pr <N> [--repo OWNER/REPO]`
 BEFORE proposing a merge. It runs the SAME check functions the enforcement gate uses, in this REPORT order
 (mergeable → CI → main-settled → base-invariant → pin-receipts → e2e-plan *(advisory)* →
-Codex-freshness → rounds *(advisory)* → delivery → scheduled-Claude-review →
-review-body → inline findings → main-reverts *(advisory)* → rework),
+known-gaps *(advisory)* → Codex-freshness → rounds *(advisory)* → delivery →
+scheduled-Claude-review → review-body → inline findings → main-reverts *(advisory)* →
+rework),
 so the two use the same checks. The merge arm checks review-body and inline
 findings before scheduled review, runs `rework` and then `delivery` last (waived
 only by the logged `# rework-override` and `# delivery-override`, each needing the
-owner's yes), blocks on none of the three advisory rows, and additionally applies the
-`--match-head-commit` binding, which has no report row —
+owner's yes), blocks on none of the four advisory rows (it does not read
+`known-gaps` at all), and additionally applies the
+`--match-head-commit` binding, which has no report row. The `known-gaps` row is the
+gate's reading of whether the body states its known gaps (a heading with only a
+comment under it counts as no section); when your own reading of the body differs, say so and go
+by your reading —
 this `--check-pr` read IS the mandatory pre-merge step: **always run it and read
 the PR's automated-review comments (Codex, leak/CI, the scheduled Claude review)
 before any merge** — never hand-roll a

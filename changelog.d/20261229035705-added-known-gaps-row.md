@@ -1,0 +1,1 @@
+- The pre-merge check (`git_push_guard.py --check-pr`) now shows a `known-gaps` row saying whether the PR body lists, under a `## Known gaps` heading, the points it does not build as written with the reason, or says `None.` there. A heading with only the template's comment under it counts as none. The row is advisory and never blocks a merge.
