@@ -169,17 +169,48 @@ class TestGuardianProbeMarker:
         rt._probe_guardian_status()
         assert rt._guardian_heartbeat_fresh is None
 
-    def test_missing_heartbeat_records_disabled(self, tmp_path, monkeypatch):
-        """Test that missing guardian heartbeat records 'disabled', not 'degraded'."""
+    def test_missing_heartbeat_records_degraded_with_reason(self, tmp_path, monkeypatch):
+        """Missing Guardian heartbeat records 'degraded' with reason 'no Guardian configured'."""
+        import os
+        import subprocess
+        import sys
+        from genesis.runtime._capabilities import write_capabilities_file
+
         monkeypatch.setenv("HOME", str(tmp_path))
         rt = GenesisRuntime()
         rt._probe_guardian_status()
         rt._record_init_outcome("guardian")
-        # No heartbeat file: _guardian_disabled=True, _INIT_DISABLED_CHECKS
-        # maps "guardian" -> "_guardian_disabled", so manifest records "disabled"
-        # (rank-equal to "ok" in the deploy manifest comparison), not "degraded".
-        assert rt._guardian_disabled is True
-        assert rt._bootstrap_manifest["guardian"] == "disabled"
+        assert rt._bootstrap_manifest["guardian"] == "degraded"
+        assert rt._bootstrap_reasons["guardian"] == "no Guardian configured"
+
+        write_capabilities_file(rt)
+        cap_doc = json.loads((tmp_path / ".genesis" / "capabilities.json").read_text())
+        assert cap_doc["guardian"]["status"] == "degraded"
+        assert cap_doc["guardian"]["reason"] == "no Guardian configured"
+
+        manifest_doc = json.loads(
+            (tmp_path / ".genesis" / "bootstrap_manifest.json").read_text()
+        )
+        assert manifest_doc["manifest"]["guardian"] == "degraded"
+        assert manifest_doc["reasons"]["guardian"] == "no Guardian configured"
+
+        # Verify scripts/lib/manifest_delta.py carries the reason on regression.
+        before_doc = json.dumps({"pid": 1000, "manifest": {"guardian": "ok"}})
+        env = {
+            **os.environ,
+            "HOME": str(tmp_path),
+            "SERVER_PID": str(manifest_doc["pid"]),
+            "SERVER_PID_BEFORE": "1000",
+            "MANIFEST_BEFORE": before_doc,
+        }
+        res = subprocess.run(
+            [sys.executable, "scripts/lib/manifest_delta.py"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res.stdout.strip() == "guardian (no Guardian configured)"
 
 
 @pytest.mark.asyncio

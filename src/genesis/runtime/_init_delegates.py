@@ -225,11 +225,12 @@ class _InitDelegatesMixin:
                 logger.info("Guardian heartbeat: %.0fs ago", staleness)
                 if staleness < 120 and not data.get("standdown"):
                     self._guardian_heartbeat_fresh = True
+                    self._bootstrap_reasons.pop("guardian", None)
             else:
                 logger.info("Guardian heartbeat file exists but missing timestamp")
         except FileNotFoundError:
             logger.info("Guardian heartbeat not found (Guardian may not be installed)")
-            self._guardian_disabled = True
+            self._bootstrap_reasons["guardian"] = "no Guardian configured"
         except (json.JSONDecodeError, ValueError, OSError, TypeError) as exc:
             logger.info("Guardian heartbeat unreadable: %s", exc)
 

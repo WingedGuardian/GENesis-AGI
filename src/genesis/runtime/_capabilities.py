@@ -105,7 +105,11 @@ def write_capabilities_file(runtime: GenesisRuntime) -> None:
         if raw_status == "ok":
             capabilities[name] = {"status": "active", "description": desc}
         elif raw_status == "degraded":
-            capabilities[name] = {"status": "degraded", "description": desc}
+            entry = {"status": "degraded", "description": desc}
+            reason = getattr(runtime, "_bootstrap_reasons", {}).get(name)
+            if reason:
+                entry["reason"] = reason
+            capabilities[name] = entry
         elif raw_status == "disabled":
             capabilities[name] = {"status": "disabled", "description": desc}
         else:
@@ -183,6 +187,9 @@ def _write_bootstrap_manifest_file(runtime: GenesisRuntime) -> None:
         "persisted_at": datetime.now(UTC).isoformat(),
         "pid": os.getpid(),
     }
+    reasons = getattr(runtime, "_bootstrap_reasons", None)
+    if reasons:
+        payload["reasons"] = dict(reasons)
     try:
         manifest_file.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=manifest_file.parent, suffix=".tmp")
