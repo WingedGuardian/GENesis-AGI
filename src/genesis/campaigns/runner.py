@@ -678,15 +678,10 @@ async def _check_session_status(
             }
 
         status = row.get("status", "")
-        if status in cc_sessions.TERMINAL_STATUSES and status not in ("completed", "failed"):
-            if session_id in held:
+        if status in cc_sessions.TERMINAL_STATUSES:
+            unfinished = status not in ("completed", "failed")
+            if unfinished and session_id in held:
                 return None  # expired, but its task may still run
-            return {
-                "success": False,
-                "output_text": _unfinished_text(row),
-                "cost_usd": row.get("cost_usd", 0.0) or 0.0,
-            }
-        if status in ("completed", "failed"):
             metadata = {}
             raw_meta = row.get("metadata", "")
             if raw_meta:
@@ -697,12 +692,20 @@ async def _check_session_status(
             # campaign session was captured as outcome=error while its resume
             # later delivered — the campaign's bookkeeping never learned).
             # A failed session stamped with a park_id is NOT a real failure:
-            # follow the park.
+            # follow the park. An expired row can carry the stamp too, when
+            # the write that marks it failed was lost.
             park_id = metadata.get("park_id")
-            if status == "failed" and park_id:
+            if status != "completed" and park_id:
                 park_result = await _follow_park(db, str(park_id), live_session_ids)
                 if park_result is not _NO_PARK_VERDICT:
                     return park_result
+
+            if unfinished:
+                return {
+                    "success": False,
+                    "output_text": _unfinished_text(row),
+                    "cost_usd": row.get("cost_usd", 0.0) or 0.0,
+                }
 
             return {
                 "success": status == "completed",

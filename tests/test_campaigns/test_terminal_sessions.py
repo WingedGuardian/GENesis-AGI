@@ -157,3 +157,23 @@ async def test_short_wait_stays_quiet(db, runner, tmp_path):
     rt_cls.instance.return_value.record_job_success.assert_called_once_with("campaign_camp")
     skip = (await crud.list_runs(db, "camp", limit=1))[0]
     assert skip["outcome"] == "skip" and skip["summary"] is None
+
+
+async def test_expired_session_with_open_park_is_waited_on(db):
+    # park_id was stored but the write of `failed` was lost, so the row expired.
+    now = datetime.now(UTC).isoformat()
+    await _session(db, "sess-old", "expired", reason="expired_idle", metadata={"park_id": "rlp-1"})
+    await db.execute(
+        """INSERT INTO cc_rate_limit_parks
+           (id, kind, dedup_key, payload_json, status, created_at, updated_at)
+           VALUES ('rlp-1', 'direct_session', 'dk1', '{}', 'parked', ?, ?)""",
+        (now, now),
+    )
+    await db.commit()
+
+    assert await _check_session_status(db, "sess-old") is None
+
+    await db.execute("UPDATE cc_rate_limit_parks SET status = 'cancelled'")
+    await db.commit()
+    result = await _check_session_status(db, "sess-old")
+    assert result["success"] is False and "cancelled" in result["output_text"]
