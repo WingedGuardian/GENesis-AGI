@@ -21,8 +21,8 @@ and retries on the next boot, and that boot runs the backfill again.
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 
+from genesis.db.integrity import ro_uri
 from genesis.env import genesis_db_path
 
 requires_operator = False
@@ -30,10 +30,9 @@ requires_operator = False
 
 def _needed() -> bool:
     """The boot backfill's trigger: memory_metadata has fewer rows than memory_fts."""
-    # mode=ro is WAL-aware, so it sees rows the server committed a moment ago.
-    # as_uri() percent-encodes '#', '?' and '%', which a raw path would not.
-    uri = Path(genesis_db_path()).resolve().as_uri() + "?mode=ro"
-    db = sqlite3.connect(uri, uri=True)
+    # mode=ro is WAL-aware, so it sees rows the server committed a moment ago;
+    # ro_uri percent-quotes the path, so a '#' or '?' in it names this file.
+    db = sqlite3.connect(ro_uri(genesis_db_path()), uri=True)
     try:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'memory_fts'").fetchone() is None:
             return False
