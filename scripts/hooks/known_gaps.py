@@ -75,7 +75,8 @@ LABEL = re.compile(
     r"|Amended|Departures|Shape|PR-shape|Replaces|Supersedes|Split|Outcome|Review lane"
     r"|Skip list|Skip-added|Collected-drop|Main-fix|CC-Gate-[A-Za-z-]+)[ \t]*:"
     r"|(?i:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|part of)(?:[ \t]*:)?[ \t]+"
-    r"(?:[\w.-]+/[\w.-]+)?#\d+(?:[ \t]*(?:[,;][ \t]*)?(?:and[ \t]+)?(?:[\w.-]+/[\w.-]+)?#\d+)*"
+    r"(?:[\w.-]+/[\w.-]+)?#\d+(?!\d)"
+    r"(?:[ \t]*(?:[,;][ \t]*)?(?:and[ \t]+)?(?:[\w.-]+/[\w.-]+)?#\d+(?!\d))*"
     r"[ \t]*\.?$"
 )
 # A label line is short; a longer line is text and never reaches LABEL.

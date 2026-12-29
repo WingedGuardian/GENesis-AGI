@@ -175,7 +175,8 @@ def test_the_label_pattern_runs_in_linear_time():
 
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); import known_gaps as k; "
-        "k.LABEL.match('Closes ' + '#1 ' * 2000 + 'x')"
+        "k.LABEL.match('Closes ' + '#1 ' * 2000 + 'x'); "
+        "k.LABEL.match('Closes ' + '#123/4' * 2000 + ' x')"
     )
     subprocess.run(
         [sys.executable, "-c", code, str(REPO_ROOT / "scripts" / "hooks")], check=True, timeout=20
