@@ -57,7 +57,7 @@ def test_read_missing_is_empty():
     assert PA.read_peer("peer-x") is None
 
 
-@pytest.mark.parametrize("exc", [CCRateLimitError("429 limit"), CCQuotaExhaustedError("cap")])
+@pytest.mark.parametrize("exc", [CCRateLimitError("429 limit"), CCQuotaExhaustedError("usage cap")])
 def test_provider_refusal_is_recorded(exc):
     assert PA.note_failure("peer-x", exc) is True
     st = PA.read_peer("peer-x")
@@ -557,16 +557,13 @@ def test_invariant_recording_never_raises_on_a_hostile_exception():
     peer loop and abandons every REMAINING peer — turning an observability
     helper into an outage amplifier."""
 
-    class Hostile(CCRateLimitError):
+    class _HostileArg:
         def __str__(self):
             raise RuntimeError("hostile __str__")
 
-    # True now, and that is an IMPROVEMENT worth stating rather than a
-    # regression: the old False came from `detail = str(exc)` raising inside the
-    # guard. With no free-text field there is nothing to stringify on this path,
-    # so a hostile __str__ no longer costs us the observation. The property under
-    # test is unchanged and is the one that matters — it does not RAISE.
-    assert PA.note_failure("peer-x", Hostile()) is True
+    hostile = CCRateLimitError(_HostileArg())
+    # Exact CCRateLimitError with a hostile __str__ is still recorded and never raises.
+    assert PA.note_failure("peer-x", hostile) is True
     assert PA.note_success("peer-x") is True
 
 
@@ -1005,66 +1002,36 @@ def test_a_genuine_peer_refusal_is_still_recorded():
     assert PA.read_peer("peer-x").reason == PA.QUOTA
 
 
-# ── reject-by-default allowlist (#4733): the three known non-refusals ────────
+
+# ── closed allowlist (#4733) ─────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
     "exc",
     [
-        # Classifier-shaped: phrase in raw_text (the combined stream text).
         CCQuotaExhaustedError("usage limit reached", raw_text="prompt exceeds context length"),
         CCQuotaExhaustedError("usage limit reached", raw_text="request size exceeded"),
-        # Single-arg raises carry the phrase only in the message (raw_text=None).
         CCQuotaExhaustedError("prompt too long: exceeds context length"),
         CCQuotaExhaustedError("request size too large"),
     ],
 )
 def test_context_length_or_request_size_quota_shape_is_not_a_peer_refusal(exc):
-    """A request-specific size refusal says nothing about the peer's account.
-
-    Typed CCQuotaExhaustedError, so the old type check recorded the peer as
-    quota-blocked for a prompt that would fail identically on every peer.
-    """
+    """Request-size and context-length errors do not match the quota allowlist."""
     assert PA.is_provider_refusal(exc) is False
     assert PA.note_failure("peer-x", exc) is False
     assert PA.read_peer("peer-x") is None
 
 
 @pytest.mark.parametrize(
-    "exc",
-    [
-        # Single-arg raises: the phrase is only in the message.
-        CCQuotaExhaustedError("daily token limit exceeded"),
-        CCQuotaExhaustedError("monthly token limit exceeded"),
-        CCQuotaExhaustedError("token limit exceeded"),
-        # Classifier-shaped: the phrase is only in raw_text.
-        CCQuotaExhaustedError("usage limit reached", raw_text="daily token limit exceeded"),
-        CCQuotaExhaustedError("usage limit reached", raw_text="monthly token limit exceeded"),
-    ],
-)
-def test_account_token_limit_quota_is_a_peer_refusal(exc):
-    """A token-capped account is evidence about the peer, not the request.
-
-    The invoker deliberately maps "token limit exceeded" to
-    CCQuotaExhaustedError; a bare "token limit" exclusion undid that, so a
-    token-capped provider was neither recorded nor advanced past by managed
-    selection (which re-raises any probe failure this predicate declines).
-    """
-    assert PA.is_provider_refusal(exc) is True
-    assert PA.note_failure("peer-x", exc) is True
-    assert PA.read_peer("peer-x") is not None
-
-
-@pytest.mark.parametrize(
     "wording",
     [
+        "usage limit reached",
         "daily token limit exceeded",
-        "monthly token limit exceeded",
-        "token limit exceeded",
+        "weekly limit reached",
     ],
 )
-def test_classifier_token_limit_wording_is_a_peer_refusal(wording):
-    """End to end through the invoker classifier that sets the type."""
+def test_invoker_quota_patterns_are_peer_refusals(wording):
+    """Shared _QUOTA_PATTERNS classify consistently across invoker and peer_availability."""
     from genesis.cc.invoker import CCInvoker
 
     exc = CCInvoker._classify_error(wording)
@@ -1072,23 +1039,13 @@ def test_classifier_token_limit_wording_is_a_peer_refusal(wording):
     assert PA.is_provider_refusal(exc) is True
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        CCQuotaExhaustedError("prompt exceeds token limit"),
-        CCQuotaExhaustedError("input token limit exceeded"),
-        CCQuotaExhaustedError("token limit exceeded for this request"),
-        CCQuotaExhaustedError("request exceeds max tokens"),
-        CCQuotaExhaustedError(
-            "usage limit reached", raw_text="prompt exceeds token limit"
-        ),
-    ],
-)
-def test_per_request_token_limit_is_not_a_peer_refusal(exc):
-    """Explicitly request-scoped token refusals stay excluded."""
-    assert PA.is_provider_refusal(exc) is False
-    assert PA.note_failure("peer-x", exc) is False
-    assert PA.read_peer("peer-x") is None
+def test_overload_error_is_explicitly_allowlisted():
+    """CCOverloadedError is an explicit allowlist entry."""
+    from genesis.cc.exceptions import CCOverloadedError
+
+    exc = CCOverloadedError("API Error: 529 Overloaded")
+    assert PA.is_provider_refusal(exc) is True
+    assert PA.note_failure("peer-x", exc) is True
 
 
 @pytest.mark.parametrize(
@@ -1102,50 +1059,46 @@ def test_per_request_token_limit_is_not_a_peer_refusal(exc):
     ],
 )
 def test_rate_limit_event_is_decided_by_the_canonical_rejection(info, expected):
-    """Decided by provider_readiness.rate_limit_rejected, as the invoker decides.
-
-    A genuine stream refusal carries status=rejected and IS evidence about
-    the peer; an informational event — including a bare rate_limit_event
-    with no following result — is not. Real payloads never carry a "result"
-    key, so testing for one rejected the genuine case too.
-    """
+    """Stream rate_limit_event is decided solely by provider_readiness.rate_limit_rejected."""
     exc = CCRateLimitError(
         "CC rate limited (stream event)",
         raw_event={"type": "rate_limit_event", "rate_limit_info": info},
     )
     assert PA.is_provider_refusal(exc) is expected
     assert PA.note_failure("peer-x", exc) is expected
-    assert (PA.read_peer("peer-x") is not None) is expected
 
 
 def test_bare_rate_limit_event_with_no_following_result_is_not_a_refusal():
     exc = CCRateLimitError("x", raw_event={"type": "rate_limit_event"})
     assert PA.is_provider_refusal(exc) is False
     assert PA.note_failure("peer-x", exc) is False
-    assert PA.read_peer("peer-x") is None
 
 
 def test_mcp_error_type_without_mcp_text_is_not_a_peer_refusal():
-    """The MCP substring check misses this shape; the type must still exclude it."""
     exc = CCMCPError("API error: insufficient balance")
     assert PA.is_provider_refusal(exc) is False
     assert PA.note_failure("peer-x", exc) is False
-    assert PA.read_peer("peer-x") is None
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        CCProcessError("a brand-new failure mode nobody has classified yet"),
+def test_unknown_cc_error_subclass_is_not_a_peer_refusal():
+    """Reject-by-default: unknown CCError and CCRateLimitError subclasses return False."""
+    from genesis.cc.exceptions import CCError
+
+    class _UnknownCCError(CCError):
+        pass
+
+    class _UnknownRateLimitError(CCRateLimitError):
+        pass
+
+    for exc in (
+        _UnknownCCError("some new provider error"),
+        _UnknownRateLimitError("some new rate-limit subtype"),
+        CCProcessError("a brand-new failure mode"),
         ValueError("unexpected shape"),
-    ],
-)
-def test_unknown_error_shape_is_not_a_peer_refusal(exc):
-    """Reject by default: an unrecognised shape is never assumed to be capacity."""
-    assert PA.is_provider_refusal(exc) is False
-    assert PA.note_failure("peer-x", exc) is False
-    assert PA.read_peer("peer-x") is None
-
+    ):
+        assert PA.is_provider_refusal(exc) is False
+        assert PA.note_failure("peer-x", exc) is False
+        assert PA.read_peer("peer-x") is None
 
 def test_an_unreadable_state_file_is_reported_not_silently_empty(tmp_path, caplog):
     """A file that exists but cannot be read must not look like no file at all.

@@ -87,7 +87,6 @@ import fcntl
 import json
 import logging
 import os
-import re
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -549,36 +548,6 @@ _BALANCE_REFUSALS = (
     "insufficient_quota",
 )
 
-#: Account-scoped token ceilings ("daily token limit exceeded"): these say
-#: the PEER's account is out of tokens, so they stay provider refusals even
-#: though they carry a "token limit" phrase. The invoker deliberately maps
-#: "token limit exceeded" to CCQuotaExhaustedError (its _QUOTA_PATTERNS), so
-#: a bare "token limit" match must not undo that classification — only an
-#: explicit per-request phrasing (below) withdraws it.
-_ACCOUNT_TOKEN_QUOTA_RE = re.compile(
-    r"(?:daily|monthly|weekly|hourly|yearly|account"
-    r"|per[- ](?:day|month|week|hour|year))[^.]{0,30}"
-    r"(?:token limit|max[ _-]?tokens?|tokens?)\b"
-    r"|token quota\b"
-    r"|(?:token limit|max[ _-]?tokens?)[^.]{0,30}"
-    r"(?:per[- ](?:day|month|week|hour|year)|daily|monthly|weekly|hourly)"
-)
-
-#: Explicit per-request token-size refusals: the token ceiling is tied to
-#: THIS prompt/input/request (named as the subject, or as "for this
-#: request"), or phrased as exceeding a maximum/max-tokens bound. A bare
-#: "token limit" is deliberately absent — on its own it is account-capacity
-#: wording (see _ACCOUNT_TOKEN_QUOTA_RE above) — and excluding it would also
-#: stop managed provider selection advancing past a token-capped provider.
-_PER_REQUEST_TOKEN_RE = re.compile(
-    r"(?:prompt|input|request|context|message)[^.]{0,40}?"
-    r"(?:token limit|max[ _-]?tokens?|too many tokens|maximum[^.]{0,20}tokens?)"
-    r"|(?:token limit|max[ _-]?tokens?|maximum[^.]{0,20}tokens?)[^.]{0,40}?"
-    r"(?:for this (?:request|prompt|input)|per[- ]request|this request)"
-    r"|exceeds? (?:the )?(?:maximum|max[ _-]?tokens?)\b"
-    r"|too many tokens"
-)
-
 
 def is_provider_refusal(exc: BaseException) -> bool:
     """Public alias — the single place that decides what counts as evidence.
@@ -643,93 +612,104 @@ def _mentions_mcp(exc: BaseException) -> bool:
         return False
 
 
-def _is_provider_refusal(exc: BaseException) -> bool:
-    """True only for an error the PROVIDER returned about capacity or credit.
+def _exception_signal_text(exc: BaseException) -> str:
+    """Return the lowercased classifier text for allowlist matching, or '' on hostile __str__."""
+    raw_text = getattr(exc, "raw_text", None)
+    if isinstance(raw_text, str) and raw_text:
+        return raw_text.lower()
+    try:
+        return str(exc).lower()
+    except Exception:
+        return ""
 
-    Reject-by-default allowlist: only explicitly recognised account-capacity
-    signals are refusals. Everything else — including MCP evidence,
-    CCQuotaExhaustedError for context-length/request-size, and
-    rate_limit_event with no following result — is rejected by default.
 
-    The closed allowlist means new error shapes are never assumed to be
-    capacity refusals (the same principle that closed generator‑A in #1646).
-    """
-    from genesis.cc.exceptions import (
-        CCMCPError,
-        CCQuotaExhaustedError,
-        CCRateLimitError,
-    )
-
-    # MCP evidence is never evidence about the peer (split-stream safe:
-    # MCP marker on stdout with limit text on stderr).
-    if _mentions_mcp(exc):
-        return False
-
-    # Explicitly reject all CCMCPError instances — the _mentions_mcp
-    # substring check can miss cases where "mcp" does not appear in the
-    # message text (e.g. CCMCPError("API error: insufficient balance")).
-    if isinstance(exc, CCMCPError):
-        return False
-
-    # A rate_limit_event the canonical predicate does not call rejected
-    # (informational/allowed state, or a bare event with no following
-    # result) is not a peer capacity refusal. Use provider_readiness's
-    # predicate — the same one the invoker raises on — not a "result"-key
-    # test: real rate_limit_event payloads never carry one, so that test
-    # rejected genuine stream refusals (status=rejected) as well.
+def _is_stream_rate_limit_rejection(exc: BaseException) -> bool:
     raw_event = getattr(exc, "raw_event", None)
     if isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event":
         from genesis.cc.provider_readiness import rate_limit_rejected
 
-        if not rate_limit_rejected(raw_event):
-            return False
+        return bool(rate_limit_rejected(raw_event))
+    return False
 
-    # str() is guarded: a hostile __str__ must not turn this observation helper
-    # into an outage amplifier (see is_provider_refusal's docstring), and a type
-    # that is a refusal on its own still is when its text cannot be read.
-    try:
-        blob = str(exc).lower()
-    except Exception:
-        blob = ""
 
-    # CCQuotaExhaustedError for context-length or request-size is not a
-    # peer account-capacity refusal. Check the message as well as raw_text:
-    # a single-arg raise carries the phrase only in str(exc), and checking
-    # raw_text alone let those through as genuine quota refusals. Token-limit
-    # wording is excluded ONLY when explicitly tied to this request (see
-    # _PER_REQUEST_TOKEN_RE); a bare or account-scoped "token limit" stays a
-    # refusal, because the invoker maps "token limit exceeded" to quota
-    # deliberately and managed selection must advance past a capped peer.
-    if isinstance(exc, CCQuotaExhaustedError):
-        raw_text = getattr(exc, "raw_text", None)
-        haystacks = [blob]
-        if isinstance(raw_text, str):
-            haystacks.append(raw_text.lower())
-        if any(s in h for h in haystacks for s in ("context length", "request size")):
-            return False
-        if not any(_ACCOUNT_TOKEN_QUOTA_RE.search(h) for h in haystacks) and any(
-            _PER_REQUEST_TOKEN_RE.search(h) for h in haystacks
-        ):
-            return False
+def _is_overload_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCOverloadedError
 
-    # Closed allowlist of account-capacity signals.  Only these explicit
-    # signals cause the peer to be recorded as quota‑blocked.
-    # "insufficient_quota" is included here because the global classifier
-    # deliberately does not surface these phrases (see
-    # test_a_drained_account_is_evidence_when_the_classifier_can_see_it).
-    if any(p in blob for p in _BALANCE_REFUSALS):
-        return True
+    return type(exc) is CCOverloadedError
 
-    # CCQuotaExhaustedError for genuine peer quota exhaustion — accepted
-    # when the exclusion above did not reject it (i.e. the error is not an
-    # explicit context-length/request-size or per-request token refusal).
-    if isinstance(exc, CCQuotaExhaustedError):
-        return True
 
-    # CCRateLimitError is a genuine peer rate limit refusal; any other
-    # exception type is not.
-    return isinstance(exc, CCRateLimitError)
+def _is_rate_limit_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCRateLimitError
 
+    if type(exc) is not CCRateLimitError:
+        return False
+    raw_event = getattr(exc, "raw_event", None)
+    return not (isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event")
+
+
+def _is_quota_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+    from genesis.cc.invoker import _QUOTA_PATTERNS
+
+    if type(exc) is not CCQuotaExhaustedError:
+        return False
+    text = _exception_signal_text(exc)
+    return any(p in text for p in _QUOTA_PATTERNS) or any(p in text for p in _BALANCE_REFUSALS)
+
+
+def _is_balance_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCProcessError
+
+    if type(exc) is not CCProcessError:
+        return False
+    text = _exception_signal_text(exc)
+    return any(p in text for p in _BALANCE_REFUSALS)
+
+
+_PROVIDER_REFUSAL_ALLOWLIST = (
+    _is_stream_rate_limit_rejection,
+    _is_overload_refusal,
+    _is_rate_limit_refusal,
+    _is_quota_refusal,
+    _is_balance_refusal,
+)
+
+
+def _is_provider_refusal(exc: BaseException) -> bool:
+    """True only for an error matching the closed allowlist of provider capacity signals.
+
+    Deliberately narrow and reject-by-default. Every other ``CCError`` on the
+    failover path is ambiguous about the peer (see the module docstring), and
+    a wrong "down" is worse than no record.
+    """
+    from genesis.cc.exceptions import CCMCPError
+
+    # ONE rule, applied before any allowlist check: anything wearing MCP
+    # evidence is not evidence about the PEER. A Genesis MCP tool that hits ITS
+    # OWN ceiling — a search API answering 429, a paid endpoint reporting no
+    # credit — fails inside a peer's turn and is not the peer's fault.
+    #
+    # It has to be tested FIRST because the type does not separate the cases.
+    # `_classify_error` matches the rate-limit and quota families BEFORE its MCP
+    # branch, so a tool's own 429 arrives typed CCRateLimitError, identical to a
+    # real peer refusal. MEASURED 2026-09-04 through the real classifier:
+    #   "MCP server 'web-search' returned error: 429 rate limit"
+    #     -> CCRateLimitError      -> recorded the PEER as quota-blocked
+    #   "MCP server 'payments' returned error: usage limit reached"
+    #     -> CCQuotaExhaustedError -> recorded the PEER as quota-blocked
+    # That is a false "down" standing in every health snapshot until the next
+    # home-model outage — the exact failure this module exists to prevent, and
+    # by its own tradeoff the expensive direction to be wrong in.
+    #
+    # The cost is the mirror case, and it is accepted deliberately: a genuine
+    # peer refusal whose text happens to mention MCP goes unrecorded. That is a
+    # MISSING observation, the cheap direction — the peer is still tried, and a
+    # human simply is not told. It also makes CCMCPError's exclusion no longer a
+    # special case but this same rule, uniformly applied.
+    if _mentions_mcp(exc) or isinstance(exc, CCMCPError):
+        return False
+
+    return any(matcher(exc) for matcher in _PROVIDER_REFUSAL_ALLOWLIST)
 
 def note_failure(peer: str, exc: BaseException) -> bool:
     """Record a failed attempt IFF the failure is attributable to the provider.

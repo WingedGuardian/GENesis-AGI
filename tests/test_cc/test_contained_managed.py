@@ -50,7 +50,7 @@ async def test_outer_selection_execution_and_final_observers(managed, monkeypatc
         fallback_state.clear()
     before_state = fallback_state.read()
     await record_fallback(b.db, "last", "previous-model", success=True)
-    peer_availability.note_failure("backup", CCQuotaExhaustedError("synthetic refusal"))
+    peer_availability.note_failure("backup", CCQuotaExhaustedError("usage limit reached"))
     before = peer_availability.read_peer("backup")
     observer = SimpleNamespace(_notify_status_change=AsyncMock())
     b.runner._rt._cc_invoker = observer
@@ -65,7 +65,7 @@ async def test_outer_selection_execution_and_final_observers(managed, monkeypatc
         assert contained_provider() is contained
         if invocation.caller_tag == PROBE_CALLER_TAG:
             if invocation.anthropic_base_url is None:
-                raise CCQuotaExhaustedError("synthetic refusal")
+                raise CCQuotaExhaustedError("usage limit reached")
             return await readiness(on_event)
         actual.append(invocation)
         await invocation.on_spawn(424215)

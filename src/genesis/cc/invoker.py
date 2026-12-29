@@ -93,6 +93,17 @@ def _contained_call(method):
 # not count at all (a model's own text can say a queue "looks overloaded").
 # The CLI's JSON result is classified from its structured fields instead (see
 # ``_cli_result_payload``), so this only sees stderr and error prose.
+_QUOTA_PATTERNS = (
+    "usage limit",
+    "quota exceeded",
+    "limit reached",
+    "usage cap",
+    "spending limit",
+    "token limit exceeded",
+    "session limit",
+    "weekly limit",
+)
+
 _OVERLOADED_RE = re.compile(r"overloaded_error|\b529\b\W{0,3}overloaded\b|\bapi error:?\s*529\b")
 _STATUS_429_RE = re.compile(r"\b429\b")
 
@@ -3089,16 +3100,6 @@ class CCInvoker:
         # generic CCProcessError, so the rate-limit park/resume layer never
         # engaged and background sessions died instead of parking (reflex signal
         # CCProcessError×cc, 2026-07/08).
-        _QUOTA_PATTERNS = (
-            "usage limit",
-            "quota exceeded",
-            "limit reached",
-            "usage cap",
-            "spending limit",
-            "token limit exceeded",
-            "session limit",
-            "weekly limit",
-        )
         # A server-side throttle whose own text says it is NOT the usage limit
         # ("Server is temporarily limiting requests (not your usage limit)")
         # must not match the "usage limit" quota pattern below: that parks on

@@ -88,7 +88,7 @@ async def managed(tmp_path, monkeypatch):
         calls.append(invocation)
         if invocation.disable_tools:
             if not invocation.anthropic_base_url:
-                raise CCQuotaExhaustedError("synthetic refusal")
+                raise CCQuotaExhaustedError("usage limit reached")
             return await readiness(on_event)
         tasks.append(invocation)
         if invocation.on_spawn is not None:
@@ -220,7 +220,7 @@ async def test_only_current_home_recovery_clears_shared_status_and_banner(manage
     status = AsyncMock()
     shared = CCInvoker(on_cc_status_change=status)
     managed.runner._rt._cc_invoker = shared
-    await shared._notify_status_change(CCQuotaExhaustedError())
+    await shared._notify_status_change(CCQuotaExhaustedError("usage limit reached"))
     fallback_state.enter("claude", "backup", "rate_limit")
 
     async def run(invocation, on_event=None):
@@ -259,7 +259,7 @@ async def test_backup_refusal_advances_once_to_next_provider(managed):
 
 
 @pytest.mark.parametrize(
-    "error", [CCProcessError("local fault"), CCQuotaExhaustedError("all limited")]
+    "error", [CCProcessError("local fault"), CCQuotaExhaustedError("usage limit reached")]
 )
 async def test_failed_selection_executes_no_task(managed, error):
     managed.invoker.run_streaming.side_effect = error
@@ -422,7 +422,7 @@ async def test_home_refusal_is_not_a_standby_observation(managed, home):
     async def run(invocation, on_event=None):
         if invocation.disable_tools:
             if invocation.model_id_override == home_model:
-                raise CCQuotaExhaustedError("synthetic home refusal")
+                raise CCQuotaExhaustedError("usage limit reached")
             return await readiness(on_event)
         return await managed.execute(invocation, on_event)
 
@@ -445,7 +445,7 @@ async def test_real_builder_native_pin_still_checks_readiness(managed, pin, read
         managed.calls.append(invocation)
         if invocation.disable_tools:
             if not ready:
-                raise CCQuotaExhaustedError("synthetic pinned refusal")
+                raise CCQuotaExhaustedError("usage limit reached")
             return await readiness(on_event)
         managed.tasks.append(invocation)
         return answer()
@@ -505,7 +505,7 @@ async def test_managed_switch_alert_follows_the_outage_transition(managed):
 @pytest.mark.parametrize(
     "refusal,status_name",
     [
-        (CCQuotaExhaustedError(), "UNAVAILABLE"),
+        (CCQuotaExhaustedError("usage limit reached"), "UNAVAILABLE"),
         (CCRateLimitError(), "RATE_LIMITED"),
         (CCProcessError("insufficient credit"), "UNAVAILABLE"),
     ],
@@ -540,7 +540,7 @@ async def test_home_recovery_clears_health_without_a_successful_fallback_banner(
     status = AsyncMock()
     shared = CCInvoker(on_cc_status_change=status)
     managed.runner._rt._cc_invoker = shared
-    managed.invoker.run_streaming.side_effect = CCQuotaExhaustedError()
+    managed.invoker.run_streaming.side_effect = CCQuotaExhaustedError("usage limit reached")
     row, _ = await settle(managed, await start(managed))
     assert row["status"] == "failed" and not fallback_state.read().is_fallback
     status.assert_awaited_once_with("UNAVAILABLE")
@@ -566,7 +566,7 @@ async def test_refused_old_home_cannot_overwrite_current_home_health(managed):
         if invocation.disable_tools:
             if invocation.anthropic_base_url is None:
                 managed.config["default"] = "backup"
-                raise CCQuotaExhaustedError()
+                raise CCQuotaExhaustedError("usage limit reached")
             return await readiness(on_event)
         return answer()
 
@@ -609,7 +609,7 @@ async def test_current_home_recovery_preserves_another_homes_banner(managed):
     status = AsyncMock()
     shared = CCInvoker(on_cc_status_change=status)
     managed.runner._rt._cc_invoker = shared
-    await shared._notify_status_change(CCQuotaExhaustedError())
+    await shared._notify_status_change(CCQuotaExhaustedError("usage limit reached"))
     fallback_state.enter("other-home", "last", "rate_limit")
 
     async def run(invocation, on_event=None):
