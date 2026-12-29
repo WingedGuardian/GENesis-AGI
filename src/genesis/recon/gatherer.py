@@ -300,10 +300,13 @@ class ReconGatherer:
             ):
                 continue
 
+            html_url = release.get("html_url", "")
+            if html_url and await self._release_in_knowledge_base(html_url):
+                continue
+
             # New release — route through intake pipeline
             name = release.get("name", tag_name)
             body = release.get("body", "") or ""
-            html_url = release.get("html_url", "")
 
             if len(body) > _MAX_BODY_CHARS:
                 body = body[:_MAX_BODY_CHARS] + "\n... (truncated)"
@@ -338,6 +341,26 @@ class ReconGatherer:
             new_count += 1
 
         return new_count
+
+    async def _release_in_knowledge_base(self, html_url: str) -> bool:
+        """True when intake already stored this release as a knowledge unit.
+
+        Intake routes releases to the knowledge base, not to observations, so the
+        observation hash above never matches one intake stored, and every gather
+        re-ingested them. The content ends with a
+        "Source: <html_url>" line, which intake keeps; matching that whole line
+        keeps v1.0 from counting as v1.0.1.
+        """
+        from genesis.surplus.intake import IntakeSource, _domain_for_source
+
+        domain = _domain_for_source(IntakeSource.GITHUB_LANDSCAPE, "github_releases")
+        cursor = await self._db.execute(
+            "SELECT 1 FROM knowledge_units WHERE domain = ? AND "
+            "instr(char(10) || body || char(10), char(10) || 'Source: ' || ? || char(10)) > 0 "
+            "LIMIT 1",
+            (domain, html_url),
+        )
+        return await cursor.fetchone() is not None
 
     async def _get_last_release_timestamp(self, project_name: str) -> str | None:
         """Get the most recent release timestamp for a project from observations."""

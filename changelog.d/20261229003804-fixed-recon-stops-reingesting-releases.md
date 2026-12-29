@@ -1,0 +1,1 @@
+- The recon gather no longer re-ingests GitHub release notes it has already stored. Releases go into the knowledge base, but the check for a seen release looked only at observations, so every gather, including the one at each server start, ingested the same releases again.
