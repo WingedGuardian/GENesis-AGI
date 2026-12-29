@@ -1220,8 +1220,11 @@ class CareerOutreachMonitor:
         the pipeline dedup only sees already-delivered history rows, so both copies
         would reach the owner. With no retry, one tick owns one attempt, and the marker
         plus the delivered-topic recovery keep the advance from being re-nudged. The
-        cost is that a transient miss waits for the next (daily) tick, which is
-        acceptable for an informational stage-advance nudge."""
+        cost is that a later tick can retry only while that ``(company, stage)``
+        pair is still reported by the pipeline; if the company advances to a
+        different stage or disappears before the next tick, the missed stage
+        notification is dropped (no durable replay), which is acceptable for an
+        informational stage-advance nudge."""
         from genesis.outreach.types import OutreachCategory, OutreachRequest, OutreachStatus
 
         pipeline = self._pipeline()

@@ -1882,6 +1882,38 @@ async def test_bite_nudge_owned_delivery_marks_after_send_and_does_not_repeat(db
     )
     assert deferred.enqueued == []
 
+
+@pytest.mark.asyncio
+async def test_bite_nudge_failure_then_stage_change_sends_only_new_stage(db, monkeypatch):
+    # If a send fails and the company advances to a different stage before the next
+    # tick, only the new stage is sent, the missed stage stays unmarked, and nothing
+    # is queued for deferred replay.
+    _cfg(monkeypatch, mode="off", bite_mode="live")
+    data = _FakeDataModule(pipeline={"in_conversation": [_entry(9, "Hooli")]})
+    deferred = _RecordingDeferredQueue()
+    adapter = _OwnedTelegramAdapter(error=RuntimeError("transient"))
+    mon = _mon_owned(db, _owned_pipeline(db, adapter, deferred=deferred), data)
+
+    first = await mon.gather()
+    assert first.errors == 1 and first.bites == 0
+    assert not await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "in_conversation"), unresolved_only=False
+    )
+    assert deferred.enqueued == []
+
+    adapter.error = None
+    data._pipeline = {"offer": [_entry(9, "Hooli")]}
+    second = await mon.gather()
+    assert second.bites == 1 and len(adapter.sent) == 1
+    assert "offer" in str(adapter.sent[0]).lower() and "in_conversation" not in str(adapter.sent[0]).lower()
+    assert not await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "in_conversation"), unresolved_only=False
+    )
+    assert await observations.exists_by_hash(
+        db, source="recon", content_hash=_bite_hash(9, "offer"), unresolved_only=False
+    )
+    assert deferred.enqueued == []
+
     second = await mon.gather()
     assert second.bites == 0 and len(adapter.sent) == 1  # marker suppresses a repeat
     assert deferred.enqueued == []
