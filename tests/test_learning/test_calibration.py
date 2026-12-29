@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 """Tests for triage calibration cycle."""
 
 from __future__ import annotations
@@ -107,8 +108,6 @@ class TestTriageCalibrator:
 
     @pytest.mark.asyncio
     async def test_successful_calibration(self, tmp_path: Path) -> None:
-        from types import SimpleNamespace
-
         cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
         router = _make_router(VALID_LLM_OUTPUT)
         db = _make_db_with_observations([
