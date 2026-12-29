@@ -7,8 +7,12 @@ two disagree, a user who saves a valid key is asked for the same kind of key aga
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 
+import pytest
+
+from genesis.onboarding import floor as floor_mod
 from genesis.onboarding.floor import (
     EMBEDDING_KEY_NAMES,
     _chain_referenced_cloud_provider_types,
@@ -24,6 +28,18 @@ DASHBOARD_JS = (
     / "js"
     / "dashboard.js"
 )
+
+
+@pytest.fixture
+def shipped_routing_config(monkeypatch, tmp_path):
+    """Read the tracked routing config without this install's ``.local.yaml`` overlay."""
+    shutil.copy(floor_mod._ROUTING_CONFIG_PATH, tmp_path)
+    monkeypatch.setattr(
+        floor_mod, "_ROUTING_CONFIG_PATH", tmp_path / floor_mod._ROUTING_CONFIG_PATH.name
+    )
+    _chain_referenced_cloud_provider_types.cache_clear()
+    yield
+    _chain_referenced_cloud_provider_types.cache_clear()
 
 
 def _setup_providers() -> list[dict[str, str]]:
@@ -43,7 +59,7 @@ def _of_kind(kind: str) -> list[dict[str, str]]:
     return [p for p in _setup_providers() if p["kind"] == kind]
 
 
-def test_chat_entries_are_provider_types_the_floor_counts():
+def test_chat_entries_are_provider_types_the_floor_counts(shipped_routing_config):
     counted = set(_chain_referenced_cloud_provider_types())
     chat = _of_kind("chat")
     assert chat
