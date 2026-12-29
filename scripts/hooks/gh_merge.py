@@ -510,6 +510,9 @@ RECEIPT_GRAMMAR: dict[str, re.Pattern] = {
     "Gate-stand-in": re.compile(
         r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?(,[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?){0,7}@[0-9a-f]{12}"
     ),
+    # Only beside a CLI stand-in (``cli-<reviewer>@<head12>``, #5028): the first 12
+    # hex of the sha256 of the evidence file the gate read and validated.
+    "Gate-stand-in-evidence": re.compile(r"sha256:[0-9a-f]{12}"),
     "Gate-session": re.compile(r"[0-9a-f]{8}"),
     "Gate-install": re.compile(r"[0-9a-f]{8}"),
     "Gate-incomplete": re.compile(r"[A-Za-z-]{1,32}(,[A-Za-z-]{1,32}){0,7}"),

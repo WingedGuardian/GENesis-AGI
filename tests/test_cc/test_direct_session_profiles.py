@@ -1432,3 +1432,185 @@ def test_an_overlay_profile_without_the_universal_list_still_denies_edge_transcr
     req = DirectSessionRequest(prompt="t", profile="overlay-bare", model=CCModel.SONNET)
     inv = runner._build_invocation(req, "test-session")
     assert _EDGE_TRANSCRIPTS in inv.disallowed_tools and "Bash" in inv.disallowed_tools
+
+
+# --- Protected denies hold on every profile, overlay or shipped -------------
+# The deny for these tools must not depend on a profile composing its list
+# from _UNIVERSAL_DISALLOW: _build_invocation adds them to the EFFECTIVE
+# disallow list whatever the stored profile list contains. Hardcoded tool
+# names, so the test is not tautological against the constants it checks.
+
+_PROTECTED_TOOLS = (
+    # Entity-merge human gate (_NO_ENTITY_ADJUDICATION_WRITE)
+    "mcp__genesis-memory__entity_adjudication_approve",
+    "mcp__genesis-memory__entity_adjudication_apply",
+    "mcp__genesis-memory__entity_adjudication_reject",
+    # Open-question owner authority (_NO_OPEN_QUESTION_AUTHORITY)
+    "mcp__genesis-health__open_question_resolve",
+    "mcp__genesis-health__open_question_block",
+    # Owner-private edge transcripts (_NO_EDGE_TRANSCRIPTS)
+    "mcp__genesis-health__edge_transcripts",
+    # Recursive spawn
+    "mcp__genesis-health__direct_session_run",
+    # Pending-queue controls (_NO_OUTREACH_QUEUE_CONTROL): allowed set is empty
+    "mcp__genesis-outreach__outreach_pending",
+    "mcp__genesis-outreach__outreach_cancel",
+)
+
+_MARKETING_TOOLS = (
+    "mcp__genesis-outreach__marketing_send",
+    "mcp__genesis-outreach__marketing_prospects_list",
+)
+
+
+def test_a_bare_overlay_profile_still_denies_every_protected_tool(overlay_ctx, monkeypatch):
+    """Register an overlay through the real add_profile path with a bare
+    disallow list (no _UNIVERSAL_DISALLOW composition): every protected
+    tool must still land in the effective disallow list."""
+    from genesis.cc import direct_session as ds
+
+    overlay_ctx.add_profile("ztest-bare-protected", disallow=["Bash"], addendum="x")
+    monkeypatch.setattr(
+        ds, "VALID_PROFILES", ds.VALID_PROFILES | {"ztest-bare-protected"}
+    )
+    runner = _make_runner()
+    req = DirectSessionRequest(
+        prompt="t", profile="ztest-bare-protected", model=CCModel.SONNET
+    )
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in (*_PROTECTED_TOOLS, *_MARKETING_TOOLS) if tool not in denied]
+    assert not missing, f"bare overlay profile can reach protected tool(s) {missing}"
+    # The overlay's own list is still honoured alongside the protected denies.
+    assert "Bash" in denied
+
+
+def test_a_bare_overlay_cannot_re_enable_protected_tools_via_exceptions(monkeypatch):
+    """Same guarantee through the direct-registration route and against
+    tool_exceptions: a bare overlay plus exceptions naming every protected
+    tool still denies all of them."""
+    from genesis.cc import direct_session as ds
+
+    monkeypatch.setitem(PROFILES, "overlay-bare", ["Bash"])
+    monkeypatch.setattr(ds, "VALID_PROFILES", frozenset(PROFILES))
+    runner = _make_runner()
+    req = DirectSessionRequest(
+        prompt="t",
+        profile="overlay-bare",
+        model=CCModel.SONNET,
+        tool_exceptions=(*_PROTECTED_TOOLS, *_MARKETING_TOOLS),
+    )
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in (*_PROTECTED_TOOLS, *_MARKETING_TOOLS) if tool not in denied]
+    assert not missing, f"tool_exceptions re-enabled protected tool(s) {missing}"
+
+
+@pytest.mark.parametrize("profile", sorted(_SHIPPED_PROFILE_NAMES))
+def test_every_shipped_profile_effectively_denies_protected_tools(profile):
+    """The effective (invocation) disallow list of every shipped profile
+    contains every protected tool; marketing tools are denied everywhere
+    except campaign, their one intended caller."""
+    runner = _make_runner()
+    req = DirectSessionRequest(prompt="t", profile=profile, model=CCModel.SONNET)
+    inv = runner._build_invocation(req, "test-session")
+    denied = set(inv.disallowed_tools)
+    missing = [tool for tool in _PROTECTED_TOOLS if tool not in denied]
+    assert not missing, f"{profile} can reach protected tool(s) {missing}"
+    if profile == "campaign":
+        assert not [tool for tool in _MARKETING_TOOLS if tool in denied], (
+            "campaign is the intended marketing caller and must keep the tools"
+        )
+    else:
+        missing_marketing = [tool for tool in _MARKETING_TOOLS if tool not in denied]
+        assert not missing_marketing, (
+            f"{profile} can reach marketing tool(s) {missing_marketing}"
+        )
+
+
+# --- Peer-turn sessions (#5502) -------------------------------------------------
+# A managed request is a turn an enrolled peer's message started. It must not
+# reach owner-authority control tools; owner and ego dispatches keep them.
+
+
+def _peer_turn_request(profile: str, *, owner_relay: bool = False) -> DirectSessionRequest:
+    """A request shaped exactly as ConversationService._admit builds one."""
+    return DirectSessionRequest(
+        prompt="t",
+        profile=profile,
+        model=CCModel.SONNET,
+        managed=True,
+        source_tag="agent_api",
+        caller_context="agent_api:00000000-0000-4000-8000-000000000001",
+        notify=False,
+        owner_relay=owner_relay,
+    )
+
+
+def test_peer_turn_lists_are_the_owner_approved_sets():
+    from genesis.cc.direct_session import _NO_PEER_TURN_CONTROL, _NO_PEER_TURN_RULINGS
+
+    assert len(_NO_PEER_TURN_CONTROL) == len(set(_NO_PEER_TURN_CONTROL)) == 17
+    assert _NO_PEER_TURN_RULINGS == ["mcp__genesis-health__ego_decision"]
+
+
+async def test_every_peer_turn_tool_name_is_a_registered_tool():
+    """A misspelled name denies nothing, silently: each must exist on its server."""
+    import importlib
+
+    from genesis.cc.direct_session import _NO_PEER_TURN_CONTROL, _NO_PEER_TURN_RULINGS
+
+    servers = {
+        "genesis-health": "genesis.mcp.health_mcp",
+        "genesis-memory": "genesis.mcp.memory_mcp",
+    }
+    registered: dict[str, set[str]] = {}
+    for server, module in servers.items():
+        mcp = importlib.import_module(module).mcp
+        registered[server] = {tool.name for tool in await mcp.list_tools()}
+    missing = []
+    for name in _NO_PEER_TURN_CONTROL + _NO_PEER_TURN_RULINGS:
+        _, server, tool = name.split("__", 2)
+        if tool not in registered.get(server, set()):
+            missing.append(name)
+    assert not missing, missing
+
+
+@pytest.mark.parametrize("profile", ["interact", "observe"])
+@pytest.mark.parametrize("owner_relay", [False, True])
+def test_peer_turn_sessions_deny_every_control_tool(profile, owner_relay):
+    from genesis.cc.direct_session import _NO_PEER_TURN_CONTROL
+
+    inv = _make_runner()._build_invocation(
+        _peer_turn_request(profile, owner_relay=owner_relay), "test-session"
+    )
+    missing = [t for t in _NO_PEER_TURN_CONTROL if t not in inv.disallowed_tools]
+    assert not missing, missing
+
+
+@pytest.mark.parametrize("profile", ["interact", "observe"])
+def test_peer_turn_without_owner_relay_cannot_record_rulings(profile):
+    from genesis.cc.direct_session import _NO_PEER_TURN_RULINGS
+
+    inv = _make_runner()._build_invocation(_peer_turn_request(profile), "test-session")
+    assert set(_NO_PEER_TURN_RULINGS) <= set(inv.disallowed_tools)
+
+
+def test_peer_turn_with_owner_relay_can_record_rulings():
+    """A decision the owner makes through a relaying peer is recordable as a ruling."""
+    from genesis.cc.direct_session import _NO_PEER_TURN_RULINGS
+
+    inv = _make_runner()._build_invocation(
+        _peer_turn_request("interact", owner_relay=True), "test-session"
+    )
+    assert not set(_NO_PEER_TURN_RULINGS) & set(inv.disallowed_tools)
+
+
+def test_owner_and_ego_dispatches_keep_the_control_tools():
+    """The deny is keyed on peer turns only: an ordinary interact dispatch keeps them."""
+    from genesis.cc.direct_session import _NO_PEER_TURN_CONTROL, _NO_PEER_TURN_RULINGS
+
+    req = DirectSessionRequest(prompt="t", profile="interact", model=CCModel.SONNET)
+    inv = _make_runner()._build_invocation(req, "test-session")
+    leaked = set(_NO_PEER_TURN_CONTROL + _NO_PEER_TURN_RULINGS) & set(inv.disallowed_tools)
+    assert not leaked, sorted(leaked)

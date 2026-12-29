@@ -70,6 +70,15 @@ rate_limits:
   # stops a loop from flooding a peer.
   agent_daily_per_peer: 50
 
+# Loop brakes for the peer collector, which runs turns on messages it collects
+# from another Genesis owned by the same person. Past either limit a message is
+# kept, acknowledged and announced to the owner, not run. A daily-limited
+# message is admitted automatically on a later UTC day; a context-limited one
+# waits for `python -m genesis peers collected release`.
+peer_collect:
+  max_auto_turns_per_context: 6
+  max_auto_turns_per_remote_daily: 40
+
 morning_report:
   trigger_time: "07:00"
   # timezone omitted — inherits genesis.yaml `timezone` via user_timezone()
@@ -146,4 +155,8 @@ voice:
     # Telegram only and never interrupt by voice.
     - "task_complete"
     - "task_alert"
+    # A blocked task's owner card (autonomy/task_unblock.py) speaks its short
+    # line on the card's first delivery only. Its 4 h reminders go out as
+    # blocked_task_reminder, which no entry here may prefix (never spoken).
+    - "task_unblock"
   hours: [9, 2]   # 9am-2am local (wraps midnight); end hour exclusive

@@ -1,0 +1,1 @@
+- A code-only deploy or pull that moves the main checkout now queues a code-intel reindex for the idle-gated runner. Before, only commits made in the checkout queued one, so the Codebase Memory and GitNexus indexes stayed at that commit across code-only deploys.

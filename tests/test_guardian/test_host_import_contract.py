@@ -44,6 +44,7 @@ _HOST_MODULES = (
     "genesis.guardian.__main__",
     "genesis.guardian.check",
     "genesis.guardian.state_machine",
+    "genesis.guardian.gate_record",       # state_machine and check, every tick
     "genesis.guardian.recovery",
     "genesis.guardian.diagnosis",
     "genesis.guardian.collector",
@@ -63,6 +64,9 @@ _HOST_MODULES = (
     "genesis.guardian.repo_bundle",
     "genesis.guardian.credential_bridge",
     "genesis.env",
+    "genesis.cc.child_env",               # diagnosis and canary launches (#5948)
+    "genesis.cc.headless_background_config",  # the lever child_env reads
+    "genesis.cc.later_turn",              # diagnosis parser's later-turn sign (#5948)
     "genesis.util.host_boot",
     "genesis.guardian.cgroup_ops",         # lazily imported by recovery and swap_watch
     "genesis.guardian.swap_watch",         # lazily imported by check each tick

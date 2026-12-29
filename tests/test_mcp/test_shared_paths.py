@@ -105,10 +105,12 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                 distilled = [item for item in events if item["event"] == "distill"]
                 expected = [] if cached else [{"event": "distill", "text": "CALLER fixture", "source": identity}]
                 retained = ManifestManager(root=tmp_path / "manifest").get_units_for_source(identity)
+                expected_units = [f"prior-unit-{index}"]
                 matches = (row["source"] == identity and distilled == expected
                            and (not cached or (row["source_type"] == "cached"
                                 and row["quality_flags"] == ["duplicate_source"]
-                                and retained == [f"prior-unit-{index}"])))
+                                and retained == expected_units
+                                and (argument != "source" or row["unit_ids"] == expected_units))))
                 receipt = {"tool": tool, "cached": cached, "row": row,
                            "distilled": distilled, "retained_units": retained, "matches": matches}
                 receipts.append(receipt)

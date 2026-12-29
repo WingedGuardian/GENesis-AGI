@@ -185,15 +185,6 @@ def test_two_stop_phases_must_fit_the_effective_existing_wall_cap():
         manager(bus).registration(UNIT, _facts(CLAIM), wall_seconds=100)
 
 
-@pytest.mark.parametrize('kind', ['Scope', 'Service'])
-def test_inherited_slice_is_read_from_the_actual_owner_type(kind):
-    bus = Bus()
-    bus.unit['Id'] = variant('s', 'owned.' + kind.lower())
-    assert manager(bus).owner_slice(123) == 'genesis-workload.slice'
-    assert any(call[3] == ('s', 'org.freedesktop.systemd1.' + kind) for call in bus.calls)
-    assert not any(call[2] == 'GetUnit' for call in bus.calls)
-
-
 def test_each_call_uses_one_remaining_deadline():
     bus = Bus()
     operation = manager(bus)

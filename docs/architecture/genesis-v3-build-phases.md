@@ -22,8 +22,10 @@
 > architectural reference. This document says WHAT to build, WHEN, and in WHICH VERSION.
 > The master doc says WHY and HOW each component works.
 >
-> **Runtime architecture:** `docs/plans/2026-03-07-agentic-runtime-design.md` defines the
-> dual-runtime model: Claude Code as intelligence layer, Agent Zero as infrastructure.
+> **Runtime architecture:** The dual-runtime model (originally specified in
+> `2026-03-07-agentic-runtime-design.md`, removed in #499; see
+> `docs/architecture/CURRENT.md` for the current subsystem map) uses Claude Code
+> as intelligence layer and Agent Zero as infrastructure.
 > Phases 4+ (Perception onward) shift reflection engine ownership to CC background sessions.
 > Task execution phases (8-9) use CC as orchestrator, not AZ's main agent.
 >
@@ -750,7 +752,7 @@ CC session dispatch (Phase 7 session_config) handles the actual evaluation work.
 link evaluation to CC sessions, write markdown responses. No tag-based routing,
 no proactive research, no graph integration (those are V4).
 
-See `docs/plans/2026-03-09-inbox-monitor-plan.md` for implementation plan.
+The original implementation plan (`2026-03-09-inbox-monitor-plan.md`) was removed in #499 after the feature landed; see the implementation addendum below and `docs/architecture/CURRENT.md` for the current `src/genesis/inbox/` subsystem.
 
 <!-- ADDENDUM 2026-03-10: Inbox Monitor IMPLEMENTED -->
 **Status: IMPLEMENTED (2026-03-10)**
@@ -962,8 +964,8 @@ orchestration). Dependencies: Phase 4, Phase 5, Phase 6.
   - When Genesis performs Deep reflection, strategic evaluation, or autonomous research,
     it produces structured written findings. These need a defined storage location and
     organization scheme — Genesis can't just dump everything into a flat memory store.
-  - Research during Phase 7 planning: evaluate options (dated files in docs/plans/,
-    memory-mcp tagged entries, cognitive state journal, or a hybrid). Decide on a
+  - Research during Phase 7 planning: evaluate options (dated files in the former
+    `docs/plans/` directory—removed in #499—memory-mcp tagged entries, cognitive state journal, or a hybrid). Decide on a
     structure that supports both retrieval (memory system) and human audit (file system).
   - This is a design question to resolve during Phase 7 implementation, NOT to defer.
     The decision affects how all subsequent phases store their outputs.
@@ -1134,7 +1136,8 @@ Dependencies: Phase 3, Phase 6, Phase 7.
 > awareness heartbeat, queue ages, CC session durations, outreach rates, disk
 > space, and Ollama model validation. New health alerts for tick overdue,
 > stale dead letters, disk low, and Ollama model mismatch. Deferred signals
-> documented in `docs/plans/health-signal-gaps-deferred.md`.
+> were originally documented in `health-signal-gaps-deferred.md` (removed in #499;
+> see `docs/architecture/CURRENT.md` for current health monitoring).
 
 > **Knowledge autonomy reference:** `genesis-knowledge-autonomy.md` defines the
 > principle that Genesis should handle all knowledge ingestion, organization,
@@ -1625,7 +1628,9 @@ That's infrastructure reality, not cost control. CircuitBreaker health checks st
 ### Capability Modules Framework (Post-Phase 8, parallel with Phase 9)
 
 External domain capabilities that plug into Genesis without modifying core.
-Design spec: `docs/plans/capability-modules-design.md`
+(The standalone `capability-modules-design.md` spec was removed in #499; see
+`docs/architecture/genesis-v3-capability-layer-addendum.md`, `src/genesis/modules/`,
+and `src/genesis/pipeline/` for the design and implementation.)
 
 **Knowledge Pipeline** (`src/genesis/pipeline/`):
 - Tiered research infrastructure: collect → triage → analyze → judge
@@ -1820,7 +1825,7 @@ Each V4 feature has:
 
 ### V4 Research-Driven Features (2026-03-14)
 
-From competitive landscape research. Full specs in `docs/plans/v4-research-driven-features-spec.md`.
+From competitive landscape research. (The standalone `v4-research-driven-features-spec.md` was removed in #499; per `docs/architecture/genesis-v4-architecture.md`, this research-driven capability set was retired in favor of Claude Code's tool search, capability modules, and MCP.)
 
 | Feature | Inspiration | Dependency |
 |---------|-------------|------------|

@@ -494,3 +494,59 @@ async def test_the_judge_cwd_follows_genesis_home(tmp_path, monkeypatch):
         f"{resolved} ignores GENESIS_HOME — a read-only or relocated home "
         "would fail every ambient judgment"
     )
+
+
+def _token_echo(tmp_path):
+    return _fake_claude(
+        tmp_path,
+        """
+        import json, os, sys
+        sys.stdin.read()
+        print(json.dumps({"token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")}))
+        """,
+    )
+
+
+async def test_a_lapsed_login_runs_on_the_stored_token(tmp_path, monkeypatch):
+    """While the interactive login is hard-expired, the judge gets the stored
+    setup-token the way CCInvoker does, instead of failing every call."""
+    from genesis.cc import login_health
+
+    seen = []
+
+    async def _dead(*, cc_path, **_kw):
+        seen.append(cc_path)
+        return {"CLAUDE_CODE_OAUTH_TOKEN": "stored-setup-token"}
+
+    monkeypatch.setattr(login_health, "fallback_env_if_login_dead", _dead)
+    # A peer-routed parent pins the credential EMPTY; the fallback is added
+    # after the route is stripped, so the pin can never clobber it.
+    monkeypatch.setenv("GENESIS_ROSTER_MODEL", "peer")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+    fake = _token_echo(tmp_path)
+    res = await run_headless_json(
+        "prompt", model=MODEL, claude_path=fake, no_mcp_config="/dev/null", timeout_s=30
+    )
+    assert res["status"] == "ok"
+    assert json.loads(res["stdout"]) == {"token": "stored-setup-token"}
+    assert seen == [fake]  # probed with the caller's own executable
+
+
+@pytest.mark.parametrize("outcome", ["working", "check-fails"])
+async def test_a_working_or_unreadable_login_adds_nothing(tmp_path, monkeypatch, outcome):
+    from genesis.cc import login_health
+
+    async def _check(**_kw):
+        if outcome == "check-fails":
+            raise RuntimeError("probe failed")
+        return None
+
+    monkeypatch.setattr(login_health, "fallback_env_if_login_dead", _check)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    res = await run_headless_json(
+        "prompt", model=MODEL, claude_path=_token_echo(tmp_path), no_mcp_config="/dev/null",
+        timeout_s=30,
+    )
+    assert res["status"] == "ok"
+    assert json.loads(res["stdout"]) == {"token": None}
+

@@ -1,0 +1,1 @@
+- Bind the queued Codebase worker and its supervised recovery policy to the installed indexing runner's slice.

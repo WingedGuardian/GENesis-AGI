@@ -434,12 +434,47 @@ def _is_bot_author(author: dict) -> bool:
     return str(author.get("login") or "").endswith("[bot]")
 
 
+# The repository's inactive-PR workflow (.github/workflows/stale-prs.yml) labels a
+# pull request STALE_PR_LABEL after STALE_PR_MARK_DAYS with no activity, and its
+# comment and label move the PR's updatedAt to the marking time. While nothing has
+# touched the PR since (updatedAt within STALE_MARK_SETTLE_S of the label event),
+# it has been idle for at least STALE_PR_MARK_DAYS plus the time since the marking.
+# tests/test_scripts/test_stale_pr_workflow.py keeps the label and the days equal
+# to the workflow's.
+STALE_PR_LABEL = "stale"
+STALE_PR_MARK_DAYS = 30
+# The workflow runs on GITHUB_TOKEN; GitHub's GraphQL reports that actor's label
+# events as login `github-actions` (measured 2026-12-12 on a labeler-applied label).
+# A label a person or another app applied is not a marking and ages nothing.
+STALE_PR_MARKER_LOGIN = "github-actions"
+# The marking writes a comment and then the label in one action step, seconds apart.
+# 120 s is slack for that, not a measured bound: activity inside it after a marking
+# is read as part of the marking, and that PR shows a floor age until its next
+# update.
+STALE_MARK_SETTLE_S = 120
+
+
+def _marking_floor_days(pr: dict, updated: datetime, now: datetime) -> float | None:
+    """The floor idle age of a PR whose last update was the workflow's marking,
+    or None when it was not marked or has been touched since."""
+    marked_at = _parse_ts(pr.get("staleMarkedAt"))
+    if marked_at is None or abs((updated - marked_at).total_seconds()) > STALE_MARK_SETTLE_S:
+        return None
+    return (now - marked_at).total_seconds() / 86400.0 + STALE_PR_MARK_DAYS
+
+
 def select_stalled_open_prs(prs: list[dict], *, now: datetime, stale_days: int) -> list[dict]:
     """Annotate open PRs with ``stale_days`` (``updatedAt`` vs the INJECTED
     ``now`` — no wall-clock read) and keep those idle for >= ``stale_days``,
     stalest first. A row with an unparseable ``updatedAt`` is skipped (can't age
     it). Purely age + list-fields — NO CI/review inference (honest to what
-    ``gh pr list`` returns)."""
+    the open-PR listings return).
+
+    A PR whose last update was the inactive-PR workflow's marking
+    (``staleMarkedAt``, set by ``repo_pulse_gh``) is aged from before it:
+    ``STALE_PR_MARK_DAYS`` plus the time since the marking, with ``age_floor``
+    True because that is a lower bound. Any later update ages it by ``updatedAt``
+    as usual, whether or not the label is still there."""
     out: list[dict] = []
     for pr in prs:
         if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
@@ -448,6 +483,10 @@ def select_stalled_open_prs(prs: list[dict], *, now: datetime, stale_days: int) 
         if updated is None:
             continue
         age_days = (now - updated).total_seconds() / 86400.0
+        floor_days = _marking_floor_days(pr, updated, now)
+        marked = floor_days is not None
+        if marked:
+            age_days = floor_days
         if age_days < stale_days:
             continue
         author = pr.get("author") if isinstance(pr.get("author"), dict) else {}
@@ -457,6 +496,7 @@ def select_stalled_open_prs(prs: list[dict], *, now: datetime, stale_days: int) 
                 "title": str(pr.get("title") or ""),
                 "url": str(pr.get("url") or ""),
                 "stale_days": int(age_days),
+                "age_floor": marked,
                 "is_draft": bool(pr.get("isDraft")),
                 "mergeable": pr.get("mergeable"),
                 "is_bot": _is_bot_author(author),
@@ -477,7 +517,8 @@ def format_open_pr_clause(pr: dict) -> str:
     if pr.get("is_draft"):
         tags.append("draft")
     suffix = f", {', '.join(tags)}" if tags else ""
-    return f"#{pr['number']} ({pr['stale_days']}d{suffix})"
+    floor = "≥" if pr.get("age_floor") else ""
+    return f"#{pr['number']} ({floor}{pr['stale_days']}d{suffix})"
 
 
 def format_open_pr_injection(lines: list[str], stale_days: int, *, capped: bool = False) -> str:

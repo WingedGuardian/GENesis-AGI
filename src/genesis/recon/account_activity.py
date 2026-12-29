@@ -521,9 +521,9 @@ class AccountActivityMonitor:
             "graphql",
             "-f",
             f"query={query}",
-            "-F",
+            "-f",
             f"o={owner}",
-            "-F",
+            "-f",
             f"n={name}",
             timeout=_GH_TIMEOUT,
         )

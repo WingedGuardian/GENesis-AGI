@@ -6,6 +6,41 @@ _pool_python() {
 }
 _pool_host_safe() { [[ "$1" =~ ^Genesis/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 
+_pool_destination_identity() {
+    local identity
+    case "$(backend_name)" in
+        smb) identity="smb:$_BACKEND_NAS" ;;
+        local)
+            if [[ "$_BACKEND_LOCAL_ROOT" != /* ]]; then
+                printf '%s\n' "a local backup root must be absolute" >&2
+                return 1
+            fi
+            if ! IFS= read -r -d '' _BACKEND_LOCAL_ROOT < <(_t_ctl realpath -e -z -- "$_BACKEND_LOCAL_ROOT"); then
+                printf '%s\n' "local backup root unavailable" >&2
+                return 1
+            fi
+            refuse_if_test_fenced_live "$_BACKEND_LOCAL_ROOT" || return 97
+            identity="local:$_BACKEND_LOCAL_ROOT"
+            ;;
+        *) printf '%s\n' "backup backend is unsupported" >&2; return 1 ;;
+    esac
+    _backend_id="$(printf '%s' "$identity" | sha256sum)" || return 1
+    _backend_id="${_backend_id%% *}"
+}
+
+_pool_read_generation() {
+    local host="$1" work="$2" family="$1/transcript-verified" generation record
+    backend_get_probe "$family/active.json.gpg" "$work/locator-download" || return "$?"
+    generation=$(_pool_python pool-read-authority "$work/locator-download" --record-kind locator \
+        --host "$host" --backend-id "$_backend_id" --scratch "$work") || return 1
+    backend_get_probe "$family/$generation/generation.json.gpg" "$work/record-download" || return 1
+    record=$(_pool_python pool-read-authority "$work/record-download" --record-kind generation \
+        --host "$host" --backend-id "$_backend_id" --generation "$generation" --scratch "$work") || return 1
+    [ "$record" = "$generation" ] || return 1
+    backend_probe_directory "$family/$generation/objects" || return 1
+    printf '%s\n' "$generation"
+}
+
 transcript_pool_backup() (
     local directory="$1" host="$2" snapshot="$3" work names rc=0 name object size
     _pool_host_safe "$host" || return 1

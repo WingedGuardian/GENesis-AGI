@@ -1,0 +1,1 @@
+- Fixed Ripwire file arguments, refreshed its 0.7.2 inventory and switched the Python interface recipe to class references when looking for explicit subclasses.

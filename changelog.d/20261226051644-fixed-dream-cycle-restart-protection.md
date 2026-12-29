@@ -1,0 +1,1 @@
+- The weekly dream cycle keeps its protection from watchdog restarts for as long as it is doing real work, up to 6 hours, instead of losing it two hours after it starts. A run that is stuck, or where half or more of its memory searches fail, still loses it two hours after its last good batch.

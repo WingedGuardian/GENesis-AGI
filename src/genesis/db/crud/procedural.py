@@ -46,6 +46,20 @@ def _kind_clause(lessons: bool | None) -> str:
     return " AND lesson IS NOT NULL" if lessons else " AND lesson IS NULL"
 
 
+def _select_list(columns: tuple[str, ...] | None) -> str:
+    """``*``, or the named columns for a caller that reads every row.
+
+    Each row's ``principle_embedding`` spills to its own overflow page, so a
+    full-table ``SELECT *`` reads them all. Names are code constants; anything
+    that is not a plain identifier is refused rather than spliced into SQL.
+    """
+    if columns is None:
+        return "*"
+    if not columns or not all(c.isidentifier() for c in columns):
+        raise ValueError(f"invalid column list: {columns!r}")
+    return ", ".join(columns)
+
+
 async def create(
     db: aiosqlite.Connection,
     *,
@@ -289,6 +303,7 @@ async def list_lessons(
     *,
     include_quarantined: bool = False,
     include_deprecated: bool = False,
+    columns: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """Every non-deprecated row that carries a lesson record.
 
@@ -300,7 +315,7 @@ async def list_lessons(
     quarantine = "" if include_quarantined else " AND quarantined = 0"
     deprecated = "" if include_deprecated else " AND deprecated = 0"
     cursor = await db.execute(
-        "SELECT * FROM procedural_memory WHERE lesson IS NOT NULL"
+        f"SELECT {_select_list(columns)} FROM procedural_memory WHERE lesson IS NOT NULL"  # noqa: S608 - checked identifiers
         + deprecated
         + quarantine
         + " ORDER BY created_at"
@@ -393,13 +408,17 @@ async def list_active(
     limit: int | None = 100,
     live_only: bool = False,
     lessons: bool | None = None,
+    columns: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """List non-deprecated, non-quarantined procedures.
 
     ``live_only`` leaves out held lessons and ``lessons`` picks a kind, both in
-    SQL, before the limit applies.
+    SQL, before the limit applies. ``columns`` narrows what each row carries.
     """
-    sql = "SELECT * FROM procedural_memory WHERE deprecated = 0 AND quarantined = 0"
+    sql = (
+        f"SELECT {_select_list(columns)} FROM procedural_memory "  # noqa: S608 - checked identifiers
+        "WHERE deprecated = 0 AND quarantined = 0"
+    )
     params: list = []
     if person_id is not None:
         sql += " AND person_id = ?"

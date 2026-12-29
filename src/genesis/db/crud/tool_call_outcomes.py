@@ -77,24 +77,24 @@ async def insert_outcomes(db: aiosqlite.Connection, rows: list[tuple]) -> None:
 
 
 async def aggregate_success_rates(
-    db: aiosqlite.Connection, *, since: str | None = None
+    db: aiosqlite.Connection, *, since: str | None = None, keyed_only: bool = False
 ) -> list[dict]:
     """Per-tool call counts and success base rates, optionally windowed.
+
+    By default include all history. Calibration sets ``keyed_only`` to exclude
+    legacy sensor rows with NULL ``tool_use_id``: that sensor only recorded
+    successes. The ID, not a fixed date, marks the cutover for each install.
 
     ``since`` is a canonical-ISO floor compared sargably against the stored
     timestamps (both sides come from ``datetime.isoformat()``; a
     microsecond-less row sorts sub-second early at the boundary — negligible
     on day-scale windows). Rides ``idx_tco_tool_ts``.
     """
-    if since is None:
-        cursor = await db.execute(
-            "SELECT tool_name, COUNT(*) AS n, AVG(success) AS base_rate "
-            "FROM tool_call_outcomes GROUP BY tool_name"
-        )
-    else:
-        cursor = await db.execute(
-            "SELECT tool_name, COUNT(*) AS n, AVG(success) AS base_rate "
-            "FROM tool_call_outcomes WHERE timestamp >= ? GROUP BY tool_name",
-            (since,),
-        )
+    query = "SELECT tool_name, COUNT(*) AS n, AVG(success) AS base_rate FROM tool_call_outcomes"
+    if since is not None:
+        query += " WHERE timestamp >= ?"
+    if keyed_only:
+        query += " WHERE" if since is None else " AND"
+        query += " tool_use_id IS NOT NULL"
+    cursor = await db.execute(query + " GROUP BY tool_name", () if since is None else (since,))
     return [dict(r) for r in await cursor.fetchall()]

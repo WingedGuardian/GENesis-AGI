@@ -108,7 +108,7 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
 def _list_step(
     repo: Path, tmp_path: Path, event: str, before: str = ""
 ) -> tuple[subprocess.CompletedProcess, Path]:
-    steps = {s.get("name"): s for s in _workflow()["jobs"]["test"]["steps"]}
+    steps = {s.get("name"): s for s in _workflow()["jobs"]["test-shard"]["steps"]}
     output = tmp_path / "github_output"
     output.write_text("")
     env = {
@@ -347,7 +347,7 @@ def _workflow() -> dict:
 
 
 def test_the_test_job_retries_once_and_shares_the_ledger_path():
-    steps = {s.get("name"): s for s in _workflow()["jobs"]["test"]["steps"]}
+    steps = {s.get("name"): s for s in _workflow()["jobs"]["test-shard"]["steps"]}
     run = steps["Run tests"]
     tokens = shlex.split(run["run"], comments=True)  # the flags, not a comment naming them
     assert "--force-reruns=1" in tokens
@@ -368,16 +368,32 @@ def test_the_test_job_retries_once_and_shares_the_ledger_path():
     assert " ".join(account["if"].split()) == (
         "${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}"
     )
-    artifact = steps["Preserve the retry ledger"]
-    assert artifact["if"] == account["if"]
-    assert artifact["with"]["path"] == ledger
+    # #5030: each shard packs its own ledger into its results artifact; the
+    # `test` job uploads the MERGED ledger under the name flaky-report reads.
+    assert steps["Record the shard outcome"]["env"]["GENESIS_RERUN_LEDGER"] == ledger
+    assert "Preserve the retry ledger" not in steps
+    merged = {s.get("name"): s for s in _workflow()["jobs"]["test"]["steps"]}
+    artifact = merged["Preserve the retry ledger"]
+    assert artifact["with"]["path"] == "${{ runner.temp }}/merged/rerun-ledger.json"
     assert artifact["with"]["name"] == "rerun-ledger-${{ github.run_attempt }}"
+    assert "scripts/ci/flaky_reruns.py" in merged["Account for retried tests"]["run"]
 
 
 def test_only_the_report_job_can_write_issues_and_it_can_be_switched_off():
     wf = _workflow()
     assert wf["permissions"] == {"contents": "read"}
-    assert "permissions" not in wf["jobs"]["test"]
+    # #5030: the job that runs test code widens nothing past the workflow's
+    # read-only token (no test step receives it); the planner and the
+    # aggregate, which run none, read Actions; only flaky-report may write.
+    assert "permissions" not in wf["jobs"]["test-shard"]
+    for job in ("test-plan", "test"):
+        assert wf["jobs"][job]["permissions"] == {"contents": "read", "actions": "read"}
+    writers = {
+        name
+        for name, job in wf["jobs"].items()
+        if "write" in (job.get("permissions") or {}).values()
+    }
+    assert writers == {"flaky-report"}
     report = wf["jobs"]["flaky-report"]
     assert report["permissions"] == {"contents": "read", "issues": "write"}
     assert report["needs"] == "test"

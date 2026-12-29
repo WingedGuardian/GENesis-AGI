@@ -1,0 +1,16 @@
+{
+  "genesis-safety-guards": {
+    "PreToolUse": [
+      {
+        "matcher": "^(read_file|write_file|edit_file|run_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -d .agents ]; then base=.; else base=..; fi; timeout -k 1s 27s sh \"$base/scripts/hooks/run-antigravity-guard.sh\" 2>/dev/null || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Genesis safety hook could not start or complete.\"}'",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

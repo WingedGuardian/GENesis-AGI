@@ -391,7 +391,10 @@ def count_diff(diff_text: str) -> dict:
                 file_count += 1
         counted += file_count
         if file_count:
-            by_file[by_path] = file_count
+            # Distinct rename sides can share one result path (a path reused
+            # after its contents moved to an excluded destination); retain
+            # every contribution so sum(by_file.values()) == counted.
+            by_file[by_path] = by_file.get(by_path, 0) + file_count
 
     band = "ok" if counted < SHAPE_AT else "shape" if counted < OVERRIDE_AT else "override"
     return {
