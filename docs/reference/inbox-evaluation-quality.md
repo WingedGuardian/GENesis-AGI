@@ -118,8 +118,9 @@ with its value cut. Text whose escaped line breaks would reveal a credential
 once decoded is withheld. The shared scrubber still misses some shapes
 (standalone JWTs, non-English password labels, keys its vocabulary does not
 name, and values that sit on later lines: a YAML block value under `key: |` or
-`key: >`, a value continued on an indented next line, a key written as a list
-item, and a credential more than 256 lines into a structure), tracked in
+`key: >`, a value continued on an indented next line, a list-item key whose
+value is such a block, and a credential more than 256 lines into a structure),
+tracked in
 #6028. A value from the install's secrets file is cut wherever it appears,
 whatever its layout, when it is at least 16 characters long and its variable
 name marks it as a secret (or it is a URL carrying credentials); a shorter
