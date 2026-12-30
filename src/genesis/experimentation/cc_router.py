@@ -18,7 +18,7 @@ import asyncio
 import logging
 import os
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import deny_for, pin_dispatched_env
 from genesis.cc.types import (
     SPAWN_TOOL_NAMES,
     VALID_EFFORT_NAMES,
@@ -69,29 +69,6 @@ class CCCliRouter:
         system = "\n\n".join(m["content"] for m in messages if m.get("role") == "system").strip()
         user = "\n\n".join(m["content"] for m in messages if m.get("role") == "user").strip() or " "
 
-        args = [
-            "claude", "-p",
-            "--model", self._model,
-            "--output-format", "text",
-            "--dangerously-skip-permissions",  # non-interactive, no permission prompts
-            # Force a PURE single-turn completion: with tools enabled, claude -p
-            # goes agentic (explores logs/files) instead of reflecting on the
-            # given text — slow + off-task. Disable the built-in tools.
-            "--disallowedTools",
-            ",".join(_CLI_DISALLOWED_TOOLS),
-            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',  # no MCP tools
-            # Suppress SessionStart/UserPromptSubmit hooks (gstack/genesis inject
-            # skill-lists + preambles that contaminate a bare completion).
-            "--settings", '{"hooks":{}}',
-        ]
-        # Effort is opt-in here. Only emit --effort when requested AND the model
-        # uses it — Haiku (the default) does not use an effort setting.
-        if self._effort and model_supports_effort(CCModel(self._model)):
-            args += ["--effort", self._effort]
-        if system:
-            # Replace (not append) — the variant's system prompt IS the system.
-            args += ["--system-prompt", system]
-
         env = dict(os.environ)
         # Avoid CC-in-CC nesting confusion (mirrors CCInvoker._build_env).
         env.pop("CLAUDECODE", None)
@@ -107,6 +84,31 @@ class CCCliRouter:
         # text, not Genesis's project context bleeding into the reflection.
         env["GENESIS_CC_SESSION"] = "1"
         pin_dispatched_env(env)  # shared dispatched pins (genesis.cc.child_env)
+
+        args = [
+            "claude", "-p",
+            "--model", self._model,
+            "--output-format", "text",
+            "--dangerously-skip-permissions",  # non-interactive, no permission prompts
+            # Force a PURE single-turn completion: with tools enabled, claude -p
+            # goes agentic (explores logs/files) instead of reflecting on the
+            # given text — slow + off-task. Disable the built-in tools.
+            # Plus the shared headless deny (#5948, genesis.cc.child_env),
+            # derived from the env pinned above: one read of the lever a launch.
+            "--disallowedTools",
+            ",".join((*_CLI_DISALLOWED_TOOLS, *deny_for(env))),
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',  # no MCP tools
+            # Suppress SessionStart/UserPromptSubmit hooks (gstack/genesis inject
+            # skill-lists + preambles that contaminate a bare completion).
+            "--settings", '{"hooks":{}}',
+        ]
+        # Effort is opt-in here. Only emit --effort when requested AND the model
+        # uses it — Haiku (the default) does not use an effort setting.
+        if self._effort and model_supports_effort(CCModel(self._model)):
+            args += ["--effort", self._effort]
+        if system:
+            # Replace (not append) — the variant's system prompt IS the system.
+            args += ["--system-prompt", system]
 
         proc = None
         try:

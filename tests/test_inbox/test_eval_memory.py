@@ -92,6 +92,33 @@ def test_parse_drops_invalid_kind_and_empty():
     assert out[0].content == "good"
 
 
+
+def test_parse_drops_unhashable_kinds_and_preserves_batch():
+    """Regression for #3764: a list/dict kind raised TypeError on the
+    frozenset membership check, escaping the 'Never raises' contract and
+    losing the whole batch tail."""
+    text = _json_array(
+        {"content": "good one", "kind": "user_signal", "tags": [], "confidence": 0.5},
+        {"content": "list kind", "kind": ["user_signal"], "tags": [], "confidence": 0.5},
+        {"content": "dict kind", "kind": {"k": "user_signal"}, "tags": [], "confidence": 0.5},
+        {"content": "none kind", "kind": None, "tags": [], "confidence": 0.5},
+        {"content": "good two", "kind": "architecture_insight", "tags": [], "confidence": 0.5},
+    )
+    out = parse_eval_memory_response(text)
+    assert [m.content for m in out] == ["good one", "good two"]
+
+
+def test_parse_survives_overflow_confidence():
+    """Same 'Never raises' class as the unhashable kinds: an enormous integer
+    confidence overflows float() — the entry keeps default confidence."""
+    text = _json_array(
+        {"content": "huge", "kind": "user_signal", "tags": [], "confidence": 10**1000},
+        {"content": "after", "kind": "user_signal", "tags": [], "confidence": 0.5},
+    )
+    out = parse_eval_memory_response(text)
+    assert [m.content for m in out] == ["huge", "after"]
+    assert 0.0 <= out[0].confidence <= 1.0
+
 def test_parse_confidence_defaults_and_clamps():
     text = _json_array(
         {"content": "a", "kind": "user_signal", "tags": [], "confidence": "hi"},  # bad

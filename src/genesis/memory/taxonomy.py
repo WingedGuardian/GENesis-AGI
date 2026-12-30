@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from genesis.memory.tag_policy import UNSEARCHED_TAG_PREFIXES
+
 # ---------------------------------------------------------------------------
 # Taxonomy definition
 # ---------------------------------------------------------------------------
@@ -425,8 +427,9 @@ def classify(
 
     # 3. Tag-based — check existing tags
     for tag in tags_lower:
-        # Skip class: tags and garbage JSON
-        if tag.startswith("class:") or tag.startswith("{"):
+        # Skip class: tags, garbage JSON, and provenance-only tags (they say
+        # how a memory was made, not what it is about; see tag_policy)
+        if tag.startswith(("class:", *UNSEARCHED_TAG_PREFIXES)) or tag.startswith("{"):
             continue
         for tag_key, wing in _TAG_WING_MAP.items():
             if tag_key in tag:

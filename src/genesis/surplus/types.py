@@ -31,6 +31,8 @@ class TaskType(StrEnum):
     MODEL_EVAL = "model_eval"
     DISK_CLEANUP = "disk_cleanup"
     DB_MAINTENANCE = "db_maintenance"
+    # Retired: nothing schedules it and its executor is a no-op. The value stays
+    # so stored surplus_queue rows of this type still load.
     DEAD_LETTER_REPLAY = "dead_letter_replay"
     BACKUP_VERIFICATION = "backup_verification"
     # J-9 paper eval infrastructure

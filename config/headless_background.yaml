@@ -1,0 +1,23 @@
+# Background work in headless Claude Code launches (#5948).
+#
+# A headless run (`claude -p`) can take more turns after its first answer: one
+# per finished background task, monitor event or wakeup. Genesis records one
+# answer per run, so the answer it keeps can be an interim note, or an
+# acknowledgement that came after the real answer.
+#
+# mode:
+#   prevent — (default) every headless launch Genesis makes starts with Claude
+#             Code's background tasks and workflows off, a 2-hour per-call shell
+#             maximum, and ScheduleWakeup, CronCreate, CronDelete, RemoteTrigger,
+#             Monitor and PushNotification denied. A run has one turn. A shell
+#             command past its limit (2 minutes unless the call asks for more)
+#             is stopped instead of moved to the background. The Ego window
+#             session, which reads every turn, is exempt.
+#   allow   — launch as before. A run's answer may not be its last word.
+#
+# Read fresh by every launch: a change takes effect at the next launch, with no
+# restart. GENESIS_HEADLESS_BACKGROUND (prevent | allow), in the environment of
+# the process that starts the launch, outranks this file. Any other value, here
+# or there, reads as prevent. The host Guardian follows only its own
+# environment and its own ~/.genesis/config overlay.
+mode: prevent

@@ -308,6 +308,16 @@ async def _run_maintenance_gc(db: aiosqlite.Connection) -> None:
     except Exception:
         logger.warning("GC: weak link pruning failed", exc_info=True)
 
+    # GC: purge links whose source or target memory no longer exists.
+    try:
+        from genesis.db.crud import memory_links as links_crud
+
+        orphans = await links_crud.purge_orphans(db)
+        if orphans:
+            logger.info("Purged %d orphaned memory_links", orphans)
+    except Exception:
+        logger.warning("GC: orphaned memory_links purge failed", exc_info=True)
+
     # GC: archive old transcript files (gzip .jsonl > 90 days)
     try:
         from genesis.surplus.maintenance import archive_old_transcripts
@@ -330,11 +340,12 @@ async def schedule_maintenance(sched: SchedulerContext) -> None:
     """Enqueue mechanical infrastructure maintenance tasks if none active."""
     from genesis.surplus.types import ComputeTier, TaskType
 
-    # Mechanical tasks only — no LLM needed, run every maintenance_hours
+    # Mechanical tasks only — no LLM needed, run every maintenance_hours.
+    # DEAD_LETTER_REPLAY is retired and no longer queued (its executor is a
+    # no-op kept for tasks queued before the upgrade).
     maintenance_tasks = [
         (TaskType.DISK_CLEANUP, 0.4, "preservation"),
         (TaskType.BACKUP_VERIFICATION, 0.7, "preservation"),
-        (TaskType.DEAD_LETTER_REPLAY, 0.5, "cooperation"),
         (TaskType.DB_MAINTENANCE, 0.3, "competence"),
     ]
     for task_type, priority, drive in maintenance_tasks:

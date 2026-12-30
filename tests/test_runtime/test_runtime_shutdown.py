@@ -326,3 +326,40 @@ async def test_stop_outbound_senders_swallows_worker_error() -> None:
     await rt.stop_outbound_senders()  # must not raise
     worker.stop.assert_awaited_once()
     GenesisRuntime.reset()
+
+
+# ── Clean stop and quarantine (genesis.db.clean_stop) ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_clean_db_close_is_flagged_for_the_clean_stop_record(monkeypatch) -> None:
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = await aiosqlite.connect(":memory:")
+    rt._bootstrapped = True
+    try:
+        assert rt._db_closed_ok is False
+        await rt.shutdown()
+        assert rt._db_closed_ok is True
+    finally:
+        GenesisRuntime.reset()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_db_close_is_not_a_clean_stop(monkeypatch) -> None:
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+
+    class _FailingDb:
+        async def close(self):
+            raise OSError("disk gone")
+
+    rt._db = _FailingDb()
+    rt._bootstrapped = True
+    try:
+        await rt.shutdown()
+        assert rt._db_closed_ok is False
+    finally:
+        GenesisRuntime.reset()

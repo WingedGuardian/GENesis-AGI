@@ -130,9 +130,15 @@ factories; ordinary session launch keeps its existing selection. Four inert
 `Type=notify` unit templates and bind-before-READY notification are available;
 rendering does not enable them. Qualify actual manager readiness and measured
 start/stop settings before activation. The explicit
-[shared-only transport](mcp-shared-forwarder.md) is available for qualification;
-the local catalog/bookmark union, per-tool stage routing
-and matched measurements remain rollout prerequisites. Constructing the
+[shared-only transport](mcp-shared-forwarder.md) and the ordinary health-read
+frontend are available for qualification. The shipped ceiling is `off`.
+Before a health canary compare all five reads against ordinary stdio with
+matching HOME, database and status paths. Confirm the same seeded data and
+`job_health.source`, and check that the service sees nonempty service status.
+Process-local tracker and cgroup readings can differ. A ready unit alone
+does not establish catalog, path or session capacity compatibility.
+Memory and bookmark routing, writer qualification and matched measurements
+remain rollout prerequisites. Constructing the
 HTTP app or rendering a unit alone is not activation evidence.
 
 Before any of these: the service calls `genesis.caller_context.enter_shared_service()`
