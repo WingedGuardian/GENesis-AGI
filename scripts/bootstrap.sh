@@ -1052,7 +1052,7 @@ else
         # binary alone does not stop the parent shell printing its own
         # "Illegal instruction" diagnostic when the child dies by SIGILL,
         # and SIGILL is never the error message (#4730).
-        if ! { "$OCLI_BIN" --version; } >/dev/null 2>&1; then
+        if ! { OFFICECLI_SKIP_UPDATE=1 "$OCLI_BIN" --version; } >/dev/null 2>&1; then
             echo "  WARNING: OfficeCLI --version check failed — binary may be corrupted or incompatible (deliverable-builder uses pandoc/CSV)" >&2
             rm -f "$OCLI_BIN"
             # Survives update.sh's tail of this output (see the Python path

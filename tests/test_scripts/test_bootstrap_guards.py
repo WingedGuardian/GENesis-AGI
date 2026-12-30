@@ -457,7 +457,9 @@ def test_officecli_guard_is_checksum_based_not_presence_or_version_only():
     # with the binary's output redirected alone: the latter still leaks the
     # parent shell's own "Illegal instruction" diagnostic when the child
     # dies by SIGILL, and SIGILL is never the error message (#4730).
-    assert 'if ! { "$OCLI_BIN" --version; } >/dev/null 2>&1; then' in code
+    # OFFICECLI_SKIP_UPDATE=1 prevents OfficeCLI UpdateChecker from refreshing
+    # user-customized skill files or replacing the pinned binary during the probe.
+    assert 'if ! { OFFICECLI_SKIP_UPDATE=1 "$OCLI_BIN" --version; } >/dev/null 2>&1; then' in code
     assert '"$OCLI_BIN" --version >/dev/null' not in code
     assert code.index('"$OCLI_BIN" --version') > code.index("if _ocli_verify; then")
     # Smoke failure is non-fatal for this optional binary (the section's
