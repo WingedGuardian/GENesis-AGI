@@ -191,6 +191,7 @@ def thread_reply_facts(
     contributor: str,
     owner: str = "",
     bot_logins: set[str] | None = None,
+    unresolved_logins: set[str] | None = None,
     complete: bool = True,
 ) -> dict:
     """Summarize who replied on a thread since a contributor event.
@@ -213,6 +214,7 @@ def thread_reply_facts(
     evidence and survives an incomplete read.
     """
     bots = {b.lower() for b in (bot_logins or set())}
+    unresolved = {u.lower() for u in (unresolved_logins or set())}
     contributor_key = (contributor or "").lower()
     owner_key = (owner or "").lower()
     last_maintainer_reply_at: str | None = None
@@ -238,9 +240,14 @@ def thread_reply_facts(
         if key == contributor_key:
             # The contributor's own follow-up is not "someone engaging".
             continue
-        total_replies += 1
         assoc = row.get("author_association")
-        login_is_bot = _is_bot_login(login) or key in bots
+        user_obj = row.get("user") or row.get("author") or {}
+        row_is_bot_type = isinstance(user_obj, dict) and str(user_obj.get("type") or "").lower() == "bot"
+        login_is_bot = _is_bot_login(login) or row_is_bot_type or key in bots
+        if not login_is_bot and key in unresolved:
+            unreadable_author = True
+            continue
+        total_replies += 1
         login_is_maintainer = (not login_is_bot) and (
             _is_maintainer_assoc(assoc) or (owner_key and key == owner_key)
         )
@@ -487,24 +494,28 @@ class AccountActivityMonitor:
                 )
             processed = window[:max_events]
             classify_failed = False
-            for ev in processed:
-                if ev.actor.lower() == owner.lower():
-                    continue
-                auto = await self._is_automation(ev.actor, denylist)
-                if auto is None:
-                    # Human/bot verdict unresolved (lookup failed) — NEVER drop a
-                    # possible human. Flag the repo so its cursor holds and this
-                    # event re-fetches next tick (dedup absorbs any overlap).
-                    classify_failed = True
-                    continue
-                if auto:
-                    continue
-                did_ping = await self._record_event(ev, mode, denylist)
-                new_events += 1
-                if did_ping:
-                    pinged += 1
-                    details.append(f"PING {repo}#{ev.number} by {ev.actor} ({ev.kind})")
-
+            prev_cache = getattr(self, "_tick_thread_cache", None)
+            self._tick_thread_cache = {}
+            try:
+                for ev in processed:
+                    if ev.actor.lower() == owner.lower():
+                        continue
+                    auto = await self._is_automation(ev.actor, denylist)
+                    if auto is None:
+                        # Human/bot verdict unresolved (lookup failed) — NEVER drop a
+                        # possible human. Flag the repo so its cursor holds and this
+                        # event re-fetches next tick (dedup absorbs any overlap).
+                        classify_failed = True
+                        continue
+                    if auto:
+                        continue
+                    did_ping = await self._record_event(ev, mode, denylist)
+                    new_events += 1
+                    if did_ping:
+                        pinged += 1
+                        details.append(f"PING {repo}#{ev.number} by {ev.actor} ({ev.kind})")
+            finally:
+                self._tick_thread_cache = prev_cache
             # A repo with an unresolved classification holds its cursor entirely
             # (like a poll error): re-poll next tick when the lookup may succeed.
             # Already-recorded events dedup, already-pinged actors stay seen, so
@@ -1398,40 +1409,75 @@ class AccountActivityMonitor:
             return await self._ping_notification(item)
         return False
 
-    async def _reply_bot_logins(
-        self, rows: list[dict], denylist: set[str] | None = None
-    ) -> set[str]:
-        """Automation classification for every distinct login in ``rows``.
-
-        Seeds the configured denylist, then applies the same
-        :meth:`_is_automation` verdict used for event actors (``[bot]``
-        suffix, denylist, Bot/Organization account type) to each replier, so
-        a denylisted user-account bot with a maintainer association is
-        counted as a bot reply, not as maintainer engagement.
-        """
+    async def _reply_automation_verdicts(
+        self,
+        rows: list[dict],
+        denylist: set[str] | None = None,
+        *,
+        since: str = "",
+        contributor: str = "",
+    ) -> tuple[set[str], set[str]]:
+        """Return (bot_logins, unresolved_logins) for in-window reply rows."""
         if denylist is None:
             cfg = steward_cfg.load_config()
             denylist = {d.lower() for d in steward_cfg.str_list(cfg, "automation_denylist")}
         bots = {d.lower() for d in denylist}
+        unresolved: set[str] = set()
+        contributor_key = (contributor or "").lower()
         seen: set[str] = set()
         for row in rows:
+            if since:
+                if not _in_window_time(row, since, "9999-12-31T23:59:59Z"):
+                    continue
+                if not _is_reply_row(row):
+                    continue
             login = _login(row)
             if not login:
                 continue
             key = login.lower()
+            if contributor_key and key == contributor_key:
+                continue
             if key in seen:
                 continue
             seen.add(key)
+            user_obj = row.get("user") or row.get("author") or {}
+            if (
+                key in bots
+                or _is_bot_login(login)
+                or (isinstance(user_obj, dict) and str(user_obj.get("type") or "").lower() == "bot")
+            ):
+                bots.add(key)
+                continue
             try:
-                if await self._is_automation(login, denylist):
+                verdict = await self._is_automation(login, denylist)
+                if verdict is True:
                     bots.add(key)
+                elif verdict is None:
+                    unresolved.add(key)
             except Exception:
                 logger.debug(
                     "github steward: automation classification failed for %s", login, exc_info=True
                 )
-                if key in bots or _is_bot_login(login):
-                    bots.add(key)
+                unresolved.add(key)
+        return bots, unresolved
+
+    async def _reply_bot_logins(
+        self, rows: list[dict], denylist: set[str] | None = None
+    ) -> set[str]:
+        """Backwards-compatible wrapper returning confirmed bot logins."""
+        bots, _ = await self._reply_automation_verdicts(rows, denylist)
         return bots
+
+    async def _cached_thread_comments(self, subject: dict) -> tuple[list[dict], bool]:
+        """Fetch thread comments, reusing a per-tick cache when active."""
+        cache = getattr(self, "_tick_thread_cache", None)
+        key = (str(subject.get("url") or ""), str(subject.get("type") or ""))
+        if cache is not None and key in cache:
+            return cache[key]
+        result = await self._thread_comments(subject)
+        if cache is not None and key[0] and key[1]:
+            cache[key] = result
+        return result
 
     async def _reply_facts_for_event(
         self, ev: ActivityEvent, denylist: set[str] | None = None
@@ -1462,14 +1508,25 @@ class AccountActivityMonitor:
             subject_url, stype = await self._subject_for_event(ev, owner, name)
             if not subject_url or not stype:
                 return unknown
-            rows, complete = await self._thread_comments({"url": subject_url, "type": stype})
-            effective_complete = complete and not _has_unreadable_reply_author(rows, ev.created_at or "")
+            rows, complete = await self._cached_thread_comments({"url": subject_url, "type": stype})
+            bot_logins, unresolved_logins = await self._reply_automation_verdicts(
+                rows,
+                denylist,
+                since=ev.created_at or "",
+                contributor=ev.actor,
+            )
+            effective_complete = (
+                complete
+                and not unresolved_logins
+                and not _has_unreadable_reply_author(rows, ev.created_at or "")
+            )
             facts = thread_reply_facts(
                 rows,
                 since=ev.created_at or "",
                 contributor=ev.actor,
                 owner=owner,
-                bot_logins=await self._reply_bot_logins(rows, denylist),
+                bot_logins=bot_logins,
+                unresolved_logins=unresolved_logins,
                 complete=effective_complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)
@@ -1517,17 +1574,26 @@ class AccountActivityMonitor:
             # No direct subject in stored item; cannot reconstruct reliably.
             return unknown
         try:
-            rows, complete = await self._thread_comments({"url": subject_url, "type": subject_type})
+            rows, complete = await self._cached_thread_comments({"url": subject_url, "type": subject_type})
             owner = (item.get("repo") or "").partition("/")[0]
-            effective_complete = complete and not _has_unreadable_reply_author(
-                rows, item.get("updated_at") or ""
+            bot_logins, unresolved_logins = await self._reply_automation_verdicts(
+                rows,
+                denylist,
+                since=item.get("updated_at") or "",
+                contributor=item.get("actor") or "",
+            )
+            effective_complete = (
+                complete
+                and not unresolved_logins
+                and not _has_unreadable_reply_author(rows, item.get("updated_at") or "")
             )
             facts = thread_reply_facts(
                 rows,
                 since=item.get("updated_at") or "",
                 contributor=item.get("actor") or "",
                 owner=owner,
-                bot_logins=await self._reply_bot_logins(rows, denylist),
+                bot_logins=bot_logins,
+                unresolved_logins=unresolved_logins,
                 complete=effective_complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)

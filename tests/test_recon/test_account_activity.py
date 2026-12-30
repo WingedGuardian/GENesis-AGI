@@ -2791,3 +2791,71 @@ async def test_a_rewritten_commit_is_placed_by_its_committer_date(db, monkeypatc
     )
     _, items = await mon._poll_notifications("me", _SINCE, _WM, _REASONS, set(), 100)
     assert items[0]["actor"] == "outsider" and items[0]["ping"] is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_automation_verdict_preserves_uncertainty_instead_of_human_maintainer():
+    """When _is_automation returns None for a non-bot-suffix reply author with
+    MEMBER association, reply facts must preserve uncertainty (None) rather than
+    reporting maintainer_replied=True."""
+    from unittest.mock import AsyncMock
+
+    from genesis.recon.account_activity import AccountActivityMonitor
+
+    collector = AccountActivityMonitor.__new__(AccountActivityMonitor)
+    collector._thread_comments = AsyncMock(
+        return_value=(
+            [
+                {
+                    "user": {"login": "mystery-app", "type": "User"},
+                    "author_association": "MEMBER",
+                    "created_at": "2026-08-01T10:05:00Z",
+                    "body": "automated check",
+                }
+            ],
+            True,
+        )
+    )
+    collector._is_automation = AsyncMock(return_value=None)
+
+    ev = ActivityEvent(
+        repo="WingedGuardian/GENesis-AGI",
+        kind="pr",
+        node_id="PR_42",
+        number=42,
+        actor="alice",
+        title="test",
+        url="https://github.com/WingedGuardian/GENesis-AGI/pull/42",
+        created_at="2026-08-01T10:00:00Z",
+    )
+    facts = await collector._reply_facts_for_event(ev, denylist=set())
+    assert facts["maintainer_replied"] is None
+    assert facts["reply_facts_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_thread_reads_reused_across_multiple_events_on_same_subject():
+    """Multiple events on the same PR within a single tick share one _thread_comments fetch."""
+    from unittest.mock import AsyncMock
+
+    from genesis.recon.account_activity import AccountActivityMonitor
+
+    collector = AccountActivityMonitor.__new__(AccountActivityMonitor)
+    collector._thread_comments = AsyncMock(return_value=([], True))
+    collector._is_automation = AsyncMock(return_value=False)
+    collector._tick_thread_cache = {}
+
+    for idx, ts in enumerate(("2026-08-01T10:00:00Z", "2026-08-01T10:01:00Z", "2026-08-01T10:02:00Z")):
+        ev = ActivityEvent(
+            repo="WingedGuardian/GENesis-AGI",
+            kind="comment",
+            node_id=f"IC_{idx}",
+            number=99,
+            actor=f"user{idx}",
+            title="comment",
+            url=f"https://github.com/WingedGuardian/GENesis-AGI/pull/99#issuecomment-{idx}",
+            created_at=ts,
+        )
+        await collector._reply_facts_for_event(ev, denylist=set())
+
+    assert collector._thread_comments.await_count == 1
