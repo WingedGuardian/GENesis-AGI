@@ -2223,7 +2223,8 @@ read against the code; other intake evidence keeps its dated basis.
   with a "Split verdict" line, the evaluation's own follow-up says so, and an
   item it leaves without a visible row while the second model recommends
   acting gets one `[SPLIT]` follow-up (only the recommendation word and the
-  two configured model names cross, never the provider-reported one).
+  two model names cross: the model the evaluation ran on and the routing
+  configuration's second-model id, never the provider-reported one).
   Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →

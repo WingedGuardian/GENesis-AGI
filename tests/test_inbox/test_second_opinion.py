@@ -1763,7 +1763,7 @@ async def _check(db, inbox_dir, text, answer=None, *, second_model="gemini-heliu
 
 @pytest.mark.asyncio
 async def test_a_split_puts_its_line_first_and_creates_one_split_row(db, inbox_dir):
-    """A-10, D19: Opus IGNORE, Gemini ADOPT."""
+    """A-10, D19: the evaluation IGNORE, the second model ADOPT."""
     import hashlib
 
     mon, written, rows = await _check(db, inbox_dir, EVAL)
@@ -1799,7 +1799,7 @@ async def test_agreeing_recommendations_add_no_line_and_no_row(db, inbox_dir):
 
 @pytest.mark.asyncio
 async def test_a_split_on_an_item_opus_acts_on_only_marks_its_row(db, inbox_dir):
-    """A-10: Opus ADOPT, Gemini IGNORE: no [SPLIT] row, the reason says so."""
+    """A-10: the evaluation ADOPT, the second model IGNORE: no [SPLIT] row, the reason says so."""
     text = _eval("ADOPT")
     _, written, rows = await _check(db, inbox_dir, text, _answer(recommendation="IGNORE"))
     assert written[0].startswith(f"Split verdict: sonnet ADOPT, gemini-helium IGNORE\n\n{text}")

@@ -370,6 +370,7 @@ async def run_one_batch(
     # model's wording can never trigger a retry, hide an uncovered URL or
     # create a follow-up.
     evaluation_text, differing, second_model = output_text, None, None
+    evaluation_model = None
     # No writer means no file to carry the section: spend nothing.
     if completes and monitor._writer and monitor._config.second_opinion_enabled:
         opinion = await second_opinion.run(

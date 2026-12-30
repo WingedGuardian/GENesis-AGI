@@ -135,7 +135,9 @@ URL or create a follow-up.
 "Split verdict: <evaluation model> <X>, <second model> <Y>" (with several
 items, one line per differing item, "Split verdict (item N): ...", where N
 counts the evaluation's recommendations in order), then the evaluation
-unchanged. `<evaluation model>` is the inbox's `model` setting as written;
+unchanged. `<evaluation model>` is the model the evaluation ran on: the
+inbox's `model` setting, or the fallback model when the setting is not one the
+monitor can use;
 `<second model>` is the model id the routing configuration gives the provider
 that answered (the section's `Model:` line can show a different name: the one
 the provider reports serving). A name that is not 1 to 64 letters, digits or
