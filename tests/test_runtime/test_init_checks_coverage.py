@@ -174,6 +174,7 @@ class TestGuardianProbeMarker:
         import os
         import subprocess
         import sys
+
         from genesis.runtime._capabilities import write_capabilities_file
 
         monkeypatch.setenv("HOME", str(tmp_path))
