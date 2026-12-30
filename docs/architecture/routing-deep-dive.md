@@ -206,7 +206,16 @@ All providers exhausted
     ▼ (hourly expiry job, `dead_letter_expiry`)
     └── older than its TTL → status: "expired"
         (1h for judge calls, 6h for other exhausted chains, 72h otherwise)
+    │
+    ▼ (same job, after expiry)
+    └── finished ("expired" or "replayed") and written more than
+        FINISHED_RETENTION_DAYS (7) days ago → row deleted
+        (batches of 200, secure_delete on; pending rows are never deleted)
 ```
+
+Each row holds the failed call's full prompt, so finished rows are deleted
+after a week rather than kept for good. Seven days matches the widest range
+of the dashboard's Errors view, which lists rows of any status.
 
 Pending rows feed the health snapshot: the queue depth, the "stuck" alert
 (rows pending past their TTL) and the enqueue-rate storm alert. The recovery
@@ -284,8 +293,10 @@ Asyncio serialization is cheap. Without it, thundering herd after a primary fail
 cascades to every fallback simultaneously. One failing provider becomes three.
 
 **Why DLQ over drop?**
-Non-critical operations (reflection, surplus) tolerate delayed execution. DLQ ensures
-nothing is permanently lost without explicit expiration policy.
+A failure that leaves no trace cannot be counted or alerted on. The DLQ keeps a
+record of every exhausted chain for a week, long enough for the health
+snapshot's alerts and the dashboard's Errors view, and then deletes it. It does
+not keep the work for later: nothing replays a row.
 
 ---
 
