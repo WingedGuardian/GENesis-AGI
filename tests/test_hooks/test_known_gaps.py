@@ -155,6 +155,9 @@ def test_state_reads_the_section_as_the_convention_defines_it(body, kind, parse)
         # HTML blocks are read for their text, comments and tags removed
         ("## Known gaps\n\n<div>a gap, because Z</div>\n", "stated"),
         ("## Known gaps\n\n<div>None.</div>\n", "none"),
+        ("## Known gaps\n\n<div>&nbsp;</div>\n", "empty"),
+        ("## Known gaps\n\n<div>N&#111;ne.</div>\n", "none"),
+        ("## Known gaps\n\n<div>a &lt;b&gt; gap</div>\n", "stated"),
         # the heading must START with "Known gaps"; format characters in it are ignored
         ("## Our known gaps\nNone.\n", "missing"),
         ("## Known\u200b gaps\nNone.\n", "none"),
@@ -176,7 +179,8 @@ def test_the_label_pattern_runs_in_linear_time():
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); import known_gaps as k; "
         "k.LABEL.match('Closes ' + '#1 ' * 2000 + 'x'); "
-        "k.LABEL.match('Closes ' + '#123/4' * 2000 + ' x')"
+        "k.LABEL.match('Closes ' + '#123/4' * 2000 + ' x'); "
+        "k._TAG.sub('', '<' * 200000)"
     )
     subprocess.run(
         [sys.executable, "-c", code, str(REPO_ROOT / "scripts" / "hooks")], check=True, timeout=20

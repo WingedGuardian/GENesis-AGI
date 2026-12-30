@@ -40,6 +40,7 @@ contains the word that makes the queue sweep count a row as blocking.
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from collections.abc import Callable
@@ -82,7 +83,9 @@ LABEL = re.compile(
 # A label line is short; a longer line is text and never reaches LABEL.
 _LABEL_MAX = 500
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-_TAG = re.compile(r"<[^>\n]*>")
+# A tag never contains `<`, so a scan stops at the next opener: one line of
+# unmatched `<` is read once, not once per opener.
+_TAG = re.compile(r"<[^<>\n]*>")
 _NONE = re.compile(r"none\.?", re.IGNORECASE)
 
 
@@ -142,7 +145,9 @@ def state(body: str | None, parse: Callable[[str], list] | None) -> tuple[str, s
                 if text := _text(line):
                     texts.append(text)
         elif level and tok.type == "html_block":
-            for line in _TAG.sub("", _COMMENT.sub("", tok.content)).split("\n"):
+            # Entities decoded after the tags go, as the browser shows them, so
+            # `&nbsp;` alone is no text and `N&#111;ne.` is None.
+            for line in html.unescape(_TAG.sub("", _COMMENT.sub("", tok.content))).split("\n"):
                 if text := _text(line):
                     texts.append(text)
         i += 1
