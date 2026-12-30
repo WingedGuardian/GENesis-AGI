@@ -313,7 +313,15 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             try:
                 squash = _is_squash(sha, n, lambda n=n: _commit_count(repo, n))
-                diff = _git("diff", "--no-color", "--submodule=short", "-M", f"{sha}^1", sha)
+                diff = _git(
+                    "diff",
+                    "--no-color",
+                    "--submodule=short",
+                    "-M",
+                    *pr_shape.DIFF_PREFIXES,
+                    f"{sha}^1",
+                    sha,
+                )
             except subprocess.CalledProcessError:
                 excluded["diff_error"] += 1
                 continue

@@ -576,6 +576,11 @@ def parse_shape(body: str | None) -> str | None:
     return None
 
 
+# Keep both Git callers on the same paths even with diff.noprefix or
+# diff.mnemonicPrefix set in the local configuration.
+DIFF_PREFIXES = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(base: str, head: str = "HEAD", cwd: str | None = None) -> str | None:
     """``git diff -M <base>...<head>`` through review_scope's hardened runner, or None.
 
@@ -583,7 +588,9 @@ def branch_diff(base: str, head: str = "HEAD", cwd: str | None = None) -> str | 
     ``diff`` forms write lines git's patch format has no place for, which the
     parser would mark unparseable."""
     scope = _load_sibling("review_scope.py", "_review_scope_for_pr_shape")
-    return scope._git(["diff", "--no-color", "--submodule=short", "-M", f"{base}...{head}"], cwd)
+    return scope._git(
+        ["diff", "--no-color", "--submodule=short", "-M", *DIFF_PREFIXES, f"{base}...{head}"], cwd
+    )
 
 
 _EXPECT_KEYS = ("additions", "deletions", "changedFiles")

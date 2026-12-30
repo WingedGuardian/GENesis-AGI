@@ -58,6 +58,21 @@ def test_expect_accepts_a_real_git_type_change(tmp_path, git, old_mode, new_mode
     assert result["by_file"] == {path: 2}
 
 
+def test_branch_diff_keeps_both_sides_without_configured_prefixes(
+    git, tmp_path, monkeypatch, capsys
+):
+    git("config", "diff.noprefix", "true")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.org")
+    old = _tree(git, ("120000", b"link", b"target"))
+    new = _tree(git, ("100644", b"link", b"new line\n" * 1001))
+    base = git("commit-tree", old, "-m", "link").decode().strip()
+    head = git("commit-tree", new, "-p", base, "-m", "file").decode().strip()
+    monkeypatch.chdir(tmp_path)
+    assert ps.main(["--base", base, "--head", head]) == 0
+    assert capsys.readouterr().out.strip() == "1002 override"
+
+
 def test_distinct_git_names_with_the_same_display_spelling(git):
     old = _tree(git)
     new = _tree(git, ("100644", b"\xff.py", b"a\n"), ("100644", rb"\377.py", b"b\n"))
