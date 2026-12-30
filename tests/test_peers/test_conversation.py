@@ -282,7 +282,7 @@ def _fallback_turn(b, tool_turn, monkeypatch):
     async def selected_turn(invocation, **kwargs):
         if invocation.disable_tools:
             if not invocation.anthropic_base_url:
-                raise CCQuotaExhaustedError("synthetic refusal")
+                raise CCQuotaExhaustedError("usage limit reached")
             await kwargs["on_event"](
                 StreamEvent(
                     "init",

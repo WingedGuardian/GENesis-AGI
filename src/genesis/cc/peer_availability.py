@@ -624,6 +624,10 @@ def _exception_signal_text(exc: BaseException) -> str:
 
 
 def _is_stream_rate_limit_rejection(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCReplayUnsafeError
+
+    if isinstance(exc, CCReplayUnsafeError):
+        return False
     raw_event = getattr(exc, "raw_event", None)
     if isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event":
         from genesis.cc.provider_readiness import rate_limit_rejected

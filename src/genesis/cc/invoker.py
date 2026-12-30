@@ -3104,10 +3104,11 @@ class CCInvoker:
         # ("Server is temporarily limiting requests (not your usage limit)")
         # must not match the "usage limit" quota pattern below: that parks on
         # the hours-long quota horizon for a transient capacity condition.
+        structured_raw = "\n".join(part for part in pattern_parts if part) or combined
         if "not your usage limit" in lower or "temporarily limiting requests" in lower:
-            return CCRateLimitError(stderr_text or stdout_text, raw_text=combined)
+            return CCRateLimitError(stderr_text or stdout_text, raw_text=structured_raw)
         if any(p in lower for p in _QUOTA_PATTERNS):
-            return CCQuotaExhaustedError(stderr_text or stdout_text, raw_text=combined)
+            return CCQuotaExhaustedError(stderr_text or stdout_text, raw_text=structured_raw)
         # Provider overload (HTTP 529) in free text: "API Error: 529 Overloaded.
         # This is a server-side issue, usually temporary", "Repeated 529
         # Overloaded errors", or the API body type ``overloaded_error``. The

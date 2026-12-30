@@ -1422,3 +1422,36 @@ def test_invalid_utf8_is_corrupt_state_never_a_repaired_identity(tmp_path):
     # Self-heal: the next record OVERWRITES the poisoned file.
     assert PA.note_success("peer-x") is True
     assert set(PA.read()) == {"peer-x"}
+
+
+def test_structured_quota_error_field_retains_evidence_for_provider_refusal():
+    """A streaming CLI result whose quota wording lives only in errors[] must
+    still satisfy _is_provider_refusal when error_text is generic (e.g. CC error)."""
+    from genesis.cc.invoker import CCInvoker
+    from genesis.cc.peer_availability import _is_provider_refusal
+
+    invoker = CCInvoker()
+    exc = invoker._classify_error(
+        "CC error\n",
+        result={"is_error": True, "errors": ["usage limit reached"]},
+    )
+    assert type(exc).__name__ == "CCQuotaExhaustedError"
+    assert _is_provider_refusal(exc) is True
+
+
+def test_memory_pressure_wrapper_over_rate_limit_event_is_not_provider_refusal():
+    """CCMemoryPressureError copies raw_event from its cause for observability
+    but is a local replay-unsafe abort, never a provider capacity refusal."""
+    from types import SimpleNamespace
+
+    from genesis.cc.exceptions import CCMemoryPressureError, CCRateLimitError
+    from genesis.cc.peer_availability import _is_provider_refusal
+
+    rejected_event = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected"},
+    }
+    cause = CCRateLimitError("CC rate limited (stream event)", raw_event=rejected_event)
+    evidence = SimpleNamespace(correlated=True, oom_kill_delta=1)
+    exc = CCMemoryPressureError(evidence, cause=cause)
+    assert _is_provider_refusal(exc) is False
