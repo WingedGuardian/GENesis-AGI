@@ -8,8 +8,10 @@ used by CODE-type task steps (Amendment #7).
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -394,26 +396,51 @@ async def is_registered_worktree(wt_path: Path, repo_root: Path) -> bool:
     False means this path is not verified as this repository's live worktree.
     Creation callers must independently refuse retained refs and occupied paths
     rather than infer that the branch is disposable. Anything that cannot be
-    READ raises StaleWorktreeError instead of reading as False.
+    READ raises StaleWorktreeError instead of reading as False: a directory the
+    process cannot search is EACCES, not evidence that nothing is there.
     """
     dot_git = wt_path / ".git"
-    if wt_path.is_symlink() or not dot_git.is_file():
-        return False  # a symlink, an orphan, or its own repository: not a linked worktree
 
     def unreadable(what: str) -> StaleWorktreeError:
         return StaleWorktreeError(
             f"the worktree for this task, {wt_path}, was left in place: {what} could not be read"
         )
 
+    # A missing path, symlink, orphan or own repository is a definite False;
+    # only a lookup that fails for another reason is unreadable. stat()/lstat()
+    # directly, not is_symlink()/is_file(): Python 3.14 makes those helpers
+    # return False for every OSError (PermissionError included), which would
+    # read an unsearchable live worktree as simply absent instead of raising.
+    try:
+        if stat.S_ISLNK(wt_path.lstat().st_mode):
+            return False  # a symlink: not a linked worktree
+        if not stat.S_ISREG(dot_git.stat().st_mode):
+            return False  # an orphan, or its own repository: not a linked worktree
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # missing, or a path component is not a directory
+    except ValueError:
+        return False  # an unencodable path is invalid, as the helpers treat it
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return False  # a symlink loop: not a linked worktree
+        raise unreadable("its directory") from None
+
     # One value per git call: a path may contain a newline.
-    rc, admin = await _git_read(wt_path, "rev-parse", "--absolute-git-dir")
-    rc2, common = await _git_read(
-        repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
-    )
+    try:
+        rc, admin = await _git_read(wt_path, "rev-parse", "--absolute-git-dir")
+        rc2, common = await _git_read(
+            repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+    except OSError:
+        raise unreadable("its git directory") from None
     if rc != 0 or rc2 != 0:
         raise unreadable("its git directory")
     admin_dir = Path(admin)
-    if admin_dir.parent.resolve() != Path(common).resolve() / "worktrees":
+    try:
+        same_admin = admin_dir.parent.resolve() == Path(common).resolve() / "worktrees"
+    except OSError:
+        raise unreadable("its git directory") from None
+    if not same_admin:
         return False  # not one of this repository's linked worktrees
     try:
         back = (admin_dir / "gitdir").read_text(errors="surrogateescape").rstrip("\n")
@@ -426,7 +453,10 @@ async def is_registered_worktree(wt_path: Path, repo_root: Path) -> bool:
     back_link = Path(back)
     if not back_link.is_absolute():
         back_link = admin_dir / back_link
-    return _as_named(back_link) == _as_named(wt_path) / ".git"
+    try:
+        return _as_named(back_link) == _as_named(wt_path) / ".git"
+    except OSError:
+        raise unreadable("its path") from None
 
 
 async def cleanup_worktree(

@@ -137,8 +137,8 @@ def test_gitnexus_pin_is_single_sourced_and_current():
 
     GitNexus storage formats move with releases.  On 2026-09-16 a successful
     1.6.12 rebuild (storage v42) was made unreadable when bootstrap reinstalled
-    the older 1.6.8 pin (storage v41).  Keep one reviewed pin and require both
-    install paths to consume it.
+    the older 1.6.8 pin (storage v41). Keep the rollback pin but never install
+    GitNexus during ordinary install or upgrade.
     """
     version_file = REPO_ROOT / "scripts" / "lib" / "gitnexus_version.sh"
     version_text = version_file.read_text()
@@ -153,19 +153,8 @@ def test_gitnexus_pin_is_single_sourced_and_current():
 
     for relative in ("scripts/install.sh", "scripts/bootstrap.sh"):
         text = (REPO_ROOT / relative).read_text()
-        source = 'source "$_gitnexus_pin_file"'
-        assert source in text
-        assert text.index('if [ -r "$_gitnexus_pin_file" ]; then') < text.index(source)
-        assert text.index(source) < text.index("if genesis_gitnexus_ensure_pin;")
-        assert "genesis_gitnexus_ensure_pin" in text
-        assert not re.search(r"gitnexus@[0-9]+\.[0-9]+\.[0-9]+", text), (
-            f"{relative} carries a second GitNexus version literal"
-        )
-
-    bootstrap = (REPO_ROOT / "scripts" / "bootstrap.sh").read_text()
-    assert bootstrap.index("UPDATE_STATE=") < bootstrap.index(
-        'source "$_gitnexus_pin_file"'
-    ), "an optional pin helper must not preempt interrupted-update recovery"
+        assert "genesis_gitnexus_ensure_pin" not in text, relative
+        assert "gitnexus@" not in text, relative
 
 
 def test_installers_enforce_the_pinned_tools_node_floor():
@@ -463,31 +452,19 @@ def test_gitnexus_resolver_finds_npm_prefix_outside_path(tmp_path):
     assert result.stdout.strip() == str(gitnexus)
 
 
-def test_gitnexus_callers_preserve_ensure_pin_status():
+def test_graph_clients_are_absent_from_automatic_claude_setup():
     for relative in ("scripts/install.sh", "scripts/bootstrap.sh"):
         text = (REPO_ROOT / relative).read_text()
-        assert "if ! genesis_gitnexus_ensure_pin" not in text
-        assert re.search(
-            r"if genesis_gitnexus_ensure_pin; then.*?else\s+_gitnexus_rc=\$\?",
-            text,
-            re.DOTALL,
-        ), relative
+        assert "run-gitnexus" not in text, relative
+        assert "run-codebase-memory" not in text, relative
+        assert '_register_mcp "gitnexus"' not in text, relative
+        assert '_register_mcp "codebase-memory-mcp"' not in text, relative
 
 
-def test_gitnexus_registration_always_drift_heals_to_fail_closed_launcher():
-    for relative in ("scripts/install.sh", "scripts/bootstrap.sh"):
-        text = (REPO_ROOT / relative).read_text()
-        registration = '_register_mcp "gitnexus" "user"'
-        assert registration in text
-        # Bound the slice at the registration CALL: extending to end-of-file
-        # lets a later unrelated `-x` check satisfy the assertion even when the
-        # GitNexus guard itself is gone.
-        start = text.rfind("if ", 0, text.index(registration))
-        end = text.index("\n", text.index(registration)) + 1
-        registration_block = text[start:end]
-        assert '-x "$' in registration_block
-        assert ".claude/mcp/run-gitnexus" in registration_block
-        assert "_GITNEXUS_PIN_READY" not in registration_block
+def test_graph_client_reminders_are_not_registered():
+    hooks = json.loads((REPO_ROOT / ".claude/settings.json").read_text())["hooks"]
+    assert "cbm-session-reminder.sh" not in json.dumps(hooks)
+    assert "cbm-discovery-gate.sh" not in json.dumps(hooks)
 
 
 
@@ -579,40 +556,11 @@ def test_the_resolver_pattern_does_not_backtrack_exponentially():
     )
 
 
-def test_installers_still_register_cbm_to_the_launcher_while_disabled():
-    """Registration is not launching, and skipping it preserved real drift.
-
-    Distinct from the gitnexus registration test above and from
-    `test_installers_do_not_run_cbm_installer_while_kill_switch_is_active`:
-    this is about CBM REGISTRATION while the sentinel is present, not about
-    running its installer.
-
-    When the kill switch is active, skipping the registration block leaves a
-    PRE-EXISTING registration pointing at the bare `codebase-memory-mcp` binary
-    untouched — which bypasses the launcher entirely, starts the uncapped raw
-    server in the next session, and stays uncapped after the sentinel is removed
-    until somebody runs the installer again. That stale registration is exactly
-    the drift `scripts/lib/mcp_register.sh` exists to repair.
-
-    Registering while disabled is safe because the launcher is FAIL-CLOSED on
-    the sentinel, which this test also pins — the argument only holds while that
-    remains true, so it is asserted rather than assumed.
-    """
+def test_graph_client_rollback_still_requires_managed_admission():
     launcher = (REPO_ROOT / ".claude" / "mcp" / "run-codebase-memory").read_text()
     assert 'scripts/codebase_managed.py" launch' in launcher
     helper = (REPO_ROOT / "scripts/codebase_managed.py").read_text()
     assert 'sentinel_armed(config["sentinel"])' in helper
-    # Native query and frontend suites exercise the configured sentinel against
-    # actual admission. Both real registration loops run while it is present in
-    # test_run_codebase_memory_launcher.py, including a stale raw registration.
-
-    for relative in ("scripts/install.sh", "scripts/bootstrap.sh"):
-        text = (REPO_ROOT / relative).read_text()
-        assert "registration skipped (machine kill switch active)" not in text, (
-            f"{relative} still skips registration while disabled, leaving a stale "
-            "direct-binary registration in place"
-        )
-        assert "run-codebase-memory" in text, relative
 
 
 def _resolver(tmp_path, script: str, env_extra: dict | None = None):

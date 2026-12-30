@@ -476,16 +476,6 @@ class SurplusScheduler:
             max_instances=1,
             misfire_grace_time=3600,
         )
-        # GitNexus reindex: Mon & Thu 5am local (~72h apart).
-        # Uses CronTrigger (not IntervalTrigger) — IntervalTrigger resets
-        # on restart and would never fire if server restarts more often.
-        self._scheduler.add_job(
-            self.run_gitnexus_reindex,
-            CronTrigger(day_of_week="mon,thu", hour=5, timezone=user_timezone()),
-            id="gitnexus_reindex",
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
         # Infrastructure body-schema refresh: daily 6:20am local. CronTrigger
         # (daily > 1h — IntervalTrigger would reset on restart). Cheap when
         # nothing changed: unchanged section hashes skip all LLM annotation.
@@ -496,10 +486,7 @@ class SurplusScheduler:
             max_instances=1,
             misfire_grace_time=3600,
         )
-        # GitNexus CLAUDE.md strip: hourly. Decoupled from the reindex job above —
-        # out-of-band reindexes (GitNexus's own staleness `analyze`) also re-inject
-        # the block but never run that job's post-strip, so without this the block
-        # would persist in CLAUDE.md until the next Mon/Thu reindex.
+        # Keep marker cleanup for legacy installs. It never starts GitNexus.
         self._scheduler.add_job(
             self.run_gitnexus_strip,
             CronTrigger(minute=0, timezone=user_timezone()),
@@ -927,10 +914,6 @@ class SurplusScheduler:
     async def run_dream_synthesis_drain(self) -> None:
         """Drain a bounded slice of the dream-cycle synthesis worklist (daily 8am)."""
         await dream_jobs.run_dream_synthesis_drain()
-
-    async def run_gitnexus_reindex(self) -> None:
-        """Reindex the GitNexus code graph (Mon & Thu 5am UTC)."""
-        await gitnexus_jobs.run_gitnexus_reindex()
 
     async def run_gitnexus_strip(self) -> None:
         """Strip GitNexus's auto-injected block from CLAUDE.md (hourly + on startup)."""

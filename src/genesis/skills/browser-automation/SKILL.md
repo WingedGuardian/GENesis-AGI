@@ -26,8 +26,8 @@ so after a failure take the layer from the call you made.
   anything that only needs reading.
 - `web_fetch` with `backend="auto"` tries TinyFish (renders JavaScript) when
   `API_KEY_TINYFISH` is set, then Scrapling (plain httpx if Scrapling is not
-  installed), then, only on a challenge page, Ladder and Crawl4AI.
-  `backend="crawl4ai"` forces local JS rendering when Crawl4AI is installed.
+  installed). A challenge page comes back as fetched: the local browser
+  backend (`backend="crawl4ai"`) is not available in this version.
 - `backend="firecrawl"` is PAID and never part of `auto`: ask the user first.
 - `web_fetch` wraps every string in its result in `<external-content>`
   markers. `web_search` wraps only the result snippets, and only on the

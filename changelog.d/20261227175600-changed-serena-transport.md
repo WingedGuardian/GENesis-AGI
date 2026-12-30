@@ -1,0 +1,1 @@
+- Shared Claude connections to Serena now use the provider SDK to keep idle sessions alive and match expiry errors to requests. Set `GENESIS_SERENA_SDK_STDIO=0` and reconnect to use Terse again. Native worktrees and Codex keep their existing transports.

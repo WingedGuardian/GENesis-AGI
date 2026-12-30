@@ -104,8 +104,6 @@ _CACHE_TARGETS: list[CacheTarget] = [
                 HOME / ".cache" / "codebase-memory-mcp", "last_resort"),
     CacheTarget("code-graph cache (forces reindex)",
                 HOME / ".cache" / "code-graph", "last_resort"),
-    CacheTarget("GitNexus index (forces reanalyze)",
-                HOME / "genesis" / ".gitnexus", "last_resort"),
 ]
 
 
@@ -281,7 +279,7 @@ def _drop_index_marker() -> bool:
             sys.path.insert(0, lib)
         import index_marker  # stdlib-only sibling
 
-        index_marker.write_marker(str(HOME / "genesis"), tools="both", mode="fast")
+        index_marker.write_marker(str(HOME / "genesis"), tools="cbm", mode="fast")
         _log(f"Queued idle reindex marker for {HOME / 'genesis'} before index DB clear")
         return True
     except Exception as exc:  # noqa: BLE001 — best-effort, never block reclaim

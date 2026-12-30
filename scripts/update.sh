@@ -3360,13 +3360,22 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         # nothing wrong", and handing that back for a check that did not happen is
         # precisely the defect being fixed here: the old code trusted a key that was
         # not there and therefore always said "clean".
-        SERVER_PID="$(systemctl --user show genesis-server.service -p MainPID --value 2>/dev/null || true)"
+        _RESTART_SHAPE=""
+        if [ -n "${_SERVER_DIRECT_PID:-}" ]; then
+            SERVER_PID="$_SERVER_DIRECT_PID"
+        elif [[ " ${WERE_RUNNING[*]:-} " == *" genesis-bridge "* ]] \
+            && [[ " ${WERE_RUNNING[*]:-} " != *" genesis-server "* ]]; then
+            SERVER_PID=""
+            _RESTART_SHAPE="bridge-only"
+        else
+            SERVER_PID="$(systemctl --user show genesis-server.service -p MainPID --value 2>/dev/null || true)"
+        fi
         # The check lives in scripts/lib/manifest_delta.py, so every deploy path
         # judges a restart the same way. This run executes the copy it read at
         # startup (MANIFEST_DELTA_PY): the verifier must be the version this run
         # started with, never one the merge replaced under it.
         if ! DEGRADED=$(SERVER_PID="$SERVER_PID" SERVER_PID_BEFORE="$SERVER_PID_BEFORE" \
-                        MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
+                        RESTART_SHAPE="$_RESTART_SHAPE" MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
 ); then
             # The interpreter itself failed (absent python3, OOM). Unknown, not clean.
             DEGRADED="check:manifest-interpreter-failed"

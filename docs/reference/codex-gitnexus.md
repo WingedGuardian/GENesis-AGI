@@ -1,6 +1,11 @@
-# GitNexus in Codex
+# GitNexus in Codex (disabled by default)
 
-The trusted project `.codex/config.toml` connects `gitnexus` using
+The trusted project `.codex/config.toml` sets `enabled = false` for GitNexus.
+Install and bootstrap leave existing binaries and indexes in place and no
+longer install or register it. To retire existing account-level registrations
+and hooks, follow the [upgrade checklist](codebase-managed.md#retire-legacy-graph-clients).
+
+For supervised rollback the project preserves the `gitnexus` profile using
 `bash .claude/mcp/run-gitnexus mcp` from the workspace. The launcher reuses
 `scripts/lib/gitnexus_version.sh`: it requires the installed pinned package and
 supported Node runtime, and refuses missing, conflicting or mismatched installs.
@@ -22,28 +27,28 @@ replace a user-level command and argument list; user-level per-server environmen
 settings can still merge. This configuration is not an environment sandbox.
 
 GitNexus is snapshot-based. Check its reported commit and staleness before
-using results for a current-code claim. Follow the repository's code-intelligence
-guidance for index refresh; linked worktrees use live symbol tools rather than
-starting another index build. This connection does not certify index freshness.
+using results for a current-code claim. Use live symbol tools in linked
+worktrees. This connection does not certify index freshness.
 
 For startup failures, run `.claude/mcp/run-gitnexus --version` from the checkout
-and read its refusal diagnostic. Correct the installation or Node selection
-through the existing GitNexus setup path; do not replace the launcher with an
+and read its refusal diagnostic. Check the retained version pin and Node
+selection before rollback. Do not replace the launcher with an
 unpinned `npx` command. An optional server failing to start does not make its
 tools available merely because Codex itself started.
 
-GitNexus remains optional for project startup. In the Codex 0.163.0 native
+In the Codex 0.163.0 native
 qualification, an immediate scripted first CLI turn did not expose the optional
-server's tools. Jobs that need GitNexus on that first turn should explicitly
-require it:
+server's tools. For a supervised rollback with the retained binary and index,
+enable and require the server for one invocation.
 
 ```bash
-codex -c mcp_servers.gitnexus.required=true exec 'YOUR TASK'
+codex -c mcp_servers.gitnexus.enabled=true -c mcp_servers.gitnexus.required=true exec 'YOUR TASK'
 ```
 
 This override makes GitNexus startup a requirement for that invocation, so a
 missing or mismatched installation can prevent it from starting. The native
-tests exercise this CLI override, a required disposable app-server profile,
+tests explicitly enable their disposable project profile and exercise the
+CLI's required override, a required disposable app-server profile,
 and an optional app-server connection and direct tool call after startup.
 
 The opt-in `tests/test_hooks/test_codex_gitnexus_native.py` qualifies installed
