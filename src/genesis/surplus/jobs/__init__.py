@@ -7,5 +7,5 @@ and tests are unaffected by the extraction.
 - ``gates``    — cooldown-gated enqueue jobs (``schedule_*`` / brainstorm check)
 - ``runners``  — direct-run jobs delegating to wired components
 - ``dream``    — the weekly dream-cycle pair (clustering + daily drain)
-- ``gitnexus`` — GitNexus reindex + CLAUDE.md block strip
+- ``gitnexus`` — remove legacy instruction markers from CLAUDE.md and AGENTS.md
 """

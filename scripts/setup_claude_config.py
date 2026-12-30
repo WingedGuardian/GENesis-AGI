@@ -467,7 +467,7 @@ def configure_global_settings(genesis_root: Path, dry_run: bool) -> None:
 
 
 def trigger_indexing(genesis_root: Path, dry_run: bool) -> None:
-    """Queue a code-intelligence index request (non-blocking, idle-gated).
+    """Queue a Codebase Memory index request (non-blocking, idle-gated).
 
     Writes an index-request marker (scripts/lib/index_marker.py); the
     genesis-code-intel.timer runner reindexes when the box is idle. We do NOT
@@ -496,7 +496,7 @@ def trigger_indexing(genesis_root: Path, dry_run: bool) -> None:
     try:
         import index_marker  # stdlib-only
 
-        index_marker.write_marker(str(genesis_root), tools="both", mode="fast")
+        index_marker.write_marker(str(genesis_root), tools="cbm", mode="fast")
         print("\nCode intelligence: initial index queued (idle-gated runner)")
     except Exception as exc:  # noqa: BLE001 — never fail setup on a queue write
         print(f"\nCode intelligence: could not queue index request ({exc})")

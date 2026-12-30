@@ -7,6 +7,8 @@ user slice with memory accounting and `ManagedOOMMemoryPressure=auto`. They do
 not enable a new OOM monitor or set the routing option. Typed (queued) runs
 read it from the installed runner unit's environment, not the calling shell
 (docs/reference/codebase-managed.md, "Native environment and policy source").
+Slice routing does not enable GitNexus indexing. The timer skips its requests
+unless explicitly enabled for [rollback](codebase-managed.md#gitnexus-retirement-and-rollback).
 
 The scope probe and batch launch use the same slice. Each actual batch verifies
 its kernel cgroup membership and exact generated scope name before executing

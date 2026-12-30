@@ -1232,7 +1232,7 @@ CI_LOG="$HOME/.genesis/code-intelligence-setup.log"
 mkdir -p "$(dirname "$CI_LOG")"
 if [ -f "$REPO_DIR/scripts/lib/index_marker.py" ]; then
     if python3 "$REPO_DIR/scripts/lib/index_marker.py" write \
-        --repo "$REPO_DIR" --tools both --mode fast >> "$CI_LOG" 2>&1; then
+        --repo "$REPO_DIR" --tools cbm --mode fast >> "$CI_LOG" 2>&1; then
         echo "    + code intelligence: initial index queued (idle-gated runner)"
     else
         echo "    WARNING: could not queue initial code intelligence index (see $CI_LOG)"

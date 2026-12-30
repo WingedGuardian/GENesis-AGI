@@ -173,9 +173,11 @@ the exact claim nonce. The importer coalesces enqueue events and applies an
 outcome only to its matching inflight generation. Duplicate identical outcomes
 are idempotent; conflicting outcomes fail closed to one bounded retry rather
 than choosing a winner by file order. Database corruption and non-contention I/O
-errors still propagate instead of being mislabeled as lock pressure. The async
-GitNexus scheduling job performs marker I/O in a worker thread so waiting does
-not stall the Genesis event loop. Last-resort disk reclamation establishes a
+errors still propagate instead of being mislabeled as lock pressure. The
+GitNexus scheduling job has been retired. The runner reconciles prior work
+and leaves GitNexus requests pending unless the operator explicitly enables
+[rollback](../reference/codebase-managed.md#gitnexus-retirement-and-rollback).
+Last-resort disk reclamation preserves the GitNexus store and establishes a
 durable SQLite or spool rebuild request before deleting an index cache;
 installation reports queue failure instead of claiming success if neither can
 be recorded. It preflights target safety and nonzero size before queueing, so an

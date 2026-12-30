@@ -2689,7 +2689,10 @@ the shared banner is not an assertion about all concurrent sessions.
   or unattended resource-failure readiness. See
   `docs/reference/codebase-managed.md`.
   The prepared typed timer tail calls the captured original owner and accepts
-  only complete, context-bound native outcomes. GitNexus selection captures
+  only complete, context-bound native outcomes. Automated requests target
+  Codebase Memory. GitNexus recovery still reconciles existing work, but new
+  timer claims require `GENESIS_GITNEXUS_INDEXING=1` for supervised rollback.
+  GitNexus selection captures
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
