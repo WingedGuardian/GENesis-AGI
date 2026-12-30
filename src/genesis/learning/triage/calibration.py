@@ -165,9 +165,23 @@ class TriageCalibrator:
             return None
 
         # 5. Cap the diff against the current file instead of accepting a full
-        # rewrite. A candidate that would drop required depth coverage is
+        # rewrite. If an existing file is present on disk but its table cannot
+        # be parsed, fail closed instead of treating it as empty and bypassing
+        # the cap. A candidate that would drop required depth coverage is also
         # rejected and the current file is kept.
         old_examples = self._parse_calibration_examples(current_calibration)
+        if current_calibration.strip() and not old_examples:
+            logger.warning(
+                "Existing calibration file has no parseable examples — keeping current file"
+            )
+            if self._event_bus:
+                await self._event_bus.emit(
+                    subsystem=Subsystem.LEARNING,
+                    severity=Severity.WARNING,
+                    event_type=LEARNING_EVENTS["CALIBRATION_SKIPPED"],
+                    message="Existing calibration table unreadable; keeping current file",
+                )
+            return None
         capped = self._cap_changed_examples(old_examples, rules.examples)
         if capped is None:
             logger.warning("Capped calibration lost required depth coverage — keeping current file")
@@ -215,48 +229,85 @@ class TriageCalibrator:
     ) -> list[dict] | None:
         """Merge at most _MAX_CHANGED_EXAMPLES edits from the candidate into the old set.
 
-        Removals are not applied: an example the candidate dropped stays, because
-        a deletion is as large a change as a rewrite. Returns None when the merged
-        set no longer covers every required depth (the caller keeps the old file).
+        Preserves distinct existing rows even when normalized scenario keys collide.
+        Omitted examples stay unless the table is already at _MAX_EXAMPLES and the
+        candidate proposes a replacement within budget that preserves depth coverage.
+        Returns None when the merged set no longer covers every required depth.
         """
         if not old_examples:
             return new_examples
 
-        old_by_key = {self._example_key(ex): ex for ex in old_examples}
-        merged: list[dict] = []
-        merged_keys: set[str] = set()
-        seen_old: set[str] = set()
-        budget = _MAX_CHANGED_EXAMPLES
-        # Room for genuinely new scenarios; replacements do not grow the file.
-        room = max(0, _MAX_EXAMPLES - len(old_examples))
+        old_buckets: dict[str, list[int]] = {}
+        for idx, ex in enumerate(old_examples):
+            old_buckets.setdefault(self._example_key(ex), []).append(idx)
 
-        def append(example: dict, key: str) -> None:
-            if key not in merged_keys:
-                merged.append(example)
-                merged_keys.add(key)
+        matched_old_indices: set[int] = set()
+        merged: list[dict] = []
+        seen_new_keys: set[str] = set()
+        pending_new: list[dict] = []
+        budget = _MAX_CHANGED_EXAMPLES
+        room = max(0, _MAX_EXAMPLES - len(old_examples))
 
         for example in new_examples:
             key = self._example_key(example)
-            if key in merged_keys:
-                continue
-            old = old_by_key.get(key)
-            if old is not None:
-                seen_old.add(key)
-            if old is not None and self._same_example(old, example):
-                append(old, key)
-            elif budget > 0 and (old is not None or room > 0):
-                append(example, key)
-                budget -= 1
-                if old is None:
+            bucket = old_buckets.get(key)
+            if bucket:
+                candidates = [i for i in bucket if i not in matched_old_indices]
+                if not candidates:
+                    continue
+                exact = next(
+                    (i for i in candidates if old_examples[i].get("scenario") == example.get("scenario")),
+                    candidates[0],
+                )
+                matched_old_indices.add(exact)
+                old = old_examples[exact]
+                if self._same_example(old, example):
+                    merged.append(old)
+                elif budget > 0:
+                    merged.append(example)
+                    budget -= 1
+                else:
+                    merged.append(old)
+            else:
+                if key in seen_new_keys:
+                    continue
+                seen_new_keys.add(key)
+                if budget > 0 and room > 0:
+                    merged.append(example)
+                    budget -= 1
                     room -= 1
-            elif old is not None:
-                append(old, key)
+                elif budget > 0:
+                    pending_new.append(example)
 
-        # Keep examples the candidate omitted entirely: a removal is a change too.
-        for example in old_examples:
-            key = self._example_key(example)
-            if key not in seen_old:
-                append(example, key)
+        omitted = [ex for idx, ex in enumerate(old_examples) if idx not in matched_old_indices]
+        if pending_new and budget > 0 and omitted:
+            depth_counts: dict[int, int] = {}
+            for ex in merged + omitted:
+                d = ex.get("depth")
+                if isinstance(d, int):
+                    depth_counts[d] = depth_counts.get(d, 0) + 1
+            for new_ex in pending_new:
+                if budget <= 0 or not omitted:
+                    break
+                new_d = new_ex.get("depth")
+                evict_idx = None
+                for oi, old_ex in enumerate(omitted):
+                    od = old_ex.get("depth")
+                    if od not in _REQUIRED_DEPTHS or depth_counts.get(od, 0) > 1 or od == new_d:
+                        evict_idx = oi
+                        break
+                if evict_idx is None:
+                    continue
+                evicted = omitted.pop(evict_idx)
+                od = evicted.get("depth")
+                if isinstance(od, int):
+                    depth_counts[od] = depth_counts.get(od, 0) - 1
+                if isinstance(new_d, int):
+                    depth_counts[new_d] = depth_counts.get(new_d, 0) + 1
+                merged.append(new_ex)
+                budget -= 1
+
+        merged.extend(omitted)
 
         depths = {ex.get("depth") for ex in merged}
         if len(merged) < _MIN_EXAMPLES or not _REQUIRED_DEPTHS.issubset(depths):
@@ -316,10 +367,11 @@ class TriageCalibrator:
         in_table = False
         for line in text.splitlines():
             stripped = line.strip()
-            if stripped.startswith("| # | Scenario"):
-                in_table = True
-                continue
             if not in_table:
+                if stripped.startswith("|"):
+                    hdr = [c.lower() for c in TriageCalibrator._split_table_row(stripped)]
+                    if len(hdr) >= 3 and hdr[0] == "#" and "scenario" in hdr[1]:
+                        in_table = True
                 continue
             if not stripped.startswith("|"):
                 break
@@ -336,7 +388,11 @@ class TriageCalibrator:
                 })
                 continue
             depth_index = next(
-                (i for i in range(1, len(cells)) if cells[i].isdigit() and int(cells[i]) in _REQUIRED_DEPTHS),
+                (
+                    i
+                    for i in range(len(cells) - 2, 0, -1)
+                    if cells[i].isdigit() and int(cells[i]) in _REQUIRED_DEPTHS
+                ),
                 None,
             )
             if depth_index is None:
