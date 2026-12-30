@@ -2,7 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
+from typing import NamedTuple
+
 import aiosqlite
+
+logger = logging.getLogger(__name__)
+
+# Statuses a row ends in once it has left ``pending``. An allowlist, so a
+# status added later is never deleted unasked.
+FINISHED_STATUSES = ("expired", "replayed")
+
+# Pause between prune batches, so other writers on the database get the write
+# lock in between.
+_PRUNE_PAUSE_S = 0.05
+
+
+class PruneResult(NamedTuple):
+    deleted: int
+    batches: int
+    worst_batch_s: float
 
 
 async def create(
@@ -94,6 +115,69 @@ async def list_pending_type_age(db: aiosqlite.Connection) -> list[tuple[str, str
         "SELECT operation_type, created_at FROM dead_letter WHERE status = 'pending'"
     )
     return [(row[0], row[1]) for row in await cursor.fetchall()]
+
+
+async def prune_finished(
+    db: aiosqlite.Connection,
+    *,
+    created_before: str,
+    batch: int = 200,
+) -> PruneResult:
+    """Delete finished rows (``expired``, ``replayed``) created before the cutoff.
+
+    Pending rows are never deleted, whatever their age. Deletes in batches of
+    ``batch`` rows, committing after each and pausing briefly between them, so a
+    large first run never holds the write lock for long (measured on a copy of a
+    live table: 16,396 rows took 82 batches of 200, the slowest 207 ms; batches
+    of 500 reached 1,149 ms). Each row holds a failed call's full prompt, so the
+    run sets ``secure_delete`` (the deleted content is overwritten with zeros
+    rather than left readable in free pages) and restores the connection's
+    previous value afterwards. It does not reach other copies: a page version
+    a recent write left in the write-ahead log keeps its text until the log is
+    reused, and backups keep theirs.
+    """
+    if batch < 1:
+        raise ValueError(f"batch must be at least 1, got {batch}")
+    statuses = ",".join("?" * len(FINISHED_STATUSES))
+    sql = (
+        "DELETE FROM dead_letter WHERE id IN ("
+        f"SELECT id FROM dead_letter WHERE status IN ({statuses}) "
+        "AND created_at < ? LIMIT ?)"
+    )
+    params = (*FINISHED_STATUSES, created_before, batch)
+    cursor = await db.execute("PRAGMA secure_delete")
+    previous = int((await cursor.fetchone())[0])
+    deleted = batches = 0
+    worst = 0.0
+    try:
+        while True:
+            # Set before every batch: the shared connection can be replaced
+            # by a fresh one after repeated lock errors, which starts at the
+            # build default.
+            await db.execute("PRAGMA secure_delete = ON")
+            started = time.monotonic()
+            cursor = await db.execute(sql, params)
+            await db.commit()
+            worst = max(worst, time.monotonic() - started)
+            batches += 1
+            deleted += cursor.rowcount
+            if cursor.rowcount < batch:
+                return PruneResult(deleted, batches, worst)
+            await asyncio.sleep(_PRUNE_PAUSE_S)
+    except BaseException:
+        # The committed batches stay deleted; say how many before the error
+        # propagates, since the caller only sees the exception.
+        logger.warning(
+            "Dead-letter prune stopped after %d rows in %d committed batches", deleted, batches
+        )
+        raise
+    finally:
+        try:
+            await db.execute(f"PRAGMA secure_delete = {previous}")
+        except Exception:
+            # Never let a failed restore replace the error being raised. Left
+            # ON, the setting only zeroes freed pages on this connection.
+            logger.warning("Could not restore secure_delete=%d after a prune", previous, exc_info=True)
 
 
 async def delete(db: aiosqlite.Connection, id: str) -> bool:

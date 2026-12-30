@@ -243,7 +243,7 @@ deferred work can be queued — this is a last-resort scenario.
 | File | Relationship |
 |------|-------------|
 | `src/genesis/routing/types.py` | `DegradationLevel` — legacy mapping target |
-| `src/genesis/routing/dead_letter.py` | Dead letter queue — counted during recovery, expired by TTL |
+| `src/genesis/routing/dead_letter.py` | Dead letter queue — counted during recovery, expired by TTL, finished rows deleted after 7 days |
 | `src/genesis/memory/embeddings.py` | `EmbeddingProvider` — used by recovery worker |
 | `src/genesis/memory/linker.py` | `MemoryLinker` — optional auto-linking on embed recovery |
 | `src/genesis/qdrant/collections.py` | `upsert_point()` — vector storage target |

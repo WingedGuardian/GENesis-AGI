@@ -2082,7 +2082,8 @@ verified: 46d810374eb0 2026-12-28
 - **Durability model:** no persistent jobstore — jobs are re-registered at
   every boot + CronTrigger + `misfire_grace_time`, backed by two durable DB
   queues (`surplus_tasks`, `deferred_work_queue`); `dead_letter` is a failure
-  record expired by TTL, not a queue anything drains.
+  record expired by TTL and deleted a week after it was written once
+  finished, not a queue anything drains.
   **IntervalTrigger resets on restart** — anything >1h must be a CronTrigger
   (documented bug class). Boot sweeps reclaim orphans immediately: the
   surplus scheduler resets `running` rows at start() without burning
@@ -6396,7 +6397,8 @@ logger or unrelated exceptions with copied text and no provenance.
 - **resilience/**: RecoveryOrchestrator on a periodic tick (confirmation probes
   before draining); `DeferredWorkQueue` priorities + staleness policies;
   a dead-letter pending count (the queue is a failure record: rows expire by
-  TTL on an hourly job and nothing replays them). The `dream_synthesis_slice`
+  TTL on an hourly job, which also deletes finished rows older than 7 days,
+  and nothing replays them). The `dream_synthesis_slice`
   worklist is deliberately excluded from the backlog alarm (drift-guard test
   pins it).
   `StatusFileWriter` gathers runtime/DB data on-loop, then publishes immutable
