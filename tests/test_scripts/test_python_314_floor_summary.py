@@ -16,8 +16,8 @@ def _steps():
     return yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
 
 
-def _step():
-    return next(s for s in _steps() if s.get("name") == "Report an unjudged skip floor")
+def _step(name="Report an unjudged skip floor"):
+    return next(s for s in _steps() if s.get("name") == name)
 
 
 def _strings(value):
@@ -38,10 +38,14 @@ def test_workflow_step_refs_and_upload_flag():
                 assert ref in step_ids, (s.get("name"), ref)
     upload = next(s for s in steps if s.get("name") == "Preserve the test report")
     assert upload["with"]["if-no-files-found"] == "error"
+    names = [s.get("name") for s in steps]
+    assert names.index("Skip floor") + 1 == names.index("Skip floor seeds a base")
+    assert names.index("Report an unjudged skip floor") > names.index("Skip floor seeds a base")
     step = _step()
     assert "!cancelled()" in step["if"]
     assert "steps.floor.outcome != 'success'" in step["if"]
     assert "steps.skip_base.outcome == 'failure'" in step["if"]
+    assert step["env"]["FLOOR_SUMMARY_WRITTEN"] == "${{ steps.floor.outputs.summary_written }}"
 
 
 @pytest.mark.parametrize(
@@ -57,31 +61,37 @@ def test_workflow_step_refs_and_upload_flag():
 )
 def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, skip_base, floor, expected):
     step = _step()
-    summary = tmp_path / "summary"
+    summary = tmp_path / "reporter-summary"
     env = {
         **os.environ,
         "GITHUB_STEP_SUMMARY": str(summary),
         "TESTS_OUTCOME": tests,
         "SKIP_BASE_OUTCOME": skip_base,
         "FLOOR_OUTCOME": floor,
+        "FLOOR_SUMMARY_WRITTEN": "",
     }
     run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert expected in summary.read_text()
 
 
-def test_summary_skips_writing_when_skip_floor_already_wrote_summary(tmp_path):
-    step = _step()
-    summary = tmp_path / "summary"
-    existing = "## Skipped tests: FAIL\n\nBase 10, here 12.\n"
-    summary.write_text(existing)
+def test_summary_skips_writing_when_skip_floor_signaled_summary_written(tmp_path):
+    """GitHub Actions gives each step its own GITHUB_STEP_SUMMARY file, so the
+    reporter must rely on the floor step's summary_written output rather than
+    grepping its own empty summary file."""
+    floor_step = _step("Skip floor")
+    assert "summary_written=true" in floor_step["run"]
+
+    reporter = _step("Report an unjudged skip floor")
+    reporter_summary = tmp_path / "reporter-summary"
     env = {
         **os.environ,
-        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_STEP_SUMMARY": str(reporter_summary),
         "TESTS_OUTCOME": "success",
         "SKIP_BASE_OUTCOME": "success",
         "FLOOR_OUTCOME": "failure",
+        "FLOOR_SUMMARY_WRITTEN": "true",
     }
-    run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
+    run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", reporter["run"]], env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
-    assert summary.read_text() == existing
+    assert not reporter_summary.exists()
