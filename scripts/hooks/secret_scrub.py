@@ -772,12 +772,100 @@ _RULES = (
 )
 
 
+def _quoted_key_continuations(
+    line_start, line, next_start, next_line, spans, span_starts
+):
+    """Recover credential values on the immediate successor of a touched line."""
+    split = len(line) + 1
+    pair = line + "\n" + next_line
+    out = []
+
+    for match in _QUOTED_KEY_CREDENTIAL_PATTERN.finditer(pair):
+        key_start = match.start()
+        if key_start >= len(line):
+            continue
+
+        value_start, value_end = match.span("value")
+        key_end = min(value_start, len(line))
+
+        # Earlier redactions are sorted and non-overlapping.
+        i = bisect_right(span_starts, line_start + key_start) - 1
+        overlaps = i >= 0 and spans[i][1] > line_start + key_start
+        if not overlaps:
+            i += 1
+            overlaps = i < len(spans) and spans[i][0] < line_start + key_end
+        if not overlaps:
+            continue
+
+        if value_start < len(line):
+            prefix = line[value_start:].rstrip()
+            if not prefix.startswith(("[", "{")):
+                continue
+
+            close = _structured_continuation_close(next_line, prefix)
+            if close is not None:
+                out.append((line_start + value_start, next_start + close))
+            elif prefix in ("[", "{") and next_line.lstrip(" \t").startswith(("'", '"')):
+                # An incomplete container's quoted successor is ambiguous:
+                # it may be a credential or an unrelated quoted record.
+                # Prefer redaction, but never extend past that one line.
+                out.append((line_start + value_start, next_start + len(next_line)))
+            continue
+
+        if not line.rstrip().endswith((":", "=")):
+            continue
+
+        value = match.group("value").rstrip()
+
+        # A quoted scalar or a single bare token can continue here.
+        # Do not claim an unrelated structured or multiword record.
+        if not value.startswith(("'", '"')) and (
+            value.startswith(("[", "{")) or any(ch.isspace() for ch in value)
+        ):
+            continue
+
+        out.append((next_start + value_start - split, next_start + value_end - split))
+
+    return out
+
+
+def _structured_continuation_close(line: str, prefix: str) -> int | None:
+    """Return the end of the matching outer close on the immediate successor."""
+    stack = []
+
+    for successor, segment in ((False, prefix), (True, line)):
+        quote = ""
+        escaped = False
+
+        for i, ch in enumerate(segment):
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "[{":
+                stack.append(ch)
+            elif ch in "]}":
+                if not stack or (stack[-1], ch) not in (("[", "]"), ("{", "}")):
+                    return None
+                stack.pop()
+                if not stack:
+                    return i + 1 if successor else None
+
+    return None
+
+
 def _on_touched_lines(rule, text, starts, spans):
-    """Run ``rule`` on each line a placeholder touches, alone, so no span leaves it."""
+    """Run rules on touched lines, with narrow quoted-key successor recovery."""
     idx = set()
     for a, b in spans:
         idx.update(range(bisect_right(starts, a) - 1, bisect_right(starts, b - 1)))
     out = []
+    span_starts = [a for a, _ in spans] if rule is _quoted_key_spans else None
     for i in sorted(idx):
         off = starts[i]
         end = starts[i + 1] - 1 if i + 1 < len(starts) else len(text)
@@ -785,6 +873,17 @@ def _on_touched_lines(rule, text, starts, spans):
         if line.endswith("\r"):
             line = line[:-1]
         out.extend((off + x, off + y) for x, y in rule(line))
+        if rule is _quoted_key_spans and i + 1 < len(starts):
+            next_off = starts[i + 1]
+            next_end = starts[i + 2] - 1 if i + 2 < len(starts) else len(text)
+            next_line = text[next_off:next_end]
+            if next_line.endswith("\r"):
+                next_line = next_line[:-1]
+            out.extend(
+                _quoted_key_continuations(
+                    off, line, next_off, next_line, spans, span_starts
+                )
+            )
     return out
 
 
@@ -808,8 +907,10 @@ def scrub(text: str) -> str:
         # env rule then never sees `DB_PASSWORD=`, so `<v>` stayed (#5777; a
         # connection URL inside a label's value lost its password the same way).
         # So once any rule has redacted something, each later rule also runs on the
-        # text before any rule ran, on each line a redaction touches, one line at a
-        # time, and those spans are joined too. Only those lines: three rules
+        # text before any rule ran, on each line a redaction touches, and those
+        # spans are joined too. Quoted credential keys get one narrow continuation
+        # check to the immediate successor, anchored to the earlier redaction.
+        # Outside that bounded check, only touched lines are scanned: three rules
         # (header, quoted key, env) can match across lines, and on the whole text a
         # stray bracket or quote in a log message made one run over every later
         # record main keeps (#5798 round 1: 5,519 of 20,000 generated multi-line

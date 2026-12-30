@@ -1568,8 +1568,9 @@ class TestALaterRuleKeyInsideAnEarlierPlaceholder:
 class TestTheExtraPassStaysOnTheLinesARedactionTouched:
     """#5798 round 1 (Devin): on the whole original text, a rule that can match across
     lines (header, quoted key, env) ran from a quoted field name and a bracket inside a
-    log message over every later record. The extra pass now reads only the lines a
-    redaction touched, each alone, so a line nothing redacted keeps its text."""
+    log message over every later record. The extra pass now reads only touched lines.
+    Quoted-key continuation is anchored to a key overlapped by an earlier redaction
+    and may read only that line and its immediate successor."""
 
     DEVIN = (
         '{"level":"error","authorization":"Bearer x","msg":"expected \\"token\\": [ at start"}\n'
@@ -1594,12 +1595,136 @@ class TestTheExtraPassStaysOnTheLinesARedactionTouched:
         out = s.scrub(text)
         assert "keep line two" in out, out
 
-    def test_a_value_on_the_next_line_is_a_known_gap(self):
-        """KNOWN GAP, pinned (#5827; main leaks it too): the extra pass reads one line
-        at a time, so a nested key and a value that starts on the next line are never
-        seen together. Fixing #5827 turns this test red; update it then."""
+    def test_a_value_on_the_next_line_is_redacted(self):
+        """#5827: a quoted credential key touched by a header redaction continues."""
         v = "Zq9SyntheticValue77"
-        assert v in s.scrub('Cookie: sid=1; {"password": [\n"' + v + '"]')
+        clean_tail = '\n{"msg":"clean one"}\n{"msg":"clean two"}'
+        out = s.scrub('Cookie: sid=1; {"password": [\n"' + v + '"]' + clean_tail)
+        assert v not in out
+        assert R in out
+        assert out.endswith(clean_tail)
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    @pytest.mark.parametrize(
+        ("opener", "value", "secret"),
+        [
+            ("[", '"Zq9ArrayValue77"]', "Zq9ArrayValue77"),
+            ("{", '"field":"Zq9ObjectValue77"}', "Zq9ObjectValue77"),
+        ],
+    )
+    def test_container_continuation_redacts_only_through_its_close(
+        self, newline, opener, value, secret
+    ):
+        clean_tail = newline + '{"msg":"clean one"}' + newline + '{"msg":"clean two"}'
+        text = (
+            'Cookie: sid=1; {"password": '
+            + opener
+            + newline
+            + value
+            + ',"tail":"keep"'
+            + clean_tail
+        )
+        out = s.scrub(text)
+        assert secret not in out
+        assert R in out
+        assert ',"tail":"keep"' in out
+        assert out.endswith(clean_tail)
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    def test_empty_first_line_scalar_continues_without_claiming_later_records(self, newline):
+        secret = "Zq9ScalarValue77"
+        clean_tail = newline + '{"msg":"clean one"}' + newline + '{"msg":"clean two"}'
+        out = s.scrub(
+            'Cookie: sid=1; {"password":' + newline + '"' + secret + '"' + clean_tail
+        )
+        assert secret not in out
+        assert R in out
+        assert out.endswith(clean_tail)
+
+    def test_malformed_container_redacts_quoted_immediate_value(self):
+        secret = "Zq9MalformedValue77"
+        clean_tail = '\n{"msg":"clean record"}'
+        out = s.scrub(
+            'Cookie: sid=1; {"password": [\n"' + secret + '"}' + clean_tail
+        )
+        assert secret not in out
+        assert out.endswith(clean_tail)
+
+    def test_unrelated_object_successor_is_preserved_after_unclosed_array(self):
+        clean = '{"msg":"unrelated clean record"}'
+        out = s.scrub('Cookie: sid=1; {"password": [\n' + clean)
+        assert clean in out
+
+    def test_recovery_key_must_overlap_an_earlier_redaction(self):
+        line = 'prefix {"password": ['
+        next_line = '"Zq9UnanchoredValue77"]'
+        spans = [(0, len("prefix"))]
+        out = s._quoted_key_continuations(
+            0, line, len(line) + 1, next_line, spans, [0]
+        )
+        assert out == []
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    @pytest.mark.parametrize(
+        ("first_line", "second_line"),
+        [
+            ('Cookie: sid=1; {"password":', "Zq9SyntheticValue77"),
+            ('Cookie: sid=1; {"password"=', '"Zq9SyntheticValue77"'),
+            ('Cookie: sid=1; {"password": [{"field":', '"Zq9SyntheticValue77"}]}'),
+        ],
+        ids=["unquoted-scalar", "equals-separator", "compound-structure"],
+    )
+    def test_additional_next_line_shapes(self, newline, first_line, second_line):
+        clean_tail = newline + '{"msg":"clean record"}'
+        out = s.scrub(first_line + newline + second_line + clean_tail)
+        assert "Zq9SyntheticValue77" not in out
+        assert out.endswith(clean_tail)
+
+    @pytest.mark.parametrize(
+        "successor",
+        ['{"msg":"unrelated clean record"}', "INFO service started"],
+    )
+    def test_empty_first_line_preserves_unrelated_record(self, successor):
+        out = s.scrub('Cookie: sid=1; {"password":\n' + successor)
+        assert out.endswith(successor)
+
+    def test_ambiguous_quoted_successor_prefers_redaction(self):
+        successor = '"service started"'
+        clean_tail = '\n{"msg":"unrelated clean record"}'
+        out = s.scrub('Cookie: sid=1; {"password": [\n' + successor + clean_tail)
+        assert successor not in out
+        assert out.endswith(clean_tail)
+
+    def test_recovery_does_not_claim_a_key_on_the_successor(self):
+        line = "prefix:"
+        next_line = '"password": "Zq9SuccessorValue77"'
+        next_start = len(line) + 1
+        spans = [(0, len(line)), (next_start, next_start + len('"password"'))]
+        out = s._quoted_key_continuations(
+            0, line, next_start, next_line, spans,
+            [a for a, _ in spans],
+        )
+        assert out == []
+
+    def test_continuation_recovery_preserves_the_complete_clean_tail(self):
+        clean_tail = '{"msg":"clean"}\n' * 20_000
+        out = s.scrub(
+            'Cookie: sid=1; {"password": [\n"Zq9TailValue77"]\n' + clean_tail
+        )
+        assert "Zq9TailValue77" not in out
+        assert out.endswith(clean_tail)
+
+    def test_recovery_with_many_redaction_spans_stays_bounded(self):
+        records = [
+            f'Cookie: sid=1; {{"password": [\n"Zq{n}SyntheticValue77"]}}'
+            for n in range(1_000)
+        ]
+        text = "\n".join(records)
+        start = time.perf_counter()
+        out = s.scrub(text)
+        assert "Zq1SyntheticValue77" not in out
+        assert "Zq999SyntheticValue77" not in out
+        assert time.perf_counter() - start < 5
 
     def test_a_crlf_line_ending_survives(self):
         """The trailing ``\\r`` of a CRLF line is not part of the line the rule reads."""
