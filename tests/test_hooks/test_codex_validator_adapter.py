@@ -372,7 +372,7 @@ def test_outer_missing_evaluator_is_an_explained_deny(tmp_path):
 
 
 @pytest.mark.parametrize("dependency,fault", [(None, None)] + [
-    (name, fault) for name in ("codex_validator_guard", "codex_validator_patch")
+    (name, fault) for name in ("codex_validator_guard", "codex_validator_patch", "guard_contract")
     for fault in ("missing", "crash")
 ])
 def test_launcher_denies_each_module_scope_import_failure(tmp_path, dependency, fault):

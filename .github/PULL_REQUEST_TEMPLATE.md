@@ -29,6 +29,10 @@ Closes #
 8. Evidence:
 9. Shape:
 
+## Known gaps
+
+<!-- Each point of the linked issue or spec that this PR does not build as written, with the reason. Write "None." when there is none. -->
+
 ## Testing
 
 <!-- How did you verify this works? -->

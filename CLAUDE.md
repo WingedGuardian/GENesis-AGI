@@ -378,7 +378,10 @@ erroring) it degrades to a clearly-labelled keyword-only FTS5 search whose banne
 names the actual cause (`[Memory·degraded …]`) and self-heals next prompt; a
 `[Recall partial — skipped: …]` line means the server returned only part of a
 recall in time (or kept the prompt from semantic search), so recall with
-`memory_recall` when that context matters;
+`memory_recall` when that context matters; recall does not run on a background
+task's completion notice (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
+it), and a `[Recall below was triggered by a peer-session message …]` line means
+the recall matched a peer session's message, not your request;
 `GENESIS_PROACTIVE_HOOK_MODE`
 (`server`/`local`/`off`) gates it. See `.claude/docs/proactive-memory-hook.md`.
 Check these first before doing explicit recall. Ranking comes from the server
@@ -531,6 +534,17 @@ the diff days later. That value does not depend on what consumes it — which is
 why the convention is worth the ten seconds even where nothing forces you, and
 why a bare `E2E: none` on a code PR is the weak form: it costs a round-trip to
 recover exactly the judgment you were closest to.
+
+**PR-body convention — `## Known gaps`:** a PR body lists, under a
+`## Known gaps` heading, each point of its issue or spec that the change does
+not build as written, with the reason, or says `None.` Write `None.` only
+after checking the change against each point: it is a statement that every
+point is built as written. The section is where a closing session looks for
+the reason behind a gap between the PR and its issue, so that a deliberate
+choice reaches the owner as a decision instead of being fixed as a defect.
+The section records reasons and approves nothing: a departure that needs the
+owner's answer still needs it. Detail: build-session, "State known gaps in
+the PR body, with the reason".
 
 **PR-body convention:** a PR that completes a ledger item cites
 `Ledger: <item-id>` (the 32-hex row id) on its own line in the PR body —
@@ -689,6 +703,14 @@ gate works, its exemption categories, and the unit rules for size bounds:
   it by merging `main` by branch name, never by commit id. The merge gate reads
   the branch's history. Contributor rules: AGENTS.md, "Working on a pull request
   branch".
+- **A fork PR's code never runs on a maintainer's machine before it merges.**
+  Its code, tests and scripts are read, never run, by a session or by any
+  agent it briefs: static review and the PR's own CI only. The one exception
+  and the detail: closing-session skill, "Outside contributors' PRs". Running
+  an outside tool you are evaluating (installing its package, running its CLI)
+  also runs someone else's code here: say so, and get the owner's yes for that
+  run first; until then, and always in a session with no owner present,
+  evaluate it from its source and docs.
 - **Bias toward closing open work before opening new — softly (≈51/49).** Not a
   gate: parallel work and multiple in-flight PRs are fine, and you needn't finish
   everything before starting the next thing. Just lean, gently, toward landing or

@@ -114,6 +114,26 @@ matched as a field of the JSON body, not as words anywhere in the message, so a
 a daily quota is handled separately: the daily budget ledger deselects the
 provider until the reset the vendor gave, without a breaker record.
 
+A provider that keeps answering 429 is not retried on every call either. The
+same ledger holds it, in process memory, and the chain walk skips it with the
+reason `rate-limit hold`:
+
+- **By count:** 3 or more 429s in a row with no success between them, the
+  first at least 60 seconds ago, hold the provider for 15 minutes. The first
+  attempt after a hold decides, however long after it comes: a success clears
+  everything, another 429 holds again at once for twice as long, up to 6 hours.
+  A run of 429s only ends on a success, never with age, so three 429s inside a
+  minute start no hold by themselves, but they still count toward a later one.
+- **By the provider's word:** a 429 whose response headers carry `Retry-After`
+  (seconds), or a rate-limit header stating a limit of 0, holds at once for
+  that long, at most 6 hours.
+
+A success ends every hold. A 429 still never trips the circuit breaker. The
+hold is not persisted: a restart clears it, and each process keeps its own.
+`GENESIS_DAILY_BUDGET_DISABLED` turns it off with the rest of the ledger (the
+server reads its environment at startup, so the switch takes effect at the
+next restart).
+
 ---
 
 ## Rate Gate: Thundering Herd Prevention
@@ -186,7 +206,16 @@ All providers exhausted
     ▼ (hourly expiry job, `dead_letter_expiry`)
     └── older than its TTL → status: "expired"
         (1h for judge calls, 6h for other exhausted chains, 72h otherwise)
+    │
+    ▼ (same job, after expiry)
+    └── finished ("expired" or "replayed") and written more than
+        FINISHED_RETENTION_DAYS (7) days ago → row deleted
+        (batches of 200, secure_delete on; pending rows are never deleted)
 ```
+
+Each row holds the failed call's full prompt, so finished rows are deleted
+after a week rather than kept for good. Seven days matches the widest range
+of the dashboard's Errors view, which lists rows of any status.
 
 Pending rows feed the health snapshot: the queue depth, the "stuck" alert
 (rows pending past their TTL) and the enqueue-rate storm alert. The recovery
@@ -264,8 +293,10 @@ Asyncio serialization is cheap. Without it, thundering herd after a primary fail
 cascades to every fallback simultaneously. One failing provider becomes three.
 
 **Why DLQ over drop?**
-Non-critical operations (reflection, surplus) tolerate delayed execution. DLQ ensures
-nothing is permanently lost without explicit expiration policy.
+A failure that leaves no trace cannot be counted or alerted on. The DLQ keeps a
+record of every exhausted chain for a week, long enough for the health
+snapshot's alerts and the dashboard's Errors view, and then deletes it. It does
+not keep the work for later: nothing replays a row.
 
 ---
 

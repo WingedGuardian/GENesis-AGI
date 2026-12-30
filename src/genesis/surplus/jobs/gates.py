@@ -308,6 +308,16 @@ async def _run_maintenance_gc(db: aiosqlite.Connection) -> None:
     except Exception:
         logger.warning("GC: weak link pruning failed", exc_info=True)
 
+    # GC: purge links whose source or target memory no longer exists.
+    try:
+        from genesis.db.crud import memory_links as links_crud
+
+        orphans = await links_crud.purge_orphans(db)
+        if orphans:
+            logger.info("Purged %d orphaned memory_links", orphans)
+    except Exception:
+        logger.warning("GC: orphaned memory_links purge failed", exc_info=True)
+
     # GC: archive old transcript files (gzip .jsonl > 90 days)
     try:
         from genesis.surplus.maintenance import archive_old_transcripts

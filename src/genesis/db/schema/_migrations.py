@@ -1475,23 +1475,6 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
     except Exception:
         logger.warning("Observation TTL backfill migration skipped", exc_info=True)
 
-    # Memory rebalance: purge orphaned memory_links whose source/target
-    # memories were deleted but links were never cascade-cleaned.  MemoryStore
-    # .delete() now cascades, but ~1,600 stale links accumulated before that.
-    # Idempotent — DELETE WHERE NOT IN is a no-op once clean.
-    try:
-        cursor = await db.execute(
-            "DELETE FROM memory_links "
-            "WHERE source_id NOT IN (SELECT memory_id FROM memory_metadata) "
-            "   OR target_id NOT IN (SELECT memory_id FROM memory_metadata)"
-        )
-        orphan_count = cursor.rowcount
-        if orphan_count:
-            await db.commit()
-            logger.info("Purged %d orphaned memory_links", orphan_count)
-    except Exception:
-        logger.warning("Orphaned memory_links cleanup skipped", exc_info=True)
-
     # Cost tracking: cost_known flag on cost_events
     await _try_alter(db,
         "ALTER TABLE cost_events ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 1",
@@ -1861,15 +1844,22 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
                 "WHERE classified_depth IS NOT NULL AND dispatched = 0"
             )
     # Close the write transaction on every boot, including one that already
-    # has the column. The signal_weights updates above open it, and the
-    # memory-metadata backfill below must not run while that lock is held.
+    # has the column. The writes above (from the observations sweep onward)
+    # open it, and nothing after this point may run while that lock is held
+    # (#6073).
     with contextlib.suppress(Exception):
         await db.commit()
 
-    # Phase 1.5: backfill memory_metadata from Qdrant + pending_embeddings.
+    # Phase 1.5: backfill memory_metadata for memories that predate the table.
     # New memories write metadata at store time, but pre-existing memories
     # lack rows. Without backfill, the "recent" dashboard view is empty.
-    await _migrate_backfill_memory_metadata(db)
+    # It must run before the legacy data migrations (d0008 deletes Qdrant points
+    # that have no metadata row), so it stays here until its data migration
+    # (d20261229000718) has recorded it unnecessary once; later boots skip it and
+    # its full memory_fts count (134 s on a saturated disk). The orphaned
+    # memory_links purge runs in the maintenance cleanup (surplus/jobs/gates.py).
+    if not await _memory_metadata_backfill_settled(db):
+        await _migrate_backfill_memory_metadata(db)
 
     # Ego proposals: realist gate annotations (dreamer/realist architecture).
     await _try_alter(db,
@@ -2475,6 +2465,28 @@ async def _migrate_ego_proposals_status_check(db: aiosqlite.Connection) -> None:
         with contextlib.suppress(Exception):
             await db.execute("DROP TABLE IF EXISTS ego_proposals_rebuild")
         logger.error("ego_proposals CHECK constraint migration failed", exc_info=True)
+
+
+# The data migration that records the memory_metadata backfill as no longer
+# needed on this install (db/data_migrations/d20261229000718_*).
+_BACKFILL_SETTLED_ID = "d20261229000718"
+
+
+async def _memory_metadata_backfill_settled(db: aiosqlite.Connection) -> bool:
+    """True once the backfill's data migration has completed on this install.
+
+    Any failure to read the ledger returns False, so the boot runs the backfill
+    check as it always did.
+    """
+    try:
+        cursor = await db.execute(
+            "SELECT status FROM data_migrations WHERE id = ?", (_BACKFILL_SETTLED_ID,)
+        )
+        row = await cursor.fetchone()
+    except Exception:
+        logger.warning("memory_metadata backfill: ledger read failed, running it", exc_info=True)
+        return False
+    return row is not None and row[0] == "completed"
 
 
 async def _migrate_backfill_memory_metadata(db: aiosqlite.Connection) -> None:

@@ -88,6 +88,10 @@ GUARDIAN_HOST_PATHS = (
     "src/genesis/guardian",
     "src/genesis/util",
     "src/genesis/env.py",
+    # The guardian's diagnosis and canary launches import these (#5948).
+    "src/genesis/cc/child_env.py",
+    "src/genesis/cc/headless_background_config.py",
+    "src/genesis/cc/later_turn.py",
     "src/genesis/observability",
     "src/genesis/db",
     "config/guardian-claude.md",

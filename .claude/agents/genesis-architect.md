@@ -146,7 +146,10 @@ block, and the calibration controls: `.claude/docs/premise-check.md`. In short:
 5. **Then the PR-shape question, every time:** should this arrive as ONE PR?
    Size it in counted lines (`python3 scripts/pr_shape.py --base origin/<base>
    --head <ref>`, with `--head` set to the fetched PR ref when you are not on
-   that branch), against
+   that branch; for an outside contributor's PR, never fetch its commits: save
+   `gh pr diff <N>` to a file and run `python3 scripts/pr_shape.py --diff-file
+   <file> --expect '<totals>'`, where `<totals>` is what
+   `gh pr view <N> --json additions,deletions,changedFiles` prints), against
    #2737's bands:
    - under 500 is the target;
    - 500 to 1,000 needs a `Shape:` reason;

@@ -492,6 +492,17 @@ form of the read, the builder's own, and it is labelled so: a closing session
 does its own read (closing-session, step 1a) and overwrites it, and on a PR
 that changes code, tests or config only that independent read makes it ready.
 
+**State known gaps in the PR body, with the reason.** Under a
+`## Known gaps` heading, list each point of the issue or spec that this PR
+does not build as written: what differs, and the reason. Write `None.` when
+there is none, only after checking the change against each point, and scrub
+it like any public text. The section is where a closing session looks for the
+reason behind a gap between the PR and its issue, so that a deliberate choice
+reaches the owner as a decision instead of being fixed as a defect. The
+section records your reasons and approves nothing: a departure that needs the
+owner's answer still needs it ("Building from a spec"). A rework carries the
+section too, beside its `Deviations:` line.
+
 **Copy the plan's Change block into the PR body.** The PR template's premise
 section takes the Problem block as a pointer (`1. Problem: as #<issue>`) when
 the linked issue answers items 1 to 5; otherwise write 1 to 5 out too. Items 6

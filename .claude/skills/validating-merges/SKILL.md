@@ -279,7 +279,9 @@ client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
 attribution and makes the source `source:validation`. Every new issue also passes
 `--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
-`area:tooling` for hooks, gates, CI and review machinery). A defect
+`area:gates` for the review, merge, push, commit and PR-open gates and the review
+tooling, which is maintainers-only and never takes an invitation; `area:tooling` for
+other hooks, CI and dev scripts). A defect
 whose acceptance requires a running install takes `--difficulty needs-genesis-instance`;
 a gap, hardening or tracking finding gets `maintainers-only` by default. Read back the exact public body, issue URL, kind,
 area, source, priority and difficulty labels alongside the tracking receipt.

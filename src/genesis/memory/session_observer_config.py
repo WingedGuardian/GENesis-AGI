@@ -6,7 +6,11 @@ waiting, so a ``settings_update`` takes effect on the next run with no restart.
 Failure posture: a missing file or key means the default, silently. An
 invalid value means the default too, with one WARNING per process for each
 distinct (key, value), so a bad setting is visible without being logged on
-every 5-minute run. The observer never stops because of a setting.
+every 5-minute run. A file that exists but cannot be read (the base or its
+overlay: unparseable, not a mapping, unreadable) never turns deletion on: the
+backlog age limit is then off for the run, since the value an install chose
+(perhaps 0) is unknown (owner ruling 2026-12-27). The observer never stops
+because of a setting.
 
 Dependency rule: stdlib + yaml + genesis.env + genesis._config_overlay only;
 ``genesis.mcp.health.settings`` imports the parse functions from here (never
@@ -42,6 +46,9 @@ ATTEMPT_TIMEOUT_MAX_S = 70
 
 DEFAULTS: dict[str, Any] = {
     "attempt_timeout_s": 60.0,
+    # A backlog line older than this many days is dropped when a run settles;
+    # 0 means no age limit (spec D4/D5).
+    "backlog_max_age_days": 14,
 }
 
 # (key, repr(value)) pairs already warned about in this process. Bounded by
@@ -52,6 +59,7 @@ _WARNED: set[tuple[str, str]] = set()
 @dataclass(frozen=True)
 class ObserverSettings:
     attempt_timeout_s: float = DEFAULTS["attempt_timeout_s"]
+    backlog_max_age_days: int = DEFAULTS["backlog_max_age_days"]
 
 
 def parse_attempt_timeout(value: object) -> float | None:
@@ -69,6 +77,22 @@ def parse_attempt_timeout(value: object) -> float | None:
     return float(value)
 
 
+def parse_backlog_max_age_days(value: object) -> int | None:
+    """``value`` as a backlog age limit in whole days, or None when it is not one.
+
+    Valid: a whole number (not a boolean) of 0 or more, written as an integer
+    or as a float with nothing after the point (``14.0``); 0 means no limit.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    # NaN and infinity are not whole numbers (is_integer() is False for both).
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
 def _base_path() -> Path:
     return repo_root() / "config" / _CONFIG_NAME
 
@@ -81,12 +105,14 @@ def _warn_once(key: str, value: object, message: str, *args: object) -> None:
     logger.warning(message, *args)
 
 
-def _read_merged() -> dict[str, Any]:
-    """The base file with its ``.local.yaml`` overlay merged in; ``{}`` when
-    there is no usable file. A base that cannot be read or is not a mapping is
-    reported once and treated as absent."""
+def _read_merged() -> tuple[dict[str, Any], bool]:
+    """The base file with its ``.local.yaml`` overlay merged in, and whether
+    every file that exists could be read. A base that cannot be read or is not
+    a mapping is reported once and treated as absent; an overlay that cannot be
+    read or merged is reported once and the base alone is used."""
     base_path = _base_path()
     base: dict[str, Any] = {}
+    readable = True
     try:
         loaded = yaml.safe_load(base_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -103,9 +129,11 @@ def _read_merged() -> dict[str, Any]:
             exc,
         )
         loaded = None
+        readable = False
     if isinstance(loaded, dict):
         base = loaded
     elif loaded is not None:
+        readable = False
         _warn_once(
             "<base file>",
             "not a mapping",
@@ -113,7 +141,9 @@ def _read_merged() -> dict[str, Any]:
             base_path,
         )
     try:
-        return merge_local_overlay(base, base_path)
+        # Strict: a broken overlay raises here instead of being dropped with a
+        # warning, so the caller knows an install's own choice was not read.
+        return merge_local_overlay(base, base_path, strict=True), readable
     except Exception as exc:
         _warn_once(
             "<overlay>",
@@ -123,12 +153,12 @@ def _read_merged() -> dict[str, Any]:
             type(exc).__name__,
             exc,
         )
-        return base
+        return base, False
 
 
 def load() -> ObserverSettings:
     """Read the settings fresh (no cache); never raises."""
-    merged = _read_merged()
+    merged, readable = _read_merged()
     attempt_timeout_s = DEFAULTS["attempt_timeout_s"]
     if "attempt_timeout_s" in merged:
         raw = merged["attempt_timeout_s"]
@@ -146,4 +176,29 @@ def load() -> ObserverSettings:
             )
         else:
             attempt_timeout_s = parsed
-    return ObserverSettings(attempt_timeout_s=attempt_timeout_s)
+    backlog_max_age_days = DEFAULTS["backlog_max_age_days"]
+    if "backlog_max_age_days" in merged:
+        raw = merged["backlog_max_age_days"]
+        parsed_days = parse_backlog_max_age_days(raw)
+        if parsed_days is None:
+            _warn_once(
+                "backlog_max_age_days",
+                raw,
+                "session_observer.backlog_max_age_days=%r is not a whole number of "
+                "days, 0 or more; using the default %s",
+                raw,
+                backlog_max_age_days,
+            )
+        else:
+            backlog_max_age_days = parsed_days
+    if not readable:
+        _warn_once(
+            "backlog_max_age_days",
+            "<settings unreadable>",
+            "session_observer settings could not be read in full; the backlog age "
+            "limit is off until they can be, so nothing waiting is dropped",
+        )
+        backlog_max_age_days = 0
+    return ObserverSettings(
+        attempt_timeout_s=attempt_timeout_s, backlog_max_age_days=backlog_max_age_days
+    )
