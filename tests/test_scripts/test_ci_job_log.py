@@ -513,3 +513,40 @@ def test_fetch_errors_print_before_a_later_write_failure(tmp_path, capsys, monke
         monkeypatch.setattr(_mod, "_write_new", original)
         err = capsys.readouterr().err
         assert "test-shard (1)" in err and expected in err
+
+def test_captured_nested_pytest_banner_does_not_split_outer_session(tmp_path, capsys):
+    header = "============================= test session starts =============================="
+    log = "\n".join([
+        _ts(header, 1),
+        _ts("collecting ... collected 1 item", 2),
+        _ts("=================================== FAILURES ===================================", 3),
+        _ts("_____________________________ test_outer _____________________________", 4),
+        _ts("----------------------------- Captured stdout call -----------------------------", 5),
+        _ts(header, 6),
+        _ts("1 passed in 0.01s", 7),
+        _ts("=========================== short test summary info ============================", 8),
+        _ts("FAILED tests/test_outer.py::test_outer - assert False", 9),
+        _ts(SUMMARY, 10),
+    ]) + "\n"
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 0, capsys.readouterr().err
+
+
+def test_collection_only_sessions_count_as_complete(tmp_path, capsys):
+    header = "============================= test session starts =============================="
+    for index, collected in enumerate([
+        "1 test collected in 0.01s",
+        "12 tests collected in 0.02s",
+        "no tests collected in 0.01s",
+    ]):
+        log = (
+            _ts(header, 1) + "\n"
+            + _ts(collected, 2) + "\n"
+            + _ts(header, 3) + "\n"
+            + _ts("=== 2 passed in 0.10s ===", 4) + "\n"
+        )
+        out = tmp_path / f"log-{index}.txt"
+        rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+        assert rc == 0, (collected, capsys.readouterr().err)
+        capsys.readouterr()

@@ -49,11 +49,18 @@ _RESULT_ITEM = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselect
 _RESULT_EXTRA = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|reruns?|warnings?|subtests?\s+(?:passed|failed|skipped))"
 _SUMMARY_RE = re.compile(
     r"(?P<open>=+\s*)?"
-    r"(?:(?:" + _RESULT_ITEM + r")(?:,\s*" + _RESULT_EXTRA + r")*|no tests ran)"
+    r"(?:(?:" + _RESULT_ITEM + r")(?:,\s*" + _RESULT_EXTRA + r")*"
+    r"|no tests ran|no tests collected|\d+\s+tests?\s+collected)"
     r"\s+in\s+\d+(?:\.\d+)?s(?:\s*\([^)]*\))?"
     r"(?P<close>\s*=+)?"
 )
 _SESSION_START_RE = re.compile(r"^=+ test session starts =+$")
+_CAPTURED_HEADER_RE = re.compile(
+    r"^-{3,} Captured (?:stdout|stderr|log) (?:call|setup|teardown) -{3,}$"
+)
+_CAPTURED_END_RE = re.compile(
+    r"^=+ (?:FAILURES|ERRORS|warnings summary|short test summary info) =+$"
+)
 _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
 # OSC sequences end at the first BEL or ST (ESC \\); do not let the body run
 # past an ST into a later BEL, or an OSC-8 hyperlink loses its visible label.
@@ -120,20 +127,46 @@ def _pytest_complete(lines: list[str]) -> tuple[bool, list[str]]:
     headers split the log into invocations; a log without headers keeps the
     simple "at least one summary" rule.
     """
-    starts = [i for i, line in enumerate(lines) if _SESSION_START_RE.match(_strip_ansi(line))]
-    if not starts:
-        summaries = [line for line in lines if _is_summary(line)]
-        return bool(summaries), summaries
+    starts: list[int] = []
+    per_session: list[list[str]] = []
     summaries: list[str] = []
+    captured = False
+    nested_session = False
+    for index, line in enumerate(lines):
+        clean = _strip_ansi(line)
+        if not captured and _CAPTURED_HEADER_RE.match(clean):
+            captured = True
+            nested_session = False
+            continue
+        if captured:
+            if nested_session:
+                if _is_summary(line):
+                    nested_session = False
+                continue
+            if _SESSION_START_RE.match(clean):
+                nested_session = True
+                continue
+            if _CAPTURED_END_RE.match(clean) or _is_summary(line):
+                captured = False
+            else:
+                continue
+        if _SESSION_START_RE.match(clean):
+            starts.append(index)
+            per_session.append([])
+        elif _is_summary(line):
+            summaries.append(line)
+            if starts:
+                per_session[-1].append(line)
+    if not starts:
+        return bool(summaries), summaries
     complete = True
-    for index, start in enumerate(starts):
-        end = starts[index + 1] if index + 1 < len(starts) else len(lines)
-        found = [line for line in lines[start:end] if _is_summary(line)]
+    selected: list[str] = []
+    for found in per_session:
         if not found:
             complete = False
         else:
-            summaries.append(found[-1])
-    return complete, summaries
+            selected.append(found[-1])
+    return complete, selected
 
 
 def _fetch_log(gh, nwo: str, job_id) -> tuple[int, bytes | str, str]:
