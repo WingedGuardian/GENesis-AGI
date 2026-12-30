@@ -51,14 +51,15 @@ def _scrapling_response(raw):
     return _ScraplingResponses.from_http_request(raw, _ScraplingFetcher._generate_parser_arguments())
 
 
-async def _scrapling_get(checked: CheckedURL, timeout: float):
+async def _scrapling_get(checked: CheckedURL, timeout: float, deadline: float | None = None):
     """Scrapling's GET with redirects followed by the guard, pinned on every hop.
 
     Scrapling builds its own curl session, which offers no way to pin where it
     connects, so curl_cffi is driven here with the arguments Scrapling builds and
     the final response is handed to Scrapling's own conversion.
     """
-    raw = await connect_pins.curl_request(checked, _scrapling_request_args(checked.url, timeout))
+    args = _scrapling_request_args(checked.url, timeout)
+    raw = await connect_pins.curl_request(checked, args, deadline=deadline)
     return _scrapling_response(raw)
 
 
@@ -116,12 +117,14 @@ class WebFetcher:
         """Fetch a URL and return cleaned text. Never raises.
 
         ``checked`` is the guard's verdict on ``url`` when the caller already has
-        it; the fetch then connects to the addresses it judged without resolving
-        the name again. Otherwise the guard's lookup gets the fetch's timeout, and
-        running out of it fails the fetch as a timeout.
+        it; the entry check is then skipped (httpx's pinned connect still looks the
+        name up and judges it). The fetch's timeout starts before the entry check:
+        curl's whole request and httpx's connect get only what it left, and running
+        out of it fails the fetch as a timeout.
         """
         limit = max_chars or self._max_chars
         actual_client = "scrapling" if _HAS_SCRAPLING and client != "httpx" else "httpx"
+        deadline = connect_pins._clock() + self._timeout_s
 
         try:
             if checked is None or checked.url != url:
@@ -135,11 +138,14 @@ class WebFetcher:
             logger.warning("Fetch failed for %s: %s", url, exc)
             return FetchResult(url=url, text="", error=str(exc), client=actual_client)
         url = checked.url
+        if deadline - connect_pins._clock() < connect_pins._MIN_TIMEOUT_S:
+            error = str(GuardTimeout(checked.host, self._timeout_s))
+            return FetchResult(url=url, text="", error=error, client=actual_client)
 
         if actual_client == "scrapling":
-            body, status_code, content_type, error = await self._fetch_scrapling(checked)
+            body, status_code, content_type, error = await self._fetch_scrapling(checked, deadline)
         else:
-            body, status_code, content_type, error = await self._fetch_httpx(url)
+            body, status_code, content_type, error = await self._fetch_httpx(url, deadline)
 
         if error:
             return FetchResult(
@@ -178,7 +184,7 @@ class WebFetcher:
             status_code=status_code, truncated=truncated, client=actual_client,
         )
 
-    async def _fetch_scrapling(self, checked: CheckedURL) -> tuple[str, int, str, str | None]:
+    async def _fetch_scrapling(self, checked: CheckedURL, deadline: float) -> tuple[str, int, str, str | None]:
         """Fetch via Scrapling with TLS fingerprint impersonation, pinned to the
         addresses the guard judged on every hop.
 
@@ -186,7 +192,7 @@ class WebFetcher:
         """
         url = checked.url
         try:
-            resp = await _scrapling_get(checked, self._timeout_s)
+            resp = await _scrapling_get(checked, self._timeout_s, deadline)
         except BlockedDestination as exc:
             logger.warning("Scrapling fetch refused a destination: %s", exc.reason)
             return "", 0, "", f"destination not allowed: {exc.reason}"
@@ -203,11 +209,14 @@ class WebFetcher:
         body = resp.body.decode("utf-8", errors="replace")
         return body, resp.status, content_type, None
 
-    async def _fetch_httpx(self, url: str) -> tuple[str, int, str, str | None]:
+    async def _fetch_httpx(self, url: str, deadline: float) -> tuple[str, int, str, str | None]:
         """Fetch via plain httpx (fallback when Scrapling's fetcher cannot be imported).
 
         Returns (body, status_code, content_type, error).
         """
+        # The connect (its guard lookup included) gets only the time left before
+        # ``deadline``; each read keeps the whole timeout, as httpx bounds reads.
+        connect = max(deadline - connect_pins._clock(), connect_pins._MIN_TIMEOUT_S)
         try:
             client = self._get_httpx_client()
         except (RuntimeError, ImportError, ValueError) as exc:
@@ -216,7 +225,12 @@ class WebFetcher:
             logger.error("httpx fetch unavailable: %s", exc)
             return "", 0, "", f"fetch unavailable: {exc}"
         try:
-            resp = await client.get(url)
+            resp = await client.get(
+                url,
+                timeout=httpx.Timeout(self._timeout_s, connect=connect),
+                # Every redirect hop shares the fetch's deadline (connect_pins).
+                extensions={connect_pins.DEADLINE_KEY: deadline},
+            )
             resp.raise_for_status()
         except BlockedDestination as exc:
             # Raised at connect time by the pinned transport (a redirect hop).

@@ -176,7 +176,8 @@ async def test_httpx_can_be_forced_when_scrapling_is_available(fetcher: WebFetch
     ) as scrapling_get:
         result = await fetcher.fetch("https://example.com", client="httpx")
 
-    mock_client.get.assert_awaited_once_with("https://example.com")
+    mock_client.get.assert_awaited_once()
+    assert mock_client.get.call_args.args == ("https://example.com",)
     scrapling_get.assert_not_awaited()
     assert result.client == "httpx"
 
@@ -433,11 +434,9 @@ async def test_httpx_refusal_from_the_transport_is_a_failed_result(fetcher: WebF
     assert result.status_code == 0
 
 
-def test_httpx_client_is_pinned_without_a_proxy(monkeypatch):
+def test_httpx_client_is_pinned_without_a_proxy():
     from genesis.web import connect_pins
 
-    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
-        monkeypatch.delenv(name, raising=False)
     client = WebFetcher()._get_httpx_client()
     assert isinstance(client._transport._pool._network_backend, connect_pins.PinnedNetworkBackend)
 
@@ -489,7 +488,6 @@ async def test_fetch_a_proxy_httpx_cannot_use_is_an_ordinary_failure(fetcher: We
 @pytest.mark.parametrize("client", [None, "httpx"])
 async def test_a_stalled_guard_lookup_is_a_timeout_within_the_fetch_timeout(monkeypatch, client):
     import asyncio
-    import time
 
     from genesis.web import egress
 
@@ -505,12 +503,91 @@ async def test_a_stalled_guard_lookup_is_a_timeout_within_the_fetch_timeout(monk
         patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling,
         patch.object(fetcher, "_fetch_httpx", new_callable=AsyncMock) as plain,
     ):
-        start = time.monotonic()
         result = await fetcher.fetch("https://stall.example/", client=client)
-    assert time.monotonic() - start < 1
-    assert "timed out" in result.error
+    # The lookup was bounded by the fetch's own timeout: the error names it.
+    assert "timed out" in result.error and "took over 0.05 s" in result.error
     assert not result.error.startswith("destination not allowed")
     assert result.status_code == 0 and result.text == ""
+    scrapling.assert_not_called()
+    plain.assert_not_called()
+
+
+@pytest.fixture
+def slow_entry_check(monkeypatch):
+    """A controlled clock, and a lookup for slow.example that takes 15 s of it."""
+    from genesis.web import connect_pins, egress
+
+    now = {"t": 1000.0}
+
+    async def lookup(host, port):
+        now["t"] += 15
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(connect_pins, "_clock", lambda: now["t"])
+    monkeypatch.setattr(egress, "_resolve", lookup)
+    return now
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", True)
+async def test_curl_gets_only_the_time_the_entry_check_left(slow_entry_check, monkeypatch):
+    from genesis.web import connect_pins
+
+    sent: list = []
+
+    class Session:
+        pin = None
+        trust_env = True
+
+        async def request(self, method, url, **kwargs):
+            sent.append(kwargs["timeout"])
+            return MagicMock(status_code=200, primary_ip="93.184.216.34", headers={})
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(connect_pins, "_new_curl_session", lambda **_kw: Session())
+    _stub_scrapling_args(monkeypatch)
+    monkeypatch.setattr(
+        _fetch_module(), "_scrapling_response",
+        lambda raw: _make_scrapling_response(b"ok", content_type="text/plain"),
+    )
+    result = await WebFetcher(timeout_s=20).fetch("https://slow.example/")
+    assert result.error is None
+    assert sent == [5]  # 20 s, less the 15 s the entry check took
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", False)
+async def test_httpx_connect_gets_only_the_time_the_entry_check_left(slow_entry_check):
+    from genesis.web import connect_pins
+
+    fetcher = WebFetcher(timeout_s=20)
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=_make_httpx_response("ok", "text/plain"))
+    fetcher._client = mock_client
+    result = await fetcher.fetch("https://slow.example/")
+    assert result.error is None
+    timeout = mock_client.get.call_args.kwargs["timeout"]
+    assert timeout.connect == 5  # its lookup and connect share what the entry check left
+    assert timeout.read == 20
+    # Every redirect hop shares the same deadline: 5 s from now (connect_pins).
+    deadline = mock_client.get.call_args.kwargs["extensions"][connect_pins.DEADLINE_KEY]
+    assert deadline - connect_pins._clock() == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [None, "httpx"])
+async def test_an_entry_check_that_uses_the_whole_timeout_starts_no_backend(
+    slow_entry_check, client
+):
+    fetcher = WebFetcher(timeout_s=15)
+    with (
+        patch.object(fetcher, "_fetch_scrapling", new_callable=AsyncMock) as scrapling,
+        patch.object(fetcher, "_fetch_httpx", new_callable=AsyncMock) as plain,
+    ):
+        result = await fetcher.fetch("https://slow.example/", client=client)
+    assert "timed out" in result.error and "15 s" in result.error
     scrapling.assert_not_called()
     plain.assert_not_called()
 
@@ -531,12 +608,15 @@ async def test_a_stalled_lookup_in_the_proxy_hook_is_the_fetchs_timeout_error(mo
         await never.wait()
         return []
 
-    for name in ("http_proxy", "https_proxy", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setattr(connect_pins, "_proxy_logged", True)
     monkeypatch.setattr(egress, "_resolve", stall)
-    body, status, _, error = await WebFetcher(timeout_s=0.05)._fetch_httpx("https://stall.example/")
+    # Room for building the proxied client, so the hook's own lookup is what
+    # runs out (a deadline gone before the hook is its own, tested elsewhere).
+    deadline = connect_pins._clock() + 0.5
+    body, status, _, error = await WebFetcher(timeout_s=0.5)._fetch_httpx(
+        "https://stall.example/", deadline
+    )
     assert (body, status) == ("", 0)
     assert error is not None and "looking up stall.example" in error

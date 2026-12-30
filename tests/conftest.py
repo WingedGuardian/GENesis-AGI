@@ -628,8 +628,10 @@ def _no_real_dns_in_fetch_guard(monkeypatch):
     neither reach a real resolver nor depend on its answer, so every name
     resolves to nothing, which the guard does not refuse; IP literals are judged
     without resolving. Guard tests install their own resolver. The per-process
-    trusted-network cache is cleared. The shared ``monkeypatch`` (not a
+    trusted-network cache is cleared, and so is a trusted-network override the
+    runner's environment carries. The shared ``monkeypatch`` (not a
     fixture-owned one) so a test's own patch of the same seam is undone in order."""
+    from genesis.util import trusted_networks
     from genesis.web import egress
 
     async def no_answer(host, port):
@@ -638,6 +640,7 @@ def _no_real_dns_in_fetch_guard(monkeypatch):
     monkeypatch.setattr(egress, "_resolve", no_answer)
     # Trusted networks are read once per process; each test reads its own env.
     monkeypatch.setattr(egress, "_trusted", None)
+    monkeypatch.delenv(trusted_networks.ENV_VAR, raising=False)
 
 
 # ── The dashboard update routes: one sandbox for every test that imports them ──

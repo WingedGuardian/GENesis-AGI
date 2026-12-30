@@ -40,9 +40,11 @@ class _Backend(httpcore.AsyncNetworkBackend):
     def __init__(self, replies):
         self.replies = list(replies)
         self.connects: list[tuple[str, int]] = []
+        self.timeouts: list[float | None] = []
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         self.connects.append((host, port))
+        self.timeouts.append(timeout)
         return _Stream(self.replies.pop(0))
 
     async def sleep(self, seconds):
@@ -136,21 +138,42 @@ async def test_a_public_page_is_fetched_through_the_pin_and_hashed(network, db):
 
 async def test_a_stalled_guard_lookup_ends_within_the_fetch_timeout(network, db, monkeypatch):
     import asyncio
-    import time
 
     from genesis.recon import web_monitoring
 
     _, backend = network
     never = asyncio.Event()
+    cancelled: list[str] = []
 
     async def stall(host, port):
-        await never.wait()
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
         return []
 
     monkeypatch.setattr(egress, "_resolve", stall)
     monkeypatch.setattr(web_monitoring, "_FETCH_TIMEOUT_S", 0.05)
-    start = time.monotonic()
     changed = await WebMonitoringJob(db=db)._check_source({"url": "http://stall.example/"})
-    assert time.monotonic() - start < 1
+    assert cancelled == ["stall.example"]  # given up at the bound, not waited out
     assert changed is False
     assert backend.connects == []
+
+
+async def test_the_check_and_the_connect_share_one_bound(network, db, monkeypatch):
+    """The 30 s bound: the up-front check's lookup takes 10 s, the connect's own
+    lookup another 10, so the connect is given the last 10, not a fresh 30."""
+    _, backend = network
+    now = {"t": 1000.0}
+
+    async def slow(host, port):
+        now["t"] += 10
+        return [PUBLIC]
+
+    monkeypatch.setattr(connect_pins, "_clock", lambda: now["t"])
+    monkeypatch.setattr(egress, "_resolve", slow)
+    backend.replies = [_reply()]
+    await WebMonitoringJob(db=db)._check_source({"url": "http://slow.example/"})
+    assert backend.connects == [(PUBLIC, 80)]
+    assert backend.timeouts == [10]

@@ -612,21 +612,26 @@ def stalled_resolver(monkeypatch):
     import asyncio
 
     never = asyncio.Event()
+    cancelled: list[str] = []
 
     async def stall(host, port):
-        await never.wait()
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
         return []
 
     monkeypatch.setattr(egress, "_resolve", stall)
+    return cancelled
 
 
 async def test_a_stalled_lookup_times_out_within_the_timeout(stalled_resolver):
-    import time
-
-    start = time.monotonic()
     with pytest.raises(egress.GuardTimeout) as info:
         await check_url("https://stall.example/", timeout=0.05)
-    assert time.monotonic() - start < 1
+    # Given up at the timeout (the lookup was cancelled), and the error names it.
+    assert stalled_resolver == ["stall.example"]
+    assert "took over 0.05 s" in str(info.value)
     assert isinstance(info.value, TimeoutError)
     assert not isinstance(info.value, BlockedDestination)
     assert "timed out" in str(info.value)
@@ -665,3 +670,13 @@ async def test_an_empty_query_or_fragment_is_kept(resolver, url, expected):
     checked = await check_url(url)
     assert checked.url == expected
     assert (await check_url(checked.url)) == checked
+
+
+def test_a_runners_trusted_networks_do_not_reach_the_guard():
+    """tests/conftest.py clears the dashboard's trusted-network override, so a
+    runner that sets one (say, covering the public test addresses) cannot change
+    what the guard refuses here."""
+    import os
+
+    assert "GENESIS_DASHBOARD_TRUSTED_NETWORKS" not in os.environ
+    assert is_public("93.184.216.34")

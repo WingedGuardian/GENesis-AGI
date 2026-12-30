@@ -434,7 +434,8 @@ async def _impl_web_fetch_multi(
         }
     except Exception as exc:
         latency = round((time.monotonic() - start) * 1000, 1)
-        return {"error": f"TinyFish multi-fetch failed: {exc}", "backend_used": "tinyfish", "latency_ms": latency}
+        # The refusal rows were decided before the backend ran, so they are kept.
+        return {"error": f"TinyFish multi-fetch failed: {exc}", "errors": refused, "backend_used": "tinyfish", "latency_ms": latency}
 
 
 async def _impl_web_search(

@@ -185,3 +185,14 @@ async def test_curl_connects_to_the_checked_address_whatever_the_name(
     result = await fetch.WebFetcher(timeout_s=5).fetch(f"http://pinned.invalid:{port}/echo")
     assert result.error is None
     assert f"host=pinned.invalid:{port}" in result.text
+
+
+def test_a_runners_proxy_environment_does_not_reach_these_tests():
+    """tests/test_web/conftest.py clears every proxy variable, so an inherited
+    proxy cannot route the fixture server's requests elsewhere."""
+    import os
+
+    from tests.test_web.conftest import PROXY_VARIABLES
+
+    assert len(PROXY_VARIABLES) == 8
+    assert [name for name in PROXY_VARIABLES if name in os.environ] == []

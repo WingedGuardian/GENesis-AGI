@@ -645,6 +645,19 @@ async def test_multi_fetch_moves_refused_urls_into_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_multi_fetch_keeps_its_refusal_rows_when_the_backend_fails(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(side_effect=RuntimeError("backend down"))
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["http://127.0.0.1:5000/x", "https://example.com/a"])
+    assert out["error"] == "TinyFish multi-fetch failed: backend down"
+    assert [e["url"] for e in out["errors"]] == ["http://127.0.0.1:5000/x"]
+    assert out["errors"][0]["error"].startswith("destination not allowed: ")
+
+
+@pytest.mark.asyncio
 async def test_multi_fetch_with_every_url_refused_calls_no_backend(monkeypatch):
     from genesis.mcp.health.web_tools import _impl_web_fetch_multi
 
@@ -762,7 +775,6 @@ async def test_web_fetch_resolves_once_and_hands_the_verdict_down(backend, monke
 @pytest.mark.asyncio
 async def test_a_stalled_guard_lookup_is_a_timeout_before_any_backend(monkeypatch):
     import asyncio
-    import time
 
     from genesis.mcp.health import web_tools
     from genesis.web import egress
@@ -780,10 +792,9 @@ async def test_a_stalled_guard_lookup_is_a_timeout_before_any_backend(monkeypatc
         patch(f"{_WT}._get_fetcher") as get_fetcher,
     ):
         get_fetcher.return_value.fetch = AsyncMock()
-        start = time.monotonic()
         result = await _impl_web_fetch("https://stall.example/", "auto", 50000)
-    assert time.monotonic() - start < 1
-    assert "timed out" in result["error"]
+    # The lookup was bounded by the tool's own timeout: the error names it.
+    assert "timed out" in result["error"] and "took over 0.05 s" in result["error"]
     assert not result["error"].startswith("destination not allowed")
     tinyfish.assert_not_awaited()
     get_fetcher.return_value.fetch.assert_not_awaited()

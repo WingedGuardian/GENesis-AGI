@@ -44,18 +44,8 @@ def resolver(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_env_proxy(monkeypatch):
-    for name in (
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ):
-        monkeypatch.delenv(name, raising=False)
+def _proxy_not_yet_logged(monkeypatch):
+    # The proxy environment itself is cleared for every web test (tests/test_web/conftest.py).
     monkeypatch.setattr(connect_pins, "_proxy_logged", False)
 
 
@@ -386,8 +376,27 @@ async def test_curl_retries_get_only_the_time_left(resolver, curl, clock):
     curl(script)
     with pytest.raises(Timeout):
         await _get("https://down.example/", {**ARGS, "timeout": 10})
-    # 4 s, the 1 s retry pause, 4 s, the pause: nothing is left for a third try.
+    # 4 s, the 1 s retry pause, 4 s, then only the length of a pause is left: no third try.
     assert [r["timeout"] for r in _requests(curl)] == [10, 5]
+
+
+async def test_curl_no_retry_pause_is_taken_when_the_deadline_falls_within_it(
+    resolver, curl, clock
+):
+    from curl_cffi.curl import CurlError
+    from curl_cffi.requests.exceptions import Timeout
+
+    resolver.table["down.example"] = [[PUBLIC]]
+
+    def script(request):
+        clock(9.5)
+        raise CurlError("connect failed")
+
+    curl(script)
+    with pytest.raises(Timeout):
+        await _get("https://down.example/", {**ARGS, "timeout": 10})
+    assert len(_requests(curl)) == 1
+    assert clock.state["now"] - 1000 == 9.5  # the fetch ends at once, not after a 1 s pause
 
 
 async def test_curl_a_deadline_under_a_millisecond_is_a_timeout_not_no_timeout(
@@ -958,7 +967,7 @@ async def test_httpx_several_addresses_get_a_short_connect_timeout(resolver):
     assert backend.timeouts == [bound, bound]
 
 
-async def test_httpx_one_address_keeps_the_callers_connect_timeout(resolver):
+async def test_httpx_one_address_keeps_the_callers_connect_timeout(resolver, clock):
     resolver.table["public.example"] = [[PUBLIC]]
     backend = RecordingBackend([_reply()])
     async with httpx.AsyncClient(
@@ -968,7 +977,7 @@ async def test_httpx_one_address_keeps_the_callers_connect_timeout(resolver):
     assert backend.timeouts == [30]
 
 
-async def test_httpx_a_shorter_caller_timeout_is_kept_with_several_addresses(resolver):
+async def test_httpx_a_shorter_caller_timeout_is_kept_with_several_addresses(resolver, clock):
     resolver.table["two.example"] = [[PUBLIC, PUBLIC_2]]
     backend = RecordingBackend([_reply()])
     async with httpx.AsyncClient(
@@ -976,6 +985,31 @@ async def test_httpx_a_shorter_caller_timeout_is_kept_with_several_addresses(res
     ) as client:
         await client.get("http://two.example/")
     assert backend.timeouts == [1]
+
+
+async def test_httpx_the_lookup_and_every_address_share_one_connect_deadline(monkeypatch, clock):
+    """A 12 s connect: the guard's lookup takes 2 s, then each dead address its
+    5 s bound, so the third address has no time left and the connect fails as a
+    timeout after 12 s, not 2 + 3 x 5."""
+    addresses = [PUBLIC, PUBLIC_2, "93.184.216.36"]
+
+    async def slow_lookup(host, port):
+        clock(2)
+        return addresses
+
+    class Dead(RecordingBackend):
+        async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.timeouts.append(timeout)
+            clock(timeout)
+            raise httpcore.ConnectTimeout("")
+
+    monkeypatch.setattr(egress, "_resolve", slow_lookup)
+    inner = Dead([])
+    with pytest.raises(httpcore.ConnectTimeout) as raised:
+        await connect_pins.PinnedNetworkBackend(inner).connect_tcp("three.example", 443, timeout=12)
+    assert inner.timeouts == [5, 5]
+    assert clock.state["now"] - 1000 == 12
+    assert "timed out" in str(raised.value) and "12 s" in str(raised.value)
 
 
 async def test_httpx_unix_sockets_are_refused():
@@ -1050,9 +1084,11 @@ async def test_httpx_behind_a_proxy_keeps_the_callers_request_hooks(resolver, mo
 
 @pytest.mark.parametrize("address", ["192.0.2.7", "2001:db8::7"])
 async def test_real_curl_connects_to_the_pinned_address_not_the_name(address):
-    """With the pin, curl skips the (unresolvable) name and fails binding the
-    interface for the pinned address (45); without it, it fails resolving the
-    name (6). Either way nothing is sent."""
+    """With the pin, curl skips the name and fails binding the interface for the
+    pinned address (45), so nothing is sent. A ``.invalid`` name never resolves
+    (RFC 6761), so curl reaching the interface step at all means it took the
+    pinned address. No unpinned run: that would send the name to the system
+    resolver, a real DNS query."""
     curl_cffi = pytest.importorskip("curl_cffi")
 
     async def code(pin):
@@ -1072,7 +1108,6 @@ async def test_real_curl_connects_to_the_pinned_address_not_the_name(address):
         return 0
 
     assert await code(connect_pins.connect_to_entry(address)) == 45
-    assert await code(None) == 6
 
 
 async def test_httpx_proxy_exempt_host_is_still_pinned_against_rebinding(resolver, monkeypatch):
@@ -1132,23 +1167,28 @@ def test_httpx_client_refuses_arguments_that_bypass_the_pin(name):
 
 async def test_curl_a_stalled_lookup_on_a_redirect_hop_is_a_timeout(curl, monkeypatch):
     import asyncio
-    import time
 
     from curl_cffi.requests.exceptions import Timeout
 
     never = asyncio.Event()
+    cancelled: list[str] = []
 
     async def resolve(host, port):
         if host == "stall.example":
-            await never.wait()
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                cancelled.append(host)
+                raise
         return [PUBLIC]
 
     monkeypatch.setattr(egress, "_resolve", resolve)
     curl(lambda request: FakeResponse(302, {"Location": "https://stall.example/"}))
-    start = time.monotonic()
-    with pytest.raises(Timeout):
+    with pytest.raises(Timeout) as raised:
         await _get("https://public.example/", {**ARGS, "timeout": 0.2})
-    assert time.monotonic() - start < 2
+    # The hop's lookup was given up when the fetch's time ran out, not waited out.
+    assert cancelled == ["stall.example"]
+    assert "the 0.2 s timeout" in str(raised.value)
     assert [r["url"] for r in _requests(curl)] == ["https://public.example/"]
 
 
@@ -1281,3 +1321,49 @@ async def test_httpx_proxy_hook_bounds_its_lookup_by_the_connect_timeout(monkeyp
         await connect_pins._check_request(request)
     assert raised.value.request is request
     assert isinstance(raised.value.__cause__, egress.GuardTimeout)
+
+
+async def test_httpx_proxy_hook_leaves_the_request_only_the_connect_time_left(monkeypatch, clock):
+    """The hook's lookup counts against the request's connect timeout: the proxy
+    (or pinned) connect that follows gets what is left; the other phases keep theirs."""
+
+    async def slow_lookup(host, port):
+        clock(0.3)
+        return [PUBLIC]
+
+    monkeypatch.setattr(egress, "_resolve", slow_lookup)
+    timeout = {"connect": 1.0, "read": 1.0, "write": 1.0, "pool": 1.0}
+    request = httpx.Request("GET", "https://slow.example/", extensions={"timeout": timeout})
+    await connect_pins._check_request(request)
+    assert request.extensions["timeout"]["connect"] == pytest.approx(0.7)
+    assert request.extensions["timeout"]["read"] == 1.0
+    assert timeout["connect"] == 1.0  # the caller's dict is not changed
+
+
+async def test_httpx_every_redirect_hop_gets_only_the_time_left_before_the_fetch_deadline(
+    monkeypatch, clock
+):
+    """httpx gives each redirect hop the request's full connect timeout; a fetch
+    deadline carried on the request gives every hop only what is left, and a hop
+    that starts past it fails as a timeout with a message, without being sent."""
+    monkeypatch.setattr(connect_pins, "httpx_env_proxied", lambda: False)
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"]["connect"])
+        clock(6)  # each hop takes 6 s of the fetch's 20
+        n = len(seen)
+        return httpx.Response(302, headers={"Location": f"https://pub.example/{n}"})
+
+    deadline = connect_pins._clock() + 20
+    async with connect_pins.guarded_httpx_client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+        timeout=httpx.Timeout(20),
+    ) as client:
+        with pytest.raises(httpx.ConnectTimeout) as raised:
+            await client.get(
+                "https://pub.example/", extensions={connect_pins.DEADLINE_KEY: deadline}
+            )
+    assert seen == [20, 14, 8, 2]
+    assert str(raised.value)

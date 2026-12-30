@@ -327,6 +327,8 @@ async def _send_pinned(
     total = _total_timeout(timeout)
     for attempt in range(attempts):
         if attempt >= len(entries):
+            if deadline is not None and total is not None and deadline - _clock() <= _RETRY_DELAY_S:
+                raise _timed_out(total)  # no time for a try after the pause
             await _sleep(_RETRY_DELAY_S)
         session.pin = entries[attempt % len(entries)]
         if deadline is not None and total is not None:
@@ -425,6 +427,7 @@ async def curl_request(
     *,
     method: str = "GET",
     data: Any = None,
+    deadline: float | None = None,
 ) -> Any:
     """Fetch ``checked`` with curl, following redirects here, pinned on every hop.
 
@@ -446,8 +449,11 @@ async def curl_request(
     # Each hop's route is decided in Python (hop_proxy) and handed to curl as one proxy.
     explicit = {name: args.pop(name) for name in ("proxy", "proxies") if name in args}
     # One deadline for the whole fetch: every hop and retry gets only what is left.
+    # A caller that started the timeout earlier (WebFetcher's entry check) passes
+    # its ``deadline``, a ``_clock`` time, so its own check counts against it.
     total = _total_timeout(args.get("timeout"))
-    deadline = None if total is None else _clock() + total
+    if deadline is None and total is not None:
+        deadline = _clock() + total
     origin = _origin(checked)
     cross_origin_args = _without_credentials(args)
 
@@ -523,21 +529,29 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
+        # One deadline, as httpx's own connect has: the guard's lookup and every
+        # address tried get only the time left of the connect timeout.
+        deadline = None if timeout is None else _clock() + timeout
         try:
-            # The connect timeout bounds the guard's lookup too, as it bounds httpx's own.
             addresses = await public_addresses(host, port, timeout=timeout)
         except GuardTimeout as exc:
             raise httpcore.ConnectTimeout(str(exc)) from exc
         if not addresses:
             raise httpcore.ConnectError(f"Could not resolve host: {host}")
-        if len(addresses) > 1:  # tried in turn: a dead one costs a short bound
-            timeout = min(timeout or CONNECT_TIMEOUT_PER_ADDRESS_S, CONNECT_TIMEOUT_PER_ADDRESS_S)
         for index, address in enumerate(addresses):
+            left = None if deadline is None else deadline - _clock()
+            # With a message: an httpx timeout whose text is empty reads as no error in WebFetcher.
+            if left is not None and left < _MIN_TIMEOUT_S:
+                raise httpcore.ConnectTimeout(
+                    f"Operation timed out: connecting to {host} took over {timeout:g} s"
+                )
+            if len(addresses) > 1:  # tried in turn: a dead one costs a short bound
+                left = min(left or CONNECT_TIMEOUT_PER_ADDRESS_S, CONNECT_TIMEOUT_PER_ADDRESS_S)
             try:
                 return await self._inner.connect_tcp(
                     address,
                     port,
-                    timeout=timeout,
+                    timeout=left,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
@@ -580,16 +594,50 @@ def pinned_httpx_transport(
     return transport
 
 
+#: Request extension holding a fetch's deadline (on ``_clock``). httpx hands a
+#: request's extensions to each redirect hop, so every hop sees it.
+DEADLINE_KEY = "genesis_deadline"
+
+
+async def _share_deadline(request: httpx.Request) -> None:
+    """Give each request, every redirect hop included, only the connect time left
+    before its fetch's deadline: httpx gives each hop the full connect timeout.
+    A hop that starts past the deadline is not sent."""
+    deadline = request.extensions.get(DEADLINE_KEY)
+    if deadline is None:
+        return
+    left = deadline - _clock()
+    if left < _MIN_TIMEOUT_S:
+        raise httpx.ConnectTimeout(
+            f"Operation timed out: the fetch ran past its timeout before {request.url.host}",
+            request=request,
+        )
+    timeouts = request.extensions.get("timeout") or {}
+    connect = timeouts.get("connect")
+    request.extensions["timeout"] = {**timeouts, "connect": left if connect is None else min(left, connect)}
+
+
 async def _check_request(request: httpx.Request) -> None:
     """Judge each request's URL, the first and every redirect hop, within the
     request's own connect timeout. A lookup that runs out of it is raised as
     httpx's own connect timeout, as the pinned backend does, so a client's
     httpx error handling sees it; the request is still not sent."""
-    timeout = (request.extensions.get("timeout") or {}).get("connect")
+    # The connect that follows gets only what the lookup left: httpx reads the
+    # request's timeout when it sends, after this hook (a redirect hop copies it,
+    # so later hops start from what is left).
+    timeouts = request.extensions.get("timeout") or {}
+    timeout = timeouts.get("connect")
+    start = _clock()
     try:
         await check_url(str(request.url), timeout=timeout)
     except GuardTimeout as exc:
         raise httpx.ConnectTimeout(str(exc), request=request) from exc
+    if timeout is not None:
+        left = timeout - (_clock() - start)
+        if left < _MIN_TIMEOUT_S:
+            lookup = GuardTimeout(request.url.host, timeout)
+            raise httpx.ConnectTimeout(str(lookup), request=request)
+        request.extensions["timeout"] = {**timeouts, "connect": left}
 
 
 def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:
@@ -625,12 +673,13 @@ def guarded_httpx_client(**kwargs: Any) -> httpx.AsyncClient:
         if kwargs.get(name):
             raise TypeError(f"guarded_httpx_client does not take {name}= (it would bypass the pin)")
     transport = kwargs.pop("transport", None) or pinned_httpx_transport()
+    hooks = dict(kwargs.pop("event_hooks", None) or {})
     if httpx_env_proxied():
         log_proxy_once()
-        hooks = dict(kwargs.pop("event_hooks", None) or {})
-        hooks["request"] = [_check_request, *hooks.get("request", [])]
+        hooks["request"] = [_share_deadline, _check_request, *hooks.get("request", [])]
         kwargs.pop("mounts", None)
         return httpx.AsyncClient(
             transport=transport, mounts=_proxy_mounts(), event_hooks=hooks, **kwargs
         )
-    return httpx.AsyncClient(transport=transport, **kwargs)
+    hooks["request"] = [_share_deadline, *hooks.get("request", [])]
+    return httpx.AsyncClient(transport=transport, event_hooks=hooks, **kwargs)

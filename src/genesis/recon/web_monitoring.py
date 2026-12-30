@@ -20,7 +20,9 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 _SOURCES_PATH = Path.home() / ".genesis" / "web_monitoring_sources.json"
-# One bound for a source's fetch: the guard's lookup and the request itself.
+# One bound for a source's check and connect: the guard's up-front lookup, then
+# the request's connect (its own lookup included) gets what is left. Each read
+# keeps this bound on its own, as httpx bounds reads.
 _FETCH_TIMEOUT_S = 30.0
 
 
@@ -68,7 +70,9 @@ class WebMonitoringJob:
 
     async def _check_source(self, source: dict) -> bool:
         """Check a single URL for changes. Returns True if changed."""
-        from genesis.web.connect_pins import guarded_httpx_client
+        import httpx
+
+        from genesis.web import connect_pins
         from genesis.web.egress import BlockedDestination, check_url
 
         url = source.get("url", "")
@@ -78,11 +82,15 @@ class WebMonitoringJob:
         try:
             # The fetch destination guard: the listed URL is checked, and every
             # connect (each redirect hop included) goes only to a checked address.
+            deadline = connect_pins._clock() + _FETCH_TIMEOUT_S
             checked = await check_url(url, timeout=_FETCH_TIMEOUT_S)
-            async with guarded_httpx_client(
-                timeout=_FETCH_TIMEOUT_S, follow_redirects=True
+            left = max(deadline - connect_pins._clock(), connect_pins._MIN_TIMEOUT_S)
+            async with connect_pins.guarded_httpx_client(
+                timeout=httpx.Timeout(_FETCH_TIMEOUT_S, connect=left), follow_redirects=True
             ) as client:
-                resp = await client.get(checked.url)
+                resp = await client.get(
+                    checked.url, extensions={connect_pins.DEADLINE_KEY: deadline}
+                )
                 if resp.status_code != 200:
                     logger.warning("Web monitoring: %s returned %d", url, resp.status_code)
                     return False
