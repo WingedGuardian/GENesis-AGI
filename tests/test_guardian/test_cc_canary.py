@@ -268,6 +268,21 @@ async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_the_deny_follows_the_env_it_launches_with(tmp_path, monkeypatch):
+    """#5948: the lever is read once per launch. A change between two reads must
+    not give the command line one mode and the env the other."""
+    reads = iter(["allow"])
+    monkeypatch.setattr("genesis.cc.child_env.effective_mode", lambda: next(reads, "prevent"))
+    config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _OK, 0)
+    stub = tmp_path / "claude"
+    stub.write_text(stub.read_text().replace('echo "$*"', 'echo "bg=$CLAUDE_CODE_DISABLE_BACKGROUND_TASKS $*"'))
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    line = calls.read_text()
+    assert line.startswith("bg="), "the stub did not record the env"
+    assert ("Monitor" in line) is line.startswith("bg=1 ")
+
+
+@pytest.mark.asyncio
 async def test_an_unwritable_config_still_runs_without_mcp_servers(tmp_path, monkeypatch):
     # The empty config cannot be written: the canary passes it inline instead of
     # dropping --strict-mcp-config and starting the host's MCP servers.

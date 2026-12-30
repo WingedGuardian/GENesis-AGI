@@ -231,3 +231,25 @@ async def test_route_call_pins_function_hooks_off(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     await CCCliRouter("haiku").route_call("gen", [{"role": "user", "content": "U"}])
     assert captured["env"]["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"] == "0"
+
+
+async def test_the_deny_follows_the_env_it_launches_with(monkeypatch):
+    """#5948: the lever is read once per launch. A change between two reads must
+    not give the command line one mode and the env the other."""
+    reads = iter(["allow"])
+    monkeypatch.setattr(
+        "genesis.cc.child_env.effective_mode", lambda: next(reads, "prevent")
+    )
+    captured = {}
+
+    async def fake_exec(*args, **kw):
+        captured["args"], captured["env"] = args, kw["env"]
+        return _FakeProc(out=b"ok")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await CCCliRouter("haiku").route_call("gen", [{"role": "user", "content": "U"}])
+
+    args = captured["args"]
+    denied = set(args[args.index("--disallowedTools") + 1].split(","))
+    pinned = captured["env"].get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == "1"
+    assert ("Monitor" in denied) is pinned

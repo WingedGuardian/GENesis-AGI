@@ -107,6 +107,8 @@ def _run(
     main_pid: str = _PID,
     pid_before: str | None = None,
     no_python: bool = False,
+    were_running: tuple[str, ...] = ("genesis-server",),
+    server_direct_pid: str = "",
     label: str = "case",
 ) -> tuple[str, str, int]:
     """Drive the shipped block. Returns (DEGRADED value, combined output, rc).
@@ -135,12 +137,15 @@ def _run(
 
     before_json = json.dumps(before) if before is not None else ""
     pid_b = pid_before if pid_before is not None else (_OLD_PID if before is not None else "")
+    were_running_sh = " ".join(f'"{svc}"' for svc in were_running)
     harness = f"""#!/bin/bash
 set -Eeuo pipefail
 HEALTH_OK=true
 MANIFEST_DELTA_PY="$(cat "{REPO / "scripts" / "lib" / "manifest_delta.py"}")"
 MANIFEST_BEFORE={json.dumps(before_json)}
 SERVER_PID_BEFORE="{pid_b}"
+WERE_RUNNING=({were_running_sh})
+_SERVER_DIRECT_PID="{server_direct_pid}"
 _do_rollback() {{ echo "ROLLBACK-CALLED: $*"; exit 9; }}
 {_extract_degraded_block(text)}
 echo "DEGRADED=[${{DEGRADED:-}}]"
@@ -219,6 +224,54 @@ def test_all_ok_reports_nothing(tmp_path: Path, text: str) -> None:
     )
     assert rc == 0, out
     assert value == "", f"clean deploy must report nothing, got {value!r}"
+
+
+def test_bridge_only_restart_emits_bridge_only_token(tmp_path: Path, text: str) -> None:
+    """When only genesis-bridge was restarted, emit check:bridge-only rather
+    than querying an absent genesis-server unit."""
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok"}),
+        main_pid="0",
+        were_running=("genesis-bridge",),
+        label="bridge-only",
+    )
+    assert rc == 0, out
+    assert value == "check:bridge-only", f"got {value!r}"
+
+
+def test_direct_fallback_server_pid_is_checked(tmp_path: Path, text: str) -> None:
+    """When _SERVER_DIRECT_PID is set, check the fallback server manifest
+    against that pid even when systemd MainPID is 0."""
+    direct_pid = "55555"
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok", "router": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok", "router": "failed: boom"}, direct_pid),
+        main_pid="0",
+        server_direct_pid=direct_pid,
+        were_running=("genesis-server",),
+        label="direct-pid-regression",
+    )
+    assert rc == 0, out
+    assert value == "router", f"direct server regression must be caught; got {value!r}"
+
+
+def test_bridge_and_server_restart_checks_systemd_main_pid(tmp_path: Path, text: str) -> None:
+    """Recovery can restart both bridge and server; MainPID must still be checked."""
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok", "router": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok", "router": "failed: boom"}),
+        were_running=("genesis-bridge", "genesis-server"),
+        label="bridge-and-server",
+    )
+    assert rc == 0, out
+    assert value == "router", f"server restart with bridge present must be checked; got {value!r}"
 
 
 def test_improvement_is_not_reported(tmp_path: Path, text: str) -> None:

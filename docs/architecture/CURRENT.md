@@ -1729,7 +1729,14 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
   process outranks the config file; the host Guardian follows only its own
   environment and overlay. The streaming path still takes the first result and
-  the non-streaming path the last (#6069 tracks reading every turn).
+  the non-streaming path the last (#6069 tracks reading every turn). In both
+  modes a run that still shows a later turn is marked (`cc/later_turn.py`):
+  `CCOutput.later_turn` is `later_result` when the result taken is not the run's
+  first (`result_index` above 0) and, on the streaming path, `background_task`
+  when the stream listed a background task before it; a mark is one WARNING
+  from `genesis.cc.later_turn` and one `cc.later_turn` event (beside
+  `cc.bg_truncated`, where a bus exists) and changes nothing else. The Guardian
+  diagnosis parser logs a later result the same way.
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
@@ -2075,7 +2082,8 @@ verified: 46d810374eb0 2026-12-28
 - **Durability model:** no persistent jobstore — jobs are re-registered at
   every boot + CronTrigger + `misfire_grace_time`, backed by two durable DB
   queues (`surplus_tasks`, `deferred_work_queue`); `dead_letter` is a failure
-  record expired by TTL, not a queue anything drains.
+  record expired by TTL and deleted a week after it was written once
+  finished, not a queue anything drains.
   **IntervalTrigger resets on restart** — anything >1h must be a CronTrigger
   (documented bug class). Boot sweeps reclaim orphans immediately: the
   surplus scheduler resets `running` rows at start() without burning
@@ -2215,7 +2223,9 @@ read against the code; other intake evidence keeps its dated basis.
   the item completes. Where the two recommendations differ the file starts
   with a "Split verdict" line, the evaluation's own follow-up says so, and an
   item it leaves without a visible row while the second model recommends
-  acting gets one `[SPLIT]` follow-up (only the recommendation word crosses).
+  acting gets one `[SPLIT]` follow-up (only the recommendation word and the
+  two model names cross: the model the evaluation ran on and the routing
+  configuration's second-model id, never the provider-reported one).
   Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
@@ -2648,11 +2658,12 @@ the shared banner is not an assertion about all concurrent sessions.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
-  remain in place. Scoped verification at this stamp covers the optional
-  Claude stdio relay (`GENESIS_SERENA_SDK_STDIO=1`), including correlated
+  remain in place. Shared Claude clients default to the SDK stdio relay.
+  Scoped verification covers correlated
   expiry errors, negotiated protocol headers and simultaneous clients on
   disposable providers. It uses
-  the qualified provider SDK. Default clients continue through Terse.
+  the qualified provider SDK. Codex and shared Claude clients launched
+  with `GENESIS_SERENA_SDK_STDIO=0` use Terse.
   Provider upgrades require a drained, disabled sharing window;
   this code does not upgrade or restart an enabled service. See
   `docs/reference/serena-shared-main.md`.
@@ -6389,7 +6400,8 @@ logger or unrelated exceptions with copied text and no provenance.
 - **resilience/**: RecoveryOrchestrator on a periodic tick (confirmation probes
   before draining); `DeferredWorkQueue` priorities + staleness policies;
   a dead-letter pending count (the queue is a failure record: rows expire by
-  TTL on an hourly job and nothing replays them). The `dream_synthesis_slice`
+  TTL on an hourly job, which also deletes finished rows older than 7 days,
+  and nothing replays them). The `dream_synthesis_slice`
   worklist is deliberately excluded from the backlog alarm (drift-guard test
   pins it).
   `StatusFileWriter` gathers runtime/DB data on-loop, then publishes immutable

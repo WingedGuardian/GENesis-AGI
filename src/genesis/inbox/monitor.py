@@ -2687,7 +2687,7 @@ class InboxMonitor:
     _ACTING = frozenset({"adopt", "adapt", "explore"})
 
     async def _create_split_follow_up(
-        self, rec, split, response_name: str, batch_id: str, source_name: str, source_session
+        self, rec, split, splits: Splits, batch_id: str, source_name: str, source_session
     ) -> bool:
         """One ``[SPLIT]`` row for an item this evaluation would leave unseen.
 
@@ -2709,6 +2709,7 @@ class InboxMonitor:
         title = rec.item_title or "Untitled"
         # The page, by its Source URL: two pages can share a descriptive title
         # (AM-20). D19: the word as the vocabulary spells it (ADOPT, explore, ...).
+        # No model name: a changed model must not duplicate the row.
         page = self._item_primary(split.source or title)
         basis = f"inbox_second_opinion|{page}|{split.second}"
         dedup_key = hashlib.sha256(basis.encode()).hexdigest()
@@ -2718,8 +2719,8 @@ class InboxMonitor:
             await follow_ups.create(
                 self._db,
                 content=(
-                    f"[SPLIT] {title}: Gemini recommends {split.second}, Opus {split.first}. "
-                    f"Both are in {response_name}."
+                    f"[SPLIT] {title}: {splits.second_name} recommends {split.second}, "
+                    f"{splits.evaluation_name} {split.first}. Both are in {splits.response_name}."
                 ),
                 source="inbox_evaluation",
                 reason=f"Inbox evaluation {batch_id[:8]}: {source_name}. The two evaluations disagree.",
@@ -2777,8 +2778,7 @@ class InboxMonitor:
             if split is not None:
                 try:
                     created += await self._create_split_follow_up(
-                        rec, split, second_opinion.response_name, batch_id, source_name,
-                        source_session,
+                        rec, split, second_opinion, batch_id, source_name, source_session,
                     )
                 except Exception:
                     # The evaluation's own rows must not depend on the split row.
@@ -2838,7 +2838,7 @@ class InboxMonitor:
                 f"Confidence: {rec.confidence}. Effort: {rec.effort}."
             )
             if split is not None:
-                reason += f" Gemini recommends {split.second}."
+                reason += f" {second_opinion.second_name} recommends {split.second}."
             if build_fallback:
                 reason += (
                     " Build lane not live — capability-build verdict recorded "
