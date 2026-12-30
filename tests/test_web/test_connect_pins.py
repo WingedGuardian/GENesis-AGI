@@ -1275,5 +1275,9 @@ async def test_httpx_proxy_hook_bounds_its_lookup_by_the_connect_timeout(monkeyp
 
     monkeypatch.setattr(egress, "_resolve", stalled)
     request = httpx.Request("GET", "https://stall.example/", extensions={"timeout": {"connect": 0.05}})
-    with pytest.raises(egress.GuardTimeout):
+    # Raised as httpx's own connect timeout (an HTTPError), as the pinned
+    # backend does for the same lookup, so a client's error handling sees it.
+    with pytest.raises(httpx.ConnectTimeout) as raised:
         await connect_pins._check_request(request)
+    assert raised.value.request is request
+    assert isinstance(raised.value.__cause__, egress.GuardTimeout)

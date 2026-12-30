@@ -513,3 +513,30 @@ async def test_a_stalled_guard_lookup_is_a_timeout_within_the_fetch_timeout(monk
     assert result.status_code == 0 and result.text == ""
     scrapling.assert_not_called()
     plain.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_lookup_in_the_proxy_hook_is_the_fetchs_timeout_error(monkeypatch):
+    """Behind an environment proxy the request hook judges each URL; a lookup
+    that stalls there returns the fetch's timeout error, not an exception, and
+    the request is never sent (the proxy name cannot resolve, so a sent request
+    would fail with a different error)."""
+    import asyncio
+
+    from genesis.web import connect_pins, egress
+
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    for name in ("http_proxy", "https_proxy", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setattr(connect_pins, "_proxy_logged", True)
+    monkeypatch.setattr(egress, "_resolve", stall)
+    body, status, _, error = await WebFetcher(timeout_s=0.05)._fetch_httpx("https://stall.example/")
+    assert (body, status) == ("", 0)
+    assert error is not None and "looking up stall.example" in error

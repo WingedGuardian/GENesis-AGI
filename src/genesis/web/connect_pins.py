@@ -582,9 +582,14 @@ def pinned_httpx_transport(
 
 async def _check_request(request: httpx.Request) -> None:
     """Judge each request's URL, the first and every redirect hop, within the
-    request's own connect timeout."""
+    request's own connect timeout. A lookup that runs out of it is raised as
+    httpx's own connect timeout, as the pinned backend does, so a client's
+    httpx error handling sees it; the request is still not sent."""
     timeout = (request.extensions.get("timeout") or {}).get("connect")
-    await check_url(str(request.url), timeout=timeout)
+    try:
+        await check_url(str(request.url), timeout=timeout)
+    except GuardTimeout as exc:
+        raise httpx.ConnectTimeout(str(exc), request=request) from exc
 
 
 def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:
