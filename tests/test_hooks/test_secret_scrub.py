@@ -1714,17 +1714,184 @@ class TestTheExtraPassStaysOnTheLinesARedactionTouched:
         assert "Zq9TailValue77" not in out
         assert out.endswith(clean_tail)
 
-    def test_recovery_with_many_redaction_spans_stays_bounded(self):
+    def test_recovery_with_many_redaction_spans_stays_bounded(self, monkeypatch):
         records = [
             f'Cookie: sid=1; {{"password": [\n"Zq{n}SyntheticValue77"]}}'
             for n in range(1_000)
         ]
-        text = "\n".join(records)
-        start = time.perf_counter()
-        out = s.scrub(text)
-        assert "Zq1SyntheticValue77" not in out
-        assert "Zq999SyntheticValue77" not in out
-        assert time.perf_counter() - start < 5
+        reads = 0
+        budget = 0
+        calls = 0
+
+        class CountedSequence:
+            def __init__(self, values):
+                self.values = values
+
+            def __len__(self):
+                return len(self.values)
+
+            def __getitem__(self, index):
+                nonlocal reads
+                reads += 1
+                return self.values[index]
+
+        original = s._quoted_key_continuations
+
+        def counted(line_start, line, next_start, next_line, spans, span_starts):
+            nonlocal calls, budget
+            calls += 1
+            budget += len(spans).bit_length() + 6
+            return original(
+                line_start, line, next_start, next_line,
+                CountedSequence(spans), CountedSequence(span_starts),
+            )
+
+        monkeypatch.setattr(s, "_quoted_key_continuations", counted)
+        out = s.scrub("\n".join(records))
+
+        assert "SyntheticValue77" not in out
+        assert out.count("Cookie: ") == len(records)
+        assert len(records) <= calls <= 2 * len(records)
+        assert 0 < reads <= budget
+
+    def test_recovery_checks_many_keys_in_one_scan(self, monkeypatch):
+        count = 1_000
+        line = (
+            "Cookie: sid=1; {"
+            + ",".join(f'"token":"Zq{n}InlineValue77"' for n in range(count))
+            + ',"password":'
+        )
+        next_line = '"Zq9SuccessorValue77"}'
+        matches = 0
+        scanned = 0
+        original = s._QUOTED_KEY_CONTINUATION_PATTERN
+
+        class CountedPattern:
+            def finditer(self, value):
+                nonlocal matches, scanned
+                scanned += len(value)
+                for match in original.finditer(value):
+                    matches += 1
+                    yield match
+
+        monkeypatch.setattr(
+            s, "_QUOTED_KEY_CONTINUATION_PATTERN", CountedPattern()
+        )
+
+        spans = s._quoted_key_continuations(
+            0, line, len(line) + 1, next_line, [(0, len(line))], [0]
+        )
+
+        assert matches == count + 1
+        assert scanned == len(line)
+        assert spans == [(len(line) + 1, len(line) + len(next_line))]
+
+        out = s.scrub(line + "\n" + next_line)
+        assert "InlineValue77" not in out
+        assert "Zq9SuccessorValue77" not in out
+        assert out.startswith("Cookie: ")
+
+    def test_nested_container_keys_share_one_boundary_scan(self, monkeypatch):
+        count = 1_000
+        line = "Cookie: sid=1; " + '{"token": [' * count
+        next_line = '"Zq9NestedValue77"' + "]}" * count
+        calls = []
+        original = s._structured_continuation_closes
+
+        def counted(first, second, candidates):
+            calls.append((len(first) + len(second), len(candidates)))
+            return original(first, second, candidates)
+
+        monkeypatch.setattr(s, "_structured_continuation_closes", counted)
+
+        spans = s._quoted_key_continuations(
+            0, line, len(line) + 1, next_line, [(0, len(line))], [0]
+        )
+
+        assert calls == [(len(line) + len(next_line), count)]
+        assert len(spans) == count
+        assert max(end for _, end in spans) == len(line) + len(next_line)
+
+    def test_multiple_keys_recover_container_successor(self):
+        out = s.scrub(
+            'Cookie: sid=1; {"token":"Zq9FirstValue11","password": [\n'
+            '"Zq9SecondValue22"],"status":"ready"}'
+        )
+        assert "Zq9FirstValue11" not in out
+        assert "Zq9SecondValue22" not in out
+        assert ',"status":"ready"}' in out
+
+    @pytest.mark.parametrize("first_line", [
+        'Cookie: sid=1; {"password":',
+        'Cookie: sid=1; {"token":"Zq9FirstValue11","password":',
+    ])
+    def test_recovery_checks_every_quoted_key(self, first_line):
+        out = s.scrub(first_line + '\n"Zq9SecondValue22"}')
+        assert "Zq9FirstValue11" not in out
+        assert "Zq9SecondValue22" not in out
+
+    def test_recovery_preserves_scalar_sibling_field(self):
+        out = s.scrub(
+            'Cookie: sid=1; {"password":\n'
+            '"Zq9SyntheticValue77", "status": "ready"}'
+        )
+        assert "Zq9SyntheticValue77" not in out
+        assert ', "status": "ready"}' in out
+
+    def test_recovery_respects_escaped_scalar_quotes(self):
+        out = s.scrub(
+            'Cookie: sid=1; {"password":\n'
+            '"Zq9SyntheticValue77\\"Zq9EscapedTail77", "status": "ready"}'
+        )
+        assert "Zq9SyntheticValue77" not in out
+        assert "Zq9EscapedTail77" not in out
+        assert ', "status": "ready"}' in out
+
+    def test_recovery_preserves_unrelated_bracket_diagnostic(self):
+        out = s.scrub(
+            'Authorization: expected "token": [ at start\n'
+            'INFO expected ] after header'
+        )
+        assert out.endswith("\nINFO expected ] after header")
+
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    @pytest.mark.parametrize(
+        ("first_line", "second_line", "suffix"),
+        [
+            (
+                r'Cookie: sid=1; {\"password\": [',
+                r'\"ZqEscapedValue77\"]}',
+                "}",
+            ),
+            (
+                r'Cookie: sid=1; {\"password\":',
+                r'\"ZqEscapedValue77\", \"status\": \"ready\"}',
+                r', \"status\": \"ready\"}',
+            ),
+            (
+                r'Cookie: sid=1; {\"password\": [{\"field\":',
+                r'\"ZqEscapedValue77\"}]}',
+                "}",
+            ),
+            (
+                r'Cookie: sid=1; {\"password\":',
+                r'\"ZqEscapedValue77\\\"ZqEscapedTail77\", \"status\": \"ready\"}',
+                r', \"status\": \"ready\"}',
+            ),
+        ],
+        ids=["array", "scalar", "compound", "escaped-inner-quote"],
+    )
+    def test_recovery_handles_escaped_delimiters(
+        self, newline, first_line, second_line, suffix
+    ):
+        clean_tail = newline + '{"msg":"clean record"}'
+        out = s.scrub(first_line + newline + second_line + clean_tail)
+
+        assert "ZqEscapedValue77" not in out
+        assert "ZqEscapedTail77" not in out
+        assert out.startswith("Cookie: ")
+        assert out.endswith(suffix + clean_tail)
 
     def test_a_crlf_line_ending_survives(self):
         """The trailing ``\\r`` of a CRLF line is not part of the line the rule reads."""
