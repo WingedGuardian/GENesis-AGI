@@ -2159,3 +2159,25 @@ def test_mask_steps_masks_mixed_boundary_wrapped_copy():
         hr.MASKED_STEP_LINE,
         "suffix",
     ]
+
+
+def test_mask_steps_preserves_unwrapped_diagnostic_differing_in_whitespace():
+    """An unwrapped diagnostic like count=10 must not be masked by a step line
+    containing count = 10."""
+    steps = "count = 10\nprint(f'count={count}')"
+    out = hr._mask_steps("count=10", steps)
+    assert out == "count=10"
+
+
+def test_mask_steps_handles_many_repeated_echoes_in_linear_time():
+    """Repeated step-line echoes plus one diagnostic must finish quickly without
+    quadratic segment rescans."""
+    import time
+
+    steps = "echo hello world"
+    noisy = "\n".join(["echo hello world"] * 4000 + ["diagnostic=42"])
+    t0 = time.perf_counter()
+    out = hr._mask_steps(noisy, steps)
+    elapsed = time.perf_counter() - t0
+    assert out.endswith("diagnostic=42")
+    assert elapsed < 2.0, f"_mask_steps took {elapsed:.2f}s on 4000 echoes"

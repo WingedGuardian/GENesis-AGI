@@ -71,6 +71,7 @@ could not be completed (the reason is printed).
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import datetime as dt
 import fnmatch
@@ -591,60 +592,79 @@ def _mask_steps(text: str, steps: str | None) -> str:
             masked.append(False)
             continue
         masked.append(any(v in flat for v in variants) or any(p in unescaped[idx] for p in pieces))
+    unmasked_count = masked.count(False)
+    if unmasked_count == 0:
+        return "\n".join(MASKED_STEP_LINE for _ in lines)
+
+    def _mark_span(seg_starts: list[int], seg_ends: list[int], start: int, end: int) -> None:
+        nonlocal unmasked_count
+        # First segment whose end > start; iterate while seg_start < end.
+        i = bisect.bisect_right(seg_ends, start)
+        n_segs = len(seg_starts)
+        while i < n_segs and seg_starts[i] < end:
+            if not masked[i]:
+                masked[i] = True
+                unmasked_count -= 1
+            i += 1
+
     # A copy wrapped across lines holds no whole step line on any one line:
-    # search the lines rejoined (with a space, and with nothing between them
-    # for a break inside a word) and mask every line the match overlaps.
+    # search the lines rejoined (with a space, with nothing between them for a
+    # break inside a word, and with newlines allowing wraps ONLY at line breaks
+    # while preserving intra-line whitespace). Map match spans via bisect so
+    # repeated echoes stay O(N log N) instead of rescanning every line per hit.
     for hay_flats, needles in ((flats, variants), (unescaped, pieces)):
-        if all(masked):
+        if unmasked_count == 0:
             break
+        # Precompute line spans over "\n"-joined lines once for mixed-boundary wrap regex.
+        nl_starts: list[int] = []
+        nl_ends: list[int] = []
+        pos = 0
+        for flat in hay_flats:
+            nl_starts.append(pos)
+            nl_ends.append(pos + len(flat))
+            pos += len(flat) + 1
         for sep in (" ", ""):
-            segments: list[tuple[int, int, int]] = []
+            if unmasked_count == 0:
+                break
+            seg_starts: list[int] = []
+            seg_ends: list[int] = []
             pos = 0
-            for idx, flat in enumerate(hay_flats):
-                segments.append((pos, pos + len(flat), idx))
+            for flat in hay_flats:
+                seg_starts.append(pos)
+                seg_ends.append(pos + len(flat))
                 pos += len(flat) + len(sep)
             haystack = sep.join(hay_flats)
             for needle in needles:
+                if unmasked_count == 0:
+                    break
                 start = haystack.find(needle)
                 while start != -1:
                     end = start + len(needle)
-                    for seg_start, seg_end, idx in segments:
-                        if seg_start < end and start < seg_end:
-                            masked[idx] = True
-                    if all(masked):
+                    _mark_span(seg_starts, seg_ends, start, end)
+                    if unmasked_count == 0:
                         break
                     start = haystack.find(needle, end)
-                if all(masked):
-                    break
         # Mixed-boundary wraps break at spaces on one line and mid-token on
-        # another (e.g. "import calc;" / "print(calc." / "f())"); stripping
-        # whitespace from both needles and output lines catches any combination
-        # while keeping per-line segment spans.
-        if not all(masked):
-            compact_segments: list[tuple[int, int, int]] = []
-            compact_parts: list[str] = []
-            pos = 0
-            for idx, flat in enumerate(hay_flats):
-                part = "".join(flat.split())
-                compact_segments.append((pos, pos + len(part), idx))
-                compact_parts.append(part)
-                pos += len(part)
-            compact_haystack = "".join(compact_parts)
+        # another (e.g. "import calc;" / "print(calc." / "f())"). Preserving
+        # intra-line spaces (requiring [ \n] where the needle has a space and
+        # allowing optional \n only at wrap boundaries) avoids false-positive
+        # masking of distinct unwrapped tokens like "count=10" vs "count = 10".
+        if unmasked_count > 0 and len(hay_flats) > 1:
+            nl_haystack = "\n".join(hay_flats)
             for needle in needles:
-                compact_needle = "".join(needle.split())
-                if not compact_needle:
-                    continue
-                start = compact_haystack.find(compact_needle)
-                while start != -1:
-                    end = start + len(compact_needle)
-                    for seg_start, seg_end, idx in compact_segments:
-                        if seg_start < end and start < seg_end:
-                            masked[idx] = True
-                    if all(masked):
-                        break
-                    start = compact_haystack.find(compact_needle, end)
-                if all(masked):
+                if unmasked_count == 0:
                     break
+                words = needle.split()
+                if not words:
+                    continue
+                word_patterns = [
+                    "\n?".join(re.escape(ch) for ch in word) for word in words
+                ]
+                pattern = re.compile("[ \n]".join(word_patterns))
+                for m in pattern.finditer(nl_haystack):
+                    _mark_span(nl_starts, nl_ends, m.start(), m.end())
+                    if unmasked_count == 0:
+                        break
     return "\n".join(MASKED_STEP_LINE if m else ln for ln, m in zip(lines, masked, strict=True))
 
 
