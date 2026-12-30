@@ -371,6 +371,21 @@ class TestTagCooccurrenceIndex:
         assert "session_note" not in expansions
         assert "recovery" in expansions
 
+    def test_skips_observer_tool_class_tags(self):
+        """``obs_tool:<class>`` names the tools behind a session-observer note
+        (``obs_tool:Bash`` is on most of them), so like ``session_note`` it would
+        co-occur with nearly everything and must not be offered as an expansion."""
+        index = TagCooccurrenceIndex()
+        tag_lists = [
+            ["qdrant", "obs_tool:Bash", "recovery"],
+            ["qdrant", "obs_tool:Bash", "obs_tool:genesis-health"],
+            ["qdrant", "obs_tool:Bash", "recovery"],
+        ]
+        index.build(tag_lists, memory_count=10)
+        expansions = index.expand(["qdrant"], max_expansions=10)
+        assert not [e for e in expansions if e.startswith("obs_tool:")]
+        assert "recovery" in expansions
+
     def test_max_expansions_limit(self):
         index = TagCooccurrenceIndex()
         # Create many co-occurring tags

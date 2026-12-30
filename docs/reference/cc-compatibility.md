@@ -1536,7 +1536,8 @@ with no limit named (#6124).
 
 **The lever.** `headless_background` (`config/headless_background.yaml`,
 `settings_update`): `prevent` (default) or `allow`. `allow` launches as before,
-where a run's recorded answer may not be its last word.
+where a run's recorded answer may not be its last word. An unattended dispatched
+session may set only `prevent`; any other change needs an owner-attended session.
 `GENESIS_HEADLESS_BACKGROUND` (`prevent`/`allow`) in the environment of the
 process that starts a launch outranks the file; any other value reads as
 `prevent`, as does a damaged file. Read by every launch, no restart. **The host
@@ -1573,7 +1574,23 @@ folders, one run per arm unless counted; evidence kept outside the repo):
 
 The background-wait ceiling (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, owned by
 `CCInvocation.bg_wait_ceiling_ms`) stays: it bounds a run in `allow`, and any
-source the pins miss. Not measured: a non-default provider, and the Claude Code
+source the pins miss.
+
+**What marks a run that still has a later turn** (`genesis.cc.later_turn`, both
+modes). Each result event carries `result_index`, 0 for a run's first result and
+counting up (MEASURED: 0, 1, 2 in order in every multi-result run). A
+`system/background_tasks_changed` event lists the run's background tasks, and
+listed one in every measured run that used a background shell command, a
+background helper, a Workflow, a Monitor or a command moved at its limit, and in
+none with only foreground helpers. The invoker marks `CCOutput.later_turn`
+`later_result` when the result it took has an integer `result_index` above 0,
+otherwise (streaming only) `background_task` when such an event listed a task
+before that result; one WARNING line and one `cc.later_turn` event follow. A
+ScheduleWakeup emits no such event, so on the streaming path it is not marked
+(the first result is still that session's own answer). With `--output-format
+json` the run prints one line, its last result, with its own `result_index`.
+
+Not measured: a non-default provider, and the Claude Code
 version on a remote module machine (an unknown variable or tool name is
 ignored, so the launch is unharmed either way).
 

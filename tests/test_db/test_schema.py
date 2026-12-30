@@ -379,6 +379,51 @@ async def test_later_boot_commits_before_memory_metadata_backfill(db, monkeypatc
     assert seen.get("in_transaction") is False
 
 
+async def _boot_statements(*, ledger_status: str | None) -> str:
+    """Every statement create_all_tables issues on a fresh database."""
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+    from genesis.db.schema._tables import TABLES
+
+    statements: list[str] = []
+    conn = await aiosqlite.connect(":memory:")
+    try:
+        if ledger_status is not None:
+            await conn.execute(TABLES["data_migrations"])
+            await conn.execute(
+                "INSERT INTO data_migrations (id, name, status, updated_at) VALUES "
+                "('d20261229000718', 'backfill_memory_metadata', ?, 'now')",
+                (ledger_status,),
+            )
+            await conn.commit()
+        await conn.set_trace_callback(statements.append)
+        await create_all_tables(conn)
+    finally:
+        await conn.close()
+    assert statements, "the trace callback saw no statements"
+    return "\n".join(" ".join(s.split()) for s in statements)
+
+
+async def test_boot_schema_pass_skips_both_one_time_fixes_once_settled():
+    """The orphaned-link purge no longer runs at boot (it moved to the
+    maintenance cleanup), and once the backfill's data migration has completed,
+    neither does the backfill's full memory_fts count. On a saturated disk the
+    two took 126 s and 134 s."""
+    joined = await _boot_statements(ledger_status="completed")
+    assert "DELETE FROM memory_links WHERE source_id NOT IN" not in joined
+    assert "SELECT COUNT(*) FROM memory_fts" not in joined
+
+
+@pytest.mark.parametrize("ledger_status", [None, "pending", "running", "failed"])
+async def test_boot_schema_pass_runs_the_backfill_until_settled(ledger_status):
+    """Until then the backfill still runs at boot, ahead of the legacy data
+    migrations (d0008 deletes Qdrant points that have no metadata row)."""
+    joined = await _boot_statements(ledger_status=ledger_status)
+    assert "SELECT COUNT(*) FROM memory_fts" in joined
+    assert "DELETE FROM memory_links WHERE source_id NOT IN" not in joined
+
+
 async def test_first_deploy_backfill_marks_pre_column_ticks_dispatched():
     """A database that predates awareness_ticks.dispatched still gets the one-time backfill.
 

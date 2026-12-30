@@ -40,11 +40,17 @@ class GuardianWatchdog:
     STUCK_THRESHOLD = 2         # Consecutive ticks seeing confirmed_dead before reset
     RESET_COOLDOWN_S = 1800     # 30 min between reset attempts (conservative)
 
-    # Paths that constitute "Guardian-relevant code" for drift detection.
+    # Paths that constitute "Guardian-relevant code" for drift detection: the
+    # same list update.sh redeploys the host on (a test keeps them equal).
     _GUARDIAN_PATHS = [
         "src/genesis/guardian", "src/genesis/util", "src/genesis/env.py",
+        "src/genesis/cc/child_env.py", "src/genesis/cc/headless_background_config.py",
+        "src/genesis/cc/later_turn.py",
         "src/genesis/observability", "src/genesis/db",
-        "config/guardian-claude.md", "pyproject.toml",
+        "config/guardian-claude.md",
+        "config/genesis-guardian.service", "config/genesis-guardian.timer",
+        "config/genesis-guardian-watchman.service", "config/genesis-guardian-watchman.timer",
+        "pyproject.toml",
         "scripts/install_guardian.sh", "scripts/guardian-gateway.sh",
         "scripts/lib/host_swap.sh", "scripts/lib/cc_tmp_volume.sh",
     ]

@@ -22,7 +22,10 @@ changing tracked skill definitions; its output is committed, not a live catalog.
 The skill requires a fresh successful report, full note and evaluation bodies,
 bounded history, current-source checks for alleged defects, substantive grouped
 cards and actual owner decisions. A card shows the second opinion beside the
-evaluator's recommendation when the evaluation file carries one
+evaluator's recommendation when the evaluation file carries one; a file whose
+two recommendations differ starts with a "Split verdict" line, and an item the
+evaluator set aside while the second model recommends acting has a `[SPLIT]`
+follow-up
 ([inbox-evaluation-quality.md](inbox-evaluation-quality.md), "Second opinion"). Existing memory and per-review outcomes are
 the records. There is no automatic re-evaluation, wipe, build or new tracker.
 See the skill for the presentation and partial-write recovery contract.

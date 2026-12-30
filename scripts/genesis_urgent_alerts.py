@@ -8,8 +8,9 @@ maintains session-scoped state files:
 2. Charter drift tag ([Charter: … | open: N]; chartered sessions only)
 3. MCP recorded-revision nudge — when its captured revision differs from the
    configured runtime checkout; loaded bytes remain unverified; throttled
-4. Rolling buffer of the owner's last few prompts (for session bookmarks);
-   task notifications, peer messages and other harness turns are not buffered
+4. Rolling buffer of the owner's last few prompts (for session bookmarks),
+   including the lines typed under a forwarded side-agent note; task
+   notifications, peer messages and other harness turns are not buffered
 5. /shelve|/unshelve soft hint
 
 This hook does NOT inject Telegram-style OUTREACH alerts into the prompt —
@@ -156,34 +157,37 @@ def _emit_temporal_context(session_id: str, now: datetime) -> None:
     _say(f"[{' | '.join(parts)}]")
 
 
-def _is_owner_prompt(prompt: str) -> bool:
-    """Whether the owner wrote ``prompt``: typed, pasted or sent through a channel.
+def _owner_text(prompt: str) -> str:
+    """The part of ``prompt`` the owner wrote: typed, pasted or sent through a
+    channel, or the lines typed under a forwarded side-agent note; "" when none
+    of it is theirs.
 
     Judged on the whole prompt, before it is cut for the buffer (a cut
     notification has no closing tag and would read as the owner's). A task
-    notification, a peer session's message, a side-agent note, a usage-limit
-    continuation and a harness line are not the owner's. True when the
-    classifier cannot be used, which buffers every prompt as before it existed;
-    stderr says so, so a buffer filling with harness text again is explained.
+    notification, a peer session's message, a side-agent note with nothing
+    typed under it, a usage-limit continuation and a harness line are not the
+    owner's. The whole prompt when the classifier cannot be used, which buffers
+    every prompt as before it existed; stderr says so, so a buffer filling with
+    harness text again is explained.
     """
     try:
-        from genesis.memory.turn_kind import classify_turn
+        from genesis.memory.turn_kind import owner_text
 
-        return classify_turn(prompt) == "human"
+        return owner_text(prompt)
     except Exception as exc:  # noqa: BLE001 - any failure falls back to buffering
         print(
             f"genesis_urgent_alerts: turn kind unavailable ({type(exc).__name__}); "
             "buffering every prompt",
             file=sys.stderr,
         )
-        return True
+        return prompt
 
 
 def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
     """Stamp this turn's time, and append the owner's prompt to the
     session-scoped rolling buffer.
 
-    Only the owner's own prompts are buffered (``_is_owner_prompt``): session
+    Only the owner's own text is buffered (``_owner_text``): session
     end builds its bookmark and topic from this file, and the stop hook reads
     its last line as this turn's prompt when the line's timestamp equals the
     stamp written here.
@@ -200,12 +204,13 @@ def _buffer_message(session_id: str, prompt: str, now: datetime) -> None:
     with contextlib.suppress(OSError):
         last_prompt_file.write_text(now.isoformat())
 
-    if not _is_owner_prompt(prompt):
+    text = _owner_text(prompt)
+    if not text:
         return
 
     # Append truncated message to rolling buffer
     entry = json.dumps({
-        "text": prompt[:_MAX_MSG_LENGTH],
+        "text": text[:_MAX_MSG_LENGTH],
         "timestamp": now.isoformat(),
     })
 

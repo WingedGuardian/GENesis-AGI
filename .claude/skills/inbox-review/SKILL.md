@@ -93,8 +93,8 @@ with these fields; no item reduced to a table row or bare URL:
 - The second opinion, when the evaluation file ends with a `### Second opinion`
   section: the second model's recommendation and reason, attributed to it by the
   route and model the section names. When the two recommendations differ, lead
-  the card with both. A "not available (<reason>)" section is reported as such,
-  never as agreement.
+  the card with both (such a file starts with a "Split verdict" line). A "not
+  available (<reason>)" section is reported as such, never as agreement.
 - For every ADAPT: the adoptable option considered and concrete why-not-adopt.
   Language/runtime mismatch alone is insufficient; consider an adapter, service,
   CLI or subprocess. If no option has been researched, mark that question open.

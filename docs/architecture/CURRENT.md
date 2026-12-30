@@ -372,8 +372,10 @@ Easy-to-forget mechanisms:
   peer messages no longer become trail pivots or ambient folds, and the kind is
   sent to the server as `trigger` and written to the phase line. The per-session
   prompt buffer (`scripts/genesis_urgent_alerts.py`) uses the same classifier and
-  keeps only `human` turns, so session bookmarks and the previous-session topic
-  hint are built from the owner's own prompts; the stop hook reads the buffer's
+  keeps the owner's own text (`turn_kind.owner_text`: a `human` turn whole, and
+  the lines typed under a forwarded side-agent note), so session bookmarks and
+  the previous-session topic hint are built from the owner's own words; the
+  stop hook reads the buffer's
   last line as this turn's prompt only when its timestamp is this turn's (with
   no readable stamp it reads the line as before).
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
@@ -407,9 +409,19 @@ Easy-to-forget mechanisms:
   chain. Each provider attempt is cut off after the `session_observer` settings
   domain's `attempt_timeout_s` (default 60 s, 10 to 70;
   `memory/session_observer_config.py`, read at the start of each run), or after
-  half of what is left of the run when that is less. Notes are
+  half of what is left of the run when that is less. When a run settles, a waiting
+  line whose hook timestamp is older than `backlog_max_age_days` (same domain;
+  a whole number, default 14, 0 = no limit) is dropped; a line with no usable
+  timestamp is kept, and settings that exist but cannot be read turn the limit
+  off for the run. Observations of `mcp__genesis-memory__*` tools are removed
+  when a session's lines are loaded and never sent. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
-  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  class `fact`, tagged `session_note` plus one `obs_tool:<class>` per tool class in
+  the batch (the tool's name; an MCP tool's server). Those tool-class tags stay
+  on the memory's payload for counting but are kept out of the keyword index,
+  the embedding text, query expansion and wing classification
+  (`memory/tag_policy.py`); every run logs
+  read/sent/kept/invalid/aged-out/memory-lookups-skipped counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
@@ -1717,7 +1729,14 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
   process outranks the config file; the host Guardian follows only its own
   environment and overlay. The streaming path still takes the first result and
-  the non-streaming path the last (#6069 tracks reading every turn).
+  the non-streaming path the last (#6069 tracks reading every turn). In both
+  modes a run that still shows a later turn is marked (`cc/later_turn.py`):
+  `CCOutput.later_turn` is `later_result` when the result taken is not the run's
+  first (`result_index` above 0) and, on the streaming path, `background_task`
+  when the stream listed a background task before it; a mark is one WARNING
+  from `genesis.cc.later_turn` and one `cc.later_turn` event (beside
+  `cc.bg_truncated`, where a bus exists) and changes nothing else. The Guardian
+  diagnosis parser logs a later result the same way.
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
@@ -2041,7 +2060,7 @@ Note: the *learning* package hosts the other big scheduler (see entry 10).
 ```yaml subsystem-map
 entry: scheduling-background
 modules: [surplus, scheduler, follow_ups]
-verified: a8fa35a358bc 2026-10-23
+verified: 46d810374eb0 2026-12-28
 ```
 
 - **Surplus generators are deliberately BLIND to `infrastructure_alert`
@@ -2070,6 +2089,18 @@ verified: a8fa35a358bc 2026-10-23
   attempt_count (restart ≠ task failure), and the learning init kicks the
   recovery orchestrator at boot. Both assume SINGLE-WORKER dispatch —
   re-gate on worker ownership if v4-parallel-dispatch ships.
+- **Once-per-boot jobs run AFTER bootstrap, never inside `start()`
+  (2026-12-28).** The dream-cycle integrity check, brainstorm check, code
+  index, recon gather, maintenance cleanup, J-9/model/analytical scheduling
+  and the GitNexus strip run once at boot from `run_boot_jobs()`, which the
+  runtime starts with `kick_boot_jobs()` after every init step of a complete
+  bootstrap, in the
+  background, after a 60 s settle (`GENESIS_SURPLUS_BOOT_DELAY_S`; 0 runs them at once)
+  so they do not compete with the deploy's first health checks. Bootstrap
+  used to wait 51-119 s for them. Each step is guarded. A `stop()` during the
+  delay ends it with no step run; a running step gets up to 25 s to finish
+  (`_BOOT_STOP_GRACE_S`, inside systemd's 90 s stop budget) and no later step
+  starts, with the scheduler paused meanwhile.
 - **`surplus/intake.py`** (intelligence intake: atomize → score → route)
   auto-ingests curated sources into the knowledge base with NO manifest gate —
   an INTENTIONAL bypass of the conversational confirm-first path; don't "fix"
@@ -2190,7 +2221,11 @@ read against the code; other intake evidence keeps its dated basis.
   scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
   its prose rules are in `security/prose_scrub.py`).
   Every failure is a labelled absence and
-  the item completes. Lever: `second_opinion_enabled`. See
+  the item completes. Where the two recommendations differ the file starts
+  with a "Split verdict" line, the evaluation's own follow-up says so, and an
+  item it leaves without a visible row while the second model recommends
+  acting gets one `[SPLIT]` follow-up (only the recommendation word crosses).
+  Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;

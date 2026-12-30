@@ -51,7 +51,8 @@ _CHECKED_MODEL_OPTIONS = {
     ("deepseek", "deepseek-flash"): {},
     ("mistral", "mistral-small-latest"): {},
     ("groq", "openai/gpt-oss-120b"): {"extra_body": {"reasoning_effort": "low"}},
-    ("google", "gemini-3.8-flash"): {"thinkingConfig": {"thinkingBudget": 0}},
+    ("groq", "qwen/qwen3.8-27b"): {},
+    ("google", "gemini-4-helium"): {"thinkingConfig": {"thinkingBudget": 0}},
 }
 _CHECKED_SCALAR_OPTIONS = frozenset({"max_tokens", "temperature", "timeout"})
 _CHECKED_PROVIDER_HOSTS = {
