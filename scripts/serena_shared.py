@@ -68,7 +68,7 @@ def unit_directory() -> Path:
     return Path.home() / ".config/systemd/user"
 
 
-def active_project(unit: str) -> Path:
+def active_process(unit: str) -> Path:
     pid = int(
         subprocess.check_output(
             ["systemctl", "--user", "show", unit, "--property=MainPID", "--value"], text=True
@@ -76,7 +76,28 @@ def active_project(unit: str) -> Path:
     )
     if pid <= 0:
         raise ValueError(f"{unit} unavailable")
-    return (Path("/proc") / str(pid) / "cwd").resolve(strict=True)
+    return Path("/proc") / str(pid)
+
+
+def shared_python(process: Path, project: Path, context: str) -> str:
+    """Use the running service's virtual environment even if client PATH differs."""
+    # Linux exposes the script's shebang interpreter before its original argv.
+    # Resolving /proc/PID/exe alone would lose the virtual environment.
+    argv = os.fsdecode((process / "cmdline").read_bytes()).removesuffix("\0").split("\0")
+    if (
+        len(argv) < 2
+        or not Path(argv[1]).is_absolute()
+        or argv[1:] != server_args(project, context, argv[1])
+    ):
+        raise ValueError("unexpected shared Serena provider command")
+    interpreter = provider_python(argv[1])
+    if (
+        interpreter != argv[0]
+        or not (process / "exe").samefile(interpreter)
+        or active_process(unit_name(context)) != process
+    ):
+        raise ValueError("shared Serena provider changed during launch")
+    return interpreter
 
 
 def launch(context: str, project: Path | None) -> None:
@@ -101,11 +122,12 @@ def launch_command(context: str, project: Path | None) -> tuple[list[str], bool]
         active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False)
         if active.returncode:
             raise ValueError(f"{unit} unavailable; restore the managed service or disable sharing")
-        if active_project(unit) != project:
+        process = active_process(unit)
+        if (process / "cwd").resolve(strict=True) != project:
             raise ValueError(f"{unit} serves a different checkout; disable stale sharing settings")
         if context == "claude-code" and os.getenv("GENESIS_SERENA_SDK_STDIO") != "0":
             return [
-                provider_python(binary("serena")),
+                shared_python(process, project, context),
                 "-I",
                 str(Path(__file__).resolve().with_name("serena_stdio.py")),
                 str(PORTS[context]),
@@ -177,9 +199,8 @@ def validate_version(serena: str) -> None:
         raise ValueError("revalidate shared services before changing Serena 2.1.0")
 
 
-def serve(project: Path, context: str, serena: str) -> None:
-    validate_version(serena)
-    args = [
+def server_args(project: Path, context: str, serena: str) -> list[str]:
+    return [
         serena,
         "start-mcp-server",
         "--context",
@@ -201,6 +222,11 @@ def serve(project: Path, context: str, serena: str) -> None:
         "--open-web-dashboard",
         "false",
     ]
+
+
+def serve(project: Path, context: str, serena: str) -> None:
+    validate_version(serena)
+    args = server_args(project, context, serena)
     os.execv(serena, args)  # noqa: S606 - absolute provider executable, no shell
 
 
@@ -250,7 +276,11 @@ def ready(port: int, serena: str) -> None:
 
 
 def provider_python(serena: str) -> str:
-    interpreter = Path(serena).read_text().splitlines()[0].removeprefix("#!")
+    with Path(serena).open() as script:
+        header = script.readline().rstrip("\r\n")
+    if not header.startswith("#!"):
+        raise ValueError("Serena must have an absolute Python shebang")
+    interpreter = header[2:]
     if not Path(interpreter).is_absolute() or not os.access(interpreter, os.X_OK):
         raise ValueError("Serena must have an absolute Python shebang")
     return interpreter

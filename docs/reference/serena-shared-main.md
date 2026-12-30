@@ -70,9 +70,13 @@ Remove the setting and reconnect to restore the SDK. The previous explicit
 `1` still selects the SDK. Neither change requires a provider restart.
 Check the environment passed to the launcher if the client filters variables.
 
-The launcher reads the interpreter from the Serena executable on its PATH.
-That interpreter needs MCP 2.2.0. If startup fails, verify the executable
-and its interpreter before reconnecting or using the explicit rollback.
+For shared Claude, the launcher uses the interpreter of the active systemd
+service. It checks the provider arguments, executable, shebang and main PID
+through Linux procfs. The client still needs `systemctl` on PATH. It can
+omit Serena or have a different Serena installed. Native launches still
+need Serena and the Terse route still needs Terse. The service interpreter
+needs MCP 2.2.0. If the provider changed or its identity cannot be checked,
+verify the service before reconnecting or using the explicit rollback.
 The relay runs in the provider's isolated interpreter.
 It forwards the SDK's stdio and HTTP streams without Terse transformations.
 The relay tracks the response to the client's initialization request. It
