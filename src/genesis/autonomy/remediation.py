@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 import time
 from collections.abc import Callable, Coroutine
@@ -24,14 +25,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 from genesis.observability.types import ProbeStatus
+from genesis.security.output_scanner import scan_outbound
 from genesis.util import tz
 from genesis.util.systemd import systemctl_env
 from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
 
-# Outreach callback: async (severity: str, title: str, body: str) -> None
-OutreachCallback = Callable[[str, str, str], Coroutine[Any, Any, None]]
+# Outreach callback: async (severity: str, title: str, body: str). For a notice it
+# returns False when the route held the notice back and it may be tried again later.
+OutreachCallback = Callable[[str, str, str], Coroutine[Any, Any, bool | None]]
 
 # Severities of the one-per-episode owner notice, as the outreach callback
 # receives them. NOTICE_AFTER_START marks an episode first seen at server start.
@@ -47,6 +50,11 @@ _REPORT_TIMEOUT_S = 7260
 # home path in the notice is quarantined by the outbound content scan on the
 # email and discord channels, so the notice would never arrive there.
 _REPORT_HEADING = "Largest directories under the home directory (paths are relative to it):"
+# The disk probe's DEGRADED threshold (probe_disk's warn_pct in
+# observability/health.py). The listing measures the disk again after the
+# cleanup; a reading below this means the cleanup relieved it after all.
+_DISK_DEGRADED_PCT = 85.0
+_REPORT_DISK = re.compile(r"^DISK: (\d+(?:\.\d+)?)% used")
 
 
 @dataclass(frozen=True)
@@ -350,6 +358,18 @@ class RemediationRegistry:
                 ),
             )
 
+    async def aclose(self) -> None:
+        """Cancel any notice still in flight and wait for it.
+
+        The awareness loop calls this on stop, before the runtime closes the
+        database a finishing notice would write to.
+        """
+        tasks = list(self._notice_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _start_notice(
         self, action: RemediationAction, probe: Any, episode_start: datetime,
     ) -> None:
@@ -380,11 +400,35 @@ class RemediationRegistry:
                 ok, out = await self._exec(
                     f"{action.name} report", action.report_command, _REPORT_TIMEOUT_S,
                 )
+                output = out.decode(errors="replace").splitlines() if ok else []
+                # The probe reading was taken before this episode's latest
+                # cleanup; the listing measured the disk after it.
+                fresh = next(
+                    (float(m[1]) for ln in output if (m := _REPORT_DISK.match(ln))), None,
+                )
+                if fresh is not None:
+                    if fresh < _DISK_DEGRADED_PCT:
+                        logger.info(
+                            "Remediation %s notice dropped: the disk is at %.1f%% after cleanup",
+                            action.name, fresh,
+                        )
+                        return
+                    pct_used = fresh
+                listed = [ln for ln in output if ln.startswith(("REPORT:", "UVCACHE:"))]
+                # A line the outbound content scan flags (a directory named for
+                # an IP address, say) would get the whole notice quarantined on
+                # email. The channel is not known here, so leave out that line,
+                # not the notice, whatever the channel.
+                kept = [ln for ln in listed if scan_outbound(ln).safe]
                 lines = [
-                    ln for ln in out.decode(errors="replace").splitlines()
-                    if ln.startswith(("REPORT:", "UVCACHE:"))
-                ] if ok else []
-                lines = [_REPORT_HEADING, *(lines or ["size listing unavailable", "UVCACHE: unknown"])]
+                    _REPORT_HEADING,
+                    *(kept or ([] if listed else ["size listing unavailable", "UVCACHE: unknown"])),
+                ]
+                if len(kept) < len(listed):
+                    lines.append(
+                        f"{len(listed) - len(kept)} line(s) left out: the outbound content "
+                        "scan on email would stop the notice with them in it."
+                    )
             if self._episode_start.get(action.name) is not episode_start:
                 # The probe went HEALTHY while the listing ran; "still above"
                 # would no longer be true.
@@ -396,15 +440,20 @@ class RemediationRegistry:
             since = tz.fmt_short(episode_start.isoformat())
             body = "\n".join([
                 f"Since {since}, disk is at {pct_used}%. "
-                "Automatic cleanup ran and it is still above 85%.",
+                f"Automatic cleanup ran and it is still above {_DISK_DEGRADED_PCT:g}%.",
                 *lines,
             ])
             # A restart forgets the episode, so one that began at server start
             # may repeat a notice already sent; the route decides (it can see
             # the queue). The title is the notice's key: one per episode.
             severity = NOTICE if action.name in self._seen_healthy else NOTICE_AFTER_START
-            await self._outreach_fn(severity, f"{action.name}:{episode_start.isoformat()}", body)
-            if self._episode_start.get(action.name) is episode_start:
+            queued = await self._outreach_fn(
+                severity, f"{action.name}:{episode_start.isoformat()}", body,
+            )
+            # False: the route held the notice back (one went out shortly
+            # before a restart). The episode stays eligible, so a later run in
+            # it can notify once the hold has passed.
+            if queued is not False and self._episode_start.get(action.name) is episode_start:
                 self._notified.add(action.name)
         finally:
             self._notice_tasks.pop(action.name, None)
@@ -418,6 +467,7 @@ class RemediationRegistry:
 
     async def _exec(self, name: str, command: list[str], timeout_s: int) -> tuple[bool, bytes]:
         """Run one command. Returns (succeeded, its stdout)."""
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
@@ -438,6 +488,15 @@ class RemediationRegistry:
                 stderr.decode(errors="replace").strip()[:500],
             )
             return False, stdout
+        except asyncio.CancelledError:
+            # Shutdown cancelled a listing still walking HOME (aclose): stop the
+            # child too, so it does not outlive the runtime that started it.
+            if proc is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            raise
         except TimeoutError:
             # Kill the hung child AND reap it so it can't leak a zombie / an
             # unclosed subprocess transport after we give up.

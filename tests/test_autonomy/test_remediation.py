@@ -15,6 +15,7 @@ from genesis.autonomy.remediation import (
     register_defaults,
 )
 from genesis.observability.types import ProbeResult, ProbeStatus
+from genesis.security.output_scanner import scan_outbound
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -474,10 +475,13 @@ class _Runner:
         self.report_out = report_out
         self.hold: asyncio.Event | None = None
         self.commands: list[str] = []
+        self.procs: list[AsyncMock] = []
 
     async def __call__(self, *command, **_kwargs):
         self.commands.append(command[0])
         proc = AsyncMock()
+        proc.kill = MagicMock()
+        self.procs.append(proc)
         if command[0] == "report":
             proc.returncode = self.report_rc
 
@@ -742,6 +746,65 @@ class TestIneffectiveNotice:
         await task
         assert runner.commands.count("report") == 1
         outreach.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_disk_the_cleanup_relieved_gets_no_notice(self):
+        # The probe read 87.3% before the run; the listing, after it, reads 80%.
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=b"DISK: 80.0% used\n" + _LISTING.split(b"\n", 1)[1])
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert "report" in runner.commands
+        outreach.assert_not_called()
+        # Not marked notified: if the disk climbs again in this episode, it may.
+        assert "cleanup" not in reg._notified
+
+    @pytest.mark.asyncio
+    async def test_the_notice_states_the_reading_taken_after_the_cleanup(self):
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=b"DISK: 88.1% used\n" + _LISTING.split(b"\n", 1)[1])
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert "disk is at 88.1%." in outreach.call_args.args[2].splitlines()[0]
+
+    @pytest.mark.asyncio
+    async def test_a_line_the_content_scan_flags_is_left_out_not_the_notice(self):
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=_LISTING + b"REPORT: 1.00 GB backups/192.168.1.20\n")
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        body = outreach.call_args.args[2]
+        assert "192.168.1.20" not in body and "REPORT: 6.00 GB a/big" in body
+        assert body.splitlines()[-1].startswith("1 line(s) left out")
+        assert scan_outbound(body).safe
+
+    @pytest.mark.asyncio
+    async def test_a_held_back_notice_leaves_the_episode_eligible(self):
+        # The route returns False when it held the notice back after a restart.
+        outreach = AsyncMock(side_effect=[False, True])
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert outreach.call_count == 1 and "cleanup" not in reg._notified
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert outreach.call_count == 2 and "cleanup" in reg._notified
+
+    @pytest.mark.asyncio
+    async def test_aclose_stops_a_listing_in_flight_and_its_process(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        runner.hold = asyncio.Event()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801, settle=False)
+        task = reg._notice_tasks["cleanup"]
+        await reg.aclose()
+        assert task.cancelled() and not reg._notice_tasks
+        runner.procs[-1].kill.assert_called_once()
+        outreach.assert_not_called()
+        await reg.aclose()  # nothing in flight: a no-op
 
     @pytest.mark.asyncio
     async def test_without_an_outreach_route_it_warns_once_per_episode(self, caplog):

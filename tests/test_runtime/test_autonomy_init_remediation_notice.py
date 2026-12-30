@@ -112,16 +112,19 @@ async def test_the_notice_never_leaves_for_a_channel_that_is_not_the_owners(
 
 async def test_a_notice_after_a_restart_is_held_back_for_a_day(db):
     notify = await _route(db, _pipeline())
-    await notify("notice-after-start", KEY, BODY)
+    assert await notify("notice-after-start", KEY, BODY) is True
     assert len(await _rows(db)) == 1  # nothing was queued before: it goes
-    await notify("notice-after-start", OTHER_KEY, BODY)
+    # Held back, the route says so (False), so the registry tries again later.
+    assert await notify("notice-after-start", OTHER_KEY, BODY) is False
     assert len(await _rows(db)) == 1  # a disk notice is younger than 24 h
     await _age_rows(db, hours=23)
-    await notify("notice-after-start", OTHER_KEY, BODY)
+    assert await notify("notice-after-start", OTHER_KEY, BODY) is False
     assert len(await _rows(db)) == 1
     await _age_rows(db, hours=25)
-    await notify("notice-after-start", OTHER_KEY, BODY)
+    assert await notify("notice-after-start", OTHER_KEY, BODY) is True
     assert len(await _rows(db)) == 2
+    # A notice already queued counts as queued.
+    assert await notify("notice-after-start", OTHER_KEY, BODY) is True
 
 
 async def test_only_a_disk_notice_holds_one_back(db):
@@ -168,6 +171,17 @@ async def test_a_stuck_disk_ends_as_one_queued_alert_with_the_real_listing(
         (home / rel / "f.bin").write_bytes(b"x" * size)
     monkeypatch.setenv("HOME", str(home))  # the listing subprocess lists its HOME
     script = Path(__file__).resolve().parents[2] / "scripts" / "disk_reclaim.py"
+    # The real script, with only its disk reading pinned: it measures the
+    # machine's real disk after the cleanup, and the notice states that reading
+    # (87.6 here, not the probe's 87.3) or drops itself below 85%.
+    pinned_reading = (
+        "import runpy, sys\n"
+        "path = sys.argv[1]\n"
+        "sys.argv = [path, '--report-largest']\n"
+        "main = runpy.run_path(path, run_name='disk_reclaim')['main']\n"
+        "main.__globals__['_disk_pct'] = lambda *a, **k: 87.6\n"
+        "sys.exit(main())\n"
+    )
     registry = RemediationRegistry(outreach_fn=await _route(db, _pipeline()))
     registry.register(
         RemediationAction(
@@ -178,7 +192,7 @@ async def test_a_stuck_disk_ends_as_one_queued_alert_with_the_real_listing(
             governance_level=2,
             cooldown_s=1800,
             backoff_when_ineffective=True,
-            report_command=[sys.executable, str(script), "--report-largest"],
+            report_command=[sys.executable, "-c", pinned_reading, str(script)],
         )
     )
     degraded = ProbeResult(
@@ -192,7 +206,7 @@ async def test_a_stuck_disk_ends_as_one_queued_alert_with_the_real_listing(
 
     (row,) = await _rows(db)
     lines = row["message"].splitlines()
-    assert lines[0].startswith("Since ") and "disk is at 87.3%" in lines[0]
+    assert lines[0].startswith("Since ") and "disk is at 87.6%" in lines[0]
     assert "home directory" in lines[1]
     assert [ln.split(" ")[-1] for ln in lines[2:4]] == ["a/big", "b/mid"]
     assert lines[-1].startswith("UVCACHE: ") and lines[-1].endswith(" .cache/uv")

@@ -4540,6 +4540,13 @@ class AwarenessLoop:
         self._stopping = True
         _cancel_git_deep_task()
         self._scheduler.shutdown(wait=True)
+        if self._remediation_registry is not None:
+            # A disk notice's listing can still be running; stop it before
+            # the runtime closes the database it would write to.
+            try:
+                await self._remediation_registry.aclose()
+            except Exception:
+                logger.warning("Failed to stop remediation notices", exc_info=True)
         logger.info("Awareness Loop stopped")
 
     async def force_tick(self, reason: str) -> TickResult:
