@@ -535,6 +535,17 @@ why the convention is worth the ten seconds even where nothing forces you, and
 why a bare `E2E: none` on a code PR is the weak form: it costs a round-trip to
 recover exactly the judgment you were closest to.
 
+**PR-body convention — `## Known gaps`:** a PR body lists, under a
+`## Known gaps` heading, each point of its issue or spec that the change does
+not build as written, with the reason, or says `None.` Write `None.` only
+after checking the change against each point: it is a statement that every
+point is built as written. The section is where a closing session looks for
+the reason behind a gap between the PR and its issue, so that a deliberate
+choice reaches the owner as a decision instead of being fixed as a defect.
+The section records reasons and approves nothing: a departure that needs the
+owner's answer still needs it. Detail: build-session, "State known gaps in
+the PR body, with the reason".
+
 **PR-body convention:** a PR that completes a ledger item cites
 `Ledger: <item-id>` (the 32-hex row id) on its own line in the PR body —
 the repo-pulse worker auto-absorbs the row with PR evidence at the next
