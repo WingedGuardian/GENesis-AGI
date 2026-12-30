@@ -424,3 +424,54 @@ async def test_reconcile_job_failure_writes_failed_audit_row(tmp_path, monkeypat
         assert "RuntimeError" in (row["unknown_reason"] or "")
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize("measured", [True, False])
+async def test_probe_job_persists_partial_measurements_and_signals_outage(
+    tmp_path, monkeypatch, measured
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from genesis.memory import integrity_config as ic
+    from genesis.memory import recall_probe
+    from genesis.runtime.init.memory_integrity import _wire_memory_integrity_jobs
+
+    rt, db = await _reconcile_rt(tmp_path)
+    try:
+        monkeypatch.setattr(ic, "effective_mode", lambda: "passive")
+        monkeypatch.setattr(ic, "load_config", lambda: {})
+        cases = [{"id": str(i), "query": f"q{i}", "expected": ["m"]} for i in range(5)]
+        monkeypatch.setattr(recall_probe, "load_golden_set", lambda _: cases)
+        answers = [[Mock(memory_id="m")], [], [], []] if measured else [ValueError()] * 4
+        rt._hybrid_retriever = Mock(recall=AsyncMock(side_effect=[ValueError(), *answers]))
+        scheduler = AsyncIOScheduler()
+        _wire_memory_integrity_jobs(scheduler, rt)
+        await scheduler.get_job("recall_health_probe").func()
+        row = await mi.latest_recall_probe_run(db)
+        assert row is not None
+
+        from flask import Flask
+
+        from genesis.dashboard.routes.memory import memory_integrity_status
+        from genesis.runtime import GenesisRuntime
+
+        runtime = Mock(is_bootstrapped=True, db=db)
+        monkeypatch.setattr(GenesisRuntime, "instance", lambda: runtime)
+        with Flask(__name__).app_context():
+            response = await memory_integrity_status.__wrapped__()
+        recall = response.get_json()["recall"]
+        assert recall["probes_hit"] == (1 if measured else 0)
+        assert recall["probes_measured"] == (4 if measured else 0)
+        if measured:
+            assert (row["probes_hit"], row["probes_total"]) == (1, 4)
+            assert rt.successes == ["recall_health_probe"]
+            assert not rt.failures
+        else:
+            assert row["status"] == "unknown"
+            assert row["hit_rate"] is None
+            assert rt.failures == ["recall_health_probe"]
+            assert not rt.successes
+    finally:
+        await db.close()

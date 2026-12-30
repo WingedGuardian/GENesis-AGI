@@ -191,3 +191,45 @@ async def test_drift_degraded_vs_baseline(tmp_path):
     assert abs(res.drift - 0.3) < 1e-9  # 0.9 - 0.6
     assert res.status == "degraded"  # drift 0.3 > band 0.2
     await conn.close()
+
+
+async def test_partial_run_retries_only_timeouts_and_scores_only_measured_cases(tmp_path):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    cases = [{"id": str(i), "query": f"q{i}", "expected_memory_ids": ["m"]} for i in range(5)]
+    retr = FakeRetriever({})
+    retr.recall = AsyncMock(
+        side_effect=[
+            ResponseHandlingException(httpx.ReadTimeout("slow")),
+            [_Result("m")],
+            TimeoutError(),
+            TimeoutError(),
+            ResponseHandlingException(ValueError("bad response")),
+            [],
+            [_Result("other"), _Result("m")],
+        ]
+    )
+    conn = await _db(tmp_path)
+    try:
+        result = await run_recall_probe(
+            db=conn, retriever=retr, golden_path=_write_golden(tmp_path, cases)
+        )
+        assert [call.args[0] for call in retr.recall.await_args_list] == [
+            "q0",
+            "q0",
+            "q1",
+            "q1",
+            "q2",
+            "q3",
+            "q4",
+        ]
+        assert (result.probes_hit, result.probes_total) == (2, 3)
+        assert [case["hit"] for case in result.details] == [True, None, None, False, True]
+        assert result.details[1]["error"] == "TimeoutError"
+        assert result.hit_rate == pytest.approx(2 / 3)
+        assert result.mean_rr == pytest.approx(0.5)
+    finally:
+        await conn.close()
