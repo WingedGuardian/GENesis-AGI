@@ -26,8 +26,8 @@ Probe guardrails (all real ``recall`` params):
 - ``rerank_timeout_s`` bounds the cross-encoder stage; ``max_probes`` caps work.
 
 Fail-closed: an empty/too-small golden set → ``unknown`` (needs setup, not
-alarmed); no successful measurements → ``unknown``. Only measured cases
-count toward the hit rate and mean reciprocal rank.
+alarmed). Only measured cases count toward hit rate and mean reciprocal rank.
+Unless a majority of attempted cases were measured, health stays ``unknown``.
 """
 
 from __future__ import annotations
@@ -55,6 +55,8 @@ class RecallProbeResult:
     details: list[dict] = field(default_factory=list)
     unknown_reason: str | None = None
     duration_ms: int = 0
+    # In-memory cause for job monitoring only. Never persist it in probe details.
+    failure: Exception | None = field(default=None, repr=False, compare=False)
 
 
 def load_golden_set(path: Path | str | None = None) -> list[dict]:
@@ -143,6 +145,7 @@ async def run_recall_probe(
     hits = 0
     rr_sum = 0.0
     measured = 0
+    first_error = None
     for case in cases:
         try:
             results = await _recall_with_retry(
@@ -161,6 +164,8 @@ async def run_recall_probe(
             )
         except Exception as exc:
             # A measurement failure must never count as a recall miss.
+            if first_error is None:
+                first_error = exc
             error = type(exc).__name__
             logger.warning("recall_probe: unmeasured case (%s)", error)
             details.append({"id": case["id"], "hit": None, "rank": None, "error": error})
@@ -182,10 +187,28 @@ async def run_recall_probe(
     if not measured:
         reason = f"recall_error: {details[0]['error']}" if details else "no_probes"
         return RecallProbeResult(
-            status="unknown", details=details, unknown_reason=reason, duration_ms=_elapsed()
+            status="unknown",
+            details=details,
+            unknown_reason=reason,
+            failure=first_error,
+            duration_ms=_elapsed(),
         )
     hit_rate = hits / measured
     mean_rr = rr_sum / measured
+
+    # If at least as many cases failed as completed, keep the measurements
+    # but do not let the surviving sample set a baseline or change an alert.
+    if measured * 2 <= len(cases):
+        return RecallProbeResult(
+            status="unknown",
+            unknown_reason="insufficient_measurements",
+            probes_total=measured,
+            probes_hit=hits,
+            hit_rate=hit_rate,
+            mean_rr=mean_rr,
+            details=details,
+            duration_ms=_elapsed(),
+        )
 
     # Trailing baseline over PRIOR non-unknown runs (current run not yet stored).
     from genesis.db.crud import memory_integrity as mi_crud

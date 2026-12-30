@@ -45,13 +45,15 @@
                 <div style="font-size:0.7rem; text-transform:uppercase; opacity:0.6;">Recall health</div>
                 <div style="font-weight:600;"
                      :style="{color: $store.genesisDashboard.memoryIntegrity.recall.status==='degraded' ? '#e5534b' : ($store.genesisDashboard.memoryIntegrity.recall.status==='unknown' ? '#c9a227' : '#3fb950')}"
-                     x-text="$store.genesisDashboard.memoryIntegrity.recall.status === 'unknown'
+                     x-text="!$store.genesisDashboard.memoryIntegrity.recall.probes_measured
                        ? 'unknown'
                        : $store.genesisDashboard.memoryIntegrity.recall.probes_hit + ' of '
                          + $store.genesisDashboard.memoryIntegrity.recall.probes_measured + ' measured cases hit · '
-                         + ($store.genesisDashboard.memoryIntegrity.recall.baseline_hit_rate == null
-                            ? 'learning baseline'
-                            : $store.genesisDashboard.memoryIntegrity.recall.status + ' vs baseline')"></div>
+                         + ($store.genesisDashboard.memoryIntegrity.recall.status === 'unknown'
+                            ? 'unknown'
+                            : $store.genesisDashboard.memoryIntegrity.recall.baseline_hit_rate == null
+                              ? 'learning baseline'
+                              : $store.genesisDashboard.memoryIntegrity.recall.status + ' vs baseline')"></div>
                 <template x-if="$store.genesisDashboard.memoryIntegrity.recall.hit_rate != null">
                   <div style="font-size:0.8rem; opacity:0.8;"
                        x-text="'hit-rate ' + (100*$store.genesisDashboard.memoryIntegrity.recall.hit_rate).toFixed(0) + '%' + ($store.genesisDashboard.memoryIntegrity.recall.drift != null ? ' (drift ' + (100*$store.genesisDashboard.memoryIntegrity.recall.drift).toFixed(0) + '%)' : '')"></div>

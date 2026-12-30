@@ -73,7 +73,7 @@ def _wire_memory_integrity_jobs(scheduler, rt) -> None:
             # unseeded golden set is setup work, not an outage.
             if result.status == "unknown" and result.unknown_reason != "golden_set_too_small":
                 rt.record_job_failure(
-                    "recall_health_probe", exc=RuntimeError(result.unknown_reason)
+                    "recall_health_probe", error=result.unknown_reason, exc=result.failure
                 )
                 return
             rt.record_job_success("recall_health_probe")

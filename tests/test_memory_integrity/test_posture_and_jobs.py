@@ -426,9 +426,17 @@ async def test_reconcile_job_failure_writes_failed_audit_row(tmp_path, monkeypat
         await db.close()
 
 
-@pytest.mark.parametrize("measured", [True, False])
+@pytest.mark.parametrize(
+    ("measured", "reason"),
+    [
+        (4, None),
+        (1, "insufficient_measurements"),
+        (0, "recall_error: ValueError"),
+        (None, "retriever_unavailable"),
+    ],
+)
 async def test_probe_job_persists_partial_measurements_and_signals_outage(
-    tmp_path, monkeypatch, measured
+    tmp_path, monkeypatch, measured, reason
 ):
     from unittest.mock import AsyncMock, Mock
 
@@ -444,8 +452,12 @@ async def test_probe_job_persists_partial_measurements_and_signals_outage(
         monkeypatch.setattr(ic, "load_config", lambda: {})
         cases = [{"id": str(i), "query": f"q{i}", "expected": ["m"]} for i in range(5)]
         monkeypatch.setattr(recall_probe, "load_golden_set", lambda _: cases)
-        answers = [[Mock(memory_id="m")], [], [], []] if measured else [ValueError()] * 4
-        rt._hybrid_retriever = Mock(recall=AsyncMock(side_effect=[ValueError(), *answers]))
+        failure = ValueError()
+        rt.record_job_failure = Mock()
+        if measured is not None:
+            answers = [[Mock(memory_id="m")], [], [], []][:measured]
+            errors = [failure] * (5 - measured)
+            rt._hybrid_retriever = Mock(recall=AsyncMock(side_effect=[*errors, *answers]))
         scheduler = AsyncIOScheduler()
         _wire_memory_integrity_jobs(scheduler, rt)
         await scheduler.get_job("recall_health_probe").func()
@@ -462,16 +474,22 @@ async def test_probe_job_persists_partial_measurements_and_signals_outage(
         with Flask(__name__).app_context():
             response = await memory_integrity_status.__wrapped__()
         recall = response.get_json()["recall"]
-        assert recall["probes_hit"] == (1 if measured else 0)
-        assert recall["probes_measured"] == (4 if measured else 0)
-        if measured:
+        assert (recall["probes_hit"], recall["probes_measured"]) == (
+            1 if measured else 0,
+            measured or 0,
+        )
+        assert row["unknown_reason"] == recall["unknown_reason"] == reason
+        if reason is None:
             assert (row["probes_hit"], row["probes_total"]) == (1, 4)
             assert rt.successes == ["recall_health_probe"]
-            assert not rt.failures
+            rt.record_job_failure.assert_not_called()
         else:
-            assert row["status"] == "unknown"
-            assert row["hit_rate"] is None
-            assert rt.failures == ["recall_health_probe"]
+            assert recall["status"] == row["status"] == "unknown"
+            assert row["hit_rate"] == (1.0 if measured else None)
             assert not rt.successes
+            rt.record_job_failure.assert_called_once_with(
+                "recall_health_probe", error=reason, exc=failure if measured == 0 else None
+            )
+            assert await mi.trailing_hit_rate(db, window=7) == (None, 0)
     finally:
         await db.close()
