@@ -316,3 +316,75 @@ async def test_cancel_before_commit_survives_teardown_failure(owned_storage, mon
     if _BACKGROUND_COMPENSATIONS:
         await asyncio.gather(*list(_BACKGROUND_COMPENSATIONS))
     assert not await rows(db, "knowledge_units")
+
+
+async def test_ingest_source_cancels_tree_task_on_pre_commit_cancel_with_close_error(
+    owned_storage, monkeypatch, tmp_path
+):
+    """When pre-commit cancellation survives a connection-close error, ingest_source
+    must still cancel and await its background tree_task before re-raising."""
+    from genesis.knowledge.manifest import ManifestManager
+
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 test")
+
+    processor = MagicMock()
+    processor.process = AsyncMock(
+        return_value=ProcessedContent(
+            text="hello world " * 40,
+            source_type="pdf",
+            metadata={"page_count": 30},
+        )
+    )
+    registry = MagicMock()
+    registry.get_processor.return_value = processor
+    distillation = MagicMock()
+    distillation.distill = AsyncMock(
+        return_value=[KnowledgeUnit(domain="owned", concept="c1", body="body 1")]
+    )
+    tree_started = asyncio.Event()
+    tree_cancelled = asyncio.Event()
+
+    async def fake_index_pdf(*_args, **_kwargs):
+        tree_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            tree_cancelled.set()
+            raise
+
+    tree_client = MagicMock()
+    tree_client.index_pdf = fake_index_pdf
+    tree_client.submit_and_wait = fake_index_pdf
+
+    orch = KnowledgeOrchestrator(
+        registry=registry,
+        distillation=distillation,
+        manifest=ManifestManager(tmp_path / "kb"),
+        tree_index_client=tree_client,
+        tree_index_threshold=1,
+    )
+    monkeypatch.setattr(orch, "_tree_index_source", fake_index_pdf)
+
+    actual_db = connection.get_raw_db
+
+    @contextlib.asynccontextmanager
+    async def close_error(path):
+        try:
+            async with actual_db(path) as own:
+                yield own
+        finally:
+            raise OSError("owned teardown error")
+
+    monkeypatch.setattr(connection, "get_raw_db", close_error)
+
+    async def cancelled_upsert(*_args, **_kwargs):
+        await tree_started.wait()
+        raise asyncio.CancelledError("pre-commit cancel")
+
+    monkeypatch.setattr(memory_mcp.knowledge, "upsert", cancelled_upsert)
+
+    with pytest.raises(asyncio.CancelledError):
+        await orch.ingest_source(str(pdf_path), project_type="owned")
+
+    assert tree_cancelled.is_set(), "tree_task was not cancelled on CancelledError"

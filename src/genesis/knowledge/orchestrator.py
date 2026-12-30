@@ -278,6 +278,12 @@ class KnowledgeOrchestrator:
             unit_ids = exc.unit_ids
             quality_flags.append("storage_teardown_failed")
             logger.warning("Committed storage teardown failed for %s: %s", source, exc.__cause__)
+        except asyncio.CancelledError:
+            if tree_task is not None:
+                tree_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tree_task
+            raise
         except Exception as exc:
             logger.error("Storage failed for %s: %s", source, exc)
             # Cancel tree task to avoid orphaned upload
