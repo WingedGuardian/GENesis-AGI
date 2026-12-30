@@ -104,6 +104,7 @@ def _killpg_stub(*_a, **_k):
 @pytest.fixture(autouse=True)
 def _killpg_stub_for_tests(request, monkeypatch):
     if request.node.get_closest_marker("real_killpg") is None:
+    # Real-child lifecycle tests (test_resume_marker_job.py, test_managed_session.py) opt in with @pytest.mark.real_killpg.
         monkeypatch.setattr("genesis.util.proc_kill.os.killpg", _killpg_stub)
     yield
 
