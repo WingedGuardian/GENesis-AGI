@@ -1729,7 +1729,14 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
   process outranks the config file; the host Guardian follows only its own
   environment and overlay. The streaming path still takes the first result and
-  the non-streaming path the last (#6069 tracks reading every turn).
+  the non-streaming path the last (#6069 tracks reading every turn). In both
+  modes a run that still shows a later turn is marked (`cc/later_turn.py`):
+  `CCOutput.later_turn` is `later_result` when the result taken is not the run's
+  first (`result_index` above 0) and, on the streaming path, `background_task`
+  when the stream listed a background task before it; a mark is one WARNING
+  from `genesis.cc.later_turn` and one `cc.later_turn` event (beside
+  `cc.bg_truncated`, where a bus exists) and changes nothing else. The Guardian
+  diagnosis parser logs a later result the same way.
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
