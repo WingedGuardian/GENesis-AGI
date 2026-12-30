@@ -17,6 +17,35 @@ async def db():
     await conn.close()
 
 
+# ─── knowledge.unit_ends_with ────────────────────────────────────────────────
+
+
+async def test_unit_ends_with_matches_domain_writer_and_tail(db):
+    await knowledge.insert(
+        db,
+        project_type="intel",
+        domain="intelligence.github",
+        source_doc="intake:github_landscape",
+        concept="v1.0.1",
+        body="notes\nSource: https://example.com/r/v1.0\nmore\nSource: https://example.com/r/v1.0.1",
+    )
+    kw = {"domain": "intelligence.github", "source_doc": "intake:github_landscape"}
+    tail = "\nSource: https://example.com/r/v1.0.1"
+    assert await knowledge.unit_ends_with(db, tail=tail, **kw)
+    # v1.0's line is in the body, but not at its end, so it never counts as stored
+    # (a substring match would say it does).
+    assert not await knowledge.unit_ends_with(
+        db, tail="\nSource: https://example.com/r/v1.0", **kw
+    )
+    # Another writer or another domain never counts.
+    assert not await knowledge.unit_ends_with(
+        db, tail=tail, domain="intelligence.github", source_doc="manual"
+    )
+    assert not await knowledge.unit_ends_with(
+        db, tail=tail, domain="other", source_doc="intake:github_landscape"
+    )
+
+
 # ─── knowledge.insert / get ──────────────────────────────────────────────────
 
 
