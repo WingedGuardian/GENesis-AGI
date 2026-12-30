@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -493,21 +494,55 @@ def _wire_dead_letter_expiry_job(scheduler, rt) -> None:
     replays a row. It runs hourly so a row counts as stuck, and keeps the
     queue's oldest-age warning lit, for at most an hour past its TTL rather
     than until a once-a-day sweep. The TTLs themselves are unchanged
-    (``DeadLetterQueue._OPERATION_TTL_HOURS``, else 72 h). Extracted as a
-    testable seam (cf. ``_wire_ledger_escalation_job`` above).
+    (``DeadLetterQueue._OPERATION_TTL_HOURS``, else 72 h).
+
+    The same run then deletes finished rows (expired or replayed) older than
+    ``FINISHED_RETENTION_DAYS``, so the table holds about a week of failures
+    instead of growing for good (#6157). Each step has its own ``try``, so a
+    failed expiry still prunes and a failed prune does not undo the expiry. A
+    run records one job-health result: one failure naming every step that
+    failed (each call to ``record_job_failure`` counts as a failed run), or
+    success when both ran. Extracted as a testable seam (cf.
+    ``_wire_ledger_escalation_job`` above).
     """
     from apscheduler.triggers.cron import CronTrigger
 
+    from genesis.routing.dead_letter import FINISHED_RETENTION_DAYS
+
     async def _expire_dead_letters() -> None:
-        if rt._dead_letter_queue is not None:
-            try:
-                expired = await rt._dead_letter_queue.expire_old(max_age_hours=72)
-                rt.record_job_success("dead_letter_expiry")
-                if expired:
-                    logger.info("Expired %d dead letter items past their TTL", expired)
-            except Exception as exc:
-                rt.record_job_failure("dead_letter_expiry", "expiry failed", exc=exc)
-                logger.exception("Dead letter expiry failed")
+        queue = rt._dead_letter_queue
+        if queue is None:
+            return
+        failed: list[tuple[str, BaseException]] = []
+        try:
+            expired = await queue.expire_old(max_age_hours=72)
+            if expired:
+                logger.info("Expired %d dead letter items past their TTL", expired)
+        except Exception as exc:
+            failed.append(("expiry failed", exc))
+            logger.exception("Dead letter expiry failed")
+        try:
+            started = time.monotonic()
+            pruned = await queue.prune_finished()
+            if pruned.deleted:
+                logger.info(
+                    "Pruned %d finished dead letters older than %d days in %d batches "
+                    "(%.1fs, slowest batch %.0f ms)",
+                    pruned.deleted,
+                    FINISHED_RETENTION_DAYS,
+                    pruned.batches,
+                    time.monotonic() - started,
+                    pruned.worst_batch_s * 1000,
+                )
+        except Exception as exc:
+            failed.append(("prune failed", exc))
+            logger.exception("Dead letter prune failed")
+        if failed:
+            rt.record_job_failure(
+                "dead_letter_expiry", "; ".join(step for step, _ in failed), exc=failed[0][1]
+            )
+        else:
+            rt.record_job_success("dead_letter_expiry")
 
     scheduler.add_job(
         _expire_dead_letters,

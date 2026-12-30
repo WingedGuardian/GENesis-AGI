@@ -62,6 +62,13 @@ FETCH_BUDGET_S = 150.0
 #: D8: thinking stays on, and its tokens count against this.
 TOKENS_PER_ITEM = 4096
 
+#: AM-24: a model name a split line or a follow-up may show. It comes from
+#: our own configuration, never from a provider (D5), and is still checked:
+#: anything else is shown as the fixed words below.
+_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+EVALUATION_FALLBACK = "the evaluation"
+SECOND_FALLBACK = "the second model"
+
 _VOCABULARY = {
     "genesis": ("ADOPT", "ADAPT", "WATCH", "IGNORE"),
     "user": ("adopt", "explore", "bookmark", "potential_skip"),
@@ -135,13 +142,36 @@ class Splits:
     items: tuple[Split, ...]
     #: The response file both recommendations are in.
     response_name: str
+    #: The model the evaluation ran on, as the monitor resolved the setting.
+    evaluation_model: str | None = None
+    #: The routing configuration's model id that answered (AM-24): our own
+    #: config value, never the name the provider reports serving.
+    second_model: str | None = None
+
+    @property
+    def evaluation_name(self) -> str:
+        return model_name(self.evaluation_model, EVALUATION_FALLBACK)
+
+    @property
+    def second_name(self) -> str:
+        return model_name(self.second_model, SECOND_FALLBACK)
+
+
+def model_name(value: str | None, fallback: str) -> str:
+    """``value`` when it is a safe model name (AM-24), else ``fallback``."""
+    return value if isinstance(value, str) and _MODEL_NAME_RE.fullmatch(value) else fallback
 
 
 @dataclass(frozen=True)
 class SecondOpinion:
     opinions: tuple[Opinion, ...] = ()
     route: str | None = None
+    #: The model the provider reports serving, else the configured id; shown
+    #: in the section only.
     model: str | None = None
+    #: The routing configuration's model id that answered (AM-24): the only
+    #: name a split line or a follow-up shows.
+    config_model: str | None = None
     #: Why there is no answer; None when ``opinions`` holds one.
     reason: str | None = None
     #: One line per page: read, clipped, failed or withheld.
@@ -260,6 +290,7 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
         opinions=opinions,
         route=route,
         model=model,
+        config_model=result.model_id,
         pages=notes,
         unanswered=unanswered,
     )
@@ -703,19 +734,28 @@ def render(opinion: SecondOpinion) -> str:
     return "\n\n".join(blocks)
 
 
-def compose(output_text: str, opinion: SecondOpinion | None) -> str:
+def compose(
+    output_text: str, opinion: SecondOpinion | None, evaluation_model: str | None = None
+) -> str:
     """The text the writer receives; see ``composed``."""
-    return composed(output_text, opinion)[0]
+    return composed(output_text, opinion, evaluation_model)[0]
 
 
-def splits(output_text: str, opinion: SecondOpinion | None, response_name: str) -> Splits | None:
+def splits(
+    output_text: str,
+    opinion: SecondOpinion | None,
+    response_name: str,
+    evaluation_model: str | None = None,
+) -> Splits | None:
     """The differing items of a response that shows both recommendations."""
-    found = composed(output_text, opinion)[1]
-    return Splits(found, response_name) if found is not None else None
+    found = composed(output_text, opinion, evaluation_model)[1]
+    if found is None or opinion is None:
+        return None
+    return Splits(found, response_name, evaluation_model, opinion.config_model)
 
 
 def composed(
-    output_text: str, opinion: SecondOpinion | None
+    output_text: str, opinion: SecondOpinion | None, evaluation_model: str | None = None
 ) -> tuple[str, tuple[Split, ...] | None]:
     """The text the writer receives, and the items recommended differently.
 
@@ -730,6 +770,9 @@ def composed(
     The second value is None when the text does not show the second
     recommendation (no pass, an absence, a replaced section): a follow-up
     must never point at a recommendation the file does not hold.
+
+    ``evaluation_model`` is the inbox's configured evaluation model; the
+    split lines name it and the second opinion's ``config_model`` (AM-24).
     """
     if opinion is None:
         return output_text, None
@@ -741,7 +784,11 @@ def composed(
         logger.warning("Inbox second opinion: render check replaced the section")
         return f"{output_text}\n\n{_absent('render check')}", None
     found = _differing(output_text, opinion)
-    lines = "".join(f"{_split_line(s, output_text)}\n" for s in found)
+    names = (
+        model_name(evaluation_model, EVALUATION_FALLBACK),
+        model_name(opinion.config_model, SECOND_FALLBACK),
+    )
+    lines = "".join(f"{_split_line(s, output_text, *names)}\n" for s in found)
     if lines and not _disturbs(section, f"{lines}\n{text}", output_text):
         text = f"{lines}\n{text}"
     elif lines:
@@ -786,11 +833,12 @@ def _item_sources(output_text: str) -> list[str]:
     return sources
 
 
-def _split_line(split: Split, output_text: str) -> str:
-    # Item numbers, never titles: the line carries no model- or page-written text.
+def _split_line(split: Split, output_text: str, first_name: str, second_name: str) -> str:
+    # Item numbers, never titles, and model names from our own configuration
+    # (checked by ``model_name``): the line carries no model- or page-written text.
     one = len(parse_recommendations(output_text)) == 1
     which = "" if one else f" (item {split.index + 1})"
-    return f"Split verdict{which}: Opus {split.first}, Gemini {split.second}"
+    return f"Split verdict{which}: {first_name} {split.first}, {second_name} {split.second}"
 
 
 def _disturbs(section: str, composed: str, output_text: str) -> bool:
