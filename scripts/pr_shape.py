@@ -257,11 +257,13 @@ def _diff_git_paths(rest: str) -> tuple[str | None, str | None]:
 
 
 class _FileState:
-    def __init__(self, fallback: str) -> None:
+    def __init__(self, git_paths: tuple[str | None, str | None], fallback: str) -> None:
+        self.git_paths = git_paths
         self.fallback = fallback
         self.new_path: str | None = None
         self.old_path: str | None = None
         self.rename_to: str | None = None
+        self.mode_change: tuple[str, str] | None = None
         self.binary = self.unparseable = self.in_hunk = self.seen_hunk = False
         self.headers = False  # a `---` or `+++` line, which git writes only before hunks
         # Where the record's header region stands: "ext" (extended headers), "minus"
@@ -313,8 +315,27 @@ _EXTENDED_HEADERS = (
     "index ",
 )
 
+# Git emits a deletion followed by a creation for a type change. The final
+# three mode digits are permissions, so 100644 and 100755 are one type.
+_TYPE_CHANGE_MODE_RE = re.compile(r"(deleted|new) file mode (100(?:644|755)|120000|160000)")
+
 #: Reported in ``unparseable`` when text comes before the first ``diff --git``.
 PREAMBLE = "text before the first diff --git"
+
+
+def _is_type_change(old: _FileState, new: _FileState, path: str) -> bool:
+    return (
+        old.mode_change is not None
+        and new.mode_change is not None
+        and old.mode_change[0] == "deleted"
+        and new.mode_change[0] == "new"
+        and old.mode_change[1] != new.mode_change[1]
+        and not (old.unparseable or new.unparseable or old.rename_to or new.rename_to)
+        and old.path == new.path == path
+        and old.new_path is None
+        and new.old_path is None
+        and old.raw_added == new.raw_removed == 0
+    )
 
 
 def _open_hunk(f: _FileState, line: str) -> None:
@@ -349,8 +370,9 @@ def count_diff(diff_text: str) -> dict:
             # counts left, headers with no hunk, or no header line at all).
             if current is not None and _record_incomplete(current):
                 current.unparseable = True
-            _a, b = _diff_git_paths(line[len("diff --git ") :])
-            files.append(_FileState(b if b is not None else line[len("diff --git ") :]))
+            header = line[len("diff --git ") :]
+            a, b = _diff_git_paths(header)
+            files.append(_FileState((a, b), b if b is not None else header))
             current = files[-1]
             continue
         if current is None:
@@ -414,6 +436,8 @@ def count_diff(diff_text: str) -> dict:
         elif stage == "ext" and line.startswith(_EXTENDED_HEADERS):
             if line.startswith("rename to "):
                 current.rename_to = _unquote(line[len("rename to ") :].strip())
+            elif current.header_lines == 1 and (mode := _TYPE_CHANGE_MODE_RE.fullmatch(line)):
+                current.mode_change = (mode[1], mode[2][:3])
         elif stage == "ext" and line.startswith("--- "):
             current.headers, current.stage = True, "minus"
             path = _unquote(line[4:].strip())
@@ -439,6 +463,22 @@ def count_diff(diff_text: str) -> dict:
     # headers reached no hunk was cut between them.
     if current is not None and _record_incomplete(current):
         current.unparseable = True
+
+    first_record: dict[tuple[str, str], int] = {}
+    type_changes = 0
+    # Use both Git header paths: a genuine rename can reuse a path without
+    # repeating the same pair. Keep both records for line counting.
+    for index, file in enumerate(files):
+        a, b = file.git_paths
+        if a is None or b is None:
+            continue
+        first = first_record.setdefault((a, b), index)
+        if first == index:
+            continue
+        if first == index - 1 and a == b and _is_type_change(files[first], file, a):
+            type_changes += 1
+        else:
+            file.unparseable = True
 
     # Each side of a rename is excluded on its OWN path: a test-bound half
     # contributes nothing while the counted half is keyed under its path.
@@ -504,7 +544,7 @@ def count_diff(diff_text: str) -> dict:
         "totals": {
             "additions": sum(f.raw_added for f in files),
             "deletions": sum(f.raw_removed for f in files),
-            "files": len(files),
+            "files": len(files) - type_changes,
         },
         "band": band,
     }
