@@ -34,3 +34,23 @@ def test_unknown_key_rejected_and_lists_valid():
 
 def test_no_changes_is_valid():
     assert _validate({}) == []
+
+
+@pytest.mark.parametrize("value", [0, 14, 14.0, 365])
+def test_a_whole_number_of_days_passes(value):
+    assert _validate({"backlog_max_age_days": value}) == []
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True, "14", None, float("nan"), float("inf")])
+def test_any_other_age_limit_is_rejected_and_says_what_is_valid(value):
+    (err,) = _validate({"backlog_max_age_days": value})
+    assert "backlog_max_age_days" in err and "0" in err
+
+
+def test_both_keys_can_change_together():
+    assert _validate({"attempt_timeout_s": 45, "backlog_max_age_days": 0}) == []
+
+
+def test_unknown_key_lists_both_valid_keys():
+    (err,) = _validate({"bogus": 1})
+    assert "attempt_timeout_s" in err and "backlog_max_age_days" in err

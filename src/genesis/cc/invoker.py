@@ -44,6 +44,7 @@ from genesis.cc.exceptions import (
     CCStreamTruncatedError,
     CCTimeoutError,
 )
+from genesis.cc.later_turn import lists_a_task, mark_for, report_later_turn
 from genesis.cc.provider_readiness import (
     contained_provider,
     isolated_provider,
@@ -270,7 +271,11 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
 # IOWeight takes effect only where the user manager has the io controller; it
 # is kept for hosts that delegate io, and the infrastructure posture check
 # (infra_profile/cgroup_io.py) names it on hosts where it is inert.
-_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%")
+# TasksMax: one runaway session cannot take the whole user budget. Background
+# sessions still run beside the server in app.slice; moving them under the
+# sessions' shared cap (genesis.slice) waits until a launch waits for room
+# instead of failing, so a full cap cannot fail an unattended job.
+_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%", "TasksMax=15%")
 _SCOPE_DESCRIPTION = "Genesis CC session"
 
 
@@ -3665,6 +3670,7 @@ class CCInvoker:
                 proc.pid,
             )
             await _emit_bg_truncation_event(output.session_id)
+        await report_later_turn(output.later_turn, output.session_id)
         if output.is_error:
             error_text = output.error_message or output.text or "CC error"
             # The structured result (status code, turn count) comes from the
@@ -3900,6 +3906,9 @@ class CCInvoker:
         # line: every raise after the first belongs to the SAME line.
         mid_oversized_line = False
         multi_block_seen = False
+        # A background task listed before the result taken: a sign the run has
+        # a later turn this reader will not see (#5948, genesis.cc.later_turn).
+        saw_task = False
 
         try:
             async with asyncio.timeout(invocation.timeout_s):
@@ -4078,6 +4087,9 @@ class CCInvoker:
                                 ),
                             },
                         )
+
+                    if lists_a_task(event_raw):
+                        saw_task = True
 
                     # Log CC version from init event (pure observability)
                     if etype == "system" and event_raw.get("subtype") == "init":
@@ -4331,6 +4343,8 @@ class CCInvoker:
             if bg_truncated:
                 output = replace(output, bg_truncated=True)
                 await _emit_bg_truncation_event(output.session_id)
+            output = replace(output, later_turn=mark_for(result_data, saw_task))
+            await report_later_turn(output.later_turn, output.session_id)
             # The two branches below both raise a RETRYABLE error, and on a
             # dropped stream neither may. `_recover_stale_resume`
             # (cc/conversation.py) reruns the prompt from scratch on an ordinary
@@ -4564,6 +4578,9 @@ class CCInvoker:
             model_requested=str(inv.model),
             downgraded=downgraded,
             via_proxy=bool(inv.anthropic_base_url),
+            # Non-streaming prints one result line, the run's last; the
+            # streaming path adds the background-task sign it alone can see.
+            later_turn=mark_for(result_data, saw_task=False),
         )
 
     def _parse_output(self, raw: str, inv: CCInvocation, elapsed_ms: int) -> CCOutput:

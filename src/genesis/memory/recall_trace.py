@@ -166,6 +166,9 @@ def build_record(trace: dict[str, Any]) -> dict[str, Any]:
         "trace_id": trace.get("trace_id"),
         "caller": trace.get("caller"),
         "profile": trace.get("profile"),
+        # The turn kind that fired the recall (``turn_kind.KINDS``), ``absent``
+        # when the caller sent none, ``unknown`` for a value outside the set.
+        "trigger": trace.get("trigger"),
         "outcome": trace.get("outcome", "ok"),
         "stance": trace.get("stance"),
         "intent": trace.get("intent"),

@@ -38,6 +38,7 @@ it, and that call site is checked.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -428,6 +429,9 @@ def _named_by_listed(listed: list[str]) -> set[str]:
         source = (REPO / path).read_text(encoding="utf-8")
         if path.endswith(".py"):
             tree = ast.parse(source)
+            # Managed dispatch reads the pin from the scripts root on every exec.
+            if path == "scripts/lib/harness_align.py" and "ci/codex_qualification_pin.toml" in _chains(REPO / path):
+                named.add("scripts/ci/codex_qualification_pin.toml")
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     tops = [a.name.split(".")[0] for a in node.names]
@@ -462,10 +466,38 @@ def _named_by_listed(listed: list[str]) -> set[str]:
             for line in source.splitlines():
                 if line.lstrip().startswith("#"):
                     continue
-                for word in re.findall(r"[A-Za-z0-9_.-]+\.(?:sh|py)\b", line):
-                    if (here / word).is_file():
-                        named.add((here / word).relative_to(REPO).as_posix())
+                for word in re.findall(r"[A-Za-z0-9_./-]+\.(?:sh|py)\b", line):
+                    found = _sourced_file(here, word)
+                    if found is not None:
+                        named.add(found)
+        if path.endswith(".py"):
+            # Constant `/`-join chains into the plugins/ tree are loadable
+            # server code too (scripts/hooks/secret_values.py loads
+            # plugins/genesis-secret-redact/bin/known_values.py through one).
+            # Gated on plugins/ deliberately: scripts/ chains are already
+            # covered by the import scan, and wider following would pull in
+            # data and config paths that are not server code.
+            for chain in _chains(REPO / path):
+                if chain.startswith("plugins/") and (REPO / chain).is_file():
+                    named.add(chain)
     return named
+
+
+def _sourced_file(here: Path, word: str) -> str | None:
+    """The file a shell word names relative to the script's directory, as a
+    repo path, or None. A bare name is looked up beside the script. A path-like
+    word (`"$_SELF_DIR/lib/x.sh"` reads as `_SELF_DIR/lib/x.sh`) is tried as each
+    suffix after a "/", longest first: `lib/x.sh`, then `x.sh`. Only an existing
+    file under scripts/ counts."""
+    parts = word.split("/")
+    candidates = ["/".join(parts[i:]) for i in range(len(parts))] if "/" in word else [word]
+    for candidate in candidates:
+        if not candidate or candidate.startswith("/"):
+            continue
+        target = Path(os.path.normpath(here / candidate))
+        if target.is_file() and target.is_relative_to(REPO / "scripts"):
+            return target.relative_to(REPO).as_posix()
+    return None
 
 
 # Listed files outside scripts/, which the scan does not cover: path -> (the file
@@ -476,6 +508,12 @@ _OUTSIDE_SCRIPTS: dict[str, tuple[str, str]] = {
         "cc/invoker.py",
         "the server runs the Bash-allowlist guard through this launcher before "
         "launching a scoped session, and reads its exit code",
+    ),
+    "plugins/genesis-secret-redact/bin/known_values.py": (
+        "scripts/hooks/secret_values.py",
+        "loaded afresh by secret_values.py (itself fresh-listed for the ruling "
+        "judge) on every judge run — a pull changing it voids validation the "
+        "same way",
     ),
 }
 
@@ -523,6 +561,34 @@ def test_listed_sibling_file_loader_is_recognized_without_guessing(tmp_path, mon
     assert _named_by_listed(["scripts/lib/facade.py"]) == {"scripts/lib/helper.py"}
 
 
+def test_a_shell_scripts_lib_sources_are_found(tmp_path, monkeypatch):
+    """A listed shell script that sources `lib/x.sh` through its own directory
+    names that file; a path-like word that names nothing, or a file outside
+    scripts/, does not."""
+    scripts = tmp_path / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    (scripts / "check.sh").write_text(
+        '_SELF_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+        '# shellcheck source=scripts/lib/commented.sh\n'
+        'source "$_SELF_DIR/lib/helper.sh"\n'
+        '. "${_SELF_DIR}/lib/dotted.sh"\n'
+        'source "$_SELF_DIR/lib/missing.sh"\n'
+        'python3 "$_SELF_DIR/../elsewhere/outside.py"\n'
+        'bash sibling.sh\n'
+    )
+    for name in ("helper.sh", "dotted.sh", "commented.sh"):
+        (scripts / "lib" / name).write_text("# lib\n")
+    (scripts / "sibling.sh").write_text("# beside it\n")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "outside.py").write_text("# outside scripts/\n")
+    monkeypatch.setitem(globals(), "REPO", tmp_path)
+    assert _named_by_listed(["scripts/check.sh"]) == {
+        "scripts/lib/helper.sh",
+        "scripts/lib/dotted.sh",
+        "scripts/sibling.sh",
+    }
+
+
 _SIBLING_HELPER_FIXTURE = (
     'def load(alias, filename):\n'
     ' return importlib.util.spec_from_file_location(alias, Path(__file__).with_name(filename))\n'
@@ -561,6 +627,31 @@ def test_listed_sibling_helper_calls_bind_only_the_declared_literal_shape(tmp_pa
     assert _named_by_listed(['scripts/lib/facade.py']) == ({'scripts/lib/helper.py'} if expected else set())
 
 
+def test_listed_plugin_join_chain_is_followed(tmp_path, monkeypatch):
+    """A constant `/`-join chain into the plugins/ tree is loadable server
+    code: secret_values.py loads known_values.py through exactly this shape.
+    Chains that do not start at plugins/ are not followed — scripts/ chains
+    are the import scan's job, and anything wider pulls in data paths."""
+    hooks = tmp_path / "scripts/hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "facade.py").write_text(
+        "from pathlib import Path\n"
+        "_L = Path(__file__).resolve().parents[2] / \"plugins\" / \"genesis-secret-redact\" / \"bin\" / \"known_values.py\"\n"
+        "_D = Path(__file__).resolve().parents[2] / \"plugins\" / \"absent\" / \"missing.py\"\n"
+        "_X = Path(__file__).resolve().parents[1] / \"data\" / \"not_code.py\"\n"
+    )
+    plugin = tmp_path / "plugins/genesis-secret-redact/bin"
+    plugin.mkdir(parents=True)
+    (plugin / "known_values.py").write_text("# loaded plugin helper\n")
+    data = tmp_path / "scripts/data"
+    data.mkdir()
+    (data / "not_code.py").write_text("# exists but is not a plugins/ chain\n")
+    monkeypatch.setitem(globals(), "REPO", tmp_path)
+    assert _named_by_listed(["scripts/hooks/facade.py"]) == {
+        "plugins/genesis-secret-redact/bin/known_values.py"
+    }
+
+
 def test_every_retained_facade_sibling_is_recognized_and_reloadable():
     facade = 'scripts/lib/index_marker.py'
     tree = ast.parse((REPO/facade).read_text())
@@ -587,7 +678,10 @@ def test_every_listed_script_is_consumed_and_exists():
     consuming = {t for key, _ in _src_refs().items() if key not in EXEMPT for t in [key[1]]}
     consuming |= _named_by_listed(listed)
     for path, (rel, _why) in _OUTSIDE_SCRIPTS.items():
-        if path in _chains(REPO / "src" / "genesis" / rel):
+        consumers = [REPO / "src" / "genesis" / rel]
+        if rel.startswith("scripts/"):
+            consumers.append(REPO / rel)
+        if any(c.is_file() and path in _chains(c) for c in consumers):
             consuming.add(path)
     for path in listed:
         assert (REPO / path).is_file(), f"{path} is listed but is not a file"
@@ -690,6 +784,8 @@ _RELOAD = (
     "scripts/hooks/secret_scrub.py",
 )
 _FRESH = (
+    "scripts/lib/harness_align.py",
+    "scripts/ci/codex_qualification_pin.toml",
     "scripts/disk_reclaim.py",
     "scripts/cc-slot.sh",
     "scripts/premise_gate.py",
@@ -720,7 +816,23 @@ _FRESH = (
     "scripts/lib/codebase_managed_unit.py",
     "scripts/lib/code_intel_cbm_worker.py",
     "scripts/lib/cbm_disable_file.sh",
+    "scripts/db_integrity_check.sh",
+    "scripts/lib/gnu_timeout.sh",
+    "scripts/lib/alert_queue.sh",
+    "scripts/lib/tmp_liveness.sh",
+    "scripts/lib/watchgod_act.sh",
+    "scripts/lib/watchgod_oom.sh",
+    "scripts/lib/watchgod_records.sh",
+    "scripts/lib/watchgod_reserve.sh",
+    "scripts/lib/watchgod_runaway.sh",
+    "scripts/lib/wg_proc.py",
+    "scripts/lib/watchgod_signal.sh",
+    "scripts/lib/db_contain.sh",
+    "scripts/lib/telegram_direct.sh",
+    "scripts/lib/secrets_path.sh",
+    "scripts/lib/load_secrets.sh",
     ".claude/hooks/genesis-hook",
+    "plugins/genesis-secret-redact/bin/known_values.py",
 )
 
 

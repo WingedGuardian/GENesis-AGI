@@ -91,7 +91,9 @@ def main() -> None:
         from genesis.util.process_lock import ProcessLock
 
         with ProcessLock("genesis-server"):
-            asyncio.run(_serve(args))
+            runtime = asyncio.run(_serve(args))
+            # Inside the lock: the record exists before any next server can start.
+            _record_clean_stop(runtime)
     elif args.command in (
         "contribute", "eval", "restore", "handoffs", "session-address", "vault", "peers",
         "lessons", "db", "transcripts", "mcp-credentials",
@@ -102,8 +104,8 @@ def main() -> None:
         sys.exit(1)
 
 
-async def _serve(args: argparse.Namespace) -> None:
-    """Bootstrap and serve Genesis standalone."""
+async def _serve(args: argparse.Namespace):
+    """Bootstrap and serve Genesis standalone; returns the runtime it ran."""
     from genesis.hosting.standalone import StandaloneAdapter
 
     adapter = StandaloneAdapter(
@@ -142,10 +144,50 @@ async def _serve(args: argparse.Namespace) -> None:
         await adapter.shutdown()
         raise SystemExit(1)
 
+    # A boot after a clean stop skipped its database check (init/db.py): it
+    # runs now, out of process, once bootstrap is done.
+    runtime = adapter._runtime
+    if runtime is not None and runtime.is_bootstrapped and getattr(
+        runtime, "_db_check_deferred", False,
+    ):
+        from genesis.db import background_check
+        from genesis.db.connection import DEFAULT_DB_PATH
+        from genesis.util.tasks import tracked_task
+
+        # Not awaited: serving never waits on systemctl (bounded at 30 s per call).
+        tracked_task(
+            asyncio.to_thread(background_check.start, DEFAULT_DB_PATH),
+            name="db-background-check-launch",
+        )
+
     await adapter.serve()
 
     # Orderly shutdown after serve() returns (event was set by signal handler)
     await adapter.shutdown()
+    return adapter._runtime
+
+
+def _record_clean_stop(runtime) -> None:
+    """After a clean exit of the serve loop, record it for the next boot
+    (genesis.db.clean_stop): only when the runtime closed its database without
+    error and the database is not quarantined. Never raises."""
+    try:
+        from genesis.db import clean_stop
+        from genesis.db.connection import DEFAULT_DB_PATH
+        from genesis.db.integrity import database_is_quarantined
+
+        if runtime is None or not getattr(runtime, "_db_closed_ok", False):
+            logging.getLogger("genesis.runtime").info(
+                "No clean-stop record: the database was not closed cleanly"
+            )
+            return
+        if database_is_quarantined(DEFAULT_DB_PATH):
+            return
+        clean_stop.record(DEFAULT_DB_PATH)
+    except Exception:
+        logging.getLogger("genesis.runtime").warning(
+            "Could not write the clean-stop record", exc_info=True,
+        )
 
 
 if __name__ == "__main__":

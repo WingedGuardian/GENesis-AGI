@@ -14,10 +14,12 @@ import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from flask import Flask
 
 from genesis.dashboard._blueprint import _async_route, route_submitted_at
 from genesis.dashboard.api import blueprint
+from genesis.memory.turn_kind import KINDS
 
 
 def _running_loop() -> asyncio.AbstractEventLoop:
@@ -112,7 +114,7 @@ _PAYLOAD = {
 }
 
 
-def _post(lever: bool):
+def _post(lever: bool, **extra):
     engine = AsyncMock(return_value=_PAYLOAD)
     with (
         patch("genesis.runtime.GenesisRuntime") as MockRT,
@@ -122,7 +124,7 @@ def _post(lever: bool):
     ):
         MockRT.instance.return_value = _rt()
         resp = _client().post(
-            "/api/genesis/hook/recall", json={"prompt": "hello", "session_id": "s"}
+            "/api/genesis/hook/recall", json={"prompt": "hello", "session_id": "s", **extra}
         )
     assert resp.status_code == 200
     return engine.await_args.kwargs
@@ -139,4 +141,24 @@ def test_lever_on_passes_the_budget_and_the_stamp():
 def test_lever_off_call_is_todays():
     kwargs = _post(False)
     assert "budget_s" not in kwargs and "started_at" not in kwargs
-    assert set(kwargs) == {"prompt", "session_id", "profile", "file_keywords", "suppress_ids"}
+    assert set(kwargs) == {
+        "prompt", "session_id", "profile", "file_keywords", "suppress_ids", "trigger"
+    }
+
+
+# The hook's turn kind reaches the engine, so the recall trace can record it.
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_known_turn_kind_is_passed_through(kind):
+    assert _post(False, trigger=kind)["trigger"] == kind
+
+
+def test_a_request_without_a_turn_kind_is_absent():
+    # a hook older than the turn-kind change, or a dev script
+    assert _post(False)["trigger"] == "absent"
+
+
+@pytest.mark.parametrize("value", ["bogus", "", "HUMAN", 5, None, ["human"], {"kind": "human"}, True])
+def test_a_turn_kind_outside_the_set_is_unknown(value):
+    assert _post(False, trigger=value)["trigger"] == "unknown"
