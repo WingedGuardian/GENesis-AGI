@@ -533,6 +533,21 @@ def test_captured_nested_pytest_banner_does_not_split_outer_session(tmp_path, ca
     assert rc == 0, capsys.readouterr().err
 
 
+def test_captured_summary_does_not_mark_a_truncated_outer_run_complete(tmp_path, capsys):
+    header = "============================= test session starts =============================="
+    log = "\n".join([
+        _ts(header, 1),
+        _ts("collecting ... collected 1 item", 2),
+        _ts("=================================== FAILURES ===================================", 3),
+        _ts("_____________________________ test_outer _____________________________", 4),
+        _ts("----------------------------- Captured stdout call -----------------------------", 5),
+        _ts("1 passed in 0.01s", 6),
+    ]) + "\n"
+    out = tmp_path / "log.txt"
+    rc = _mod.main(["99", "test", "--out", str(out)], gh=_fake_gh(log=log))
+    assert rc == 1, "captured output summary must not stand in for the outer summary"
+
+
 def test_collection_only_sessions_count_as_complete(tmp_path, capsys):
     header = "============================= test session starts =============================="
     for index, collected in enumerate([

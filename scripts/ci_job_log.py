@@ -60,6 +60,7 @@ _CAPTURED_HEADER_RE = re.compile(
 )
 _CAPTURED_END_RE = re.compile(
     r"^=+ (?:FAILURES|ERRORS|warnings summary|short test summary info) =+$"
+    r"|^_{3,} .+ _{3,}$"
 )
 _FAILED_RE = re.compile(r"^(FAILED|ERROR) \S")
 # OSC sequences end at the first BEL or ST (ESC \\); do not let the body run
@@ -146,10 +147,16 @@ def _pytest_complete(lines: list[str]) -> tuple[bool, list[str]]:
             if _SESSION_START_RE.match(clean):
                 nested_session = True
                 continue
-            if _CAPTURED_END_RE.match(clean) or _is_summary(line):
+            if _CAPTURED_END_RE.match(clean):
                 captured = False
-            else:
                 continue
+            if _is_summary(line):
+                # A summary-shaped line inside captured output is not evidence
+                # that the outer invocation finished; drop it and leave the
+                # captured section.
+                captured = False
+                continue
+            continue
         if _SESSION_START_RE.match(clean):
             starts.append(index)
             per_session.append([])
