@@ -740,7 +740,17 @@ class KnowledgeOrchestrator:
                     # handler below.
                     try:
                         own = await stack.enter_async_context(get_raw_db(genesis_db_path()))
-                    except BaseException:
+                    except BaseException as acquire_exc:
+                        # A non-Exception original surfaces itself; a close
+                        # error raised from `get_raw_db`'s setup `finally`
+                        # replaces it with an Exception whose `__context__`
+                        # chain leads back to it. Record either, so the outer
+                        # handler re-raises the interruption over the close error.
+                        chained = acquire_exc
+                        while chained is not None and isinstance(chained, Exception):
+                            chained = chained.__cause__ or chained.__context__
+                        if chained is not None and not isinstance(chained, Exception):
+                            interruption = chained
                         logger.error(
                             "Owned connection unavailable after %d/%d vectors from %s — compensating",
                             len(qdrant_ids),
