@@ -49,6 +49,13 @@ the role, PR or branch, outstanding obligations and approval scope in the
 handoff when moving between assignments or sessions. The owner's closing
 request determines the scope of closing work.
 
+Build, rebuilder and multi-purpose sessions doing build work finish each
+item at PR opening and the author handoff. On resume, continue the next
+planned item. A pending check or a status question does not assign closing
+work. For a dependency, follow "When a session is finished" in
+`genesis-development` before considering a merge. Keep any owner direction
+and the reason local options cannot work in the handoff.
+
 Use the guarded shell path for review requests, publication and merges. A
 Genesis guard that asks for a fresh decision stops the action in Codex.
 Follow the stop and handoff procedure in `docs/reference/codex-review-stop.md`.

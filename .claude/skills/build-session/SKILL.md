@@ -74,11 +74,16 @@ These hold at every step of a build, on top of the core's list in `genesis-devel
 
 ### Where your session ENDS — build sessions and closing sessions
 
-**A session that writes code and a session that drives a PR to merge are
-different SESSION TYPES, not two phases of one session's life** (user decision,
-2026-09-02). Loading this skill does not make a session a build session:
-the core's router (`genesis-development`, "Which session are you?") decides a
-session's type, and this skill is for a session the router made one.
+Build, rebuilder and multi-purpose sessions finish a build item with an
+open PR and the required author handoff, including the first delivery read
+and any rework coverage record. Continue the next planned item. Report open
+PRs separately from work left to build. A status question or acknowledgment
+does not assign the review loop.
+
+The router (`genesis-development`, "Which session are you?") decides the
+session type. Loading a skill does not change it. Use "When a session is
+finished" for dependencies. Try stacking and safe local execution first.
+Only pursue a necessary dependency on owner direction under that exception.
 
 - **A build session owns an item from Ready through opening its PR.** It runs
   the review the change EARNS — `/deep-review` for a substantial one, because
@@ -89,7 +94,7 @@ session's type, and this skill is for a session the router made one.
   wrong run can be undone, and it is not on the never-run list, it is seen
   working BEFORE the PR opens ("Verify BEFORE the PR" below). It does not wait
   for Codex, and it
-  carries no review loop — the obligations under "When to DRIVE a Merge" (closing-session)
+  carries no routine review loop — the obligations under "When to DRIVE a Merge" (closing-session)
   pass to the closing session along with the PR; they do not lapse.
 - **A closing session owns the open-PR queue**, whichever session built each
   PR. Its unit of work is the queue, not the card. That is the
