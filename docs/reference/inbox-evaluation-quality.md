@@ -116,8 +116,16 @@ final scans. It runs on the note and facts together
 left out and named). A setup line such as `export OPENAI_API_KEY="..."` goes out
 with its value cut. Text whose escaped line breaks would reveal a credential
 once decoded is withheld. The shared scrubber still misses some shapes
-(standalone JWTs, non-English password labels, values that continue on later
-lines without a bracket, keys its vocabulary does not name), tracked in #6028.
+(standalone JWTs, non-English password labels, keys its vocabulary does not
+name, and values that sit on later lines: a YAML block value under `key: |` or
+`key: >`, a value continued on an indented next line, a list-item key whose
+value is such a block, and a credential more than 256 lines into a structure),
+tracked in
+#6028. A value from the install's secrets file is cut wherever it appears,
+whatever its layout, when it is at least 16 characters long and its variable
+name marks it as a secret (or it is a URL carrying credentials); a shorter
+stored secret is not matched by value and is cut only by the label rules
+above.
 
 **What turning it on sends, and where.** It is on by default. Each completed
 evaluation sends the owner's note, the evaluation's facts and the fetched pages,

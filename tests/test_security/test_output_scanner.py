@@ -1039,6 +1039,11 @@ def test_is_separator_does_not_span_newline(sep):
         "DATABASE_PASSWORD=[secrets.env:DATABASE_PASSWORD]",
         "SERVICE_TOKEN = [REDACTED]\nnext line",
         "SERVICE_API_KEY=[redacted:env_variable_secret]",
+        'APP_DB_PASSWORD="[REDACTED]"\nnext line',
+        "APP_DB_PASSWORD='[secrets.env:N]'",
+        # A quote only after it closes one opened earlier on the line.
+        '- "OPENAI_API_KEY=[REDACTED]"',
+        "docker run -e 'OPENAI_API_KEY=[REDACTED]'\nnext line",
     ],
 )
 def test_an_env_assignment_already_redacted_is_not_a_finding(line):
@@ -1071,6 +1076,9 @@ def test_an_env_assignment_already_redacted_is_not_a_finding(line):
         "APP_DB_PASSWORD=[REDACTED]#s3cr3t-tail",
         "APP_DB_PASSWORD=\"[REDACTED]'#tail",
         "APP_DB_PASSWORD=[REDACTED] # c\vhunterTwo9",
+        # An unclosed quote runs on: the next line may be the rest of the value.
+        'APP_DB_PASSWORD="[REDACTED]\nsupersecretvalue123"',
+        "APP_DB_PASSWORD='[REDACTED]\nsupersecretvalue123'",
     ],
 )
 def test_a_value_beside_or_shaped_like_a_placeholder_is_still_a_finding(line):

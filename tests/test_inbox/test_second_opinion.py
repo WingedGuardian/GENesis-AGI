@@ -255,6 +255,17 @@ async def test_private_locations_are_redacted_by_the_shared_scrub():
     assert "NOTEMARK" in sent
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_value_continued_after_an_unclosed_quote_never_leaves(quote):
+    from genesis.security.egress_scrub import EgressScrub
+
+    secret = "zq7FAKEcontinued000secret"
+    text = f"APP_DB_PASSWORD={quote}[REDACTED]\n{secret}{quote}\nmore text"
+    for scrub in (EgressScrub(values=_values(), bracket_budget=False), EgressScrub(values=_values())):
+        out = scrub.clean(text)
+        assert out is None or secret not in out
+
+
 @pytest.mark.asyncio
 async def test_a_page_that_failed_is_named_as_failed():
     async def broken(urls, max_chars):
