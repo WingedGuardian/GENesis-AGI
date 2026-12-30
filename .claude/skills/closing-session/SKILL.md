@@ -333,7 +333,12 @@ holds for any local checker whose answer is about a remote object.
   `origin/main`** (never rebased: a rebase of a reviewed branch strands its
   round's reflection; build-session, "Once a branch is pushed"). Testing `main` would tell you nothing about
   the change under review — and step 3 requires the PR's code checked out, since
-  verifying a finding means reading the code the finding is about.
+  verifying a finding means reading the code the finding is about. A fork PR is
+  the exception: its code, tests and scripts never run here before it merges,
+  and its branch is not checked out (a checked-out branch can run its code
+  without anyone asking it to). Read its diff
+  (`gh pr diff <N> --repo <owner/repo>`, saved to a file) and its CI instead
+  ("Outside contributors' PRs", step 2, which names the one exception).
 
 Before calling any red live, establish freshness by comparing REFS, not dates —
 and note the two trees need DIFFERENT comparisons, because they have different
@@ -554,7 +559,13 @@ comment and label moves it.
      points;
    - an UNVERIFIABLE process claim ("written first and seen to fail") is listed
      and does not change the verdict; an UNVERIFIABLE behaviour point is settled
-     by reading or running it, and if it cannot be, the verdict is UNCLEAR;
+     by reading it, or by running it when the PR's branch is in this repository
+     (`gh pr view <N> --repo <owner/repo> --json isCrossRepository` prints
+     false), and if it
+     cannot be, the verdict is UNCLEAR. A fork PR's code, tests and scripts
+     are never run here before it merges, by you or by a reader you brief;
+     when you cannot tell whether the branch is in a fork, treat it as one
+     ("Outside contributors' PRs", step 2);
    - CHANGED and "wrong fix taken" can both apply: a stated, reasoned departure
      can still be the shortcut that makes the acceptance trivially true.
 
