@@ -132,8 +132,48 @@ def test_the_default_limit_run_fails_on_anything_but_a_timeout(events):
     assert probe.failures(run)
 
 
-def test_only_the_default_limit_run_is_judged_on_its_bash_result():
-    assert probe.failures(_run(_init(), _bash_call(), _MOVED, _result(0))) == []
+def test_a_command_moved_to_the_background_fails_any_run():
+    """Background tasks are off in every run (SINGLE_TURN_ENV): a move means the
+    switch no longer holds, whichever shape the run tests."""
+    why = probe.failures(_run(_init(), _bash_call(), _MOVED, _result(0)))
+    assert why == ["a Bash command was moved to the background"]
+
+
+def test_a_bash_result_that_was_not_moved_does_not_fail_other_runs():
+    done = _bash_result("BG-DONE-5512", is_error=False)
+    assert probe.failures(_run(_init(), _bash_call(), done, _result(0))) == []
+
+
+def test_an_explicit_background_call_that_was_accepted_fails():
+    accepted = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: b1", "is_error": False}]},
+        "tool_use_result": {"backgroundTaskId": "b1"},
+    }
+    run = probe.analyse(
+        _lines(_init(), _background_bash(True), accepted, _result(0)),
+        rc=0, timed_out=False, default_limit=False, shape=_shape("bg_shell"),
+    )
+    assert run["bash"] == "background" and run["attempted"] is True
+    assert probe.failures(run) == ["a Bash command was moved to the background"]
+
+
+def test_an_error_result_with_exit_status_zero_fails():
+    errored = {**_result(0), "is_error": True, "result": "API Error: 529 overloaded"}
+    assert probe.failures(_run(_init(), errored)) == ["error result (API Error: 529 overloaded)"]
+
+
+def test_the_default_limit_run_fails_when_its_bash_call_passed_a_timeout():
+    """The model ignored the prompt and set a timeout: its timeout error says
+    nothing about the default limit."""
+    call = _bash_call()
+    call["message"]["content"][0]["input"]["timeout"] = 1000
+    timed_out = _bash_result("Exit code 143\nCommand timed out after 1s", is_error=True)
+    run = _run(_init(), call, timed_out, _result(0), default_limit=True)
+    assert run["bash"] == "timeout" and run["bash_timeout_given"] is True
+    assert probe.failures(run) == [
+        "its Bash call passed its own timeout, so the default limit was not tested"
+    ]
 
 
 def test_unreadable_lines_are_skipped_not_fatal():
@@ -413,3 +453,62 @@ def test_a_failed_exit_says_what_the_run_reported():
     assert "exit status 1 (API Error: 529 overloaded)" in probe.failures(_run(_init(), errored, rc=1))
     other = {**_result(0), "subtype": "error_during_execution"}
     assert "exit status 1 (error_during_execution)" in probe.failures(_run(_init(), other, rc=1))
+
+
+def _refused(call_id: str) -> dict:
+    text = (
+        "<tool_use_error>InputValidationError: Bash failed due to the following issue:\n"
+        "An unexpected parameter `run_in_background` was provided</tool_use_error>"
+    )
+    return {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": True}]},
+        "tool_use_result": "Error: " + text,
+    }
+
+
+@pytest.mark.parametrize("name", ["bg_shell", "bg_shell_flag"])
+def test_a_healthy_background_shell_run_whose_call_is_refused_passes(name):
+    """The switch working: the run_in_background parameter is refused (spec D2/D3)."""
+    run = probe.analyse(
+        _lines(_init(), _background_bash(True), _refused("b1"), _result(0)),
+        rc=0, timed_out=False, default_limit=False, shape=_shape(name),
+    )
+    assert run["bash"] == "other" and run["attempted"] is True
+    assert probe.failures(run) == []
+
+
+def test_an_accepted_background_call_counts_as_moved_whatever_its_wording():
+    accepted = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "started b1", "is_error": False}]},
+        "tool_use_result": {"taskId": "b1"},
+    }
+    run = probe.analyse(
+        _lines(_init(), _background_bash(True), accepted, _result(0)),
+        rc=0, timed_out=False, default_limit=False, shape=_shape("bg_shell"),
+    )
+    assert run["bash"] == "background"
+    assert probe.failures(run) == ["a Bash command was moved to the background"]
+
+
+def test_a_refusal_that_says_not_moved_is_not_a_move():
+    said = _bash_result("The command was not moved to the background.", is_error=True)
+    assert _run(_init(), _bash_call(), said, _result(0))["bash"] == "other"
+
+
+def test_only_the_call_whose_result_was_read_is_judged_on_its_timeout():
+    """Two calls: the first, with no timeout, timed out; the second set one."""
+    second = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "true", "timeout": 1000}}
+    ]}}
+    run = _run(_init(), _bash_call(), second, _TIMEOUT, _result(0), default_limit=True)
+    assert run["bash"] == "timeout" and run["bash_timeout_given"] is False
+    assert probe.failures(run) == []
+
+
+def test_a_null_timeout_is_not_a_timeout_of_its_own():
+    call = _bash_call()
+    call["message"]["content"][0]["input"]["timeout"] = None
+    run = _run(_init(), call, _TIMEOUT, _result(0), default_limit=True)
+    assert run["bash_timeout_given"] is False and probe.failures(run) == []
