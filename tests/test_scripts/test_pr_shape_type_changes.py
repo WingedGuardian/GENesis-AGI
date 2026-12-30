@@ -14,20 +14,35 @@ ps = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ps)
 
 
-@pytest.mark.parametrize("old_mode,new_mode", [("100644", "120000"), ("120000", "100644")])
-def test_expect_accepts_a_real_git_type_change(tmp_path, old_mode, new_mode):
-    def git(*args, data=None):
+@pytest.fixture
+def git(tmp_path):
+    def run(*args, data=None):
         return subprocess.run(
-            ["git", "-C", str(tmp_path), *args], input=data, check=True, capture_output=True
+            ["git", "-C", str(tmp_path), "-c", "core.quotePath=true", *args],
+            input=data,
+            check=True,
+            capture_output=True,
         ).stdout
 
-    def tree(mode, content):
-        # Set the mode in the index directly so the test needs no OS symlink support.
-        blob = git("hash-object", "-w", "--stdin", data=content).decode().strip()
-        git("update-index", "--add", "--cacheinfo", f"{mode},{blob},source file.py")
-        return git("write-tree").decode().strip()
+    run("init", "-q")
+    return run
 
-    git("init", "-q")
+
+def _tree(git, *entries):
+    # Build trees directly: no OS symlink support or filesystem name restrictions.
+    records = []
+    for mode, path, content in entries:
+        blob = git("hash-object", "-w", "--stdin", data=content).strip()
+        records.append(mode.encode() + b" blob " + blob + b"\t" + path + b"\0")
+    return git("mktree", "-z", data=b"".join(records)).decode().strip()
+
+
+@pytest.mark.parametrize("path", ["source file.py", "source.py "])
+@pytest.mark.parametrize("old_mode,new_mode", [("100644", "120000"), ("120000", "100644")])
+def test_expect_accepts_a_real_git_type_change(tmp_path, git, old_mode, new_mode, path):
+    def tree(mode, content):
+        return _tree(git, (mode, path.encode(), content))
+
     old = tree(old_mode, b"old-target" if old_mode == "120000" else b"old code\n")
     new = tree(new_mode, b"new-target" if new_mode == "120000" else b"new code\n")
     diff = git("diff", "--no-color", "--no-ext-diff", "--no-textconv", old, new)
@@ -40,7 +55,26 @@ def test_expect_accepts_a_real_git_type_change(tmp_path, old_mode, new_mode):
     saved.write_bytes(diff)
     assert ps.main(["--diff-file", str(saved), "--expect", json.dumps(expect)]) == 0
     result = ps.count_diff(diff.decode())
-    assert result["by_file"] == {"source file.py": 2}
+    assert result["by_file"] == {path: 2}
+
+
+def test_distinct_git_names_with_the_same_display_spelling(git):
+    old = _tree(git)
+    new = _tree(git, ("100644", b"\xff.py", b"a\n"), ("100644", rb"\377.py", b"b\n"))
+    result = ps.count_diff(git("diff", old, new).decode())
+    assert not result["unparseable"]
+    assert result["counted"] == 2
+
+
+def test_unquoted_renames_keep_the_full_paths():
+    # Both renames produce the same diff --git line, with a different split.
+    diff = "".join(
+        f"diff --git a/{old} b/{new}\nsimilarity index 100%\nrename from {old}\nrename to {new}\n"
+        for old, new in [("first", "second b/third"), ("first b/second", "third")]
+    )
+    result = ps.count_diff(diff)
+    assert not result["unparseable"]
+    assert result["totals"]["files"] == 2
 
 
 @pytest.mark.parametrize("same_type_modes", [False, True])

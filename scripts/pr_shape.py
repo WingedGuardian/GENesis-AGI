@@ -257,9 +257,11 @@ def _diff_git_paths(rest: str) -> tuple[str | None, str | None]:
 
 
 class _FileState:
-    def __init__(self, git_paths: tuple[str | None, str | None], fallback: str) -> None:
-        self.git_paths = git_paths
-        self.fallback = fallback
+    def __init__(self, header: str) -> None:
+        self.header = header
+        self.source_header: str | None = None
+        self.git_paths = _diff_git_paths(header)
+        self.fallback = self.git_paths[1] or header
         self.new_path: str | None = None
         self.old_path: str | None = None
         self.rename_to: str | None = None
@@ -370,9 +372,7 @@ def count_diff(diff_text: str) -> dict:
             # counts left, headers with no hunk, or no header line at all).
             if current is not None and _record_incomplete(current):
                 current.unparseable = True
-            header = line[len("diff --git ") :]
-            a, b = _diff_git_paths(header)
-            files.append(_FileState((a, b), b if b is not None else header))
+            files.append(_FileState(line[len("diff --git ") :]))
             current = files[-1]
             continue
         if current is None:
@@ -434,18 +434,20 @@ def count_diff(diff_text: str) -> dict:
             if line and not line[0].isalpha():
                 current.unparseable = True
         elif stage == "ext" and line.startswith(_EXTENDED_HEADERS):
-            if line.startswith("rename to "):
-                current.rename_to = _unquote(line[len("rename to ") :].strip())
+            if line.startswith(("rename from ", "copy from ")):
+                current.source_header = line
+            elif line.startswith("rename to "):
+                current.rename_to = _unquote(line[len("rename to ") :])
             elif current.header_lines == 1 and (mode := _TYPE_CHANGE_MODE_RE.fullmatch(line)):
                 current.mode_change = (mode[1], mode[2][:3])
         elif stage == "ext" and line.startswith("--- "):
             current.headers, current.stage = True, "minus"
-            path = _unquote(line[4:].strip())
+            path = _unquote(line[4:].removesuffix("\t"))
             if path != "/dev/null":
                 current.old_path = path[2:] if path.startswith("a/") else path
         elif stage == "minus" and line.startswith("+++ "):
             current.stage = "plus"
-            path = _unquote(line[4:].strip())
+            path = _unquote(line[4:].removesuffix("\t"))
             if path != "/dev/null":
                 current.new_path = path[2:] if path.startswith("b/") else path
         elif stage == "plus" and line.startswith("@@"):
@@ -464,18 +466,21 @@ def count_diff(diff_text: str) -> dict:
     if current is not None and _record_incomplete(current):
         current.unparseable = True
 
-    first_record: dict[tuple[str, str], int] = {}
+    first_record: dict[tuple[str, str | None], int] = {}
     type_changes = 0
-    # Use both Git header paths: a genuine rename can reuse a path without
-    # repeating the same pair. Keep both records for line counting.
+    # Decoded names can collide. Keep Git's exact spelling and the source
+    # header, which disambiguates unquoted renames containing " b/".
     for index, file in enumerate(files):
-        a, b = file.git_paths
-        if a is None or b is None:
-            continue
-        first = first_record.setdefault((a, b), index)
+        first = first_record.setdefault((file.header, file.source_header), index)
         if first == index:
             continue
-        if first == index - 1 and a == b and _is_type_change(files[first], file, a):
+        a, b = file.git_paths
+        if (
+            first == index - 1
+            and a is not None
+            and a == b
+            and _is_type_change(files[first], file, a)
+        ):
             type_changes += 1
         else:
             file.unparseable = True
