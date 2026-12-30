@@ -259,6 +259,29 @@ def test_derive_findings_quiet_when_healthy():
     )
 
 
+@pytest.mark.parametrize(
+    ("spool", "expected"),
+    [
+        (None, []),
+        ({"waiting": 0, "bad": 0}, []),
+        ({"waiting": 2, "bad": 0}, ["update_history_spooled:2"]),
+        ({"waiting": 0, "bad": 1}, ["update_history_spool_bad:1"]),
+    ],
+)
+def test_derive_findings_reports_the_update_history_spool(spool, expected):
+    assert (
+        derive_findings(
+            missing_units=[],
+            tier2_pending=None,
+            host_gateway={"status": "ok"},
+            commits_behind=3,
+            update_age_days=0.5,
+            history_spool=spool,
+        )
+        == expected
+    )
+
+
 def test_stale_update_fires_below_behind_threshold():
     """Review BLOCKER regression guard: 7+ days stale and 20-49 commits behind
     must produce a finding — previously the only behind-axis finding required

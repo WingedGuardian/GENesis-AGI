@@ -1278,6 +1278,7 @@ def derive_findings(
     main_checkout: dict | None = None,
     live: dict | None = None,
     live_repairs: dict | None = None,
+    history_spool: dict | None = None,
 ) -> list[str]:
     """Stable, order-deterministic finding keys — the alert/dedup contract.
 
@@ -1294,7 +1295,10 @@ def derive_findings(
     an unreadable tree cannot clear a standing dirty finding. ``clean``,
     ``not_deploy_root`` and ``deploying`` add nothing. ``live``
     (:func:`collect_live`) adds the ``live_*`` keys of :func:`live_findings`, and
-    ``live_repairs`` (:func:`collect_live_repairs`) the ``live_repair_*`` keys."""
+    ``live_repairs`` (:func:`collect_live_repairs`) the ``live_repair_*`` keys.
+    ``history_spool`` (``update_history_spool.counts``) adds
+    ``update_history_spooled:<n>`` while update.sh rows wait to be written and
+    ``update_history_spool_bad:<n>`` for files set aside as unreadable."""
     findings: list[str] = []
     if missing_units:
         findings.append("missing_units:" + ",".join(sorted(missing_units)))
@@ -1316,6 +1320,10 @@ def derive_findings(
     findings.extend(main_checkout_findings(main_checkout))
     findings.extend(live_findings(live))
     findings.extend(live_repair_findings(live_repairs))
+    if (history_spool or {}).get("waiting"):
+        findings.append(f"update_history_spooled:{history_spool['waiting']}")
+    if (history_spool or {}).get("bad"):
+        findings.append(f"update_history_spool_bad:{history_spool['bad']}")
     return findings
 
 
@@ -1368,7 +1376,22 @@ def _collect_sync(repo: Path, genesis_home_dir: Path) -> dict:
             if main_checkout.get("status") == "not_deploy_root"
             else collect_live_repairs(genesis_home_dir, repo)
         ),
+        "history_spool": (
+            None if main_checkout.get("status") == "not_deploy_root" else _history_spool_counts()
+        ),
     }
+
+
+def _history_spool_counts() -> dict | None:
+    """update.sh rows waiting in the spool beside the database (#6234)."""
+    try:
+        from genesis.db.update_history_spool import counts, spool_dir
+        from genesis.env import genesis_db_path
+
+        return counts(spool_dir(genesis_db_path()))
+    except Exception:
+        logger.debug("deploy_health: update_history spool unreadable", exc_info=True)
+        return None
 
 
 async def deploy_health(db: aiosqlite.Connection | None) -> dict:
@@ -1391,6 +1414,7 @@ async def deploy_health(db: aiosqlite.Connection | None) -> dict:
             main_checkout=collected["main_checkout"],
             live=collected["live"],
             live_repairs=collected["live_repairs"],
+            history_spool=collected["history_spool"],
         )
         return {
             "status": "attention" if findings else "healthy",
@@ -1403,6 +1427,7 @@ async def deploy_health(db: aiosqlite.Connection | None) -> dict:
             "main_checkout": collected["main_checkout"],
             "live": collected["live"],
             "live_repairs": collected["live_repairs"],
+            "history_spool": collected["history_spool"],
         }
     except Exception:
         logger.error("deploy_health snapshot failed", exc_info=True)

@@ -1,0 +1,324 @@
+"""Spool for ``update_history`` rows the database was too busy to take (#6234).
+
+``scripts/update.sh`` records each run as one ``update_history`` row, right after
+it restarts genesis-server. The restarted server can hold SQLite's write lock
+for a minute or more (a write transaction stays open while reads queued ahead
+of its COMMIT on the shared connection finish), and a single short attempt then
+lost the row, so deploy health measured from the previous update.
+
+:func:`record` writes the row to ``<database dir>/update_history_spool/<id>.json``
+FIRST, then inserts it, retrying until a deadline, and deletes the file once the
+row is in. A row still in the spool is written by :func:`drain` (the server's
+awareness tick, through its own connection) or :func:`drain_sync` (update.sh's
+next start). A file that cannot be read, or whose row the table refuses, is set
+aside as ``<name>.bad`` and counted, never retried forever; deploy health
+reports both kinds (:func:`counts`).
+
+The spool sits beside the database it belongs to, so a scratch database never
+spools into the live install's folder.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from genesis.db.crud import update_history
+
+SPOOL_DIRNAME = "update_history_spool"
+_BAD_SUFFIX = ".bad"
+#: A spooled row is a handful of short fields; anything larger is not one.
+_MAX_FILE_BYTES = 64 * 1024
+#: update.sh's start-of-run drain is best effort (the server's tick is the
+#: other drainer), so it waits only briefly for a busy database.
+_DRAIN_TIMEOUT_S = 10.0
+_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_REQUIRED = {
+    "id",
+    "old_tag",
+    "new_tag",
+    "old_commit",
+    "new_commit",
+    "status",
+    "started_at",
+    "completed_at",
+}
+
+
+def spool_dir(db_path: str | Path) -> Path:
+    return Path(db_path).expanduser().parent / SPOOL_DIRNAME
+
+
+def write(sdir: Path, row: dict) -> Path:
+    """Write *row* atomically to ``<sdir>/<id>.json`` (mode 0600) and return the path."""
+    _check(row)
+    sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = sdir / f"{row['id']}.json"
+    tmp = sdir / f".{row['id']}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(row, sort_keys=True).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dfd = os.open(sdir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return path
+
+
+def _check(row: object) -> dict:
+    if not isinstance(row, dict) or set(row) != set(update_history.ROW_COLUMNS):
+        raise ValueError("not an update_history row (wrong keys)")
+    # The table's own rules, no stricter: NOT NULL on these, the status CHECK
+    # is the table's to enforce (a refused row is set aside by the drain).
+    for key, value in row.items():
+        if value is None and key not in _REQUIRED:
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"field {key!r} is not a string")
+    if not _ID_RE.match(row["id"]):
+        raise ValueError("id is not a uuid")
+    return row
+
+
+def load(path: Path) -> dict:
+    """The row in *path*; ValueError when the file is not a valid spooled row."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("not a regular file")
+        if path.stat().st_size > _MAX_FILE_BYTES:
+            raise ValueError("file too large")
+        row = _check(json.loads(path.read_bytes()))
+    except (OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"unreadable: {exc}") from exc
+    if path.name != f"{row['id']}.json":
+        raise ValueError("file name does not match the row id")
+    return row
+
+
+def pending(sdir: Path) -> list[Path]:
+    if not sdir.is_dir():
+        return []
+    return sorted(p for p in sdir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+
+
+def counts(sdir: Path) -> dict:
+    """``{"waiting": n, "bad": m}`` for deploy health."""
+    if not sdir.is_dir():
+        return {"waiting": 0, "bad": 0}
+    names = [p.name for p in sdir.iterdir() if not p.name.startswith(".")]
+    return {
+        "waiting": sum(n.endswith(".json") for n in names),
+        "bad": sum(n.endswith(".json" + _BAD_SUFFIX) for n in names),
+    }
+
+
+#: A temp file older than this is a crashed write (a live one exists for
+#: milliseconds), removed by the drains so they never pile up unseen.
+_STALE_TMP_S = 3600
+
+
+def _set_aside(path: Path) -> bool:
+    """Rename *path* to ``<name>.bad``; False when another drainer already took it."""
+    try:
+        path.replace(path.with_name(path.name + _BAD_SUFFIX))
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove_stale_tmp(sdir: Path) -> None:
+    now = time.time()
+    for tmp in sdir.glob(".*.tmp"):
+        try:
+            if now - tmp.stat().st_mtime > _STALE_TMP_S:
+                tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def drain_sync(con: sqlite3.Connection, sdir: Path) -> tuple[int, int]:
+    """Write every spooled row through *con* (a connection this caller owns).
+
+    Returns ``(written, set_aside)``. A row already in the table only loses its
+    file. sqlite3.OperationalError (a busy or missing table) propagates and
+    leaves the remaining files for the next drain."""
+    written = bad = 0
+    if sdir.is_dir():
+        _remove_stale_tmp(sdir)
+    for path in pending(sdir):
+        try:
+            row = load(path)
+        except ValueError:
+            bad += _set_aside(path)
+            continue
+        if not update_history.row_exists_sync(con, row["id"]):
+            try:
+                update_history.insert_row_sync(con, row)
+                con.commit()
+            except sqlite3.IntegrityError:
+                con.rollback()
+                # Another writer (the recorder, the other drainer) may have
+                # committed it since the check: then the file is simply done.
+                if not update_history.row_exists_sync(con, row["id"]):
+                    bad += _set_aside(path)
+                    continue
+            else:
+                written += 1
+        path.unlink(missing_ok=True)
+    return written, bad
+
+
+async def drain(db, sdir: Path) -> tuple[int, int]:
+    """Async twin of :func:`drain_sync` for the server's shared connection.
+
+    No rollback on a refused row: on a shared connection a rollback would also
+    discard other callers' uncommitted writes. A failed INSERT has undone its
+    own statement but left the implicit transaction open, holding the write
+    lock every other process waits on, so it is committed at once."""
+    written = bad = 0
+    if sdir.is_dir():
+        _remove_stale_tmp(sdir)
+    for path in pending(sdir):
+        try:
+            row = load(path)
+        except ValueError:
+            bad += _set_aside(path)
+            continue
+        if not await update_history.row_exists(db, row["id"]):
+            try:
+                await update_history.insert_row(db, row)
+                await db.commit()
+            except sqlite3.IntegrityError:
+                await db.commit()
+                # Another writer (the recorder, update.sh's drain) may have
+                # committed it since the check: then the file is simply done.
+                if not await update_history.row_exists(db, row["id"]):
+                    bad += _set_aside(path)
+                    continue
+            else:
+                written += 1
+        path.unlink(missing_ok=True)
+    return written, bad
+
+
+def _busy(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def record(
+    db_path: str | Path,
+    row: dict,
+    *,
+    attempt_s: float = 30.0,
+    wait_s: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    progress: Callable[[str], None] | None = None,
+) -> tuple[str, Path | None]:
+    """Record *row*: spool it, insert it (retrying while the database is busy,
+    until *wait_s*), then delete the spool file.
+
+    Returns ``("written", None)``, ``("no_table", None)`` (the table does not
+    exist yet; the file is removed, as before the spool existed) or
+    ``("spooled", path)`` with the reason on stderr. Raises only when neither
+    the spool file nor the insert could be written."""
+    from genesis.db.connection import connect_sqlite_rw
+
+    try:
+        path: Path | None = write(spool_dir(db_path), row)
+    except (OSError, ValueError) as exc:
+        print(f"could not spool the row ({exc}); inserting without a spool", file=sys.stderr)
+        path = None
+    deadline = monotonic() + wait_s
+    while True:
+        try:
+            con = connect_sqlite_rw(
+                db_path, timeout=max(1.0, min(attempt_s, deadline - monotonic()))
+            )
+            try:
+                if not update_history.row_exists_sync(con, row["id"]):
+                    try:
+                        update_history.insert_row_sync(con, row)
+                        con.commit()
+                    except sqlite3.IntegrityError:
+                        con.rollback()
+                        # A drainer wrote it from the spool since the check.
+                        if not update_history.row_exists_sync(con, row["id"]):
+                            raise
+            finally:
+                con.close()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                if path is not None:
+                    path.unlink(missing_ok=True)
+                return "no_table", None
+            if _busy(exc) and monotonic() < deadline:
+                if progress is not None:
+                    progress(
+                        f"database busy, still trying ({wait_s - (deadline - monotonic()):.0f} s of {wait_s:.0f} s)"
+                    )
+                sleep(1.0)
+                continue
+            if path is None:
+                raise
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "spooled", path
+        except Exception as exc:
+            if path is None:
+                raise
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "spooled", path
+        if path is not None:
+            path.unlink(missing_ok=True)
+        return "written", None
+
+
+def _main(argv: list[str]) -> int:
+    """``python -m genesis.db.update_history_spool drain <db path>``: update.sh's
+    start-of-run drain. Never fails the caller: a busy database leaves the files
+    for the server's next tick."""
+    if len(argv) != 2 or argv[0] != "drain":
+        print("usage: python -m genesis.db.update_history_spool drain <db path>", file=sys.stderr)
+        return 2
+    db_path = Path(argv[1])
+    sdir = spool_dir(db_path)
+    if not pending(sdir) or not db_path.is_file():
+        return 0
+    from genesis.db.connection import connect_sqlite_rw
+
+    try:
+        con = connect_sqlite_rw(db_path, timeout=_DRAIN_TIMEOUT_S)
+        try:
+            written, bad = drain_sync(con, sdir)
+        finally:
+            con.close()
+    except Exception as exc:
+        print(
+            f"  update_history spool not drained ({type(exc).__name__}: {exc}); "
+            "the server writes it on its next tick",
+            file=sys.stderr,
+        )
+        return 0
+    if written:
+        print(f"  Wrote {written} update_history row(s) an earlier run had spooled")
+    if bad:
+        print(
+            f"  Set aside {bad} unreadable update_history spool file(s) in {sdir}", file=sys.stderr
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))

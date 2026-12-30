@@ -14,12 +14,14 @@ marker literal (grepping the marker finds only the site that already has it).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -421,12 +423,33 @@ def test_metadata_python_honors_a_per_writer_version_floor(tmp_path: Path) -> No
     assert result.stdout.strip().splitlines() == [str(fake311)]
 
 
-def _run_writer(tmp_path: Path, venv_dir: Path) -> tuple[subprocess.CompletedProcess, tuple | None]:
+def _hold_write_lock(db_path: Path, seconds: float) -> None:
+    """Another writer holds the database's write lock for *seconds*, as the
+    restarted server's open transaction did in #6234."""
+    held = threading.Event()
+
+    def run() -> None:
+        con = sqlite3.connect(db_path, isolation_level=None)
+        con.execute("BEGIN IMMEDIATE")
+        held.set()
+        threading.Event().wait(seconds)
+        con.execute("ROLLBACK")
+        con.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert held.wait(5)
+
+
+def _run_writer(
+    tmp_path: Path, venv_dir: Path, *, hold_s: float = 0.0, **env: str
+) -> tuple[subprocess.CompletedProcess, tuple | None]:
     """Drive the REAL `_record_update_history` against a fixture DB, with the
     real PATH (so a system python3.12, which cannot import genesis, is on offer)."""
     repo = tmp_path / "repo"
     db_path = repo / "data" / "genesis.db"
     _history_db(db_path)
+    if hold_s:
+        _hold_write_lock(db_path, hold_s)
     script = (
         "set -euo pipefail\n"
         f'GENESIS_ROOT="{repo}"\n'
@@ -442,7 +465,7 @@ def _run_writer(tmp_path: Path, venv_dir: Path) -> tuple[subprocess.CompletedPro
         ["bash", "-c", script],
         capture_output=True,
         text=True,
-        env=_clean_env(HOME=str(tmp_path / "home")),
+        env=_clean_env(HOME=str(tmp_path / "home"), **env),
     )
     con = sqlite3.connect(db_path)
     row = con.execute(
@@ -466,6 +489,52 @@ def test_update_history_records_through_the_venv(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "WARNING" not in result.stderr, result.stderr
     assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
+
+
+def _venv(tmp_path: Path) -> Path:
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    (venv / "bin" / "python").chmod(0o755)
+    return venv
+
+
+def test_update_history_row_survives_a_write_lock_held_past_one_short_attempt(
+    tmp_path: Path,
+) -> None:
+    """#6234: the restarted server held the write lock ~50 s and the single 5 s
+    attempt lost the row. A lock held 7 s now only delays it."""
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold_s=7.0,
+        GENESIS_UPDATE_HISTORY_WAIT_S="30",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    # The wait is never silent: each retry reached the run's own stderr.
+    assert "database busy, still trying" in result.stderr
+    assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
+    assert not list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
+
+
+def test_update_history_row_held_past_the_deadline_is_spooled_and_named(
+    tmp_path: Path,
+) -> None:
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold_s=6.0,
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert row is None
+    spooled = list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
+    assert len(spooled) == 1
+    assert "kept in the spool" in result.stderr and str(spooled[0]) in result.stderr
+    assert json.loads(spooled[0].read_text())["status"] == "success"
 
 
 def test_update_history_without_the_venv_warns_instead_of_skipping_silently(
@@ -616,3 +685,62 @@ def test_pin_retry_never_records_activation_or_leaves_restart_owed(tmp_path, pri
     assert "CHECK" in result.stdout
     assert "RECORD[" not in result.stdout
     assert not owed.exists()
+
+
+def test_update_sh_drains_the_spool_before_anything_reads_the_history() -> None:
+    """The start-of-run drain sits before the first state write, the pre-update
+    DB snapshot and every reader of the history (recovery detection, the
+    no-delta path), so a spooled failure row is seen and a restore cannot
+    discard a row whose file is already gone."""
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "update.sh").read_text()
+    drain = text.index("# BEGIN update-history-spool-drain")
+    for later in (
+        '_write_state "fetching"',
+        "# ── Pre-update DB snapshot",
+        "$(_latest_update_status)",
+        "$(_server_recovery_pending)",
+    ):
+        assert drain < text.index(later), later
+
+
+def test_update_sh_start_drain_writes_a_spooled_row(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    db_path = repo / "data" / "genesis.db"
+    _history_db(db_path)
+    sdir = repo / "data" / "update_history_spool"
+    sdir.mkdir()
+    row = {
+        "id": "0b7f6c2e-1d2a-4c55-9a8e-3f1b2c4d5e6f",
+        "old_tag": "v1",
+        "new_tag": "v2",
+        "old_commit": "aaa",
+        "new_commit": "bbb",
+        "status": "failed",
+        "rollback_tag": None,
+        "failure_reason": "boom",
+        "degraded_subsystems": None,
+        "started_at": "s",
+        "completed_at": "c",
+    }
+    (sdir / f"{row['id']}.json").write_text(json.dumps(row))
+    script = (
+        "set -euo pipefail\n"
+        f'GENESIS_ROOT="{repo}"\n'
+        f'VENV_DIR="{_venv(tmp_path)}"\n' + _block(update_text(), "update-history-spool-drain")
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=_clean_env(HOME=str(tmp_path / "home")),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Wrote 1 update_history row" in result.stdout
+    con = sqlite3.connect(db_path)
+    try:
+        assert con.execute("SELECT id, status FROM update_history").fetchall() == [
+            (row["id"], "failed")
+        ]
+    finally:
+        con.close()
+    assert not list(sdir.glob("*.json"))

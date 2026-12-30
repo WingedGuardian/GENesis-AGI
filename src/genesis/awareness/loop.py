@@ -161,6 +161,24 @@ async def _record_tailscale_watchdog_events(db) -> None:
         logger.debug("tailscale watchdog event check skipped", exc_info=True)
 
 
+async def _drain_update_history_spool(db) -> None:
+    """Best-effort: write update.sh rows left in the spool (genesis.db.update_history_spool)."""
+    try:
+        from genesis.db.update_history_spool import drain, pending, spool_dir
+        from genesis.env import genesis_db_path
+
+        sdir = spool_dir(genesis_db_path())
+        if not pending(sdir):
+            return
+        written, bad = await drain(db, sdir)
+        if written:
+            logger.info("Wrote %d spooled update_history row(s)", written)
+        if bad:
+            logger.warning("Set aside %d unreadable update_history spool file(s) in %s", bad, sdir)
+    except Exception:
+        logger.warning("update_history spool drain failed; will retry next tick", exc_info=True)
+
+
 async def _persist_health_alerts(db) -> None:
     """WS-2 M10: reconcile the durable ``alert_events`` open-set from live health.
 
@@ -1892,8 +1910,16 @@ async def _check_deploy_staleness(db) -> None:
         # The drift paragraph (and its update.sh recovery sentence) only when a
         # drift class is present: update.sh REFUSES a dirty deploy checkout, so
         # telling someone to run it for a dirty-only state is wrong advice.
-        if set(classes) - _DEPLOY_CHECKOUT_CLASSES - _DEPLOY_LIVE_CLASSES - _DEPLOY_REPAIR_CLASSES:
+        if (
+            set(classes)
+            - _DEPLOY_CHECKOUT_CLASSES
+            - _DEPLOY_LIVE_CLASSES
+            - _DEPLOY_REPAIR_CLASSES
+            - _DEPLOY_RECORD_CLASSES
+        ):
             paragraphs.append(_deploy_drift_paragraph(snap, age_days, behind, git_facts))
+        if set(classes) & _DEPLOY_RECORD_CLASSES:
+            paragraphs.append(_deploy_record_paragraph(snap.get("history_spool") or {}))
         if set(classes) & _DEPLOY_LIVE_CLASSES:
             paragraphs.append(_deploy_live_paragraph(snap, findings))
         if set(classes) & _DEPLOY_REPAIR_CLASSES:
@@ -1978,8 +2004,36 @@ _DEPLOY_KIT_STATES = {
     "stale": "is not the deploy checkout's HEAD (a pull no install followed, or a rollback "
     "past it), so the boot repair runs other code than the checkout's",
 }
+#: update.sh history rows waiting in, or set aside from, the spool beside the
+#: database (genesis.db.update_history_spool): their own wording, never page.
+_DEPLOY_RECORD_CLASSES = frozenset({"update_history_spooled", "update_history_spool_bad"})
+
+
+def _deploy_record_paragraph(spool: dict) -> str:
+    parts = []
+    if spool.get("waiting"):
+        parts.append(
+            f"{spool['waiting']} update.sh history row(s) are waiting in the spool beside "
+            "the database (the database was busy when the update finished, or the "
+            "update is recording right now); genesis-server writes them on its next "
+            "awareness tick, and until then the last update shown here may be older "
+            "than the real one."
+        )
+    if spool.get("bad"):
+        parts.append(
+            f"{spool['bad']} update.sh history spool file(s) could not be written and were "
+            "set aside as .bad in data/update_history_spool; those updates are missing "
+            "from the history."
+        )
+    return " ".join(parts)
+
+
 #: Classes that alone are routine (a medium observation, not a blocker).
-_DEPLOY_INFORMATIONAL_CLASSES = frozenset({"behind_upstream", "live_repair_unread_older"})
+_DEPLOY_INFORMATIONAL_CLASSES = frozenset(
+    # A spooled history row is normally written within one tick; one still
+    # waiting is routine. A set-aside (bad) one is a lost record: not here.
+    {"behind_upstream", "live_repair_unread_older", "update_history_spooled"}
+)
 
 
 def _deploy_repair_identity(repairs: dict) -> str:
@@ -5008,6 +5062,11 @@ class AwarenessLoop:
             # (SQLite-specific; remove when migrating to PostgreSQL.)
             if result is not None and result.db_available:
                 await _sqlite_wal_checkpoint(self._db)
+                # update.sh's history rows the busy database would not take
+                # (#6234), written through this connection, never racing it.
+                # Before the hourly deploy check, so it never alerts on a row
+                # this tick is about to write.
+                await _drain_update_history_spool(self._db)
                 # Hourly TRUNCATE reclaims WAL *file* space (PASSIVE can't), and a
                 # WAL-size check alerts if a stuck reader is pinning the checkpoint.
                 if self._tick_count % _WAL_TRUNCATE_EVERY_N_TICKS == 0:

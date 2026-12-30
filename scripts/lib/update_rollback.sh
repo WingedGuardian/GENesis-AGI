@@ -608,11 +608,17 @@ _record_update_history() {
         return 0
     fi
 
-    # Run the insert in Python for parameterized SQL. The inline script
-    # distinguishes three exit paths:
+    # Run the insert in Python for parameterized SQL, through
+    # genesis.db.update_history_spool.record (#6234): it writes the row to a
+    # spool file beside the database FIRST, then inserts it, retrying while the
+    # restarted server holds the write lock (GENESIS_UPDATE_HISTORY_WAIT_S,
+    # default 120 s), and deletes the file once the row is in. A row still in
+    # the spool is written by the server's next awareness tick or this script's
+    # next start. Exit paths:
     #   0 — inserted OK
     #   2 — table missing (first update before 0001 ran) — expected, silent
-    #   1 — any other error (logged to stderr + bash warns)
+    #   3 — not inserted, kept in the spool (bash warns, names the file)
+    #   1 — neither inserted nor spooled (logged to stderr + bash warns)
     # Do NOT pipe stderr to /dev/null — silencing failures is the
     # antipattern we're fixing. Only the "table missing" case is
     # allowed to be silent.
@@ -621,7 +627,12 @@ _record_update_history() {
     # "table missing" case).
     local py_output=""
     local py_rc=0
+    # Retry progress goes straight to this run's stderr (the output below is
+    # captured until the end), so a long wait is never a silent one.
+    local _uh_fd
+    exec {_uh_fd}>&2
     py_output=$(
+        GH_PROGRESS_FD="$_uh_fd" \
         GH_STATUS="$status" \
         GH_REASON="$reason" \
         GH_DEGRADED="$degraded" \
@@ -634,52 +645,54 @@ _record_update_history() {
         GH_STARTED_AT="$STARTED_AT" \
         "$VENV_DIR/bin/python" - <<'PYEOF' 2>&1
 import os
-import sqlite3
 import sys
 import uuid
 from datetime import UTC, datetime
 
-from genesis.db.connection import connect_sqlite_rw
-
 try:
-    con = connect_sqlite_rw(os.environ["GH_DB_PATH"], timeout=5.0)
-    con.execute(
-        "INSERT INTO update_history "
-        "(id, old_tag, new_tag, old_commit, new_commit, status, rollback_tag, "
-        "failure_reason, degraded_subsystems, started_at, completed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            str(uuid.uuid4()),
-            os.environ["GH_OLD_TAG"],
-            os.environ["GH_NEW_TAG"],
-            os.environ["GH_OLD_COMMIT"],
-            os.environ["GH_NEW_COMMIT"],
-            os.environ["GH_STATUS"],
-            os.environ.get("GH_ROLLBACK_TAG") or None,
-            os.environ.get("GH_REASON") or None,
-            os.environ.get("GH_DEGRADED") or None,
-            os.environ["GH_STARTED_AT"],
-            datetime.now(UTC).isoformat(),
-        ),
+    from genesis.db.update_history_spool import record
+
+    row = {
+        "id": str(uuid.uuid4()),
+        "old_tag": os.environ["GH_OLD_TAG"],
+        "new_tag": os.environ["GH_NEW_TAG"],
+        "old_commit": os.environ["GH_OLD_COMMIT"],
+        "new_commit": os.environ["GH_NEW_COMMIT"],
+        "status": os.environ["GH_STATUS"],
+        "rollback_tag": os.environ.get("GH_ROLLBACK_TAG") or None,
+        "failure_reason": os.environ.get("GH_REASON") or None,
+        "degraded_subsystems": os.environ.get("GH_DEGRADED") or None,
+        "started_at": os.environ["GH_STARTED_AT"],
+        # Fixed once: a retried insert records when the run finished.
+        "completed_at": datetime.now(UTC).isoformat(),
+    }
+    outcome, path = record(
+        os.environ["GH_DB_PATH"],
+        row,
+        attempt_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_ATTEMPT_S") or 30),
+        wait_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_WAIT_S") or 120),
+        progress=lambda msg: os.write(int(os.environ["GH_PROGRESS_FD"]), f"  {msg}\n".encode()),
     )
-    con.commit()
-    con.close()
-    sys.exit(0)
-except sqlite3.OperationalError as exc:
-    msg = str(exc).lower()
-    if "no such table" in msg:
-        # Expected on the very first update — 0001 hasn't run yet.
-        sys.exit(2)
-    print(f"update_history insert failed (OperationalError): {exc}", file=sys.stderr)
-    sys.exit(1)
 except Exception as exc:
     print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
     sys.exit(1)
+if outcome == "no_table":
+    # Expected on the very first update — 0001 hasn't run yet.
+    sys.exit(2)
+if outcome == "spooled":
+    print(f"kept in {path}; genesis-server writes it within about 5 minutes", file=sys.stderr)
+    sys.exit(3)
+sys.exit(0)
 PYEOF
     ) || py_rc=$?
+    exec {_uh_fd}>&-
     case "$py_rc" in
         0) : ;;  # success
         2) : ;;  # table missing — expected
+        3)
+            echo "  WARNING: update_history entry not recorded yet; kept in the spool (cause below):" >&2
+            echo "    $py_output" >&2
+            ;;
         *)
             echo "  WARNING: failed to record update_history entry:" >&2
             echo "    $py_output" >&2
