@@ -500,10 +500,7 @@ if ! command -v jq &>/dev/null; then
     echo "    + jq installed"
 fi
 
-# Node.js version check — the floor of the pinned Claude Code release (>= 22,
-# see scripts/lib/cc_version.sh) raised to the pinned GitNexus engine range
-# (^22.18.0 || >=24.11.0, see scripts/lib/gitnexus_version.sh) so an install does
-# not strand GitNexus on a Node its pin refuses.
+# Retain the Node floor for Claude Code and pinned GitNexus rollback.
 _node_version_ok() {
     command -v node &>/dev/null || return 1
     local ver; ver=$(node --version 2>/dev/null | sed 's/^v//') || ver=""
@@ -681,51 +678,6 @@ if [ -r "$SCRIPT_DIR/lib/cbm_disable_file.sh" ]; then
 fi
 # Setup is deliberately manual (configure needs a pinned binary); whether it is
 # still owed is reported under "Next steps", after .mcp.json is rendered.
-
-_GITNEXUS_PIN_READY=0
-_gitnexus_pin_file="$SCRIPT_DIR/lib/gitnexus_version.sh"
-if [ -r "$_gitnexus_pin_file" ]; then
-    # shellcheck source=lib/gitnexus_version.sh
-    if source "$_gitnexus_pin_file"; then
-        if [[ "${GENESIS_GITNEXUS_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            && declare -F genesis_gitnexus_node_supported >/dev/null \
-            && declare -F genesis_gitnexus_resolve_binary >/dev/null \
-            && declare -F genesis_gitnexus_installed_version >/dev/null \
-            && declare -F genesis_gitnexus_installed_is_pinned >/dev/null \
-            && declare -F genesis_gitnexus_ensure_pin >/dev/null; then
-            _GITNEXUS_PIN_READY=1
-        fi
-    fi
-fi
-if [ "$_GITNEXUS_PIN_READY" -ne 1 ]; then
-    echo "    NOTE: GitNexus pin metadata unavailable — GitNexus skipped (optional)"
-elif ! genesis_gitnexus_node_supported; then
-    echo "    NOTE: GitNexus ${GENESIS_GITNEXUS_VERSION} requires Node ^22.18.0 or >=24.11.0; found $(node --version 2>/dev/null || echo unavailable) — skipped"
-else
-    # Exact, shared pin — GitNexus index storage formats can change between
-    # releases.  Installing an older binary after a newer rebuild makes the
-    # otherwise-healthy index unreadable.  Bump only after index + query E2E.
-    if ! genesis_gitnexus_resolve_binary >/dev/null; then
-        _gitnexus_action="installed"
-    else
-        _gitnexus_action="aligned"
-    fi
-    if genesis_gitnexus_ensure_pin; then
-        echo "    + GitNexus ${_gitnexus_action} ($(genesis_gitnexus_installed_version 2>/dev/null))"
-    else
-        _gitnexus_rc=$?
-        if [ "$_gitnexus_rc" -eq 2 ]; then
-            echo "    NOTE: newer GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) left installed; refusing automatic downgrade to ${GENESIS_GITNEXUS_VERSION}"
-        elif [ "$_gitnexus_rc" -eq 3 ]; then
-            echo "    NOTE: unrecognized GitNexus version output left installed; refusing unsafe replacement with ${GENESIS_GITNEXUS_VERSION}"
-        else
-            echo "    NOTE: GitNexus pin enforcement failed (wanted ${GENESIS_GITNEXUS_VERSION})"
-        fi
-    fi
-    if genesis_gitnexus_resolve_binary >/dev/null && ! genesis_gitnexus_installed_is_pinned; then
-        echo "    NOTE: stale GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) remains on disk but will not be registered or indexed"
-    fi
-fi
 
 if ! command -v uv &>/dev/null; then
     curl -LsSf "https://astral.sh/uv/$GENESIS_UV_VERSION/install.sh" 2>/dev/null | sh 2>/dev/null || true
@@ -1009,13 +961,8 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
     # can't spawn CC regardless; a later bootstrap.sh re-renders the units with
     # the correct path once CC is present.
     _cc_path="$(command -v claude 2>/dev/null || true)"
-    # The npm prefix is needed in BOTH branches: it is the bin dir that actually
-    # receives `npm install -g` (gitnexus, and claude itself when cc_ensure_local
-    # installs it). When _install_node fell back to nvm, that prefix is the nvm
-    # bin — while a pinned claude already on PATH (e.g. /usr/local/bin) answers
-    # `command -v` first, and rendering only claude's dir leaves GitNexus
-    # invisible to the units forever. (guarded so a missing npm can't abort
-    # under set -e)
+    # Keep the npm prefix even when a pinned Claude is found in another
+    # directory. nvm-installed tools need that separate path in the units.
     _cc_prefix="$(npm config get prefix 2>/dev/null || true)"
     [ -n "$_cc_prefix" ] || _cc_prefix="/usr/local"
     [ "$_cc_prefix" = "/usr" ] && _cc_prefix="/usr/local"
@@ -1191,11 +1138,9 @@ VENV_PYTHON="$VENV_PATH/bin/python"
 MCP_TEMPLATE="$REPO_DIR/config/mcp.json.template"
 MCP_TARGET="$REPO_DIR/.mcp.json"
 if [ -f "$MCP_TEMPLATE" ]; then
-    if [ -f "$MCP_TARGET" ]; then
-        echo "    . .mcp.json already exists (not overwriting)"
-    elif "$VENV_PYTHON" "$REPO_DIR/scripts/setup_claude_config.py" --mcp-only \
+    if "$VENV_PYTHON" "$REPO_DIR/scripts/setup_claude_config.py" --mcp-only --keep-existing \
             --genesis-root "$REPO_DIR" >/dev/null && [ -f "$MCP_TARGET" ]; then
-        echo "    + MCP server config generated (.mcp.json)"
+        echo "    + MCP server config ready (.mcp.json)"
     else
         echo "    - .mcp.json render failed (run scripts/bootstrap.sh to render it)"
     fi
@@ -1204,15 +1149,11 @@ else
 fi
 
 # Register code intelligence tools as MCP servers
+# An existing Claude account can outlive the CLI or use a different PATH.
+# shellcheck source=lib/mcp_register.sh
+. "$SCRIPT_DIR/lib/mcp_register.sh"
+_warn_legacy_graph_clients
 if command -v claude &>/dev/null; then
-    # Shared with bootstrap.sh: registers AND drift-heals user-scope entries
-    # (a re-run installer must re-point a stale registration, not skip it).
-    # shellcheck source=lib/mcp_register.sh
-    . "$SCRIPT_DIR/lib/mcp_register.sh"
-    [ -x "$REPO_DIR/.claude/mcp/run-gitnexus" ] && \
-        _register_mcp "gitnexus" "user" "$REPO_DIR/.claude/mcp/run-gitnexus" "mcp"
-    # Register managed setup on every install; registration never activates CBM.
-    _register_mcp "codebase-memory-mcp" "user" "$REPO_DIR/.claude/mcp/run-codebase-memory"
     _serena_registration_available && \
         _register_serena "$REPO_DIR"
     # grep-app (grep.app) — literal/regex code search over ~1M public GitHub

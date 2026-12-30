@@ -2665,7 +2665,7 @@ the shared banner is not an assertion about all concurrent sessions.
   error, plus a page-level note; the dashboard header shows the same note.
   That is every browser on an install with no dashboard password.
 - **mcp/**: 5 Genesis MCP servers (health, memory, outreach, recon,
-  discord-bot) + external codebase-memory; profile→server allowlist lives in
+  discord-bot). The profile→server allowlist lives in
   `cc/session_config._MCP_PROFILES`. `genesis-health` is the big one (~35 tool
   modules). `standalone_health.py` serves from `~/.genesis/status.json` when no
   live runtime (stale-but-functional). Surplus liveness there comes from the
@@ -2699,8 +2699,9 @@ the shared banner is not an assertion about all concurrent sessions.
   Status separately observes conditional queue initialization-lock prerequisites
   without opening the queue or changing current-schema availability.
   Install and bootstrap render disabled query/client-slice templates without
-  auto-upgrading a PATH provider. Staging does not activate it; MCP registration always uses
-  the managed launcher, including absent PATH binaries. Queued indexing uses the
+  auto-upgrading a PATH provider. They no longer register Codebase or GitNexus
+  at startup. Managed Codebase readers remain available through the explicit
+  launcher after configuration and activation. Queued indexing uses the
   existing durable queue and an exact-build native worker in a separate
   8 GiB, zero-swap scope, with final managed admission and canonical repository
   locks. This does not activate the service or establish production capacity
@@ -7752,7 +7753,7 @@ verified: dd9fda6e7 2026-12-21
   calls in Python text already returned by Read and records private session
   counters. It grants no tools and starts no provider. See
   `.claude/docs/code-intelligence.md` for scope and fallback.
-  The Codex project configuration exposes 15 explicitly named GitNexus tools
+  The disabled Codex GitNexus profile retains a 15-tool rollback allowlist
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and
