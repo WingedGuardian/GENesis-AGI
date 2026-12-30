@@ -521,10 +521,11 @@ You are supervising a Genesis update. Your role is WATCH AND ESCALATE.
    - Write to {escalation_file}: "tier2_needed"
    - Done. Do NOT attempt to resolve conflicts yourself.
 
-4. If exit 3 (the update source is not chosen):
+4. If exit 3 (the update source, or the commit to install, is not chosen):
    - Write the error output to {summary_file}
    - Done. This needs the operator. Never set or change the git config key
-     genesis.updateRemote yourself, and do not escalate to tier 2.
+     genesis.updateRemote yourself, never set GENESIS_DEPLOY_UNGREEN (it installs
+     main's head without checking its CI), and do not escalate to tier 2.
 
 5. If exit 1 (script error):
    - Read the error output. If it's a simple retry (network timeout,
@@ -620,8 +621,9 @@ If SCRIPT ERROR:
 1. Diagnose the root cause from the error output
 2. If fixable (missing dep, config mismatch, import error): fix and retry.
    Never set or change the git config key genesis.updateRemote: choosing the
-   update source is the operator's decision. Never delete or edit
-   ~/.genesis/update_state.json: it is the restart guard.
+   update source is the operator's decision. Never set GENESIS_DEPLOY_UNGREEN:
+   installing a commit whose CI has not passed is the operator's decision too.
+   Never delete or edit ~/.genesis/update_state.json: it is the restart guard.
 3. If not fixable: write report to {summary_file}, write "tier3_needed"
    to {escalation_file}, done
 

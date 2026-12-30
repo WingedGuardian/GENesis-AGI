@@ -29,6 +29,14 @@
 #                 so is kept rather than updated: pass its full path, or etc:* for
 #                 all of them. --take-templates never covers those.
 #
+# What it installs (#4937): the newest main commit whose own CI run passed, chosen
+# before the backup by scripts/wait_main_ci.py --newest-green and kept for the run,
+# so a commit merged during the backup waits for the next update. Main's head, with
+# a warning, when CI cannot be read on this install (gh missing or not logged in, a
+# remote not on GitHub) or no passing run is found; a logged-in read that failed
+# refuses before anything changes (exit 3). GENESIS_DEPLOY_UNGREEN=1 installs main's
+# head for one run without the check.
+#
 # On `live` (the integration branch scripts/deploy_candidates builds from the
 # deploy manifest, admitted only when scripts/lib/live_checkout.py says so), the
 # merge is replaced by the engine's rebuild, run in the merge's place after the
@@ -850,8 +858,96 @@ echo "  Branch:  $ORIGINAL_BRANCH"
 echo "  Current: $OLD_TAG ($OLD_COMMIT)"
 echo ""
 
+# BEGIN green-pin (extracted by tests/test_scripts/test_update_green_pin.py)
+# Which commit this run installs, chosen and locked BEFORE the backup (#4937): the
+# newest main commit whose own CI run passed (scripts/wait_main_ci.py
+# --newest-green). The backup can take half an hour while main moves; nothing that
+# lands meanwhile is installed by this run (the fetch block below installs this
+# commit). Main's head is installed, with a loud warning, only when CI cannot be
+# read on this install (gh missing or not logged in, a remote not on GitHub) or no
+# passing run was found; a read that failed while logged in refuses with exit 3
+# (the commit to install is not chosen; a supervising session stops for the
+# operator). Nothing has changed yet, so a refusal here just exits.
+# GENESIS_DEPLOY_UNGREEN=1 installs main's head for one run without asking CI.
+# Every install that skipped the check is recorded in the history row's degraded
+# subsystems (GREEN_PIN_DEGRADED, carried by PRE_UPDATE_DEGRADED). --post-merge
+# merges nothing, and on `live` the engine chooses the base itself.
+UPDATE_PINNED_TARGET=""
+GREEN_PIN_DEGRADED=""
+if [[ "$POST_MERGE" == "false" ]] && [ "${ON_LIVE:-0}" != 1 ]; then
+    echo "--- Choosing the commit to install ---"
+    # A ref only this run uses, read once and deleted: the shared tracking ref is
+    # the fetch block's to move. An empty --refmap stops git also updating it
+    # (git updates a configured remote's tracking ref on any fetch of its branch).
+    _pin_ref="refs/genesis/update-pin/$$"
+    _pin_head=""
+    if timeout 120 git -C "$GENESIS_ROOT" fetch -q --refmap= "$UPDATE_REMOTE" \
+        "+refs/heads/$DEPLOY_BRANCH:$_pin_ref"; then
+        _pin_head="$(git -C "$GENESIS_ROOT" rev-parse --verify -q "$_pin_ref^{commit}" 2>/dev/null)" \
+            || _pin_head=""
+    fi
+    git -C "$GENESIS_ROOT" update-ref -d "$_pin_ref" 2>/dev/null || true
+    if [ -z "$_pin_head" ]; then
+        echo "ERROR: could not fetch $UPDATE_REMOTE/$DEPLOY_BRANCH to choose the commit to install (network/timeout?)."
+        echo "       Nothing was changed."
+        exit 1
+    fi
+    if [ "${GENESIS_DEPLOY_UNGREEN:-}" = 1 ]; then
+        UPDATE_PINNED_TARGET="$_pin_head"
+        GREEN_PIN_DEGRADED="ci:override"
+        echo "  GENESIS_DEPLOY_UNGREEN=1: installing $UPDATE_REMOTE/$DEPLOY_BRANCH's head ${_pin_head:0:12} without checking its CI."
+    else
+        _pg_rc=0
+        _pg_out="$(python3 -I -S "$SCRIPT_DIR/wait_main_ci.py" --newest-green "$_pin_head" \
+            --remote "$UPDATE_REMOTE" -C "$GENESIS_ROOT")" || _pg_rc=$?
+        case "$_pg_rc" in
+            0)
+                _pg_sha="" _pg_behind="" _pg_extra=""
+                read -r _pg_sha _pg_behind _pg_extra <<< "$_pg_out" || true
+                if ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] \
+                    || [ -n "$_pg_extra" ]; then
+                    echo "ERROR: wait_main_ci.py answered '$_pg_out', not a commit and a count."
+                    echo "       Nothing was changed."
+                    exit 1
+                fi
+                UPDATE_PINNED_TARGET="$_pg_sha"
+                if [ "$_pg_behind" = 0 ]; then
+                    echo "  Install target: ${_pg_sha:0:12}, $UPDATE_REMOTE/$DEPLOY_BRANCH's head (its CI passed)."
+                else
+                    echo "  Install target: ${_pg_sha:0:12}, the newest $UPDATE_REMOTE/$DEPLOY_BRANCH commit whose CI passed;"
+                    echo "  the head ${_pin_head:0:12} is $_pg_behind commit(s) ahead with no passing run yet."
+                fi
+                ;;
+            4)
+                UPDATE_PINNED_TARGET="$_pin_head"
+                GREEN_PIN_DEGRADED="ci:no_green_run"
+                echo "  WARNING: no run of main's CI passed on this line in the runs searched (see above):"
+                echo "  installing $UPDATE_REMOTE/$DEPLOY_BRANCH's head ${_pin_head:0:12}, whose tests may not have passed."
+                ;;
+            5)
+                UPDATE_PINNED_TARGET="$_pin_head"
+                GREEN_PIN_DEGRADED="ci:unchecked"
+                echo "  WARNING: main's CI cannot be read on this install (see the reason above): installing"
+                echo "  $UPDATE_REMOTE/$DEPLOY_BRANCH's head ${_pin_head:0:12}, whose tests may not have passed."
+                ;;
+            *)
+                # Exit 3, as when the update source is not chosen: here the commit to
+                # install is not, and a supervising session leaves it to the operator.
+                echo "ERROR: main's CI could not be read (wait_main_ci.py exit $_pg_rc, see above), so the commit"
+                echo "       to install cannot be chosen. Nothing was changed. Re-run later; the operator may"
+                echo "       install main's head without the check: GENESIS_DEPLOY_UNGREEN=1 scripts/update.sh"
+                exit 3
+                ;;
+        esac
+    fi
+    echo ""
+fi
+# This run only: nothing it starts inherits the lever.
+unset GENESIS_DEPLOY_UNGREEN
+# END green-pin
+
 # ── Pre-update backup ────────────────────────────────────
-PRE_UPDATE_DEGRADED=""
+PRE_UPDATE_DEGRADED="${GREEN_PIN_DEGRADED:-}"
 if [ -x "$GENESIS_ROOT/scripts/backup.sh" ]; then
     echo "--- Pre-update backup ---"
     # backup.sh's own output is shown only after it returns, so say up front
@@ -887,7 +983,7 @@ if [ -x "$GENESIS_ROOT/scripts/backup.sh" ]; then
             if [ "$_backup_rc" -eq 0 ]; then
                 echo "  Backup complete and SQLite artifact verified"
             else
-                PRE_UPDATE_DEGRADED="backup:process_exit"
+                PRE_UPDATE_DEGRADED="${PRE_UPDATE_DEGRADED:+$PRE_UPDATE_DEGRADED,}backup:process_exit"
                 echo ""
                 echo "  ================================================================"
                 echo "  BACKUP FAILED — UPDATE CONTINUING IN DEGRADED MODE"
@@ -896,7 +992,7 @@ if [ -x "$GENESIS_ROOT/scripts/backup.sh" ]; then
             fi
             ;;
         1)
-            PRE_UPDATE_DEGRADED="${_backup_gate#continue_degraded:}"
+            PRE_UPDATE_DEGRADED="${PRE_UPDATE_DEGRADED:+$PRE_UPDATE_DEGRADED,}${_backup_gate#continue_degraded:}"
             echo ""
             echo "  ================================================================"
             echo "  BACKUP FAILED — UPDATE CONTINUING IN DEGRADED MODE"
@@ -1432,6 +1528,25 @@ if [[ "$POST_MERGE" == "false" ]] && [ "${ON_LIVE:-0}" != 1 ]; then
         _clear_deploy_state
         exit 1
     fi
+    # BEGIN green-pin-apply (extracted by tests/test_scripts/test_update_green_pin.py)
+    # Install the commit green-pin chose before the backup, not whatever main reached
+    # during it. It must still be on main's line; a rewritten main refuses.
+    if [ -n "${UPDATE_PINNED_TARGET:-}" ] && [ "$UPDATE_PINNED_TARGET" != "$DEPLOY_HEAD" ]; then
+        if ! git -C "$GENESIS_ROOT" merge-base --is-ancestor "$UPDATE_PINNED_TARGET" "$DEPLOY_HEAD" 2>/dev/null; then
+            echo "ERROR: ${UPDATE_PINNED_TARGET:0:12}, chosen before the backup, is not on $UPDATE_REMOTE/$DEPLOY_BRANCH"
+            echo "       (now ${DEPLOY_HEAD:0:12}): main was rewritten. Server NOT stopped, nothing changed; re-run to choose again."
+            git -C "$GENESIS_ROOT" tag -d "$ROLLBACK_TAG" 2>/dev/null || true
+            _clear_deploy_state
+            exit 1
+        fi
+        echo "  $UPDATE_REMOTE/$DEPLOY_BRANCH moved to ${DEPLOY_HEAD:0:12}; installing ${UPDATE_PINNED_TARGET:0:12}, chosen before the backup."
+        DEPLOY_HEAD="$UPDATE_PINNED_TARGET"
+    fi
+    if [ "$DEPLOY_HEAD" != "$(git -C "$GENESIS_ROOT" rev-parse HEAD)" ] \
+        && git -C "$GENESIS_ROOT" merge-base --is-ancestor "$DEPLOY_HEAD" HEAD 2>/dev/null; then
+        echo "  This checkout already contains ${DEPLOY_HEAD:0:12} (HEAD is ahead of it): nothing new to merge."
+    fi
+    # END green-pin-apply
     echo "  Deploy target: $UPDATE_REMOTE/$DEPLOY_BRANCH at ${DEPLOY_HEAD:0:12}"
 
     # Paths the incoming side adds or changes that already exist here untracked or IGNORED.
