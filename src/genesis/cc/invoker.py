@@ -271,11 +271,18 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
 # IOWeight takes effect only where the user manager has the io controller; it
 # is kept for hosts that delegate io, and the infrastructure posture check
 # (infra_profile/cgroup_io.py) names it on hosts where it is inert.
-# TasksMax: one runaway session cannot take the whole user budget. Background
-# sessions still run beside the server in app.slice; moving them under the
-# sessions' shared cap (genesis.slice) waits until a launch waits for room
-# instead of failing, so a full cap cannot fail an unattended job.
-_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%", "TasksMax=15%")
+# No TasksMax of its own: the scope inherits the user manager's DefaultTasksMax
+# (15% unless an admin changed it), so one runaway session cannot take the whole
+# user budget. Never pass a percentage TasksMax here: systemd v244 through v259
+# (issue 41009, fixed in v260) stores it in the transient unit file as a tenth
+# of itself, and the next
+# daemon-reload cut live sessions from 599 tasks to 60 (MEASURED 2026-12-29); an
+# inherited default is never written there. The memory percentages here are
+# stored correctly. Background sessions still run beside the server in
+# app.slice; moving them under the sessions' shared cap (genesis.slice) waits
+# until a launch waits for room instead of failing, so a full cap cannot fail an
+# unattended job.
+_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%")
 _SCOPE_DESCRIPTION = "Genesis CC session"
 
 

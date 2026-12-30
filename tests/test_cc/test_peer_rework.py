@@ -78,8 +78,9 @@ def test_peer_scope_properties_are_supported_by_systemd_249(peer_invocation):
     args = peer_invocation.peer_segment.scope_args(invoker_module._SCOPE_PROPERTIES)
     properties = {args[i + 1].split("=", 1)[0] for i, value in enumerate(args) if value == "-p"}
     # v249 bus-unit-util.c scope parser plus dbus-scope/kill/cgroup setters.
-    # TasksMax=N% is sent as TasksMaxScale, which v249's dbus-cgroup.c accepts.
-    assert properties == {"IOWeight", "MemoryHigh", "MemoryMax", "TasksMax", "RuntimeMaxSec", "TimeoutStopSec", "KillMode", "SendSIGKILL", "BindsTo", "After"}
+    # No TasksMax: the scope inherits DefaultTasksMax (a percent TasksMax is
+    # stored in the transient unit as a tenth of itself and shrinks on a reload).
+    assert properties == {"IOWeight", "MemoryHigh", "MemoryMax", "RuntimeMaxSec", "TimeoutStopSec", "KillMode", "SendSIGKILL", "BindsTo", "After"}
 
 
 @pytest.mark.parametrize("routed", [False, True])

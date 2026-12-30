@@ -254,7 +254,17 @@ How it works and what it changes:
 - Check a session: `cat /proc/<claude pid>/cgroup` ends in
   `genesis-slots.slice/genesis-slot-<slot>-<hex>.scope`. A slot started before
   this change keeps its old cgroup until it is relaunched.
-- The scope is capped at `TasksMax=15%` (about 600 on a 4000-task box) and sits
+- The scope sets no `TasksMax` of its own and inherits the user manager's
+  `DefaultTasksMax` (15% unless changed; 600 on a 4000-task box). A percentage is
+  never passed: systemd v244 through v259 stores a percent `TasksMax` in the
+  transient unit file as a tenth of itself (systemd issue 41009, fixed in v260),
+  so the next daemon-reload cut live sessions from 599 tasks to 60.
+  `bootstrap.sh`, `update.sh` and the update rollback pin any running scope that
+  still carries one (`scripts/lib/scope_tasks_pin.sh`) before they reload, and
+  restore a Genesis session a reload already cut to `DefaultTasksMax`; each pin
+  writes a journal line (`journalctl -t genesis-scope-pin`). Only a full update
+  runs that pin: a code-only deploy fixes new sessions but leaves older ones
+  exposed until they end or the next full update pins them. The scope sits
   under `genesis.slice`'s shared session cap (see the PID budget section). Its
   systemd description is the slot label, never the command line. The memory cap
   above is the interim value; learned per-slot throttle and ceiling values arm
@@ -326,7 +336,7 @@ Inside that share the budget is split so sessions cannot starve the server:
 | Cgroup | Cap | Set by |
 |---|---|---|
 | `genesis.slice` (interactive slot sessions, indexing batches, and the codebase-memory readers any session starts) | 45% | `scripts/systemd/genesis.slice.template` |
-| each session scope | 15% | `scripts/slot_exec.sh`, `cc/invoker.py` |
+| each session scope | the user manager's `DefaultTasksMax` (15% by default) | inherited: `scripts/slot_exec.sh` and `cc/invoker.py` set none |
 | each login `session-N.scope` (agents started by hand) | 12% | `session-.scope.d/90-genesis-tasksmax.conf` |
 | everything else in the user slice: `app.slice` (the server, graph engine, services and the background sessions the server launches), login scopes, tmux panes | the remainder, about 35%, shared | — |
 
@@ -365,7 +375,9 @@ ceiling rather than letting the box run silently capped.
 with your own Genesis if your box's resources or session count differ — drop a
 higher-numbered override (e.g. `/etc/systemd/system/user-.slice.d/95-local.conf`
 with a different `TasksMax=`), or `sudo systemctl set-property user-<uid>.slice
-TasksMax=<value>` for a runtime change. The live PID budget is on the dashboard
+TasksMax=<number>` for a runtime change. Give `set-property` an absolute number,
+never a percentage: it stores a percentage as a tenth of itself, and the next
+daemon-reload would then cut the whole user slice, the server included. The live PID budget is on the dashboard
 Container panel (amber ≥ 80%, red ≥ 90%), and the awareness loop raises an
 explanatory alert on approach.
 
