@@ -118,10 +118,15 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         # whole web pages whose setup line the redactor had already cut
         # (#2802). Only a placeholder alone on its line (nothing but spaces
         # after it) is exempt: the rest of a multi-word value, or a "# ..."
-        # that may be one or may hold one, still matches.
+        # that may be one or may hold one, still matches. A quote opened
+        # before the placeholder must close after it on the same line: an
+        # unclosed quote runs on, and its next line may be the rest of the
+        # value. A quote only after it closes one opened earlier on the line
+        # (- "KEY=[REDACTED]"), so it is exempt as before.
         re.compile(
             r"\b[A-Z_]{3,}_(KEY|SECRET|TOKEN|PASSWORD)\s*=\s*"
-            r"(?!['\"]?\[(?:REDACTED|redacted:[a-z_]+|secrets\.env:[A-Za-z0-9_]+)\]['\"]?[ \t]*(?:\r?\n|$))\S+"
+            r"(?!(?:(?P<pq>['\"])\[(?:REDACTED|redacted:[a-z_]+|secrets\.env:[A-Za-z0-9_]+)\](?P=pq)"
+            r"|\[(?:REDACTED|redacted:[a-z_]+|secrets\.env:[A-Za-z0-9_]+)\]['\"]?)[ \t]*(?:\r?\n|$))\S+"
         ),
     ),
     (
