@@ -10,6 +10,7 @@ memory.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -103,6 +104,44 @@ async def test_failed_audit_write_is_visible_in_phase_health(db, monkeypatch):
     assert report["failure_counts"] == {"audit/write": 1}
     assert report["auto_merged"] == 0
     assert await _audit_rows(db) == []
+
+
+@pytest.mark.asyncio
+async def test_one_failed_candidate_search_does_not_end_the_phase(db, monkeypatch):
+    """A search that never answers is skipped and reported; the phase finishes (#6021)."""
+    from genesis.memory import entity_resolution
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    points = [
+        _point(pid, confidence=0.5, retrieved_count=0, created_at=NOW)
+        for pid in ("a", "b", "c")
+    ]
+    vectors = {"a": [0.1] * 8, "b": [0.2] * 8, "c": [0.3] * 8}
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        MagicMock(return_value=vectors),
+    )
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    searched: list[float] = []
+
+    def fake_search(_client, *, query_vector, **_k):
+        searched.append(query_vector[0])
+        if query_vector[0] == 0.1:  # point "a" stalls on every attempt
+            raise TimeoutError("timed out")
+        return []
+
+    monkeypatch.setattr("genesis.qdrant.collections.search", fake_search)
+
+    report = await dream_entity_scan.run_entity_resolution(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+        run_id="test-run", dry_run=True, buckets={("memory", "test"): points},
+    )
+
+    assert report["failure_counts"] == {"search/TimeoutError": 1}
+    assert searched == [0.1] * entity_resolution.SEARCH_ATTEMPTS + [0.2, 0.3]
+    outcome, detail = _weekly_outcome({"entity_resolution": report})
+    assert outcome == "partial"
+    assert "entity_resolution (1 item error(s))" in detail
 
 
 @pytest.mark.asyncio
@@ -380,3 +419,133 @@ async def test_a_failed_qdrant_mirror_heals_on_the_next_pass(db):
     assert applied == "b"
     assert working.call_args.kwargs["payload"] == {"deprecated": True}
     assert (await _meta(db, "b"))["dream_cycle_run_id"] == "run-1"
+
+
+def _contradiction_chunks(monkeypatch, *, abort_later_chunk: bool):
+    """Two chunks of two. The first pair is a contradiction; the second may raise."""
+    monkeypatch.setattr(dream_entity_scan, "DEDUP_CHUNK_SIZE", 2)
+    points = [
+        _point(pid, confidence=0.8, retrieved_count=0, created_at=NOW)
+        for pid in ("a", "b", "c", "d")
+    ]
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        MagicMock(return_value={p["id"]: [0.1] * 8 for p in points}),
+    )
+    invalidate = MagicMock()
+    monkeypatch.setattr(
+        "genesis.memory.graph.invalidate_graph_cache", invalidate, raising=False,
+    )
+    monkeypatch.setattr(
+        "genesis.memory.entity_resolution.check_semantic_overlap",
+        AsyncMock(return_value={"relationship": "contradicts", "reasoning": "opposed"}),
+    )
+
+    calls = {"n": 0}
+
+    async def fake_find(_qdrant, chunk, _vectors, **_k):
+        calls["n"] += 1
+        if abort_later_chunk and calls["n"] > 1:
+            raise TimeoutError("candidate search failed")
+        return [(chunk[0], chunk[1], 0.90)]
+
+    monkeypatch.setattr(
+        "genesis.memory.entity_resolution.find_dedup_candidates", fake_find,
+    )
+    return points, invalidate, calls
+
+
+@pytest.mark.asyncio
+async def test_abort_after_contradiction_link_invalidates_graph_cache(db, monkeypatch):
+    """A later search error must not leave a committed link behind a stale graph."""
+    points, invalidate, calls = _contradiction_chunks(
+        monkeypatch, abort_later_chunk=True,
+    )
+
+    with pytest.raises(TimeoutError, match="candidate search failed"):
+        await dream_entity_scan.run_entity_resolution(
+            qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+            run_id="test-run", dry_run=False,
+            buckets={("memory", "test"): points},
+        )
+
+    assert calls["n"] == 2
+    links = await db.execute_fetchall(
+        "SELECT source_id, target_id, link_type FROM memory_links",
+    )
+    assert [(r["source_id"], r["target_id"], r["link_type"]) for r in links] == [
+        ("a", "b", "contradicts"),
+    ]
+    assert invalidate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_finished_contradiction_invalidates_graph_cache_once(db, monkeypatch):
+    """The normal path still refreshes the graph once after contradiction links."""
+    points, invalidate, calls = _contradiction_chunks(
+        monkeypatch, abort_later_chunk=False,
+    )
+
+    report = await dream_entity_scan.run_entity_resolution(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+        run_id="test-run", dry_run=False,
+        buckets={("memory", "test"): points},
+    )
+
+    assert calls["n"] == 2
+    assert report["contradictions"] == 2
+    assert invalidate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_entity_chunk_renews_only_when_most_of_its_searches_answered(db, monkeypatch):
+    """Real candidate search, fake vector store: progress follows the majority rule (#6092).
+
+    Chunks of two, so no chunk reaches the three-failures-in-a-row stop.
+    """
+    from genesis.memory import entity_resolution
+
+    order = ["a", "b", "c", "x", "d", "e", "y", "z", "n1", "n2"]
+    # a-e answer; x, y, z fail every try; n1, n2 have no vector, so no search.
+    vectors = {pid: [float(i), 0.0] for i, pid in enumerate(order) if not pid.startswith("n")}
+    by_vector = {v[0]: pid for pid, v in vectors.items()}
+    events: list[str] = []
+    on_loop_thread: list[bool] = []
+
+    def fake_search(_client, *, query_vector, **_kwargs):
+        pid = by_vector[query_vector[0]]
+        events.append(pid)
+        if pid in {"x", "y", "z"}:
+            raise TimeoutError("timed out")
+        return []
+
+    def progress():
+        on_loop_thread.append(threading.current_thread() is threading.main_thread())
+        events.append("progress")
+
+    monkeypatch.setattr(dream_entity_scan, "DEDUP_CHUNK_SIZE", 2)
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    monkeypatch.setattr(
+        "genesis.qdrant.collections.batch_retrieve_vectors",
+        lambda _q, point_ids, **_k: {pid: vectors[pid] for pid in point_ids if pid in vectors},
+    )
+    monkeypatch.setattr("genesis.qdrant.collections.search", fake_search)
+    points = [_point(pid, confidence=0.5, retrieved_count=0, created_at=NOW) for pid in order]
+
+    report = await dream_entity_scan.run_entity_resolution(
+        qdrant=MagicMock(), db=db, router=AsyncMock(), store=MagicMock(),
+        run_id="test-run", dry_run=True, buckets={("memory", "test"): points},
+        progress=progress,
+    )
+
+    tries = entity_resolution.SEARCH_ATTEMPTS
+    assert events == [
+        "a", "b", "progress",  # both answered
+        "c", *["x"] * tries,  # one answered, one failed: not a majority
+        "d", "e", "progress",
+        *["y"] * tries, *["z"] * tries,  # both failed
+        # n1, n2: no vectors, nothing searched, no progress
+    ]
+    assert on_loop_thread == [True, True]
+    assert report["failure_counts"] == {"search/TimeoutError": 3}
+

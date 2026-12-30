@@ -726,7 +726,7 @@ GIB = 1024**3
 
 def _sparse(path: Path, size: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as fh:
+    with open(path, "wb", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:
         fh.truncate(size)
 
 
@@ -770,7 +770,11 @@ def test_a_huge_file_is_too_large_promptly_never_read_whole(w, where):
     else:
         saved = w.backups()[-1] / "tree" / "sub" / "s1"
         saved.unlink()
-        _sparse(saved, 3 * GIB)
+        old_umask = os.umask(0o002)
+        try:
+            _sparse(saved, 3 * GIB)
+        finally:
+            os.umask(old_umask)
         part = ("sub/s1", "node")
     start = time.monotonic()
     r = _run_capped(

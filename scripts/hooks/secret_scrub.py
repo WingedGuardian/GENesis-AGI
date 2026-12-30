@@ -362,19 +362,68 @@ _PASSWORD_FLOOR_PATTERN = re.compile(
     _PASSWORD_LABEL + _LABEL_SEPARATOR + r"(?P<value>(?P<quoted>\"[^\"]*\"|'[^']*')|[^\s,;]{4})",
     re.IGNORECASE,
 )
+# A BARE ``secret`` or ``token`` label (issue #5395). Neither label group above
+# carries these two words alone, so "the secret is: hunter2here" and "token: ..."
+# kept their values. Adding them to either group would redact ordinary prose
+# ("the secret is consistency", "a token of thanks"), so this arm has its own
+# grammar. The explicit separator must end in ":" or "=" and the value must be 8
+# or more credential characters, the same boundary the outbound detector draws
+# for the same words (``credential_assignment`` in
+# ``genesis/security/output_scanner.py``). The bare "is " form the known labels
+# accept needs no colon, so it keeps their 16-character floor and leaves short
+# prose words alone. The left anchor rejects a preceding letter, digit or
+# underscore, so this is the BARE label only: ``GH_TOKEN: ...`` and
+# ``__TOKEN: ...`` are longer names whose colon form stays prose, as the label
+# fixtures pin.
+# The value floors are EXACT counts, like the two rules above, not "8 or more":
+# a greedy floor re-scans the whole remaining run at every label inside that
+# run, which is quadratic (measured 10.6 s on an 80 KB joined record, against
+# 0.03 s on main). ``_label_value_spans`` extends the matched floor to the end
+# of the run from its cached run scan, so the withheld text is the same.
+_BARE_LABEL = r"(?<![A-Za-z0-9_])(?:secret|token)"
+_BARE_LABEL_EXPLICIT_PATTERN = re.compile(
+    _BARE_LABEL + r"\s*(?:is[^\S\r\n]*[:=]|[:=])\s*(?P<value>[A-Za-z0-9_\-\./+=]{8})",
+    re.IGNORECASE,
+)
+_BARE_LABEL_IS_PATTERN = re.compile(
+    _BARE_LABEL + r"\s+is\s+(?P<value>[A-Za-z0-9_\-\./+=]{16})",
+    re.IGNORECASE,
+)
 _LABEL_VALUE_RULES = (
     (_TOKEN_FLOOR_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+]*")),
     (_PASSWORD_FLOOR_PATTERN, re.compile(r"[^\s,;]*")),
 )
+_BARE_LABEL_VALUE_RULES = (
+    (_BARE_LABEL_EXPLICIT_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
+    (_BARE_LABEL_IS_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
+)
+_ALL_LABEL_VALUE_RULES = _LABEL_VALUE_RULES + _BARE_LABEL_VALUE_RULES
+# Every bare arm needs one of these two words, so one cheap scan decides
+# whether the two sweeps can match at all. Without it the sweeps ran on every
+# text, including the large transcripts the exit capture filter scrubs on a
+# ten-second budget, where they are pure overhead: measured 8% of ``scrub`` on
+# a text that carries neither word.
+_BARE_LABEL_HINT = re.compile(r"secret|token", re.IGNORECASE)
 
 
 def _label_value_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    for pattern, run in _LABEL_VALUE_RULES:
+    if _BARE_LABEL_HINT.search(text) is not None:
+        rules = _ALL_LABEL_VALUE_RULES
+    else:
+        rules = _LABEL_VALUE_RULES
+    for pattern, run in rules:
         pos, run_start, run_end = 0, -1, -1
         while (m := pattern.search(text, pos)) is not None:
-            pos = m.start() + 1
             start, end = m.span("value")
+            # Resume at the VALUE, not one character after the label. A label
+            # starting inside this value is still seen, while the label and its
+            # separator are scanned once. Restarting at ``m.start() + 1``
+            # re-scanned them at every candidate, so a record of labels sharing
+            # one run was walked again from each start (the overlap Devin
+            # reported on #5417). The exact floor made that walk linear; this
+            # removes the wasted rescan as well.
+            pos = start
             if "quoted" in pattern.groupindex and m.group("quoted") is not None:
                 spans.append((start, end))
                 continue
@@ -607,6 +656,12 @@ def credential_label_kind(label: str) -> str | None:
     match = re.search(_ENV_LABEL + r"\s*\Z", label)
     if match and _SECRET_KEY_HINT.search(match.group("key")):
         return "env"
+    # A bare "secret" or "token" member (issue #5395). The plain-text quoted-key
+    # arm already treats both as credential labels and redacts their value
+    # whatever it holds; structured readers must agree, or a decoded JSON member
+    # named "secret" keeps a value the prose pass would have withheld.
+    if re.search(_BARE_LABEL + r"\s*\Z", label, re.IGNORECASE):
+        return "token"
     return None
 
 
@@ -703,6 +758,36 @@ def _secret_env_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
+# The rules in the order ``scrub`` runs them, each returning its spans on a text.
+_RULES = (
+    lambda t: [m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(t)],
+    lambda t: [m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _HEADER_PATTERN.finditer(t)],
+    lambda t: [m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(t)],
+    _quoted_key_spans,
+    lambda t: [m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(t)],
+    lambda t: [m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(t)],
+    lambda t: [m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(t)],
+    _secret_env_spans,
+)
+
+
+def _on_touched_lines(rule, text, starts, spans):
+    """Run ``rule`` on each line a placeholder touches, alone, so no span leaves it."""
+    idx = set()
+    for a, b in spans:
+        idx.update(range(bisect_right(starts, a) - 1, bisect_right(starts, b - 1)))
+    out = []
+    for i in sorted(idx):
+        off = starts[i]
+        end = starts[i + 1] - 1 if i + 1 < len(starts) else len(text)
+        line = text[off:end]
+        if line.endswith("\r"):
+            line = line[:-1]
+        out.extend((off + x, off + y) for x, y in rule(line))
+    return out
+
+
 def scrub(text: str) -> str:
     """Redact high-confidence secret shapes from ``text``.
 
@@ -717,17 +802,29 @@ def scrub(text: str) -> str:
         # glued after a key, a quote a header ate). Their spans are recorded, and
         # the "label is: value" spans, found on the text before any rule ran, are
         # joined to them once. So nothing a rule redacts is ever lost.
+        #
+        # An earlier placeholder can also HIDE a later rule's key: a password label
+        # whose value is `abcd/DB_PASSWORD=x;<v>` is claimed up to the `;`, and the
+        # env rule then never sees `DB_PASSWORD=`, so `<v>` stayed (#5777; a
+        # connection URL inside a label's value lost its password the same way).
+        # So once any rule has redacted something, each later rule also runs on the
+        # text before any rule ran, on each line a redaction touches, one line at a
+        # time, and those spans are joined too. Only those lines: three rules
+        # (header, quoted key, env) can match across lines, and on the whole text a
+        # stray bracket or quote in a log message made one run over every later
+        # record main keeps (#5798 round 1: 5,519 of 20,000 generated multi-line
+        # inputs lost a clean line; this pass lost 0). Before the first redaction
+        # the two texts are the same, so the pass, and its line table, are skipped.
         done = _Redactions(text)
-        done.replace(m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(done.text))
-        done.replace(m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _HEADER_PATTERN.finditer(done.text))
-        done.replace(m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(done.text))
-        done.replace(_quoted_key_spans(done.text))
-        done.replace(m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(done.text))
-        done.replace(m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(done.text))
-        done.replace(_secret_env_spans(done.text))
-        return _replaced(text, _merged(done.spans + _label_value_spans(text)))[0]
+        also: list[tuple[int, int]] = []
+        starts: list[int] | None = None
+        for rule in _RULES:
+            if done.spans:
+                if starts is None:
+                    starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+                also.extend(_on_touched_lines(rule, text, starts, done.spans))
+            done.replace(rule(done.text))
+        return _replaced(text, _merged(done.spans + also + _label_value_spans(text)))[0]
     except Exception:  # noqa: BLE001 - never leak raw text on a scrub failure
         return "[scrub-error: content withheld]"
 

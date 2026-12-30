@@ -42,7 +42,7 @@ import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import deny_for, pin_dispatched_env
 from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.config import GuardianConfig, config_file_path
 from genesis.guardian.diagnosis import (
@@ -220,12 +220,17 @@ async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[st
     # The configured model, as the diagnosis runs: an entitlement that covers the
     # default model but not this one must fail here, not mid-outage.
     cmd = [cc_path, "-p", "--model", config.cc.model, "--output-format", "json", "--max-turns", "1"]
+    env = await engine._resolve_cc_env(cc_path)
+    child_env = pin_dispatched_env(dict(env or os.environ))
+    # The diagnosis's own deny (no fork subagents, no tool that schedules a
+    # later turn), derived from the pins above so the command line and the env
+    # come from one read of the lever (#5948), as one comma-joined value. The
+    # flag is variadic, so an option must follow it, never the prompt.
+    cmd += ["--disallowedTools", ",".join(deny_for(child_env))]
     # The diagnosis's own empty MCP config, created here when no diagnosis has
     # run yet, so the canary never starts the host's configured MCP servers.
     cmd += ["--mcp-config", _ensure_no_mcp_config(work_dir), "--strict-mcp-config"]
     cmd.append(_PROMPT)
-    env = await engine._resolve_cc_env(cc_path)
-    child_env = pin_dispatched_env(dict(env or os.environ))
     binary = shutil.which(cc_path, path=child_env.get("PATH", os.defpath))
     proc = await asyncio.create_subprocess_exec(
         *cmd,

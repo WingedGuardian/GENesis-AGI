@@ -110,6 +110,55 @@ class TestLoadIdentityBlock:
             result = builder._load_identity_block()
         assert result == "You are Genesis, an autonomous AI agent."
 
+    @staticmethod
+    def _files(**texts):
+        names = {"SOUL.md": "soul", "VOICE.md": "voice", "STEERING.md": "steering"}
+        return lambda name, _dir: texts.get(names[name])
+
+    def test_owner_steering_follows_soul_and_voice(self, builder):
+        with patch(
+            "genesis.identity.paths.read_identity",
+            side_effect=self._files(soul="S", voice="V", steering="owner rule"),
+        ):
+            result = builder._load_identity_block()
+        assert result == "S\n\n---\n\nV\n\n---\n\nowner rule"
+
+    def test_owner_steering_binds_under_the_minimal_identity(self, builder):
+        with patch(
+            "genesis.identity.paths.read_identity",
+            side_effect=self._files(steering="owner rule"),
+        ):
+            result = builder._load_identity_block()
+        assert result == "You are Genesis, an autonomous AI agent.\n\n---\n\nowner rule"
+
+    @pytest.fixture()
+    def learned_file(self, tmp_path, monkeypatch):
+        from genesis.identity import learned
+
+        monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+        path = learned.path_for("global")
+        path.parent.mkdir(parents=True)
+        # Shaped as the renderer writes it: its header first.
+        path.write_text(learned.HEADER + "- Answer the ask first. [genesis_chat; 2026-12-01; r1]\n")
+        return path
+
+    @pytest.mark.parametrize("mode", ["live", "shadow"])
+    def test_learned_rules_follow_steering_only_in_live(self, builder, learned_file, mode, monkeypatch):
+        from genesis.learning import learned_rules_config
+
+        monkeypatch.setattr(learned_rules_config, "mode", lambda: mode)
+        with patch(
+            "genesis.identity.paths.read_identity",
+            side_effect=self._files(soul="S", steering="owner rule"),
+        ):
+            result = builder._load_identity_block()
+            bench = builder._load_identity_block(learned=False)
+        if mode == "live":
+            assert result.index("owner rule") < result.index("Answer the ask first.")
+        else:
+            assert "Answer the ask first." not in result
+        assert bench == "S\n\n---\n\nowner rule"  # the bench never carries learned rules
+
 
 class TestBuildMcpConfig:
     @pytest.mark.parametrize("profile", _MCP_PROFILES)

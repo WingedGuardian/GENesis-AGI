@@ -1027,6 +1027,52 @@ def test_unreadable_feedback_never_passes(feedback):
     assert reviewer._assess_feedback(feedback, None) is False
 
 
+_CAPACITY_MARKER = "__decoder_capacity__"
+
+
+def _capacity_feedback(verdict: str = "pass") -> str:
+    # Marker only: _patch_capacity_decoder raises RecursionError for any
+    # text carrying it. The fixture must not rely on a fixed nesting depth
+    # exhausting the decoder — CPython 3.14 decodes nesting that exhausts
+    # 3.12, so depth-based fixtures pass a verdict there instead of failing.
+    return '{"verdict":"' + verdict + '","extra":"' + _CAPACITY_MARKER + '"}'
+
+
+def _patch_capacity_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_loads = json.loads
+
+    def loads(text, *args, **kwargs):
+        if isinstance(text, str) and _CAPACITY_MARKER in text:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("genesis.autonomy.executor.review.json.loads", loads)
+
+
+class TestDecoderCapacityFeedback:
+    def test_capacity_response_is_invalid_verdict_not_exception(self, monkeypatch):
+        _patch_capacity_decoder(monkeypatch)
+        reviewer = TaskReviewer(router=AsyncMock())
+        assert reviewer._feedback_verdict(_capacity_feedback()) == "invalid"
+
+    def test_capacity_response_never_passes_assessment(self, monkeypatch):
+        _patch_capacity_decoder(monkeypatch)
+        reviewer = TaskReviewer(router=AsyncMock())
+        assert reviewer._assess_feedback(_capacity_feedback(verdict="pass"), None) is False
+
+    def test_readable_nested_response_control_passes(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        nested = '{"verdict":"pass","extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+        assert reviewer._feedback_verdict(nested) == "pass"
+        assert reviewer._assess_feedback(nested, None) is True
+
+    def test_readable_nested_fail_control_fails(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        nested = '{"verdict":"fail","extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+        assert reviewer._feedback_verdict(nested) == "fail"
+        assert reviewer._assess_feedback(nested, None) is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leg", ["fresh", "adversarial"])
 @pytest.mark.parametrize("retry", ['{"verdict":"pass"}', '{"verdict":"fail"}', "invalid", None])
@@ -1084,3 +1130,160 @@ async def test_codex_reviews_only_final_agent_message(monkeypatch, final):
     with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
         result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
     assert result == final
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_retried_and_recovers(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), good] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), good] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert reviewer._llm_review.await_count == (2 if leg == "fresh" else 1)
+    assert reviewer._tool_capable_review.await_count == (2 if leg == "adversarial" else 1)
+    assert result.passed is True
+    assert result.review_error is None
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_repeated_blocks_without_delivery(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), _capacity_feedback()] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), _capacity_feedback()] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is False
+    assert result.review_error
+    assert "invalid or unavailable after retry" in result.review_error
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_retry_unavailable_blocks(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), None] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), None] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is False
+    assert result.review_error
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+async def test_capacity_feedback_does_not_repeat_other_leg(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), '{"verdict":"pass"}'])
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is True
+    assert reviewer._llm_review.await_count == 2
+    assert reviewer._tool_capable_review.await_count == 1
+
+
+def test_capacity_pre_mortem_response_returns_none(monkeypatch):
+    # Same decoder-capacity class as _feedback_verdict: an unreadable
+    # pre-mortem response takes the existing proceed-without path (None),
+    # it does not escape as an exception. A readable nested response
+    # still parses, so a blanket refusal cannot pass this test.
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    capacity = '{"confidence":0.5,"extra":"' + _CAPACITY_MARKER + '"}'
+    assert reviewer._parse_pre_mortem(capacity) is None
+
+
+def test_readable_nested_pre_mortem_response_still_parses():
+    reviewer = TaskReviewer(router=AsyncMock())
+    nested = '{"confidence":1,"extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+    result = reviewer._parse_pre_mortem(nested)
+    assert result is not None and result.confidence == 1
+
+
+def test_capacity_plan_review_response_passes_through(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    capacity = '{"passed":false,"extra":"' + _CAPACITY_MARKER + '"}'
+    result = reviewer._parse_plan_review(capacity)
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_capacity_codex_jsonl_line_is_skipped(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    monkeypatch.setattr("genesis.util.codex_cli.shutil.which", lambda name: "/usr/bin/codex")
+    capacity_line = (
+        b'{"type":"item.completed","item":{"type":"agent_message",'
+        b'"text":"' + _CAPACITY_MARKER.encode() + b'"}}\n'
+    )
+    payload = capacity_line + _codex_jsonl_output('{"verdict":"pass"}')
+    proc = AsyncMock(returncode=0)
+    proc.communicate = AsyncMock(return_value=(payload, b""))
+    with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
+        result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
+    assert result == '{"verdict":"pass"}'
+
+
+@pytest.mark.asyncio
+async def test_capacity_codex_jsonl_line_after_message_invalidates_it(monkeypatch):
+    # The unreadable record may be the FINAL verdict: an earlier pass must not
+    # survive it, or verification would be accepted on a review nobody could read.
+    _patch_capacity_decoder(monkeypatch)
+    monkeypatch.setattr("genesis.util.codex_cli.shutil.which", lambda name: "/usr/bin/codex")
+    capacity_line = (
+        b'{"type":"item.completed","item":{"type":"agent_message",'
+        b'"text":"' + _CAPACITY_MARKER.encode() + b'"}}\n'
+    )
+    payload = _codex_jsonl_output('{"verdict":"pass"}') + capacity_line
+    proc = AsyncMock(returncode=0)
+    proc.communicate = AsyncMock(return_value=(payload, b""))
+    with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
+        result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
+    assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverable_reuses_parsed_verdicts_without_redecoding(monkeypatch):
+    # A payload near the decoder's recursion ceiling can parse once on the initial
+    # check and raise RecursionError if decoded again at a deeper call frame.
+    # verify_deliverable must reuse the parsed verdicts rather than re-decoding.
+    import json as _json
+
+    real_loads = _json.loads
+    seen_calls = 0
+
+    def fail_on_second_decode(text, *args, **kwargs):
+        nonlocal seen_calls
+        if "near-capacity-pass" in text:
+            seen_calls += 1
+            if seen_calls > 1:
+                raise RecursionError("simulated deeper stack decode failure")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("genesis.autonomy.executor.review.json.loads", fail_on_second_decode)
+    reviewer = TaskReviewer(router=AsyncMock())
+    reviewer._llm_review = AsyncMock(
+        return_value='{"verdict": "pass", "note": "near-capacity-pass"}'
+    )
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict": "pass"}')
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is True
+    assert result.review_error is None
+    assert seen_calls == 1
+

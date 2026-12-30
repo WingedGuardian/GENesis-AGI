@@ -278,3 +278,63 @@ async def test_update_campaign_non_name_fields_unaffected(db):
     await crud.update_campaign(db, "c-upd2", status="paused")
     row = await crud.get_campaign_by_name(db, "keeps")
     assert row is not None and row["status"] == "paused"
+
+
+def test_campaigns_list_uses_started_at_for_last_tick_and_includes_timezone():
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from flask import Flask
+
+    from genesis.dashboard.api import blueprint
+
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    rt = MagicMock()
+    rt.is_bootstrapped = True
+    rt.db = MagicMock()
+    rt._campaign_runner = None
+
+    campaign_row = {
+        "id": "c-tick",
+        "name": "daily-check",
+        "status": "active",
+        "cron_cadence": "0 9 * * *",
+        "jitter_seconds": 0,
+        "model": "sonnet",
+        "effort": "medium",
+        "session_profile": "default",
+        "max_daily_cost_usd": 1.0,
+        "total_runs": 1,
+        "total_cost_usd": 0.05,
+        "last_run_at": "2026-12-26T09:20:00Z",
+        "state_json": "{}",
+    }
+    latest_run = {
+        "campaign_id": "c-tick",
+        "started_at": "2026-12-26T09:00:00Z",
+        "finished_at": "2026-12-26T09:20:00Z",
+        "outcome": "success",
+        "skip_reason": None,
+    }
+
+    with (
+        patch("genesis.dashboard.routes.campaigns._auth_or_403", return_value=None),
+        patch("genesis.dashboard.routes.campaigns._runtime_or_503", return_value=(rt, None)),
+        patch("genesis.db.crud.campaigns.list_campaigns", AsyncMock(return_value=[campaign_row])),
+        patch("genesis.db.crud.campaigns.count_runs_by_outcome_all", AsyncMock(return_value={"c-tick": {"success": 1}})),
+        patch("genesis.db.crud.campaigns.get_daily_cost_all", AsyncMock(return_value={"c-tick": 0.05})),
+        patch("genesis.db.crud.campaigns.get_latest_runs_all", AsyncMock(return_value={"c-tick": latest_run})),
+        patch("genesis.env.user_timezone", return_value="Asia/Tokyo"),
+    ):
+        resp = client.get("/api/genesis/campaigns/list")
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["timezone"] == "Asia/Tokyo"
+    assert len(body["campaigns"]) == 1
+    assert body["campaigns"][0]["last_tick"] == "2026-12-26T09:00:00Z"
+    assert body["campaigns"][0]["last_outcome"] == "success"
+

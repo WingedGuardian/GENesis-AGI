@@ -1,0 +1,1 @@
+- Sessions started by a message from an enrolled peer have a narrower set of tools for changing stored state. They can record an owner ruling only when the peer has `owner_relay` (#5502).

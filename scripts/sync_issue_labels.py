@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Create every label in ``config/issue_labels.yaml`` that the repository lacks.
+"""Create every label in ``config/issue_labels.yaml``, and every label in
+``WORKFLOW_LABELS`` (the difficulty values the filers emit, and
+``design-decided``), that the repository lacks.
 
 The required-label rule (``scripts/issue_labels.py``) makes every issue carry one
 ``kind:``, ``area:``, ``source:`` and ``priority:`` label, and ``gh issue create``
@@ -50,6 +52,34 @@ def existing_labels(repo: str | None, run: Runner = _run) -> set[str] | None:
     return {line.strip().casefold() for line in out.stdout.splitlines() if line.strip()}
 
 
+#: The labels the filing paths emit beyond the four axes: every difficulty value
+#: ``scripts/file_tracker_issue.py`` accepts, and ``design-decided``, which the
+#: premise gate reads. Without them a fresh tracker refuses a filing at `gh` (the
+#: ``maintainers-only`` default included). Name -> (colour, description), as this
+#: repository spells them. Pinned to the filer's set by a test.
+WORKFLOW_LABELS: dict[str, tuple[str, str]] = {
+    "good first issue": ("7057ff", "Good for newcomers"),
+    "help wanted": ("008672", "Extra attention is needed"),
+    "first-timers-only": (
+        "5319e7",
+        "Reserved for a first-time contributor — please leave it for a newcomer",
+    ),
+    "needs-genesis-instance": (
+        "0e8a16",
+        "Deeper contribution — needs a running Genesis instance to tackle",
+    ),
+    "maintainers-only": (
+        "BFD4F2",
+        "Not open to outside contributors yet: the fix or design still needs a maintainer decision",
+    ),
+    "design-decided": (
+        "0e8a16",
+        "A maintainer decided this design; an invitation may stand on a "
+        "gap/hardening/tracking issue",
+    ),
+}
+
+
 def sync(repo: str | None, *, dry_run: bool, run: Runner = _run) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import issue_labels  # noqa: PLC0415
@@ -62,7 +92,9 @@ def sync(repo: str | None, *, dry_run: bool, run: Runner = _run) -> int:
     have = existing_labels(repo, run)
     if have is None:
         return 1
-    missing = [n for names in axes.values.values() for n in names if n.casefold() not in have]
+    defs = {**axes.defs, **WORKFLOW_LABELS}
+    wanted = [n for names in axes.values.values() for n in names] + list(WORKFLOW_LABELS)
+    missing = [n for n in wanted if n.casefold() not in have]
     if not missing:
         print("sync_issue_labels: every required label exists")
         return 0
@@ -71,7 +103,7 @@ def sync(repo: str | None, *, dry_run: bool, run: Runner = _run) -> int:
         if dry_run:
             print(f"dry run: would create {name}")
             continue
-        color, description = axes.defs[name]
+        color, description = defs[name]
         argv = ["gh", "label", "create", name, "--color", color, "--description", description]
         if repo:
             argv += ["--repo", repo]

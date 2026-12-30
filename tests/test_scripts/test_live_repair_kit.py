@@ -346,6 +346,39 @@ def test_status_names_every_state(kitmod, repo, home):
     assert r.returncode == 0 and json.loads(r.stdout)["state"] == "foreign", r.stdout
 
 
+def test_status_keeps_the_build_commit_across_an_unrelated_commit(kitmod, repo, home):
+    """#5080: an unrelated deploy leaves the kit's bytes alone, so the build
+    commit stays old while head_commit names the revision just verified."""
+    assert _cli("install", str(repo), str(home)).returncode == 0
+    built = _git(repo, "rev-parse", "HEAD")
+    (repo / "README.md").write_text("unrelated\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "unrelated")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert head != built
+    assert _cli("install", str(repo), str(home)).returncode == 0, "a no-op reinstall"
+    s = kitmod.status(str(repo), str(home))
+    assert s["state"] == "ok"
+    assert s["commit"] == built, "the build commit names the bytes, not HEAD"
+    assert s["head_commit"] == head, "HEAD is the revision the bytes were verified against"
+
+
+def test_status_moves_the_build_commit_when_a_kit_member_changes(kitmod, repo, home):
+    """#5080 control: a changed kit member is a new payload with a new build
+    commit, and status shows the old kit against the new HEAD first."""
+    assert _cli("install", str(repo), str(home)).returncode == 0
+    first = _git(repo, "rev-parse", "HEAD")
+    second = _bump(repo, 1)
+    s = kitmod.status(str(repo), str(home))
+    assert s["state"] == "stale" and s["differs"] == ["alert_queue.sh"], s
+    assert s["commit"] == first and s["head_commit"] == second
+    assert _cli("install", str(repo), str(home)).returncode == 0
+    s = kitmod.status(str(repo), str(home))
+    assert s["state"] == "ok"
+    assert s["commit"] == second, "the new payload records its own build commit"
+    assert s["head_commit"] == second
+
+
 def test_a_feature_branch_head_never_becomes_the_kit(repo, home):
     assert _cli("install", str(repo), str(home)).returncode == 0
     before = os.readlink(_current(home))

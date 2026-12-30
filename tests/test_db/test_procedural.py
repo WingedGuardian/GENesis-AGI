@@ -177,3 +177,24 @@ async def test_update_refuses_the_creation_columns(db, column):
         await procedural.update(db, "p_cs", **{column: "x"})
     row = await procedural.get_by_id(db, "p_cs")
     assert row["created_session_id"] == "s-1" and row["created_at"] == _COMMON["created_at"]
+
+
+async def test_list_active_and_lessons_return_only_the_named_columns(db):
+    await procedural.create(db, id="earned", **_COMMON)
+    await procedural.create(db, id="authored", lesson={"rule": "x"}, **_COMMON)
+    cols = ("id", "confidence", "lesson")
+
+    earned = await procedural.list_active(db, lessons=False, limit=None, columns=cols)
+    lessons = await procedural.list_lessons(db, columns=cols)
+
+    assert [r["id"] for r in earned] == ["earned"]
+    assert [r["id"] for r in lessons] == ["authored"]
+    assert all(set(r) == set(cols) for r in earned + lessons)
+
+
+@pytest.mark.parametrize("columns", [(), ("id", "x; DROP TABLE procedural_memory"), ("id, *",)])
+async def test_column_list_refuses_anything_but_plain_names(db, columns):
+    with pytest.raises(ValueError, match="invalid column list"):
+        await procedural.list_active(db, columns=columns)
+    with pytest.raises(ValueError, match="invalid column list"):
+        await procedural.list_lessons(db, columns=columns)

@@ -429,6 +429,7 @@ async def _impl_session_charter_update(
         # PreCompact hook fills origin later (WHERE origin_prompt IS NULL).
         await crud.upsert_stub(db, sid)
         updated: list[str] = []
+        not_found: list[str] = []
         if mission is not None:
             await crud.set_mission(db, sid, mission)
             updated.append("mission")
@@ -436,20 +437,29 @@ async def _impl_session_charter_update(
             charter = await crud.get(db, sid)
             pointers: list[str] = charter.get("pointers") or []
             if remove_pointer is not None:
-                pointers = [p for p in pointers if p != remove_pointer]
-                updated.append("remove_pointer")
+                # Exact match only. Report a removal only when one happened: the
+                # rendered charter collapses and cuts pointers, so a value copied
+                # from it can miss the stored one, and the caller must hear that.
+                if remove_pointer in pointers:
+                    pointers = [p for p in pointers if p != remove_pointer]
+                    updated.append("remove_pointer")
+                else:
+                    not_found.append(remove_pointer)
             if add_pointer is not None and add_pointer not in pointers:
                 pointers.append(add_pointer)
                 updated.append("add_pointer")
             await crud.set_pointers(db, sid, pointers)
         await _refresh_mirror(db, sid)
         charter = await crud.get(db, sid)
-        return {
+        result = {
             "session_id": sid,
             "updated": updated,
             "mission": charter.get("mission"),
             "pointers": charter.get("pointers") or [],
         }
+        if not_found:
+            result["not_found"] = not_found
+        return result
     except Exception as exc:
         logger.error("session_charter_update failed", exc_info=True)
         return {"error": f"Failed to update charter: {exc}"}

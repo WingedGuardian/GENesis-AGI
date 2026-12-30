@@ -64,6 +64,12 @@ def _base(monkeypatch):
     monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "acme/pub")
     monkeypatch.setenv("_TEST_REQUIRED_SCHEDULED_REVIEWS", "leaks")
     monkeypatch.setenv("_TEST_GH_COMPARE_STATUS", "ahead")  # ancestor unless overridden
+    # A PR in this repository with a readable file list: relief is never carried
+    # forward on a fork PR, and the fork flag has to be readable to say so.
+    monkeypatch.setenv("_TEST_GH_OUTSIDE_PR", json.dumps({"isCrossRepository": False}))
+    monkeypatch.setenv(
+        "_TEST_GH_PR_FILES", json.dumps({"filename": "src/x.py", "previous_filename": None})
+    )
 
 
 def _gate(relief_out=None):
@@ -433,12 +439,16 @@ class TestBlockingResidueDenies:
 
     def test_benign_unusable_rows_do_not_deny(self, monkeypatch):
         """CONTROL: a short-sha marker with a CLEAN body is plain `unusable`, never
-        residue -- 7 of 40 recent PRs carry rows like it, and they must still relieve."""
+        residue -- 7 of 40 recent PRs carried rows like it when this was written, and
+        they must still relieve. Since #2489 a body is clean only with an OVERALL
+        verdict: the leaks line alone ("PII scan: CLEAN") states no verdict on the scan,
+        and a scan with none stops relief like a refusal (owner, 2026-12-14). MEASURED
+        2026-12-14: 0 of 587 owner marker blocks on 448 PRs carried a malformed head."""
         monkeypatch.setenv(
             "_TEST_GH_SCHEDULED_COMMENTS",
             _markers(
                 (EARLIER, ["leaks"], "scheduled review done. VERDICT: PASS"),
-                (HEAD[:12], ["leaks"], "re-run. PII scan: CLEAN"),
+                (HEAD[:12], ["leaks"], "re-run. PII scan: CLEAN. VERDICT: PASS"),
             ),
         )
         monkeypatch.setenv("_TEST_GH_ROLLUP_WITH_HEAD", _rollup())

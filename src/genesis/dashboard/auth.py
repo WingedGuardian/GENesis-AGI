@@ -59,13 +59,23 @@ def get_dashboard_password() -> str | None:
     return pw if pw else None
 
 
+_secret_key_cache: str | None = None
+
+
+def boot_secret_key() -> str | None:
+    """The signing key this process loaded, for code with no Flask app at hand."""
+    return _secret_key_cache
+
+
 def get_or_create_secret_key() -> str:
     """Persistent Flask secret key — generates once, reuses across restarts."""
+    global _secret_key_cache
     key_file = Path.home() / ".genesis" / "flask_secret_key"
     if key_file.exists():
         try:
             key = key_file.read_text().strip()
             if key:
+                _secret_key_cache = key
                 return key
         except OSError:
             logger.warning("Could not read flask secret key file", exc_info=True)
@@ -76,6 +86,7 @@ def get_or_create_secret_key() -> str:
         key_file.chmod(0o600)
     except OSError:
         logger.warning("Could not persist flask secret key", exc_info=True)
+    _secret_key_cache = key
     return key
 
 

@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -95,6 +96,14 @@ class StandaloneAdapter:
         self._runtime: GenesisRuntime | None = None
         self._shutdown_event = asyncio.Event()
         self._telegram_adapter = None
+        # True only once the adapter's start() succeeded (polling runs). The
+        # adapter object can exist, registered for sending, while start()
+        # failed: that is the half-started state #5726 describes.
+        self._telegram_polling = False
+        self._telegram_retry_task: asyncio.Task | None = None
+        self._telegram_start_failures = 0
+        self._telegram_token_rejected = False
+        self._serve_started = time.monotonic()
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def bootstrap(self) -> None:
@@ -266,19 +275,12 @@ class StandaloneAdapter:
             await self._start_telegram()
 
         # Periodic heartbeat
-        start_time = time.monotonic()
+        start_time = self._serve_started
 
         async def _heartbeat():
             while not self._shutdown_event.is_set():
                 # Update status_writer so dashboard health panel has fresh data
-                if self._runtime and self._runtime.status_writer:
-                    self._runtime.status_writer.set_extra_data("standalone", {
-                        "flask_running": self._app is not None,
-                        "telegram_active": self._telegram_adapter is not None,
-                        "uptime_h": round(
-                            (time.monotonic() - start_time) / 3600, 2,
-                        ),
-                    })
+                self._publish_status()
                 try:
                     await asyncio.wait_for(
                         self._shutdown_event.wait(), timeout=1800,
@@ -448,6 +450,11 @@ class StandaloneAdapter:
         """
         logger.info("Shutdown requested")
         self._shutdown_event.set()
+        # A Telegram start retry (#5726) must not bring polling up mid-shutdown.
+        if self._telegram_retry_task is not None:
+            self._telegram_retry_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._telegram_retry_task
 
         from genesis.payments.vault_service import stop_vault_service
 
@@ -853,6 +860,17 @@ class StandaloneAdapter:
             request_handler=PeerRequestHandler,
         )
 
+    def _publish_status(self) -> None:
+        """Write the standalone block of the health status (dashboard)."""
+        if self._runtime and self._runtime.status_writer:
+            self._runtime.status_writer.set_extra_data("standalone", {
+                "flask_running": self._app is not None,
+                "telegram_active": self._telegram_polling,
+                "uptime_h": round(
+                    (time.monotonic() - self._serve_started) / 3600, 2,
+                ),
+            })
+
     async def _start_telegram(self) -> None:
         """Load and start Telegram adapter if configured.
 
@@ -915,27 +933,21 @@ class StandaloneAdapter:
                 default_effort=default_effort,
             )
 
-            # TTS
+            # TTS — ordered by config/tts.yaml provider:, with fallback
+            # (shared helper in channels/bridge.py; the returned loader also
+            # backs the adapter's hot-reloadable voice settings).
             import os
 
-            tts_provider = None
+            from genesis.channels.bridge import resolve_ordered_tts_providers
+
             tts_enabled = os.environ.get(
                 "TTS_ENABLED", "true",
             ).lower() not in ("false", "0", "no")
-            if tts_enabled and rt.provider_registry:
-                from genesis.providers.types import ProviderCategory
-
-                tts_providers = rt.provider_registry.list_by_category(
-                    ProviderCategory.TTS,
+            tts_ordered_providers, tts_config_loader = (
+                resolve_ordered_tts_providers(
+                    rt.provider_registry, enabled=tts_enabled, log=logger
                 )
-                if tts_providers:
-                    tts_provider = tts_providers[0]
-
-            tts_config_loader = None
-            if tts_provider:
-                from genesis.channels.tts_config import TTSConfigLoader
-
-                tts_config_loader = TTSConfigLoader()
+            )
 
             # Reply waiter
             from genesis.outreach.reply_waiter import ReplyWaiter
@@ -952,7 +964,7 @@ class StandaloneAdapter:
                 config=config,
                 conversation_loop=conversation_loop,
                 runtime=rt,
-                tts_provider=tts_provider,
+                tts_ordered_providers=tts_ordered_providers,
                 config_loader=tts_config_loader,
                 reply_waiter=reply_waiter,
             )
@@ -966,56 +978,15 @@ class StandaloneAdapter:
             )
             rt.register_channel("telegram", adapter, recipient=recipient)
 
-            from genesis.payments.approval import attach_telegram
-
             adapter.payment_approvals = getattr(self, "_payment_approvals", None)
-            await adapter.start()
-            logger.info("Telegram adapter started")
-            attach_telegram(adapter.payment_approvals, adapter, config)
+            from genesis.hosting import _telegram_startup
 
-            # TopicManager wiring — forum topic routing for reflections,
-            # outreach, and awareness.  Ported from channels/bridge.py.
-            if config.get("forum_chat_id") and adapter._app:
-                from genesis.channels.telegram.topics import TopicManager
+            if not await _telegram_startup.bring_up(self, adapter, config):
+                from genesis.util.tasks import tracked_task
 
-                topic_manager = TopicManager(
-                    adapter._app.bot,
-                    config["forum_chat_id"],
-                    db=rt.db,
-                    stopping=lambda: adapter._stopping,
-                )
-                await topic_manager.load_persisted()
-
-                # Pre-create persistent category topics (including Approvals
-                # so bare-text approval resolution in that topic works from
-                # startup, not just after the first approval is delivered).
-                # Mirrors channels/bridge.py:236-241.
-                for cat in (
-                    "conversation", "morning_report", "alert",
-                    "reflection_micro", "reflection_light",
-                    "reflection_deep", "reflection_strategic",
-                    "surplus", "recon", "approvals",
-                    "ego_proposals",
-                ):
-                    await topic_manager.get_or_create_persistent(cat)
-
-                if rt.cc_reflection_bridge:
-                    rt.cc_reflection_bridge.set_topic_manager(topic_manager)
-                if rt.outreach_pipeline:
-                    rt.outreach_pipeline.set_topic_manager(topic_manager)
-                    rt.outreach_pipeline.set_forum_chat_id(config["forum_chat_id"])
-                if rt.awareness_loop:
-                    rt.awareness_loop.set_topic_manager(topic_manager)
-                if rt.surplus_scheduler:
-                    rt.surplus_scheduler.set_topic_manager(topic_manager)
-                if rt._ego_proposal_workflow is not None:
-                    rt._ego_proposal_workflow.set_topic_manager(topic_manager)
-                    logger.info("Ego proposal workflow wired with TopicManager")
-
-                logger.info(
-                    "Forum topics enabled (chat_id=%s) — %d categories",
-                    config["forum_chat_id"],
-                    len(topic_manager._persistent_topics),
+                self._telegram_retry_task = tracked_task(
+                    _telegram_startup.retry_start(self, adapter, config),
+                    name="telegram-start-retry",
                 )
 
         except Exception:

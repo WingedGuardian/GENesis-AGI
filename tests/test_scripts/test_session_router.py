@@ -7,13 +7,33 @@ SKILLS = Path(__file__).resolve().parents[2] / ".claude" / "skills"
 ROUTER = SKILLS / "genesis-development" / "SKILL.md"
 
 
-def test_router_defaults_to_spec_and_names_one_type_per_session():
+def test_router_asks_for_an_unnamed_type_and_names_one_type_per_session():
     text = " ".join(ROUTER.read_text(encoding="utf-8").split())
     assert "none fits" not in text
     assert "load both, in order" not in text
-    assert "leaves it a **spec session**, the default" in text
+    # Owner ruling 2026-12-21: an unnamed type is asked for, no longer defaulted.
+    assert "leaves it a **spec session**, the default" not in text
+    assert "leaves the type unnamed: the session **asks the owner which type it is**" in text
+    # Owner ruling 2026-12-21, later: the session works as multi-purpose meanwhile.
+    assert "edits no file in the repo" not in text
+    assert "works as a **multi-purpose** session until the owner answers" in text
+    assert "writing `Multi-purpose: (type pending)` at the start of its mission line" in text
+    assert "still says `(type pending)` asks again after a compaction or resume" in text
+    # A pending or owner-named multi-purpose session is not re-typed by the skip list.
+    assert "makes a spec session a build session once it has said which entry applies" in text
+    assert "stays multi-purpose and applies `build-session`'s skip-list rule" in text
+    # The answer re-types a session even after it edited the repo.
+    assert "unless the owner has since named another" in text
+    assert "The answer re-types the session from then on" in text
+    assert "only the owner names it, with one exception" in text
+    assert "never a default" not in text
+    assert "in plain text where the client has no question tool" in text
+    assert "make the session a build session (which also answers the type question)" in text
+    assert "dispatcher's prompt and never asks for one" in text
     assert "names a task, not a type" in text
-    assert "keeps it, and writes it as the first word of its mission line" in text
+    assert "A session writes its type as the first word of its mission line" in text
+    assert "an earlier type keeps and records that type" in text
+    assert "mission line records the type in its work handoff" in text
     assert "a type word counts only when it names the session" in text
     assert "without `GENESIS_SESSION_SUPERVISED=1`" in text
     assert "`GENESIS_BUILDER_KEY`" in text
@@ -61,6 +81,9 @@ def test_skip_list_counts_with_pr_shape_and_claude_md_points_to_it():
     assert "except for the 10-line entry (checked after its commit, above)" in skill
     claude = " ".join((repo / "CLAUDE.md").read_text(encoding="utf-8").split())
     assert "write no code unless the change is on the spec skill's skip list" in claude
+    assert "**asks the owner which type it is**" in claude
+    assert "works as a multi-purpose session until the owner answers" in claude
+    assert "edits no file in the repo" not in claude
 
 
 def test_board_builder_prompt_plans_before_building():

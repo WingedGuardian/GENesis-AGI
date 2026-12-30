@@ -40,6 +40,41 @@ def test_every_video_url_shape_goes_to_the_youtube_processor(url):
 @pytest.mark.parametrize(
     "url",
     [
+        # A scheme-less source whose QUERY holds an absolute URL is still
+        # scheme-less: the nested "://" is query data, not the source's scheme.
+        "youtube.com/watch?next=https://example.com/&v=abc123",
+        "youtube.com/live/abc123?next=https://example.com/",
+        "youtu.be/abc123?next=https://example.com/",
+        # The same forms with an explicit HTTPS scheme.
+        "https://youtube.com/watch?next=https://example.com/&v=abc123",
+        "https://youtube.com/live/abc123?next=https://example.com/",
+        "https://youtu.be/abc123?next=https://example.com/",
+        # Ordinary scheme-less positives that must keep working.
+        "youtube.com/watch?v=abc123",
+        "www.youtube.com/live/abc123",
+        "youtu.be/abc123",
+    ],
+)
+def test_nested_absolute_query_values_do_not_hide_a_missing_scheme(url):
+    processor = build_default_registry().get_processor(url)
+    assert isinstance(processor, YouTubeProcessor) and processor.can_handle(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://youtube.com/watch?v=abc123",
+        "youtube.com.evil.example/watch?v=abc123",
+        "example.com/watch?next=https://youtube.com/watch?v=abc123",
+    ],
+)
+def test_an_unsupported_explicit_scheme_or_lookalike_is_still_rejected(url):
+    assert not YouTubeProcessor().can_handle(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
         "https://www.youtube.com/@somechannel",
         "https://www.youtube.com/live/",
         "https://www.youtube.com/embed/",

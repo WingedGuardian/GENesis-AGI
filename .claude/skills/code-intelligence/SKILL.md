@@ -1,36 +1,29 @@
 ---
 name: code-intelligence
-description: Code understanding tool selection. Use when exploring architecture,
-  finding definitions, tracing call chains, assessing blast radius of changes,
-  or debugging code paths in the Genesis codebase.
+description: Pick a code lookup for caller discovery, dependency tracing, architecture, change impact or test selection in Genesis.
 user-invocable: false
 ---
 
-# Code Intelligence Tool Selection
+# Code intelligence
 
-| Need | Tool | Example |
-|------|------|---------|
-| Package/module overview | `codebase_navigate` MCP (L0→L1→L2) | "What packages exist?" |
-| Symbol definition/signature | Serena `find_symbol` | "Where is Router defined?" |
-| Who calls/references X | Serena `find_referencing_symbols` | "Who calls _set_output?" |
-| File symbol overview | Serena `get_symbols_overview` | "What's in engine.py?" |
-| What breaks if I change X | GitNexus `impact` | "Blast radius of renaming Router" |
-| End-to-end execution flow | GitNexus `query` | "How does task submission work?" |
-| Architecture/clusters | GitNexus `context` or clusters resource | "What's in the memory package?" |
-| String pattern / non-Python | Grep | "Find all TODO comments" |
-| File by name | Glob | "Find all *_hook.py files" |
+Use one focused lookup, then inspect the files it identifies. In Claude,
+discover a deferred tool with `ToolSearch`, for example
+`select:mcp__serena__find_referencing_symbols`. Call the returned tool
+within the session's permissions. Use its current schema.
 
-## Escalation Path
+| Question | First lookup |
+|---|---|
+| What belongs to this subsystem? | `mcp__ripwire__explore` with the task and smallest relevant directory, or `mcp__codebase-memory-mcp__get_architecture` for main |
+| Where is this Python symbol? | `mcp__serena__find_symbol` |
+| Who uses it? | `mcp__serena__find_referencing_symbols` with the definition's relative path and name path |
+| Which modules call into this one? | `mcp__codebase-memory-mcp__trace_path` with an unambiguous function and direction |
+| What depends on this change? | `mcp__gitnexus__impact` with an upstream target |
+| Which tests cover my changes? | `mcp__ripwire__situational_awareness` against the worktree diff |
+| Where is this literal or configuration? | Local text search |
 
-Start cheap, escalate as needed:
-1. `codebase_navigate` for orientation (always available, fast)
-2. Serena for precise symbol work (LSP-powered, Python-only)
-3. GitNexus for relationships and impact (knowledge graph, needs index)
-4. Grep/Glob for everything else
-
-## Availability
-
-- **Serena**: Always available. 1-2s init per session.
-- **GitNexus**: Requires index. Check freshness: `.claude/mcp/run-gitnexus status`.
-  PostToolUse hook auto-detects staleness after commits.
-- **`codebase_navigate`**: Always available (Genesis health MCP).
+Check which checkout the provider actually serves. Branches can differ
+even when the session started on main. Confirm snapshot results, aliases,
+dynamic imports and test coverage in the target source. Missing tools, stale
+data, errors or delays mean switch to local search immediately. No lookup
+is a gate. Never start an index from a hook or a linked worktree.
+See `.claude/docs/code-intelligence.md` for freshness and operation.

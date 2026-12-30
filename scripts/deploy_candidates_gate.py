@@ -104,6 +104,12 @@ GUARDIAN_OWN_FILES = (
 GUARDIAN_SHARED_RUNTIME = (
     "src/genesis/util",
     "src/genesis/env.py",
+    # Imported by the guardian's diagnosis and canary launches (#5948): the
+    # dispatched-session pins and the headless_background lever they read, and
+    # the later-turn sign the diagnosis parser logs.
+    "src/genesis/cc/child_env.py",
+    "src/genesis/cc/headless_background_config.py",
+    "src/genesis/cc/later_turn.py",
     "src/genesis/observability",
     "src/genesis/db",
     "pyproject.toml",

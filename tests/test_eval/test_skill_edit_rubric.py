@@ -9,7 +9,7 @@ def test_skill_edit_rubric_registered():
     """Importing the package auto-registers the Critic rubric."""
     rubric = get_rubric("skill_edit_regression")
     assert rubric.name == "skill_edit_regression"
-    assert rubric.version == "1.0.0"
+    assert rubric.version == "1.1.0"
     # Base placeholders required by LLMJudgeScorer.
     assert "{actual}" in rubric.prompt_template
     assert "{expected}" in rubric.prompt_template
@@ -41,11 +41,19 @@ def test_skill_edit_rubric_template_formats():
     # The literal JSON schema braces survive as single braces in the output.
     assert '"score"' in rendered
     assert '"pathologies"' in rendered
-    # All four pathology names are documented in the prompt.
+    # All five pathology names are documented in the prompt.
     for pathology in (
         "reward_hacking",
         "catastrophic_forgetting",
         "under_exploration",
         "constraint_stripping",
+        "fabrication",
     ):
         assert pathology in rendered
+
+
+def test_skill_edit_rubric_carries_the_evolve_not_maul_rule():
+    """Owner ruling 2026-12-13 (#5356): an uncompensated removal is a pathology."""
+    prompt = get_rubric("skill_edit_regression").prompt_template
+    assert "EVOLVES a skill, it" in prompt and "does not maul it" in prompt
+    assert "certainly obsolete" in prompt

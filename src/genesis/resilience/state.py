@@ -234,7 +234,7 @@ class ResilienceStateMachine:
         # is symmetric and HOLDS THE WORSE STATE for 10min on 3 flips — applied
         # here it would latch OFFLINE for 10min past a real recovery, fighting
         # the sentinel's fast OFFLINE→DEGRADED path AND holding is_any_degraded
-        # true (pausing DLQ replay) + suppressing watchdog restarts long after
+        # true (pausing the embedding drain) + suppressing watchdog restarts long after
         # the network is back. Opt out — the sentinel's hysteresis IS the flap
         # damping. (Same rationale as update_cc above.)
         return self._update("network", status, apply_flapping_protection=False)

@@ -29,7 +29,23 @@ actually does:
 
 Known limit, unchanged from before these checks existed: a ``source``-d file can
 set the variables and is not read. ``source`` is far too common (virtualenv
-activation) to treat as a redirect.
+activation) to treat as a redirect. The commit gate
+(``review_enforcement_commit``) narrows this for a ``source`` of generated text:
+a substitution, a process substitution, an operand under /dev or /proc (also
+``../…/dev`` and a ``${f:-/dev/…}`` default), and an operand opening with a
+variable when the same command names such a path or a process substitution.
+Known limits there, not caught: a file written then sourced
+(``printf … > f; source f``); a cwd-relative ``dev/stdin`` after ``cd /``; a
+/dev path reached through a symlink; a ``source`` inside an ``eval`` string
+(``eval 'source <(cmd)'``); a ``trap … DEBUG`` that sources; a /dev path held
+in a variable assigned by an earlier, separate command; a /dev path produced by a
+here-string fed to ``read``, by a command substitution in a ``for`` list, or
+spelled with a glob or brace expansion (``/de*/stdin``, ``/{dev,x}/stdin``); and a
+relative ``dev/…`` fragment joined to a leading ``/`` (``f=dev/stdin; source /$f``).
+The fd-fed check reads the whole command, so any word in it that is a /dev or
+/proc path (even a commit message such as ``-m /dev/null``; a message that only
+contains one inside longer text does not count) makes a source with a ``$`` in
+its operand count.
 
 Stdlib + ``shell_parse`` only; no subprocesses, so it is safe on a hook's clock.
 """

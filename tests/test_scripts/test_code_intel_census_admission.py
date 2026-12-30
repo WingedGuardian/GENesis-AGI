@@ -63,8 +63,9 @@ def test_global_absence_is_required_under_locks_before_any_runtime_reservation(
     monkeypatch.setitem(namespace, "reserve_runtime", reserve)
     modules["scope"] = SimpleNamespace(ScopeManager=Manager)
     # Policy comes from the runner unit, never the caller (#5497).
-    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: runner_reads.append(dict(
-        PATH="/usr/bin:/bin", CODE_INTEL_WORKLOAD_SLICE="1", CODE_INTEL_INDEX_DISABLE="0")) or runner_reads[-1])
+    monkeypatch.setattr(modules["unit"], "runner_configuration", lambda: runner_reads.append(dict(
+        PATH="/usr/bin:/bin", CODE_INTEL_WORKLOAD_SLICE="1", CODE_INTEL_INDEX_DISABLE="0")) or (
+        runner_reads[-1], "app.slice"))
     monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "0")  # ignored caller value
     assert (
         namespace["main"](snapshot, modules, json.dumps(context), "fast", "/unused/settings") == 76
@@ -94,7 +95,7 @@ def test_owner_names_an_unsupported_runner_unit_in_its_log_line(tmp_path, monkey
                                                     "use Environment=")
         raise ValueError("/private/path/that/must/not/be/logged")
 
-    monkeypatch.setattr(unit, "runner_environment", refused)
+    monkeypatch.setattr(unit, "runner_configuration", refused)
     assert main(snapshot, modules, json.dumps(context), "fast", "/unused/settings") == 76
     err = capsys.readouterr().err
     if unsupported:
