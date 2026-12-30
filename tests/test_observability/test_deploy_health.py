@@ -1107,3 +1107,18 @@ def test_derive_findings_main_checkout_keys():
     ]
     for quiet in ("clean", "not_deploy_root", "deploying"):
         assert derive_findings(**common, main_checkout={"status": quiet}) == []
+
+
+def test_guardian_host_paths_match_what_update_redeploys():
+    """Both host-drift checks (this health report and the host watchdog's alert)
+    read the list update.sh redeploys the host on: a file that triggers a
+    redeploy and is missing from a check leaves it calling the host current
+    while it differs (#5948, #6168)."""
+    import re
+
+    from genesis.guardian.watchdog import GuardianWatchdog
+
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "update.sh").read_text()
+    [paths] = re.findall(r'^\s*GUARDIAN_PATHS="([^"]+)"', text, re.MULTILINE)
+    assert set(GUARDIAN_HOST_PATHS) == set(paths.split())
+    assert set(GuardianWatchdog._GUARDIAN_PATHS) == set(paths.split())

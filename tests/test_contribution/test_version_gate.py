@@ -253,7 +253,7 @@ def test_fallback_chain_has_no_retired_models(monkeypatch):
         "gemini-2.0" in m or "gemini-1.5" in m or "llama-3.3" in m or "preview" in m
         for m in models
     )
-    assert any("gemini-3.5-flash" in m for m in models)
+    assert any("gemini-4-helium" in m for m in models)
     # And the gemini entry mirrors the config's thinking-suppression param.
     gem = next(t for t in version_gate._FALLBACK_MODELS if "gemini" in t[0])
     assert gem[2] == {"thinkingConfig": {"thinkingBudget": 0}}

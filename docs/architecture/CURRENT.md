@@ -94,10 +94,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 65cb19e23 2026-12-10
+verified: 17c18b6cb 2026-12-28
 ```
 
-The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-12-28 verification covers the turn kind saved in recall traces. The 2026-12-27 verification covers the prompt buffer's use of the turn kind. The 2026-12-25 verification covers the proactive hook's turn kinds. The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -358,10 +358,26 @@ Easy-to-forget mechanisms:
   planned/submitted/started/done counts written from the worker thread, graph
   expansion split into its link, point and pair reads, and the container's CPU,
   I/O and memory stall time during the request (`psi_*_ms`, null when
-  unreadable). Graph expansion's metric row is written after the response on
+  unreadable). The `recall_trace` row also records the turn kind the hook sent
+  (`trigger`: `absent` when the request carried none, `unknown` for a value
+  outside the set; rows written before this have no such key), so traces split
+  by turn kind. Graph expansion's metric
+  row is written after the response on
   this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
-  un-reranked.
+  un-reranked. The hook classifies each prompt's turn kind
+  (`memory/turn_kind.py`): a prompt that is only background-task notification
+  blocks gets no recall (`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` restores
+  it), recall fired by a peer session's message opens with a line saying so,
+  peer messages no longer become trail pivots or ambient folds, and the kind is
+  sent to the server as `trigger` and written to the phase line. The per-session
+  prompt buffer (`scripts/genesis_urgent_alerts.py`) uses the same classifier and
+  keeps the owner's own text (`turn_kind.owner_text`: a `human` turn whole, and
+  the lines typed under a forwarded side-agent note), so session bookmarks and
+  the previous-session topic hint are built from the owner's own words; the
+  stop hook reads the buffer's
+  last line as this turn's prompt only when its timestamp is this turn's (with
+  no readable stamp it reads the line as before).
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
   `FTS_MAX_TERMS`): the expanded query (`intent.expand_query`), the raw prompt
   when it becomes the file-keyword lane's base (`_expand_fts_query`), and the
@@ -393,9 +409,19 @@ Easy-to-forget mechanisms:
   chain. Each provider attempt is cut off after the `session_observer` settings
   domain's `attempt_timeout_s` (default 60 s, 10 to 70;
   `memory/session_observer_config.py`, read at the start of each run), or after
-  half of what is left of the run when that is less. Notes are
+  half of what is left of the run when that is less. When a run settles, a waiting
+  line whose hook timestamp is older than `backlog_max_age_days` (same domain;
+  a whole number, default 14, 0 = no limit) is dropped; a line with no usable
+  timestamp is kept, and settings that exist but cannot be read turn the limit
+  off for the run. Observations of `mcp__genesis-memory__*` tools are removed
+  when a session's lines are loaded and never sent. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
-  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  class `fact`, tagged `session_note` plus one `obs_tool:<class>` per tool class in
+  the batch (the tool's name; an MCP tool's server). Those tool-class tags stay
+  on the memory's payload for counting but are kept out of the keyword index,
+  the embedding text, query expansion and wing classification
+  (`memory/tag_policy.py`); every run logs
+  read/sent/kept/invalid/aged-out/memory-lookups-skipped counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
@@ -1703,7 +1729,14 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `allow` launches as before. `GENESIS_HEADLESS_BACKGROUND` in the launching
   process outranks the config file; the host Guardian follows only its own
   environment and overlay. The streaming path still takes the first result and
-  the non-streaming path the last (#6069 tracks reading every turn).
+  the non-streaming path the last (#6069 tracks reading every turn). In both
+  modes a run that still shows a later turn is marked (`cc/later_turn.py`):
+  `CCOutput.later_turn` is `later_result` when the result taken is not the run's
+  first (`result_index` above 0) and, on the streaming path, `background_task`
+  when the stream listed a background task before it; a mark is one WARNING
+  from `genesis.cc.later_turn` and one `cc.later_turn` event (beside
+  `cc.bg_truncated`, where a bus exists) and changes nothing else. The Guardian
+  diagnosis parser logs a later result the same way.
 - **Background-session delivery model** (`DeliveryMode`, direct_session.py): a
   handed-off task can deliver its terminal outcome (success AND failure) back to the
   conversation it was dispatched from. `direct_session_run(deliver_to_origin=True)`
@@ -2027,7 +2060,7 @@ Note: the *learning* package hosts the other big scheduler (see entry 10).
 ```yaml subsystem-map
 entry: scheduling-background
 modules: [surplus, scheduler, follow_ups]
-verified: a8fa35a358bc 2026-10-23
+verified: 46d810374eb0 2026-12-28
 ```
 
 - **Surplus generators are deliberately BLIND to `infrastructure_alert`
@@ -2056,6 +2089,18 @@ verified: a8fa35a358bc 2026-10-23
   attempt_count (restart ≠ task failure), and the learning init kicks the
   recovery orchestrator at boot. Both assume SINGLE-WORKER dispatch —
   re-gate on worker ownership if v4-parallel-dispatch ships.
+- **Once-per-boot jobs run AFTER bootstrap, never inside `start()`
+  (2026-12-28).** The dream-cycle integrity check, brainstorm check, code
+  index, recon gather, maintenance cleanup, J-9/model/analytical scheduling
+  and the GitNexus strip run once at boot from `run_boot_jobs()`, which the
+  runtime starts with `kick_boot_jobs()` after every init step of a complete
+  bootstrap, in the
+  background, after a 60 s settle (`GENESIS_SURPLUS_BOOT_DELAY_S`; 0 runs them at once)
+  so they do not compete with the deploy's first health checks. Bootstrap
+  used to wait 51-119 s for them. Each step is guarded. A `stop()` during the
+  delay ends it with no step run; a running step gets up to 25 s to finish
+  (`_BOOT_STOP_GRACE_S`, inside systemd's 90 s stop budget) and no later step
+  starts, with the scheduler paused meanwhile.
 - **`surplus/intake.py`** (intelligence intake: atomize → score → route)
   auto-ingests curated sources into the knowledge base with NO manifest gate —
   an INTENTIONAL bypass of the conversational confirm-first path; don't "fix"
@@ -2100,7 +2145,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: d141c68133cb 2026-12-22
+verified: 6898fb0b40f9 2026-12-26
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2174,7 +2219,11 @@ read against the code; other intake evidence keeps its dated basis.
   scrub (`security/egress_scrub.py`, redact-only: no 64-bracket JSON budget;
   its prose rules are in `security/prose_scrub.py`).
   Every failure is a labelled absence and
-  the item completes. Lever: `second_opinion_enabled`. See
+  the item completes. Where the two recommendations differ the file starts
+  with a "Split verdict" line, the evaluation's own follow-up says so, and an
+  item it leaves without a visible row while the second model recommends
+  acting gets one `[SPLIT]` follow-up (only the recommendation word crosses).
+  Lever: `second_opinion_enabled`. See
   `docs/reference/inbox-evaluation-quality.md`, "Second opinion".
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;
@@ -3440,6 +3489,59 @@ verified: 204c69c1f 2026-11-22
   rollback reason) says how often progress extended the wait and names the last
   phase. On `live` update.sh reads the reader from the reviewed base, never a
   candidate.
+  A boot after a clean stop does not run that check before serving. `genesis
+  serve`, once its event loop has returned and the runtime closed the database
+  without error, writes `~/.genesis/db_clean_stop.json` inside the server's
+  process lock (`db/clean_stop.py`), only from the genesis-server unit's cgroup
+  (never the bridge, a terminal host or update.sh's bare `genesis serve`) and
+  never while the database is quarantined. Any runtime boot consumes it; the
+  blocking check is skipped only when the record names the same database file
+  (path, device, inode), the same kernel boot id and container init start, the
+  genesis-server unit, is under 2 h old, and the boot itself runs in the
+  genesis-server unit (the bridge or a terminal host that took it checks before
+  serving). Anything else, a kill, a crash, a reboot or a missing record, checks
+  before serving as before, and a quarantine refuses either way. After such a skipped check, `genesis serve` starts the transient
+  unit `genesis-db-integrity-check` once bootstrap is done
+  (`db/background_check.py`, with the database's absolute path as its argument
+  and in the unit's description; never a second one while one checks the same
+  database, and a running check of another database is alerted rather than
+  accepted; it runs in the server's working directory and gets GENESIS_HOME,
+  SQLITE_TMPDIR, the alert queue the server drains and the secrets file it
+  resolves as absolute values; a literal `$` in its command line goes over as
+  `$$`, which the service manager would otherwise expand), which runs
+  `scripts/db_integrity_check.sh`: the integrity CLI with
+  `--quarantine-on-failure` and `--expect-identity <st_dev>:<st_ino>` of the
+  file the server named (a missing file, or another file at that path, is
+  "could not complete": no pass recorded, nothing cleared, quarantined or
+  stopped), then on a quarantine the contain step it shares with
+  `backup.sh` (`scripts/lib/db_contain.sh`: stop genesis-server and
+  genesis-bridge) and one critical alert. When the CLI proves corruption but
+  cannot write the quarantine marker (exit 3, `CORRUPT-UNMARKED`), the script
+  makes the same stops and removes the clean-stop record, so the next boot runs
+  the blocking check, which refuses the database; one critical alert (backup.sh
+  does the same on exit 3). Throughout, it holds the quarantine lock
+  (`db_quarantine.lock`) exclusively, from before the server stop until the old
+  server invocation is gone: while that lock is held the server writes no
+  clean-stop record and a boot accepts none (`db/clean_stop.py`), so a restart
+  racing the containment, including one that cancels the stop, checks first. Both critical alerts go straight to Telegram
+  (`scripts/lib/telegram_direct.sh`, shared with backup.sh; the secrets file is
+  read only then) and into the alert queue only when that send fails or is not
+  configured, because the queue is drained only by the server those branches
+  have just stopped; each names any stop that failed. An indeterminate result
+  stops nothing and warns through the queue (its verdict is the CLI's stdout;
+  stderr is logged, and is the alert's detail only when stdout is empty, as on
+  a crash). backup.sh likewise judges the CLI by its stdout alone. Their
+  shared database connection refuses every statement once the quarantine marker
+  exists (`db/connection.py`), so the stop writes nothing to it. restore.sh
+  stops a running `genesis-db-integrity-check` before it swaps the database
+  (the check holds it open, and its contain step could act mid-restore), and
+  refuses the restore if it will not stop. The watchdog alerts once per run of
+  that unit past 2 h (one queue key per run), read from systemd, so also while
+  the server is down, naming the last passing check of the database it
+  monitors. Every passing whole-database check (the boot, that unit, backup.sh,
+  restore.sh, the weekly job, which records the file its own connection
+  checked) records itself and the database path in
+  `~/.genesis/db_integrity_last_ok.json`.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
   logs, besides the pressure line, the top in-container processes by current
   I/O rate with their systemd units and, for a process under a Claude Code
@@ -3911,8 +4013,21 @@ verified: 204c69c1f 2026-11-22
   `config/sentinel.yaml` (`propose_only` | `off`) +
   `GENESIS_CODEX_MCP_STOP_DISABLED=1`. Proposed early by the health alarm
   `infra:codex_mcp_held` (WARNING, tier 2 via `_TIER2_PATTERNS`), which fires
-  when that same `scan()` totals `codex_mcp_stop.propose_at_mb` (default 4096)
-  or more; the scan runs off-loop and is cached 60 s in `mcp/health/errors.py`.
+  when that same `scan()` totals `codex_mcp_stop.propose_at_mb` (default 3000)
+  or more of proportional memory (Pss + SwapPss per member,
+  `proc_io.pss_swap_kb`: a page shared by N processes counts 1/N in each, so
+  many copies of one server are not counted in full each; `Group.rss_kb` keeps
+  RAM+swap per process for the stop tool's report and the inventory, whose
+  `scan()` call skips the proportional read). While the alarm's `alert_events`
+  row is open it holds until the total falls below
+  `codex_mcp_stop.clear_below_mb` (default 80% of the line), so a reading at
+  the line raises one alarm, not one per crossing. No state is kept in memory:
+  the open row is read on each call inside the hold band, so every process
+  agrees with the awareness tick that writes it, and a restart there keeps the
+  alarm. A row read that fails inside the band reads unknown (the row stays
+  open), never "was not firing". A member whose `smaps_rollup` cannot be read
+  is counted at its RAM+swap, and the alert says how many were. The scan runs
+  off-loop and is cached 60 s in `mcp/health/errors.py`.
   Because that alarm does not clear by itself, `check_fire_alarms` lets a
   confirmed alarm that is stronger by the classifier's order (tier, then
   CRITICAL first) cancel (`resolved_by="superseded"`) a park whose triggering
@@ -3934,7 +4049,10 @@ verified: 204c69c1f 2026-11-22
   memory. See the [MCP process report](../reference/mcp-process-report.md) for
   limitations and the collection switch. Shadow evidence compares the
   scan-wide threshold with repeated post-unload growth on the verified
-  daemon. Sentinel's activation rule continues to use the raw threshold.
+  daemon. Both comparisons measure RAM+swap against their own 4096 MB line
+  (`codex_mcp_stop.SHADOW_RAM_SWAP_LINE_MB`), the alarm's rule before it moved
+  to proportional memory: `legacy_threshold_crossed` therefore no longer
+  mirrors the live alarm, which fires on `propose_at_mb` MB of Pss + SwapPss.
 - **sentinel/process_stop.py** (`python -m genesis.sentinel.process_stop`):
   the Failure Inventory remedy for ONE runaway process. Dry-run by default;
   `--execute` only inside an approved action. Resolves targets when it runs:
@@ -5470,6 +5588,10 @@ verified: a07abcd 2026-12-26
   nothing on slowness/cancel) and SHADOW-FIRST behind `ws2_ledger.autonomy_feed`
   (off/shadow/live, default shadow, read live via `ledger/ws2_ledger_config.py`;
   live feeds the same seam #1119's `autonomy_events` windowed ledger consumes).
+  Approval-time proposal effects (reflection prompt, cell promotion, autonomy
+  earn-back and goal changes) atomically claim the approved row before applying.
+  Cancellation changes only approved rows. After a claim, the handler records
+  the outcome against that claim and repeated approvals cannot apply it again.
   **Calibration table LIVE (P3)**: `ledger/cells.py` recomputes
   `calibration_cells` + `calibration_cell_history` (migration 0069) at the end
   of every grading pass — Murphy decomposition + ECE per (domain, class,
@@ -5638,8 +5760,17 @@ verified: 9a95483a8e7f 2026-10-09
   a `RetryInfo` delay (≤ 26 h) is parsed by `retry.daily_quota_reset_s`; the
   delegate flags it (`CallResult.daily_quota_exhausted`) and the ledger
   deselects that provider until the reset the provider gave (`blocked_until`
-  in the state row, restored on restart, same event and kill switch). Per-minute
-  429s and unparseable bodies keep the old behaviour. Per-provider circuit breaker (3 failures, exponential backoff
+  in the state row, restored on restart, same event and kill switch). **Rate-limit
+  hold:** the same ledger skips a provider that keeps answering 429
+  (`DailyBudgetLedger.held`, checked by the router beside `exhausted`, skip
+  reason `rate-limit hold`): 3 or more 429s in a row, the first at least 60 s
+  ago, hold it for 15 minutes, doubling to at most 6 hours while the first
+  attempt after each hold is refused again; a 429 whose response headers carry
+  `Retry-After` or a zero `…ratelimit-limit…` (`retry.rate_limit_hold_s`,
+  `CallResult.rate_limit_hold_s`) holds at once for that long. A success ends
+  every hold. Process memory only: not in the state file, cleared by a restart,
+  kept separately by each process; same kill switch. A run of 429s ends only on
+  a success, never with age. Per-provider circuit breaker (3 failures, exponential backoff
   capped 30 min — 4h for QUOTA_EXHAUSTED and NOT_ENTITLED; 429 = backpressure,
   NOT a breaker failure; state persisted cross-process to
   `~/.genesis/circuit_breaker_state.json`). **Empty balance as a client error:**
@@ -5878,7 +6009,9 @@ tool-disabled CC probe without changing its schedule or routing authority.
 `util/codex_cli.py` is the only place under `src/genesis` that names the Codex
 CLI. Its `codex_exec_argv`/`codex_child_env` give every Codex run Genesis
 starts unattended (the executor's adversarial verifier, the contribution
-reviewer) a child environment from `caller_context.dispatched_child_env`:
+reviewer) a child environment from `caller_context.dispatched_child_env`.
+On Linux x86-64 the child uses the [verified managed Codex release](../reference/harness-version-pins.md)
+and refuses a missing or mismatched pin. The dispatch environment carries
 `GENESIS_CC_SESSION=1`, supervised marker dropped, origin kept.
 `tests/test_codex_dispatch_marker.py` checks other `codex` literals and allows
 known read-only references, including the inventory socket path and event

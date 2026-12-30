@@ -12,7 +12,8 @@
 # sync script, and update the mirrors a test pins to this file
 # (src/genesis/mcp/health/contributor_issue.py `_AREA_LABELS` for the area axis;
 # the fixed label tuples in scripts/ci/file_flaky_issues.py and
-# scripts/ci/gate_corpus_issue.py).
+# scripts/ci/gate_corpus_issue.py; and MAINTAINER_AREAS in scripts/premise_gate.py,
+# scripts/file_tracker_issue.py and src/genesis/issue_invitations.py for area:gates).
 axes:
   kind:
     - {name: "kind:defect", color: "d73a4a", description: "Something works wrong"}
@@ -29,7 +30,11 @@ axes:
     - {name: "area:channels", color: "c5def5", description: "Telegram, voice, mail and other channels"}
     - {name: "area:knowledge", color: "c5def5", description: "Knowledge ingestion / processors / RAG"}
     - {name: "area:eval", color: "c5def5", description: "Evaluation / benchmarking harness"}
-    - {name: "area:tooling", color: "c5def5", description: "Hooks, gates, CI, review and merge machinery, dev scripts"}
+    - {name: "area:tooling", color: "c5def5", description: "Hooks other than the review gates, CI and dev scripts"}
+    # area:gates is always maintainers-only (owner, 2026-12-16): every filing route refuses an
+    # invitation beside it and premise_gate.py rule 5 strips one (MAINTAINER_AREAS). The
+    # autonomous-CLI approval gate stays area:autonomy.
+    - {name: "area:gates", color: "c5def5", description: "Review, merge, push, commit and PR-open gates and the review tooling; maintainers only"}
     - {name: "area:other", color: "c5def5", description: "Cross-cutting / no single domain (escape hatch)"}
   source:
     - {name: "source:owner", color: "c2e0c6", description: "Filed by the owner"}

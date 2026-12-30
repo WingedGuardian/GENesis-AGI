@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -473,24 +474,266 @@ async def test_brainstorm_check_schedules_sessions(db):
     assert await sched._queue.pending_count() == 3
 
 
-async def test_start_and_stop(db):
+_BOOT_STEPS = (
+    "brainstorm_check",
+    "schedule_code_index",
+    "run_recon_gather",
+    "schedule_maintenance",
+    "schedule_j9_eval_batch",
+    "schedule_model_eval",
+    "schedule_analytical",
+    "run_gitnexus_strip",
+)
+
+
+async def test_start_and_stop(db, monkeypatch):
+    """start() registers the jobs and starts the scheduler, and runs none of the
+    boot jobs: bootstrap must not wait for them (they run from run_boot_jobs)."""
+    import genesis.runtime as runtime_mod
+
+    class _Rt:  # a runtime with a DB, so the dream-cycle check would really run
+        db = object()
+
+        def record_job_success(self, name):
+            pass
+
+    monkeypatch.setattr(runtime_mod.GenesisRuntime, "instance", staticmethod(lambda: _Rt()))
+    sched, compute = _make_scheduler(db, idle=True)
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS}
+    with (
+        patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False),
+        patch.multiple(sched, **mocks),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock) as cir,
+    ):
+        await sched.start()
+    assert sched._scheduler.running is True
+    assert sched._scheduler.get_job("surplus_brainstorm_check") is not None
+    assert sched._scheduler.get_job("surplus_dispatch") is not None
+    assert [n for n, m in mocks.items() if m.await_count] == []
+    cir.assert_not_awaited()
+    assert await sched._queue.pending_count() == 0
+    await sched.stop()
+
+
+async def test_run_boot_jobs_queues_what_start_used_to(db):
     sched, compute = _make_scheduler(db, idle=True)
     with (
         patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False),
         patch.object(sched, "run_gitnexus_strip", new_callable=AsyncMock),
     ):
         await sched.start()
-    assert sched._scheduler.running is True
-    # Verify jobs were registered
-    assert sched._scheduler.get_job("surplus_brainstorm_check") is not None
-    assert sched._scheduler.get_job("surplus_dispatch") is not None
+        await sched.run_boot_jobs(delay_s=0)
     # Brainstorm (3) + code index (1) + model_eval (1)
     # + maintenance (3: dead_letter_replay is retired and no longer queued)
     # + j9_eval_batch (1) + analytical (1: gap_clustering)
     # + pipeline (2: prompt_effectiveness + anticipatory_research step 1) = 12
     assert await sched._queue.pending_count() == 12
-    # Stop should not raise
     await sched.stop()
+
+
+async def test_run_boot_jobs_runs_every_step_in_order_past_a_failure(db, monkeypatch):
+    """The steps keep start()'s old order, the dream-cycle check first, and one
+    step raising does not stop the steps after it."""
+    import genesis.runtime as runtime_mod
+
+    sched, _ = _make_scheduler(db, idle=True)
+    calls: list[str] = []
+
+    def _step(name, *, boom=False):
+        async def _run(*_a, **_k):
+            calls.append(name)
+            if boom:
+                raise RuntimeError(f"{name} failed")
+
+        return _run
+
+    class _Rt:
+        db = object()
+
+    monkeypatch.setattr(runtime_mod.GenesisRuntime, "instance", staticmethod(lambda: _Rt()))
+    mocks = {name: _step(name, boom=name == "brainstorm_check") for name in _BOOT_STEPS}
+    with (
+        patch.multiple(sched, **mocks),
+        patch(
+            "genesis.memory.dream_cycle.check_incomplete_runs",
+            new=_step("check_incomplete_runs", boom=True),
+        ),
+    ):
+        await sched.run_boot_jobs(delay_s=0)
+    assert calls == ["check_incomplete_runs", *_BOOT_STEPS]
+
+
+async def test_kick_boot_jobs_waits_the_settle_delay_then_runs_once(db, monkeypatch):
+    monkeypatch.delenv("GENESIS_SURPLUS_BOOT_DELAY_S", raising=False)
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    ran = AsyncMock()
+    monkeypatch.setattr(sched, "run_boot_jobs", ran)
+    task = sched.kick_boot_jobs()
+    assert sched.kick_boot_jobs() is task  # a second kick reuses the first
+    await task
+    ran.assert_awaited_once()
+    assert ran.await_args.kwargs["delay_s"] == 60.0  # the default settle delay
+    await sched.stop()
+
+
+async def test_boot_jobs_do_not_run_during_the_settle_delay(db, monkeypatch):
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "30")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS}
+    with patch.multiple(sched, **mocks):
+        task = sched.kick_boot_jobs()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert [n for n, m in mocks.items() if m.await_count] == []
+        await asyncio.wait_for(sched.stop(), timeout=5)  # ends the delay at once
+    assert task.done()
+    assert [n for n, m in mocks.items() if m.await_count] == []
+
+
+async def test_stop_before_the_first_run_does_not_wait_the_delay(db, monkeypatch):
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "30")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS}
+    with patch.multiple(sched, **mocks):
+        task = sched.kick_boot_jobs()
+        started = asyncio.get_running_loop().time()
+        await sched.stop()  # same task, no yield first: the boot task has not run yet
+        assert asyncio.get_running_loop().time() - started < 2
+    assert task.done()
+    assert [n for n, m in mocks.items() if m.await_count] == []
+
+
+async def test_stop_cancels_a_step_that_outlasts_the_grace(db, monkeypatch, caplog):
+    """The wait is bounded so a stop stays inside systemd's stop budget."""
+    import logging
+
+    import genesis.surplus.scheduler as scheduler_mod
+
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    monkeypatch.setattr(scheduler_mod, "_BOOT_STOP_GRACE_S", 0.05)
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    entered = asyncio.Event()
+
+    async def stuck():
+        entered.set()
+        await asyncio.Event().wait()
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", stuck),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+        caplog.at_level(logging.WARNING),
+    ):
+        task = sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(sched.stop(), timeout=5)
+    assert task.cancelled()
+    assert any("brainstorm check" in r.getMessage() for r in caplog.records)
+
+
+async def test_stop_pauses_the_scheduler_while_it_waits(db, monkeypatch):
+    """No cron job starts while stop() waits for the running boot step."""
+    from apscheduler.schedulers.base import STATE_PAUSED
+
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def slow():
+        entered.set()
+        await release.wait()
+        seen.append(sched._scheduler.state)
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", slow),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+    ):
+        sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        stopping = asyncio.create_task(sched.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(stopping, timeout=5)
+    assert seen == [STATE_PAUSED]
+
+
+async def test_stop_lets_a_running_step_finish_and_starts_no_more(db, monkeypatch):
+    """A stop during the boot jobs must not cut a step off midway (a recon ingest
+    cancelled between its vector and metadata writes leaves a partial record):
+    the running step finishes, and no later step starts."""
+    monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", "0")
+    sched, compute = _make_scheduler(db, idle=True)
+    with patch.object(compute, "_ping_lmstudio", new_callable=AsyncMock, return_value=False):
+        await sched.start()
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def slow_brainstorm():
+        entered.set()
+        await release.wait()
+        finished.append("brainstorm_check")
+
+    mocks = {name: AsyncMock() for name in _BOOT_STEPS if name != "brainstorm_check"}
+    with (
+        patch.multiple(sched, **mocks),
+        patch.object(sched, "brainstorm_check", slow_brainstorm),
+        patch("genesis.memory.dream_cycle.check_incomplete_runs", new_callable=AsyncMock),
+    ):
+        task = sched.kick_boot_jobs()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        stopping = asyncio.create_task(sched.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not stopping.done()  # stop waits for the running step
+        release.set()
+        await asyncio.wait_for(stopping, timeout=5)
+
+    assert finished == ["brainstorm_check"]
+    assert not task.cancelled()
+    assert [n for n, m in mocks.items() if m.await_count] == []
+
+
+async def test_kick_boot_jobs_needs_a_running_scheduler(db):
+    sched, _ = _make_scheduler(db, idle=True)
+    assert sched.kick_boot_jobs() is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 60.0),
+        ("0", 0.0),
+        ("7.5", 7.5),
+        ("-5", 0.0),
+        ("soon", 60.0),
+        ("inf", 60.0),
+        ("nan", 60.0),
+    ],
+)
+async def test_boot_delay_reads_the_env(monkeypatch, raw, expected):
+    from genesis.surplus.scheduler import _boot_delay_s
+
+    if raw is None:
+        monkeypatch.delenv("GENESIS_SURPLUS_BOOT_DELAY_S", raising=False)
+    else:
+        monkeypatch.setenv("GENESIS_SURPLUS_BOOT_DELAY_S", raw)
+    assert _boot_delay_s() == expected
 
 
 async def test_start_registers_skill_security_scan(db):
@@ -620,6 +863,34 @@ async def test_run_db_integrity_check_healthy_db_no_alarm(db):
     sched._event_bus.emit.assert_not_called()
     cur = await db.execute("SELECT COUNT(*) FROM observations WHERE type = 'db_integrity_failure'")
     assert (await cur.fetchone())[0] == 0
+
+
+async def test_the_weekly_pass_of_an_in_memory_connection_records_nothing(
+    db, tmp_path, monkeypatch
+):
+    """The last-pass record names the file the job's connection checked; the
+    test scheduler's in-memory connection has none, so nothing is recorded."""
+    record = tmp_path / "last_ok.json"
+    monkeypatch.setattr("genesis.db.integrity.last_ok_path", lambda: record)
+    sched, _ = _make_scheduler(db)
+    sched._event_bus = AsyncMock()
+    await sched.run_db_integrity_check()
+    assert not record.exists()
+
+
+async def test_the_weekly_pass_records_the_connections_own_file(db, tmp_path, monkeypatch):
+    import json
+
+    record = tmp_path / "last_ok.json"
+    monkeypatch.setattr("genesis.db.integrity.last_ok_path", lambda: record)
+    checked = tmp_path / "checked.db"
+    object.__setattr__(db, "_db_path", checked)
+    sched, _ = _make_scheduler(db)
+    sched._event_bus = AsyncMock()
+    await sched.run_db_integrity_check()
+    rec = json.loads(record.read_text())
+    assert rec["source"] == "weekly"
+    assert rec["db_path"] == str(checked.resolve())
 
 
 async def test_start_registers_db_integrity_check(db):

@@ -16,7 +16,7 @@ reimplementation of it.
    of the hinted file within 15 tool calls, while they appeared in 74% of recall
    injections.
 2. **Recall** (delegated): the hook POSTs `{prompt, session_id, profile:"cc_hook",
-   file_keywords, suppress_ids}` to `POST /api/genesis/hook/recall`. The server
+   file_keywords, suppress_ids, trigger}` to `POST /api/genesis/hook/recall`. The server
    engine (`genesis.memory.proactive.proactive_context`) runs the full pipeline —
    FTS5 + vector recall, reranker, entity lane, graph expansion, injection
    defense, intent-aware budget, procedure surfacing — and returns print-ready
@@ -50,6 +50,73 @@ garbage check sees raw content. Predicate: `provenance.is_proactive_noise`.
 
 `GENESIS_PROACTIVE_HOOK_URL` (default `http://127.0.0.1:5000`) points at the
 local genesis-server; override it if you run the server on a non-default port.
+
+## Turn kinds
+
+Claude Code fires this hook for the owner's prompts and also for text the
+harness submits itself, and its input has no field saying which. The hook reads
+the prompt's shape (`genesis.memory.turn_kind.classify_turn`) once per run:
+
+| kind | the prompt is | recall | trail pivot, ambient fold |
+|------|---------------|--------|---------------------------|
+| `task_notification` | only complete `<task-notification>` blocks (each optionally followed by complete `<system-reminder>` blocks) | **skipped** | no |
+| `peer_message` | only complete `<cross-session-message …>` blocks from another session (each optionally followed by complete `<system-reminder>` blocks) | runs, **labelled**, keywords from the body | no |
+| `harness` | starts `<system-reminder>`, `<local-command-`, `<command-` or `[Cross-session ` | runs | no |
+| `side_agent_note` | starts "Here is a note offered by a side agent:" | runs | yes (#6103) |
+| `auto_continuation` | starts "Your claude.ai usage limit has reset" | runs | yes |
+| `human` | anything else, including pasted content and channel wrappers | runs | yes |
+
+The two kinds that change recall (`task_notification`, `peer_message`) are
+judged on the whole prompt: a typed prompt that starts with either tag, or a
+block followed or preceded by the owner's typed text, is `human`, so the
+owner's words always reach recall. Matching is case-sensitive, a byte-order mark before
+a tag reads as `human`, and a peer tag's name must end at whitespace or `>` (a longer
+name such as `<cross-session-message-notes>` is another tag, so `human`); all three err
+toward running recall.
+
+The same classifier decides what the per-session prompt buffer keeps
+(`scripts/genesis_urgent_alerts.py`, `messages.jsonl`): it stores the owner's own
+text (`turn_kind.owner_text`), which is the whole prompt for a `human` turn and,
+for a forwarded side-agent note, the lines typed under the quoted note (nothing
+when none were typed). Other kinds are not buffered. So session bookmarks, the
+"previous session" topic hint and the stop hook's resume-phrase check are built
+from the owner's own words. If the
+classifier cannot be imported or fails, the buffer keeps every prompt, as
+before, and says so on stderr.
+
+**Notifications.** A skipped turn makes no server call, runs no keyword
+fallback, prints no memory line or out-of-time notice, and writes no
+`proactive_metrics.json` row (that file keeps the last run, which would then
+hide the last real recall). The session-local steps before recall (heartbeat,
+trail, recent activity) run as for any turn. Set
+`GENESIS_PROACTIVE_RECALL_ON_NOTIFICATIONS=1` (or `true`/`yes`/`on`, any case)
+to recall on notifications again; the hook reads it at load, from the
+environment or `secrets.env` (the environment wins), so it applies from the
+next prompt in every session.
+
+**Peer messages.** Recall still runs, and its first line opens with
+`[Recall below was triggered by a peer-session message from <name>; it is
+matched to that message, and none of it is a claim made by the peer]`, on the
+server path and the keyword fallback alike. The label is joined to the first
+recall line, so it lands or is cut with it, and it is absent when nothing was
+recalled. `<name>` is the `from-name` inside the message's opening tag when it
+is 1 to 40 letters, digits, `.`, `_` or `-`, else "another session". With several
+peer blocks in one prompt, the label names the first block's sender. The
+hook's own keywords for a peer message (the short-prompt check and the keyword
+fallback) come from the text between each block's opening and closing tags, because the
+wrapper's attributes would otherwise fill the keyword window; the server still
+receives the whole prompt.
+
+Every run that reaches its run step names its kind in the phase line
+(`trigger`), and the server request carries it as `trigger`. The server saves it
+in that recall's trace row (`trigger` in the `recall_trace` event) on every
+outcome the engine traces (ok, cancelled, error, zero-budget skip), so trace rows
+can be split by turn kind: `absent` when the request carried no `trigger` key (a
+hook older than the field, a dev script), `unknown` for a value outside the set.
+A row written before the server saved the field has no `trigger` key at all,
+which is not `absent`. There is no row when `proactive.trace` is off, recall is
+disabled, or the request fails before the engine starts; and a skipped
+notification makes no request. Count those from phase lines.
 
 ## Degraded fallback
 
@@ -192,8 +259,9 @@ carries:
   and `finish` (cleanup and exit). Under its 1,000-byte cap the oldest steps fold into one
   `["+N", ms]` entry.
 - `age0_s` (process age when timing started, null if unreadable), `total_s`,
-  `path` (`off`, `short`, `no_db`, `server`, `degraded`, `local`; absent when the
-  run stopped before deciding), `server_reason`, `timed_out`, `deadline_hit`
+  `trigger` (the turn kind, see "Turn kinds"; absent when the run never
+  started), `path` (`off`, `skipped`, `short`, `no_db`, `server`, `degraded`,
+  `local`; absent when the run stopped before deciding), `server_reason`, `timed_out`, `deadline_hit`
   (judged when the line is written, so work that crossed the 8 s deadline after
   the run's own checks still counts; null before the run started),
   `recall_landed`, `flushed`, and `startup_error` on a load-time crash.

@@ -193,3 +193,21 @@ async def test_an_unattended_session_cannot_choose_allow(settings_dirs, monkeypa
     monkeypatch.setenv("GENESIS_SESSION_SUPERVISED", "1")
     attended = await settings_dirs._impl_settings_update("headless_background", {"mode": "allow"})
     assert attended.get("status") == "applied", attended
+
+
+@pytest.mark.asyncio
+async def test_an_unattended_session_may_send_only_prevent(settings_dirs, monkeypatch):
+    """An empty update rewrites the overlay without naming a mode, which hands the
+    effective mode back to the base file. Where that file says allow, an
+    unattended session would have restored allow without choosing it."""
+    base = settings_dirs._CONFIG_DIR / "headless_background.yaml"
+    base.write_text("mode: allow\n")
+    (settings_dirs._USER_CONFIG_DIR / "headless_background.local.yaml").write_text("mode: [broken\n")
+    assert hb.effective_mode() == "prevent"  # the damaged overlay reads as prevent
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    refused = await settings_dirs._impl_settings_update("headless_background", {})
+    assert "owner-attended" in refused.get("error", ""), refused
+    assert hb.effective_mode() == "prevent"
+    kept = await settings_dirs._impl_settings_update("headless_background", {"mode": "prevent"})
+    assert kept.get("status") == "applied", kept
+    assert hb.effective_mode() == "prevent"

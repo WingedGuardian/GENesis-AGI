@@ -194,6 +194,12 @@ class CallResult:
     # backpressure); retry_after_s then names the provider's own reset, and the
     # daily-budget ledger deselects the provider until it.
     daily_quota_exhausted: bool = False
+    # A 429 whose response HEADERS said how long to stay away (Retry-After) or
+    # that the account's limit is zero: seconds to skip this provider, at most
+    # 6 hours (retry.rate_limit_hold_s). Kept apart from retry_after_s, which
+    # names a DAILY quota's reset; the daily-budget ledger holds the provider
+    # in process memory for this long.
+    rate_limit_hold_s: float | None = None
     # Did the request actually REACH the provider? False only where the
     # delegate caught an exception carrying no HTTP status — DNS, socket and
     # TLS failures — which it reports as a synthesized 500 indistinguishable

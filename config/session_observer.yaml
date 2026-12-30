@@ -21,3 +21,12 @@
 # that starts later in a run gets at most half of what is left of the run, so
 # that it can still reach one fallback provider.
 attempt_timeout_s: 60
+
+# Days a waiting observation may sit in a session's backlog before it is
+# dropped. Checked when a run settles; the run's summary line reports how many
+# lines were dropped for age, and a line with no usable timestamp is kept. A
+# whole number; 0 means no age limit; default 14. An install whose providers
+# cannot keep up with arrivals can set 0 in its local overlay so that nothing
+# waiting is dropped, at the cost of an unbounded backlog file. If this file
+# or its overlay exists but cannot be read, the limit is off until it can be.
+backlog_max_age_days: 14

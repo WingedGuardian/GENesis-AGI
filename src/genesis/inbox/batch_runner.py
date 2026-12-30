@@ -369,7 +369,7 @@ async def run_one_batch(
     # triage, memory extraction) keeps reading output_text alone, so the second
     # model's wording can never trigger a retry, hide an uncovered URL or
     # create a follow-up.
-    evaluation_text = output_text
+    evaluation_text, differing = output_text, None
     # No writer means no file to carry the section: spend nothing.
     if completes and monitor._writer and monitor._config.second_opinion_enabled:
         opinion = await second_opinion.run(
@@ -377,7 +377,7 @@ async def run_one_batch(
             output_text=output_text,
             item_content=item.content,
         )
-        evaluation_text = second_opinion.compose(output_text, opinion)
+        evaluation_text, differing = second_opinion.composed(output_text, opinion)
 
     # Response file: one per batch -> numbered Genesis-N sibling
     # (item_count=1 selects the sibling-naming path in the writer).
@@ -463,6 +463,13 @@ async def run_one_batch(
         try:
             fu_count = await monitor._create_follow_ups_from_eval(
                 evaluation_text=output_text,
+                # Only vocabulary words and this evaluation's own titles, and
+                # only when the file that shows both recommendations exists.
+                second_opinion=(
+                    second_opinion.Splits(differing, Path(response_path).name)
+                    if response_path and differing is not None
+                    else None
+                ),
                 batch_id=batch_id,
                 source_files=[item.file_path],
                 # The CC-generated id of the evaluation session — the

@@ -25,6 +25,7 @@ from genesis.autonomy.types import CellState
 from genesis.content.types import FormatTarget, FormattedContent
 from genesis.db.crud import autonomous_email_sends as aes
 from genesis.db.crud import capability_grants as cg
+from genesis.db.crud import ego as ego_crud
 from genesis.db.crud import pending_email_sends as pes
 from genesis.db.schema import create_all_tables
 from genesis.ego.cadence import EgoCadenceManager
@@ -146,10 +147,27 @@ async def test_full_earn_grant_send_flag_demote_loop(config, db):
     assert [c["id"] for c in cands] == ["email:send:standard"]
 
     # 4. PROMOTE: build the real cadence proposal, owner approves it → GRANTED.
-    prop = EgoCadenceManager._build_cell_promotion_proposal(cands[0])
-    prop = {**prop, "id": "promo1", "expected_outputs": json.dumps(prop["expected_outputs"])}
+    #    The proposal is stored and approved first, as a real approval is: the
+    #    handler claims the stored approved row before it promotes.
+    built = EgoCadenceManager._build_cell_promotion_proposal(cands[0])
+    await ego_crud.create_proposal(
+        db,
+        id="promo1",
+        action_type=built["action_type"],
+        action_category=built["action_category"],
+        content=built["content"],
+        rationale=built["rationale"],
+        confidence=built["confidence"],
+        urgency=built["urgency"],
+        expected_outputs=json.dumps(built["expected_outputs"]),
+    )
+    await ego_crud.resolve_proposal(db, "promo1", status="approved")
+    prop = await ego_crud.get_proposal(db, "promo1")
     assert await handle_cell_promotion_resolution(db, prop, "approved") is True
     assert (await cg.get_cell(db, **_CELL))["state"] == CellState.GRANTED.value
+    stored = await ego_crud.get_proposal(db, "promo1")
+    assert stored["status"] == "executed"
+    assert stored["user_response"] == "cell email:send:standard promoted to GRANTED"
 
     # 5. AUTONOMOUS SEND: a reply now goes out WITHOUT holding, and is logged.
     adapter.send_message.reset_mock()
