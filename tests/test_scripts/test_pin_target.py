@@ -22,8 +22,11 @@ pytestmark = pytest.mark.skipif(sys.platform.startswith("win"), reason="git + PO
 
 
 def _git(repo: Path, *args: str) -> str:
+    # No inherited GIT_DIR / GIT_WORK_TREE: they would point setup at another
+    # repository than the scratch one (as _runner already guards its reads).
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env
     ).stdout.strip()
 
 
@@ -46,7 +49,11 @@ def _commit(repo: Path, msg: str) -> str:
 @pytest.fixture()
 def repo(tmp_path):
     root = tmp_path / "repo"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", str(root)],
+        check=True,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+    )
     c = [_commit(root, f"c{i}") for i in range(4)]
     _git(root, "checkout", "-q", "-b", "side", c[1])
     side = _commit(root, "side")

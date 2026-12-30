@@ -100,11 +100,14 @@ def test_a_bad_to_dies_before_the_lock(station, argv, says):
 def test_a_live_deploy_marker_is_a_wait_under_to(station):
     a1 = _advance_upstream(station, "first", {"docs/a.md": "a\n"})
     head = _head(station)
-    holder = subprocess.Popen(["sleep", "30"])
+    # Blocks on its stdin until cleanup, so the marker's pid stays live however
+    # long the test takes (a fixed sleep could expire mid-test).
+    holder = subprocess.Popen(["cat"], stdin=subprocess.PIPE)
     try:
         station["marker"].write_text(f"{holder.pid}\n")
         r = _run(station, "pull", "--to", a1)
     finally:
+        holder.stdin.close()
         holder.kill()
         holder.wait()
     assert r.returncode == 200, r.stderr

@@ -58,9 +58,9 @@ Commands:
         rebuild merge on `live`'s tip (what `drop --no-rebuild` leaves), refuses
         with `candidates present: <branches>` before any fetch. Spelled in
         full, once, as a full commit id. Under --to a documented wait exits 200
-        (a held deploy marker, a busy checkout lock, a fact that could not be
-        established, a serving commit that cannot be read now); every other
-        refusal stays 1.
+        (a held deploy marker, a busy checkout lock, the rebuild's own fetch
+        failing, a serving commit that cannot be read now); every other
+        refusal stays 1, including any other git read that fails (AM-10).
   rebuild / drop [--expect-branch B --expect-head C]
         Both or neither. The checkout must be on B at C (update.sh passes where
         it verified it), or nothing changes. With or without them, the branch,
@@ -272,8 +272,9 @@ from deploy_candidates_core import (  # noqa: E402
     out,
 )
 
-#: The exit `rebuild --to` gives a documented wait (a busy checkout, a fact that
-#: could not be established now, a serving commit that cannot be read): the same
+#: The exit `rebuild --to` gives a documented wait (a busy checkout, the rebuild's
+#: own fetch failing, a serving commit that cannot be read; any other failed git
+#: read refuses, AM-10): the same
 #: code the shell entry gives a held lock, and a live deploy's marker under --to
 #: (#5949).
 WAIT_RC = 200
@@ -1410,7 +1411,8 @@ class Engine(Repo):
         out(f"deploy_candidates rebuild {rebuild_id}")
         ok, why = self.fetch(f"+refs/heads/{BASE_BRANCH}:{BASE_REF}")
         if not ok:
-            raise Unknown(
+            # The one Unknown `--to` waits on (AM-10); see main()'s waiting().
+            raise core.FetchFailed(
                 f"{why}; a rebuild never builds on a main it could not fetch. Nothing changed."
             )
         base = self.resolve(BASE_REF)
@@ -1895,12 +1897,14 @@ def main(
         Path(root) if root else Path(__file__).resolve().parents[1], env, gh=gh, serving=serving
     )
     def waiting(exc: Exception) -> bool:
-        """Under --to, a documented wait exits 200 (#5949): a fact that could not
-        be established, a busy checkout, a serving commit that cannot be read.
-        Never once the move has started (the checkout may have changed)."""
+        """Under --to, a documented wait exits 200 (#5949): the rebuild's own fetch
+        failing, a busy checkout, a serving commit that cannot be read (AM-7).
+        Any other fact git could not establish points at the repository, not the
+        network, so it refuses, exit 1, which the timer holds and alerts on
+        (AM-10). Never once the move has started (the checkout may have changed)."""
         if to is None or getattr(engine, "move_started", False):
             return False
-        return isinstance(exc, Unknown | core.Busy | core.Wait)
+        return isinstance(exc, core.FetchFailed | core.Busy | core.Wait)
 
     try:
         as_json = args.cmd == "list" and args.json
@@ -1927,6 +1931,11 @@ def main(
     except Unknown as exc:
         if to is not None and getattr(engine, "move_started", False):
             _err(f"ERROR: {exc}\nThe checkout move had started: check `git status` before retrying.")
+        elif to is not None and not waiting(exc):
+            _err(
+                f"ERROR: {exc}\nA local read failed, so nothing changed: under --to this is a "
+                "refusal, not a wait (the repository needs a look, not a retry)."
+            )
         else:
             _err(
                 f"ERROR: {exc}\nThis could not be established, so nothing changed; retry once it can be."

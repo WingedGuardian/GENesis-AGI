@@ -245,12 +245,15 @@ def test_a_held_deploy_marker_is_a_wait_only_under_to(dc, dc_ready, pinned):
     _live_on_base(w, dc)
     m1 = w.advance_main({"m1.txt": "1\n"})
     w.install_engine()
-    holder = subprocess.Popen(["sleep", "30"])
+    # Blocks on its stdin until cleanup, so the marker's pid stays live however
+    # long the test takes (a fixed sleep could expire mid-test).
+    holder = subprocess.Popen(["cat"], stdin=subprocess.PIPE)
     try:
         (w.home / ".genesis" / "update_in_progress.pid").write_text(f"{holder.pid}\n")
         argv = ["rebuild", "--to", m1] if pinned else ["rebuild"]
         res = w.plain_shell(*argv, "--wait", "0")
     finally:
+        holder.stdin.close()
         holder.kill()
         holder.wait()
     assert res.returncode == (200 if pinned else 1), res.stderr
@@ -408,8 +411,8 @@ def test_an_unreadable_live_refuses_under_to_never_a_wait(dc, dc_ready, capsys, 
     real_resolve = dc.core.Repo.resolve
 
     def resolve(self, ref):
-        # Only the candidate check's own read: the preflight's earlier reads of
-        # `live` are AM-7's "could not be established" waits.
+        # Only the candidate check's own read (the preflight's earlier reads
+        # refuse too under --to, AM-10: test_a_local_read_failing_under_to_refuses_never_waits).
         caller = sys._getframe(1).f_code.co_name
         if ref == dc.core.LIVE_REF and caller == "_refuse_candidates_present":
             raise dc.core.Unknown("git cannot tell what refs/heads/live names")
@@ -421,3 +424,56 @@ def test_an_unreadable_live_refuses_under_to_never_a_wait(dc, dc_ready, capsys, 
     assert "carries candidate merges is not known" in capsys.readouterr().err
     monkeypatch.undo()
     assert _snapshot(w) == before
+
+
+# (caller, ref) pairs: a real git read failing, keyed by the function asking.
+_LOCAL_READS = [
+    ("read_source", "HEAD"),  # before the fetch: the command's baseline
+    ("read_source", "refs/heads/live"),  # before the fetch: `live`'s history
+    ("cmd_rebuild", "refs/remotes/origin/main"),  # after the fetch: what it fetched
+    ("_pin", "HEAD"),  # after the fetch: the pin rule's input (AM-10)
+]
+
+
+@pytest.mark.parametrize(("caller", "ref"), _LOCAL_READS)
+def test_a_local_read_failing_under_to_refuses_never_waits(dc, dc_ready, capsys, monkeypatch, caller, ref):
+    """AM-10: under --to only the rebuild's own fetch is a wait (200); any local
+    read git cannot answer, before or after the fetch, is a refusal, exit 1."""
+    w = dc_ready
+    _live_on_base(w, dc)
+    m1 = w.advance_main({"m1.txt": "1\n"})
+    before = _snapshot(w)
+    real_resolve = dc.core.Repo.resolve
+    hit = []
+
+    def resolve(self, name):
+        if sys._getframe(1).f_code.co_name == caller and name == ref:
+            hit.append(name)
+            raise dc.core.Unknown(f"git cannot tell what {name} names")
+        return real_resolve(self, name)
+
+    monkeypatch.setattr(dc.core.Repo, "resolve", resolve)
+    capsys.readouterr()
+    assert w.run(dc, "rebuild", "--to", m1) == 1
+    assert hit, f"{caller} never read {ref}"
+    assert "under --to this is a refusal, not a wait" in capsys.readouterr().err
+    monkeypatch.undo()
+    assert _snapshot(w) == before
+
+
+def test_without_to_a_failing_local_read_keeps_its_old_message(dc, dc_ready, capsys, monkeypatch):
+    """Without --to nothing changes, the message included."""
+    w = dc_ready
+    _live_on_base(w, dc)
+    real_resolve = dc.core.Repo.resolve
+
+    def resolve(self, name):
+        if sys._getframe(1).f_code.co_name == "read_source" and name == "HEAD":
+            raise dc.core.Unknown("git cannot tell what HEAD names")
+        return real_resolve(self, name)
+
+    monkeypatch.setattr(dc.core.Repo, "resolve", resolve)
+    capsys.readouterr()
+    assert w.run(dc, "rebuild") == 1
+    err = capsys.readouterr().err
+    assert "could not be established" in err and "refusal, not a wait" not in err
