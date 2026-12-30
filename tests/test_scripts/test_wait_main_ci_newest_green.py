@@ -206,7 +206,7 @@ def test_no_passing_run_in_every_window_exits_4(line, monkeypatch):
         "ssh://git@github.com/acme/widget.git",
         "ssh://git@github.com:22/acme/widget.git",
         "ssh://git@ssh.github.com:443/acme/widget.git",
-        "https://x-access-token:s3cr3t@github.com/acme/widget.git",
+        "https://x-access-token:s3cr3t@github.com/acme/widget.git",  # pragma: allowlist secret
         "http://github.com/acme/widget",
         "https://www.github.com/acme/widget.git",
         "https://GitHub.com/acme/widget.git",
@@ -244,7 +244,7 @@ def test_a_credential_in_the_remote_url_is_never_printed(line, capsys, monkeypat
         "remote",
         "set-url",
         "origin",
-        "https://x-access-token:s3cr3t@github.com/acme/widget.git",
+        "https://x-access-token:s3cr3t@github.com/acme/widget.git",  # pragma: allowlist secret
     )
     _cli(line, monkeypatch, [_run(9, c4)], "--remote", "origin")
     out = capsys.readouterr()
