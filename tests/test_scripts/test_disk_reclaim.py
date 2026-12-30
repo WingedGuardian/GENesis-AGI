@@ -8,7 +8,9 @@ the remediation registry relies on to escalate a stuck disk.
 import fcntl
 import importlib.util
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -175,10 +177,11 @@ class TestLastResortTier:
     def test_uv_cache_is_never_a_target(self):
         # Running `uv run`/`uvx` tools load files from it (#6030). A target
         # inside it, or an ancestor of it (~/.cache), would delete it too.
-        uv = (_mod.HOME / ".cache" / "uv").resolve()
+        # Compared as written: resolving would make the result depend on the
+        # symlinks of the machine running the test.
+        uv = _mod.HOME / ".cache" / "uv"
         for t in _mod._CACHE_TARGETS:
-            p = t.path.resolve()
-            assert p != uv and uv not in p.parents and p not in uv.parents, t
+            assert t.path != uv and uv not in t.path.parents and t.path not in uv.parents, t
 
     def test_retired_gitnexus_index_is_preserved_for_rollback(self):
         assert all(t.path.name != ".gitnexus" for t in _mod._CACHE_TARGETS)
@@ -475,3 +478,139 @@ def test_log_plain_output_unchanged():
         _mod._log("plain message")
     assert "plain message" in buf.getvalue()
     assert "\\u" not in buf.getvalue()
+
+
+# ─── --report-largest: what holds the disk (#6030) ───────────────────────
+
+
+def _sized_home(tmp_path: Path, extra: dict[str, int] | None = None) -> Path:
+    """A HOME whose depth-2 directories have well-separated sizes."""
+    home = tmp_path / "home"
+    sizes = {"a/big": 400_000, "b/mid": 200_000, ".cache/uv": 100_000, "a/small": 20_000}
+    for rel, size in {**sizes, **(extra or {})}.items():
+        (home / rel).mkdir(parents=True)
+        (home / rel / "f.bin").write_bytes(b"x" * size)
+    return home
+
+
+def _snapshot(root: Path) -> list[tuple[str, int]]:
+    return sorted(
+        (str(p.relative_to(root)), p.lstat().st_size if p.is_file() else -1)
+        for p in root.rglob("*")
+    )
+
+
+def _report(home: Path, capsys, *argv: str) -> tuple[int, list[str]]:
+    with (
+        patch.object(_mod.sys, "argv", ["disk_reclaim.py", "--report-largest", *argv]),
+        patch.object(_mod, "HOME", home),
+    ):
+        rc = _mod.main()
+    return rc, capsys.readouterr().out.splitlines()
+
+
+def _listed(lines: list[str]) -> list[str]:
+    """The REPORT lines' paths in the order printed (`REPORT: <n> <unit> <path>`)."""
+    return [ln.split(" ", 3)[3] for ln in lines if ln.startswith("REPORT: ")]
+
+
+class TestReportLargest:
+    def test_lists_the_largest_depth_two_directories_largest_first(self, tmp_path, capsys):
+        home = _sized_home(tmp_path, {"a/big/deeper": 50_000})
+        rc, lines = _report(home, capsys)
+        assert rc == 0
+        # Depth 1 (a, b, .cache) and depth 3 (a/big/deeper) are never listed.
+        assert _listed(lines) == ["a/big", "b/mid", ".cache/uv", "a/small"]
+        assert lines[0].startswith("DISK: ") and "% used" in lines[0]
+        assert lines[-1].startswith("UVCACHE: ") and lines[-1].endswith(" .cache/uv")
+        # Relative to HOME throughout: an absolute home path in an owner alert
+        # is quarantined by the outbound content scan on some channels.
+        assert not [ln for ln in lines if str(home) in ln or str(tmp_path) in ln]
+
+    def test_at_most_ten_directories_are_listed(self, tmp_path, capsys):
+        home = _sized_home(tmp_path, {f"many/d{i:02d}": 30_000 + 8_000 * i for i in range(12)})
+        _rc, lines = _report(home, capsys)
+        listed = _listed(lines)
+        assert len(listed) == 10
+        assert listed[0] == "a/big" and "a/small" not in listed
+
+    def test_deletes_and_writes_nothing_even_with_apply(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        target = CacheTarget("a cache inside home", home / "a" / "small", "cheap")
+        before = _snapshot(tmp_path)
+        with patch.object(_mod, "_CACHE_TARGETS", [target]):
+            rc, lines = _report(home, capsys, "--apply", "--if-above", "0")
+        assert rc == 0 and _listed(lines)
+        # tmp_path also holds the redirected LOG_DIR: no log file appeared.
+        assert _snapshot(tmp_path) == before
+
+    def test_uv_cache_line_says_absent_or_unknown(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        shutil.rmtree(home / ".cache" / "uv")
+        _rc, lines = _report(home, capsys)
+        assert lines[-1] == "UVCACHE: absent"
+        # Present but not walked (du lists no symlink): unknown, never absent.
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (home / ".cache" / "uv").symlink_to(elsewhere)
+        _rc, lines = _report(home, capsys)
+        assert lines[-1] == "UVCACHE: unknown"
+
+    def test_a_newline_in_a_name_stays_on_one_line(self, tmp_path, capsys):
+        home = _sized_home(tmp_path, {"a/odd\nname": 300_000})
+        _rc, lines = _report(home, capsys)
+        assert _listed(lines) == ["a/big", "a/odd\\nname", "b/mid", ".cache/uv", "a/small"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 directory")
+    def test_an_unreadable_directory_does_not_lose_the_listing(self, tmp_path, capsys):
+        home = _sized_home(tmp_path, {"b/locked": 50_000})
+        locked = home / "b" / "locked"
+        locked.chmod(0)
+        try:
+            # Guard the guard: du really does fail on this tree.
+            assert subprocess.run(["du", "-s", str(home)], capture_output=True).returncode != 0
+            rc, lines = _report(home, capsys)
+        finally:
+            locked.chmod(0o700)
+        assert rc == 0
+        assert _listed(lines)[:2] == ["a/big", "b/mid"]
+
+    def test_a_symlinked_home_is_listed(self, tmp_path, capsys):
+        link = tmp_path / "homelink"
+        link.symlink_to(_sized_home(tmp_path))
+        _rc, lines = _report(link, capsys)
+        assert _listed(lines) == ["a/big", "b/mid", ".cache/uv", "a/small"]
+
+    def test_a_listing_that_times_out_says_so(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        boom = subprocess.TimeoutExpired(cmd="du", timeout=1)
+        with patch.object(_mod.subprocess, "run", side_effect=boom) as run:
+            rc, lines = _report(home, capsys)
+        assert run.call_args.kwargs["timeout"] == 7200
+        assert rc == 0
+        assert lines[1:] == ["REPORT: size listing timed out", "UVCACHE: unknown"]
+
+    def test_a_du_that_cannot_be_started_says_unavailable(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        with patch.object(_mod.subprocess, "run", side_effect=FileNotFoundError("du")):
+            rc, lines = _report(home, capsys)
+        assert rc == 0
+        assert lines[1:] == ["REPORT: size listing unavailable", "UVCACHE: unknown"]
+
+    def test_a_listing_with_no_sizes_says_unavailable(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        failed = subprocess.CompletedProcess(args=["du"], returncode=1, stdout=b"", stderr=b"")
+        with patch.object(_mod.subprocess, "run", return_value=failed):
+            rc, lines = _report(home, capsys)
+        assert rc == 0
+        assert lines[1:] == ["REPORT: size listing unavailable", "UVCACHE: unknown"]
+
+    def test_home_on_another_filesystem_is_said_not_summed(self, tmp_path, capsys):
+        home = _sized_home(tmp_path)
+        with patch.object(_mod, "MOUNT", str(home)):
+            _rc, same = _report(home, capsys)
+        with patch.object(_mod, "MOUNT", "/proc"):
+            _rc, other = _report(home, capsys)
+        assert " under the home directory" in same[0] and "another filesystem" not in same[0]
+        assert "another filesystem" in other[0]
+        assert _listed(other) == _listed(same)
