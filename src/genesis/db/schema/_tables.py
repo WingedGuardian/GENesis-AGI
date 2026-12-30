@@ -2608,13 +2608,13 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             id                TEXT PRIMARY KEY,             -- uuid4 hex
             created_at        TEXT NOT NULL DEFAULT (datetime('now')),
             status            TEXT NOT NULL CHECK (status IN ('healthy', 'degraded', 'unknown')),
-            probes_total      INTEGER,                      -- golden cases attempted
+            probes_total      INTEGER,                      -- measured golden cases, excluding errors
             probes_hit        INTEGER,                      -- cases where an expected id was retrieved
             hit_rate          REAL,                         -- probes_hit / probes_total
             mean_rr           REAL,                         -- mean reciprocal rank of first expected hit
             baseline_hit_rate REAL,                         -- trailing-window mean, NULL during observation
             drift             REAL,                         -- baseline_hit_rate - hit_rate, NULL if no baseline
-            details_json      TEXT,                         -- per-case {id, hit, rank}
+            details_json      TEXT,                         -- per-case {id, hit, rank} or error with null hit
             unknown_reason    TEXT,                         -- set iff status='unknown'
             duration_ms       INTEGER
         )

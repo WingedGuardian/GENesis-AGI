@@ -88,9 +88,11 @@ async def test_too_small_golden_is_unknown(tmp_path):
     res = await run_recall_probe(
         db=conn, retriever=FakeRetriever({}), golden_path=gp, min_golden_for_status=5
     )
+    await conn.close()
     assert res.status == "unknown"
     assert res.unknown_reason == "golden_set_too_small"
-    await conn.close()
+    assert res.probes_total == 0
+    assert res.details == []
 
 
 async def test_retriever_none_is_unknown(tmp_path):

@@ -134,7 +134,6 @@ async def run_recall_probe(
     if len(golden) < min_golden_for_status:
         return RecallProbeResult(
             status="unknown",
-            probes_total=len(golden),
             unknown_reason="golden_set_too_small",
             duration_ms=_elapsed(),
         )
