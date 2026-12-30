@@ -130,3 +130,68 @@ async def test_a_missing_key_is_named_in_the_error(monkeypatch, backend):
     assert out["error"] == f"{_KEYS[backend]} is not set"
     assert out["backend_used"] is None
     assert out["backend_tried"] == backend
+
+
+async def test_perplexity_returns_wrapped_answer_and_results(monkeypatch):
+    """Perplexity branch: answer is synthesized text (not repr), results contain
+    citations as SearchResult items, both wrapped with WEB_SEARCH markers."""
+    from unittest.mock import MagicMock, patch
+
+    from genesis.mcp.health import web_tools
+    from genesis.research.types import SearchResult
+
+    answer_text = "This is the synthesized answer from Perplexity API."
+
+    # Construct realistic SearchResult items as returned by PerplexityAdapter.search()
+    results_data = [
+        SearchResult(
+            title="Perplexity Answer",
+            url="https://example.com/page1",
+            snippet=answer_text,
+            source="perplexity",
+            score=1.0,
+        ),
+        SearchResult(
+            title="Citation 2",
+            url="https://example.com/page2",
+            snippet="",
+            source="perplexity",
+            score=0.5,
+        ),
+    ]
+
+    mock_adapter = MagicMock()
+    mock_adapter.invoke = AsyncMock(
+        return_value=MagicMock(
+            success=True,
+            data=results_data,
+            latency_ms=123.45,
+            provider_name="perplexity",
+        )
+    )
+
+    with patch("genesis.research.perplexity.PerplexityAdapter", return_value=mock_adapter):
+        out = await web_tools._impl_web_search("q", backend="perplexity", max_results=1)
+
+    # The documented result maximum is forwarded to the adapter, not dropped.
+    assert mock_adapter.invoke.await_args.args[0]["max_results"] == 1
+
+    # answer should be the synthesized text, wrapped as untrusted content
+    assert out["answer"] is not None
+    assert "external-content" in out["answer"]
+    assert "untrusted data" in out["answer"]
+    # Exactly the wrapped plain text, not a wrapped repr of the result list
+    assert out["answer"] == web_tools._SANITIZER.wrap_content(
+        answer_text, web_tools.ContentSource.WEB_SEARCH
+    )
+
+    # results should be non-empty list of SearchResult items
+    assert out["results"]  # non-empty
+    assert len(out["results"]) == 2
+    # Each result should have wrapped snippet
+    for r in out["results"]:
+        assert "external-content" in r["snippet"]
+        assert "untrusted data" in r["snippet"]
+    # First result should have the answer text as snippet
+    assert out["results"][0]["title"] == "Perplexity Answer"
+    assert out["results"][0]["snippet"] != ""
