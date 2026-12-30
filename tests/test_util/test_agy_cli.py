@@ -605,6 +605,11 @@ async def test_the_run_is_in_a_named_scope_that_is_killed_however_it_ends(
     assert re.fullmatch(r"genesis-agy-[0-9a-f]{32}", unit), unit
     assert prefix[:4] == ["--user", "--scope", "--quiet", "--collect"]
     assert "--slice=app.slice" in prefix
+    # systemd uses the command line as the scope's description and logs it on
+    # start; a fixed description keeps the prompt out of the journal.
+    (described,) = [a for a in prefix if a.startswith("--description=")]
+    assert described == f"--description={agy_cli.SCOPE_DESCRIPTION}"
+    assert "PROMPT" not in described
     assert [prefix[i + 1] for i, a in enumerate(prefix) if a == "-p"] == list(_SCOPE_PROPERTIES)
     assert command == [str(fake.dir / "fake-cli"), *_seen(fake)["argv"]]
     assert killed == [unit]

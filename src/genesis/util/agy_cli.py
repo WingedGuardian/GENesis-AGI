@@ -59,6 +59,8 @@ MAX_STREAM_BYTES = 16 * 1024 * 1024
 #: The run's transient scope is named with this and a random hex id. Not the
 #: hostmetrics job prefix: those scopes are counted as admitted jobs.
 SCOPE_PREFIX = "genesis-agy-"
+#: The run's scope description, which systemd logs when the scope starts.
+SCOPE_DESCRIPTION = "Genesis second opinion"
 #: Bound on killing the run's scope through the user manager (a local D-Bus
 #: round trip, two when the scope is already gone).
 SCOPE_KILL_BOUND_S = 2
@@ -446,6 +448,10 @@ async def _scoped(args: list[str], env: dict[str, str]) -> tuple[list[str], str]
     # The builder asks systemd-run about an option each time: a process, so
     # not on the event loop.
     scoped = await asyncio.to_thread(scope_argv, unit, list(_SCOPE_PROPERTIES), "app.slice", *args)
+    # systemd takes the command line as the scope's description and writes it
+    # to the journal when the scope starts; the prompt is on that command line,
+    # so the scope gets a fixed description instead (measured on systemd 255).
+    scoped.insert(scoped.index("--"), f"--description={SCOPE_DESCRIPTION}")
     return scoped, unit
 
 
