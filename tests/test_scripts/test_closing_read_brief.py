@@ -262,3 +262,32 @@ def test_the_build_skill_points_at_the_same_rule():
         " never one it dispatches",
     ):
         assert needle in paragraph, f"the build skill no longer says: {needle}"
+
+
+def test_an_authors_own_read_never_starts_an_incremental_read_or_carries():
+    section = _step_1a()
+    for needle in (
+        "The whole diff on a first read, and on the first `checker=other` read.",
+        "A read posted with `--checker author-review` is the builder's own: no"
+        " `checker=other` read starts from its head or carries its verdict",
+        "since the head the last `checker=other` read names",
+        "every human comment since the last `checker=other` delivery read",
+        "A delivery marker with `checker=author-review` in its header (the header"
+        " line may follow an `(aside)` line) is the builder's own claim: take no"
+        " verdict, DONE line, `Asked:` line or answered question from it.",
+    ):
+        assert needle in section, f"step 1a no longer says: {needle}"
+    assert "every human comment since the last delivery read" not in section, (
+        "step 4's comment window must start at the same `checker=other` read as"
+        " sub-step 5's incremental read"
+    )
+
+
+def test_the_delivery_brief_fetches_a_tracker_row_basis_itself():
+    text = _norm(BRIEFS["delivery read"].read_text(encoding="utf-8"))
+    assert (
+        "When the PR's basis is a `Ledger:` or `Follow-up:` row, read that row's text"
+        " yourself by its id, read-only, from the install's database" in text
+        and "`sqlite3 -readonly ~/genesis/data/genesis.db`" in text
+        and "when you cannot read it, the verdict is UNCLEAR." in text
+    ), "the delivery brief no longer tells the reader to fetch a tracker-row basis"

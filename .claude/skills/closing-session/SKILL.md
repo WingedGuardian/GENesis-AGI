@@ -514,16 +514,23 @@ comment and label moves it.
    owner's yes (the loop's step 4). An older issue with no `Stated:` line at all is not a
    proposal: record `intended=n/a`.
 4. **Read the PR body, the commit messages and every human comment since the
-   last delivery read**, on the PR and on the issue: what the PR claims, where
+   last `checker=other` delivery read**, on the PR and on the issue. A
+   delivery marker with `checker=author-review` in its header (the header
+   line may follow an `(aside)` line) is the builder's own claim: take no
+   verdict, DONE line, `Asked:` line or answered question from it. Read for
+   what the PR claims, where
    it says it departs from the issue, every question the author asks, every
    claim of "fixed". A question counts as answered when a maintainer replied to
    it on the issue or the PR. A claim of "fixed", in a comment or a commit
    message, that the diff does not show is a delivery defect: quote both.
 5. **Read the diff**, and as much unchanged code in the touched files and their
-   direct callers as a point needs. The whole diff on a first read. After that,
-   read only the change in the PR's OWN contribution since the head the last
-   read names, never the raw `old..new` diff (a merge of main puts all of
-   main's commits in that). Set `B=origin/<the PR's baseRefName>`, then
+   direct callers as a point needs. The whole diff on a first read, and on the
+   first `checker=other` read. A read posted with `--checker author-review` is
+   the builder's own: no `checker=other` read starts from its head or carries
+   its verdict (on a self-attestable PR the builder's own read still stands,
+   sub-step 7). After that, read only the change in the PR's OWN contribution
+   since the head the last `checker=other` read names, never the raw
+   `old..new` diff (a merge of main puts all of main's commits in that). Set `B=origin/<the PR's baseRefName>`, then
    `git fetch origin <old-head> <new-head> <baseRefName>` (fetching a commit by
    SHA works for a force-pushed-out head while GitHub keeps it), then compare
    the two own contributions with blob ids and line numbers blanked, since a
