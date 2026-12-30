@@ -1149,10 +1149,11 @@ else
 fi
 
 # Register code intelligence tools as MCP servers
+# An existing Claude account can outlive the CLI or use a different PATH.
+# shellcheck source=lib/mcp_register.sh
+. "$SCRIPT_DIR/lib/mcp_register.sh"
+_warn_legacy_graph_clients
 if command -v claude &>/dev/null; then
-    # shellcheck source=lib/mcp_register.sh
-    . "$SCRIPT_DIR/lib/mcp_register.sh"
-    _warn_legacy_graph_clients
     _serena_registration_available && \
         _register_serena "$REPO_DIR"
     # grep-app (grep.app) — literal/regex code search over ~1M public GitHub

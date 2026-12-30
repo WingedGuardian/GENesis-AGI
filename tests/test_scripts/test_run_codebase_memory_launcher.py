@@ -81,16 +81,21 @@ def test_launcher_custom_literal_interpreter_reaches_actual_helper(tmp_path, lit
 
 
 @pytest.mark.parametrize("renderer", ["install.sh", "bootstrap.sh"])
+@pytest.mark.parametrize("with_cli", [True, False], ids=["with-cli", "without-cli"])
 @pytest.mark.parametrize("existing", ["absent", "user", "project", "both", "unreadable"])
 def test_graph_client_registration_loop_leaves_account_migration_to_operator(
-    tmp_path, renderer, existing
+    tmp_path, renderer, with_cli, existing
 ):
     import json
 
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
     log = tmp_path / "claude.log"
-    _write_exec(fakebin / "claude", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+    if with_cli:
+        _write_exec(fakebin / "claude", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+    else:
+        # Keep the account readable without discovering the host's Claude CLI.
+        (fakebin / "python3").symlink_to(sys.executable)
     home = tmp_path / "home"
     home.mkdir()
     (home / ".genesis").mkdir()
@@ -118,7 +123,7 @@ def test_graph_client_registration_loop_leaves_account_migration_to_operator(
     else:
         start = source.index("# --- MCP Server Registration (Code Intelligence) ---")
         end = source.index("# --- Code Intelligence Indexing ---", start)
-    env = {"PATH": str(fakebin) + ":" + _SYSTEM_PATH, "HOME": str(home),
+    env = {"PATH": str(fakebin) + (":" + _SYSTEM_PATH if with_cli else ""), "HOME": str(home),
            "SCRIPT_DIR": str(_REPO_ROOT / "scripts"), "REPO_DIR": str(tmp_path),
            "GENESIS_ROOT": str(tmp_path), "GENESIS_GREP_MCP_URL": ""}
     # The update path truncates bootstrap's stdout and flushes this file later.

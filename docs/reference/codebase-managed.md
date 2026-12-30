@@ -29,7 +29,8 @@ entry from the checkout's `.mcp.json` with the normal deploy backup. Codex's
 project GitNexus profile is disabled. No graph binary or database is deleted.
 
 Account and project-local overrides can still launch clients. The installer
-warns about Claude user and project-local entries in `~/.claude.json`.
+checks `~/.claude.json` for Claude user and project-local entries and warns
+about them even when `claude` is missing from the installer's `PATH`.
 Bootstrap includes those warnings in the update summary. Operators migrating
 an existing account should back up its configuration privately, then review
 each scope.
