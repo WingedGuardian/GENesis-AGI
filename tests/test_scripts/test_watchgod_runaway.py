@@ -1883,3 +1883,57 @@ def test_a_timed_out_disappearance_probe_defers_the_followup(box):
     assert "AFTER_PROBE=1" in out.stdout, out.stdout
     elapsed = int(out.stdout.split("ELAPSED=")[1].split()[0])
     assert elapsed < 10, out.stdout
+
+
+def test_exit_followup_rearms_paging_for_a_later_writer(box):
+    """After writer 201 exits and the all-clear follow-up fires, a later writer
+    202 reopening the file and growing it triggers a new critical page."""
+    f = _file(box, "out.log", 60)
+    _holder(box, 201, f, comm="python", ppid=200)
+    _stat(box, 201, "python", 200, 2010)
+    dom = _domain(box, 200)
+    _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        rm -rf '{box["proc"]}/201'
+        wg_runaway_check '{dom}'
+        dd if=/dev/zero bs=1048576 count=20 >> '{f}' 2>/dev/null
+        mkdir -p '{box["proc"]}/202/fd' '{box["proc"]}/202/fdinfo'
+        ln -s '{f}' '{box["proc"]}/202/fd/3'
+        printf 'flags:\t0100001\n' > '{box["proc"]}/202/fdinfo/3'
+        printf 'python\n' > '{box["proc"]}/202/comm'
+        printf '202 (python) S 200 202 202 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 2020 0 0\n' > '{box["proc"]}/202/stat'
+        sleep 1
+        wg_runaway_check '{dom}'
+        """,
+    )
+    pages_after = _pages(box)
+    crits = [p for p in pages_after if p["severity"] == "critical"]
+    infos = [p for p in pages_after if p["severity"] == "info"]
+    assert len(infos) == 1, pages_after
+    assert len(crits) == 2, pages_after
+
+
+def test_truncation_preserves_pending_exit_followup(box):
+    """Truncating a paged file while its writer is still alive resets the growth
+    episode but preserves the pending writer-exit follow-up until the writer exits."""
+    f = _file(box, "out.log", 60)
+    _holder(box, 201, f, comm="python", ppid=200)
+    _stat(box, 201, "python", 200, 2010)
+    dom = _domain(box, 200)
+    _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        truncate -s $((20 * 1048576)) '{f}'
+        wg_runaway_check '{dom}'
+        rm -rf '{box["proc"]}/201' '{f}'
+        wg_runaway_check '{dom}'
+        """,
+    )
+    pages = _pages(box)
+    assert len(pages) == 2, pages
+    assert pages[0]["severity"] == "critical"
+    assert pages[1]["severity"] == "info"
+    assert "writer exited" in pages[1]["title"].lower()

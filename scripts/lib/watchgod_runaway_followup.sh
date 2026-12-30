@@ -13,11 +13,17 @@ _rw_gen_holders() {
     # floor must not hide a replacement writer that truncated a paged file
     # under it (review finding). Same bounded walk and status convention as
     # _rw_scan ("#rc <status>" last; above 1 means the walk did not complete).
-    local proc="${DG_PROC:-/proc}" key path pid fd listing rc=0 want="${1%:*}"
+    local proc="${DG_PROC:-/proc}" key path pid fd listing rc=0 want="${1%:*}" want_birth="${1##*:}" cur_birth
     listing="$(timeout -k 2 "$DG_RUNAWAY_SCAN_TIMEOUT_S" find -L "$proc"/[0-9]*/fd -mindepth 1 -maxdepth 1 -type f \
                    -printf '%D:%i %p\n' 2>/dev/null)" || rc=$?
     while read -r key path; do
         [[ -n "$key" && "$key" == "$want" ]] || continue
+        if [[ "$want_birth" =~ ^[1-9][0-9]*$ ]]; then
+            cur_birth="$(stat -L -c '%W' -- "$path" 2>/dev/null || true)"
+            if [[ "$cur_birth" =~ ^[1-9][0-9]*$ && "$cur_birth" != "$want_birth" ]]; then
+                continue
+            fi
+        fi
         [[ "$path" =~ /([0-9]+)/fd/([0-9]+)$ ]] || continue
         pid="${BASH_REMATCH[1]}"; fd="${BASH_REMATCH[2]}"
         _rw_writer "$pid" "$fd" || continue
@@ -76,10 +82,11 @@ _rw_writer_exit_followup() {
     # poll's) from wg_runaway_check's scope.
     local now="$1" walk_ok="$2" pg="$3"
     (( walk_ok )) || return 0
-    local gen writers w pid st all_departed numeric seen gone_file probe_unknown probe_rc stopped when spath fileline body title pkey closedkey raw cur_writers pf cpid cst cw
+    local gen writers w pid st all_departed numeric seen gone_file probe_unknown probe_rc stopped when spath fileline body title pkey closedkey raw cur_writers pf cpid cst cw page_ep
     for gen in "${!_RW_PAGE_WRITERS[@]}"; do
-        [[ -n "${_RW_PAGED[$gen]:-}" ]] || continue
-        closedkey="${gen}${pg}:${_RW_EP[$gen]:-0}"
+        [[ -n "${_RW_PAGE_WRITERS[$gen]:-}" ]] || continue
+        page_ep="${_RW_PAGE_EP[$gen]:-}"
+        closedkey="${gen}${pg}:${page_ep:-0}"
         [[ -z "${_RW_PAGE_CLOSED[$closedkey]:-}" ]] || continue
         writers="${_RW_PAGE_WRITERS[$gen]}"
         seen=0
@@ -204,11 +211,17 @@ _rw_writer_exit_followup() {
         body="Update on ${spath}: the writer exited at ${when}; ${fileline}. Nothing needs to be stopped for it any more."
         title="Runaway file writer exited: ${spath##*/}"
         pkey="watchgod:runaway:${gen}"
-        [[ -n "${_RW_EP[$gen]:-}" ]] && pkey+=":e${_RW_EP[$gen]}"
+        [[ -n "$page_ep" ]] && pkey+=":e${page_ep}"
         pkey+=":writer-exited"
         if _wg_page info "$title" "$body" "$pkey" "writer exited for runaway ${spath}"; then
             _RW_PAGE_CLOSED[$closedkey]=1
-            unset "_RW_GONE_POLLS[$gen]"
+            unset "_RW_PAGE_WRITERS[$gen]" "_RW_PAGE_PATH[$gen]" "_RW_PAGE_EP[$gen]" "_RW_GONE_POLLS[$gen]"
+            # Re-arm runaway paging so a later writer reopening and growing this
+            # file triggers a new critical page with a fresh episode key.
+            if [[ "${_RW_EP[$gen]:-}" == "$page_ep" ]]; then
+                unset "_RW_PAGED[$gen]" "_RW_DUE[$gen]" "_RW_DUE[${gen}_observe]"
+                _RW_EP[$gen]="$now"
+            fi
             log INFO "runaway file ${spath}: writer exited at ${when}; ${fileline}"
         fi
     done

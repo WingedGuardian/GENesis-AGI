@@ -162,7 +162,7 @@ declare -gA _RW_LINKS=() _RW_DUE=()
 # generation and mode/episode ("<gen><mode tag>:<episode>"): its follow-up
 # has been sent. _RW_GONE_POLLS counts consecutive polls with every paged
 # writer gone, the file unseen and still on disk (see the follow-up below).
-declare -gA _RW_PAGE_WRITERS=() _RW_PAGE_PATH=() _RW_PAGE_CLOSED=() _RW_GONE_POLLS=()
+declare -gA _RW_PAGE_WRITERS=() _RW_PAGE_PATH=() _RW_PAGE_EP=() _RW_PAGE_CLOSED=() _RW_GONE_POLLS=()
 # Per pid, at page time only: its nearest claude ancestor's pid, and the
 # session that ancestor holds. (Never its command line: see the header.)
 declare -gA _RW_ANCESTOR_CLAUDE=() _RW_ANCESTOR_SESSION=()
@@ -446,11 +446,11 @@ wg_deleted_holders() {
 }
 
 _rw_episode_open() {
-    # $1 generation, $2 now. The file's episode ended: page it again from here.
-    unset "_RW_PAGED[$1]" "_RW_DUE[$1]" "_RW_DUE[${1}_observe]" \
-          "_RW_PAGE_WRITERS[$1]" "_RW_PAGE_PATH[$1]" "_RW_GONE_POLLS[$1]"
-    local k
-    for k in "${!_RW_PAGE_CLOSED[@]}"; do [[ "$k" == "$1"* ]] && unset "_RW_PAGE_CLOSED[$k]"; done
+    # $1 generation, $2 now. The file's growth episode ended: page it again from here.
+    # Keep pending exit follow-up tracking (_RW_PAGE_WRITERS/_PATH/_EP) intact so
+    # truncating a paged file while its writer is still alive does not drop the
+    # closure update when that writer later exits.
+    unset "_RW_PAGED[$1]" "_RW_DUE[$1]" "_RW_DUE[${1}_observe]"
     _RW_EP[$1]="$2"
 }
 
@@ -763,6 +763,7 @@ wg_runaway_check() {
             done
             _RW_PAGE_WRITERS[$gen]="$pw"
             _RW_PAGE_PATH[$gen]="${path% (deleted)}"
+            _RW_PAGE_EP[$gen]="${_RW_EP[$gen]:-}"
             unset "_RW_PAGE_CLOSED[${gen}${pg}:${_RW_EP[$gen]:-0}]" "_RW_GONE_POLLS[$gen]"
             log WARN "runaway file ${spath} (${size_mb} MB; ${why}); writers: ${holders[*]}"
         else
@@ -790,7 +791,7 @@ wg_runaway_check() {
             (( now - ${_RW_LAST[$gen]} > ttl )) || continue
             unset "_RW_LAST[$gen]" "_RW_PAGED[$gen]" "_RW_EP[$gen]" "_RW_PREV[$gen]" "_RW_PREV_AT[$gen]" \
                   "_RW_LINKS[$gen]" "_RW_DUE[$gen]" "_RW_DUE[${gen}_observe]" \
-                  "_RW_PAGE_WRITERS[$gen]" "_RW_PAGE_PATH[$gen]" "_RW_GONE_POLLS[$gen]"
+                  "_RW_PAGE_WRITERS[$gen]" "_RW_PAGE_PATH[$gen]" "_RW_PAGE_EP[$gen]" "_RW_GONE_POLLS[$gen]"
             for k in "${!_RW_PAGE_CLOSED[@]}"; do [[ "$k" == "$gen"* ]] && unset "_RW_PAGE_CLOSED[$k]"; done
             # Its tail markers too (watchgod_act.sh; one per episode).
             for k in "${!_RW_TAILED[@]}"; do [[ "$k" == "$gen:"* ]] && unset "_RW_TAILED[$k]"; done
