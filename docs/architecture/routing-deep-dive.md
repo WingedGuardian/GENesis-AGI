@@ -245,6 +245,19 @@ When `EXCEEDED`: paid providers are skipped (free tier always available).
 Why three periods: a single monthly limit can be exhausted on day one.
 Three periods prevent daily spikes while preserving monthly capacity.
 
+The periods sum `cost_events`, so the gate sees only what was recorded. A paid
+call is priced in this order (`LiteLLMDelegate._price_paid_call`): the amount
+the provider reports it billed (OpenRouter returns it on every response; on a
+bring-your-own-key call, OpenRouter's fee plus the upstream provider's bill),
+recorded as billed unless it is $0 for a call that used tokens; otherwise
+litellm's price, when it is a positive finite number; otherwise the provider's
+model-profile rates, when they give a positive price. With none of those, or
+with no usage object to count tokens from, the cost is recorded as unknown,
+which still writes a `cost_events` row and logs a warning (the router's
+`provider.cost_unknown` event fires when the call reports output tokens). A
+paid call records a known $0 only when it used no tokens; a provider marked
+`free` always records $0 (#6261).
+
 ---
 
 ## Degradation Levels
