@@ -110,6 +110,7 @@ class RemediationRegistry:
         self._notified: set[str] = set()  # this episode's notice is queued
         self._seen_healthy: set[str] = set()  # a HEALTHY evaluation since start
         self._notice_tasks: dict[str, asyncio.Task] = {}  # listing in flight
+        self._closed = False  # aclose() ran: no new notice starts
         self._lock = asyncio.Lock()
         self._outreach_fn = outreach_fn
         self._escalation_callback = None
@@ -364,6 +365,9 @@ class RemediationRegistry:
         The awareness loop calls this on stop, before the runtime closes the
         database a finishing notice would write to.
         """
+        # Shutdown cancels a running tick, but a step that swallowed the cancel
+        # could still reach _start_notice after this snapshot: none starts then.
+        self._closed = True
         tasks = list(self._notice_tasks.values())
         for task in tasks:
             task.cancel()
@@ -374,7 +378,7 @@ class RemediationRegistry:
         self, action: RemediationAction, probe: Any, episode_start: datetime,
     ) -> None:
         """Start this episode's one owner notice, unless it is sent or under way."""
-        if action.name in self._notified or action.name in self._notice_tasks:
+        if self._closed or action.name in self._notified or action.name in self._notice_tasks:
             return
         if self._outreach_fn is None:
             logger.warning(

@@ -807,6 +807,18 @@ class TestIneffectiveNotice:
         await reg.aclose()  # nothing in flight: a no-op
 
     @pytest.mark.asyncio
+    async def test_no_notice_starts_after_aclose(self):
+        # A tick still mid-flight at shutdown reaches an ineffective run after
+        # aclose(): it starts no listing.
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await reg.aclose()
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert not reg._notice_tasks and "report" not in runner.commands
+        outreach.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_without_an_outreach_route_it_warns_once_per_episode(self, caplog):
         reg, runner = _registry(None), _Runner()
         with caplog.at_level("WARNING", logger="genesis.autonomy.remediation"):
