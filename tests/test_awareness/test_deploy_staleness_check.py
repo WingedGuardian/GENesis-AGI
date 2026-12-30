@@ -1227,7 +1227,59 @@ async def test_the_tick_drains_the_spool_through_its_own_connection(db, monkeypa
         "completed_at": "2026-12-29T06:07:30+00:00",
     }
     spool.write(spool.spool_dir(db_path), row)
+    # While an update runs, the row waits: a rollback could restore the
+    # database from a snapshot taken before this write (round-1 finding).
+    monkeypatch.setattr("genesis.env.update_in_progress", lambda: True)
+    await loop._drain_update_history_spool(db)
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0}
+    cur = await db.execute("SELECT count(*) FROM update_history")
+    assert (await cur.fetchone())[0] == 0  # nothing written while an update runs
+    monkeypatch.setattr("genesis.env.update_in_progress", lambda: False)
     await loop._drain_update_history_spool(db)
     cur = await db.execute("SELECT id, new_commit FROM update_history")
     assert [tuple(r) for r in await cur.fetchall()] == [(row["id"], "bbb")]
     assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 0, "bad": 0}
+
+
+async def test_the_tick_keeps_the_file_when_an_update_starts_during_its_drain(db, monkeypatch, tmp_path):
+    """c5100697048: update_in_progress() read False when the tick started and True
+    by the time the row was written; the file stays for a later drain."""
+    import uuid
+
+    from genesis.db import update_history_spool as spool
+
+    db_path = tmp_path / "data" / "genesis.db"
+    monkeypatch.setattr("genesis.env.genesis_db_path", lambda: db_path)
+    await importlib.import_module("genesis.db.migrations.0001_add_update_history").up(db)
+    row = {
+        "id": str(uuid.uuid4()),
+        "old_tag": "v1",
+        "new_tag": "v2",
+        "old_commit": "aaa",
+        "new_commit": "bbb",
+        "status": "success",
+        "rollback_tag": None,
+        "failure_reason": None,
+        "degraded_subsystems": None,
+        "started_at": "2026-12-29T01:00:00-05:00",
+        "completed_at": "2026-12-29T06:07:30+00:00",
+    }
+    spool.write(spool.spool_dir(db_path), row)
+    answers = iter([False, True, True])
+    monkeypatch.setattr("genesis.env.update_in_progress", lambda: next(answers))
+    await loop._drain_update_history_spool(db)
+    cur = await db.execute("SELECT id FROM update_history")
+    assert [r[0] for r in await cur.fetchall()] == [row["id"]]
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0}
+
+
+async def test_an_unreadable_spool_gets_its_own_wording(db, monkeypatch):
+    """c5100697079: never "no rows waiting", never update advice; high, no page."""
+    snap = _snap(["update_history_spool_unreadable"])
+    snap["history_spool"] = {"waiting": None, "bad": None, "unreadable": True}
+    _patch_snapshot(monkeypatch, snap)
+    await loop._check_deploy_staleness(db)
+    rows = await _rows(db)
+    assert [r["priority"] for r in rows] == ["high"]
+    assert "could not be read" in rows[0]["content"]
+    assert "update.sh from" not in rows[0]["content"]

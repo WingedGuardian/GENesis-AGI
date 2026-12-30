@@ -165,12 +165,22 @@ async def _drain_update_history_spool(db) -> None:
     """Best-effort: write update.sh rows left in the spool (genesis.db.update_history_spool)."""
     try:
         from genesis.db.update_history_spool import drain, pending, spool_dir
-        from genesis.env import genesis_db_path
+        from genesis.env import genesis_db_path, update_in_progress
 
         sdir = spool_dir(genesis_db_path())
         if not pending(sdir):
             return
-        written, bad = await drain(db, sdir)
+        if update_in_progress():
+            # An update may roll the database back to its pre-update snapshot;
+            # a row written now would be erased by that restore while its file
+            # is gone. The row waits until the update has finished.
+            return
+        # Asked again after each write: an update that started since the check
+        # above may have taken its snapshot first, so the file is kept.
+        # update_in_progress() errs toward "no update" (right for the watchdog),
+        # so an unreadable state file or an update past its 4 h cutoff can still
+        # read as none here: the window that remains, named rather than closed.
+        written, bad = await drain(db, sdir, keep=update_in_progress)
         if written:
             logger.info("Wrote %d spooled update_history row(s)", written)
         if bad:
@@ -2006,7 +2016,9 @@ _DEPLOY_KIT_STATES = {
 }
 #: update.sh history rows waiting in, or set aside from, the spool beside the
 #: database (genesis.db.update_history_spool): their own wording, never page.
-_DEPLOY_RECORD_CLASSES = frozenset({"update_history_spooled", "update_history_spool_bad"})
+_DEPLOY_RECORD_CLASSES = frozenset(
+    {"update_history_spooled", "update_history_spool_bad", "update_history_spool_unreadable"}
+)
 
 
 def _deploy_record_paragraph(spool: dict) -> str:
@@ -2024,6 +2036,12 @@ def _deploy_record_paragraph(spool: dict) -> str:
             f"{spool['bad']} update.sh history spool file(s) could not be written and were "
             "set aside as .bad in data/update_history_spool; those updates are missing "
             "from the history."
+        )
+    if spool.get("unreadable"):
+        parts.append(
+            "The update.sh history spool in data/update_history_spool could not be read, "
+            "so whether update rows are waiting there is unknown (see the server log); "
+            "a row waiting in it is written only once it can be read."
         )
     return " ".join(parts)
 

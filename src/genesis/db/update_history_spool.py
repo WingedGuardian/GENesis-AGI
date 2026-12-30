@@ -33,8 +33,12 @@ from genesis.db.crud import update_history
 
 SPOOL_DIRNAME = "update_history_spool"
 _BAD_SUFFIX = ".bad"
-#: A spooled row is a handful of short fields; anything larger is not one.
-_MAX_FILE_BYTES = 64 * 1024
+#: The one size bound, enforced by both write() and load(), so the drain never
+#: sets aside a file the recorder wrote. It bounds what a drain reads whole on
+#: the server's event loop; failure_reason is unbounded upstream (a conflict list
+#: can pass 64 KiB), so the bound sits far above any recorder row. A row past it
+#: is not spooled: record() inserts it directly, as when the spool cannot be written.
+_MAX_FILE_BYTES = 16 * 1024 * 1024
 #: update.sh's start-of-run drain is best effort (the server's tick is the
 #: other drainer), so it waits only briefly for a busy database.
 _DRAIN_TIMEOUT_S = 10.0
@@ -58,12 +62,17 @@ def spool_dir(db_path: str | Path) -> Path:
 def write(sdir: Path, row: dict) -> Path:
     """Write *row* atomically to ``<sdir>/<id>.json`` (mode 0600) and return the path."""
     _check(row)
+    data = json.dumps(row, sort_keys=True).encode()
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError(f"row is {len(data)} bytes, past the spool's {_MAX_FILE_BYTES}")
     sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = sdir / f"{row['id']}.json"
     tmp = sdir / f".{row['id']}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, json.dumps(row, sort_keys=True).encode())
+        view = memoryview(data)
+        while view:  # os.write may write fewer bytes than asked
+            view = view[os.write(fd, view) :]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -86,6 +95,12 @@ def _check(row: object) -> dict:
             continue
         if not isinstance(value, str):
             raise ValueError(f"field {key!r} is not a string")
+        try:
+            # SQLite stores UTF-8; a lone surrogate (an undecodable byte from the
+            # environment) would make every insert of this row raise.
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"field {key!r} is not valid UTF-8") from exc
     if not _ID_RE.match(row["id"]):
         raise ValueError("id is not a uuid")
     return row
@@ -179,13 +194,19 @@ def drain_sync(con: sqlite3.Connection, sdir: Path) -> tuple[int, int]:
     return written, bad
 
 
-async def drain(db, sdir: Path) -> tuple[int, int]:
+async def drain(db, sdir: Path, *, keep: Callable[[], bool] | None = None) -> tuple[int, int]:
     """Async twin of :func:`drain_sync` for the server's shared connection.
 
     No rollback on a refused row: on a shared connection a rollback would also
     discard other callers' uncommitted writes. A failed INSERT has undone its
     own statement but left the implicit transaction open, holding the write
-    lock every other process waits on, so it is committed at once."""
+    lock every other process waits on, so it is committed at once.
+
+    *keep*, asked after a row is in the table: True keeps its file. The server
+    passes ``update_in_progress``: an update that began after the caller checked
+    may have taken its database snapshot before this write, and a rollback that
+    restores it would erase the row. A later drain finds the row (only the file
+    goes) or, after a restore, writes it again."""
     written = bad = 0
     if sdir.is_dir():
         _remove_stale_tmp(sdir)
@@ -208,6 +229,8 @@ async def drain(db, sdir: Path) -> tuple[int, int]:
                     continue
             else:
                 written += 1
+        if keep is not None and keep():
+            continue
         path.unlink(missing_ok=True)
     return written, bad
 

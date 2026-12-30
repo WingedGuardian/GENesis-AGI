@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import threading
 import uuid
 from pathlib import Path
@@ -62,22 +63,32 @@ def _rows(db_path: Path) -> list[tuple]:
         con.close()
 
 
-def _hold_write_lock(db_path: Path, seconds: float) -> threading.Event:
-    """Another writer holds the write lock for *seconds* (as the restarted
-    server's open transaction did). Returns an event set once the lock is held."""
-    held = threading.Event()
+def _hold_write_lock(db_path: Path):
+    """Another writer holds the write lock (as the restarted server's open
+    transaction did) until the test releases it, never for a stretch of time.
+    Returns ``(release, stop)``: set ``release`` from inside the code under test
+    (a progress callback) to free the lock there; ``stop()`` frees it and joins
+    the holder. The holder's own 60 s bound only keeps a broken test from
+    hanging the suite."""
+    held, release = threading.Event(), threading.Event()
 
     def run() -> None:
         con = sqlite3.connect(db_path, isolation_level=None)
         con.execute("BEGIN IMMEDIATE")
         held.set()
-        threading.Event().wait(seconds)
+        release.wait(60)
         con.execute("ROLLBACK")
         con.close()
 
-    threading.Thread(target=run, daemon=True).start()
+    holder = threading.Thread(target=run, daemon=True)
+    holder.start()
     assert held.wait(5)
-    return held
+
+    def stop() -> None:
+        release.set()
+        holder.join(10)
+
+    return release, stop
 
 
 def test_record_writes_the_row_and_leaves_no_spool_file(tmp_path):
@@ -93,8 +104,14 @@ def test_record_outlasts_a_lock_held_longer_than_one_attempt(tmp_path):
     no longer loses the row."""
     db_path = _db(tmp_path)
     row = _row()
-    _hold_write_lock(db_path, 3.0)
-    outcome, path = spool.record(db_path, row, attempt_s=1.0, wait_s=15.0)
+    release, stop = _hold_write_lock(db_path)
+    try:
+        # The lock goes only once record() has hit it and said it is retrying.
+        outcome, path = spool.record(
+            db_path, row, attempt_s=1.0, wait_s=15.0, progress=lambda msg: release.set()
+        )
+    finally:
+        stop()
     assert (outcome, path) == ("written", None)
     assert [r[0] for r in _rows(db_path)] == [row["id"]]
 
@@ -102,14 +119,16 @@ def test_record_outlasts_a_lock_held_longer_than_one_attempt(tmp_path):
 def test_a_lock_past_the_deadline_leaves_the_row_spooled_and_a_drain_writes_it_once(tmp_path):
     db_path = _db(tmp_path)
     row = _row(status="rolled_back", failure_reason="health check failed")
-    _hold_write_lock(db_path, 4.0)
-    outcome, path = spool.record(db_path, row, attempt_s=1.0, wait_s=1.0)
+    _, stop = _hold_write_lock(db_path)
+    try:
+        outcome, path = spool.record(db_path, row, attempt_s=1.0, wait_s=1.0)
+    finally:
+        stop()  # held through the whole record() call, released only now
     assert outcome == "spooled"
     assert path == spool.spool_dir(db_path) / f"{row['id']}.json"
     assert json.loads(path.read_text()) == row
     assert path.stat().st_mode & 0o777 == 0o600
     assert _rows(db_path) == []
-    threading.Event().wait(4.5)  # the holder releases
 
     con = sqlite3.connect(db_path)
     try:
@@ -189,8 +208,11 @@ def test_the_drain_command_never_fails_its_caller(tmp_path, capsys, monkeypatch)
     assert len(_rows(db_path)) == 1
     # Busy database: the file stays for the server's tick, exit still 0.
     spool.write(spool.spool_dir(db_path), _row())
-    _hold_write_lock(db_path, 3.0)
-    assert spool._main(["drain", str(db_path)]) == 0
+    _, stop = _hold_write_lock(db_path)
+    try:
+        assert spool._main(["drain", str(db_path)]) == 0
+    finally:
+        stop()
     assert "not drained" in capsys.readouterr().err
     assert spool.counts(spool.spool_dir(db_path))["waiting"] == 1
 
@@ -332,10 +354,119 @@ def test_a_crashed_write_leaves_no_temp_file_behind(tmp_path):
     assert not old.exists() and fresh.exists()
 
 
+def test_text_sqlite_cannot_store_is_refused_or_set_aside_never_stuck(tmp_path):
+    """A lone surrogate (an undecodable byte from the environment) survives
+    JSON but makes every insert raise; it must never wedge the queue."""
+    with pytest.raises(ValueError):
+        spool.write(tmp_path / "s", _row(failure_reason="bad \udcff byte"))
+    db_path = _db(tmp_path)
+    sdir = spool.spool_dir(db_path)
+    sdir.mkdir()
+    poisoned = _row(failure_reason="bad byte")
+    text = json.dumps(poisoned).replace("bad byte", "bad \\udcff byte")
+    (sdir / f"{poisoned['id']}.json").write_text(text)
+    good = _row()
+    spool.write(sdir, good)
+    con = sqlite3.connect(db_path)
+    try:
+        assert spool.drain_sync(con, sdir) == (1, 1)
+    finally:
+        con.close()
+    assert [r[0] for r in _rows(db_path)] == [good["id"]]
+
+
+def test_the_spool_is_never_picked_up_by_git(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "-q", "data/update_history_spool/x.json"],
+        capture_output=True,
+    )
+    assert result.returncode == 0
+
+
 def test_a_busy_retry_reports_progress(tmp_path):
     db_path = _db(tmp_path)
-    _hold_write_lock(db_path, 3.0)
+    release, stop = _hold_write_lock(db_path)
     lines: list[str] = []
-    outcome, _ = spool.record(db_path, _row(), attempt_s=1.0, wait_s=15.0, progress=lines.append)
+
+    def progress(msg: str) -> None:
+        lines.append(msg)
+        release.set()
+
+    try:
+        outcome, _ = spool.record(db_path, _row(), attempt_s=1.0, wait_s=15.0, progress=progress)
+    finally:
+        stop()
     assert outcome == "written"
     assert lines and "database busy" in lines[0]
+
+
+async def test_the_drain_keeps_the_file_when_an_update_began_during_its_write(tmp_path):
+    """c5100697048: the tick checked "no update" and then an update wrote its
+    state and took its snapshot before this insert committed. A rollback restore
+    would then erase the row, so the file stays until a later drain finds the
+    row in a database no restore can replace."""
+    db_path = _db(tmp_path)
+    sdir = spool.spool_dir(db_path)
+    row = _row()
+    path = spool.write(sdir, row)
+    async with aiosqlite.connect(db_path) as db:
+        assert await spool.drain(db, sdir, keep=lambda: True) == (1, 0)
+        assert spool.pending(sdir) == [path]
+        # The rollback restored the pre-update snapshot: the row is gone again.
+        await db.execute("DELETE FROM update_history")
+        await db.commit()
+        assert await spool.drain(db, sdir) == (1, 0)
+        assert spool.pending(sdir) == []
+    assert [r[0] for r in _rows(db_path)] == [row["id"]]
+
+
+async def test_a_row_already_present_still_keeps_its_file_while_an_update_runs(tmp_path):
+    db_path = _db(tmp_path)
+    sdir = spool.spool_dir(db_path)
+    row = _row()
+    path = spool.write(sdir, row)
+    async with aiosqlite.connect(db_path) as db:
+        assert await spool.drain(db, sdir) == (1, 0)
+        path = spool.write(sdir, row)
+        assert await spool.drain(db, sdir, keep=lambda: True) == (0, 0)
+        assert spool.pending(sdir) == [path]
+
+
+def test_a_short_write_still_publishes_the_whole_row(tmp_path, monkeypatch):
+    """c5100697055: os.write may write fewer bytes than asked."""
+    import os
+
+    real = os.write
+    sdir = spool.spool_dir(_db(tmp_path))
+    row = _row(status="failed", failure_reason="x" * 500)
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", lambda fd, data: real(fd, bytes(data)[:7]))
+        path = spool.write(sdir, row)
+    assert spool.load(path) == row
+
+
+def test_a_long_reason_the_recorder_writes_is_one_the_drain_loads(tmp_path):
+    """c5100697064: a conflict list can make failure_reason longer than 64 KiB;
+    the writer and the loader share one bound."""
+    sdir = spool.spool_dir(_db(tmp_path))
+    row = _row(status="conflicts_pending", failure_reason="conflicts: " + "a/b.py " * 20_000)
+    path = spool.write(sdir, row)
+    assert path.stat().st_size > 64 * 1024
+    assert spool.load(path) == row
+
+
+def test_write_refuses_a_row_past_the_bound_and_leaves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(spool, "_MAX_FILE_BYTES", 1024)
+    sdir = spool.spool_dir(_db(tmp_path))
+    with pytest.raises(ValueError):
+        spool.write(sdir, _row(failure_reason="x" * 2000))
+    assert not sdir.exists() or list(sdir.iterdir()) == []
+
+
+def test_a_row_too_large_to_spool_is_still_inserted(tmp_path, monkeypatch):
+    monkeypatch.setattr(spool, "_MAX_FILE_BYTES", 1024)
+    db_path = _db(tmp_path)
+    row = _row(status="failed", failure_reason="x" * 2000)
+    assert spool.record(db_path, row) == ("written", None)
+    assert [r[0] for r in _rows(db_path)] == [row["id"]]

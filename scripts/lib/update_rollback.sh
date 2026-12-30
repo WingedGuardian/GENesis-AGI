@@ -629,12 +629,16 @@ _record_update_history() {
     local py_rc=0
     # Retry progress goes straight to this run's stderr (the output below is
     # captured until the end), so a long wait is never a silent one.
-    local _uh_fd
+    local _uh_fd _uh_reason_fd
     exec {_uh_fd}>&2
+    # The reason travels on a descriptor, not in the environment: Linux refuses
+    # to start a process whose environment holds one value past about 128 KiB
+    # (a long conflict list), and the row was then lost before Python ran.
+    exec {_uh_reason_fd}<<<"$reason"
     py_output=$(
         GH_PROGRESS_FD="$_uh_fd" \
+        GH_REASON_FD="$_uh_reason_fd" \
         GH_STATUS="$status" \
-        GH_REASON="$reason" \
         GH_DEGRADED="$degraded" \
         GH_DB_PATH="$db_path" \
         GH_OLD_TAG="$OLD_TAG" \
@@ -649,20 +653,113 @@ import sys
 import uuid
 from datetime import UTC, datetime
 
+
+def env(name, default=None):
+    # An undecodable byte in a value arrives as a lone surrogate, which SQLite
+    # cannot store: keep it as a visible \\x escape instead of losing the row.
+    value = os.environ.get(name, default)
+    if value is None:
+        raise KeyError(name)
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def reason():
+    # Read from the descriptor bash fed with a here-string (which adds one
+    # newline); undecodable bytes become visible \\x escapes.
+    with open(int(os.environ["GH_REASON_FD"]), "rb", closefd=False) as fh:
+        data = fh.read()
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    return data.decode("utf-8", "backslashreplace")
+
+
+def progress(msg):
+    # A broken stderr must not end the retry: the row matters more than the line.
+    try:
+        os.write(int(os.environ["GH_PROGRESS_FD"]), f"  {msg}\n".encode())
+    except OSError:
+        pass
+
+
+def spool_without_module(db_path, row):
+    # The same file genesis.db.update_history_spool writes (<id>.json, 0600,
+    # beside the database), so the next drain of newer code writes the row.
+    import json
+
+    sdir = os.path.join(os.path.dirname(db_path), "update_history_spool")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    path = os.path.join(sdir, row["id"] + ".json")
+    tmp = os.path.join(sdir, "." + row["id"] + ".tmp")
+    data = json.dumps(row, sort_keys=True).encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    return path
+
+
+def record_without_spool(db_path, row, *, attempt_s, wait_s, progress):
+    # A rollback restores the checkout BEFORE it records, and a tree from
+    # before the spool (#6234) has no genesis.db.update_history_spool: write
+    # the row directly, retrying while the database is busy for as long.
+    import sqlite3
+    import time
+
+    from genesis.db.connection import connect_sqlite_rw
+
+    cols = list(row)
+    sql = (
+        f"INSERT INTO update_history ({', '.join(cols)}) "
+        f"VALUES ({', '.join('?' for _ in cols)})"
+    )
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            con = connect_sqlite_rw(
+                db_path, timeout=max(1.0, min(attempt_s, deadline - time.monotonic()))
+            )
+            try:
+                con.execute(sql, [row[c] for c in cols])
+                con.commit()
+            finally:
+                con.close()
+            return "written", None
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg:
+                return "no_table", None
+            if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                progress("database busy, still trying (no spool in this tree)")
+                time.sleep(1.0)
+                continue
+            # Busy past the wait (or another failure): keep the row in the spool
+            # format rather than lose it.
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "spooled", spool_without_module(db_path, row)
+
+
 try:
-    from genesis.db.update_history_spool import record
+    try:
+        from genesis.db.update_history_spool import record
+    except ImportError:
+        record = record_without_spool
 
     row = {
         "id": str(uuid.uuid4()),
-        "old_tag": os.environ["GH_OLD_TAG"],
-        "new_tag": os.environ["GH_NEW_TAG"],
-        "old_commit": os.environ["GH_OLD_COMMIT"],
-        "new_commit": os.environ["GH_NEW_COMMIT"],
-        "status": os.environ["GH_STATUS"],
-        "rollback_tag": os.environ.get("GH_ROLLBACK_TAG") or None,
-        "failure_reason": os.environ.get("GH_REASON") or None,
-        "degraded_subsystems": os.environ.get("GH_DEGRADED") or None,
-        "started_at": os.environ["GH_STARTED_AT"],
+        "old_tag": env("GH_OLD_TAG"),
+        "new_tag": env("GH_NEW_TAG"),
+        "old_commit": env("GH_OLD_COMMIT"),
+        "new_commit": env("GH_NEW_COMMIT"),
+        "status": env("GH_STATUS"),
+        "rollback_tag": env("GH_ROLLBACK_TAG", "") or None,
+        "failure_reason": reason() or None,
+        "degraded_subsystems": env("GH_DEGRADED", "") or None,
+        "started_at": env("GH_STARTED_AT"),
         # Fixed once: a retried insert records when the run finished.
         "completed_at": datetime.now(UTC).isoformat(),
     }
@@ -671,7 +768,7 @@ try:
         row,
         attempt_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_ATTEMPT_S") or 30),
         wait_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_WAIT_S") or 120),
-        progress=lambda msg: os.write(int(os.environ["GH_PROGRESS_FD"]), f"  {msg}\n".encode()),
+        progress=progress,
     )
 except Exception as exc:
     print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
@@ -685,7 +782,7 @@ if outcome == "spooled":
 sys.exit(0)
 PYEOF
     ) || py_rc=$?
-    exec {_uh_fd}>&-
+    exec {_uh_fd}>&- {_uh_reason_fd}<&-
     case "$py_rc" in
         0) : ;;  # success
         2) : ;;  # table missing — expected
