@@ -1750,7 +1750,12 @@ _CLAUDE_SRC_DIR="$BACKUP_DIR/claude_backup"
 _CLAUDE_UNPACK_TMP=""
 if [ -f "$BACKUP_DIR/claude_backup/claude_backup.tar" ] && ! find "$BACKUP_DIR/claude_backup" -type f -name '*.gpg' ! -path '*/unopenable/*' -print -quit 2>/dev/null | grep -q .; then
     _CLAUDE_UNPACK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/genesis-claude-unpack.XXXXXX" 2>/dev/null || true)"
-    if [ -n "$_CLAUDE_UNPACK_TMP" ]; then
+    if [ -z "$_CLAUDE_UNPACK_TMP" ] && [ -n "${GENESIS_BIG_TMP:-}" ] && [ -d "$GENESIS_BIG_TMP" ]; then
+        _CLAUDE_UNPACK_TMP="$(mktemp -d -p "$GENESIS_BIG_TMP" genesis-claude-unpack.XXXXXX 2>/dev/null || true)"
+    fi
+    if [ -z "$_CLAUDE_UNPACK_TMP" ]; then
+        warn "claude config: failed to allocate staging directory to unpack claude_backup.tar"
+    elif [ -n "$_CLAUDE_UNPACK_TMP" ]; then
         if python3 - "$BACKUP_DIR/claude_backup/claude_backup.tar" "$_CLAUDE_UNPACK_TMP" <<'UNPACK_PY'
 import os, pathlib, sys, tarfile
 

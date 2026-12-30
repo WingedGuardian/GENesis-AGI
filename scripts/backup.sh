@@ -1489,6 +1489,11 @@ _candidate_files=()
 # skills/ — only non-repo, non-symlink directories
 if [ -d "$_CLAUDE_SRC/skills" ]; then
     while IFS= read -r -d '' sdir; do
+        if [ "$sdir" = "//find-failed" ]; then
+            _T2_SOURCE_INCOMPLETE=true
+            log "WARNING: could not list $_CLAUDE_SRC/skills"
+            break
+        fi
         # Skip if it's a symlink into the repo
         [ -L "$sdir" ] && continue
         # Skip if it's a git checkout (any work tree or .git entry)
@@ -1499,40 +1504,65 @@ if [ -d "$_CLAUDE_SRC/skills" ]; then
         # assets such as skills/<name>/references/exemplars/*.md sit levels
         # below the skill directory and are not reconstructable from the repo.
         while IFS= read -r -d '' sf; do
+            if [ "$sf" = "//find-failed" ]; then
+                _T2_SOURCE_INCOMPLETE=true
+                log "WARNING: could not list Claude skill files under $sdir"
+                break
+            fi
             [ -f "$sf" ] || continue
             _candidate_files+=("$sf")
-        done < <(find "$sdir" -type f ! -path '*/.git/*' ! -name '.git' -print0 2>/dev/null)
+        done < <(find "$sdir" -type f ! -path '*/.git/*' ! -name '.git' -print0 2>/dev/null || printf '%s\0' //find-failed)
     # Top-level entries only: each is one skill root (a nested skills/x/y tree
     # is captured whole by that root's recursive find above), so descending
     # every subdirectory as its own root would only collect duplicates.
-    done < <(find "$_CLAUDE_SRC/skills" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/skills" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null || printf '%s\0' //find-failed)
 fi
 # hookify/*.local.md
 if [ -d "$_CLAUDE_SRC/hookify" ]; then
     while IFS= read -r -d '' hfile; do
+        if [ "$hfile" = "//find-failed" ]; then
+            _T2_SOURCE_INCOMPLETE=true
+            log "WARNING: could not list $_CLAUDE_SRC/hookify"
+            break
+        fi
         [ -f "$hfile" ] || continue
         # Only .local.md files
         case "$hfile" in
             *.local.md) _candidate_files+=("$hfile") ;;
         esac
-    done < <(find "$_CLAUDE_SRC/hookify" -maxdepth 1 -type f -name '*.local.md' -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/hookify" -maxdepth 1 -type f -name '*.local.md' -print0 2>/dev/null || printf '%s\0' //find-failed)
 fi
 # hooks/
 if [ -d "$_CLAUDE_SRC/hooks" ]; then
     while IFS= read -r -d '' hfile; do
+        if [ "$hfile" = "//find-failed" ]; then
+            _T2_SOURCE_INCOMPLETE=true
+            log "WARNING: could not list $_CLAUDE_SRC/hooks"
+            break
+        fi
         [ -f "$hfile" ] || continue
         _candidate_files+=("$hfile")
-    done < <(find "$_CLAUDE_SRC/hooks" -type f -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/hooks" -type f -print0 2>/dev/null || printf '%s\0' //find-failed)
 fi
 # personas/
 if [ -d "$_CLAUDE_SRC/personas" ]; then
     while IFS= read -r -d '' pdir; do
+        if [ "$pdir" = "//find-failed" ]; then
+            _T2_SOURCE_INCOMPLETE=true
+            log "WARNING: could not list $_CLAUDE_SRC/personas"
+            break
+        fi
         [ -d "$pdir" ] || continue
         while IFS= read -r -d '' pfile; do
+            if [ "$pfile" = "//find-failed" ]; then
+                _T2_SOURCE_INCOMPLETE=true
+                log "WARNING: could not list Claude persona files under $pdir"
+                break
+            fi
             [ -f "$pfile" ] || continue
             _candidate_files+=("$pfile")
-        done < <(find "$pdir" -type f -print0 2>/dev/null)
-    done < <(find "$_CLAUDE_SRC/personas" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+        done < <(find "$pdir" -type f -print0 2>/dev/null || printf '%s\0' //find-failed)
+    done < <(find "$_CLAUDE_SRC/personas" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null || printf '%s\0' //find-failed)
 fi
 if [ ${#_candidate_files[@]} -gt 0 ]; then
     if ! $_ENCRYPT_READY; then
@@ -1545,6 +1575,7 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
             printf '%s\0' "${_candidate_files[@]}" >"$_claude_list" || _claude_list_ok=false
         fi
         if ! $_claude_list_ok; then
+            _T2_SOURCE_INCOMPLETE=true
             log "WARNING: could not list Claude Code config files — copies left as they are"
         else
             _claude_listed=$(tr -cd '\0' <"$_claude_list" | wc -c)
@@ -1574,6 +1605,7 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
                 if encrypt_file "$src" "$dst" stamp; then
                     _claude_proven+=("${rel}.gpg")
                 else
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: failed to encrypt Claude config $rel — this snapshot lacks its current copy"
                 fi
             done <"$_claude_list"
@@ -1584,11 +1616,13 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
                 elif encrypt_file "$_claude_modes_tmp" "$_modes_dst" stamp; then
                     _claude_proven+=("modes.manifest.gpg")
                 else
+                    _T2_SOURCE_INCOMPLETE=true
                     log "WARNING: failed to encrypt Claude config mode manifest"
                 fi
             fi
             [ -n "${_claude_modes_tmp:-}" ] && rm -f -- "$_claude_modes_tmp"
             if [ "$_claude_read" -ne "$_claude_listed" ]; then
+                _T2_SOURCE_INCOMPLETE=true
                 log "WARNING: read $_claude_read of $_claude_listed Claude Code config names — the rest keep their last copies"
             fi
             # As other sections: a kept copy not re-made above must still open, or it is a gap.
@@ -1608,6 +1642,7 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
                         if [ "$_rc" -eq 1 ] && ! $_SQL_ESCROW_DRIFT && _set_aside_unopenable "$c"; then
                             log "WARNING: claude_backup/${_cn%.gpg}: kept copy was made under another passphrase and no source re-made it this run; set aside in claude_backup/unopenable/"
                         else
+                            _T2_SOURCE_INCOMPLETE=true
                             log "WARNING: claude_backup/${_cn%.gpg}: kept copy could not be verified; left in place"
                         fi
                     done < <(find claude_backup -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
@@ -1654,6 +1689,7 @@ if [ -f "$_HISTORY_SRC" ]; then
                 _HISTORY_COUNT=1
                 log "Prompt history: 1 file (encrypted)"
             else
+                _T2_SOURCE_INCOMPLETE=true
                 log "WARNING: failed to encrypt prompt history"
             fi
         fi
@@ -2214,6 +2250,9 @@ if $_ENCRYPT_READY; then
     # ~/.genesis/…; internal_api_token is genesis_home()/internal_api_token
     # (env.py), resolved as $_GENESIS_HOME by _backup_core_home — never the
     # raw $GENESIS_HOME, which is unset on a default install (set -u abort).
+    # Resolve the current Genesis state root after secrets.env has loaded so
+    # GENESIS_HOME overrides from secrets.env are honored for both keys.
+    _CREDS_GENESIS_HOME="$(realpath -s -m -- "$(_backup_core_home)")"
     for _spec in \
         "$HOME/.config/gh/hosts.yml:gh_hosts.yml" \
         "$HOME/.claude/.credentials.json:claude_credentials.json" \
@@ -2222,10 +2261,10 @@ if $_ENCRYPT_READY; then
         "$HOME/.genesis/guardian_remote.yaml:guardian_remote.yaml" \
         "$HOME/.genesis/config/genesis.yaml:genesis.yaml" \
         "$HOME/.genesis/release-fingerprints.txt:release-fingerprints.txt" \
-        "$HOME/.genesis/boundary_key:boundary_key" \
+        "$_CREDS_GENESIS_HOME/boundary_key:boundary_key" \
         "$HOME/.genesis/cc_oauth_token.env:cc_oauth_token.env" \
         "$HOME/.genesis/flask_secret_key:flask_secret_key" \
-        "$_GENESIS_HOME/internal_api_token:internal_api_token" \
+        "$_CREDS_GENESIS_HOME/internal_api_token:internal_api_token" \
         "$HOME/.genesis/vnc_passwd:vnc_passwd"; do
         _srcf="${_spec%%:*}"; _dstn="${_spec##*:}"
         _source_status=0
@@ -2632,10 +2671,10 @@ else
     # Upload user-level Claude Code config (§6h) as one flat tar of already-encrypted
     # .gpg payloads so nested relative paths survive restore.sh's single-level off-site pull.
     if [ -d claude_backup ] && find claude_backup -type f -name '*.gpg' ! -path '*/unopenable/*' -print -quit 2>/dev/null | grep -q .; then
-        backend_mkdir "${_T2_DIR}/claude_backup"
+        _backup_tier2_mkdir "${_T2_DIR}/claude_backup"
         _claude_t2_tar="$(mktemp -p "$GENESIS_BIG_TMP" claude-backup-t2.XXXXXX.tar 2>/dev/null || true)"
         if [ -n "$_claude_t2_tar" ] && tar -cf "$_claude_t2_tar" --exclude='unopenable' --exclude='*/unopenable' -C claude_backup .; then
-            if backend_put "$_claude_t2_tar" "${_T2_DIR}/claude_backup/claude_backup.tar"; then
+            if _backup_tier2_put "$_claude_t2_tar" "${_T2_DIR}/claude_backup/claude_backup.tar"; then
                 log "  off-site: uploaded claude_backup/claude_backup.tar"
             else
                 log "WARNING: off-site upload failed for claude_backup/claude_backup.tar"
@@ -2650,8 +2689,8 @@ else
 
     # Upload Claude prompt history (§6k — Tier-2-only, gitignored).
     if [ -f claude_history/history.jsonl.gpg ]; then
-        backend_mkdir "${_T2_DIR}/claude_history"
-        if backend_put "claude_history/history.jsonl.gpg" "${_T2_DIR}/claude_history/history.jsonl.gpg"; then
+        _backup_tier2_mkdir "${_T2_DIR}/claude_history"
+        if _backup_tier2_put "claude_history/history.jsonl.gpg" "${_T2_DIR}/claude_history/history.jsonl.gpg"; then
             log "  off-site: uploaded claude_history/history.jsonl.gpg"
         else
             log "WARNING: off-site upload failed for claude_history/history.jsonl.gpg"
