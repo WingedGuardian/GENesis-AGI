@@ -130,6 +130,11 @@ def systemctl_shim(calls: Path, manifest: Path, on_restart: str = "", booted_at:
         f'  git -C "${{GENESIS_DEPLOY_ROOT:-.}}" rev-parse HEAD > "{calls}.stop_head"\n'
         '  [ -z "${ON_STOP:-}" ] || bash -c "$ON_STOP"\n'
         "fi\n"
+        # $ON_START is shell run at a plain start (the exit trap's, or a
+        # refusal's start again), never at a restart.
+        'if [[ " $* " == *" start "* ]]; then\n'
+        '  [ -z "${ON_START:-}" ] || bash -c "$ON_START"\n'
+        "fi\n"
         'if [[ " $* " == *" restart "* ]]; then\n'
         f'  echo "${{RESTARTED_AT:-$(date +%s)}}" > "{calls}.restarted_at"\n'
         f"  {on_restart or ':'}\n"
@@ -298,6 +303,7 @@ def station(tmp_path):
                 "RESTART_RC",
                 "MAIN_PID",
                 "ON_STOP",
+                "ON_START",
                 "SYNC_RC",
                 "PYTHONPATH",
                 "CDPATH",
