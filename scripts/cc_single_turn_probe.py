@@ -267,26 +267,28 @@ def _content(event: dict) -> list:
 _MOVED_RE = re.compile(r"(?<!not )moved to the background")
 
 
-def _bash_outcome(event: dict, bash_ids: set[str]) -> tuple[str, str, bool] | None:
+def _bash_outcomes(event: dict, bash_ids: set[str]) -> list[tuple[str, str, bool]]:
     """('timeout', 'background' or 'other', the call's id, whether the result is an
-    error) for the tool result of one of ``bash_ids`` in a user event; None when
-    the event carries none."""
-    for block in _content(event):
-        if not isinstance(block, dict) or block.get("type") != "tool_result":
-            continue
+    error) for every tool result of one of ``bash_ids`` in a user event, in order."""
+    found: list[tuple[str, str, bool]] = []
+    results = [b for b in _content(event) if isinstance(b, dict) and b.get("type") == "tool_result"]
+    # The event's tool_use_result describes one result: with several in the
+    # event it cannot say which, so it is not read.
+    extra = event.get("tool_use_result") if len(results) == 1 else None
+    for block in results:
         if str(block.get("tool_use_id")) not in bash_ids:
             continue
         content = block.get("content")
         text = content if isinstance(content, str) else json.dumps(content)
-        extra = event.get("tool_use_result")
         call = str(block.get("tool_use_id"))
         error = bool(block.get("is_error"))
         if (isinstance(extra, dict) and extra.get("backgroundTaskId")) or _MOVED_RE.search(text):
-            return "background", call, error
-        if error and "Command timed out after" in text:
-            return "timeout", call, error
-        return "other", call, error
-    return None
+            found.append(("background", call, error))
+        elif error and "Command timed out after" in text:
+            found.append(("timeout", call, error))
+        else:
+            found.append(("other", call, error))
+    return found
 
 
 def analyse(
@@ -303,6 +305,7 @@ def analyse(
     bg_asked: set[str] = set()  # Bash calls that asked for run_in_background
     bash: str | None = None
     bash_call = ""
+    moved = False  # any Bash call in the run moved to the background
     model = ""
     first: dict | None = None
     tried = False
@@ -344,17 +347,20 @@ def analyse(
                     if isinstance(tool_input, dict):
                         if tool_input.get("timeout") is not None:
                             timeout_given.add(str(block.get("id")))
-                        if tool_input.get("run_in_background") not in (None, False, "false"):
+                        if str(tool_input.get("run_in_background")).lower() not in ("none", "false", "0", ""):
                             bg_asked.add(str(block.get("id")))
-        elif kind == "user" and bash is None and bash_ids:
-            found = _bash_outcome(event, bash_ids)
-            if found is not None:
-                bash, bash_call, error = found
+        elif kind == "user" and bash_ids:
+            # Every Bash result is checked for a move; the first one read is
+            # also the default-limit run's evidence.
+            for outcome, call, error in _bash_outcomes(event, bash_ids):
                 # With background tasks off, a call that asked for the
-                # background is refused (an error result). Accepted means moved,
-                # whatever the result's wording or field names.
-                if bash == "other" and bash_call in bg_asked and not error:
-                    bash = "background"
+                # background is refused (an error result). Accepted means
+                # moved, whatever the result's wording or field names.
+                if outcome == "other" and call in bg_asked and not error:
+                    outcome = "background"
+                moved = moved or outcome == "background"
+                if bash is None:
+                    bash, bash_call = outcome, call
     names = [t for t in tools or [] if isinstance(t, str)]
     return {
         "results": results,
@@ -367,6 +373,7 @@ def analyse(
         "watched_listed": [t for t in WATCHED if t in names],
         "default_limit": default_limit,
         "bash": bash,
+        "moved_background": moved,
         # The call whose result `bash` is passed its own timeout, so a timeout
         # error from it says nothing about the default limit.
         "bash_timeout_given": bash_call in timeout_given,
@@ -410,9 +417,11 @@ def failures(run: dict) -> list[str]:
             why.append(f"Bash result was {run['bash'] or 'missing'}, not a timeout error")
         elif run.get("bash_timeout_given"):
             why.append("its Bash call passed its own timeout, so the default limit was not tested")
-    elif run["bash"] == "background":
-        # Background tasks are off in every run (SINGLE_TURN_ENV): a command
-        # moved to the background means that switch no longer holds.
+    moved = run.get("moved_background") or run["bash"] == "background"
+    if moved and not (run["default_limit"] and run["bash"] == "background"):
+        # Background tasks are off in every run (SINGLE_TURN_ENV): any command
+        # moved to the background means that switch no longer holds. (The
+        # default-limit run's own first command is reported just above.)
         why.append("a Bash command was moved to the background")
     return why
 
@@ -502,7 +511,9 @@ def _execute(run: Run, *, claude: str, out: Path) -> dict:
     if elapsed is None:
         elapsed = time.monotonic() - started
     analysis = analyse(
-        stream.read_text(errors="replace").splitlines(),
+        # "\n" only: splitlines() also breaks at U+2028/U+0085, which a JSON
+        # string may hold unescaped, and would drop that record.
+        stream.read_text(errors="replace").split("\n"),
         rc=rc,
         # systemd ends the scope at the bound; a run that has not ended by
         # then was waiting on work the pins should have prevented.

@@ -346,9 +346,14 @@ def test_a_run_is_launched_through_its_bounded_scope(tmp_path, no_scope):
     assert no_scope["stopped"] == ["cc-single-turn-probe-out-one"]
 
 
-def test_a_run_that_reaches_its_bound_is_timed_out(tmp_path, no_scope):
+def test_a_run_that_reaches_its_bound_is_timed_out(tmp_path, no_scope, monkeypatch):
+    """A controlled clock, not a real sleep: the run is read at its bound."""
+    import types
+
+    readings = iter([0.0, 1.0])  # started, then ended at the 1 s bound
+    monkeypatch.setattr(probe, "time", types.SimpleNamespace(monotonic=lambda: next(readings, 1.0)))
     run = probe.Run("slow", "p", "command_line", 1)
-    result = probe._execute(run, claude=str(_fake_claude(tmp_path, "sleep 2\n")), out=tmp_path / "out")
+    result = probe._execute(run, claude=str(_fake_claude(tmp_path, _ONE_TURN)), out=tmp_path / "out")
     assert result["timed_out"] is True and "timed out" in probe.failures(result)
 
 
@@ -512,3 +517,110 @@ def test_a_null_timeout_is_not_a_timeout_of_its_own():
     call["message"]["content"][0]["input"]["timeout"] = None
     run = _run(_init(), call, _TIMEOUT, _result(0), default_limit=True)
     assert run["bash_timeout_given"] is False and probe.failures(run) == []
+
+
+def test_a_background_move_after_a_foreground_call_still_fails():
+    """Round 2: every Bash result is checked, not only the first one read."""
+    first = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "f1", "name": "Bash", "input": {"command": "pwd"}}
+    ]}}
+    done = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "f1", "content": "/tmp", "is_error": False}]},
+        "tool_use_result": "/tmp",
+    }
+    accepted = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "started", "is_error": False}]},
+        "tool_use_result": {"backgroundTaskId": "b1"},
+    }
+    run = probe.analyse(
+        _lines(_init(), first, done, _background_bash(True), accepted, _result(0)),
+        rc=0, timed_out=False, default_limit=False, shape=_shape("bg_shell"),
+    )
+    assert run["bash"] == "other" and run["moved_background"] is True
+    assert probe.failures(run) == ["a Bash command was moved to the background"]
+
+
+def test_a_later_move_also_fails_the_default_limit_run():
+    second = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "sleep 300"}}
+    ]}}
+    moved = {**_MOVED, "message": {"content": [{**_MOVED["message"]["content"][0], "tool_use_id": "tu2"}]}}
+    run = _run(_init(), _bash_call(), _TIMEOUT, second, moved, _result(0), default_limit=True)
+    assert run["bash"] == "timeout"
+    assert probe.failures(run) == ["a Bash command was moved to the background"]
+
+
+def test_a_stream_split_keeps_a_record_holding_a_line_separator(tmp_path, no_scope):
+    """U+2028 inside a JSON string is valid JSON; splitlines() would cut the
+    record there and drop it, so two results would read as one."""
+    body = (
+        "echo '{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"Bash\",\"CronList\"]}'\n"
+        "echo '{\"type\":\"result\",\"result\":\"a\u2028b\"}'\n"
+        "echo '{\"type\":\"result\",\"result_index\":1}'\n"
+    )
+    run = probe.Run("two", "p", "command_line", 180)
+    result = probe._execute(run, claude=str(_fake_claude(tmp_path, body)), out=tmp_path / "out")
+    assert result["results"] == 2 and "2 results" in probe.failures(result)
+
+
+def test_a_tool_list_naming_cronlist_but_not_bash_fails():
+    """A12: a readable list lacking Bash fails as one lacking CronList does."""
+    run = _run(_init(("CronList", "Read")), _result(0))
+    assert run["init_ok"] is False and "no readable init tool list" in probe.failures(run)
+
+
+def test_an_accepted_background_call_after_a_foreground_call_fails_without_a_task_field():
+    """The accepted-call rule (no field, no phrase) holds on a later Bash call too."""
+    first = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "f1", "name": "Bash", "input": {"command": "pwd"}}
+    ]}}
+    done = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "f1", "content": "/tmp", "is_error": False}]},
+        "tool_use_result": "/tmp",
+    }
+    accepted = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "started b1", "is_error": False}]},
+        "tool_use_result": {"taskId": "b1"},
+    }
+    run = probe.analyse(
+        _lines(_init(), first, done, _background_bash(True), accepted, _result(0)),
+        rc=0, timed_out=False, default_limit=False, shape=_shape("bg_shell"),
+    )
+    assert run["moved_background"] is True
+    assert probe.failures(run) == ["a Bash command was moved to the background"]
+
+
+def test_a_shared_task_field_marks_no_block_when_the_event_holds_several():
+    """tool_use_result describes one result; with two in the event it is not read,
+    so the timed-out first command is still reported as the timeout it was."""
+    second = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "true"}}
+    ]}}
+    both = {
+        "type": "user",
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu1", "content": "Exit code 143\nCommand timed out after 2m 0s", "is_error": True},
+            {"type": "tool_result", "tool_use_id": "tu2", "content": "", "is_error": False},
+        ]},
+        "tool_use_result": {"backgroundTaskId": "x"},
+    }
+    run = _run(_init(), _bash_call(), second, both, _result(0), default_limit=True)
+    assert run["bash"] == "timeout" and run["moved_background"] is False
+    assert probe.failures(run) == []
+
+
+@pytest.mark.parametrize("flag", ["False", "0", None])
+def test_a_false_background_flag_is_not_a_request(flag):
+    call = _background_bash(True)
+    call["message"]["content"][0]["input"]["run_in_background"] = flag
+    done = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "BG-DONE-5512", "is_error": False}]},
+        "tool_use_result": "BG-DONE-5512",
+    }
+    run = _run(_init(), call, done, _result(0))
+    assert run["moved_background"] is False and probe.failures(run) == []
