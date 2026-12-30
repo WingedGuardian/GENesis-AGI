@@ -1011,7 +1011,8 @@ it** (owner ruling, 2026-10-19):
   you changed, its counted size
   (`python3 scripts/pr_shape.py --base origin/<PR base> --head <fetched PR ref>`;
   for a PR whose branch is in a fork, save `gh pr diff <N>` to a file and run
-  `python3 scripts/pr_shape.py --diff-file <file>`),
+  `python3 scripts/pr_shape.py --diff-file <file> --expect '<totals>'`, where `<totals>` is
+  what `gh pr view <N> --json additions,deletions,changedFiles` prints),
   and the exact merge command the report printed. Then stop.
 
 **Always the owner's call, per PR, whatever the closing request said:**
@@ -1385,7 +1386,10 @@ on a change the project does not want in that form find defects and never say so
    `gh api "repos/<owner>/<repo>/contents/<path>?ref=<head SHA>" -H "Accept: application/vnd.github.raw"`
    (the base repository serves the fork's commits; percent-encode the path, `#` as
    `%23`, or the `?ref=` is lost and the default branch's copy comes back). It sizes
-   the change with `python3 scripts/pr_shape.py --diff-file <that saved diff>`. It
+   the change with
+   `python3 scripts/pr_shape.py --diff-file <that saved diff> --expect '<totals>'`, where
+   `<totals>` is what `gh pr view <N> --json additions,deletions,changedFiles` prints, so a download cut between two files is refused
+   too. It
    reads the issue and its maintainer
    comments, the full diff at that head, and the main-branch code the diff touches,
    and answers one question: should this change exist in this form? It lists

@@ -31,10 +31,19 @@ in the local repository, as for an outside contributor's PR. GitHub computes tha
 diff server-side, so no local attribute or driver can shrink it. A file that
 cannot be read, is empty, or holds no ``diff --git`` line exits 2 for the same
 reason: a failed ``gh pr diff > file`` leaves an empty file, not a small change.
-So do text that ends part way through a line and a file diff that does not parse
-(a hunk short of its counted lines, or headers with no hunk), the marks of a
-download cut off part way; a cut that lands exactly between two hunks or two
-files, or among a file's header lines before `---`, still parses. The file is read as bytes, so a lone CR stays inside its line.
+So do text that ends part way through a line, text before the first ``diff --git``,
+and a file diff that does not parse: a hunk short of its counted lines, headers
+with no hunk, a record with no header line, or any line outside a hunk that git
+never writes in that position (the parser accepts only the lines git writes there).
+A cut that lands exactly between two hunks or two files, or among a file's
+extended header lines before ``---``, still parses as a shorter diff; ``--expect``
+with the PR's additions, deletions and changed files from ``gh pr view`` refuses
+that too, since such a diff's totals differ. The file is read as bytes, so a lone
+CR stays inside its line.
+
+What ``--expect`` cannot see: a cut that drops only lines with no ``+`` or ``-``
+(a ``\\ No newline`` marker, a ``rename to`` line, part of a binary patch), and a
+saved diff edited to keep the same totals under different paths.
 """
 
 from __future__ import annotations
@@ -255,11 +264,19 @@ class _FileState:
         self.rename_to: str | None = None
         self.binary = self.unparseable = self.in_hunk = self.seen_hunk = False
         self.headers = False  # a `---` or `+++` line, which git writes only before hunks
+        # Where the record's header region stands: "ext" (extended headers), "minus"
+        # (just read `---`), "plus" (read `+++`), "binary" (`Binary files`, which ends
+        # the record) or "patch" (a `GIT binary patch` body). See count_diff.
+        self.stage = "ext"
+        self.header_lines = 0
         self.old_rem = self.new_rem = 0
         self.added: list[str] = []
         self.removed: list[str] = []
         # Non-blank changed lines with comments kept: the study's plain size.
         self.plain_added = self.plain_removed = 0
+        # Every `+` and `-` line, blank or not: what GitHub reports as the PR's
+        # additions and deletions, checked by `--expect`.
+        self.raw_added = self.raw_removed = 0
 
     @property
     def path(self) -> str:
@@ -274,9 +291,47 @@ def _headers_without_hunk(f: _FileState) -> bool:
     return f.headers and not f.seen_hunk and not f.binary
 
 
+def _record_incomplete(f: _FileState) -> bool:
+    # A record still inside a hunk, one whose headers reached no hunk, or one with
+    # no header line at all (git always writes at least an `index` or mode line).
+    return f.in_hunk or _headers_without_hunk(f) or f.header_lines == 0
+
+
+# The extended header lines git writes between `diff --git` and `---` (git-diff(1),
+# "Generating patch text with -p").
+_EXTENDED_HEADERS = (
+    "old mode ",
+    "new mode ",
+    "deleted file mode ",
+    "new file mode ",
+    "copy from ",
+    "copy to ",
+    "rename from ",
+    "rename to ",
+    "similarity index ",
+    "dissimilarity index ",
+    "index ",
+)
+
+#: Reported in ``unparseable`` when text comes before the first ``diff --git``.
+PREAMBLE = "text before the first diff --git"
+
+
+def _open_hunk(f: _FileState, line: str) -> None:
+    m = _HUNK_RE.match(line)
+    if m:
+        f.old_rem = int(m.group(2) or 1)
+        f.new_rem = int(m.group(4) or 1)
+        f.in_hunk = f.old_rem > 0 or f.new_rem > 0
+        f.seen_hunk = True
+    else:
+        f.unparseable = True
+
+
 def count_diff(diff_text: str) -> dict:
     files: list[_FileState] = []
     current: _FileState | None = None
+    preamble = False
 
     # splitlines() would break on Unicode separators (U+2028, U+2029…) — a
     # line containing one must stay ONE line, so split on "\n" only and strip
@@ -290,15 +345,16 @@ def count_diff(diff_text: str) -> dict:
         if line.endswith("\r"):
             line = line[:-1]
         if line.startswith("diff --git "):
-            # A new file while hunk counts remain: the previous file is
-            # unparseable (its hunk was truncated).
-            if current is not None and (current.in_hunk or _headers_without_hunk(current)):
+            # A new file while the previous record is incomplete (a hunk with
+            # counts left, headers with no hunk, or no header line at all).
+            if current is not None and _record_incomplete(current):
                 current.unparseable = True
             _a, b = _diff_git_paths(line[len("diff --git ") :])
             files.append(_FileState(b if b is not None else line[len("diff --git ") :]))
             current = files[-1]
             continue
         if current is None:
+            preamble = True
             continue
         if current.in_hunk:
             # Inside a hunk EVERYTHING is content — `+++`/`---`/`diff --git`-looking
@@ -309,6 +365,7 @@ def count_diff(diff_text: str) -> dict:
             first = line[0] if line else " "
             if first == "-":
                 current.old_rem -= 1
+                current.raw_removed += 1
                 # Removed lines are classified against the PRE-rename path:
                 # a `-# comment` in old.py stays a comment even when the file
                 # is being renamed to new.js.
@@ -319,6 +376,7 @@ def count_diff(diff_text: str) -> dict:
                         current.removed.append(content)
             elif first == "+":
                 current.new_rem -= 1
+                current.raw_added += 1
                 if content := line[1:].strip():
                     current.plain_added += 1
                     if not _is_comment(content, current.path):
@@ -335,44 +393,51 @@ def count_diff(diff_text: str) -> dict:
             elif current.old_rem == 0 and current.new_rem == 0:
                 current.in_hunk = False
             continue
-        if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
-            current.binary = True
+        # Outside a hunk the parser accepts only the lines git writes in that
+        # position, in git's order; any other line marks the file unparseable. A
+        # list of malformations stays open, so this is a list of what git writes.
+        if current.seen_hunk:
+            # After a completed hunk: the next `@@`, or the "\ No newline at end of
+            # file" marker (the next `diff --git` is read above).
+            if line.startswith("@@"):
+                _open_hunk(current, line)
+            elif not line.startswith("\\"):
+                current.unparseable = True
             continue
-        if line.startswith("rename to "):
-            current.rename_to = _unquote(line[len("rename to ") :].strip())
-            continue
-        if line.startswith("--- "):
-            current.headers = True
+        current.header_lines += 1
+        stage = current.stage
+        if stage == "patch":
+            # A binary patch body: `literal`/`delta` lines and base85 data, each
+            # starting with a letter, and blank separators.
+            if line and not line[0].isalpha():
+                current.unparseable = True
+        elif stage == "ext" and line.startswith(_EXTENDED_HEADERS):
+            if line.startswith("rename to "):
+                current.rename_to = _unquote(line[len("rename to ") :].strip())
+        elif stage == "ext" and line.startswith("--- "):
+            current.headers, current.stage = True, "minus"
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.old_path = path[2:] if path.startswith("a/") else path
-            continue
-        if line.startswith("+++ "):
-            current.headers = True
+        elif stage == "minus" and line.startswith("+++ "):
+            current.stage = "plus"
             path = _unquote(line[4:].strip())
             if path != "/dev/null":
                 current.new_path = path[2:] if path.startswith("b/") else path
-            continue
-        if line.startswith("@@"):
-            m = _HUNK_RE.match(line)
-            if m:
-                current.old_rem = int(m.group(2) or 1)
-                current.new_rem = int(m.group(4) or 1)
-                current.in_hunk = current.old_rem > 0 or current.new_rem > 0
-                current.seen_hunk = True
-            else:
-                current.unparseable = True
-            continue
-        if current.seen_hunk and line.startswith(("+", "-")):
-            # A change line after the file's hunks have all completed: the
-            # `---`/`+++` headers belong BEFORE the first `@@`; afterwards a
-            # `+`/`-` line outside a hunk means the diff is malformed.
+        elif stage == "plus" and line.startswith("@@"):
+            _open_hunk(current, line)
+        elif stage == "ext" and line.startswith("Binary files "):
+            current.binary, current.stage = True, "binary"
+        elif stage == "ext" and line.startswith("GIT binary patch"):
+            current.binary, current.stage = True, "patch"
+        else:
+            # Anything else, including a line after `Binary files` (which ends
+            # the record) and a change line before the first `@@`.
             current.unparseable = True
-            continue
 
     # A file still inside a hunk at EOF was truncated mid-hunk; one whose
     # headers reached no hunk was cut between them.
-    if current is not None and (current.in_hunk or _headers_without_hunk(current)):
+    if current is not None and _record_incomplete(current):
         current.unparseable = True
 
     # Each side of a rename is excluded on its OWN path: a test-bound half
@@ -430,9 +495,17 @@ def count_diff(diff_text: str) -> dict:
         "excluded": excluded,
         # Every file whose diff did not parse, whatever category its path is in:
         # ``excluded`` keys a test, prose or changelog path under that category.
-        "unparseable": sorted(f.path for f in files if f.unparseable),
+        "unparseable": ([PREAMBLE] if preamble else [])
+        + sorted(f.path for f in files if f.unparseable),
         "moved": moved,
         "plain": plain,
+        # The diff's own totals, comparable with GitHub's additions, deletions
+        # and changed files for the same PR (`--expect`).
+        "totals": {
+            "additions": sum(f.raw_added for f in files),
+            "deletions": sum(f.raw_removed for f in files),
+            "files": len(files),
+        },
         "band": band,
     }
 
@@ -459,9 +532,33 @@ def parse_shape(body: str | None) -> str | None:
 
 
 def branch_diff(base: str, head: str = "HEAD", cwd: str | None = None) -> str | None:
-    """``git diff -M <base>...<head>`` through review_scope's hardened runner, or None."""
+    """``git diff -M <base>...<head>`` through review_scope's hardened runner, or None.
+
+    ``--submodule=short`` overrides a ``diff.submodule`` setting, whose ``log`` and
+    ``diff`` forms write lines git's patch format has no place for, which the
+    parser would mark unparseable."""
     scope = _load_sibling("review_scope.py", "_review_scope_for_pr_shape")
-    return scope._git(["diff", "--no-color", "-M", f"{base}...{head}"], cwd)
+    return scope._git(["diff", "--no-color", "--submodule=short", "-M", f"{base}...{head}"], cwd)
+
+
+_EXPECT_KEYS = ("additions", "deletions", "changedFiles")
+
+
+def _expect(value: str) -> tuple[int, int, int]:
+    # The JSON `gh pr view <N> --json additions,deletions,changedFiles` prints,
+    # read by key: gh prints the keys sorted, so no copied order can be wrong.
+    try:
+        data = json.loads(value)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not all(
+        type(data.get(k)) is int and data[k] >= 0 for k in _EXPECT_KEYS
+    ):
+        raise argparse.ArgumentTypeError(
+            "expected what `gh pr view <N> --json additions,deletions,changedFiles` prints"
+        )
+    a, d, f = (data[k] for k in _EXPECT_KEYS)
+    return a, d, f
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -474,7 +571,17 @@ def main(argv: list[str] | None = None) -> int:
         help="size a saved diff GitHub produced (`-` for stdin) instead of reading git; "
         "--base and --head are then ignored",
     )
+    ap.add_argument(
+        "--expect",
+        type=_expect,
+        metavar="TOTALS_JSON",
+        help="with --diff-file: what `gh pr view <N> --json additions,deletions,changedFiles` "
+        "prints; a saved diff whose totals differ exits 2 (it was cut off between two "
+        "files or hunks)",
+    )
     args = ap.parse_args(argv)
+    if args.expect is not None and args.diff_file is None:
+        ap.error("--expect needs --diff-file")
     if args.diff_file is not None:
         try:
             if args.diff_file == "-":
@@ -521,12 +628,24 @@ def main(argv: list[str] | None = None) -> int:
     cut = result["unparseable"]
     if args.diff_file is not None and cut:
         print(
-            f"pr_shape: {args.diff_file} holds a file diff that does not parse ({cut[0]}"
-            f"{f' and {len(cut) - 1} more' if len(cut) > 1 else ''}); a cut-off download "
-            "reads small, so read the diff again",
+            f"pr_shape: {args.diff_file} does not parse ({cut[0]}"
+            f"{f' and {len(cut) - 1} more' if len(cut) > 1 else ''}); a cut-off or altered "
+            "download reads small, so read the diff again",
             file=sys.stderr,
         )
         return 2
+    if args.expect is not None:
+        t = result["totals"]
+        got = (t["additions"], t["deletions"], t["files"])
+        if got != args.expect:
+            print(
+                f"pr_shape: {args.diff_file} holds {got[0]} additions, {got[1]} deletions "
+                f"and {got[2]} files, but the PR has {args.expect[0]}, {args.expect[1]} and "
+                f"{args.expect[2]}; a download cut between two files or hunks reads small, "
+                "so read the diff again",
+                file=sys.stderr,
+            )
+            return 2
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
