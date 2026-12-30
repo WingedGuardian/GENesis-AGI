@@ -936,7 +936,7 @@ class UserEgoContextBuilder:
                 id_placeholders = ", ".join("?" for _ in primary_ids)
                 try:
                     peer_cursor = await self._db.execute(
-                        "SELECT id, source, content, priority, created_at, "
+                        "SELECT id, source, content, priority, created_at, "  # noqa: S608 -- fixed placeholder clauses
                         "retrieved_count, category "
                         "FROM observations "
                         "WHERE resolved = 0 "
