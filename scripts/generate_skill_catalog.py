@@ -83,6 +83,20 @@ def _default_catalog_path() -> Path:
 
 TIER2_DIRS = _default_tier2_dirs()
 CATALOG_PATH = _default_catalog_path()
+_INITIAL_TIER2_DIRS = list(TIER2_DIRS)
+_INITIAL_CATALOG_PATH = CATALOG_PATH
+
+
+def _active_tier2_dirs() -> list[Path]:
+    if TIER2_DIRS != _INITIAL_TIER2_DIRS:
+        return list(TIER2_DIRS)
+    return _default_tier2_dirs()
+
+
+def _active_catalog_path() -> Path:
+    if CATALOG_PATH != _INITIAL_CATALOG_PATH:
+        return CATALOG_PATH
+    return _default_catalog_path()
 
 # Real skill frontmatters are <5 KB. Above this, skip the YAML parse and use the
 # linear legacy regex: a crafted mapping-heavy frontmatter (e.g. 100k `x: y`
@@ -427,7 +441,7 @@ def generate_catalog() -> dict:
 
 def main() -> None:
     catalog = generate_catalog()
-    catalog_path = _default_catalog_path()
+    catalog_path = _active_catalog_path()
 
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write: the injection hook reads this file on every prompt and

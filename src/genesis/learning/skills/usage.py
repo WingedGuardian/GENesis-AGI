@@ -93,9 +93,22 @@ _INJECTED_SQL = (
 )
 
 # Where the nudge hook reads its catalog and the generator writes it
-# (scripts/hooks/skill_injection_hook.py and scripts/generate_skill_catalog.py,
-# both CATALOG_PATH). Neither honors GENESIS_HOME, so neither does this.
-CATALOG_PATH = Path.home() / ".genesis" / "skill_catalog.json"
+# (scripts/hooks/skill_injection_hook.py and scripts/generate_skill_catalog.py).
+# All three follow genesis_home() so a relocated GENESIS_HOME shares one catalog.
+def _default_catalog_path() -> Path:
+    from genesis.env import genesis_home
+
+    return genesis_home() / "skill_catalog.json"
+
+
+CATALOG_PATH = _default_catalog_path()
+_INITIAL_CATALOG_PATH = CATALOG_PATH
+
+
+def _active_catalog_path() -> Path:
+    if CATALOG_PATH != _INITIAL_CATALOG_PATH:
+        return CATALOG_PATH
+    return _default_catalog_path()
 
 # Longest path value kept from a transcript (Linux PATH_MAX). A longer one is
 # not a real skill path; it is counted in names_invalid and never retained.
@@ -398,7 +411,7 @@ def _default_population() -> Population:
 
     root = claude_root()
     return load_population(
-        catalog_path=CATALOG_PATH,
+        catalog_path=_active_catalog_path(),
         user_skills_dir=root / "skills",
         plugins_manifest=root / "plugins" / "installed_plugins.json",
         commands_dirs=(repo_root() / ".claude" / "commands", root / "commands"),
