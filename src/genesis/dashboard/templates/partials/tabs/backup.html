@@ -14,6 +14,135 @@
         <!-- ── Update Section ─────────────────────────────────── -->
         <div id="update-section" style="margin-bottom:1.5rem;">
 
+          <!-- What this machine runs (GET /api/genesis/deployed-state). Every value is read
+               from git, the deploy engine and the status script when the page asks; nothing
+               here is written by a session. Text only (x-text): commit subjects are data. -->
+          <div class="card" style="padding:1rem; margin-bottom:1rem;" x-data="{s: $store.genesisDashboard, openRows: {}}">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+              <h3 style="margin:0; font-size:1rem;">What this machine runs</h3>
+              <span style="font-size:0.7rem; color:var(--color-text-secondary);"
+                    x-text="s.deployedFacts() && s.deployedFacts().readAgeMin != null ? 'origin/main read no earlier than ' + s.deployedFacts().readAgeMin + ' min ago' : ''"></span>
+            </div>
+            <template x-if="!s.deployedState">
+              <div style="font-size:0.8rem; color:var(--color-text-secondary);">Reading…</div>
+            </template>
+            <template x-if="s.deployedState && s.deployedState.error">
+              <div style="font-size:0.8rem; color:#d9534f;" x-text="'Could not be read: ' + s.deployedState.error"></div>
+            </template>
+            <template x-if="s.deployedFacts()">
+              <div style="font-size:0.82rem; display:flex; flex-direction:column; gap:0.35rem;">
+                <template x-if="s.deployedFacts().hidden">
+                  <div style="font-size:0.75rem; color:var(--color-text-secondary);">Counts only: log in to the dashboard to see commit, branch and file names.</div>
+                </template>
+
+                <!-- Server -->
+                <div>
+                  <span x-text="s.deployedMark('server').text" :style="s.deployedMark('server').style"></span>
+                  <strong>Server</strong>
+                  <span x-text="s.deployedFacts().inStep === true ? 'runs what the checkout holds'
+                    : s.deployedFacts().inStep === false ? 'does not run what the checkout holds'
+                    : 'commit unknown'"></span>
+                  <span style="font-family:monospace; font-size:0.75rem;"
+                        x-text="s.deployedFacts().serving.commit ? '(' + s.deployedFacts().serving.commit.slice(0, 12) + ')' : ''"></span>
+                  <template x-if="(s.deployedFacts().serving.detail || []).length">
+                    <a href="#" style="font-size:0.75rem;" @click.prevent="openRows.server = !openRows.server" x-text="openRows.server ? 'hide' : 'why'"></a>
+                  </template>
+                  <template x-if="openRows.server">
+                    <div style="font-size:0.72rem; margin:0.25rem 0 0 1.2rem;">
+                      <div x-text="s.deployedFacts().serving.not_in_step_because || s.deployedFacts().serving.reason || ''"></div>
+                      <template x-for="line in (s.deployedFacts().serving.detail || [])"><div style="font-family:monospace;" x-text="line"></div></template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Commits this machine holds or runs that origin/main does not -->
+                <div>
+                  <span x-text="s.deployedMark('not_on_main').text" :style="s.deployedMark('not_on_main').style"></span>
+                  <strong>Not on origin/main</strong>
+                  <span x-text="(s.deployedFacts().notOnMain ?? '?') + ' commit(s)'
+                    + (s.deployedFacts().runningOnly ? ', ' + s.deployedFacts().runningOnly + ' only in the running server' : '')"></span>
+                  <template x-if="s.deployedState.running_reason || s.deployedState.not_on_main_reason">
+                    <div style="font-size:0.72rem; margin-left:1.2rem; color:var(--color-text-secondary);" x-text="s.deployedState.not_on_main_reason || ('running side unread: ' + s.deployedState.running_reason)"></div>
+                  </template>
+                  <template x-if="Array.isArray(s.deployedState.not_on_main) && s.deployedState.not_on_main.length">
+                    <a href="#" style="font-size:0.75rem;" @click.prevent="openRows.commits = !openRows.commits" x-text="openRows.commits ? 'hide' : 'list'"></a>
+                  </template>
+                  <template x-if="openRows.commits">
+                    <div style="font-size:0.72rem; margin:0.25rem 0 0 1.2rem;">
+                      <template x-for="c in s.deployedState.not_on_main" :key="c.sha">
+                        <div>
+                          <span style="font-family:monospace;" x-text="c.sha.slice(0, 9)"></span>
+                          <span x-text="c.subject"></span>
+                          <span style="color:var(--color-text-secondary);" x-text="'· ' + ({disk: 'on disk', running: 'running only', both: 'on disk and running'}[c.where] || c.where) + ' · ' + c.sources.join(', ')"></span>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- The checkout against origin/main -->
+                <div>
+                  <span x-text="s.deployedMark('behind').text" :style="s.deployedMark('behind').style"></span>
+                  <strong>Behind origin/main</strong>
+                  <span x-text="(s.deployedFacts().behind ?? '?') + ' commit(s)'"></span>
+                  <template x-if="s.deployedState.checkout && s.deployedState.checkout.main_vs_origin">
+                    <span style="color:var(--color-text-secondary);"
+                          x-text="'· local main: ' + s.deployedState.checkout.main_vs_origin.ahead + ' ahead, ' + s.deployedState.checkout.main_vs_origin.behind + ' behind'"></span>
+                  </template>
+                </div>
+
+                <!-- Live candidates -->
+                <div>
+                  <span x-text="s.deployedMark('live').text" :style="s.deployedMark('live').style"></span>
+                  <strong>Live candidates</strong>
+                  <span x-text="(s.deployedFacts().listed ?? '?') + ' listed, ' + (s.deployedFacts().held ?? '?') + ' on live'"></span>
+                  <template x-if="s.deployedState.live && !s.deployedState.live.checked_out && (s.deployedState.live.branch_tip || s.deployedState.live.branch_exists)">
+                    <span style="color:var(--color-text-secondary);"
+                          x-text="'· a live branch exists but is not checked out' + (s.deployedState.live.branch_in_origin_main ? ' (already in origin/main)' : '')"></span>
+                  </template>
+                  <template x-if="s.deployedState.live && s.deployedState.live.reason">
+                    <div style="font-size:0.72rem; margin-left:1.2rem; color:var(--color-text-secondary);" x-text="s.deployedState.live.reason"></div>
+                  </template>
+                  <template x-if="s.deployedState.live && (s.deployedState.live.held_unlisted || []).length">
+                    <div style="font-size:0.72rem; margin-left:1.2rem;" x-text="'on live but no longer listed: ' + s.deployedState.live.held_unlisted.join(', ')"></div>
+                  </template>
+                  <template x-if="Array.isArray(s.deployedState.live && s.deployedState.live.listed)">
+                    <div style="font-size:0.72rem; margin:0.25rem 0 0 1.2rem;">
+                      <template x-for="c in s.deployedState.live.listed" :key="c.branch">
+                        <div>
+                          <span x-text="c.branch + (c.pr ? ' (PR #' + c.pr + ')' : '')"></span>
+                          <span style="color:var(--color-text-secondary);"
+                                x-text="'· ' + (c.held === null ? 'whether live holds it is unknown' : c.held ? 'on live' : 'listed, not on live (scripts/deploy_candidates status says why)') + (c.content_in_main ? ' · content already in origin/main' : '')"></span>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Uncommitted edits -->
+                <div>
+                  <span x-text="s.deployedMark('dirty').text" :style="s.deployedMark('dirty').style"></span>
+                  <strong>Uncommitted edits</strong>
+                  <span x-text="s.deployedFacts().dirtyStatus === 'clean' ? 'none' : (s.deployedFacts().dirty ?? '?') + ' tracked file(s) (' + s.deployedFacts().dirtyStatus + ')'"></span>
+                  <template x-if="s.deployedState.dirty && (s.deployedState.dirty.paths || []).length">
+                    <div style="font-size:0.72rem; margin:0.25rem 0 0 1.2rem; font-family:monospace;">
+                      <template x-for="p in s.deployedState.dirty.paths"><div x-text="p"></div></template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Host Guardian -->
+                <div>
+                  <span x-text="s.deployedMark('host_guardian').text" :style="s.deployedMark('host_guardian').style"></span>
+                  <strong>Host Guardian</strong>
+                  <span x-text="{ok: 'in step', drift: 'behind (a full update installs it)', not_installed: 'none on this install', no_data: 'not read', unknown_commit: 'commit unknown here'}[s.deployedFacts().host] || (s.deployedFacts().host || '?')"></span>
+                  <span style="font-family:monospace; font-size:0.75rem;"
+                        x-text="s.deployedState.host_guardian && s.deployedState.host_guardian.deployed_commit ? '(' + s.deployedState.host_guardian.deployed_commit.slice(0, 12) + ')' : ''"></span>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <!-- Updating overlay -->
           <template x-if="$store.genesisDashboard._updating">
             <div class="card" style="padding:1.5rem; text-align:center;">

@@ -337,6 +337,10 @@ def update_check():
     if branch_out is None:
         logger.error("git fetch failed: %s", branch_err)
         return jsonify({"error": "git fetch failed"}), 502
+    # The deployed-state card compares with what was just fetched.
+    from genesis.dashboard.routes import deployed_state
+
+    deployed_state.invalidate()
 
     # Best-effort tag sync — force to handle rewritten history
     if _git("fetch", remote, "--tags", "--force", timeout=15) is None:

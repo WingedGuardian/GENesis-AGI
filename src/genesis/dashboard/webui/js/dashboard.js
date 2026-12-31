@@ -282,6 +282,10 @@
 
         // ── Update state ─────────────────────────────────────────
         updateStatus: null,
+        // What this machine runs and holds that origin/main does not
+        // (/api/genesis/deployed-state): the full reading, or counts only.
+        deployedState: null,
+        _deployedStateInterval: null,
         updateProgress: null,
         _updating: false,
         _updateReconnecting: false,
@@ -469,7 +473,7 @@
 
         // Tab management
         _TAB_INTERVALS: {
-          overview:  ["_cognitiveInterval", "_ekInterval", "_modulesInterval"],
+          overview:  ["_cognitiveInterval", "_ekInterval", "_modulesInterval", "_deployedStateInterval"],
           chat:      ["_commsInterval", "_approvalsInterval"],
           internals: ["_awarenessInterval", "_routingInterval", "_jobHealthInterval", "_activityInterval", "_sessionsInterval"],
           config:    [],
@@ -617,6 +621,9 @@
               this._cognitiveInterval = setInterval(() => this.fetchCognitive(), 60000);
               this._ekInterval = setInterval(() => this.fetchEssentialKnowledge(), 120000);
               this._modulesInterval = setInterval(() => { this.fetchModules(); this.fetchProvidersDetail(); }, 30000);
+              if (first) { this.fetchDeployedState(); }
+              // The route keeps a reading 30 s; a minute is often enough for one line.
+              this._deployedStateInterval = setInterval(() => this.fetchDeployedState(), 60000);
               break;
             case "internals":
               if (first) { this.fetchAwarenessSignals(); this.fetchOperationalVitals(); this.fetchAutonomyConfig(); this.fetchAutonomousCliPolicy(); this.fetchRoutingConfig(); this.fetchJobHealth(); this.fetchSchedulerData(); this.fetchEvalMetrics(); this.fetchApprovals(); this.fetchActivity(); this.fetchSessions(); }
@@ -716,6 +723,7 @@
               break;
             case "backup":
               if (first) { this.fetchBackupStatus(); this.fetchBackupConfig(); this.fetchUpdateStatus(); this.fetchUpdateProgress(); }
+              this.fetchDeployedState();
               break;
             case "sessions":
               if (first) { this.fetchSessionsTab(); }
@@ -2486,6 +2494,68 @@
             }
           } catch (e) { alert("Server unreachable — is Genesis running?"); }
           this._checkingForUpdates = false;
+          this.fetchDeployedState();  // the check fetched origin/main
+        },
+        async fetchDeployedState() {
+          try {
+            const resp = await fetchApi("/api/genesis/deployed-state");
+            // A failed read replaces the last reading: an old one would still show green.
+            this.deployedState = resp && resp.ok ? await resp.json() : { error: "the server did not answer" };
+          } catch (e) {
+            console.warn("Deployed state failed:", e);
+            this.deployedState = { error: "the server could not be reached" };
+          }
+        },
+        // The same facts from the full reading or the counts-only summary.
+        deployedFacts() {
+          const d = this.deployedState;
+          if (!d || d.error) return null;
+          const rows = d.not_on_main;
+          const listed = d.live ? d.live.listed : null;
+          const count = (v) => (Array.isArray(v) ? v.length : v);
+          return {
+            serving: d.serving || {},
+            inStep: d.serving ? d.serving.in_step : null,
+            notOnMain: count(rows),
+            runningOnly: Array.isArray(rows) ? rows.filter((r) => r.where === "running").length : d.running_not_on_disk,
+            behind: d.checkout ? d.checkout.behind : null,
+            ahead: d.checkout ? d.checkout.ahead : null,
+            readAgeMin: d.checkout && d.checkout.origin_read_age_s != null ? Math.round(d.checkout.origin_read_age_s / 60) : null,
+            listed: count(listed),
+            held: Array.isArray(listed) ? listed.filter((c) => c.held).length : (d.live ? d.live.held : null),
+            dirty: d.dirty ? d.dirty.count : null,
+            dirtyStatus: d.dirty ? d.dirty.status : null,
+            host: d.host_guardian ? d.host_guardian.status : null,
+            verdict: d.verdict || {},
+            hidden: !!d.detail_hidden,
+          };
+        },
+        // A row's mark from the server's verdict (ok / attention / unknown): the
+        // page decides no green itself.
+        deployedMark(row) {
+          const f = this.deployedFacts();
+          const v = f ? f.verdict[row] : null;
+          if (v === "ok") return { text: "✔", style: "color:#4caf50" };
+          if (v === "attention") return { text: "●", style: "color:#f0ad4e" };
+          return { text: "?", style: "color:var(--color-text-secondary)" };
+        },
+        // One line for the overview; null until a reading arrives.
+        deployedLine() {
+          const f = this.deployedFacts();
+          if (!f) return this.deployedState && this.deployedState.error ? "Deployed state: could not be read" : null;
+          const parts = [
+            f.inStep === true ? "Server in step" : f.inStep === false ? "Server not in step with the checkout" : "Server commit unknown",
+            `${f.notOnMain ?? "?"} commit(s) not on origin/main`,
+            `${f.behind ?? "?"} behind`,
+          ];
+          if (f.dirty) parts.push(`${f.dirty} edited file(s)`);
+          parts.push(f.readAgeMin != null ? `origin read ≥${f.readAgeMin} min ago` : "origin read time unknown");
+          return parts.join(" · ");
+        },
+        deployedAllGreen() {
+          const f = this.deployedFacts();
+          const rows = ["server", "not_on_main", "behind", "live", "dirty", "host_guardian"];
+          return !!f && rows.every((r) => f.verdict[r] === "ok");
         },
         async fetchUpdateProgress() {
           try {

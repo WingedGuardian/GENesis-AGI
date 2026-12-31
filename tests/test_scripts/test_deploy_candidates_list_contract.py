@@ -87,7 +87,7 @@ def test_a_candidate_the_checkout_has_is_in_checkout(dc, dc_ready, capsys):
     base = w.rev("refs/remotes/origin/main")
     w.write_manifest([w.entry("feat/old", head=base)])
     got = _observe(w, dc, capsys)
-    assert got["listed"] == [{"branch": "feat/old", "head": base, "in_checkout": True}]
+    assert got["listed"] == [{"branch": "feat/old", "head": base, "in_checkout": True, "pr": None}]
 
 
 def test_origin_main_having_a_candidate_is_not_the_checkout_having_it(dc, dc_ready, capsys):
@@ -99,8 +99,19 @@ def test_origin_main_having_a_candidate_is_not_the_checkout_having_it(dc, dc_rea
     assert w.rev("refs/remotes/origin/main") == sha
     w.write_manifest([w.entry("feat/up", head=sha)])
     got = _observe(w, dc, capsys)
-    assert got["listed"] == [{"branch": "feat/up", "head": sha, "in_checkout": False}]
+    assert got["listed"] == [{"branch": "feat/up", "head": sha, "in_checkout": False, "pr": None}]
 
+
+
+def test_each_listed_candidate_names_its_pull_request(dc, dc_ready, capsys):
+    """The dashboard's deployed-state card labels each commit with the candidate
+    and the PR it came from; the manifest holds the number, the engine reports it."""
+    w = dc_ready
+    w.candidate("feat/a", {"x.txt": "x\n"})
+    w.candidate("feat/b", {"y.txt": "y\n"})
+    w.write_manifest([w.entry("feat/a", pr=6267), w.entry("feat/b")])
+    got = _observe(w, dc, capsys)
+    assert [(r["branch"], r["pr"]) for r in got["listed"]] == [("feat/a", 6267), ("feat/b", None)]
 
 @pytest.mark.parametrize("text", ["{not json", '{"version": 3}'], ids=["unparseable", "malformed"])
 def test_a_broken_manifest_is_an_error_and_live_is_still_read(dc, dc_ready, capsys, text):

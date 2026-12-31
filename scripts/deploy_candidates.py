@@ -815,6 +815,10 @@ class Engine(Repo):
                 # can contain a candidate the checkout has not pulled or rebuilt.
                 "in_checkout": bool(head and self.resolve(c["verified_head"]))
                 and self.is_ancestor(c["verified_head"], head),
+                # The PR the candidate came from (None when added without one), for
+                # the dashboard's deployed-state card; readers that check only the
+                # keys they use are unaffected.
+                "pr": c["pr"],
             }
             for c in (data or {}).get("candidates", [])
         ]
