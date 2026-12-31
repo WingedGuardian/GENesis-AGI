@@ -1341,6 +1341,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   participate in foreground idle checkpointing. Transcript extraction,
   queued rebuilds and post-checkpoint Claude transcript inspection exclude
   those clients, even if a matching transcript exists on disk.
+  Antigravity's screened terminal hook ensures the row and stub charter in
+  one transaction at startup and on the first invocation of each user turn.
+  A separate read snapshot checks ownership before displaying the ledger.
+  This path grants no tool permissions and writes no heartbeat.
 - **Cross-session awareness — how concurrent CC sessions perceive each other.**
   LIVE. Two DISTINCT stores answer two different questions, and conflating them
   is the trap: `cc_sessions` (+ a `/proc` walk, `observability/cc_slots.

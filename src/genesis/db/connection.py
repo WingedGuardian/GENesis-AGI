@@ -57,7 +57,7 @@ async def drain_connection_worker(connection: aiosqlite.Connection) -> None:
 
 
 def connect_sqlite_rw(
-    path: str | Path = DEFAULT_DB_PATH, *args: Any, **kwargs: Any
+    path: str | Path = DEFAULT_DB_PATH, *args: Any, existing_only: bool = False, **kwargs: Any
 ) -> sqlite3.Connection:
     """Return a synchronous RW connection after enforcing DB admission.
 
@@ -81,7 +81,12 @@ def connect_sqlite_rw(
     if tracked:
         kwargs["factory"] = lock_holders.TrackedSqliteConnection
     resolved = admission_path.resolve()
-    conn = sqlite3.connect(str(resolved), *args, **kwargs)
+    if existing_only:
+        if not kwargs.get("uri", True):
+            raise ValueError("existing_only requires uri=True")
+        kwargs["uri"] = True
+    target = resolved.as_uri() + "?mode=rw" if existing_only else str(resolved)
+    conn = sqlite3.connect(target, *args, **kwargs)
     if tracked:
         lock_holders.register(conn, db_path=resolved, kind="sqlite3")
     return conn

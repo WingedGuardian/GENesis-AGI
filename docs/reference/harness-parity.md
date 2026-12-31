@@ -12,7 +12,7 @@ the working directory can affect which tools and instructions a session gets.
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
 | Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
-| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and per-turn context, no registration or ledger |
+| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and prompt context, registration, charter and read-only ledger inventory |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
 for approval behavior and the restricted unattended tool set. Neither external
@@ -136,7 +136,9 @@ use their own hook wiring. As in the original Antigravity setup, access to
 The startup hook reports the configured shell guard count, pin and installation
 status. Private context is available only to a top-level, foreground terminal
 running the pinned binary with local server settings. Launch with plain
-`agy`, optionally with a leading `--no-server` and an explicit `--model NAME`.
+`agy`, optionally with a leading `--no-server` and one of `--model NAME`,
+`-i PROMPT` or `--prompt-interactive PROMPT`. To resume, use `--continue`,
+`-c` or `--conversation UUID` with the same UUID as the root conversation.
 Print mode, shared servers, dispatch markers, unknown launch options and
 unverifiable parents withhold private context. Subagents get their own
 guard warnings only. The check distinguishes supported launch modes on
@@ -145,7 +147,7 @@ the same account. It grants no tool or write permissions.
 The hook sends CLAUDE.md from the primary checkout in two messages. When
 the Genesis context flag is enabled, the charter, soul, steering, user
 identity and knowledge each get a separate message. The charter identifies
-the native conversation. Registration and ledger access remain pending.
+the registered session only after its row and charter commit.
 Learned rules and pending handoffs keep their existing switches. The hook
 skips Claude session files, hook synchronization and background maintenance.
 A resumed session may retain earlier messages without firing startup again.
@@ -170,11 +172,23 @@ hook only sends prompts to an HTTP endpoint on 127.0.0.1 with an explicit
 port. A different override falls back to local keyword search. The existing
 local and off modes still apply. Local searches use read-only SQLite.
 
-The adapter skips heartbeat, activity, trail, migration, working-set and
+The adapter skips heartbeat, trail, migration, working-set and
 background maintenance writes. It uses the existing skill catalog without
 regenerating it or saving session nudges, so suggestions can repeat. It
 does not buffer prompts, follow a Claude ancestor or read a Claude charter.
-Registration, activity tracking and ledger context await the session work.
+
+At startup and on each eligible user turn the hook registers or refreshes
+one foreground row with the native conversation UUID and a null pid. It
+creates a missing charter and preserves existing mission and ledger entries.
+The prompt carries the current mission and a bounded list of open items.
+No new approval prompt is added. Protected tool calls, including ledger
+writes, remain denied. Heartbeats are separate, so a closed session may
+appear active until the normal idle checkpoint (24 hours by default).
+
+Missing, locked, quarantined or outdated storage leaves the prompt usable.
+Registration retries on the next user turn. Conflicting ownership withholds
+the session ID and ledger. A conversation that predates registration can
+recover on resume without replaying the startup rules and context.
 
 External context requires the known-value filter to load successfully.
 An unreadable filter or secrets file suppresses affected output. A clean

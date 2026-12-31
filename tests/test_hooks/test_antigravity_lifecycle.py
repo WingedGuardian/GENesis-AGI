@@ -38,7 +38,9 @@ def test_rules_fit_and_reassemble(lifecycle):
         lifecycle.rules(("😀" * 12_000 + "\n## Next\n").encode())
 
 
-@pytest.mark.parametrize("args", [[], ["--no-server"], ["--model", "test"], ["--no-server", "--model", "test"]])
+@pytest.mark.parametrize("args", [[], ["--no-server"], ["--model", "test"], ["--no-server", "--model", "test"],
+                                  ["-i", "hello"], ["--prompt-interactive", "hello"],
+                                  ["-c"], ["--continue"]])
 def test_attended_grammar(lifecycle, args, tmp_path):
     assert lifecycle.interactive(args)
     settings = tmp_path / ".gemini/antigravity-cli/settings.json"
@@ -50,15 +52,25 @@ def test_attended_grammar(lifecycle, args, tmp_path):
 
 
 @pytest.mark.parametrize("args", [["-p", "prompt"], ["--no-server", "--print", "p"], ["--model", "--prompt"],
-                                  ["--unknown"], ["serve"], ["--model", "a", "--model", "b"]])
+                                  ["--unknown"], ["serve"], ["--model", "a", "--model", "b"],
+                                  ["-i", "x", "-p", "y"], ["-i", "--print"], ["--prompt", "hi"], ["acp"]])
 def test_ambiguous_launch(lifecycle, args):
     assert not lifecycle.interactive(args)
+
+
+def test_resume_matches_root(lifecycle):
+    cid = "12345678-0000-4000-9000-123456789abc"
+    assert lifecycle.interactive(["--conversation", cid], cid)
+    for args in (["--conversation", "a" + cid[1:]], ["--conversation"],
+                 ["--conversation", cid, "-p"], ["--continue", "--print"], ["-c", "-c"]):
+        assert not lifecycle.interactive(args, cid)
+    assert not lifecycle.interactive(["--conversation", "bad"], "bad")
 
 
 @pytest.mark.parametrize("change", ["GENESIS_CC_SESSION", "GENESIS_SESSION_ORIGIN", "GENESIS_BUILDER_KEY",
                                     "subagent", "missing", "wrong-dir", "background", "wrong-binary"])
 def test_no_private_context(lifecycle, event, monkeypatch, change):
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: change not in {"background", "wrong-binary"})
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: change not in {"background", "wrong-binary"})
     monkeypatch.setattr(lifecycle, "startup", lambda *args: pytest.fail("private renderer called"))
     if change == "subagent":
         event["rootConversationId"] = "parent"
@@ -81,12 +93,12 @@ def test_one_message_per_part_and_no_cc_identity(lifecycle, event, monkeypatch):
         return payload["external_tag"] if argv[-1] == "charter" else "fixture " + " ".join(argv)
 
     monkeypatch.setattr(lifecycle, "run", run)
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: True)
     messages = lifecycle.start(event)
     assert len(messages) == 10
     assert all(len(text.encode()) < 45_000 for text in messages)
     assert "Genesis guards" in messages[0] and "pin " in messages[0]
-    assert "control" in messages[3]
+    assert "registration unavailable" in messages[3] and "control" not in messages[3]
     expected = ["soul", "steering", "learned_rules_context.py", "identity-user", "knowledge", "surface_handoffs.py"]
     assert [msg.split()[-1] for msg in messages[4:]] == expected
     assert sorted(argv[-1] for argv in calls) == sorted(["charter", *expected])
@@ -104,7 +116,7 @@ def test_launcher_skips_python_for_empty_later_invocation(tmp_path, event):
 
 
 def test_real_startup_is_read_only(lifecycle, event, tmp_path, monkeypatch):
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: True)
     home = tmp_path / ".genesis"
     home.mkdir()
     (home / "cc_context_enabled").touch()
@@ -120,7 +132,7 @@ def test_real_startup_is_read_only(lifecycle, event, tmp_path, monkeypatch):
         matches = [msg for msg in messages if msg.startswith(f"[genesis-ctx:{part}]")]
         assert len(matches) == 1, part
         assert len(matches[0].encode()) < 45_000
-    assert "Antigravity conversation control" in messages[3]
+    assert "registration unavailable" in messages[3] and "control" not in messages[3]
     assert "local-knowledge-marker" in "".join(messages)
     assert "still runs on native Claude" not in "".join(messages)
     assert not (home / "session_start").exists()
@@ -181,7 +193,7 @@ def test_unattended_launcher_serializes_status_only(lifecycle, tmp_path, event):
 @pytest.mark.parametrize("number", [1, 100, False, -1, 0.0, "0", None])
 def test_later_or_malformed_turn_never_calls_renderers(lifecycle, event, monkeypatch, number):
     monkeypatch.setattr(lifecycle, "run", lambda *_: pytest.fail("unexpected context"))
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: True)
     event.update(hookEventName="PreInvocation", invocationNum=number, lastUserInput="fixture")
     assert lifecycle.turn(event) == []
 
@@ -196,7 +208,7 @@ def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode):
         return argv[0]
 
     monkeypatch.setattr(lifecycle, "run", run)
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: mode != "unverified")
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: mode != "unverified")
     event.update(hookEventName="PreInvocation", invocationNum=0, lastUserInput="one marker")
     if mode == "subagent":
         event["rootConversationId"] = "parent"
@@ -204,7 +216,7 @@ def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode):
         monkeypatch.setenv("GENESIS_CC_SESSION", "1")
     result = lifecycle.turn(event)
     if mode == "top":
-        assert "conversation control" in result[0]
+        assert "registration unavailable" in result[0] and "control" not in result[0]
         assert result[1:] == ["genesis_urgent_alerts.py", "proactive_memory_hook.py",
                               "hooks/skill_injection_hook.py", "review_enforcement_prompt.py"]
         assert ("proactive_memory_hook.py", "--recall-only") in calls
@@ -219,7 +231,7 @@ def test_turn_uses_real_readers_without_cc_state(lifecycle, event, tmp_path, mon
     (home / "cc_context_enabled").touch()
     (home / "session_start").write_text("other-session")
     monkeypatch.setenv("GENESIS_PROACTIVE_HOOK_MODE", "off")
-    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    monkeypatch.setattr(lifecycle, "attended", lambda pin, cid: True)
     event.update(hookEventName="PreInvocation", invocationNum=0, lastUserInput="implement a feature")
     result = lifecycle.turn(event)
     assert any("Clock:" in msg and "Started:" not in msg for msg in result)

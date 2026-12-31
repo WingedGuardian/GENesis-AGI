@@ -2306,8 +2306,15 @@ def _load_charter_db(session_id: str, db_path: Path | None) -> tuple[dict | None
             return None, []
 
         async def _run() -> tuple[dict | None, list[dict]]:
-            async with aiosqlite.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2) as db:
+            from db_admission_check import CLIENT_COLUMN, EXTERNAL_OWNER
+            from session_heartbeat import ro_uri
+
+            async with aiosqlite.connect(ro_uri(db_file), uri=True, timeout=2) as db:
                 db.row_factory = aiosqlite.Row
+                await db.execute("BEGIN")
+                if (await db.execute_fetchall(CLIENT_COLUMN)
+                        and await db.execute_fetchall(EXTERNAL_OWNER, (session_id,))):
+                    return None, []
                 cur = await db.execute(
                     "SELECT * FROM session_charters WHERE session_id = ?",
                     (session_id,),

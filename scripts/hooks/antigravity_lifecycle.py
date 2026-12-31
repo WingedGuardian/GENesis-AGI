@@ -1,4 +1,4 @@
-"""Read-only lifecycle context. Attendance is a disclosure check, never write approval."""
+"""Attended lifecycle bookkeeping and context. Never authorize a tool call."""
 
 from __future__ import annotations
 
@@ -6,15 +6,18 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from antigravity_guard import _MAX_INPUT, load_json, notes, reply
 from guard_dispatch import SHELL_GUARDS
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS.parent / "src"))
 sys.path.insert(0, str(SCRIPTS))
 from codex_owner_mcp import is_unattended  # noqa: E402
 from lib.harness_align import antigravity_pin, report_status  # noqa: E402
@@ -99,11 +102,19 @@ def startup(payload):
     return [*chunks, *filter(None, parts)]
 
 
-def interactive(args):
+def interactive(args, cid=None):
     """The qualified local terminal grammar excludes print, daemon and attach."""
     if args[:1] == ["--no-server"]:
         args = args[1:]
-    if args and not (len(args) == 2 and args[0] == "--model" and args[1].strip() and not args[1].startswith("-")):
+    if args[:1] == ["--conversation"]:
+        if args != ["--conversation", cid] or not cid or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", cid
+        ):
+            return False
+    elif args not in ([], ["-c"], ["--continue"]) and not (
+        len(args) == 2 and args[0] in {"--model", "-i", "--prompt-interactive"}
+        and args[1].strip() and not args[1].startswith("-")
+    ):
         return False
     path = Path.home() / ".gemini/antigravity-cli/settings.json"
     try:
@@ -123,7 +134,7 @@ def _snapshot(proc):
     return fields[19], foreground, (proc / "cmdline").read_bytes(), (proc / "exe").stat()
 
 
-def attended(pin):
+def attended(pin, cid=None):
     """Only the direct, stable pinned process. Both shells exec their successor."""
     try:
         pid = os.getppid()
@@ -134,7 +145,7 @@ def attended(pin):
         _, foreground, cmd, identity = before
         if not foreground or not cmd.endswith(b"\0") or not cmd.split(b"\0", 1)[0]:
             return False
-        if not interactive(cmd[:-1].decode().split("\0")[1:]):
+        if not interactive(cmd[:-1].decode().split("\0")[1:], cid):
             return False
         with (proc / "exe").open("rb") as binary:
             if not os.path.samestat(identity, os.fstat(binary.fileno())):
@@ -153,7 +164,49 @@ def eligible(event, pin):
         return False
     if event.get("artifactDirectoryPath") != str(Path.home() / ".gemini/antigravity-cli/brain" / cid):
         return False
-    return attended(pin)
+    return attended(pin, cid)
+
+
+def session_tag(event):
+    """Return a confirmed identity and screened inventory only for the owned terminal."""
+    unavailable = "Genesis registration unavailable. Protected calls remain denied."
+    try:
+        from ledger_inventory import inventory
+
+        from genesis.db.admission import database_is_fenced
+        from genesis.db.crud.terminal_registration import ensure_terminal_session_and_charter_sync
+        from genesis.db.integrity import ro_uri
+        from genesis.env import genesis_db_path
+
+        sid = event["conversationId"]
+        path = genesis_db_path()
+        if not path.is_absolute():
+            return unavailable
+        status = ensure_terminal_session_and_charter_sync(
+            path, sid, client="antigravity", model=event.get("modelName"),
+        )
+        if status not in {"created", "active"} or database_is_fenced(path):
+            return unavailable
+        # Pin the read snapshot before rendering. A changed owner or missing
+        # charter between commit and read must not disclose another session.
+        with closing(sqlite3.connect(ro_uri(path), uri=True, timeout=0.3)) as conn:
+            conn.execute("BEGIN")
+            if not conn.execute(
+                "SELECT 1 FROM cc_sessions WHERE id=? AND cc_session_id=id "
+                "AND client='antigravity' AND session_type='foreground' AND source_tag='foreground' "
+                "AND status='active' AND pid IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM cc_sessions WHERE cc_session_id=? AND id IS NOT ?)",
+                (sid, sid, sid),
+            ).fetchone():
+                return unavailable
+            ledger = inventory(conn, sid, screen=checked)
+        if not ledger or len(ledger.encode()) > 2200 or "\0" in ledger:
+            return unavailable
+        return checked(f"Genesis Antigravity session {sid}. Protected calls remain denied.\n{ledger}")
+    except Exception:
+        # A database, import, decoding or screening failure cannot suppress
+        # guard advisories. The next eligible user turn retries independently.
+        return unavailable
 
 
 def start(event):
@@ -167,8 +220,9 @@ def start(event):
         return [f"{label}. Pin status unavailable. Private startup context withheld."]
     if not eligible(event, pin):
         return [f"{label}. {status}. Unverified terminal or version. Private startup context withheld."]
-    tag = (f"Antigravity conversation {event['conversationId']}. No Genesis session or ledger is registered. "
-           "Use only tools actually available here. Protected calls remain denied.")
+    if not isinstance(event.get("cwd"), str) or not Path(event["cwd"]).is_absolute():
+        return []
+    tag = session_tag(event)
     payload = dict(hook_event_name="SessionStart", cwd=event["cwd"], source="startup",
                    genesis_external=True, external_tag=tag)
     return [f"{label}. Running {pin.version}. {status}.", *startup(payload)]
@@ -187,9 +241,9 @@ def turn(event):
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return []
 
-    # Registration and ledger reads belong to the session lifecycle stage.
-    # Never pass the native id to a Claude session reader or writer.
-    tag = f"Antigravity conversation {event['conversationId']}. Genesis ledger unavailable until registration."
+    if not Path(event["cwd"]).is_absolute():
+        return []
+    tag = session_tag(event)
     payload = dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt=prompt)
     with ThreadPoolExecutor(max_workers=len(_TURN)) as pool:
         parts = pool.map(lambda argv: run(argv, payload), _TURN)

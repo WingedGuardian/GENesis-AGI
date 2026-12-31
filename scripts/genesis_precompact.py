@@ -239,7 +239,7 @@ def _update_charter(session_dir: Path, session_id: str, transcript_path: str) ->
     if _hooks not in sys.path:
         sys.path.insert(0, _hooks)
     try:
-        from db_admission_check import database_is_fenced
+        from db_admission_check import database_is_fenced, external_owner
     except Exception:
         return None
     if database_is_fenced(db_file):
@@ -250,6 +250,9 @@ def _update_charter(session_dir: Path, session_id: str, transcript_path: str) ->
         conn.isolation_level = None  # explicit transaction control
         conn.execute("PRAGMA busy_timeout=2000")
         conn.execute("BEGIN IMMEDIATE")
+        if external_owner(conn, session_id):
+            conn.rollback()
+            return None
         row = conn.execute(
             "SELECT origin_prompt, origin_ts, mission, pointers,"
             " compaction_count, created_at FROM session_charters"

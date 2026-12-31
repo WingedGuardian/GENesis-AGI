@@ -23,6 +23,17 @@ from pathlib import Path
 
 _SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 
+# Automatic Claude hooks address charters by transcript id. A missing
+# column is the legacy schema. Query errors must propagate to the hook's
+# existing unavailable path. Check and consume in the same transaction.
+CLIENT_COLUMN = "SELECT 1 FROM pragma_table_info('cc_sessions') WHERE name='client'"
+EXTERNAL_OWNER = "SELECT 1 FROM cc_sessions WHERE client IS NOT NULL AND cc_session_id=? LIMIT 1"
+
+
+def external_owner(conn, session_id):
+    return bool(conn.execute(CLIENT_COLUMN).fetchone()
+                and conn.execute(EXTERNAL_OWNER, (session_id,)).fetchone())
+
 
 def database_is_fenced(db_path) -> bool:
     """True when *db_path* must not be touched (quarantine).

@@ -1,0 +1,1 @@
+- Attended Antigravity sessions now register with Genesis and recover their charter and read-only ledger context on the next prompt after a missed startup. Protected tools stay unavailable without verified authorization.

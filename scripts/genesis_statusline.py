@@ -79,7 +79,7 @@ def _open_ledger_rows(session_id: object) -> int | None:
     """
     import sqlite3
 
-    from db_admission_check import database_is_fenced
+    from db_admission_check import database_is_fenced, external_owner
     from session_heartbeat import ro_uri
 
     if not isinstance(session_id, str) or not session_id:
@@ -90,6 +90,9 @@ def _open_ledger_rows(session_id: object) -> int | None:
     conn = sqlite3.connect(ro_uri(db), uri=True, timeout=0.5)
     try:
         conn.execute("PRAGMA busy_timeout=300")
+        conn.execute("BEGIN")
+        if external_owner(conn, session_id):
+            return None
         if (
             conn.execute(
                 "SELECT 1 FROM session_charters WHERE session_id = ?", (session_id,)

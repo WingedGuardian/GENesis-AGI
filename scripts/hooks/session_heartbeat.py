@@ -277,6 +277,11 @@ def resolve_topic(
                 remaining = max(0.0, deadline - time.monotonic())
                 busy_timeout_ms = min(busy_timeout_ms, int(remaining * 1000))
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            from db_admission_check import external_owner
+
+            conn.execute("BEGIN")
+            if external_owner(conn, session_id):
+                return None
             # FIRST: the topic Genesis ALREADY extracts. memory/
             # extraction_job.py writes cc_sessions.topic via
             # crud.cc_sessions.update_topic_and_keywords.
