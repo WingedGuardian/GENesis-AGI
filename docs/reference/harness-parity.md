@@ -25,6 +25,16 @@ opt-in Antigravity probes are being added with MCP and lifecycle support.
 Record manual results and any untested cases separately until the suite
 covers the full [version-change procedure](harness-version-pins.md#bumping-a-pin).
 
+## Terminal session ownership
+
+The nullable `cc_sessions.client` field identifies external coding terminals.
+Legacy rows stay NULL, with `source_tag` still distinguishing voice and other
+sources. The dashboard labels external terminals without expecting a Claude
+process. They count towards foreground activity but stay outside Claude start
+budgets, model controls, extraction and transcript-based reaper alerts.
+Idle checkpointing still applies. The overview's aggregate process count
+can differ from the active session count.
+
 ## MCP tool classification
 
 The [shared classification](../../config/mcp_tool_classification.toml) lists

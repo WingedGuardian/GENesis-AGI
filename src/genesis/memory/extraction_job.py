@@ -1304,6 +1304,7 @@ async def _drain_procedure_rebuilds(
     visible, never silent.
     """
 
+    from genesis.db.crud import cc_sessions
     from genesis.db.crud import deferred_work as dw_crud
     from genesis.learning.procedural.judge import (
         JUDGE_TIMEOUT_SECS,
@@ -1353,6 +1354,11 @@ async def _drain_procedure_rebuilds(
             continue
 
         cc_session_id = payload.get("cc_session_id") or payload.get("session_id")
+        if cc_session_id and await cc_sessions.external_transcript_owner(
+            db, payload.get("session_id") or cc_session_id, cc_session_id,
+        ):
+            await queue.mark_discarded(item_id, "external terminal has no Claude transcript")
+            continue
 
         # The session's cap is spent for now: leave the item pending, with no
         # attempt spent, so a later cycle rebuilds it once the window moves on.

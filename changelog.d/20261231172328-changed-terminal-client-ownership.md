@@ -1,0 +1,1 @@
+- Genesis can distinguish external terminal sessions in the dashboard and keep them out of Claude Code budgets, model changes and transcript processing. Existing sessions retain their previous classification.

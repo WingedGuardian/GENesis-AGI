@@ -89,12 +89,12 @@ async def _extraction_coverage(db: aiosqlite.Connection) -> dict:
     try:
         cursor = await db.execute(
             "SELECT COUNT(*) FROM cc_sessions "
-            "WHERE source_tag IN ('foreground', 'inbox')"
+            "WHERE client IS NULL AND source_tag IN ('foreground', 'inbox')"
         )
         total = (await cursor.fetchone())[0]
         cursor = await db.execute(
             "SELECT COUNT(*) FROM cc_sessions "
-            "WHERE source_tag IN ('foreground', 'inbox') "
+            "WHERE client IS NULL AND source_tag IN ('foreground', 'inbox') "
             "AND last_extracted_line > 0"
         )
         extracted = (await cursor.fetchone())[0]

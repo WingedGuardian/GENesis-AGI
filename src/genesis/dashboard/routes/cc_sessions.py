@@ -181,7 +181,7 @@ async def _collect_detail(
     for row in rows:
         live = None
         pid = row.get("pid")
-        if pid in slot_by_pid and pid not in consumed:
+        if row.get("client") is None and pid in slot_by_pid and pid not in consumed:
             s = slot_by_pid[pid]
             stale, dc, relation = _slot_state(s.get("slot"), s.get("pid"), s.get("started_at"))
             live = {
@@ -205,7 +205,7 @@ async def _collect_detail(
             consumed.add(pid)
 
         flags: list[str] = []
-        if row["status"] == "active" and live is None:
+        if row.get("client") is None and row["status"] == "active" and live is None:
             flags.append("db_active_no_proc")
         if row["status"] != "active" and live is not None:
             flags.append("proc_but_db_inactive")
@@ -223,6 +223,7 @@ async def _collect_detail(
             {
                 "id": row["id"],
                 "cc_session_id": row.get("cc_session_id"),
+                "client": row.get("client"),
                 "session_type": row["session_type"],
                 "status": row["status"],
                 "model": row.get("model"),
@@ -381,6 +382,7 @@ async def _collect_session_detail(
             "id": newest["id"],
             "cc_session_id": cc_session_id,
             "session_type": newest.get("session_type"),
+            "client": newest.get("client"),
             "status": newest.get("status"),
             "model": newest.get("model"),
             "channel": newest.get("channel"),
