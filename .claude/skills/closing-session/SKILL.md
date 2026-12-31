@@ -94,7 +94,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "A question about a PR that does not deliver is its own question: one PR per question, with your recommendation, the evidence, and what would change the recommendation." (see "1b. The resolution pass")
 - "**Park every owner question and keep working the queue; ask the parked questions with `AskUserQuestion` at the start of your reply to the next message the owner types, and at no other time.**" (see "Working the queue")
 - "A parked question approves nothing: do not act on your own recommendation, and take no step on that PR that the answer decides." (see "Working the queue")
-- "**A timed wake re-submits the loop's stored prompt with no marker: a message identical to it is a wake, never the owner, and when you cannot tell who started a turn, park.**" (see "Working the queue")
+- "**A timed wake re-submits the loop's stored prompt with no marker: when a message is identical to it, or you cannot tell who started a turn, first run `python3 "$(git rev-parse --show-toplevel)/scripts/turn_origin.py"`; only `typed` or `typed (mid-turn)` is the owner, and anything else, a failed run included, parks.**" (see "Working the queue")
 - "**The parking rule decides when and how a closing session asks the owner; on that point it outranks every other rule in this skill and in the core.**" (see "Working the queue")
 - "**A gap with a stated reason is a decision: you never fix it, revert it or send it back on your own.**" (see "1b. The resolution pass")
 - "**At every round boundary, read `--check-pr` BEFORE writing any fix (standing owner rule, 2026-10-04).** The gate decides whether anything outstanding blocks, not your reading of the findings." (see "3. Work the findings")
@@ -1991,10 +1991,12 @@ neither blocks opening).
    before your next step. A question
    that comes up once queue work has started is parked, in whatever turn.
 
-   Nothing marks a turn as typed by the owner, so judge by its message. **A
-   timed wake re-submits the loop's stored prompt with no marker: a message
-   identical to it is a wake, never the owner, and when you cannot tell who
-   started a turn, park.** The stored prompt is the `prompt` you pass to
+   The message's text alone does not show who sent it. **A timed wake
+   re-submits the loop's stored prompt with no marker: when a message is
+   identical to it, or you cannot tell who started a turn, first run `python3
+   "$(git rev-parse --show-toplevel)/scripts/turn_origin.py"`; only `typed`
+   or `typed (mid-turn)` is the owner, and anything else, a failed run
+   included, parks.** The stored prompt is the `prompt` you pass to
    ScheduleWakeup (compare without case, outer spaces or end punctuation);
    name it in your mission line when the loop starts, so a compaction cannot
    lose it. A turn is also not the owner's when its message
