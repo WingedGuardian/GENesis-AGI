@@ -1122,6 +1122,8 @@ class AccountActivityMonitor:
                 # it that collector always took its missing-subject return.
                 "subject_url": c.get("subject_url") or subject.get("url", ""),
                 "subject_type": c.get("subject_type") or subject.get("type", ""),
+                "window_since": since,
+                "account": owner,
             }
             if subject.get("type") == "Discussion":
                 # GraphQL-only actor — record for the digest, no ping (follow-up).
@@ -1461,13 +1463,6 @@ class AccountActivityMonitor:
                 unresolved.add(key)
         return bots, unresolved
 
-    async def _reply_bot_logins(
-        self, rows: list[dict], denylist: set[str] | None = None
-    ) -> set[str]:
-        """Backwards-compatible wrapper returning confirmed bot logins."""
-        bots, _ = await self._reply_automation_verdicts(rows, denylist)
-        return bots
-
     async def _cached_thread_comments(self, subject: dict) -> tuple[list[dict], bool]:
         """Fetch thread comments, reusing a per-tick cache when active."""
         cache = getattr(self, "_tick_thread_cache", None)
@@ -1529,8 +1524,10 @@ class AccountActivityMonitor:
                 unresolved_logins=unresolved_logins,
                 complete=effective_complete,
             )
-            facts["engagement_status"] = _format_engagement_status(facts)
             facts["reply_facts_complete"] = effective_complete
+            facts["engagement_status"] = _format_engagement_status(
+                facts, reply_facts_complete=effective_complete
+            )
             return facts
         except Exception:
             logger.debug("github steward: reply-facts lookup failed for %s", ev.url, exc_info=True)
@@ -1573,31 +1570,41 @@ class AccountActivityMonitor:
         if not subject_url or not subject_type:
             # No direct subject in stored item; cannot reconstruct reliably.
             return unknown
+        if item.get("reason") == "author":
+            since = item.get("window_since") or ""
+            contributor = item.get("account") or ""
+            if not since or not contributor:
+                return unknown
+        else:
+            since = item.get("updated_at") or ""
+            contributor = item.get("actor") or ""
         try:
             rows, complete = await self._cached_thread_comments({"url": subject_url, "type": subject_type})
             owner = (item.get("repo") or "").partition("/")[0]
             bot_logins, unresolved_logins = await self._reply_automation_verdicts(
                 rows,
                 denylist,
-                since=item.get("updated_at") or "",
-                contributor=item.get("actor") or "",
+                since=since,
+                contributor=contributor,
             )
             effective_complete = (
                 complete
                 and not unresolved_logins
-                and not _has_unreadable_reply_author(rows, item.get("updated_at") or "")
+                and not _has_unreadable_reply_author(rows, since)
             )
             facts = thread_reply_facts(
                 rows,
-                since=item.get("updated_at") or "",
-                contributor=item.get("actor") or "",
+                since=since,
+                contributor=contributor,
                 owner=owner,
                 bot_logins=bot_logins,
                 unresolved_logins=unresolved_logins,
                 complete=effective_complete,
             )
-            facts["engagement_status"] = _format_engagement_status(facts)
             facts["reply_facts_complete"] = effective_complete
+            facts["engagement_status"] = _format_engagement_status(
+                facts, reply_facts_complete=effective_complete
+            )
             return facts
         except Exception:
             logger.debug("github steward: notification reply-facts failed", exc_info=True)
@@ -1809,7 +1816,9 @@ _DOER_ACTOR_EVENTS = frozenset(
 )
 
 
-def _format_engagement_status(facts: dict) -> str:
+def _format_engagement_status(
+    facts: dict, *, reply_facts_complete: bool | None = None
+) -> str:
     """Render reply facts as a plain statement. Never infers engagement."""
     maintainer = facts.get("maintainer_replied")
     bot = int(facts.get("bot_reply_count") or 0)
@@ -1818,6 +1827,13 @@ def _format_engagement_status(facts: dict) -> str:
     if maintainer is True:
         n = int(facts.get("maintainer_reply_count") or 0)
         when = facts.get("last_maintainer_reply_at") or "unknown time"
+        is_complete = (
+            facts.get("reply_facts_complete", True)
+            if reply_facts_complete is None
+            else reply_facts_complete
+        )
+        if not is_complete:
+            return f"maintainer replied ({n} observed) latest observed at {when}"
         return f"maintainer replied ({n}) last at {when}"
     if maintainer is None:
         return "reply facts unavailable"

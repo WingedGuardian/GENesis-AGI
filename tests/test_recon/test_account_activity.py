@@ -1064,6 +1064,10 @@ def test_thread_reply_facts_incomplete_read_preserves_unknown_for_absence():
     )
     assert facts["maintainer_replied"] is True
     assert facts["maintainer_reply_count"] == 1
+    assert (
+        _format_engagement_status(facts, reply_facts_complete=False)
+        == "maintainer replied (1 observed) latest observed at 2026-11-14T12:00:00Z"
+    )
 
 
 async def test_gather_real_reply_facts_bot_only(db, monkeypatch, tmp_path):
@@ -2859,3 +2863,74 @@ async def test_thread_reads_reused_across_multiple_events_on_same_subject():
         await collector._reply_facts_for_event(ev, denylist=set())
 
     assert collector._thread_comments.await_count == 1
+
+
+async def test_author_notification_counts_triggering_maintainer_review_at_updated_at(
+    db, monkeypatch
+):
+    """An `author` notification on a non-owned repo whose only in-window activity
+    is an upstream MEMBER review exactly at updated_at must record maintainer_replied=True."""
+    mon, _ = _mon(db)
+    mon._is_automation = _human
+    subject_url = "https://api.github.com/repos/upstream/project/pulls/42"
+    review_ts = "2026-11-14T12:00:00Z"
+    notif = {
+        "id": "notif-42",
+        "reason": "author",
+        "updated_at": review_ts,
+        "repository": {"full_name": "upstream/project"},
+        "subject": {
+            "title": "Outbound PR",
+            "url": subject_url,
+            "type": "PullRequest",
+        },
+    }
+    review_row = {
+        "user": {"login": "upstream-maintainer"},
+        "author_association": "MEMBER",
+        "submitted_at": review_ts,
+        "body": "LGTM, please squash",
+    }
+    monkeypatch.setattr(
+        "genesis.recon.account_activity.run_gh_checked",
+        _fake_notif_gh(
+            [[notif]],
+            surfaces={
+                f"{subject_url}/reviews": [review_row],
+                f"{subject_url}/comments": [],
+                "https://api.github.com/repos/upstream/project/issues/42/comments": [],
+                "https://api.github.com/repos/upstream/project/issues/42/timeline": [],
+            },
+            threads={
+                subject_url: {
+                    "user": {"login": "my-account"},
+                    "author_association": "NONE",
+                    "created_at": "2026-11-14T09:00:00Z",
+                }
+            },
+        ),
+    )
+
+    _wm, items = await mon._poll_notifications(
+        "my-account",
+        since="2026-11-14T10:00:00Z",
+        wm="2026-11-14T12:05:00Z",
+        reasons={"author", "mention", "team_mention"},
+        denylist=set(),
+        max_events=10,
+    )
+    assert len(items) == 1
+    item = items[0]
+    assert item["window_since"] == "2026-11-14T10:00:00Z"
+    assert item["account"] == "my-account"
+    assert item["actor"] == "upstream-maintainer"
+
+    facts = await mon._reply_facts_for_notification(item, denylist=set())
+    assert facts["maintainer_replied"] is True
+    assert facts["engagement_status"].startswith("maintainer replied")
+
+    # Missing window_since or account on an author notification returns unknown.
+    missing_since = {**item, "window_since": ""}
+    unknown_facts = await mon._reply_facts_for_notification(missing_since, denylist=set())
+    assert unknown_facts["maintainer_replied"] is None
+    assert unknown_facts["engagement_status"] == "reply facts unavailable"
