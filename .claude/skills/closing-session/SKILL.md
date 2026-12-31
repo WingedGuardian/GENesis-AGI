@@ -89,6 +89,14 @@ These hold at every step of the work, not only while their section is in view. A
 - "Before any open, send-back, round or merge decision, run `git fetch origin main` and then `git log <base>..origin/main -- .claude/ CLAUDE.md AGENTS.md`. For `<base>`, use the newest commit in the git status shown at session start; that is at or before what you loaded, which is the safe direction. Without it, use `git log --since='<session start>' origin/main -- …`. If that lists anything, re-read the changed sections from `git show origin/main:<path>`, not from the loaded copy." (see "0. Freshness first")
 - "Nothing is pushed, requested, replied to, fixed or merged on a PR before its delivery read exists at the current head or carries to it. The exceptions: a body edit that puts the basis pointer on its own line (sub-step 1), the comment naming a superseded PR's successor, and the Devin premise audit, which comes first on a Devin-built PR." (see "1a. Does this PR deliver?")
 - "If this session opened the PR or pushed commits to it, a fresh-context subagent makes the closing read from the fixed brief alone; on a gate-fix or critical-lane PR the session that opened it leaves the read to another session, never one it dispatches." (see "1a. Does this PR deliver?")
+- "After a delivery read whose verdict is not DELIVERS, run the resolution pass on that PR before you take the next one." (see "1b. The resolution pass")
+- "The session never changes a read's verdict, never changes a basis pointer's keyword, and never narrows what a PR claims." (see "1b. The resolution pass")
+- "A question about a PR that does not deliver is its own question: one PR per question, with your recommendation, the evidence, and what would change the recommendation." (see "1b. The resolution pass")
+- "**Park every owner question and keep working the queue; ask the parked questions with `AskUserQuestion` at the start of your reply to the next message the owner types, and at no other time.**" (see "Working the queue")
+- "A parked question approves nothing: do not act on your own recommendation, and take no step on that PR that the answer decides." (see "Working the queue")
+- "**A timed wake re-submits the loop's stored prompt with no marker: a message identical to it is a wake, never the owner, and when you cannot tell who started a turn, park.**" (see "Working the queue")
+- "**The parking rule decides when and how a closing session asks the owner; on that point it outranks every other rule in this skill and in the core.**" (see "Working the queue")
+- "**A gap with a stated reason is a decision: you never fix it, revert it or send it back on your own.**" (see "1b. The resolution pass")
 - "**At every round boundary, read `--check-pr` BEFORE writing any fix (standing owner rule, 2026-10-04).** The gate decides whether anything outstanding blocks, not your reading of the findings." (see "3. Work the findings")
 - "A finding you accept as real still gets fixed (with the owner's yes) or filed; it is never only answered." (see "3. Work the findings")
 - "A fix push to a prompt surface (skill, agent or command file) is SUBSTANTIAL and buys a new review, so it needs the owner's yes first." (see "3. Work the findings")
@@ -103,7 +111,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
 - "Only the owner starts or restarts this loop, by explicit instruction at that moment. A session never starts one on its own: not from an earlier yes, a plan step or a ledger row, and not after the loop stops." (see "Standing mode")
 - "If the live labels include `parked`, do not act, even if the cached worklist or fresh gate says `ready`. Continue only after a maintainer explicitly resumes it by removing `parked`; then re-read the live labels and rerun the gate before acting." (see "Working the queue")
-- "**A turn does not end while an agent step is open**, except to wait for the owner's answer or at a stop the zero-drop rule allows; a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
+- "**A turn does not end while an agent step is open**, except at a stop the zero-drop rule allows (a parked question is not one); a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
 - "**A clean result is not enough on its own.** Before any marker is posted, a SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify agent output")." (see "2. Branch on the verdict")
 - "**On any leaks-review finding,** fix it and re-run. Never post a passing marker over one." (see "2. Branch on the verdict")
 - "**Who posts:** only a session authenticated as the repo owner posts the marker; otherwise give the owner the result, and do not post it." (see "2. Branch on the verdict")
@@ -437,6 +445,30 @@ the same merge commit.
 It prints one line per gate, then a `verdict` line. Read every line — a PR can
 be Codex-clean and still blocked by CI, base branch, or pin receipts.
 
+**A PR built on another PR conflicts with main once its parent is
+squash-merged**, though nothing in it really conflicts: `gh pr update-branch`
+can be refused, and a plain `git merge origin/main` stops in every file both
+PRs changed. Repair it in the PR's worktree (MEASURED on git 2.43,
+2026-12-27; `git merge-tree --merge-base` needs git 2.40 or newer):
+1. The parent is the PR in the stack that has merged: `gh pr view <parent N>
+   --json state,mergeCommit` must say MERGED. Never take an open PR as the
+   parent, even one that sits between the merged PR and this one: the repair
+   would then drop that PR's change from this branch and still look right.
+   `git fetch origin pull/<parent N>/head`; the base is
+   `git merge-base HEAD FETCH_HEAD`.
+2. `git merge-tree --write-tree --merge-base=<base> HEAD origin/main` prints
+   the tree the merge should produce on its first line. Exit 0 means no real
+   conflict. Exit 1 means this PR's own change does conflict with main, and
+   the repair stops here: resolve it by hand.
+3. `git merge --no-commit origin/main`, then `git read-tree --reset -u <tree>`:
+   it puts that tree in the index and the worktree and keeps the merge open.
+4. Read `git diff --cached --stat origin/main`. It must list this PR's own
+   changes, plus those of any open PR it is still built on, and nothing else.
+   If it lists anything else, `git merge --abort`.
+5. Concluding it is a conflicted merge of main, which is the owner's call for
+   that merge ("Always the owner's call", step 4): put the base and that stat
+   in the question, park it (queue step 5), and commit on the owner's yes.
+
 **A `NOTE: … latest conclusive … run … is <red>` line on stderr means the PR's
 BASE branch is red** (advisory, owner ruling 2026-10-28; it never moves the
 verdict). The PR's own green CI ran on the base as it was then, so merging now
@@ -596,7 +628,12 @@ comment and label moves it.
       the owner accepts a departure: their words in conversation, a recorded
       ruling, or an earlier comment of theirs that is not this read's own. An
       author stating the departure, or asking which approach to use, does not
-      make it accepted, and neither does your answer to that question.
+      make it accepted, and neither does your answer to that question. A
+      maintainer comment that opens with `Departure decision: accepted` (step
+      1b; after the `(aside)` line on a Devin-built PR) counts as that
+      acceptance of a point it names when it carries a decision id and
+      this read's prose names the id; a session's comment without one does not, since every session
+      posts as the owner's account.
    2. **UNCLEAR**: an UNVERIFIABLE behaviour point decides it.
    3. **PARTIAL**: the named fix is PARTIAL; or it is DONE or accepted, but
       another point is PARTIAL, or NOT DONE or CHANGED without the owner's
@@ -686,12 +723,13 @@ comment and label moves it.
    read is a NEW owner comment (step 7), never an edit; the newest governs. A block by anyone
    else, or in a review body, does not count. The comment is public: technical
    content only.
-8. **Then act on the verdict.** DELIVERS: continue the loop. PARTIAL or
-   DOES-NOT: say what is missing, quoting the issue; spend no update-branch,
-   review request or review round on it until that changes. When the only
-   cause is an unaccepted departure, ask the owner (step 4). UNCLEAR: ask the
-   author or the owner. DRIFT that adds a mechanism: name it in the merge
-   question.
+8. **Then act on the verdict.** DELIVERS: continue the loop. Any other
+   verdict: run the resolution pass (step 1b) on this PR before you take the
+   next one, and spend no update-branch, review request or review round on it
+   until a read says DELIVERS; the pushes the pass itself allows are the only
+   exception. DELIVERS with scope DRIFT needs no pass: DRIFT that adds a
+   mechanism is the owner's call and is named in the merge question, and other
+   drift is named in the pass report.
 
 A builder's own read (`checker=author-review`, build-session) does not stand in
 for this one on a PR that changes code, tests or config: overwrite it with
@@ -700,6 +738,225 @@ yours. On a prose-only PR it may stand, unless a changed `.md` is under `src/`
 PR template; then it needs an independent read too. Where it stands, the merge
 question says
 "self-attested".
+
+### 1b. The resolution pass: a PR that does not deliver is yours to resolve
+
+A delivery read that is not DELIVERS is a problem for this session to resolve,
+one PR at a time, never a verdict handed to the owner in a batch (owner,
+2026-12-24). After a delivery read whose verdict is not DELIVERS, run the
+resolution pass on that PR before you take the next one. The pass names the
+kind of each gap and ends in exactly one outcome, which leaves a trace on the
+PR. After a fresh read that is still not DELIVERS, run it again. Below, a PR
+is under its terminal round until it reaches it (round 4, or round 2 in the
+gate-fix lane: queue step 7).
+
+**A read that names no gap is redone first.** A read that lists no point that
+is not DONE, that gives a point a status outside the five, or one of whose
+not-DONE points says in its own text that this PR meets it, is a defect in the
+read, not a gap in the PR: a fresh-context reader (a subagent) given the
+fixed brief alone (sub-step 7) redoes it
+before any pass. A point that something else delivered, such as a merged
+parent PR, is not met by this PR; it stands.
+
+**Name the kind of every point that is not DONE**, from the read's own status
+for it. A point that fits two kinds takes the one higher in this table (the
+earlier row):
+
+| The read's status for the point | Kind |
+|---|---|
+| CHANGED | `different` |
+| PARTIAL, and what is built is wrong in some case (a refusal or a report whose content is wrong counts) | `flawed` |
+| UNVERIFIABLE on a behaviour point; or a test or evidence the basis asked for is missing | `unproven` |
+| NOT DONE; or the unbuilt part of a PARTIAL point | `absent` |
+| the basis pointer names the wrong record, or the body states something the diff contradicts | `mislabeled` |
+
+A claim wider than the work is `absent`, not `mislabeled`. An UNVERIFIABLE
+process claim is not a gap and gets no kind (step 1a). One case overrides
+the table: a wrong pointer number, as defined below. A read made against it
+was made against the wrong record, so correct the number and get a fresh read
+before you name any kind. Any other doubt about the basis is a `mislabeled`
+point and takes the table. An UNCLEAR read is resolved
+like any other: its unverifiable behaviour point is `unproven`. Settle it by
+reading the code, or by running it when the PR's branch is in our own
+repository (a fork's code never runs here before it merges); otherwise ask the
+PR's author on the PR. A check only a live install can run is not asked of a
+contributor: it is outcome 4.
+
+**Look for the builder's reason before you act on a gap.** The session that
+built a PR knows why it is shaped as it is, and that session has usually
+ended. Before you fix a point, send a PR back or ask the owner, look for a
+stated reason for each gap in four places: the PR itself (its `## Known gaps`
+section, its `Departures:`, `Deviations:` and `Amended:` lines, its prose, and
+its comments and review-thread replies); the PR's commit messages; the
+comments and tests at the code in question (a test counts when its name,
+docstring or a comment says why the behaviour is wanted); and the session that
+opened the PR (`scripts/pr_opener.py <N>` names it), when it still runs on
+this install: one message, asking only for the reason. **A gap with a stated
+reason is a decision: you never fix it, revert it or send it back on your
+own.** It goes to the owner as a question that carries the reason in technical
+words (outcome 1). A gap the PR names without a reason goes to the owner too.
+A reason written after the read (a body edit, a new comment, the opener's
+answer to your message) still goes to the owner, and the question says that
+it came after the read. Where none of the four gives a reason, the PR's
+`## Known gaps` section decides. When the body has that section with at
+least one entry in it, and no entry names the gap, the builder has said
+the gap is not deliberate: act on it as the read describes it, and say in the
+commit or comment that closes it that no stated reason was found. A heading
+with nothing under it but the template's comment is no section. On one of our
+own PRs whose body has no such section, silence is not a statement, and a
+section that says only `None.` is not yet taken as one (owner, 2026-12-27,
+until a count shows such answers are true): a `flawed` point is not yours to
+fix or send back, and goes to the owner (outcome 1), and the question says
+which of the two it was.
+
+**What you never do to make a read pass.** The session never changes a read's
+verdict, never changes a basis pointer's keyword, and never narrows what a PR
+claims. It may correct a wrong pointer number, quoting the citation it relies
+on in a comment on the PR. A pointer number is wrong only when nothing in the
+PR besides the pointer line itself (its title, the rest of its body, its
+branch name and its commit messages) names that record, and they name another
+issue as the one the PR fixes; a record the PR's own commits also cite is its
+basis, however badly the work fits it. The session
+may also remove a statement the diff contradicts, other than a claim of what
+the PR delivers. Relabelling a PR to `Part of #N`, or pointing it at a record
+that fits the diff better, is ruled out. The PR's author may narrow the
+author's own claim. No session uses `# delivery-override` on its own decision:
+it is applied only on the owner's yes for that one PR ("Always the owner's
+call", step 4), and only the owner's answer to a question from this pass
+(outcome 1 or 4) can end in that yes.
+
+**The outcome is the first of these that applies**; the other points are
+listed under it and wait for it:
+1. **One question to the owner:** a `different` point, a gap with a stated
+   reason, a `flawed` point on one of our own PRs whose body has no
+   `## Known gaps` section or only `None.` under it, a BROKEN premise or a
+   design question, a fork PR at or past its terminal round, a Devin-built PR at or
+   past its terminal round, or anything on the owner's list below.
+2. **Back to the author:** on a fork PR under its terminal round, a gap its
+   contributor can close on the same branch; on one of our own PRs that Devin
+   did not build, at or past its terminal round, a `flawed` point. A part the
+   PR's own body declares unbuilt is not a gap the author has to close.
+3. **You close it:** every remaining gap is one you may close. Close them,
+   then get a fresh read.
+4. **One question to the owner, with your case:** anything left, such as a
+   declared unbuilt part that stays tracked, a check that cannot run before
+   merge, a refusal where the point asked for more, or a pointer you may not
+   correct. Make the honest case for merging it as it stands, or for sending
+   it back, and put the ways forward in the question's options, so a no
+   already says what happens next. After a yes to merging as it stands: where
+   step 1a counts the owner's acceptance (a point the read marks NOT DONE or
+   CHANGED), record the answer and get a fresh read; for a point it marks
+   PARTIAL or UNVERIFIABLE the merge takes the owner's waiver, on that yes for
+   that one PR.
+
+**After the owner answers** a question from this pass, the answer settles the
+gaps it named, and the pass does not ask about them again. Record it with
+`ego_decision`. On "fix it" (a refusal with no other instruction is one):
+close the gap as outcome 3 allows, and where you may not (a fork, a terminal
+round, a Devin-built PR), ask for it on the PR or send it back, on that
+answer. On "merge as it stands": a point the read marks NOT DONE or CHANGED
+gets the owner's acceptance recorded, the `Departure decision: accepted`
+comment below, and a fresh read, and a PARTIAL or
+UNVERIFIABLE point takes the owner's waiver for that one PR, as in outcome 4.
+Every question from this pass carries the ways forward as its options.
+
+**Closing a gap yourself.** Each push keeps every rule that already binds a
+push: step 3, the round budget, and the one-writer rule on a Devin-built PR.
+- On any PR: correct the record, within the limits above.
+- On a PR whose branch is in our own repository and which is under its
+  terminal round (queue step 7 defines it): add a test or a documentation
+  line the basis asked for, in a push whose own changes touch files under
+  `tests/` or `docs/` and no file under `src/` or `.claude/` or on a
+  critical-lane path.
+- On such a PR: fix a `flawed` point the way you fix a review finding. Step
+  3's rules apply unchanged: the class audit, the owner's yes for a prompt
+  surface, the round budget, the gate-fix lane.
+
+After any push you make, the next delivery read is made by a fresh-context
+subagent given only the fixed brief, as sub-step 7 says for a PR this
+session opened or pushed to.
+
+**Back to the author.**
+- **A fork PR under its terminal round:** push nothing. Ask for every gap the
+  contributor can close on the same branch in ONE maintainer comment that
+  opens with the heading
+  `## Delivery gap` and names each change: the quoted point, the `path:line`,
+  and the result the change has to produce. Say that the changes go on this
+  branch and that no new PR is needed, and post it through
+  `scripts/contributor_comment.py` ("Outside contributors' PRs"). The PR stays
+  open, out of draft and unlabelled, and it is never closed for flawed code
+  ("Never RETIRE a PR", the outside-contributor rules).
+- **One of our own PRs that Devin did not build, at or past its terminal
+  round, whose read lists a `flawed` point:** push nothing, and send it back
+  with a `## Rework spec`
+  under "5. Sending a PR back", without asking the owner first (owner,
+  2026-12-25). The spec tells the builder to leave the old PR open: this
+  session's spec is not the owner's decision, so closing the old PR once its
+  replacements cover every part needs the owner's yes.
+- **Still the owner's decision:** a BROKEN premise or a design question, a
+  terminal-round PR whose gap is not `flawed`, a fork PR at or past its terminal
+  round, and a Devin-built PR at or past its terminal round, where a
+  send-back starts a paid Devin session (queue step 7 and "5. Sending a PR
+  back").
+- A rework send-back runs in a foreground session. A dispatched session posts
+  a `## Delivery gap` comment itself; for a rework send-back it reports the PR
+  and its evidence in its output.
+- Report a PR you sent back or asked once, with the comment's link, and do not
+  raise it again until its head, body or basis changes. A maintainer comment
+  already on the PR that asks for the same changes at this head counts as the
+  ask: link it and post nothing new.
+
+**One question to the owner.** A question about a PR that does not deliver is
+its own question: one PR per question, with your recommendation, the evidence,
+and what would change the recommendation. One prompt may carry several such
+questions when each is complete by itself; a single yes or no never covers
+more than one PR. Every other owner decision batches as before (queue step 3).
+Like every owner question it is parked, never left waiting in a prompt (queue
+step 5), even in a turn the owner's message started: that turn's prompt came at
+the start of the reply, before the pass. Parking it is asking it, and the
+waiting comment below goes up then.
+
+What goes to the owner from this pass: a gap the PR or its builder states a
+reason for; a `flawed` point on one of our own PRs with no `## Known gaps`
+section or only `None.` under it; a point built another way than the
+basis said; drift that adds a mechanism; a proposal
+(`intended=not-stated|unsupported`); a departure from an owner ruling or an
+approved spec, an unconfirmed `AM-n` or `PC-n` included; and a gap or
+departure in what the owner is shown or asked (a channel message, a dashboard
+view, an approval prompt, a user-editable CAPS file) or in an approval gate.
+The rest of "Always the owner's call" (step 4) is unchanged.
+
+- **For a `different` point, say whether the basis's mechanism was there for a
+  reason**, from sources you opened: the issue's `Mechanism:`, `Alternatives:`
+  and `Wrong fix:` answers, any ruling or spec it cites, and the comments at
+  the touched code. Name which of those exist and what each says, so the owner
+  can tell a better mechanism from an overlooked reason.
+- **Before you ask, post a maintainer comment** on the PR whose first line is
+  `Waiting on a maintainer decision:` followed by the question in technical
+  words.
+- **After the owner accepts or refuses a point that is not DONE** (a
+  `different` point, or a NOT DONE or CHANGED point the owner answers "merge as
+  it stands" to), record the answer with
+  `ego_decision`, then post a maintainer comment whose first line is exactly
+  `Departure decision: accepted` or `Departure decision: refused`, followed by
+  the decision stated in technical words, the points it covers, its date and
+  the decision id. Never
+  quote the owner's sentence there: the id points at the exact words, which
+  stay in the decision store. Only a comment carrying a decision id counts as
+  the owner's acceptance in a later read (step 1a). A client with no decision
+  store leaves the question open for a session that has one.
+- A dispatched session has no owner to ask: it posts the waiting comment and
+  reports the question and its evidence in its output.
+
+**Every outcome leaves a trace** on the PR that a later read of its comments
+can find: a newer delivery read (the gap was closed), a `## Delivery gap` or
+`## Rework spec` comment (back to the author), or a
+`Waiting on a maintainer decision:` comment (a question). On a Devin-built PR
+a `Waiting on a maintainer decision:` or `Departure decision:` comment puts
+the `(aside)` line first and its opener on the next line. On an outside
+contributor's PR both go through
+`scripts/contributor_comment.py`, like every comment addressed to a
+contributor.
 
 ### 2. Branch on the verdict
 
@@ -872,7 +1129,12 @@ words: "You don't block on the things that aren't blocking."
 - After round 1 the diff SHRINKS in scope, never grows: a floor fix may add lines, but new capability is a new PR.
 - Triage before touching code: on this surface the cost is not the edit, it is the PUSH, so a cheap NON-floor finding gets a reply, not a commit.
 - Round 2 is the discovery stop, and the owner decides (step 4): accept and merge with every outstanding finding documented in the PR body, or abandon and re-cut; the always-fix floor is never accepted — a P1, a security defect, anything destructive or fail-open gets FIXED in the terminal push.
-- A NEW P1 on the fix-code at round 2 is an owner decision, not round 3: stop and ask, and with no user to ask, do not merge and do not open round 3.
+- A NEW P1 on the fix-code at round 2 is an owner decision, not round 3: park the question (queue step 5); do not merge and do not open round 3.
+
+**A finding against a stated choice is not yours to fix.** Before you fix a
+finding, read the PR's `## Known gaps`: when the finding is against a gap the
+builder listed there with a reason, answer it in-thread with that reason, and
+if you think the reason is wrong, put it to the owner (step 1b).
 
 **Reply in-thread to every finding, including the ones you reject.** An
 unanswered finding blocks the gate even when the code is already fixed —
@@ -1062,7 +1324,8 @@ it** (owner ruling, 2026-10-19):
   for a PR whose branch is in a fork, save `gh pr diff <N>` to a file and run
   `python3 scripts/pr_shape.py --diff-file <file> --expect '<totals>'`, where `<totals>` is
   what `gh pr view <N> --json additions,deletions,changedFiles` prints),
-  and the exact merge command the report printed. Then stop.
+  and the exact merge command the report printed. Then park the question
+  (queue step 5); do not merge.
 
 **Always the owner's call, per PR, whatever the closing request said:**
 - any override sigil. The gate's messages name the decision in words ("get the
@@ -1165,8 +1428,11 @@ Named states:
   line and `## Parked`, so it does not start a paid session. The sweep accepts
   that standalone aside paragraph before the heading and records the comment's
   age.
-- **The owner decides a terminal round is rework** → `needs-rework`. The owner is
-  present by definition, so this runs in the foreground:
+- **The owner decides a terminal round is rework, or this session decides it
+  under step 1b** (one of our own PRs that Devin did not build, at or past its
+  terminal round, whose delivery read lists a `flawed` point and nothing
+  outcome 1 sends to the owner) → `needs-rework`. This runs in a foreground
+  session; a dispatched session reports the PR and its evidence instead:
   1. Open the `ready` follow-up FIRST (step 4 below). Then comment with the
      evidence and a DECISION-COMPLETE rework spec headed `## Rework spec`
      (only a maintainer comment with that heading is a spec a builder may
@@ -1207,7 +1473,10 @@ condition-3 walk, a `file:line` for every part of the old PR. If any part is nei
 moot, the builder leaves the old PR open with a comment naming that part. The
 old PR keeps its label, so the rebuild stays traceable to it. A Devin builder
 never closes the old PR: the closing session does, after the same check
-("Devin-built PRs" below).
+("Devin-built PRs" below). After a send-back this session decided (step 1b),
+condition 1 of that exception is not met: the spec tells the builder to leave
+the old PR open, and the closing session closes it only on the owner's yes,
+after the same per-part check.
 
 The closing session verifies that per-part mapping against the replacements' diffs.
 When it holds, leave the follow-up alone: the `Follow-up:` line in the
@@ -1261,8 +1530,9 @@ diff, not just the section.
 - **A premise you stated behind an owner's decision that turns out wrong is
   asked again at once** (a merge yes, an accepted finding, a send-back), with the
   corrected fact (genesis-development, "A premise behind an owner's decision
-  turns out wrong"). A merge yes resting on that premise does not cover the PR
-  until the owner answers again.
+  turns out wrong"), parked like any owner question (queue step 5). A merge
+  yes resting on that premise does not cover the PR until the owner answers
+  again.
 - **It fixes findings on other sessions' PRs.** That is the normal case, not an
   exception — measured: PR #1541's originating session had died and the work sat
   unowned. Ownership lives with the queue, not with the author.
@@ -1324,7 +1594,7 @@ happened already. Before requesting or answering any further review:
 
    | # | When | Do |
    |---|---|---|
-   | 1 | Over 1,000 counted lines, whatever the verdict or PR-shape | Stop: the owner decides the shape (and, for a BROKEN verdict, the design) before any kick-back or further review round. Post the audit `(aside)`, apply `needs-architecture-session`, move the PR to draft, and open a `ready` follow-up naming the shape decision (and the design decision, if BROKEN). With the owner present, ask now. Once the owner rules, re-enter this table at row 2. |
+   | 1 | Over 1,000 counted lines, whatever the verdict or PR-shape | Stop: the owner decides the shape (and, for a BROKEN verdict, the design) before any kick-back or further review round. Post the audit `(aside)`, apply `needs-architecture-session`, move the PR to draft, and open a `ready` follow-up naming the shape decision (and the design decision, if BROKEN). Park the question for the owner (queue step 5). Once the owner rules, re-enter this table at row 2. |
    | 2 | Verdict BROKEN | The architecture route: `needs-architecture-session` plus a `ready` follow-up naming the PR and the decision it awaits ("Some PRs are not a review problem", below). Post the audit `(aside)`, never headed `## Rework spec`: Devin can rework a shape, it cannot decide one, and the split belongs in the spec written after the owner decides. |
    | 3 | Verdict SOUND or SOUND-BUT-INFERIOR, and either the audit names more than one concern, or the counted size is 500 to 1,000 and the PR body has no `Shape:` line (whatever the audit's `PR-shape:` line says) | Kick back for the split (below). If the verdict also names a better shape that changes the mechanism or the files touched, the one kick-back carries both. |
    | 4 | SOUND-BUT-INFERIOR, and the better shape changes the mechanism or the files touched | Kick back for one fresh PR (below). |
@@ -1652,7 +1922,9 @@ neither blocks opening).
    stale review is minutes; one with a live P1 in a subsystem you have not read
    is not. Clearing the cheap ones first is what makes the rate.
 3. Batch what still needs the owner (step 4) where you can — one message
-   covering three PRs costs the user one decision instead of three.
+   covering three PRs costs the user one decision instead of three. A PR that
+   does not deliver is the exception: it is never batched as a verdict. Its
+   question is its own, one PR per question (step 1b).
 4. Never reuse a prior pass's selection. Each pass's current complete worklist
    (or completed GitHub fallback) selects candidates, and the fresh gate check
    above governs any action; another session may have opened, closed, or pushed
@@ -1664,13 +1936,13 @@ neither blocks opening).
    1. **Answerable from evidence:** answer it yourself, citing the evidence
       (file:line, PR, live query, ruling id).
    2. **Covered by a standing rule:** do what the rule says, and name it in one
-      line. A rule that says "ask the owner" still means ask.
+      line. A rule that says "ask the owner" still means bucket 4.
    3. **Low-stakes and reversible:** decide, and log the decision for the
       owner's review in this list's step 3 batch.
-   4. **A genuine owner decision:** ask with `AskUserQuestion`, carrying the
-      facts and the cost of each option, batched per this list's step 3 where
-      several are pending; or record it as a true blocker and move to the next
-      PR.
+   4. **A genuine owner decision:** park it, carrying the facts and the cost
+      of each option, batched per this list's step 3 where several are
+      pending, and move to the next PR ("Owner questions never stop the
+      queue", below).
 
    **Anything this skill already reserves for the owner is bucket 4, never 3:**
    the "Always the owner's call" list under "4. The merge gate", a real finding
@@ -1679,13 +1951,81 @@ neither blocks opening).
 
    Check the triage by how few bucket-3 decisions the owner reverses: a reversal
    means that kind of call belongs in bucket 4.
+
+   **Owner questions never stop the queue** (owner, 2026-12-25). A question
+   prompt holds the whole session until it is answered: no merge, read or
+   timed wake runs behind it. So every question is parked, and the prompt is
+   kept for the moment the owner comes back. **Park every owner question and
+   keep working the queue; ask the parked questions with `AskUserQuestion` at
+   the start of your reply to the next message the owner types, and at no
+   other time.** Parking a question is asking it. To park one:
+   - put it in this pass's report, one entry per question, with your
+     recommendation, the evidence and the cost of each option (step 9);
+   - record it where a compaction cannot lose it: one session ledger row per
+     question, or, on a client with no ledger, the list of unfinished work in
+     its final message;
+   - take the next PR. A parked question approves nothing: do not act on your
+     own recommendation, and take no step on that PR that the answer decides.
+     It is never re-triaged or dropped: only the owner's answer settles it,
+     and a session that stops names each one in its stopping handoff row.
+     No channel message is sent about a parked question.
+
+   **Every parked question gets asked.** When the owner types a message and
+   parked questions remain, first re-read each one's PR (state and head):
+   close the row of a question the PR's change has made moot, with the
+   reason, and restate one whose facts moved. Then put the questions in a
+   prompt before any other work, oldest first, as many as one prompt takes
+   (four today in Claude Code; a lone question gets the filler CLAUDE.md asks
+   for). Each time the owner answers a prompt and parked questions remain,
+   the next prompt follows at once, since the answer shows they are there;
+   when they dismiss one, stop prompting, and what is unanswered stays parked
+   for their next message. A reply that ends with questions still parked
+   closes with one line saying how many wait and that any message other than
+   the loop's stored prompt brings them up (owner, 2026-12-31). Then do what
+   their message asks and work the
+   queue. Leave out a question the message already answers; an answer the
+   owner types counts exactly as one given in the prompt. When the message
+   says the owner is stepping away, or asks for something urgent, do not
+   prompt: do what it asks and leave the questions parked. A message the
+   owner types while a pass is running counts as their next message: prompt
+   before your next step. A question
+   that comes up once queue work has started is parked, in whatever turn.
+
+   Nothing marks a turn as typed by the owner, so judge by its message. **A
+   timed wake re-submits the loop's stored prompt with no marker: a message
+   identical to it is a wake, never the owner, and when you cannot tell who
+   started a turn, park.** The stored prompt is the `prompt` you pass to
+   ScheduleWakeup (compare without case, outer spaces or end punctuation);
+   name it in your mission line when the loop starts, so a compaction cannot
+   lose it. A turn is also not the owner's when its message
+   arrives inside `<task-notification>` or `<cross-session-message` (a peer
+   relaying the owner's words is still a peer), starts "Here is a note
+   offered by a side agent:", or is a harness notice (a loop-health line, a
+   usage-limit continuation, a turn of reminders only). For a question, the
+   owner counts as there only at the start of a reply to a message they
+   typed; the gates' "owner present" (a session that is not dispatched) is a
+   different test.
+
+   This covers every question a closing session has for the owner, whatever
+   rule raised it, a corrected premise included (genesis-development, "A
+   premise behind an owner's decision turns out wrong"): work that depends on
+   the answer stops, and the queue does not. **The parking rule decides when and how
+   a closing session asks the owner; on that point it outranks every other
+   rule in this skill and in the core.** An action a hook will put to the
+   owner for approval (a review request or a fix past the round budget) is an
+   owner question too: park it instead of attempting it, in every turn. This is how CLAUDE.md's rule that a question is asked
+   through the prompt applies here: the prompt is used at the moment the
+   owner is known to be there, and nothing is dropped while they are not. A
+   dispatched session never prompts: it reports the question and its evidence
+   in its output.
 6. **Every pass does every step it may take without asking, across the queue**
    (owner, 2026-12-22). From the pass's worklist (step 1), list for each PR
    what is open on it. A PR can have items of more than one kind:
    - **Agent steps:** what this session may do now under its own rules, for
-     example a missing delivery read or leaks review, an answer to a finding,
+     example a missing delivery read or leaks review, the resolution pass on a
+     PR whose delivery read is not DELIVERS (step 1b), an answer to a finding,
      a review request after a push, a branch update where step 1 allows one
-     (a base change that may interact, or a missing required check), posting a send-back the owner decided, or a merge the
+     (a base change that may interact, or a missing required check), posting a send-back the owner decided or the one step 1b lets this session decide, or a merge the
      owner authorized within "4. The merge gate"'s pacing. Each step keeps
      every rule that already binds it: the delivery read comes before any push,
      request, reply, fix or merge (step 1a), and the Devin premise audit before
@@ -1702,10 +2042,11 @@ neither blocks opening).
    parallel; they are a common bottleneck (MEASURED 2026-12-22: a full
    `--check-pr` sweep of the 106 open non-draft PRs found 9 blocked on nothing
    but a missing delivery read). Put every owner decision in one batched
-   question (step 3). Then wait on the outside events your own steps started
+   question (step 3), parked as step 5 says, except a question about a PR that
+   does not deliver, which stays one PR per question (step 1b). Then wait on the outside events your own steps started
    ("When to DRIVE a Merge" says which waits a closing session may arm). **A
-   turn does not end while an agent step is open**, except to wait for the
-   owner's answer or at a stop the zero-drop rule allows; a session that stops
+   turn does not end while an agent step is open**, except at a stop the
+   zero-drop rule allows (a parked question is not one); a session that stops
    with items still waiting outside leaves the stopping handoff row "When to
    DRIVE a Merge" describes. In Standing mode, a PR with an agent step still
    open counts as changed for the next pass, so an open step is never dropped
@@ -1719,6 +2060,11 @@ neither blocks opening).
    with a decision-complete spec ("5. Sending a PR back"), with your
    recommendation. It is never left for a later pass to notice. A dispatched
    session has no owner to ask: it reports the question and the evidence.
+   One case is not put to the owner: one of our own PRs that Devin did not
+   build, whose delivery read lists a `flawed` point and nothing that step
+   1b's outcome 1 sends to the owner, is sent back by this session (step 1b).
+   Every other terminal-round PR, a fork's included, is the owner's decision
+   as before. The question to the owner is parked like any other (step 5).
 8. **An approved change to how sessions work runs here before it merges**
    (owner, 2026-12-22, decisions 0132b3e2 and 4eb27e5d; this narrows the
    2026-12-21 never-`add` rule in genesis-development for this purpose only).
@@ -1761,10 +2107,17 @@ neither blocks opening).
    the owner reads at the end of a pass is what changed since the baseline:
    the previous report this session sent, or the pass's own start if there is
    none. A state change is a PR that was merged (its merge commit), pushed (its
-   new head), sent back (the comment's link), newly blocked (the gate row that
+   new head), sent back or asked (the comment's link), newly blocked (the gate row that
    blocks), newly ready (the `verdict` row) or newly waiting (a review
    requested, a send-back posted). The batched owner decisions (this list's
-   step 3) follow. The steps taken, the checks that passed as expected and
+   step 3) follow, and each question about a PR that does not deliver stays
+   its own (step 1b). A question parked in this pass is reported in full, one
+   entry each (step 5). A PR that does not deliver is reported by its outcome
+   and its gap kinds, never as a verdict waiting for the owner, and a PR sent
+   back or asked is reported once. A merge that rests on an `Accepted:` line
+   in its read is listed under its own heading in the report of the pass that
+   merged it, with the form and the tracker (such lines exist only once
+   acceptance on evidence is turned on). The steps taken, the checks that passed as expected and
    unchanged PRs stay out, except for what is always named: open ledger rows,
    first and by name; each PR waiting on an outside event your own step
    started, one line naming the event; any stop that leaves a handoff row; any
@@ -1798,7 +2151,9 @@ after it (a check run's `completedAt`, a commit status's `startedAt` in
 01:01:05Z. The listing is the cheap read; what it rules out is the
 unprompted per-PR watching that "When to DRIVE a Merge" defines, and re-requesting
 review with nothing new pushed. Owner questions are still batched across PRs
-(step 3 above). Merge, gate and deploy rules are unchanged, including the deploy
+(step 3 above), except a question about a PR that does not deliver (step 1b),
+and each is parked: a timed wake never opens a prompt (queue step 5).
+Merge, gate and deploy rules are unchanged, including the deploy
 owed after merging a host-path PR. The validator's per-pass limits
 (validating-merges, "Standing mode") do not apply here. A second opinion inside
 a pass is a fresh-context review subagent, never a workflow runner that spawns
@@ -2339,8 +2694,7 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   to ask whether this is that kind of PR rather than merely another
   round — taking this exit does NOT discharge that tier's own stop, which is
   still owed; the handoff is the answer you bring to it, not a way around it.
-  If you ARE the session with the user present, hold the conversation now. With
-  no user to ask, the action is: comment on the PR naming WHICH trigger fired and
+  Park the design question (queue step 5), and the action is: comment on the PR naming WHICH trigger fired and
   the evidence for it, apply the `needs-architecture-session` label (create it if
   the repo lacks it — labels are per-repo and forks do not inherit them), move
   the PR to draft (`gh pr ready <N> --undo`; see "PR readiness and mode", genesis-development), open a
@@ -2590,11 +2944,12 @@ reused or saved is not a reason to close. When the problem is still wanted, the
 disposition is a send-back however much code must be redone, by one of the two
 routes in "Sending a PR back": `needs-architecture-session` while the premise
 or design is in question, and a `## Rework spec` with `needs-rework` only once
-the owner has decided the shape. Either way the PR moves to draft and stays
+the owner has decided the shape, or in step 1b's one case. Either way the PR moves to draft and stays
 open. A `## Rework spec` this session writes before the owner decides is not
-the owner's authorization for condition 1. The builder closes the PR when its
-replacements open; for a Devin rework the closing session does, after the same
-check. A PR whose problem is only partly solved stays open on the same terms:
+the owner's authorization for condition 1; that holds for a step-1b send-back
+too. The builder closes the PR when its replacements open; for a Devin rework
+the closing session does, after the same check; after a step-1b send-back
+neither does without the owner's yes. A PR whose problem is only partly solved stays open on the same terms:
 the parts still wanted are what the send-back carries.
 
 "Obsolete" is the owner's call, not a reviewer's finding. A problem is obsolete
@@ -2621,8 +2976,10 @@ comment said the stack "need[s] re-specifying"; all eight were sent back.
 
 **An outside contributor's PR** (owner rulings, 2026-12-21). Judge it by how
 well it solves its issue, one PR at a time, never by a rule applied to a batch.
-On work that is still wanted, flawed code is a send-back with a rework spec,
-whatever the round, never a close. Each PR comes out one of three ways:
+On work that is still wanted, flawed code is never a close. Under its terminal
+round, a gap the contributor can close on the same branch is asked for on that
+PR (step 1b, `## Delivery gap`), and a change of shape is a send-back with a
+rework spec; at its terminal round the owner decides (queue step 7). Each PR comes out one of three ways:
 1. **It solves the issue the way the maintainers want.** Keep it in review and
    drive it to merge, even when the issue is labelled `maintainers-only`: that
    label stops new takers, it is not a verdict on a PR already open.

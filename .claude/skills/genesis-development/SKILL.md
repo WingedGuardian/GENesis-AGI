@@ -414,7 +414,8 @@ whether the correction came from your own probe, a reviewer or a peer session.
   "Classing a departure".) A session with no owner present (a dispatched
   session, or a client without that tool) stops the dependent work and puts the
   question, with the corrected fact, in its returned output or on the PR,
-  scrubbed like any public text.
+  scrubbed like any public text. A closing session parks the question
+  instead of prompting (closing-session, "Working the queue", step 5).
 - **The question carries the corrected fact, its evidence, and what changes.**
   Name the original premise, the corrected value (MEASURED or READ, with its
   source), and how each option's cost now looks. Recommend an answer. Keeping
