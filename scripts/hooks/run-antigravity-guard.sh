@@ -17,6 +17,8 @@ phase=${1:-PreToolUse}
 adapter=$primary/scripts/hooks/antigravity_guard.py
 python=$primary/.venv/bin/python
 case "$phase" in
+    SessionStart)
+        exec "$python" -E -B "$primary/scripts/hooks/antigravity_lifecycle.py" "$phase" ;;
     PreInvocation)
         payload=$(head -c 4194305)
         [ "$(printf %s "$payload" | wc -c)" -le 4194304 ] || exit 1
@@ -28,8 +30,15 @@ case "$phase" in
             echo '{}'
             exit 0
         fi
-        printf %s "$payload" | "$python" -E -B "$adapter" "$primary" "$phase"
-        exit ;;
+        # Primary installations with only tool guards still own their warning queue.
+        if [ ! -f "$primary/scripts/hooks/antigravity_lifecycle.py" ]; then
+            printf %s "$payload" | "$python" -E -B "$adapter" "$primary" "$phase"
+            exit
+        fi
+        exec "$python" -E -B "$primary/scripts/hooks/antigravity_lifecycle.py" "$phase" <<EOF
+$payload
+EOF
+        ;;
     PostToolUse)
         exec "$python" -E -B "$adapter" "$primary" "$phase" ;;
     PreToolUse) ;;

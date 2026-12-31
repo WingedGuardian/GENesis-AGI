@@ -62,6 +62,8 @@ def test_shell_translation_matches_codex(adapters, tmp_path, case, monkeypatch):
 @pytest.mark.parametrize("phase,bad", [
     ("PreToolUse", {"decision": "allow", "extra": 1}),
     ("PostToolUse", {"extra": 1}),
+    ("SessionStart", {"injectSteps": [], "extra": 1}),
+    ("SessionStart", {"injectSteps": [{"systemMessage": {"systemMessage": "test", "extra": 1}}]}),
     ("PreInvocation", {"injectSteps": [], "extra": 1}),
     ("PreInvocation", {"injectSteps": [{"systemMessage": {"systemMessage": "test", "extra": 1}}]}),
 ])

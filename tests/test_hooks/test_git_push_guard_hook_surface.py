@@ -347,7 +347,8 @@ class TestWiredHooksFenceGuardrail:
 
     def test_antigravity_hook_configuration_and_entry_points_are_gate_surface(self):
         for path in (".agents/hooks.json", "scripts/hooks/run-antigravity-guard.sh",
-                     "scripts/hooks/antigravity_guard.py", "scripts/hooks/antigravity_advisories.py"):
+                     "scripts/hooks/antigravity_guard.py", "scripts/hooks/antigravity_advisories.py",
+                     "scripts/hooks/antigravity_lifecycle.py"):
             assert _mod._is_hook_surface_path(path), path
 
 

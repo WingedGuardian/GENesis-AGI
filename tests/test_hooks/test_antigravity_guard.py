@@ -57,6 +57,7 @@ def repos(tmp_path, monkeypatch):
         for script in HOOKS.parent.glob("*.py"):
             (repo_hooks.parent / script.name).symlink_to(script)
         (repo / "src").symlink_to(ROOT / "src")
+        (repo_hooks.parent / "lib").symlink_to(ROOT / "scripts/lib")
         launcher = HOOKS / "run-antigravity-guard.sh"
         shutil.copyfile(launcher, repo_hooks / launcher.name)
         agents = repo / ".agents"
@@ -265,8 +266,11 @@ def test_secrets_remain_blocked_even_with_claude_opt_out(repos, monkeypatch, dis
 
 
 @pytest.mark.parametrize("args", [{}, {"Path": "local"}])
-def test_unknown_notice_drains_once(repos, args):
-    _, linked = repos
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unknown_notice_drains_once(repos, args, legacy):
+    primary, linked = repos
+    if legacy:
+        (primary / "scripts/hooks/antigravity_lifecycle.py").unlink()
     event = payload(linked, "new_tool", **args)
     Path(event["artifactDirectoryPath"]).mkdir(parents=True)
     for _ in range(2):

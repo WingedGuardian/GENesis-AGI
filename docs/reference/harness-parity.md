@@ -12,7 +12,7 @@ the working directory can affect which tools and instructions a session gets.
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
 | Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
-| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
+| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup context only, no registration or ledger |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
 for approval behavior and the restricted unattended tool set. Neither external
@@ -120,3 +120,28 @@ versions together after an upgrade. A new launcher rejects the bare
 decision from a primary that predates shared guards. Older worktrees still
 use their own hook wiring. As in the original Antigravity setup, access to
 `secrets.env` stays denied even when the Codex credential prompt is disabled.
+
+## Antigravity startup
+
+The startup hook reports the configured shell guard count, pin and installation
+status. Private context is available only to a top-level, foreground terminal
+running the pinned binary with local server settings. Launch with plain
+`agy`, optionally with a leading `--no-server` and an explicit `--model NAME`.
+Print mode, shared servers, dispatch markers, unknown launch options and
+unverifiable parents withhold private context. Subagents get their own
+guard warnings only. The check distinguishes supported launch modes on
+the same account. It grants no tool or write permissions.
+
+The hook sends CLAUDE.md from the primary checkout in two messages. When
+the Genesis context flag is enabled, the charter, soul, steering, user
+identity and knowledge each get a separate message. The charter identifies
+the native conversation. Registration and ledger access remain pending.
+Learned rules and pending handoffs keep their existing switches. The hook
+skips Claude session files, hook synchronization and background maintenance.
+A resumed session may retain earlier messages without firing startup again.
+
+The adapter withholds a part on detected credential patterns, failed
+screening or excessive size. The scanner is best effort. Session context
+can still contain personal information and local paths. Claude resume
+signals, previous message excerpts and MCP crash diagnostics stay out of
+the injected knowledge block.
