@@ -53,6 +53,7 @@
 
 # ── Named hook-surface files (mirrors _HOOK_SURFACE_FILES) ────────────────
 /.claude/settings.json              @WingedGuardian
+/.agents/hooks.json                 @WingedGuardian
 /.codex/config.toml                  @WingedGuardian
 /config/protected_paths.yaml        @WingedGuardian
 /config/repo_topology.yaml          @WingedGuardian

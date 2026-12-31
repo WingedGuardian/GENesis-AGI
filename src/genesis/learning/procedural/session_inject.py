@@ -31,7 +31,7 @@ _MAX_PROCEDURES = 10
 _MAX_WORDS = 200
 
 
-async def load_active_procedures(db_path: str | Path) -> str | None:
+async def load_active_procedures(db_path: str | Path, *, read_only: bool = False) -> str | None:
     """Load CORE-tier procedures for session context injection.
 
     Returns formatted markdown string, or None if no CORE procedures found.
@@ -51,7 +51,10 @@ async def load_active_procedures(db_path: str | Path) -> str | None:
         return None
 
     try:
-        db = await aiosqlite.connect(str(db_path))
+        if read_only:
+            db = await aiosqlite.connect(Path(db_path).absolute().as_uri() + "?mode=ro", uri=True)
+        else:
+            db = await aiosqlite.connect(str(db_path))
         db.row_factory = aiosqlite.Row
         await db.execute(f"PRAGMA busy_timeout={db_busy_timeout_ms()}")
     except Exception:

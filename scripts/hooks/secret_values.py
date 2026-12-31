@@ -9,7 +9,7 @@ Used where Claude Code keeps a hook's text as its own record, out of the plugin'
 (PostToolUse hooks receive a tool's output before the plugin redacts it, measured).
 
 Loaded once per process (a hook is one short process). If the values cannot be loaded, text passes through
-unchanged: a hook must never break a prompt or a tool call over this.
+unchanged by default. External renderers opt into strict loading and withhold the affected output on error.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ _LOADER = (
 _pairs: list[tuple[str, str]] | None = None
 
 
-def _load() -> list[tuple[str, str]]:
+def _load(*, strict: bool = False) -> list[tuple[str, str]]:
     global _pairs
     if _pairs is None:
         try:
@@ -40,13 +40,16 @@ def _load() -> list[tuple[str, str]]:
             needles = known.load(known.repo_root(str(_LOADER.parents[3])))["needles"]
             _pairs = [(n["text"], n["placeholder"]) for n in needles]
         except Exception as exc:  # noqa: BLE001 - see the module docstring: never break the hook
+            if strict:
+                raise
             import sys
 
             print(
                 f"secret_values: known values not loaded ({type(exc).__name__}); text is not filtered",
                 file=sys.stderr,
             )
-            _pairs = []
+            # A best-effort failure is never a successful empty load for a strict reader.
+            return []
     return _pairs
 
 
@@ -68,7 +71,7 @@ PARTIAL_MIN = 10
 _TOKEN_LIKE = re.compile(r"[A-Za-z0-9_+/=.-]+")
 
 
-def redact(text: str, *, partial: bool = False) -> str:
+def redact(text: str, *, partial: bool = False, strict: bool = False) -> str:
     """``text`` with every known secret value replaced by its placeholder, longest spelling first.
 
     ``partial`` also replaces the start of a token-like value (``PARTIAL_MIN`` characters or more) where text was
@@ -77,7 +80,7 @@ def redact(text: str, *, partial: bool = False) -> str:
     """
     if not text:
         return text
-    pairs = _load()
+    pairs = _load(strict=strict)
     for needle, placeholder in pairs:
         if needle in text:
             text = text.replace(needle, placeholder)
