@@ -241,6 +241,36 @@ class TestSanitizeForSpeech:
         result = sanitize_for_speech("a\n\n\n\n\nb")
         assert "\n\n\n" not in result
 
+    def test_markdown_table_drops_separator_and_joins_cells_with_comma(self):
+        table = (
+            "| Metric | Value |\n"
+            "| :--- | ---: |\n"
+            "| Cost | $3.15 |\n"
+            "| Latency | <5s |"
+        )
+        result = sanitize_for_speech(table)
+        assert "---" not in result
+        assert " or " not in result
+        assert result == "Metric, Value\nCost, 3.15 dollars\nLatency, less than 5s"
+
+    def test_unframed_markdown_table_and_pipe_outside_table(self):
+        text = (
+            "Item | Status\n"
+            "---|---\n"
+            "API | ok\n"
+            "\n"
+            "Choose a|b next"
+        )
+        result = sanitize_for_speech(text)
+        assert "Item, Status" in result
+        assert "API, ok" in result
+        assert "---" not in result
+        assert "Choose a or b next" in result
+
+    def test_pipe_outside_table_stays_or(self):
+        assert sanitize_for_speech("pick left | right") == "pick left or right"
+        assert sanitize_for_speech("a|b") == "a or b"
+
 
 # ── Dataclass defaults ──────────────────────────────────────────────────
 

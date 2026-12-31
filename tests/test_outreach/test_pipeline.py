@@ -1024,6 +1024,66 @@ async def test_voice_proactive_truncation_is_marked(config, db, mock_drafter):
     assert spoken.endswith("truncated")
 
 
+@pytest.mark.asyncio
+async def test_voice_proactive_uses_loaded_tts_sanitization_settings(config, db, mock_drafter):
+    from unittest.mock import patch
+
+    from genesis.channels.tts_config import SanitizationSettings, TTSConfig
+
+    pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
+    custom_cfg = TTSConfig(
+        sanitization=SanitizationSettings(strip_markdown=False, max_chars=40)
+    )
+    req = OutreachRequest(
+        category=OutreachCategory.ALERT,
+        topic="Custom TTS settings",
+        context="**bold** " + ("word " * 20),
+        salience_score=0.9,
+        signal_type="task_alert",
+        source_id="task:abc123",
+        verbatim=True,
+    )
+    with (
+        patch.object(pipeline, "_in_voice_hours", return_value=True),
+        patch("genesis.channels.tts_config.TTSConfigLoader.load", return_value=custom_cfg),
+    ):
+        await pipeline.submit(req)
+    await asyncio.sleep(0)
+
+    voice_channel.send_message.assert_called_once()
+    spoken = voice_channel.send_message.call_args.args[1]
+    assert spoken.startswith("**bold**")
+    assert len(spoken) <= 40
+    assert spoken.endswith("truncated")
+
+
+@pytest.mark.asyncio
+async def test_voice_proactive_falls_back_to_default_settings_on_loader_error(config, db, mock_drafter):
+    from unittest.mock import patch
+
+    pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
+    req = OutreachRequest(
+        category=OutreachCategory.ALERT,
+        topic="Fallback TTS settings",
+        context="**bold** $3.15",
+        salience_score=0.9,
+        signal_type="task_alert",
+        source_id="task:abc123",
+        verbatim=True,
+    )
+    with (
+        patch.object(pipeline, "_in_voice_hours", return_value=True),
+        patch("genesis.channels.tts_config.TTSConfigLoader.load", side_effect=RuntimeError("boom")),
+    ):
+        await pipeline.submit(req)
+    await asyncio.sleep(0)
+
+    voice_channel.send_message.assert_called_once()
+    spoken = voice_channel.send_message.call_args.args[1]
+    assert "**" not in spoken
+    assert spoken == "bold 3.15 dollars"
+
+
 # ── send-and-wait waiter ordering (context must attach to a REGISTERED waiter) ──
 #
 # Live failure 2026-07-16: submit_and_wait attached context before any waiter

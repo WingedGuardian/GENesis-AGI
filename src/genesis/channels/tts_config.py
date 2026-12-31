@@ -232,6 +232,65 @@ _TRUNCATED_SUFFIX = " ... truncated"
 _ELLIPSIS_SUFFIX = " ..."
 
 
+def _is_table_separator_row(line: str) -> bool:
+    """Return True for Markdown table separator rows like ``|---|---|``."""
+    stripped = line.strip()
+    if "|" not in stripped or "-" not in stripped:
+        return False
+    inner = stripped.strip("|")
+    cells = [cell.strip() for cell in inner.split("|")]
+    if not cells:
+        return False
+    if len(cells) == 1 and not (stripped.startswith("|") and stripped.endswith("|")):
+        return False
+    return all(bool(c) and all(ch in "-:" for ch in c) and "-" in c for c in cells)
+
+
+def _render_table_row(line: str) -> str:
+    """Render a Markdown table row as comma-separated cell values."""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    cells = [cell.strip() for cell in stripped.split("|")]
+    return ", ".join(cell for cell in cells if cell)
+
+
+def _strip_markdown_tables(text: str) -> str:
+    """Drop Markdown table separator rows and render table cell pipes as ``, ``."""
+    lines = text.splitlines()
+    out: list[str] = []
+    table_mode: str | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if _is_table_separator_row(line):
+            table_mode = "framed" if (stripped.startswith("|") and stripped.endswith("|")) else "unframed"
+            continue
+        is_framed = (
+            stripped.startswith("|")
+            and stripped.endswith("|")
+            and stripped.count("|") >= 2
+        )
+        next_is_sep = idx + 1 < len(lines) and _is_table_separator_row(lines[idx + 1])
+        in_table_row = (
+            is_framed
+            or (next_is_sep and "|" in line)
+            or (table_mode == "unframed" and "|" in line)
+            or (table_mode == "framed" and is_framed)
+        )
+        if in_table_row:
+            rendered = _render_table_row(line)
+            if rendered:
+                out.append(rendered)
+            if table_mode is None:
+                table_mode = "framed" if is_framed else "unframed"
+        else:
+            table_mode = None
+            out.append(line)
+    return "\n".join(out)
+
+
 def _render_symbols_for_speech(text: str) -> str:
     """Replace meaning-bearing symbols with their spoken words."""
     text = (
@@ -266,6 +325,9 @@ def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None)
     if settings.strip_markdown:
         # Remove code blocks entirely (not useful as speech)
         result = _MD_CODE_BLOCK.sub("", result)
+        # Convert Markdown tables before symbol rendering so table pipes become
+        # pauses rather than "or" and separator rows are dropped.
+        result = _strip_markdown_tables(result)
         # Strip markdown formatting
         result = _MD_BOLD.sub(r"\1", result)
         result = _MD_ITALIC.sub(r"\1", result)
@@ -279,6 +341,7 @@ def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None)
     result = _render_symbols_for_speech(result)
     result = re.sub(r"[ \t]{2,}", " ", result)
     result = re.sub(r" +([,.!?])(?!\.)", r"\1", result)
+    result = re.sub(r"[ \t]+\n", "\n", result)
     result = re.sub(r"\n{3,}", "\n\n", result)
     result = result.strip()
     result = _truncate_for_speech(result, settings.max_chars)
