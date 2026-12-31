@@ -1084,10 +1084,13 @@ def test_bootstrap_keeps_the_state_until_it_can_write_the_record(tmp_path):
 def _prior_state_conversion(text: str) -> str:
     start = text.index("# END prior-state-guard\n")
     body = text[start : text.index('\necho ""\necho "  Genesis Update"', start)] + "\n"
-    # The OS-floor refusal sits between the guard and the conversion; it reads
-    # SCRIPT_DIR and has its own test (test_update_os_floor.py), so it is cut
-    # out here rather than set up.
-    return re.sub(r"# BEGIN os-floor[^\n]*\n.*?# END os-floor\n", "", body, flags=re.DOTALL)
+    # The OS-floor refusal and the history spool drain sit between the guard and
+    # the conversion; each reads paths this harness does not set up and has its
+    # own test (test_update_os_floor.py, test_update_success_records.py), so they
+    # are cut out here rather than set up.
+    for name in ("os-floor", "update-history-spool-drain"):
+        body = re.sub(rf"# BEGIN {name}[^\n]*\n.*?# END {name}\n", "", body, flags=re.DOTALL)
+    return body
 
 
 @pytest.mark.parametrize(

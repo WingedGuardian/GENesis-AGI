@@ -30,6 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from genesis.db.crud import update_history
+from genesis.util.atomic import atomic_write_text
 
 SPOOL_DIRNAME = "update_history_spool"
 _BAD_SUFFIX = ".bad"
@@ -67,16 +68,8 @@ def write(sdir: Path, row: dict) -> Path:
         raise ValueError(f"row is {len(data)} bytes, past the spool's {_MAX_FILE_BYTES}")
     sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = sdir / f"{row['id']}.json"
-    tmp = sdir / f".{row['id']}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        view = memoryview(data)
-        while view:  # os.write may write fewer bytes than asked
-            view = view[os.write(fd, view) :]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    # The shared writer: a temp file it always removes, fsynced, then renamed in.
+    atomic_write_text(path, data.decode(), encoding="utf-8", mode=0o600)
     dfd = os.open(sdir, os.O_RDONLY)
     try:
         os.fsync(dfd)
@@ -154,7 +147,7 @@ def _set_aside(path: Path) -> bool:
 
 def _remove_stale_tmp(sdir: Path) -> None:
     now = time.time()
-    for tmp in sdir.glob(".*.tmp"):
+    for tmp in sdir.glob("*.tmp"):  # the shared writer's temps and older ".<id>.tmp" ones
         try:
             if now - tmp.stat().st_mtime > _STALE_TMP_S:
                 tmp.unlink()

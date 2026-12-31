@@ -446,6 +446,23 @@ def test_a_short_write_still_publishes_the_whole_row(tmp_path, monkeypatch):
     assert spool.load(path) == row
 
 
+def test_a_write_that_fails_partway_leaves_no_temp_file(tmp_path, monkeypatch):
+    """A full disk or an I/O error after the temp file exists removes it: the
+    drain's own sweep reaps only temps older than an hour."""
+    import os
+
+    sdir = spool.spool_dir(_db(tmp_path))
+
+    def broken(fd):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", broken)
+        with pytest.raises(OSError):
+            spool.write(sdir, _row(status="failed"))
+    assert list(sdir.iterdir()) == []
+
+
 def test_a_long_reason_the_recorder_writes_is_one_the_drain_loads(tmp_path):
     """c5100697064: a conflict list can make failure_reason longer than 64 KiB;
     the writer and the loader share one bound."""
