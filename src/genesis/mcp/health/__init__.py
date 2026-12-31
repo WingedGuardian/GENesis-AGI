@@ -105,6 +105,7 @@ from genesis.mcp.health import session_control as _session_control  # noqa: E402
 from genesis.mcp.health import settings as _settings  # noqa: E402
 from genesis.mcp.health import skill_replay_run as _skill_replay_run  # noqa: E402, F401
 from genesis.mcp.health import skill_usage_status as _skill_usage_status  # noqa: E402, F401
+from genesis.mcp.health import spec_tools as _spec_tools  # noqa: E402, F401
 from genesis.mcp.health import status as _status  # noqa: E402
 from genesis.mcp.health import task_tools as _task_tools  # noqa: E402
 from genesis.mcp.health import update_history as _update_history  # noqa: E402
@@ -166,6 +167,7 @@ _impl_ego_focus_reset = _ego_tools._impl_ego_focus_reset
 _impl_reflex_signal_resolve = _reflex_resolve._impl_reflex_signal_resolve
 _impl_zero_drop_status = _zero_drop_tools._impl_zero_drop_status
 _impl_zero_drop_ack = _zero_drop_tools._impl_zero_drop_ack
+_impl_spec_list = _spec_tools._impl_spec_list
 
 # direct_session_tools wired here
 direct_session_tools = _direct_session_tools
@@ -242,6 +244,8 @@ __all__ = [
     "_zero_drop_tools",
     "_impl_zero_drop_status",
     "_impl_zero_drop_ack",
+    "_spec_tools",
+    "_impl_spec_list",
     "direct_session_tools",
     "_impl_direct_session_run",
     "_impl_direct_session_status",

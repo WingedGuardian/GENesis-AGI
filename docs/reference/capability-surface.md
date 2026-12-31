@@ -130,6 +130,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `settings_list` — List all configurable settings domains.
 - `settings_update` — Update configuration for a settings domain.
 - `skill_usage_status` — Which skills actually fire? Per-skill loads, slash loads, SKILL.md reads, skill-injection nudges, dispatched injections and nudge-to-use conversion, with a state: active / zombie (nudged, never used) / dead (nudgeable, silent) / not_nudgeable (silent, the hook cannot offer it).
+- `spec_list` — Every spec in the specs folder by state, with its pull requests and plans.
 - `subsystem_heartbeats` — Last heartbeat time for each background subsystem. Detects silent deaths.
 - `task_control` — Control a running task: pause, resume, or cancel.
 - `task_detail` — Get full details for a specific task.

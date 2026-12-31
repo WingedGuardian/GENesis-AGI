@@ -4973,6 +4973,20 @@ verified: 41c7343b3 2026-11-15
   discipline buys. `session_charters.ledger_counts_all` is the first
   cross-session ledger count anywhere — a SUPERSET of the population
   `ledger_escalation` acts on, which filters further by provenance.
+  **The SPEC LIST is a separate part of the same tab, built by its own function
+  the morning report never calls** (`session_awareness/spec_list.py::
+  build_spec_list`, also behind the read-only `spec_list` MCP tool). A spec is a
+  file in the specs folder and is its own record: the list is derived on each
+  call from the specs and plans folders (`spec_header`, which reads headers one
+  line at a time), the `spec_pr_links` table the repo-pulse worker rebuilds from
+  one complete GitHub search per run (`spec_links`), and a fixed set of places a
+  misplaced spec or plan could sit. It lists specs BY NAME, an owner exception to
+  the counts-only rule above for this part alone. Links are trusted only when
+  the worker's record of its last complete read names this database, is inside
+  the pulse cache TTL, and every row for its repository carries that read's id in
+  the recorded count; otherwise every approved spec reads `unknown` with the
+  reason. Specs are created and their headers changed only through
+  `scripts/spec_header.py`.
 
   The ack is the ONLY suppression path by design — there are no
   prefix denylists — so it ships with the detector rather than after it.
