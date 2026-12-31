@@ -315,6 +315,8 @@ class World:
             SCRIPTS / "lib" / "live_system_guard.sh",
             self.root / "scripts" / "lib" / "live_system_guard.sh",
         )
+        # The `rebuild --to` rule, loaded by path from the engine's directory (#5949).
+        shutil.copy2(SCRIPTS / "lib" / "pin_target.py", self.root / "scripts" / "lib" / "pin_target.py")
 
     def plain_shell(
         self, *argv: str, extra_env: list[str] | None = None

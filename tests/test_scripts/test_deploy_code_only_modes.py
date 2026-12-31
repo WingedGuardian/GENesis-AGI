@@ -112,6 +112,7 @@ _SCRIPT_FILES = (
     "lib/server_sessions.py",
     "lib/live_checkout.py",
     "lib/venv_matches_pyproject.py",
+    "lib/pin_target.py",
 )
 
 
