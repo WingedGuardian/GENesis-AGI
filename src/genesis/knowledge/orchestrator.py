@@ -278,6 +278,12 @@ class KnowledgeOrchestrator:
             unit_ids = exc.unit_ids
             quality_flags.append("storage_teardown_failed")
             logger.warning("Committed storage teardown failed for %s: %s", source, exc.__cause__)
+        except asyncio.CancelledError:
+            if tree_task is not None:
+                tree_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tree_task
+            raise
         except Exception as exc:
             logger.error("Storage failed for %s: %s", source, exc)
             # Cancel tree task to avoid orphaned upload
@@ -723,7 +729,7 @@ class KnowledgeOrchestrator:
             # another connection, so the writer slot it holds is uncontended by us.
             stale_ids: list[str] = []
             committed = False
-            postcommit_interruption: BaseException | None = None
+            interruption: BaseException | None = None
             try:
                 async with contextlib.AsyncExitStack() as stack:
                     # ACQUISITION IS ITSELF A PHASE-2 FAILURE POINT, and it sits before
@@ -738,11 +744,21 @@ class KnowledgeOrchestrator:
                     # envelope's body. (Codex P2, PR #1653.)
                     #
                     # Cancellation also owes cleanup for completed phase-1 writes.
-                    # Post-commit connection-close errors are translated by the
-                    # outer handler below.
+                    # Connection-close errors are translated by the outer
+                    # handler below.
                     try:
                         own = await stack.enter_async_context(get_raw_db(genesis_db_path()))
-                    except BaseException:
+                    except BaseException as acquire_exc:
+                        # A non-Exception original surfaces itself; a close
+                        # error raised from `get_raw_db`'s setup `finally`
+                        # replaces it with an Exception whose `__context__`
+                        # chain leads back to it. Record either, so the outer
+                        # handler re-raises the interruption over the close error.
+                        chained = acquire_exc
+                        while chained is not None and isinstance(chained, Exception):
+                            chained = chained.__cause__ or chained.__context__
+                        if chained is not None and not isinstance(chained, Exception):
+                            interruption = chained
                         logger.error(
                             "Owned connection unavailable after %d/%d vectors from %s — compensating",
                             len(qdrant_ids),
@@ -825,9 +841,14 @@ class KnowledgeOrchestrator:
                         await _drop_vectors(stale_ids, "superseded")
 
                     except BaseException as exc:
+                        # Record ANY non-Exception BaseException (a cancellation),
+                        # not only post-commit ones: if the owned connection's
+                        # close also raises, the outer handler re-raises this
+                        # interruption from the teardown error, so the caller
+                        # still sees a cancellation.
+                        if not isinstance(exc, Exception):
+                            interruption = exc
                         if committed:
-                            if not isinstance(exc, Exception):
-                                postcommit_interruption = exc
                             raise  # Durable success must never enter compensation.
                         # BaseException, not Exception. `asyncio.CancelledError` is a
                         # BaseException, so `except Exception` never saw a cancellation —
@@ -853,9 +874,9 @@ class KnowledgeOrchestrator:
 
                         raise
             except Exception as exc:
-                if postcommit_interruption is not None:
+                if interruption is not None:
                     logger.warning("Connection teardown also failed after interruption: %s", exc)
-                    raise postcommit_interruption from exc
+                    raise interruption from exc
                 if committed:
                     raise _CommittedBatchCloseError(unit_ids + credential_ids) from exc
                 raise

@@ -778,9 +778,7 @@ done
 . "$SCRIPT_DIR/lib/git_identity.sh"
 genesis_ensure_git_identity "$GENESIS_ROOT"
 
-# Node.js >= 22 (required by the pinned Claude Code release), raised to the
-# pinned GitNexus engine range (^22.18.0 || >=24.11.0) so an install does not
-# strand GitNexus on a Node its pin refuses — see scripts/lib/gitnexus_version.sh.
+# Retain the Node floor for Claude Code and pinned GitNexus rollback.
 _node_version_ok() {
     command -v node &>/dev/null || return 1
     local ver
@@ -887,56 +885,6 @@ if [ -r "$SCRIPT_DIR/lib/cbm_disable_file.sh" ]; then
 fi
 # Setup is deliberately manual (configure needs a pinned binary); whether it is
 # still owed is reported at the end of this run, after .mcp.json is rendered.
-
-# GitNexus (blast radius, impact analysis, execution flows)
-# Exact, shared pin — GitNexus index storage formats can change between
-# releases. Installing an older binary after a newer rebuild makes the
-# otherwise-healthy index unreadable. Bump only after index + query E2E.
-_GITNEXUS_PIN_READY=0
-_gitnexus_pin_file="$SCRIPT_DIR/lib/gitnexus_version.sh"
-if [ -r "$_gitnexus_pin_file" ]; then
-    # shellcheck source=lib/gitnexus_version.sh
-    if source "$_gitnexus_pin_file"; then
-        if [[ "${GENESIS_GITNEXUS_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            && declare -F genesis_gitnexus_node_supported >/dev/null \
-            && declare -F genesis_gitnexus_resolve_binary >/dev/null \
-            && declare -F genesis_gitnexus_installed_version >/dev/null \
-            && declare -F genesis_gitnexus_installed_is_pinned >/dev/null \
-            && declare -F genesis_gitnexus_ensure_pin >/dev/null; then
-            _GITNEXUS_PIN_READY=1
-        fi
-    fi
-fi
-if [ "$_GITNEXUS_PIN_READY" -ne 1 ]; then
-    echo "  WARNING: GitNexus pin metadata unavailable — GitNexus skipped (non-critical)"
-elif ! genesis_gitnexus_node_supported; then
-    echo "  WARNING: GitNexus ${GENESIS_GITNEXUS_VERSION} requires Node ^22.18.0 or >=24.11.0; found $(node --version 2>/dev/null || echo unavailable) — skipped"
-else
-    if ! genesis_gitnexus_resolve_binary >/dev/null; then
-        echo "  GitNexus not found — installing reviewed pin..."
-    else
-        echo "  GitNexus: checking reviewed pin..."
-    fi
-    if genesis_gitnexus_ensure_pin; then
-        :
-    else
-        _gitnexus_rc=$?
-        if [ "$_gitnexus_rc" -eq 2 ]; then
-            echo "  WARNING: newer GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) left installed; refusing automatic downgrade to ${GENESIS_GITNEXUS_VERSION}"
-        elif [ "$_gitnexus_rc" -eq 3 ]; then
-            echo "  WARNING: unrecognized GitNexus version output left installed; refusing unsafe replacement with ${GENESIS_GITNEXUS_VERSION}"
-        else
-            echo "  WARNING: GitNexus install/upgrade failed (non-critical)"
-        fi
-    fi
-    if genesis_gitnexus_resolve_binary >/dev/null; then
-        if genesis_gitnexus_installed_is_pinned; then
-            echo "  GitNexus: $(genesis_gitnexus_installed_version 2>/dev/null)"
-        else
-            echo "  WARNING: stale GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) remains on disk but will not be registered or indexed"
-        fi
-    fi
-fi
 
 # Serena (Python LSP — symbols, references, rename)
 if ! command -v uv &>/dev/null; then
@@ -1305,17 +1253,9 @@ echo
 
 # --- MCP Server Registration (Code Intelligence) ---
 echo "--- Registering code intelligence MCP servers ---"
-# _register_mcp lives in scripts/lib/mcp_register.sh — shared with install.sh
-# so fresh installs and updates register (and drift-heal) identically.
 # shellcheck source=lib/mcp_register.sh
 . "$SCRIPT_DIR/lib/mcp_register.sh"
-
-if [ -x "$GENESIS_ROOT/.claude/mcp/run-gitnexus" ]; then
-    _register_mcp "gitnexus" "user" "$GENESIS_ROOT/.claude/mcp/run-gitnexus" "mcp"
-fi
-# Register managed setup even without a PATH provider. Registration never
-# activates it; the launcher requires immutable settings and native enablement.
-_register_mcp "codebase-memory-mcp" "user" "$GENESIS_ROOT/.claude/mcp/run-codebase-memory"
+_warn_legacy_graph_clients
 if _serena_registration_available; then
     # `-s project` writes .mcp.json keyed to the git-root of the CURRENT dir (no
     # flag overrides this), so register from the repo root regardless of the
@@ -1747,13 +1687,8 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     # exits 0 when claude isn't on PATH yet, so split the pipeline and resolve
     # the real npm prefix explicitly.
     _cc_path="$(command -v claude 2>/dev/null || true)"
-    # Needed in both branches: the npm prefix's bin is where `npm install -g`
-    # (gitnexus, and claude via cc_ensure_local in scripts/lib/cc_version.sh)
-    # actually lands — nvm's bin after an nvm fallback, ~/.npm-global, or a
-    # system prefix. A pinned claude already on PATH (e.g. /usr/local/bin)
-    # resolves `command -v` while GitNexus lands in the nvm bin; rendering only
-    # claude's dir would leave it invisible to the units. Same empty/`/usr`
-    # guards as install.sh; hardcoding ~/.npm-global would miss nvm.
+    # Keep the npm prefix even when a pinned Claude is found in another
+    # directory. nvm-installed tools need that separate path in the units.
     _cc_prefix="$(npm config get prefix 2>/dev/null || true)"
     [ -n "$_cc_prefix" ] || _cc_prefix="/usr/local"
     [ "$_cc_prefix" = "/usr" ] && _cc_prefix="/usr/local"

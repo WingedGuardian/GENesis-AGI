@@ -8,7 +8,8 @@ block; the invoker then splits that block off the output (:func:`split`), so
 every caller's own parser reads the same text it read before the contract
 existed. Callers that own a ``cc_sessions`` row turn the report into an outcome
 with :func:`outcome_of`; a mechanical failure (an error, a truncated run) always
-wins over what the model said.
+wins over what the model said. A provider ``stop_reason`` of ``refusal`` wins
+the same way and records its own outcome (:func:`outcome_of_output`).
 
 The block is matched only where it ENDS the text. A ``final_status`` block
 followed by anything else is left in place and the run counts as unreported:
@@ -29,6 +30,18 @@ REPORTED = ("completed", "blocked", "failed")
 
 #: Status recorded when a tagged block ends the text but does not parse.
 MALFORMED = "malformed"
+
+#: The provider stop_reason that means the model refused the request. It is a
+#: mechanical signal from the provider, not model prose, so it outranks any
+#: ``final_status`` block a refusing model also emits: the refusal text is not
+#: a deliverable, however it is dressed up.
+REFUSAL_STOP_REASON = "refusal"
+
+#: The ``cc_sessions`` outcome a refusal records, and its reason. Kept apart
+#: from ``failed``/``partial`` so reports and retry lanes can tell a refusal
+#: (re-running the same ask will likely refuse again) from a short result.
+REFUSED_OUTCOME = "refused"
+REFUSED_REASON = "model_refusal"
 
 #: Longest reason kept; a reason is meant to be one sentence.
 REASON_MAX_CHARS = 500
@@ -111,17 +124,22 @@ def outcome_of(report: FinalStatus | None) -> tuple[str | None, str | None]:
 
 
 def outcome_of_output(output) -> tuple[str | None, str | None]:
-    """The outcome a clean exit's output implies: truncation first, then the report.
+    """The outcome a clean exit's output implies: truncation, refusal, report.
 
     A run the CLI cut off at its background-task wait ceiling, or one that never
     sent its result event, did not finish whatever its final message says, so it
     is ``partial`` (the same rule ``DirectSessionRunner._result`` applies).
-    Otherwise the session's own report decides (:func:`outcome_of`). Only a
-    literal ``True``/``False`` counts, so a stand-in object without these flags
-    reads as a complete run.
+    Next, a provider ``stop_reason`` of ``refusal`` is its own outcome
+    (:data:`REFUSED_OUTCOME`): the model declined the ask, so its text is not a
+    deliverable however the session dressed it up, and it must not read as a
+    thin success. Otherwise the session's own report decides
+    (:func:`outcome_of`). Only literal values count, so a stand-in object
+    without these attributes reads as a complete run.
     """
     if getattr(output, "bg_truncated", False) is True:
         return "partial", "bg_truncated"
     if getattr(output, "result_received", True) is False:
         return "partial", "no_result_event"
+    if getattr(output, "stop_reason", None) == REFUSAL_STOP_REASON:
+        return REFUSED_OUTCOME, REFUSED_REASON
     return outcome_of(getattr(output, "final_status", None))

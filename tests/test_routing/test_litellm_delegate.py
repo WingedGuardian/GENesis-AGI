@@ -899,6 +899,349 @@ async def test_call_cost_profile_fallback_missing_profile_stays_unknown():
     assert result.cost_known is False
 
 
+# ── Paid calls never recorded as a known $0 (#6261) ──────────────────────────
+
+
+class _OneProfile:
+    """A profile registry holding one entry priced at 0.80 / 2.56 per MTok."""
+
+    def get(self, name):
+        if name == "paid-profile":
+            return SimpleNamespace(cost_per_mtok_in=0.80, cost_per_mtok_out=2.56)
+        return None
+
+
+def _paid_config(profile="paid-profile"):
+    return RoutingConfig(
+        providers={
+            "paid": ProviderConfig(
+                name="paid", provider_type="openrouter", model_id="vendor/model",
+                is_free=False, rpm_limit=None, open_duration_s=120, profile=profile,
+            ),
+        },
+        call_sites={},
+        retry_profiles={},
+    )
+
+
+async def _paid_call(*, completion_cost=0.0, reported=None, profile="paid-profile",
+                     prompt_tokens=1_000_000, completion_tokens=1_000_000, content="Hello"):
+    delegate = LiteLLMDelegate(_paid_config(profile), profile_registry=_OneProfile())
+    resp = _mock_response(
+        content=content, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+    )
+    if reported is not None:
+        resp._hidden_params = {
+            "additional_headers": {"llm_provider-x-litellm-response-cost": reported},
+        }
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm:
+        mock_litellm.acompletion = AsyncMock(return_value=resp)
+        mock_litellm.completion_cost.return_value = completion_cost
+        result = await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+        return result, mock_litellm.completion_cost
+
+
+async def test_a_paid_call_litellm_prices_at_zero_falls_back_to_its_profile():
+    """litellm returning 0.0 (no exception) for a paid model that used tokens is
+    a missing price, not a free call: the profile prices it (1M in + 1M out at
+    0.80 / 2.56 = 3.36), so the spend reaches cost_events and the budget gate."""
+    result, _ = await _paid_call(completion_cost=0.0)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+async def test_a_zero_priced_paid_call_with_no_profile_is_marked_unknown():
+    """With no profile to fall back on, the cost is unknown, not a known $0, so
+    the router still writes its cost_events row and warns."""
+    result, _ = await _paid_call(completion_cost=0.0, profile="missing")
+    assert result.cost_usd == 0.0
+    assert result.cost_known is False
+
+
+def _reported_response(cost, *, byok=None, upstream=None):
+    resp = _mock_response()
+    resp._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": cost}}
+    if byok is not None:
+        resp.usage.is_byok = byok
+    if upstream is not None:
+        resp.usage.cost_details = {"upstream_inference_cost": upstream}
+    return resp
+
+
+@pytest.mark.parametrize(
+    ("byok", "upstream", "expected"),
+    [
+        (True, 0.02, 0.0201),  # bring-your-own-key: OpenRouter's fee plus the upstream bill
+        (None, 0.02, 0.0001),  # not marked BYOK: the upstream figure is not added
+        (False, 0.02, 0.0001),
+        # BYOK with no usable upstream figure: the fee alone is not the price
+        (True, "0.02", None),
+        (True, -1.0, None),
+        (True, None, None),
+        (True, 0, None),  # an upstream bill of 0 on a BYOK call is not a usable figure
+    ],
+)
+def test_a_byok_call_adds_the_upstream_bill(byok, upstream, expected):
+    from genesis.routing.litellm_delegate import _provider_reported_cost
+
+    reported = _provider_reported_cost(_reported_response(0.0001, byok=byok, upstream=upstream))
+    if expected is None:
+        assert reported is None
+    else:
+        assert reported == pytest.approx(expected)
+
+
+async def test_a_byok_call_without_its_upstream_bill_is_priced_from_the_profile():
+    """OpenRouter's fee alone is a small share of a BYOK call: without the
+    upstream figure the call is priced the normal way, not at the fee."""
+    delegate = LiteLLMDelegate(_paid_config(), profile_registry=_OneProfile())
+    resp = _mock_response(prompt_tokens=1_000_000, completion_tokens=1_000_000)
+    resp._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": 0.0001}}
+    resp.usage.is_byok = True
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm:
+        mock_litellm.acompletion = AsyncMock(return_value=resp)
+        mock_litellm.completion_cost.return_value = 0.0
+        result = await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+async def test_a_cost_warning_leaves_the_failure_log_slot_free():
+    """An unpriceable call's warning has its own throttle, so the provider's next
+    real failure warning is not silenced."""
+    import genesis.routing.litellm_delegate as mod
+
+    mod._last_cost_log.clear()
+    mod._last_failure_log.clear()
+    await _paid_call(completion_cost=0.0, profile="missing")
+    assert "paid" in mod._last_cost_log
+    assert "paid" not in mod._last_failure_log
+
+
+def test_litellm_keeps_the_byok_upstream_bill_where_the_delegate_reads_it():
+    """Contract with the installed litellm: an OpenRouter bring-your-own-key
+    response keeps ``usage.is_byok`` and ``usage.cost_details`` on the parsed
+    response, and the delegate sums OpenRouter's fee with the upstream bill."""
+    from unittest.mock import MagicMock
+
+    import httpx
+    from litellm.llms.openrouter.chat.transformation import OpenrouterConfig
+    from litellm.types.utils import ModelResponse
+
+    from genesis.routing.litellm_delegate import _provider_reported_cost
+
+    body = {
+        "id": "x", "object": "chat.completion", "created": 1, "model": "vendor/model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+                  "cost": 0.0001, "is_byok": True,
+                  "cost_details": {"upstream_inference_cost": 0.0234}},
+    }
+    raw = httpx.Response(200, json=body, request=httpx.Request("POST", "http://localhost/x"))
+    response = OpenrouterConfig().transform_response(
+        model="vendor/model", raw_response=raw, model_response=ModelResponse(),
+        logging_obj=MagicMock(), request_data={}, messages=[], optional_params={},
+        litellm_params={}, encoding=None, api_key="k",
+    )
+    assert _provider_reported_cost(response) == pytest.approx(0.0235)
+
+
+async def test_the_provider_reported_cost_wins():
+    """OpenRouter reports what it billed on every response; that amount is
+    recorded as is and litellm's price map is not consulted."""
+    result, completion_cost = await _paid_call(completion_cost=0.0, reported=0.0123)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(0.0123)
+    completion_cost.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", ["0.5", -1.0, float("nan"), float("inf"), True])
+async def test_an_unusable_reported_cost_is_ignored(bad):
+    """A reported cost that is not a finite number of 0 or more is not a price:
+    the normal path runs (here litellm's 0.0, so the profile)."""
+    result, _ = await _paid_call(completion_cost=0.0, reported=bad)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+async def test_a_paid_call_with_no_tokens_records_a_known_zero():
+    """No tokens used means nothing to price: litellm's 0.0 stands as known,
+    even with no profile to fall back on."""
+    result, _ = await _paid_call(
+        completion_cost=0.0, profile="missing", prompt_tokens=0, completion_tokens=0, content="",
+    )
+    assert result.cost_usd == 0.0
+    assert result.cost_known is True
+
+
+async def test_a_reported_zero_for_a_call_with_tokens_is_not_believed():
+    """A reported $0 for a paid call that used tokens is not taken as the bill
+    (a bring-your-own-key route may report only the aggregator's share): the
+    call is priced the normal way, here from its profile."""
+    result, _ = await _paid_call(completion_cost=0.0, reported=0.0)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+async def test_a_reported_zero_for_a_call_with_no_tokens_stands():
+    result, completion_cost = await _paid_call(
+        completion_cost=0.0, reported=0.0, prompt_tokens=0, completion_tokens=0, content="",
+    )
+    assert (result.cost_usd, result.cost_known) == (0.0, True)
+    completion_cost.assert_not_called()
+
+
+async def test_a_large_reported_cost_is_recorded_as_billed():
+    """A bill far above the profile estimate is still the bill: for a spend
+    limit, recording too much is the safe failure, recording too little is not."""
+    result, _ = await _paid_call(reported=3.36 * 50)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36 * 50)
+
+
+async def test_a_negative_report_is_never_recorded():
+    """Even where a reported $0 would stand (no tokens, no content), a negative
+    report is not a price."""
+    result, _ = await _paid_call(
+        reported=-1.0, prompt_tokens=0, completion_tokens=0, content="",
+    )
+    assert result.cost_usd == 0.0
+
+
+class _ZeroRates:
+    def get(self, name):
+        return SimpleNamespace(cost_per_mtok_in=0.0, cost_per_mtok_out=0.0)
+
+
+async def test_a_zero_rate_profile_does_not_make_a_paid_call_free():
+    """A profile with no rates is not a price: the call's cost is unknown."""
+    delegate = LiteLLMDelegate(_paid_config(), profile_registry=_ZeroRates())
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm:
+        mock_litellm.acompletion = AsyncMock(return_value=_mock_response())
+        mock_litellm.completion_cost.return_value = 0.0
+        result = await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+    assert result.cost_known is False
+
+
+async def test_fractional_token_counts_are_priced_not_truncated():
+    result, _ = await _paid_call(completion_cost=0.0, prompt_tokens=0.4, completion_tokens=0)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(0.4 / 1_000_000 * 0.80)
+
+
+async def test_a_negative_litellm_price_is_never_recorded():
+    result, _ = await _paid_call(completion_cost=-1.0, prompt_tokens=0, completion_tokens=0)
+    assert result.cost_usd >= 0
+
+
+async def test_a_pricing_fault_never_fails_a_billed_call():
+    """An unexpected error while pricing leaves the successful call successful,
+    with its cost unknown, so the router does not retry and pay again."""
+    delegate = LiteLLMDelegate(_paid_config(), profile_registry=_OneProfile())
+    fault = patch.object(LiteLLMDelegate, "_price_paid_call", side_effect=RuntimeError("boom"))
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm, fault:
+        mock_litellm.acompletion = AsyncMock(return_value=_mock_response())
+        result = await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+    assert result.success is True
+    assert result.cost_known is False
+
+
+@pytest.mark.parametrize("bad", [True, "0.1", None])
+async def test_a_non_number_from_litellm_is_not_a_price(bad):
+    """litellm returning something that is not a number is not a price: the
+    profile prices the call."""
+    result, _ = await _paid_call(completion_cost=bad)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+async def test_an_infinite_litellm_price_falls_back_to_the_profile():
+    result, _ = await _paid_call(completion_cost=float("inf"))
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(3.36)
+
+
+@pytest.mark.parametrize("tokens", [-5, "lots", float("inf")])
+async def test_bad_token_counts_give_an_unknown_cost_not_a_failed_call(tokens):
+    """Token counts a provider got wrong neither crash a successful, billed call
+    nor produce a negative cost."""
+    result, _ = await _paid_call(completion_cost=0.0, prompt_tokens=tokens)
+    assert result.success is True
+    assert result.cost_known is False
+
+
+async def test_a_paid_response_without_usage_is_not_a_known_zero():
+    """No usage object means the tokens are unknown, not zero: litellm's $0 is
+    not trusted and, with nothing to price from, the cost is unknown."""
+    delegate = LiteLLMDelegate(_paid_config(), profile_registry=_OneProfile())
+    resp = _mock_response()
+    resp.usage = None
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm:
+        mock_litellm.acompletion = AsyncMock(return_value=resp)
+        mock_litellm.completion_cost.return_value = 0.0
+        result = await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+    assert result.cost_known is False
+
+
+@pytest.mark.parametrize(("raises", "traceback"), [(True, True), (False, False)])
+async def test_the_unpriced_warning_says_why(caplog, raises, traceback):
+    """With no profile, the warning names the cause, carries litellm's exception
+    when there was one, and never claims a traceback when there was none."""
+    import genesis.routing.litellm_delegate as mod
+
+    mod._last_cost_log.clear()
+    delegate = LiteLLMDelegate(_paid_config("missing"), profile_registry=_OneProfile())
+    with patch("genesis.routing.litellm_delegate.litellm") as mock_litellm:
+        mock_litellm.acompletion = AsyncMock(return_value=_mock_response())
+        if raises:
+            mock_litellm.completion_cost.side_effect = ValueError("not mapped")
+        else:
+            mock_litellm.completion_cost.return_value = 0.0
+        with caplog.at_level("WARNING", logger="genesis.routing.litellm_delegate"):
+            await delegate.call("paid", "vendor/model", [{"role": "user", "content": "Hi"}])
+    records = [r for r in caplog.records if "No price for paid" in r.getMessage()]
+    assert len(records) == 1
+    assert ("litellm raised" in records[0].getMessage()) is raises
+    assert (records[0].exc_info is not None and records[0].exc_info[0] is ValueError) is traceback
+
+
+def test_litellm_puts_the_openrouter_bill_where_the_delegate_reads_it():
+    """Contract with the installed litellm: its OpenRouter response transform
+    stores the body's ``usage.cost`` under the key ``_provider_reported_cost``
+    reads. A litellm upgrade that moves it fails here instead of silently
+    falling back to profile prices."""
+    import httpx
+    from litellm.llms.openrouter.chat.transformation import OpenrouterConfig
+    from litellm.types.utils import ModelResponse
+
+    from genesis.routing.litellm_delegate import _provider_reported_cost
+
+    body = {
+        "id": "x", "object": "chat.completion", "created": 1, "model": "vendor/model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+                  "cost": 0.0234},
+    }
+    raw = httpx.Response(200, json=body, request=httpx.Request("POST", "http://localhost/x"))
+    from unittest.mock import MagicMock
+
+    response = OpenrouterConfig().transform_response(
+        model="vendor/model", raw_response=raw, model_response=ModelResponse(),
+        logging_obj=MagicMock(), request_data={}, messages=[], optional_params={},
+        litellm_params={}, encoding=None, api_key="k",
+    )
+    assert _provider_reported_cost(response) == pytest.approx(0.0234)
+
+
+async def test_a_nonzero_litellm_price_is_kept():
+    """When litellm prices the call, that price is used, not the profile."""
+    result, _ = await _paid_call(completion_cost=0.42)
+    assert result.cost_known is True
+    assert result.cost_usd == pytest.approx(0.42)
+
+
 # ── Provider failure logging ──────────────────────────────────────────────
 
 

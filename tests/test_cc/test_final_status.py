@@ -151,3 +151,30 @@ def test_flags_count_only_as_literal_booleans():
     mock = MagicMock()
     mock.final_status = None
     assert final_status.outcome_of_output(mock) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ({"stop_reason": "refusal"}, ("refused", "model_refusal")),
+        ({"stop_reason": "end_turn"}, ("finished", "why")),
+        ({"stop_reason": "tool_use"}, ("finished", "why")),
+        ({"stop_reason": None}, ("finished", "why")),
+        ({"stop_reason": "refusal", "bg_truncated": True}, ("partial", "bg_truncated")),
+        ({"stop_reason": "refusal", "result_received": False}, ("partial", "no_result_event")),
+    ],
+)
+def test_a_refusal_is_its_own_outcome(flags, expected):
+    """A provider refusal outranks the session's own report (a refusing model
+    can still emit a ``completed`` block), but a truncated run is partial
+    first. Any other stop reason falls through to the report."""
+    out = _Output(FinalStatus("completed", "why"), **flags)
+    assert final_status.outcome_of_output(out) == expected
+
+
+def test_the_refused_outcome_is_in_the_recorder_vocabulary():
+    from genesis.db.crud.cc_sessions import OUTCOMES, STOP_OUTCOMES
+
+    assert final_status.REFUSED_OUTCOME in OUTCOMES
+    # A refusal stopped without doing the job, so the stop page reports it.
+    assert final_status.REFUSED_OUTCOME in STOP_OUTCOMES

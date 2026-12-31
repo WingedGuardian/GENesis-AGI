@@ -2146,7 +2146,7 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: 6898fb0b40f9 2026-12-26
+verified: 17c18b6cb361 2026-12-28
 ```
 
 Verification refresh is limited to the inbox trace parent: the existing retry
@@ -2155,6 +2155,8 @@ batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
 other intake evidence retains its dated basis.
 The 2026-12-22 refresh covers only the inbox second opinion below (#2802),
+read against the code; other intake evidence keeps its dated basis.
+The 2026-12-28 refresh covers only the `web/` fetch destination guard below,
 read against the code; other intake evidence keeps its dated basis.
 
 - **knowledge/**: orchestrator + manifest + tree index. Content-hash gate
@@ -2417,9 +2419,25 @@ read against the code; other intake evidence keeps its dated basis.
   job-health **failure** (not a green no-op); and pause is rechecked **before** the
   pipeline read AND again after the data-module health probe (itself an awaited external
   call), not only between nudges.
-- **web/**: stateless search (SearXNG primary, Brave fallback) + httpx fetch
-  (50k-char cap), sanitizer-wrapped; consumed via importers (MCP web tools,
-  research, recon, pipeline), not runtime init.
+- **web/**: stateless search (SearXNG primary, Brave fallback) + fetch
+  (`WebFetcher`: Scrapling's curl, httpx without it; 50k-char cap),
+  sanitizer-wrapped; consumed via importers (MCP web tools, research, recon,
+  pipeline), not runtime init. **Fetch destination guard:** `egress.py` judges
+  addresses, never names (`check_url` refuses loopback/private/link-local/
+  tailnet and similar ranges however spelled, before any backend);
+  `connect_pins.py` makes curl and httpx connect only to checked addresses on
+  the first request and every redirect hop (one timeout for the whole redirect
+  loop, the guard's lookups included; credential headers stay with the first
+  origin). A name the guard cannot
+  resolve is not connected to and fails as a DNS failure; behind a configured
+  proxy a request sent to the proxy is judged by its URL (every hop) and every
+  other request is pinned; each hop's route is decided in Python and curl is
+  handed that proxy alone. TinyFish and Firecrawl fetch from their own
+  clouds after the up-front check. The Ladder backend is removed; the browser
+  backend (Crawl4AI) is not available in this version (`backend="crawl4ai"`
+  errors, the provider reports unavailable). Callers: `mcp/health/web_tools.py`,
+  `recon/web_monitoring.py`, knowledge ingestion. Detail:
+  `.claude/docs/web-tools-guide.md`.
 - **research/**: `ResearchOrchestrator` over the provider registry — read-only
   capability, no egress gate needed.
 - **pipeline/**: tiered research collection → triage → elevation feeding
@@ -2647,7 +2665,7 @@ the shared banner is not an assertion about all concurrent sessions.
   error, plus a page-level note; the dashboard header shows the same note.
   That is every browser on an install with no dashboard password.
 - **mcp/**: 5 Genesis MCP servers (health, memory, outreach, recon,
-  discord-bot) + external codebase-memory; profile→server allowlist lives in
+  discord-bot). The profile→server allowlist lives in
   `cc/session_config._MCP_PROFILES`. `genesis-health` is the big one (~35 tool
   modules). `standalone_health.py` serves from `~/.genesis/status.json` when no
   live runtime (stale-but-functional). Surplus liveness there comes from the
@@ -2681,15 +2699,19 @@ the shared banner is not an assertion about all concurrent sessions.
   Status separately observes conditional queue initialization-lock prerequisites
   without opening the queue or changing current-schema availability.
   Install and bootstrap render disabled query/client-slice templates without
-  auto-upgrading a PATH provider. Staging does not activate it; MCP registration always uses
-  the managed launcher, including absent PATH binaries. Queued indexing uses the
+  auto-upgrading a PATH provider. They no longer register Codebase or GitNexus
+  at startup. Managed Codebase readers remain available through the explicit
+  launcher after configuration and activation. Queued indexing uses the
   existing durable queue and an exact-build native worker in a separate
   8 GiB, zero-swap scope, with final managed admission and canonical repository
   locks. This does not activate the service or establish production capacity
   or unattended resource-failure readiness. See
   `docs/reference/codebase-managed.md`.
   The prepared typed timer tail calls the captured original owner and accepts
-  only complete, context-bound native outcomes. GitNexus selection captures
+  only complete, context-bound native outcomes. Automated requests target
+  Codebase Memory. GitNexus recovery still reconciles existing work, but new
+  timer claims require `GENESIS_GITNEXUS_INDEXING=1` for supervised rollback.
+  GitNexus selection captures
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
@@ -7731,7 +7753,7 @@ verified: dd9fda6e7 2026-12-21
   calls in Python text already returned by Read and records private session
   counters. It grants no tools and starts no provider. See
   `.claude/docs/code-intelligence.md` for scope and fallback.
-  The Codex project configuration exposes 15 explicitly named GitNexus tools
+  The disabled Codex GitNexus profile retains a 15-tool rollback allowlist
   through `.claude/mcp/run-gitnexus`, reusing the existing installed-version and
   Node pin checks. It adds no Genesis writers or lifecycle integration. GitNexus
   snapshots can be stale; connection startup does not rebuild an index, and
