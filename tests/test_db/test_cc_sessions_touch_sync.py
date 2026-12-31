@@ -35,6 +35,21 @@ async def file_db(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_claude_cannot_reopen_external_terminal(file_db):
+    conn, path = file_db
+    await conn.execute(
+        """INSERT INTO cc_sessions
+           (id, cc_session_id, session_type, client, model, started_at, last_activity_at, status)
+           VALUES ('same','same','foreground','antigravity','native','start','last','checkpointed')"""
+    )
+    await conn.commit()
+    before = await crud.get_by_id(conn, "same")
+    register_terminal_session_sync(path, "same", pid=123, model="opus")
+    touch_terminal_session_row_sync(path, "same")
+    assert await crud.get_by_id(conn, "same") == before
+
+
+@pytest.mark.asyncio
 async def test_reopens_adopted_completed_row(file_db):
     conn, path = file_db
     await crud.register_from_filesystem(

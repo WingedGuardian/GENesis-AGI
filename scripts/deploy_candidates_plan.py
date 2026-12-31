@@ -34,6 +34,7 @@ from deploy_candidates_core import (  # noqa: E402
     NO_AUTO_MAINTENANCE,
     SYNC_HOOKS_TIMEOUT,
     TRAILER_KEY,
+    Busy,
     Plan,
     Refusal,
     Repo,
@@ -382,7 +383,7 @@ def _acquire_checkout_lock(repo: Repo) -> int:
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise Refusal(
+                    raise Busy(
                         "checkout busy (a Claude launch holds genesis-checkout.lock); nothing moved"
                     ) from None
                 time.sleep(min(_CHECKOUT_LOCK_POLL_S, remaining))
@@ -456,6 +457,7 @@ def _move_checkout_locked(
         # Same files under new commits: move the ref, not the working tree.
         refuse_moved_source(repo, source)
         before_write()
+        repo.move_started = True  # see the switch branch below (#5949)
         _write_move_record(repo, plan.tip, "ref", before=True)
         p = repo.git(
             "update-ref",
@@ -495,6 +497,9 @@ def _move_checkout_locked(
         before = _worktree_status(repo, move_paths)
         refuse_moved_source(repo, source)
         before_write()
+        # From here the checkout may change: `rebuild --to` never reports a
+        # failure past this point as a wait (#5949).
+        repo.move_started = True
         _write_move_record(repo, plan.tip, "moving", before=True)
         p = repo.git("switch", "--no-overwrite-ignore", "-C", LIVE_BRANCH, plan.tip, check=False)
         if p.returncode != 0:

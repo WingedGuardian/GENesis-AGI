@@ -491,6 +491,13 @@ review's scope check (the architect's Step 0.5) supports. This is the weakest
 form of the read, the builder's own, and it is labelled so: a closing session
 does its own read (closing-session, step 1a) and overwrites it, and on a PR
 that changes code, tests or config only that independent read makes it ready.
+A build session leaves its PR's closing read and leaks review to the closing
+queue by default. A session that does have one made for its own PR uses a
+fresh-context subagent whose whole prompt is one of the fixed briefs
+closing-session names (step 1a, sub-step 7; the fallback leaks review), with
+the PR number and repository filled in, and never briefs it in its own words;
+on a gate-fix or critical-lane PR it opened, another session makes the read,
+never one it dispatches.
 
 **State known gaps in the PR body, with the reason.** Under a
 `## Known gaps` heading, list each point of the issue or spec that this PR

@@ -1335,6 +1335,12 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   two cannot drift) — a log line nothing polls: it makes a future batching CC
   diagnosable in one grep, it does not alert. If it ever fires, `invoker`'s
   `collected_text` recovery and every `event_type` consumer need revisiting.
+- **Terminal ownership.** External coding clients use a non-null
+  `cc_sessions.client` and a null pid. Claude registration, activity repair
+  and model switches only update rows whose client is NULL. External rows
+  participate in foreground idle checkpointing. Transcript extraction,
+  queued rebuilds and post-checkpoint Claude transcript inspection exclude
+  those clients, even if a matching transcript exists on disk.
 - **Cross-session awareness — how concurrent CC sessions perceive each other.**
   LIVE. Two DISTINCT stores answer two different questions, and conflating them
   is the trap: `cc_sessions` (+ a `/proc` walk, `observability/cc_slots.
@@ -2044,7 +2050,11 @@ verified: 0164dd1f0 2026-10-14
   campaign names/prompts/targets are USER DATA (DB + private backups), never
   tracked source; zero shipped defaults. `CampaignRunner` cron-ticks
   programmatic prechecks then dispatches DirectSessions; a 120s reaper
-  reconciles finished sessions. Prechecks receive a `db` handle in their ctx;
+  reconciles finished sessions. Every terminal session status counts as
+  finished, `expired` as a failed run once the session runner no longer holds
+  it; a tick that skips on a session pending
+  over a day reports it in the log, the skipped run and job health (#6238).
+  Prechecks receive a `db` handle in their ctx;
   `github_activity_pending` uses it to gate a digest campaign to ticks with new
   unresolved `github_account_activity` observations (fail-open on a first run or
   missing handle) so a quiet window spends nothing.
@@ -5689,6 +5699,14 @@ verified: 9a95483a8e7f 2026-10-09
   provider override can still lead with Pro. Standalone single-provider defaults
   and the sole validated novelty suppressor retain Pro. Model identity remains
   recorded per judgment; comparisons across providers require that attribution.
+- **Free Groq lanes (2026-12-30)**: three Groq free-tier models, each its own
+  provider entry at 10 requests a minute, 100 a day and 200,000 tokens a day:
+  `groq-free` (gpt-oss-120b), `groq-qwen-free` (qwen3.8-27b) and
+  `groq-oss20b-free` (gpt-oss-20b). The session observer leads on
+  `groq-oss20b-free` and no longer lists the other two, and entity adjudication
+  starts on `groq-qwen-free` then `groq-oss20b-free`, so neither spends
+  `groq-free`, which reflection and the small jobs need. NVIDIA NIM providers
+  stay defined but are in no shipped chain; a local overlay may add one.
 - **Provider health evidence**: NVIDIA's `/v1/models` catalog is supported
   but observational only; success, failure and probe exceptions do not mutate
   its breakers. Probe support, credential presence and breaker authority are

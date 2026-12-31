@@ -410,7 +410,7 @@ async def _process_row(
 
     signal, tail_ts = "unknown", None
     cc_sid = row.get("cc_session_id")
-    if cc_sid:
+    if cc_sid and row.get("client") is None:
         signal, tail_ts = dark_signal(_read_tail_entries(_transcript_path(cc_sid)))
 
     shadow = signal == "promise"

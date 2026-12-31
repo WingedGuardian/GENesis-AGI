@@ -837,7 +837,7 @@ profiles:
     free_tier:
       available: true
       provider: groq
-      limits: "30 RPM, 1000 RPD, 8000 TPM"
+      limits: "10 RPM, 100 RPD, 200000 TPD, 8000 TPM"
     last_reviewed: "2026-06-22"
     review_source: manual
 
@@ -866,7 +866,7 @@ profiles:
     free_tier:
       available: true
       provider: groq
-      limits: "30 RPM, 1000 RPD, 8000 TPM"
+      limits: "10 RPM, 100 RPD, 200000 TPD, 8000 TPM"
     last_reviewed: "2026-06-22"
     review_source: manual
 

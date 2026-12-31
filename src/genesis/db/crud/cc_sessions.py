@@ -131,6 +131,8 @@ OUTCOMES = frozenset(
 #: The outcome a terminal status implies when the writer judged nothing, so a
 #: terminal row can never be left unjudged by a writer that forgot the field.
 _DEFAULT_OUTCOME = {"completed": "unreported", "failed": "failed", "expired": "expired"}
+#: Every status in which a session has ended.
+TERMINAL_STATUSES = frozenset(_DEFAULT_OUTCOME)
 
 
 async def update_status(
@@ -182,7 +184,7 @@ async def update_status(
         outcome_reason = outcome_reason or f"invalid_outcome:{outcome}"
         outcome = None
     guard = " AND status = 'active'" if only_if_active else ""
-    if status in ("completed", "failed", "expired"):
+    if status in TERMINAL_STATUSES:
         cursor = await db.execute(
             "UPDATE cc_sessions SET status = ?, completed_at = ?, outcome = ?,"
             " outcome_reason = ? WHERE id = ?" + guard,
@@ -279,7 +281,7 @@ def register_terminal_session_sync(
                 "UPDATE cc_sessions SET status = 'active', completed_at = NULL, "
                 "last_activity_at = ?, pid = COALESCE(?, pid), "
                 "model = COALESCE(?, model) "
-                "WHERE id = ? AND id = cc_session_id "
+                "WHERE id = ? AND id = cc_session_id AND client IS NULL "
                 "  AND COALESCE(source_tag, '') != 'voice' "
                 "  AND status IN ('active', 'checkpointed', 'completed', 'expired')",
                 (now, pid, model, cc_session_id),
@@ -331,7 +333,7 @@ def touch_terminal_session_row_sync(db_path: str, cc_session_id: str) -> None:
             conn.execute(
                 "UPDATE cc_sessions SET last_activity_at = ?, status = 'active', "
                 "completed_at = NULL "
-                "WHERE id = ? AND id = cc_session_id "
+                "WHERE id = ? AND id = cc_session_id AND client IS NULL "
                 "  AND COALESCE(source_tag, '') != 'voice' "
                 "  AND status IN ('active', 'checkpointed', 'completed', 'expired')",
                 (now, cc_session_id),
@@ -812,7 +814,7 @@ async def apply_model_effort(
     # server connection, execute() releases the lock before a separate fetch,
     # and another coroutine's commit would then meet a statement in progress.
     rows = await db.execute_fetchall(
-        f"UPDATE cc_sessions SET {', '.join(updates)} WHERE id = ? RETURNING effort",
+        f"UPDATE cc_sessions SET {', '.join(updates)} WHERE id = ? AND client IS NULL RETURNING effort",
         tuple(params),
     )
     await db.commit()
@@ -1147,6 +1149,15 @@ async def complete_orphaned_voice_sessions(
     return cursor.rowcount
 
 
+async def external_transcript_owner(db: aiosqlite.Connection, row_id: str, transcript_id: str) -> bool:
+    """A queued rebuild can outlive the row that originally scheduled it."""
+    cursor = await db.execute(
+        "SELECT 1 FROM cc_sessions WHERE client IS NOT NULL "
+        "AND (id = ? OR cc_session_id = ?) LIMIT 1", (row_id, transcript_id),
+    )
+    return await cursor.fetchone() is not None
+
+
 async def get_extractable(
     db: aiosqlite.Connection,
     *,
@@ -1160,7 +1171,7 @@ async def get_extractable(
         f"SELECT id, cc_session_id, source_tag, last_extracted_at, "
         f"       last_extracted_line, last_extracted_byte, started_at "
         f"FROM cc_sessions "
-        f"WHERE source_tag IN ({tag_ph}) "
+        f"WHERE client IS NULL AND source_tag IN ({tag_ph}) "
         f"  AND status IN ({status_ph}) "
         f"ORDER BY started_at DESC",
         (*source_tags, *statuses),

@@ -958,6 +958,86 @@ async def test_a_retry_in_admission_shares_its_claim(bridge, monkeypatch, second
     assert bridge.service._enriching == {}
 
 
+def _hold_sessions(bridge):
+    async def blocked(*a, **kw):
+        await asyncio.Event().wait()
+
+    bridge.invoker.run_streaming.side_effect = blocked
+
+
+def _racing_retry_service(bridge, meanwhile):
+    """A second service whose first preflight misses the receipt, then lets
+    ``meanwhile`` run before it checks capacity."""
+    service = ConversationService(bridge.registry, bridge.runtime)
+    existing, reserve, raced = service._existing, service._reserve, []
+
+    async def miss_once(*args):
+        return await existing(*args) if raced else None
+
+    async def late_reserve(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await meanwhile()
+        return await reserve(*args, **kwargs)
+
+    service._existing, service._reserve = miss_once, late_reserve
+    return service
+
+
+@pytest.mark.parametrize("case", ["full", "same_context", "finished"])
+async def test_a_retry_overtaken_by_its_own_admission_is_not_refused(bridge, case):
+    identity, admitted = bridge.identities["alpha"], []
+    context = None
+    if case == "same_context":
+        first = await settle(bridge, await bridge.service.send(identity, incoming()))
+        context = json.loads(first["metadata"])["context_id"]
+    if case != "finished":
+        _hold_sessions(bridge)
+    item = incoming(message(context=context))
+
+    async def meanwhile():
+        admitted.append(await bridge.service.send(identity, item))
+        if case == "full":
+            await bridge.service.send(identity, incoming())
+        elif case == "finished":
+            await settle(bridge, admitted[0])
+            await _clock_receipt(bridge)
+            await _clock_receipt(bridge)
+
+    row = await _racing_retry_service(bridge, meanwhile).send(identity, item)
+    assert row["id"] == admitted[0]["id"]
+    assert bridge.service._enriching == {}
+
+
+async def test_an_overtaken_retry_with_other_content_still_conflicts(bridge):
+    _hold_sessions(bridge)
+    identity, mid = bridge.identities["alpha"], str(uuid4())
+
+    async def meanwhile():
+        await bridge.service.send(identity, incoming(message(mid)))
+        await bridge.service.send(identity, incoming())
+
+    changed = incoming(_text(message(mid), "Changed"))
+    with pytest.raises(ConversationRefusal, match="state_conflict") as refused:
+        await _racing_retry_service(bridge, meanwhile).send(identity, changed)
+    assert refused.value.reason == "message_id_conflict"
+
+
+@pytest.mark.parametrize("peer", ["alpha", "beta"])
+async def test_an_admission_with_both_a_row_and_a_claim_counts_once(bridge, peer):
+    _hold_sessions(bridge)
+    row = await bridge.service.send(bridge.identities["alpha"], incoming())
+    # The window between committing the row and releasing its claim.
+    bridge.runner._peer_admissions[row["id"]] = ("alpha", "same_owner:synthetic", None, None)
+    try:
+        await bridge.service.send(bridge.identities[peer], incoming())
+        with pytest.raises(ConversationRefusal, match="rate_limited"):
+            await bridge.service.send(bridge.identities[peer], incoming())
+    finally:
+        bridge.runner._peer_admissions.pop(row["id"])
+    assert len(bridge.runner._active) == 2
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
 async def test_failed_identity_work_releases_admission_claim(bridge, monkeypatch, failure):
     class BrokenAssembler:
