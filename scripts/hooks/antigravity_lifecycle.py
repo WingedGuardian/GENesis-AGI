@@ -167,9 +167,10 @@ def eligible(event, pin):
     return attended(pin, cid)
 
 
-def session_tag(event):
-    """Return a confirmed identity and screened inventory only for the owned terminal."""
+def session_tag(event) -> tuple[str, Path | None]:
+    """Return screened context and the database of a confirmed registration."""
     unavailable = "Genesis registration unavailable. Protected calls remain denied."
+    confirmed_path = None
     try:
         from ledger_inventory import inventory
 
@@ -181,12 +182,13 @@ def session_tag(event):
         sid = event["conversationId"]
         path = genesis_db_path()
         if not path.is_absolute():
-            return unavailable
+            return unavailable, None
+        path = path.resolve(strict=True)
         status = ensure_terminal_session_and_charter_sync(
             path, sid, client="antigravity", model=event.get("modelName"),
         )
         if status not in {"created", "active"} or database_is_fenced(path):
-            return unavailable
+            return unavailable, None
         # Pin the read snapshot before rendering. A changed owner or missing
         # charter between commit and read must not disclose another session.
         with closing(sqlite3.connect(ro_uri(path), uri=True, timeout=0.3)) as conn:
@@ -198,15 +200,17 @@ def session_tag(event):
                 "AND NOT EXISTS (SELECT 1 FROM cc_sessions WHERE cc_session_id=? AND id IS NOT ?)",
                 (sid, sid, sid),
             ).fetchone():
-                return unavailable
+                return unavailable, None
+            confirmed_path = path
             ledger = inventory(conn, sid, screen=checked)
         if not ledger or len(ledger.encode()) > 2200 or "\0" in ledger:
-            return unavailable
-        return checked(f"Genesis Antigravity session {sid}. Protected calls remain denied.\n{ledger}")
+            return unavailable, confirmed_path
+        tag = checked(f"Genesis Antigravity session {sid}. Protected calls remain denied.\n{ledger}")
+        return tag, confirmed_path
     except Exception:
         # A database, import, decoding or screening failure cannot suppress
         # guard advisories. The next eligible user turn retries independently.
-        return unavailable
+        return unavailable, confirmed_path
 
 
 def start(event):
@@ -222,7 +226,7 @@ def start(event):
         return [f"{label}. {status}. Unverified terminal or version. Private startup context withheld."]
     if not isinstance(event.get("cwd"), str) or not Path(event["cwd"]).is_absolute():
         return []
-    tag = session_tag(event)
+    tag, _ = session_tag(event)
     payload = dict(hook_event_name="SessionStart", cwd=event["cwd"], source="startup",
                    genesis_external=True, external_tag=tag)
     return [f"{label}. Running {pin.version}. {status}.", *startup(payload)]
@@ -243,10 +247,17 @@ def turn(event):
 
     if not Path(event["cwd"]).is_absolute():
         return []
-    tag = session_tag(event)
+    tag, heartbeat_path = session_tag(event)
     payload = dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt=prompt)
+
+    def run_part(argv):
+        if argv[0] == "proactive_memory_hook.py" and heartbeat_path is not None:
+            return run(argv, dict(payload, external_client="antigravity", session_id=event["conversationId"],
+                                  heartbeat_db_path=str(heartbeat_path)))
+        return run(argv, payload)
+
     with ThreadPoolExecutor(max_workers=len(_TURN)) as pool:
-        parts = pool.map(lambda argv: run(argv, payload), _TURN)
+        parts = pool.map(run_part, _TURN)
         return [tag, *filter(None, parts)]
 
 

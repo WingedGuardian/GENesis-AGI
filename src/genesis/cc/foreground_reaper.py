@@ -309,15 +309,13 @@ def _heartbeat_cutoff(now: datetime) -> str:
     return (now - session_heartbeats._STALE_THRESHOLD).isoformat()
 
 
-async def _fresh_heartbeat_ids(db: Any, *, cutoff: str) -> set[str]:
-    """cc_session_ids with a heartbeat newer than ``cutoff`` — the ALIVE-proof
-    set. Takes the cutoff rather than computing one from ``now`` so the caller
-    can hand the SAME string to the per-row write guard."""
+async def _fresh_heartbeat_ids(db: Any, *, cutoff: str) -> set[tuple[str, str | None]]:
+    """Fresh heartbeat identities, using the same cutoff as the write guard."""
     cur = await db.execute(
-        "SELECT cc_session_id FROM session_heartbeats WHERE updated_at > ?",
+        "SELECT cc_session_id, client FROM session_heartbeats WHERE updated_at > ?",
         (cutoff,),
     )
-    return {r[0] for r in await cur.fetchall()}
+    return {(r[0], r[1]) for r in await cur.fetchall()}
 
 
 async def _revived_since_checkpoint(db: Any, row: dict, *, heartbeat_cutoff: str | None) -> bool:
@@ -345,7 +343,7 @@ async def _revived_since_checkpoint(db: Any, row: dict, *, heartbeat_cutoff: str
     """
     try:
         cur = await db.execute(
-            "SELECT status, cc_session_id FROM cc_sessions WHERE id = ?",
+            "SELECT status, cc_session_id, client FROM cc_sessions WHERE id = ?",
             (row["id"],),
         )
         fresh = await cur.fetchone()
@@ -357,8 +355,8 @@ async def _revived_since_checkpoint(db: Any, row: dict, *, heartbeat_cutoff: str
         if not cc_sid or not heartbeat_cutoff:
             return False
         cur = await db.execute(
-            "SELECT 1 FROM session_heartbeats WHERE cc_session_id = ? AND updated_at > ?",
-            (cc_sid, heartbeat_cutoff),
+            "SELECT 1 FROM session_heartbeats WHERE cc_session_id = ? AND client IS ? AND updated_at > ?",
+            (cc_sid, fresh["client"], heartbeat_cutoff),
         )
         return await cur.fetchone() is not None
     except Exception:
@@ -575,7 +573,7 @@ async def reap_dark_foreground(
     heartbeat_cutoff = _heartbeat_cutoff(now)
     fresh = await _fresh_heartbeat_ids(db, cutoff=heartbeat_cutoff)
     if fresh:
-        rows = [r for r in rows if r.get("cc_session_id") not in fresh]
+        rows = [r for r in rows if (r.get("cc_session_id"), r.get("client")) not in fresh]
 
     result["scanned"] = len(rows)
     if len(rows) > max_per_tick:

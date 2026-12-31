@@ -198,12 +198,19 @@ def test_later_or_malformed_turn_never_calls_renderers(lifecycle, event, monkeyp
     assert lifecycle.turn(event) == []
 
 
-@pytest.mark.parametrize("mode", ["subagent", "dispatch", "unverified", "top"])
-def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["subagent", "dispatch", "unverified", "top", "confirmed"])
+def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode, tmp_path):
     calls = []
+    path = tmp_path / "confirmed.db"
+    if mode == "confirmed":
+        monkeypatch.setattr(lifecycle, "session_tag", lambda _: ("context withheld", path))
 
     def run(argv, payload):
-        assert payload == dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt="one marker")
+        expected = dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt="one marker")
+        if argv[0] == "proactive_memory_hook.py" and mode == "confirmed":
+            expected.update(external_client="antigravity", session_id=event["conversationId"],
+                            heartbeat_db_path=str(path))
+        assert payload == expected
         calls.append(argv)
         return argv[0]
 
@@ -215,8 +222,9 @@ def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode):
     if mode == "dispatch":
         monkeypatch.setenv("GENESIS_CC_SESSION", "1")
     result = lifecycle.turn(event)
-    if mode == "top":
-        assert "registration unavailable" in result[0] and "control" not in result[0]
+    if mode in ("top", "confirmed"):
+        expected_tag = "registration unavailable" if mode == "top" else "context withheld"
+        assert expected_tag in result[0] and "control" not in result[0]
         assert result[1:] == ["genesis_urgent_alerts.py", "proactive_memory_hook.py",
                               "hooks/skill_injection_hook.py", "review_enforcement_prompt.py"]
         assert ("proactive_memory_hook.py", "--recall-only") in calls

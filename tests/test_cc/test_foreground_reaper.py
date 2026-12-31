@@ -14,6 +14,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from genesis.cc import foreground_reaper as fr
 from genesis.db.crud import cc_sessions
 from genesis.db.crud import direct_session_queue as dsq
@@ -610,6 +612,43 @@ async def test_stale_heartbeat_does_not_block_the_write(db, monkeypatch):
     res = await fr.reap_dark_foreground(_rt(db), now=NOW, idle_hours=24, mode="observe")
     assert res["reaped"] == 1
     assert (await cc_sessions.get_by_id(db, "term-1"))["status"] == "checkpointed"
+
+
+@pytest.mark.parametrize(("client", "beat_client", "timestamp", "late", "expect"), [
+    ("antigravity", "antigravity", FRESH_HB, False, "active"),
+    ("codex", "codex", FRESH_HB, True, "active"),
+    ("antigravity", "antigravity", OLD, False, "checkpointed"),
+    ("antigravity", None, FRESH_HB, True, "checkpointed"),
+    (None, "codex", FRESH_HB, False, "checkpointed"),
+])
+async def test_heartbeat_matches_client_at_snapshot_and_checkpoint(
+    db, monkeypatch, client, beat_client, timestamp, late, expect,
+):
+    await _seed(db, sid="native", cc_sid="native")
+    await db.execute("UPDATE cc_sessions SET client=? WHERE id='native'", (client,))
+    await db.commit()
+    _patch_tail(monkeypatch, [])
+
+    async def beat():
+        await db.execute(
+            "INSERT INTO session_heartbeats(cc_session_id, client, updated_at) VALUES ('native',?,?)",
+            (beat_client, timestamp),
+        )
+        await db.commit()
+
+    if late:
+        snapshot = fr._fresh_heartbeat_ids
+
+        async def snapshot_then_beat(db, *, cutoff):
+            found = await snapshot(db, cutoff=cutoff)
+            await beat()
+            return found
+
+        monkeypatch.setattr(fr, "_fresh_heartbeat_ids", snapshot_then_beat)
+    else:
+        await beat()
+    await fr.reap_dark_foreground(_rt(db), now=NOW, idle_hours=24, mode="observe")
+    assert (await cc_sessions.get_by_id(db, "native"))["status"] == expect
 
 
 async def test_one_cutoff_feeds_both_the_filter_and_the_write_guard(db, monkeypatch):

@@ -104,7 +104,46 @@ def test_a_newline_in_model_cannot_forge_a_second_awareness_line(monkeypatch, ca
     assert "\n" not in concurrent_lines[0]
 
 
-_RENDERED_FIELDS = ("source_tag", "model", "topic", "genesis_summary", "cc_session_id")
+_RENDERED_FIELDS = ("client", "source_tag", "model", "topic", "genesis_summary", "cc_session_id")
+
+
+def test_registered_external_clients_are_named_without_claude_addresses(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from genesis.db.crud.session_heartbeats import upsert_external_sync
+    from genesis.db.schema._tables import TABLES
+
+    path = tmp_path / "peers.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(TABLES["cc_sessions"])
+        conn.execute(TABLES["session_charters"])
+        conn.execute(
+            "CREATE TABLE session_heartbeats (cc_session_id TEXT PRIMARY KEY, "
+            "source_tag TEXT DEFAULT 'foreground', model TEXT, topic TEXT, user_summary TEXT, "
+            "genesis_summary TEXT, updated_at TEXT, client TEXT)"
+        )
+        for sid, client, model in (("a22cd210", "antigravity", "gemini"), ("dad1b11e", "codex", "gpt")):
+            conn.execute(
+                "INSERT INTO cc_sessions (id,cc_session_id,client,model,session_type,started_at,last_activity_at) "
+                "VALUES (?,?,?,?,'foreground','then','then')", (sid, sid, client, model),
+            )
+            conn.execute("INSERT INTO session_charters (session_id, created_at) VALUES (?, 'then')", (sid,))
+            conn.commit()
+            upsert_external_sync(str(path), cc_session_id=sid, client=client)
+    looked_up = []
+
+    def resolved(ids, *a, **k):
+        looked_up.append(ids)
+        return {}
+
+    monkeypatch.setattr(pmh, "_peer_addresses", resolved)
+    monkeypatch.setattr(pmh, "_peer_worktrees", resolved)
+    pmh._heartbeat_read_and_inject(path, _SID)
+    out = capsys.readouterr().out
+    assert "[Concurrent | antigravity gemini | a22cd210]" in out
+    assert "[Concurrent | codex gpt | dad1b11e]" in out
+    assert looked_up == [[], []]
 
 
 @pytest.mark.parametrize("field", _RENDERED_FIELDS)

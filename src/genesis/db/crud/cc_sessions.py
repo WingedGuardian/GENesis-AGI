@@ -564,6 +564,7 @@ async def checkpoint_dark(
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM session_heartbeats h "
             "WHERE h.cc_session_id = cc_sessions.cc_session_id "
+            "AND h.client IS cc_sessions.client "
             "AND h.updated_at > ?)"
         )
         params.append(heartbeat_fresh_after)

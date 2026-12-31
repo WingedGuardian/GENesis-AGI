@@ -466,7 +466,8 @@ def _widest_worktree() -> str:
     return text
 
 
-def test_the_widest_possible_peer_block_leaves_room_for_the_directive() -> None:
+@pytest.mark.parametrize("external", [False, True])
+def test_the_widest_possible_peer_block_leaves_room_for_the_directive(external) -> None:
     """The arithmetic behind the claim above, MEASURED not derived.
 
     The hand-derived version of this number was 'under 270'; driving the real
@@ -490,6 +491,7 @@ def test_the_widest_possible_peer_block_leaves_room_for_the_directive() -> None:
         row = {
             "cc_session_id": filler * 200,
             "source_tag": filler * 200,
+            "client": filler * 200 if external else None,
             "model": filler * 200,
             "topic": filler * 500,
             "genesis_summary": filler * 500,

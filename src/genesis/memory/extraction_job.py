@@ -1571,7 +1571,7 @@ async def _find_extractable_sessions(
 
                         hb = await session_heartbeats.get_active(db)
                         alive = any(
-                            h.get("cc_session_id") == session_id for h in hb
+                            h.get("cc_session_id") == session_id and h.get("client") is None for h in hb
                         )
                     except Exception:
                         alive = False  # no heartbeat plane → mtime verdict stands

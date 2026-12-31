@@ -176,7 +176,8 @@ _MAX_KEYWORD_CHARS = 32
 # (30 + 40 + 8 + 90 + 80 fields plus 23 of grammar), MEASURED by driving the
 # renderer rather than derived, because the arithmetic version of this number was
 # off by one. The peer's address suffix (_peer_addresses) adds at most 117 more,
-# measured the same way with every allowlisted part at its maximum. The ROW
+# measured the same way with every allowlisted part at its maximum. External
+# labels add up to 21 characters and omit Claude address and worktree suffixes. The ROW
 # COUNT, though, was unbounded: get_active_sync had no LIMIT, so the block's size
 # was however many CC sessions happened to be alive inside the 10-minute
 # staleness window. Six were live on this install when this was written
@@ -2094,18 +2095,16 @@ def _heartbeat_read_and_inject(
 
     try:
         active, hidden = _active_peers(db_path, session_id, deadline=deadline)
-        ids, pids = [s.get("cc_session_id") or "" for s in active], {}
+        ids, pids = [s["cc_session_id"] for s in active if not s.get("client")], {}
         addresses = _peer_addresses(ids, deadline, pids_out=pids)
         worktrees = _peer_worktrees(ids, deadline, pids=pids)
 
         out = _writer()
         for s in active:
             parts = []
-            # sanitized like every other rendered field: it sits in the SAME
-            # parts list, on the same line, before the closing bracket. Dead
-            # today (no writer sets it, so it is always "foreground"), which is
-            # exactly why it was missed -- the branch looks harmless until the
-            # first writer tags a row.
+            client = sanitize_detail(s.get("client", ""), 20)
+            if client:
+                parts.append(client)
             src = sanitize_detail(s.get("source_tag", ""), 30)
             if src and src != "foreground":
                 parts.append(src)
@@ -2128,12 +2127,13 @@ def _heartbeat_read_and_inject(
             # newline plus a forged "[Concurrent | ...]" line would otherwise
             # land verbatim in this session's context.
             bits = [worktrees[s["cc_session_id"]]] if s.get("cc_session_id") in worktrees else []
-            topic = sanitize_detail(s.get("topic", ""), 90)
-            if topic:
-                bits.append(topic)
-            gs = sanitize_detail(s.get("genesis_summary", ""), 80)
-            if gs:
-                bits.append(gs)
+            if not s.get("client"):
+                topic = sanitize_detail(s.get("topic", ""), 90)
+                if topic:
+                    bits.append(topic)
+                gs = sanitize_detail(s.get("genesis_summary", ""), 80)
+                if gs:
+                    bits.append(gs)
             detail = " · ".join(bits)
 
             # Sanitize generously, THEN slice: these are two different jobs.
@@ -2196,7 +2196,10 @@ def _hard_stop_notice() -> str | None:
     return clip_final_notice(_out_of_time_notice(_PROCESS_AGE), emitted_units=written_units())
 
 
-async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0) -> None:
+async def _run(
+    prompt: str, session_id: str = "", *, process_age_s: float = 0.0,
+    external_client: str | None = None, heartbeat_db_path: str | None = None,
+) -> None:
     """Run the hook within one aggregate budget and always flush deferred lines.
 
     ``process_age_s`` is how long the process ran before this call. The budget
@@ -2232,6 +2235,13 @@ async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0)
     try:
         async with asyncio.timeout_at(loop_deadline):
             if _RECALL_ONLY:
+                if (external_client and session_id and heartbeat_db_path
+                        and Path(heartbeat_db_path).is_absolute() and not _TURN_SKIPPED):
+                    from genesis.db.crud.session_heartbeats import upsert_external_sync
+
+                    _PHASES.mark("heartbeat_write")
+                    upsert_external_sync(heartbeat_db_path, cc_session_id=session_id, client=external_client,
+                                         deadline=deadline)
                 if _HOOK_MODE != "off" and not _TURN_SKIPPED:
                     text = peer_body(prompt) if kind == "peer_message" else prompt
                     await _recall(prompt, "", _flush_deferred, kind=kind, deadline=deadline,
@@ -2786,7 +2796,11 @@ def _main() -> None:
         global _PROCESS_AGE
         _PROCESS_AGE = _process_age_s() or 0.0
         try:
-            asyncio.run(_run(prompt, session_id=session_id, process_age_s=_PROCESS_AGE))
+            opts = {}
+            if (_RECALL_ONLY and data.get("external_client") in ("antigravity", "codex")
+                    and isinstance(session_id, str) and isinstance(data.get("heartbeat_db_path"), str)):
+                opts = dict(external_client=data["external_client"], heartbeat_db_path=data["heartbeat_db_path"])
+            asyncio.run(_run(prompt, session_id=session_id, process_age_s=_PROCESS_AGE, **opts))
         finally:
             # In a `finally`, so a cut is announced on EVERY exit: the ordinary
             # return, an early return from one of _run's several gates, and the

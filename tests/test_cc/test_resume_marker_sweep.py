@@ -128,6 +128,16 @@ async def test_each_skip_reason(db, folder, settings):
     assert summary["judged"] == 0 and router.calls == []
 
 
+async def test_external_heartbeat_is_not_liveness_for_claude_transcript(db):
+    await db.execute(
+        "INSERT INTO session_heartbeats (cc_session_id, client, updated_at) VALUES (?, ?, ?)",
+        ("same", "antigravity", NOW.isoformat()),
+    )
+    assert not await sweep.is_live(db, "same", now=NOW)
+    await db.execute("UPDATE session_heartbeats SET client=NULL WHERE cc_session_id='same'")
+    assert await sweep.is_live(db, "same", now=NOW)
+
+
 async def test_a_pid_not_provably_dead_is_live(db, monkeypatch):
     await db.execute(
         "INSERT INTO cc_sessions (id, session_type, model, status, started_at, "

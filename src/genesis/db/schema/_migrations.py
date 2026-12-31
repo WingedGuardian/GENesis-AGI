@@ -1593,9 +1593,13 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
             topic           TEXT,
             user_summary    TEXT,
             genesis_summary TEXT,
-            updated_at      TEXT NOT NULL
+            updated_at      TEXT NOT NULL,
+            client          TEXT
         )
     """)
+    await _try_alter(
+        db, "ALTER TABLE session_heartbeats ADD COLUMN client TEXT", "session_heartbeats.client",
+    )
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_heartbeat_updated "
         "ON session_heartbeats(updated_at)"

@@ -1344,7 +1344,7 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   Antigravity's screened terminal hook ensures the row and stub charter in
   one transaction at startup and on the first invocation of each user turn.
   A separate read snapshot checks ownership before displaying the ledger.
-  This path grants no tool permissions and writes no heartbeat.
+  This path grants no tool permissions.
 - **Cross-session awareness — how concurrent CC sessions perceive each other.**
   LIVE. Two DISTINCT stores answer two different questions, and conflating them
   is the trap: `cc_sessions` (+ a `/proc` walk, `observability/cc_slots.
@@ -1356,17 +1356,19 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   process alone. It used to report only the root, which understated a slot
   roughly threefold and kept the slot-memory thresholds from ever firing; the
   measurements and the threshold basis live in the constants' own comment in
-  `observability/cc_slots.py`, not here. `session_heartbeats` has exactly ONE
-  reader in the tree —
-  `scripts/proactive_memory_hook.py`, which prints a `[Concurrent | …]` tag into
-  each peer session's context on UserPromptSubmit — so it is an AGENT-ONLY
-  channel with no human surface. Written by that same hook and refreshed
+  `observability/cc_slots.py`, not here. `scripts/proactive_memory_hook.py`
+  reads `session_heartbeats` to render `[Concurrent | …]` tags on UserPromptSubmit.
+  The reaper also reads heartbeats to verify liveness. Its snapshot and
+  checkpoint guard match both the native ID and nullable client label.
+  The same prompt hook writes Claude heartbeats, refreshed
   (liveness only, `updated_at`, at most one write per minute per session --
   the throttle is a stamp FILE whose contents carry the claim time; the flock
   around it resolves the parallel-tool-call race, it is not itself the
   throttle) from `scripts/hooks/session_observer_hook.py` on
   PostToolUse, because `get_active_sync` hides any row older than ten minutes
   and a heads-down session would otherwise vanish from its peers while busiest.
+  An eligible Antigravity prompt publishes only presence and the model from its
+  registered row. External labels skip Claude process and worktree lookups.
   **Field-source rules, each derived from measurement, not assumption:** the
   rendered `topic` is whichever of two sources is the more RECENT statement of
   what the session is doing: `cc_sessions.topic` (written by

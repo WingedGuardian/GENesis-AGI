@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import aiosqlite
@@ -50,6 +51,22 @@ _STALE_THRESHOLD = timedelta(minutes=10)
 # deliberate exception: it has a NOT NULL default, so omitting it is meaningful.
 # Pinned by tests/test_db/test_session_heartbeats_upsert.py.
 
+_INSERT = """INSERT INTO session_heartbeats
+    (cc_session_id, source_tag, model, topic, user_summary, genesis_summary, updated_at)"""
+_UPDATE = """ ON CONFLICT(cc_session_id) DO UPDATE SET
+        source_tag = excluded.source_tag,
+        model = COALESCE(excluded.model, session_heartbeats.model),
+        topic = COALESCE(excluded.topic, session_heartbeats.topic),
+        user_summary = COALESCE(excluded.user_summary, session_heartbeats.user_summary),
+        genesis_summary = COALESCE(excluded.genesis_summary, session_heartbeats.genesis_summary),
+        updated_at = excluded.updated_at"""
+_LEGACY_UPSERT = _INSERT + " VALUES (?, ?, ?, ?, ?, ?, ?)" + _UPDATE
+_CLAUDE_INSERT = _INSERT + """ SELECT ?, ?, ?, ?, ?, ?, ?
+    WHERE NOT EXISTS (SELECT 1 FROM cc_sessions
+        WHERE cc_session_id=? AND client IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM cc_sessions WHERE cc_session_id=? AND client IS NULL)"""
+_CLAUDE_UPSERT = _CLAUDE_INSERT + _UPDATE + " WHERE session_heartbeats.client IS NULL"
+
 
 # ---------------------------------------------------------------------------
 # Async versions (for runtime use)
@@ -69,20 +86,8 @@ async def upsert(
     """Write or update a session heartbeat."""
     now = datetime.now(UTC).isoformat()
     await db.execute(
-        """INSERT INTO session_heartbeats
-           (cc_session_id, source_tag, model, topic, user_summary,
-            genesis_summary, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(cc_session_id) DO UPDATE SET
-             source_tag = excluded.source_tag,
-             model = COALESCE(excluded.model, session_heartbeats.model),
-             topic = COALESCE(excluded.topic, session_heartbeats.topic),
-             user_summary = COALESCE(excluded.user_summary,
-                                     session_heartbeats.user_summary),
-             genesis_summary = COALESCE(excluded.genesis_summary,
-                                        session_heartbeats.genesis_summary),
-             updated_at = excluded.updated_at""",
-        (cc_session_id, source_tag, model, topic, user_summary, genesis_summary, now),
+        _CLAUDE_UPSERT,
+        (cc_session_id, source_tag, model, topic, user_summary, genesis_summary, now, cc_session_id, cc_session_id),
     )
     await db.commit()
 
@@ -94,11 +99,7 @@ async def get_active(
 ) -> list[dict]:
     """Get active heartbeats (updated within _STALE_THRESHOLD), excluding self."""
     cutoff = (datetime.now(UTC) - _STALE_THRESHOLD).isoformat()
-    sql = (
-        "SELECT cc_session_id, source_tag, model, topic, "
-        "user_summary, genesis_summary, updated_at "
-        "FROM session_heartbeats WHERE updated_at > ?"
-    )
+    sql = "SELECT * FROM session_heartbeats WHERE updated_at > ?"
     params: list = [cutoff]
     if exclude_session:
         sql += " AND cc_session_id != ?"
@@ -145,31 +146,31 @@ def upsert_sync(
         now = datetime.now(UTC).isoformat()
         from genesis.db.connection import connect_sqlite_rw
 
-        conn = connect_sqlite_rw(
+        with closing(connect_sqlite_rw(
             db_path,
             timeout=_sync_timeout(timeout, deadline),
-        )
-        _install_deadline_handler(conn, deadline)
-        try:
-            conn.execute(
-                """INSERT INTO session_heartbeats
-                   (cc_session_id, source_tag, model, topic, user_summary,
-                    genesis_summary, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(cc_session_id) DO UPDATE SET
-                     source_tag = excluded.source_tag,
-                     model = COALESCE(excluded.model, session_heartbeats.model),
-                     topic = COALESCE(excluded.topic, session_heartbeats.topic),
-                     user_summary = COALESCE(excluded.user_summary,
-                                             session_heartbeats.user_summary),
-                     genesis_summary = COALESCE(excluded.genesis_summary,
-                                                session_heartbeats.genesis_summary),
-                     updated_at = excluded.updated_at""",
-                (cc_session_id, source_tag, model, topic, user_summary, genesis_summary, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        )) as conn, conn:
+            _install_deadline_handler(conn, deadline)
+            values = (cc_session_id, source_tag, model, topic, user_summary, genesis_summary, now)
+            owned_values = (*values, cc_session_id, cc_session_id)
+            try:
+                conn.execute(_CLAUDE_UPSERT, owned_values)
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                    raise
+                # A working-tree hook may run before the DB migrates. Check
+                # again under the write lock so migration cannot race the upsert.
+                conn.execute("BEGIN IMMEDIATE")
+                has_labels, has_owners = conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_heartbeats') WHERE name='client'), "
+                    "EXISTS(SELECT 1 FROM pragma_table_info('cc_sessions') WHERE name='client')"
+                ).fetchone()
+                if has_labels:
+                    conn.execute(_CLAUDE_UPSERT, owned_values)
+                elif has_owners:
+                    conn.execute(_CLAUDE_INSERT + _UPDATE, owned_values)
+                else:
+                    conn.execute(_LEGACY_UPSERT, values)
     except Exception:
         # Best-effort — never block the hook. But LOG it: every path in this
         # feature swallows, and the only other observable is an elapsed-time
@@ -177,6 +178,35 @@ def upsert_sync(
         # this line a heartbeat that fails on every call is indistinguishable
         # from one that works. debug-level so it costs nothing in normal runs.
         logger.debug("session heartbeat upsert failed", exc_info=True)
+
+
+def upsert_external_sync(
+    db_path: str, *, cc_session_id: str, client: str, deadline: float | None = None,
+) -> None:
+    """Publish liveness and the stored model for an already-qualified terminal."""
+    if client not in ("antigravity", "codex") or not cc_session_id:
+        return
+    try:
+        from genesis.db.connection import connect_sqlite_rw
+
+        with closing(connect_sqlite_rw(
+            db_path, existing_only=True, timeout=_sync_timeout(1.0, deadline),
+        )) as conn, conn:
+            _install_deadline_handler(conn, deadline)
+            conn.execute(
+                "INSERT INTO session_heartbeats (cc_session_id, client, model, updated_at) "
+                "SELECT s.cc_session_id, s.client, s.model, ? FROM cc_sessions s "
+                "WHERE s.id=? AND s.cc_session_id=s.id AND s.client=? AND s.status='active' "
+                "AND s.session_type='foreground' AND s.source_tag='foreground' AND s.pid IS NULL "
+                "AND EXISTS (SELECT 1 FROM session_charters WHERE session_id=s.id) "
+                "AND NOT EXISTS (SELECT 1 FROM cc_sessions x "
+                "WHERE x.cc_session_id=s.id AND x.id IS NOT s.id) "
+                "ON CONFLICT(cc_session_id) DO UPDATE SET model=excluded.model, updated_at=excluded.updated_at "
+                "WHERE session_heartbeats.client IS excluded.client",
+                (datetime.now(UTC).isoformat(), cc_session_id, client),
+            )
+    except Exception:
+        logger.debug("external session heartbeat write failed", exc_info=True)
 
 
 def _active_filter(exclude_session: str | None) -> tuple[str, list]:
@@ -241,10 +271,7 @@ def get_active_sync(
         conn.row_factory = sqlite3.Row
         try:
             where, params = _active_filter(exclude_session)
-            sql = (
-                "SELECT cc_session_id, source_tag, model, topic, "
-                "user_summary, genesis_summary, updated_at" + where + " ORDER BY updated_at DESC"
-            )
+            sql = "SELECT *" + where + " ORDER BY updated_at DESC"
             if limit is not None:
                 # `max(0, ...)`, never `if limit >= 0` — treating a negative
                 # limit as "no limit" is fail-OPEN in the one parameter whose

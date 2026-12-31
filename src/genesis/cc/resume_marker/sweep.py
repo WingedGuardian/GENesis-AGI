@@ -225,7 +225,7 @@ async def is_live(db: Any, session_id: str, *, now: datetime) -> bool:
     try:
         cutoff = (now - session_heartbeats._STALE_THRESHOLD).isoformat()
         cur = await db.execute(
-            "SELECT 1 FROM session_heartbeats WHERE cc_session_id = ? AND updated_at > ?",
+            "SELECT 1 FROM session_heartbeats WHERE cc_session_id = ? AND client IS NULL AND updated_at > ?",
             (session_id, cutoff),
         )
         if await cur.fetchone():

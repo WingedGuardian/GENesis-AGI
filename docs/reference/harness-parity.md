@@ -13,11 +13,12 @@ the working directory can affect which tools and instructions a session gets.
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
 | Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and prompt context, registration, charter and read-only ledger inventory |
+| Visibility in Claude Code | Prompt and tool-use heartbeats | Awaits attended registration | Prompt heartbeats include Antigravity and its model |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
 for approval behavior and the restricted unattended tool set. Neither external
 client has Claude Code's full transcript processing, compaction and end-of-session
-hooks, cross-session visibility, PR updates or code graph reminders.
+hooks, PR updates or code graph reminders.
 
 Existing commands on PATH can take precedence over managed versions. Run
 `python3 -I -S scripts/lib/harness_align.py --status` to check both. The
@@ -172,18 +173,19 @@ hook only sends prompts to an HTTP endpoint on 127.0.0.1 with an explicit
 port. A different override falls back to local keyword search. The existing
 local and off modes still apply. Local searches use read-only SQLite.
 
-The adapter skips heartbeat, trail, migration, working-set and
-background maintenance writes. It uses the existing skill catalog without
-regenerating it or saving session nudges, so suggestions can repeat. It
-does not buffer prompts, follow a Claude ancestor or read a Claude charter.
+The adapter reuses the skill catalog, so suggestions can repeat. Its recall
+path has no prompt buffering, trail, migration, working-set or background
+maintenance writes. It can publish a heartbeat for an eligible registered
+terminal. The heartbeat contains the client and its registered model and
+expires from concurrent notes after ten minutes without a prompt.
 
 At startup and on each eligible user turn the hook registers or refreshes
 one foreground row with the native conversation UUID and a null pid. It
 creates a missing charter and preserves existing mission and ledger entries.
 The prompt carries the current mission and a bounded list of open items.
 No new approval prompt is added. Protected tool calls, including ledger
-writes, remain denied. Heartbeats are separate, so a closed session may
-appear active until the normal idle checkpoint (24 hours by default).
+writes, remain denied. A closed session may appear active on the dashboard
+until the normal idle checkpoint (24 hours by default).
 
 Missing, locked, quarantined or outdated storage leaves the prompt usable.
 Registration retries on the next user turn. Conflicting ownership withholds

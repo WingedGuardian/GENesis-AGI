@@ -14,6 +14,10 @@ long-lived session whose entry is evicted resolves no model on its next write
 and would destroy the value already stored.
 """
 
+import sqlite3
+from contextlib import closing
+from importlib import import_module
+
 import pytest
 
 from genesis.db.crud import session_heartbeats
@@ -68,6 +72,86 @@ async def test_source_tag_still_overwrites(db):
     await session_heartbeats.upsert(db, cc_session_id=_SID, source_tag="reflection")
     await session_heartbeats.upsert(db, cc_session_id=_SID)
     assert (await _row(db))["source_tag"] == "foreground"
+
+
+async def test_legacy_hook_and_numbered_migration(tmp_path):
+    import aiosqlite
+
+    path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(path) as db:
+        await db.execute("CREATE TABLE session_heartbeats (cc_session_id TEXT PRIMARY KEY, "
+                         "source_tag TEXT, model TEXT, topic TEXT, user_summary TEXT, "
+                         "genesis_summary TEXT, updated_at TEXT)")
+        await db.commit()
+        session_heartbeats.upsert_sync(str(path), cc_session_id=_SID, model="legacy")
+        await db.execute("CREATE TABLE cc_sessions (cc_session_id TEXT, client TEXT)")
+        await db.execute("INSERT INTO cc_sessions VALUES ('external','antigravity')")
+        await db.commit()
+        session_heartbeats.upsert_sync(str(path), cc_session_id="external", model="wrong")
+        migration = import_module("genesis.db.migrations.20261231191105_session_heartbeats_client")
+        await migration.up(db)
+        await migration.up(db)
+        assert await db.execute_fetchall("SELECT model,client FROM session_heartbeats") == [("legacy", None)]
+
+
+@pytest.mark.parametrize("client", ["antigravity", "codex"])
+async def test_external_heartbeat_ownership(db, tmp_path, client):
+    path = tmp_path / "heartbeat #?.db"
+    with closing(sqlite3.connect(path)) as conn:
+        await db.backup(conn)
+
+        def beat():
+            session_heartbeats.upsert_external_sync(str(path), cc_session_id=_SID, client=client)
+
+        beat()
+        assert not conn.execute("SELECT 1 FROM session_heartbeats").fetchall()
+        conn.execute(
+            "INSERT INTO cc_sessions(id,cc_session_id,client,model,session_type,started_at,last_activity_at) "
+            "VALUES (?,?,?,'native','foreground','then','then')", (_SID, _SID, client),
+        )
+        conn.commit()
+        session_heartbeats.upsert_sync(str(path), cc_session_id=_SID, model="claude")
+        beat()
+        assert not conn.execute("SELECT 1 FROM session_heartbeats").fetchall()
+        conn.execute("INSERT INTO session_charters (session_id, created_at) VALUES (?, 'then')", (_SID,))
+        conn.commit()
+        beat()
+        assert conn.execute(
+            "SELECT client,model,user_summary,genesis_summary FROM session_heartbeats"
+        ).fetchall() == [(client, "native", None, None)]
+        # A new model can refresh. Another client and the Claude observer cannot.
+        conn.execute("UPDATE cc_sessions SET model='native-2' WHERE id=?", (_SID,))
+        conn.commit()
+        beat()
+        session_heartbeats.upsert_external_sync(
+            str(path), cc_session_id=_SID, client="codex" if client == "antigravity" else "antigravity",
+        )
+        session_heartbeats.upsert_sync(str(path), cc_session_id=_SID, model="claude")
+        conn.execute("UPDATE session_heartbeats SET updated_at='sentinel'")
+        conn.execute(
+            "INSERT INTO cc_sessions(id,cc_session_id,model,session_type,started_at,last_activity_at) "
+            "VALUES ('alias',?,'alias','foreground','then','then')", (_SID,),
+        )
+        conn.commit()
+        beat()
+        assert conn.execute("SELECT client,model,updated_at FROM session_heartbeats").fetchone() == (
+            client, "native-2", "sentinel",
+        )
+
+
+async def test_claude_keeps_its_heartbeat_when_an_external_id_collides(db):
+    await session_heartbeats.upsert(db, cc_session_id=_SID, model="claude-1")
+    for sid, client in ((_SID, "antigravity"), ("existing-claude", None)):
+        await db.execute(
+            "INSERT INTO cc_sessions(id, cc_session_id, client, model, session_type, started_at, last_activity_at) "
+            "VALUES (?, ?, ?, 'model', 'foreground', 'then', 'then')", (sid, _SID, client),
+        )
+    await db.commit()
+    await session_heartbeats.upsert(db, cc_session_id=_SID, model="claude-2")
+    rows = await db.execute_fetchall(
+        "SELECT client, model FROM session_heartbeats WHERE cc_session_id=?", (_SID,),
+    )
+    assert [tuple(row) for row in rows] == [(None, "claude-2")]
 
 
 async def test_sync_upsert_preserves_identically(tmp_path):
