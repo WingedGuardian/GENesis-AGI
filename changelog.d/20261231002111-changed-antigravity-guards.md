@@ -1,0 +1,1 @@
+- Antigravity now uses the shared Genesis tool guards and ordinary review budgets. Guard warnings reach the next model call in the same conversation. Use a linked worktree for terminal commands.
