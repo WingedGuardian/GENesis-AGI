@@ -2181,3 +2181,28 @@ def test_mask_steps_handles_many_repeated_echoes_in_linear_time():
     elapsed = time.perf_counter() - t0
     assert out.endswith("diagnostic=42")
     assert elapsed < 2.0, f"_mask_steps took {elapsed:.2f}s on 4000 echoes"
+
+
+def test_unescape_output_preserves_unknown_escapes_and_decodes_json_control_chars():
+    """Unknown escapes like \\= keep their backslash; \\b/\\f decode to control chars."""
+    steps = "count=10\nprint(f'count={count}')"
+    assert hr._mask_steps(r"count\=10", steps) == r"count\=10"
+    assert hr._unescape_output(r"count\=10") == r"count\=10"
+    assert hr._unescape_output(r"\bfoo\fbar") == "\x08foo bar"
+    assert hr._unescape_output(r"\u123g") == r"\u123g"
+    assert hr._unescape_output(r"\u003d") == "="
+
+
+def test_mask_steps_long_non_matching_output_stays_fast():
+    """A 257-char step line against ~1 MiB of non-matching 'a's finishes quickly."""
+    import time
+
+    step_single = "a" * 256 + "b"
+    step_multi = "a" * 255 + " b"
+    noisy = "a" * (1024 * 1024) + "\ndiagnostic=42"
+    t0 = time.perf_counter()
+    out = hr._mask_steps(noisy, f"{step_single}\n{step_multi}")
+    elapsed = time.perf_counter() - t0
+    assert out.endswith("\ndiagnostic=42")
+    assert hr.MASKED_STEP_LINE not in out
+    assert elapsed < 5.0, f"_mask_steps took {elapsed:.2f}s on 1 MiB non-matching output"

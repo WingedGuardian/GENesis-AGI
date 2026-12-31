@@ -144,7 +144,7 @@ checkout" when that hook is absent, otherwise the count of exposures it recorded
 in `$GENESIS_HOME/logs/holdout-exposures.jsonl` (reads, writes, accesses and
 content; never rotated), or that the log is missing or unreadable. A result that
 only names the directory is recorded as activity, not an exposure, when two
-things hold. The result contains no line (seven characters or more) of any file in
+things hold. The result contains no line (six characters or more) of any file in
 the holdout, checked against the files. And the call is a shell command made
 only of commands that print names or their own arguments, run directly, on the
 holdout or on a directory above it: `ls`, `du`, `stat`, `readlink`, `realpath`,
