@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from freezegun import freeze_time
 
 from genesis.runtime import GenesisRuntime
 from genesis.runtime.init import alert_drain, cred_integrity, infra_profile, secrets
@@ -132,6 +133,8 @@ class TestWireMarkers:
 
 
 class TestGuardianProbeMarker:
+    _FIXED_NOW = "2026-06-15T12:00:00Z"
+
     def _write_heartbeat(self, tmp_path, **kw) -> None:
         hb = tmp_path / ".genesis" / "guardian_heartbeat.json"
         hb.parent.mkdir(parents=True, exist_ok=True)
@@ -139,18 +142,53 @@ class TestGuardianProbeMarker:
 
     def test_fresh_heartbeat_sets_marker(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
-        self._write_heartbeat(tmp_path, timestamp=datetime.now(UTC).isoformat())
-        rt = GenesisRuntime()
-        rt._probe_guardian_status()
+        with freeze_time(self._FIXED_NOW):
+            self._write_heartbeat(tmp_path, timestamp=datetime.now(UTC).isoformat())
+            rt = GenesisRuntime()
+            rt._probe_guardian_status()
+            rt._record_init_outcome("guardian")
         assert rt._guardian_heartbeat_fresh is True
+        assert rt._bootstrap_manifest["guardian"] == "ok"
+        assert "guardian" not in rt._bootstrap_reasons
+
+    def test_gateway_pause_standdown_records_ok(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        with freeze_time(self._FIXED_NOW):
+            self._write_heartbeat(
+                tmp_path,
+                timestamp=(datetime.now(UTC) - timedelta(seconds=30)).isoformat(),
+                standdown="gateway_pause",
+            )
+            rt = GenesisRuntime()
+            rt._probe_guardian_status()
+            rt._record_init_outcome("guardian")
+        assert rt._guardian_heartbeat_fresh is True
+        assert rt._bootstrap_manifest["guardian"] == "ok"
+        assert "guardian" not in rt._bootstrap_reasons
 
     def test_stale_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
-        stale = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-        self._write_heartbeat(tmp_path, timestamp=stale)
-        rt = GenesisRuntime()
-        rt._probe_guardian_status()
+        with freeze_time(self._FIXED_NOW):
+            stale = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+            self._write_heartbeat(tmp_path, timestamp=stale)
+            rt = GenesisRuntime()
+            rt._probe_guardian_status()
+            rt._record_init_outcome("guardian")
         assert rt._guardian_heartbeat_fresh is None
+        assert rt._bootstrap_manifest["guardian"] == "degraded"
+        assert "guardian" not in rt._bootstrap_reasons
+
+    def test_reprobe_clears_previous_guardian_reason(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        rt = GenesisRuntime()
+        with freeze_time(self._FIXED_NOW):
+            rt._probe_guardian_status()
+            assert rt._bootstrap_reasons["guardian"] == "no Guardian configured"
+            stale = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+            self._write_heartbeat(tmp_path, timestamp=stale)
+            rt._probe_guardian_status()
+        assert rt._guardian_heartbeat_fresh is None
+        assert "guardian" not in rt._bootstrap_reasons
 
     def test_missing_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -158,16 +196,34 @@ class TestGuardianProbeMarker:
         rt._probe_guardian_status()
         assert rt._guardian_heartbeat_fresh is None
 
-    def test_standdown_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
+    def test_standdown_heartbeat_records_degraded_with_reason(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
-        self._write_heartbeat(
-            tmp_path,
-            timestamp=datetime.now(UTC).isoformat(),
-            standdown="maintenance",
-        )
+        with freeze_time(self._FIXED_NOW):
+            self._write_heartbeat(
+                tmp_path,
+                timestamp=datetime.now(UTC).isoformat(),
+                standdown="maintenance",
+            )
+            rt = GenesisRuntime()
+            rt._probe_guardian_status()
+            rt._record_init_outcome("guardian")
+        assert rt._guardian_heartbeat_fresh is None
+        assert rt._bootstrap_manifest["guardian"] == "degraded"
+        assert rt._bootstrap_reasons["guardian"] == "Guardian standing down (maintenance)"
+
+    def test_configured_but_missing_heartbeat_records_degraded_with_reason(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        cfg = tmp_path / ".genesis" / "guardian_remote.yaml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("host: guardian.example\n")
         rt = GenesisRuntime()
         rt._probe_guardian_status()
+        rt._record_init_outcome("guardian")
         assert rt._guardian_heartbeat_fresh is None
+        assert rt._bootstrap_manifest["guardian"] == "degraded"
+        assert rt._bootstrap_reasons["guardian"] == "Guardian configured but no heartbeat yet"
 
     def test_missing_heartbeat_records_degraded_with_reason(self, tmp_path, monkeypatch):
         """Missing Guardian heartbeat records 'degraded' with reason 'no Guardian configured'."""

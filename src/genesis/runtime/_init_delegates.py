@@ -204,10 +204,10 @@ class _InitDelegatesMixin:
         It writes ~/.genesis/guardian_heartbeat.json every check cycle.
         Guardian is optional infrastructure, so this probe never raises:
         it sets ``_guardian_heartbeat_fresh`` (the ``guardian`` entry in
-        ``_INIT_CHECKS``) only for a heartbeat ``probe_guardian`` would
-        call HEALTHY (younger than 120s, no stand-down marker), so a
-        missing/stale/stand-down Guardian records ``degraded`` in the
-        bootstrap manifest instead of ``ok`` (issue #1782). Actual
+        ``_INIT_CHECKS``) only for a heartbeat younger than 120s with no
+        stand-down marker or the deploy-owned ``"gateway_pause"`` stand-down,
+        so a missing/stale/other-stand-down Guardian records ``degraded`` in
+        the bootstrap manifest instead of ``ok`` (issue #1782). Actual
         staleness monitoring is handled by probe_guardian() in the health
         data infrastructure snapshot.
         """
@@ -215,22 +215,28 @@ class _InitDelegatesMixin:
         from datetime import UTC, datetime
 
         self._guardian_heartbeat_fresh = None
-        self._guardian_disabled = None
-        heartbeat_path = Path.home() / ".genesis" / "guardian_heartbeat.json"
+        self._bootstrap_reasons.pop("guardian", None)
+        genesis_dir = Path.home() / ".genesis"
+        heartbeat_path = genesis_dir / "guardian_heartbeat.json"
         try:
             data = json.loads(heartbeat_path.read_text())
             ts_str = data.get("timestamp", "")
             if ts_str:
                 staleness = (datetime.now(UTC) - datetime.fromisoformat(ts_str)).total_seconds()
                 logger.info("Guardian heartbeat: %.0fs ago", staleness)
-                if staleness < 120 and not data.get("standdown"):
+                standdown = data.get("standdown")
+                if staleness < 120 and (not standdown or standdown == "gateway_pause"):
                     self._guardian_heartbeat_fresh = True
-                    self._bootstrap_reasons.pop("guardian", None)
+                elif standdown and standdown != "gateway_pause":
+                    self._bootstrap_reasons["guardian"] = f"Guardian standing down ({standdown})"
             else:
                 logger.info("Guardian heartbeat file exists but missing timestamp")
         except FileNotFoundError:
             logger.info("Guardian heartbeat not found (Guardian may not be installed)")
-            self._bootstrap_reasons["guardian"] = "no Guardian configured"
+            if (genesis_dir / "guardian_remote.yaml").exists():
+                self._bootstrap_reasons["guardian"] = "Guardian configured but no heartbeat yet"
+            else:
+                self._bootstrap_reasons["guardian"] = "no Guardian configured"
         except (json.JSONDecodeError, ValueError, OSError, TypeError) as exc:
             logger.info("Guardian heartbeat unreadable: %s", exc)
 
