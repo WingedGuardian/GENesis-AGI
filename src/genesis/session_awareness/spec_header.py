@@ -76,13 +76,22 @@ def header_bounds(text: str) -> tuple[int, int] | None:
     next line that is exactly ``---``. A first ``---`` with no closing one is
     no header.
     """
-    lines = _lines(text)
-    if not lines or lines[0] != "---":
-        return None
-    for i in range(1, len(lines)):
-        if lines[i] == "---":
+    # Walks line by line and stops at the closing `---`: the spec list calls
+    # this for every plan file, and splitting a whole long plan to read its
+    # first few lines dominated the list's build time.
+    pos, i = 0, 0
+    while True:
+        end = text.find("\n", pos)
+        line = text[pos:] if end < 0 else text[pos:end]
+        if line.endswith("\r"):
+            line = line[:-1]
+        if i == 0 and line != "---":
+            return None
+        if i > 0 and line == "---":
             return 0, i
-    return None
+        if end < 0:
+            return None
+        pos, i = end + 1, i + 1
 
 
 def _strip_quotes(value: str) -> str:
@@ -183,6 +192,10 @@ def count_spec_headings(text: str) -> int:
     found: set[str] = set()
     fence = ""
     for line in _lines(text):
+        # Only a heading (`#`) or a fence (backticks or tildes, indented by up
+        # to three spaces) changes anything; skip every other line unread.
+        if line[:1] not in ("#", "`", "~", " "):
+            continue
         m = _FENCE.match(line)
         if m and not fence:
             fence = m.group(1)

@@ -350,6 +350,8 @@ OpenSpec; the notices are in `.claude/skills/spec-session/references/`.)
   and the reason (the skip-list entry, or the owner's words).
 - When the plan changes what a spec's public issue describes, update the
   issue, after the privacy scrub every public text gets.
+- Before answering what is waiting to be built, call the `spec_list` tool and
+  answer from it.
 - Each plan part names the spec ids it delivers (ids only, never their text)
   and one line saying what will be observably true when it is done. Each part
   ends in a commit whose required review names the spec and the plan in its

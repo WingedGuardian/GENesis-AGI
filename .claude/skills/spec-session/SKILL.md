@@ -134,6 +134,9 @@ that has outgrown the entry stops and goes to the owner.
    `references/spec-converge.md` against the spec before its PR
    (build-session, "Verify BEFORE the PR"), using the approved report's ids.
 
+Before answering what is waiting to be built, call the `spec_list` tool and
+answer from it.
+
 **A premise you stated behind one of the owner's answers turns out wrong** (a
 measurement, cost or behaviour you gave before they chose): stop, state the
 corrected fact, and ask that question again at once, before writing further.
