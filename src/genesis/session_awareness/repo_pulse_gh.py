@@ -31,6 +31,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from datetime import UTC, date, datetime, timedelta
 
 from genesis.env import repo_root
 from genesis.session_awareness.repo_pulse import STALE_PR_LABEL, STALE_PR_MARKER_LOGIN
@@ -792,3 +793,136 @@ async def list_all_prs(
         pr["headRepositoryOwnerLogin"] = login if isinstance(login, str) else None
         prs.append(pr)
     return {"repo": repo, "prs": prs, "limit_hit": len(raw) >= limit}
+
+# GitHub's search API returns at most 1,000 results for one query, whatever the
+# page size (documented: "Search", "About search"; MEASURED 2026-12-30, the gh
+# search listing stopped at 1,000 when asked for 1,500). A query whose total is
+# larger is split by creation date until every part fits.
+SEARCH_RESULT_CEILING = 1000
+_SEARCH_PAGE_SIZE = 100
+# The earliest a pull request can have been created: GitHub opened in 2008.
+_SEARCH_EPOCH = "2008-01-01"
+
+
+async def _search_spec_page(run: Runner, query: str, page: int) -> tuple[dict | None, str | None]:
+    argv = ["gh", "api", "-X", "GET", "search/issues", "-f", f"q={query}"]
+    argv += ["-f", "sort=created", "-f", "order=asc"]
+    argv += ["-f", f"per_page={_SEARCH_PAGE_SIZE}", "-f", f"page={page}"]
+    rc, out, err = await run(argv)
+    if rc != 0:
+        return None, f"search failed (rc={rc}): {err.strip()[:300]}"
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return None, f"search returned invalid JSON: {exc}"
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("total_count"), int)
+        or not isinstance(data.get("incomplete_results"), bool)
+        or not isinstance(data.get("items"), list)
+    ):
+        return None, "search returned an unexpected shape"
+    return data, None
+
+
+def _search_item(item: object) -> dict | None:
+    """One search hit as ``{number, state, merged_at, body}``, or None when malformed."""
+    if not isinstance(item, dict) or not isinstance(item.get("number"), int):
+        return None
+    pull = item.get("pull_request")
+    if item.get("state") not in ("open", "closed") or not isinstance(pull, dict):
+        return None
+    merged_at = pull.get("merged_at")
+    body = item.get("body")
+    return {
+        "number": item["number"],
+        "state": item["state"],
+        "merged_at": merged_at if isinstance(merged_at, str) and merged_at else None,
+        "body": body if isinstance(body, str) else "",
+    }
+
+
+async def _search_spec_range(
+    run: Runner, repo: str, created: str | None, into: dict[int, dict]
+) -> str | None:
+    """Read every hit for one query into ``into``; the reason it is incomplete, or None.
+
+    Complete means: every page reports the same total, none says
+    ``incomplete_results``, and the distinct pull requests read equal that
+    total. Results come oldest first, so a pull request opened mid-read lands
+    on a later page and changes the total, which fails the read. Two body
+    edits inside one read that cancel out in the total can still pass with
+    one pull request missing; the next run's read corrects that.
+    """
+    query = "repo:" + repo + ' is:pr "Spec:" in:body' + (f" created:{created}" if created else "")
+    first, error = await _search_spec_page(run, query, 1)
+    if error:
+        return error
+    total = first["total_count"]
+    if total > SEARCH_RESULT_CEILING:
+        today = datetime.now(UTC).date().isoformat()  # GitHub's created: dates are UTC
+        lo, hi = (created or f"{_SEARCH_EPOCH}..{today}").split("..")
+        lo_d, hi_d = date.fromisoformat(lo), date.fromisoformat(hi)
+        if lo_d >= hi_d:
+            return f"more than {SEARCH_RESULT_CEILING} results created on {lo}"
+        mid = lo_d + (hi_d - lo_d) // 2
+        parts: dict[int, dict] = {}
+        for part in (
+            f"{lo_d.isoformat()}..{mid.isoformat()}",
+            f"{(mid + timedelta(days=1)).isoformat()}..{hi_d.isoformat()}",
+        ):
+            error = await _search_spec_range(run, repo, part, parts)
+            if error:
+                return error
+        # The parts must hold everything the whole range held: a pull request
+        # outside every part (created after the top bound, or under a time zone
+        # the bounds do not match) would otherwise drop out of a read that
+        # every part calls complete.
+        if len(parts) != total:
+            return f"incomplete: the date parts hold {len(parts)} of {total}"
+        into.update(parts)
+        return None
+    seen: dict[int, dict] = {}
+    page, data = 1, first
+    max_pages = -(-total // _SEARCH_PAGE_SIZE) + 1
+    while True:
+        if data["total_count"] != total:
+            return f"total changed during the read ({total} then {data['total_count']})"
+        if data["incomplete_results"]:
+            return "GitHub flagged the search result incomplete"
+        for item in data["items"]:
+            hit = _search_item(item)
+            if hit is None:
+                return "search returned a malformed item"
+            seen[hit["number"]] = hit
+        if len(seen) >= total or not data["items"] or page >= max_pages:
+            break
+        page += 1
+        data, error = await _search_spec_page(run, query, page)
+        if error:
+            return error
+    if len(seen) != total:
+        return f"incomplete: read {len(seen)} of {total}"
+    into.update(seen)
+    return None
+
+
+async def search_spec_prs(*, repo: str | None = None, runner: Runner | None = None) -> dict:
+    """Every pull request whose body mentions ``Spec:``, open, merged and closed.
+
+    Returns ``{"repo", "prs"}`` only when the read is complete (see
+    ``_search_spec_range``), else ``{"error": ...}``. Each pr is
+    ``{number, state, merged_at, body}``; bodies are for the caller to read
+    ``Spec:`` lines from and are never stored. GitHub's search matches the word
+    "spec" anywhere in a body, so most hits name no spec: the caller filters.
+    """
+    run = runner or _default_runner
+    if repo is None:
+        repo = await resolve_repo(run)
+        if repo is None:
+            return {"error": "repo slug resolve failed"}
+    found: dict[int, dict] = {}
+    error = await _search_spec_range(run, repo, None, found)
+    if error:
+        return {"error": error}
+    return {"repo": repo, "prs": [found[n] for n in sorted(found)]}

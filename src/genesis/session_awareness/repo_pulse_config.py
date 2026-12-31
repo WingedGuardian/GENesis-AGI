@@ -167,6 +167,17 @@ def knob_int(cfg: dict[str, Any], key: str) -> int:
     return value
 
 
+def pulse_cache_ttl_s(cfg: dict[str, Any]) -> int:
+    """How long anything the worker writes stays trustworthy, in seconds.
+
+    Two debounce intervals, floored at a day, so a large
+    ``min_interval_minutes`` cannot expire a snapshot before the worker is even
+    permitted to refresh it. The open-PR part of the Zero-drop tab and the spec
+    list both judge the worker's output by this one number.
+    """
+    return max(86400, knob_int(cfg, "min_interval_minutes") * 60 * 2)
+
+
 def knob_bool(cfg: dict[str, Any], key: str, *, fallback: bool | None = None) -> bool:
     """Master-switch knob: a REAL bool, or the default plus a WARNING.
 
