@@ -137,7 +137,7 @@ def test_a_lock_past_the_deadline_leaves_the_row_spooled_and_a_drain_writes_it_o
     finally:
         con.close()
     assert _rows(db_path) == [(row["id"], "rolled_back", row["completed_at"])]
-    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 0, "bad": 0}
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 0, "bad": 0, "stuck": 0}
 
 
 def test_a_spooled_row_already_in_the_table_only_loses_its_file(tmp_path):
@@ -171,7 +171,7 @@ def test_a_row_the_table_refuses_is_set_aside_not_dropped(tmp_path):
     assert _rows(db_path) == []
     assert refused.with_name(refused.name + ".bad").exists()
     assert junk.with_name(junk.name + ".bad").exists()
-    assert spool.counts(sdir) == {"waiting": 0, "bad": 2}
+    assert spool.counts(sdir) == {"waiting": 0, "bad": 2, "stuck": 0}
 
 
 def test_no_table_removes_the_spool_file_as_before(tmp_path):
@@ -196,7 +196,27 @@ async def test_the_async_drain_writes_through_the_callers_connection(tmp_path):
         assert await spool.drain(db, sdir) == (1, 1)
         assert await spool.drain(db, sdir) == (0, 0)
     assert [r[0] for r in _rows(db_path)] == [good["id"]]
-    assert spool.counts(sdir) == {"waiting": 0, "bad": 1}
+    assert spool.counts(sdir) == {"waiting": 0, "bad": 1, "stuck": 0}
+
+
+async def test_the_servers_drain_keeps_a_file_it_cannot_read_this_time(tmp_path, monkeypatch):
+    """Round 2 (c5105958839), the server's own drain: a read error keeps the .json."""
+    db_path = _db(tmp_path)
+    sdir = spool.spool_dir(db_path)
+    path = spool.write(sdir, _row(status="failed"))
+    real = Path.read_bytes
+
+    def emfile(self):
+        if self == path:
+            raise OSError(24, "Too many open files")
+        return real(self)
+
+    async with aiosqlite.connect(db_path) as db:
+        with monkeypatch.context() as m:
+            m.setattr(Path, "read_bytes", emfile)
+            assert await spool.drain(db, sdir) == (0, 0)
+        assert path.exists()
+        assert await spool.drain(db, sdir) == (1, 0)
 
 
 def test_the_drain_command_never_fails_its_caller(tmp_path, capsys, monkeypatch):
@@ -262,7 +282,7 @@ def test_a_drain_that_loses_the_race_drops_the_file_never_sets_it_aside(tmp_path
         assert spool.drain_sync(con, sdir) == (0, 0)
     finally:
         con.close()
-    assert spool.counts(sdir) == {"waiting": 0, "bad": 0}
+    assert spool.counts(sdir) == {"waiting": 0, "bad": 0, "stuck": 0}
     assert len(_rows(db_path)) == 1
 
 
@@ -289,7 +309,7 @@ async def test_the_async_drain_that_loses_the_race_drops_the_file(tmp_path, monk
     monkeypatch.setattr(update_history, "row_exists", first_absent_then_written)
     async with aiosqlite.connect(db_path) as db:
         assert await spool.drain(db, sdir) == (0, 0)
-    assert spool.counts(sdir) == {"waiting": 0, "bad": 0}
+    assert spool.counts(sdir) == {"waiting": 0, "bad": 0, "stuck": 0}
 
 
 def test_record_that_loses_the_race_to_a_drainer_reports_written(tmp_path, monkeypatch):
@@ -331,7 +351,7 @@ def test_a_file_that_cannot_be_parsed_at_all_is_set_aside_not_stuck(tmp_path):
         assert spool.drain_sync(con, sdir) == (1, 1)
     finally:
         con.close()
-    assert spool.counts(sdir) == {"waiting": 0, "bad": 1}
+    assert spool.counts(sdir) == {"waiting": 0, "bad": 1, "stuck": 0}
 
 
 def test_a_crashed_write_leaves_no_temp_file_behind(tmp_path):
@@ -461,6 +481,43 @@ def test_a_write_that_fails_partway_leaves_no_temp_file(tmp_path, monkeypatch):
         with pytest.raises(OSError):
             spool.write(sdir, _row(status="failed"))
     assert list(sdir.iterdir()) == []
+
+
+def test_a_file_the_drain_cannot_read_this_time_is_kept_not_set_aside(tmp_path, monkeypatch):
+    """Round 2 (c5105958839): a read error (EMFILE) is not malformed content;
+    the next drain writes the row."""
+    db_path = _db(tmp_path)
+    sdir = spool.spool_dir(db_path)
+    path = spool.write(sdir, _row(status="failed"))
+    real = Path.read_bytes
+
+    def emfile(self):
+        if self == path:
+            raise OSError(24, "Too many open files")
+        return real(self)
+
+    con = sqlite3.connect(db_path)
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(Path, "read_bytes", emfile)
+            assert spool.drain_sync(con, sdir) == (0, 0)
+        assert path.exists()
+        assert spool.drain_sync(con, sdir) == (1, 0)
+    finally:
+        con.close()
+    assert not path.exists()
+
+
+def test_a_row_waiting_far_longer_than_any_drain_counts_as_stuck(tmp_path):
+    import os
+    import time
+
+    sdir = spool.spool_dir(_db(tmp_path))
+    old = spool.write(sdir, _row(status="failed"))
+    spool.write(sdir, _row(status="failed"))
+    when = time.time() - spool._STUCK_S - 60
+    os.utime(old, (when, when))
+    assert spool.counts(sdir) == {"waiting": 2, "bad": 0, "stuck": 1}
 
 
 def test_a_long_reason_the_recorder_writes_is_one_the_drain_loads(tmp_path):

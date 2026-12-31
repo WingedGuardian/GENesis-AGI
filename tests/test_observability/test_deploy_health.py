@@ -266,6 +266,7 @@ def test_derive_findings_quiet_when_healthy():
         ({"waiting": 0, "bad": 0}, []),
         ({"waiting": 2, "bad": 0}, ["update_history_spooled:2"]),
         ({"waiting": 0, "bad": 1}, ["update_history_spool_bad:1"]),
+        ({"waiting": 3, "bad": 0, "stuck": 2}, ["update_history_spooled:3", "update_history_spool_stuck:2"]),
         (
             {"waiting": None, "bad": None, "unreadable": True},
             ["update_history_spool_unreadable"],

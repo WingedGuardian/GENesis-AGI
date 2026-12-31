@@ -1202,6 +1202,17 @@ async def test_a_spooled_history_row_gets_its_own_wording_never_update_advice(db
     assert "set aside as .bad" in rows[0]["content"]
 
 
+def test_rows_stuck_in_the_spool_are_never_routine():
+    """Round 2: a row no drain could write for hours is not the routine
+    "waiting" note; its own sentence says to look."""
+    from genesis.awareness import loop
+
+    assert "update_history_spool_stuck" in loop._DEPLOY_RECORD_CLASSES
+    assert "update_history_spool_stuck" not in loop._DEPLOY_INFORMATIONAL_CLASSES
+    text = loop._deploy_record_paragraph({"waiting": 2, "bad": 0, "stuck": 1})
+    assert "more than 6 hours" in text
+
+
 async def test_the_tick_drains_the_spool_through_its_own_connection(db, monkeypatch, tmp_path):
     import uuid
 
@@ -1231,14 +1242,14 @@ async def test_the_tick_drains_the_spool_through_its_own_connection(db, monkeypa
     # database from a snapshot taken before this write (round-1 finding).
     monkeypatch.setattr("genesis.env.update_in_progress", lambda: True)
     await loop._drain_update_history_spool(db)
-    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0}
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0, "stuck": 0}
     cur = await db.execute("SELECT count(*) FROM update_history")
     assert (await cur.fetchone())[0] == 0  # nothing written while an update runs
     monkeypatch.setattr("genesis.env.update_in_progress", lambda: False)
     await loop._drain_update_history_spool(db)
     cur = await db.execute("SELECT id, new_commit FROM update_history")
     assert [tuple(r) for r in await cur.fetchall()] == [(row["id"], "bbb")]
-    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 0, "bad": 0}
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 0, "bad": 0, "stuck": 0}
 
 
 async def test_the_tick_keeps_the_file_when_an_update_starts_during_its_drain(db, monkeypatch, tmp_path):
@@ -1270,7 +1281,7 @@ async def test_the_tick_keeps_the_file_when_an_update_starts_during_its_drain(db
     await loop._drain_update_history_spool(db)
     cur = await db.execute("SELECT id FROM update_history")
     assert [r[0] for r in await cur.fetchall()] == [row["id"]]
-    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0}
+    assert spool.counts(spool.spool_dir(db_path)) == {"waiting": 1, "bad": 0, "stuck": 0}
 
 
 async def test_an_unreadable_spool_gets_its_own_wording(db, monkeypatch):

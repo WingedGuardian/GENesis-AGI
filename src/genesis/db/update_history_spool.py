@@ -20,6 +20,7 @@ spools into the live install's folder.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -66,16 +67,23 @@ def write(sdir: Path, row: dict) -> Path:
     data = json.dumps(row, sort_keys=True).encode()
     if len(data) > _MAX_FILE_BYTES:
         raise ValueError(f"row is {len(data)} bytes, past the spool's {_MAX_FILE_BYTES}")
+    created = not sdir.is_dir()
     sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created:  # the folder's own entry, so a power loss cannot drop it
+        _fsync_dir(sdir.parent)
     path = sdir / f"{row['id']}.json"
     # The shared writer: a temp file it always removes, fsynced, then renamed in.
     atomic_write_text(path, data.decode(), encoding="utf-8", mode=0o600)
-    dfd = os.open(sdir, os.O_RDONLY)
+    _fsync_dir(sdir)
+    return path
+
+
+def _fsync_dir(path: Path) -> None:
+    dfd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(dfd)
     finally:
         os.close(dfd)
-    return path
 
 
 def _check(row: object) -> dict:
@@ -100,14 +108,17 @@ def _check(row: object) -> dict:
 
 
 def load(path: Path) -> dict:
-    """The row in *path*; ValueError when the file is not a valid spooled row."""
+    """The row in *path*; ValueError when the file is not a valid spooled row.
+    OSError (EMFILE, an I/O error, the file gone) propagates: a read that failed
+    this time says nothing about the content, so the drains keep the file."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("not a regular file")
+    if path.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError("file too large")
+    data = path.read_bytes()
     try:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("not a regular file")
-        if path.stat().st_size > _MAX_FILE_BYTES:
-            raise ValueError("file too large")
-        row = _check(json.loads(path.read_bytes()))
-    except (OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        row = _check(json.loads(data))
+    except (RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"unreadable: {exc}") from exc
     if path.name != f"{row['id']}.json":
         raise ValueError("file name does not match the row id")
@@ -120,15 +131,29 @@ def pending(sdir: Path) -> list[Path]:
     return sorted(p for p in sdir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
 
 
+#: A row waiting longer than this was not written by many drains: an update holds
+#: rows only while it runs (its backup waits up to 2 h, its health window 45 min),
+#: and the server drains every awareness tick. Past it, waiting is not routine.
+_STUCK_S = 6 * 3600
+
+
 def counts(sdir: Path) -> dict:
-    """``{"waiting": n, "bad": m}`` for deploy health."""
+    """``{"waiting": n, "bad": m, "stuck": k}`` for deploy health; *stuck* counts
+    rows waiting past ``_STUCK_S`` (a file no drain could read, or none ran)."""
     if not sdir.is_dir():
-        return {"waiting": 0, "bad": 0}
-    names = [p.name for p in sdir.iterdir() if not p.name.startswith(".")]
-    return {
-        "waiting": sum(n.endswith(".json") for n in names),
-        "bad": sum(n.endswith(".json" + _BAD_SUFFIX) for n in names),
-    }
+        return {"waiting": 0, "bad": 0, "stuck": 0}
+    now = time.time()
+    waiting = bad = stuck = 0
+    for p in sdir.iterdir():
+        if p.name.startswith("."):
+            continue
+        if p.name.endswith(".json"):
+            waiting += 1
+            with contextlib.suppress(FileNotFoundError):
+                stuck += now - p.stat().st_mtime > _STUCK_S
+        elif p.name.endswith(".json" + _BAD_SUFFIX):
+            bad += 1
+    return {"waiting": waiting, "bad": bad, "stuck": stuck}
 
 
 #: A temp file older than this is a crashed write (a live one exists for
@@ -170,6 +195,8 @@ def drain_sync(con: sqlite3.Connection, sdir: Path) -> tuple[int, int]:
         except ValueError:
             bad += _set_aside(path)
             continue
+        except OSError:
+            continue  # not readable this time; the next drain tries again
         if not update_history.row_exists_sync(con, row["id"]):
             try:
                 update_history.insert_row_sync(con, row)
@@ -209,6 +236,8 @@ async def drain(db, sdir: Path, *, keep: Callable[[], bool] | None = None) -> tu
         except ValueError:
             bad += _set_aside(path)
             continue
+        except OSError:
+            continue  # not readable this time; the next drain tries again
         if not await update_history.row_exists(db, row["id"]):
             try:
                 await update_history.insert_row(db, row)

@@ -578,7 +578,8 @@ def test_a_rollback_to_a_tree_without_the_spool_still_records_the_row(tmp_path: 
     assert "WARNING" not in result.stderr, result.stderr
     assert "no spool in this tree" in result.stderr
     assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
-    assert not (tmp_path / "repo" / "data" / "update_history_spool").exists()
+    # Written ahead, then removed once the row is in.
+    assert not list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
 
 
 def test_an_undecodable_byte_in_the_reason_is_escaped_not_a_lost_row(tmp_path: Path) -> None:
@@ -919,6 +920,66 @@ def test_a_tree_without_the_spool_keeps_a_row_it_cannot_insert(tmp_path: Path) -
     assert path.stat().st_mode & 0o777 == 0o600
     loaded = spool.load(path)  # the newer drains' own reader accepts it
     assert (loaded["status"], loaded["new_commit"]) == ("success", "newsha")
+
+
+def _old_tree(tmp_path: Path, connection_py: str) -> Path:
+    old = tmp_path / "old-tree"
+    (old / "genesis" / "db").mkdir(parents=True)
+    (old / "genesis" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "connection.py").write_text(connection_py)
+    return old
+
+
+@pytest.mark.parametrize(
+    "connection_py",
+    [
+        # Interrupted during the busy wait (Ctrl-C reaches the recorder).
+        "def connect_sqlite_rw(path, timeout=5.0):\n    raise KeyboardInterrupt\n",
+        # A failure other than a busy database.
+        "def connect_sqlite_rw(path, timeout=5.0):\n    raise RuntimeError('disk I/O')\n",
+        # A tree whose database module cannot even be imported (a broken dependency).
+        "import aiosqlite_missing_dependency\n",
+    ],
+)
+def test_the_fallback_writes_the_row_ahead_of_any_insert(tmp_path: Path, connection_py) -> None:
+    """Round 2 (c5105958828): the fallback recorder spools first, as the main
+    recorder does, so nothing that stops or fails the insert loses the row."""
+    from genesis.db import update_history_spool as spool
+
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        PYTHONPATH=str(_old_tree(tmp_path, connection_py)),
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert row is None
+    sdir = tmp_path / "repo" / "data" / "update_history_spool"
+    (path,) = list(sdir.glob("*.json"))
+    assert spool.load(path)["new_commit"] == "newsha"
+    assert result.returncode == 0, result.stderr  # the recorder never fails the update
+
+
+def test_the_fallback_says_the_restored_version_will_not_write_it(tmp_path: Path) -> None:
+    """Round 2 (c5105958833): a pre-spool tree has no drainer; the message says
+    so instead of promising one within minutes."""
+    result, _ = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="through",
+        PYTHONPATH=str(
+            _old_tree(
+                tmp_path,
+                "import sqlite3\n\n\ndef connect_sqlite_rw(path, timeout=5.0):\n"
+                "    return sqlite3.connect(path, timeout=timeout)\n",
+            )
+        ),
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert "within about 5 minutes" not in result.stderr
+    assert "next successful update" in result.stderr
 
 
 def test_the_state_is_written_before_the_snapshot_the_drain_relies_on() -> None:

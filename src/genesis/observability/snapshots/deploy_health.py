@@ -1324,6 +1324,8 @@ def derive_findings(
     findings.extend(live_repair_findings(live_repairs))
     if (history_spool or {}).get("waiting"):
         findings.append(f"update_history_spooled:{history_spool['waiting']}")
+    if (history_spool or {}).get("stuck"):
+        findings.append(f"update_history_spool_stuck:{history_spool['stuck']}")
     if (history_spool or {}).get("bad"):
         findings.append(f"update_history_spool_bad:{history_spool['bad']}")
     if (history_spool or {}).get("unreadable"):

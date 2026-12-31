@@ -2017,7 +2017,12 @@ _DEPLOY_KIT_STATES = {
 #: update.sh history rows waiting in, or set aside from, the spool beside the
 #: database (genesis.db.update_history_spool): their own wording, never page.
 _DEPLOY_RECORD_CLASSES = frozenset(
-    {"update_history_spooled", "update_history_spool_bad", "update_history_spool_unreadable"}
+    {
+        "update_history_spooled",
+        "update_history_spool_stuck",
+        "update_history_spool_bad",
+        "update_history_spool_unreadable",
+    }
 )
 
 
@@ -2030,6 +2035,12 @@ def _deploy_record_paragraph(spool: dict) -> str:
             "update is recording right now); genesis-server writes them on its next "
             "awareness tick, and until then the last update shown here may be older "
             "than the real one."
+        )
+    if spool.get("stuck"):
+        parts.append(
+            f"{spool['stuck']} of them have waited more than 6 hours, so no drain has been "
+            "able to write them (an unreadable file, or no spool-aware code running); "
+            "check data/update_history_spool and the server log."
         )
     if spool.get("bad"):
         parts.append(

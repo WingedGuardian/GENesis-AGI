@@ -614,7 +614,9 @@ _record_update_history() {
     # restarted server holds the write lock (GENESIS_UPDATE_HISTORY_WAIT_S,
     # default 120 s), and deletes the file once the row is in. A row still in
     # the spool is written by the server's next awareness tick or this script's
-    # next start. Exit paths:
+    # next start, on code that has the spool: a rollback onto a tree from before
+    # it (record_without_spool below) leaves the file for the next update that
+    # brings the spool back. Exit paths:
     #   0 — inserted OK
     #   2 — table missing (first update before 0001 ran) — expected, silent
     #   3 — not inserted, kept in the spool (bash warns, names the file)
@@ -681,13 +683,25 @@ def progress(msg):
         pass
 
 
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def spool_without_module(db_path, row):
     # The same file genesis.db.update_history_spool writes (<id>.json, 0600,
     # beside the database), so the next drain of newer code writes the row.
+    # Standard library only: it runs before any genesis import can fail.
     import json
 
     sdir = os.path.join(os.path.dirname(db_path), "update_history_spool")
+    created = not os.path.isdir(sdir)
     os.makedirs(sdir, mode=0o700, exist_ok=True)
+    if created:
+        _fsync_dir(os.path.dirname(sdir))
     path = os.path.join(sdir, row["id"] + ".json")
     tmp = os.path.join(sdir, "." + row["id"] + ".tmp")
     data = json.dumps(row, sort_keys=True).encode()
@@ -700,17 +714,26 @@ def spool_without_module(db_path, row):
     finally:
         os.close(fd)
     os.replace(tmp, path)
+    _fsync_dir(sdir)  # the name survives a power loss, not only the bytes
     return path
 
 
 def record_without_spool(db_path, row, *, attempt_s, wait_s, progress):
     # A rollback restores the checkout BEFORE it records, and a tree from
-    # before the spool (#6234) has no genesis.db.update_history_spool: write
-    # the row directly, retrying while the database is busy for as long.
+    # before the spool (#6234) has no genesis.db.update_history_spool (an
+    # ImportError of a broken dependency lands here too). Write-ahead, as the
+    # main recorder: the spool file FIRST, before any genesis import, so an
+    # interrupt during the busy wait or any failure keeps the row on disk; the
+    # file goes only once the row is in, or when there is no table yet.
     import sqlite3
     import time
 
-    from genesis.db.connection import connect_sqlite_rw
+    path = spool_without_module(db_path, row)
+    try:
+        from genesis.db.connection import connect_sqlite_rw
+    except Exception as exc:
+        print(f"update_history insert not attempted ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return "fallback_spooled", path
 
     cols = list(row)
     sql = (
@@ -728,19 +751,24 @@ def record_without_spool(db_path, row, *, attempt_s, wait_s, progress):
                 con.commit()
             finally:
                 con.close()
-            return "written", None
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if "no such table" in msg:
+                os.unlink(path)
                 return "no_table", None
             if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
                 progress("database busy, still trying (no spool in this tree)")
                 time.sleep(1.0)
                 continue
-            # Busy past the wait (or another failure): keep the row in the spool
-            # format rather than lose it.
             print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
-            return "spooled", spool_without_module(db_path, row)
+            return "fallback_spooled", path
+        except Exception as exc:
+            # The file stays: newer code's drain writes the row, or sets it
+            # aside by name if the table refuses it.
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "fallback_spooled", path
+        os.unlink(path)
+        return "written", None
 
 
 try:
@@ -778,6 +806,13 @@ if outcome == "no_table":
     sys.exit(2)
 if outcome == "spooled":
     print(f"kept in {path}; genesis-server writes it within about 5 minutes", file=sys.stderr)
+    sys.exit(3)
+if outcome == "fallback_spooled":
+    print(
+        f"kept in {path}; the restored version has no spool drain, so the row is written "
+        "after the next successful update brings it back",
+        file=sys.stderr,
+    )
     sys.exit(3)
 sys.exit(0)
 PYEOF
