@@ -61,6 +61,17 @@ def _step_status(parsed: dict, output) -> tuple[str, str | None, str | None]:
     return status, blocker or reason, None if "result" in parsed else reason
 
 
+def _as_text(value: object) -> str:
+    """A field of the model's step JSON as text: a string as it is, null as
+    empty, anything else as JSON. The engine slices and compares these fields,
+    so an object or a number there would crash the task instead of blocking it."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
 def _block_kind(parsed: dict, output) -> str | None:
     """``step_failed`` when ``_step_status`` blocked the step on a reported failure.
 
@@ -409,13 +420,13 @@ class StepDispatcher:
                 return StepResult(
                     idx=step_idx,
                     status=status,
-                    result=reason or parsed.get("result", decision.output.text[:500]),
+                    result=_as_text(reason or parsed.get("result", decision.output.text[:500])),
                     cost_usd=decision.output.cost_usd,
                     session_id=decision.output.session_id,
                     model_used=decision.output.model_used,
                     duration_s=0.0,
                     artifacts=parsed.get("artifacts", []),
-                    blocker_description=blocker,
+                    blocker_description=None if blocker is None else _as_text(blocker),
                     block_kind=_block_kind(parsed, decision.output),
                 )
 
@@ -441,13 +452,13 @@ class StepDispatcher:
         return StepResult(
             idx=step_idx,
             status=status,
-            result=reason or parsed.get("result", output.text[:500]),
+            result=_as_text(reason or parsed.get("result", output.text[:500])),
             cost_usd=output.cost_usd,
             session_id=output.session_id,
             model_used=output.model_used,
             duration_s=duration,
             artifacts=parsed.get("artifacts", []),
-            blocker_description=blocker,
+            blocker_description=None if blocker is None else _as_text(blocker),
             block_kind=_block_kind(parsed, output),
         )
 

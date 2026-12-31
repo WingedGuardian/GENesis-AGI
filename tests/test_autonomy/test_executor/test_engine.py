@@ -276,6 +276,28 @@ class TestWorkerPromptContext:
             # A fixup has no saved step row: its blocker carries its result.
             assert "Step result: retry still fails" in blocker["description"]
 
+    async def test_a_blocked_fixup_gets_the_review_resume_card(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer, mock_subprocess,
+    ):
+        """A fixup that asks a question has no step row, so a resume runs the review
+        again: its card is the review's Resume, never a step Retry."""
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+        mock_invoker.run.side_effect = [
+            FakeCCOutput(), FakeCCOutput(), FakeCCOutput(),
+            FakeCCOutput(text='{"status": "blocked", "blocker_description": "which file?"}'),
+        ]
+        mock_reviewer.verify_deliverable.side_effect = [
+            VerifyResult(passed=False, fresh_eyes_feedback="Fix the bug"),
+        ]
+
+        assert await engine.execute("t-001") is False
+        task = await task_states.get_by_id(db, "t-001")
+        blocker = json.loads(task["blockers"])
+        assert task["current_phase"] == "blocked"
+        assert blocker["kind"] == "review_error"
+        assert blocker["description"].startswith("which file?")
+
     async def test_task_context_does_not_leak_between_executions(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
         mock_subprocess,
@@ -928,7 +950,7 @@ _EXPECTED_KINDS = {
     "Blocked during due diligence retry": "block_kind|question",
     "Blocked during research retry": "block_kind|question",
     "Blocked during exit gate retry": "block_kind|question",
-    "Blocked during review fixup": "block_kind|question",
+    "Blocked during review fixup": "block_kind|review_error",
     "verify.review_error": "review_error",
     "escalation": "gate",
     "blocker_msg": "gate",

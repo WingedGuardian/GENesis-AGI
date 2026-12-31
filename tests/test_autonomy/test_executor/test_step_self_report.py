@@ -102,6 +102,31 @@ def test_an_output_without_the_field_keeps_the_old_default():
     assert _step_status({}, Legacy()) == ("completed", None, None)
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        # An object reason on a reported failure: a block with its text, not a crash.
+        (
+            {"status": "failed", "blocker_description": {"reason": "need access"}},
+            ("blocked", '{"reason": "need access"}', '{"reason": "need access"}'),
+        ),
+        # A null or non-string result never reaches the engine as anything but text.
+        ({"status": "completed", "result": None}, ("completed", None, "")),
+        ({"status": "completed", "result": {"done": 1}}, ("completed", None, '{"done": 1}')),
+        ({"status": "blocked", "result": 3, "blocker_description": 7}, ("blocked", "7", "3")),
+    ],
+)
+async def test_a_step_field_of_any_type_reaches_the_engine_as_text(monkeypatch, payload, expected):
+    monkeypatch.setattr("genesis.db.crud.task_steps.update_step", AsyncMock())
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(return_value=_out(text=json.dumps(payload)))
+    sd = StepDispatcher(db=AsyncMock(), invoker=invoker, autonomous_dispatcher=None)
+    step = {"idx": 0, "type": "code", "description": "test step"}
+    # execute_step slices the result outside its own error handling.
+    result = await sd.execute_step("t-1", step, [])
+    assert (result.status, result.blocker_description, result.result) == expected
+
+
 async def test_a_step_asks_for_a_report_and_a_reported_block_surfaces():
     invoker = AsyncMock()
     invoker.run = AsyncMock(

@@ -776,6 +776,10 @@ class CCSessionExecutor:
                         planned_step_count=len(steps),
                     )
                     if fixup_result.status == "blocked":
+                        # A fixup has no saved step row, so a resume runs the
+                        # review again rather than this step: its card is the
+                        # review's (Resume), unless it reported a failure
+                        # (step_failed, Cancel only).
                         await self._persist_blocker(
                             task_id,
                             _with_step_output(
@@ -783,7 +787,7 @@ class CCSessionExecutor:
                                 fixup_result,
                             ),
                             TaskPhase.EXECUTING,
-                            kind=fixup_result.block_kind or "question",
+                            kind=fixup_result.block_kind or "review_error",
                             step_idx=fixup["idx"],
                         )
                         return False
@@ -1230,7 +1234,8 @@ class CCSessionExecutor:
         ``kind`` picks the card's choices (``task_unblock.choices_for``):
         ``question`` (a step reported blocked), ``step_failed`` (a step's
         session reported failed), ``review_error`` (the verify-phase reviewer
-        errored) or ``gate`` (a quality gate failed).
+        errored, or a review fixup blocked: either way a resume runs the review
+        again) or ``gate`` (a quality gate failed).
         """
         from genesis.db.crud import task_states
 
