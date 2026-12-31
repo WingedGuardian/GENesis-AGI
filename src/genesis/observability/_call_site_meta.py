@@ -571,7 +571,7 @@ _CALL_SITE_META: dict[str, dict] = {
         "see_also": ["entity_adjudication_challenge"],
     },
     "entity_adjudication_challenge": {
-        "description": "Adversarial second opinion on an entity-node 'merge' verdict. Flipped pairing: DeepSeek challenges the groq-free-led adjudication. Both must agree before two entities are merged.",
+        "description": "Adversarial second opinion on an entity-node 'merge' verdict. Flipped pairing: DeepSeek challenges the Groq-led adjudication. Both must agree before two entities are merged.",
         "category": "consolidation",
         "frequency": "Hourly drain (:25), fired on merge verdicts only",
         "model_tier": "slm",

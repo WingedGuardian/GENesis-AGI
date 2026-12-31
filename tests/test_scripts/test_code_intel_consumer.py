@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def consumer(queue, tmp_path, monkeypatch):
+    # Existing protocol cases exercise both legs, including supervised rollback.
+    monkeypatch.setenv("GENESIS_GITNEXUS_INDEXING", "1")
     return build_consumer(queue, tmp_path, monkeypatch, install_provider)
 
 
@@ -36,6 +38,31 @@ def _history(consumer):
     with sqlite3.connect(consumer.queue.database_path()) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute("SELECT * FROM executions ORDER BY execution_seq")]
+
+
+@pytest.mark.parametrize("value", [None, "0", "invalid"])
+def test_retired_gitnexus_reconciles_without_claiming_or_blocking_cbm(consumer, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("GENESIS_GITNEXUS_INDEXING")
+    else:
+        monkeypatch.setenv("GENESIS_GITNEXUS_INDEXING", value)
+    q = consumer.queue
+    q.write_marker(consumer.repo, "both", "fast")
+    q.stamp_full(consumer.hash)
+    # An old owner exited between its claim and launch reservation.
+    q.claim_native(consumer.hash, provider="gitnexus")
+    for _ in range(2):
+        result = consumer.run()
+        assert result.returncode == 0, result.stderr
+        assert q.get_inflight(consumer.hash) is None
+        assert [(row["provider"], row["attempts"]) for row in q.list_markers()] == [("gitnexus", 0)]
+        assert [(row["provider"], row["typed_applied_state"]) for row in _history(consumer)] == [
+            ("gitnexus", "pending"), ("cbm", "consumed")
+        ]
+    assert consumer.events() == [{"repo": consumer.repo, "provider": "cbm", "mode": "fast"}]
+    assert consumer.run(GENESIS_GITNEXUS_INDEXING="1").returncode == 0
+    assert [event["provider"] for event in consumer.events()] == ["cbm", "gitnexus"]
+    assert q.list_markers() == []
 
 
 def test_two_provider_successes_settle_independent_execution_once(consumer):

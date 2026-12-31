@@ -8,6 +8,7 @@
 #
 # Usage: scripts/deploy_code_only.sh [deploy|pull|restart] [--wait N]
 #                                    [--allow-killing <item,...|all>]
+#        scripts/deploy_code_only.sh pull --to <commit> [--wait N]
 #        scripts/deploy_code_only.sh status [--verify <token>]
 #
 #   deploy   (the default) fetch main and run every check, then stop
@@ -17,6 +18,12 @@
 #            tree applies by itself (Claude Code hooks, docs), or to stage code
 #            for a later restart. Any range is accepted: the report names every
 #            change the running server has not loaded, and the next step.
+#            --to <commit> (pull only, a full 40-character id): fast-forward to
+#            that commit instead of the fetched tip, under the rule in
+#            scripts/lib/pin_target.py (the tip or an ancestor of it, past what
+#            HEAD holds; at or behind HEAD is nothing to do, exit 0). For the
+#            main auto-pull timer of #5949 (a later PR), which passes the commit
+#            it checked.
 #   restart  restart genesis-server on the tree as it stands; no fetch. The one
 #            mode that runs on `live`, the integration branch
 #            scripts/deploy_candidates builds from the deploy manifest; deploy and
@@ -112,7 +119,9 @@
 #     --setenv=SSH_AUTH_SOCK --setenv=GENESIS_HOME \
 #     /bin/bash -c 'mkdir -p ~/tmp; exec ./scripts/deploy_code_only.sh deploy > ~/tmp/deploy-code-only-$(date +%Y%m%d-%H%M%S%N).log 2>&1'
 #
-# Exit codes: 0 done (or nothing to do) · 200 lock wait timed out · 1 any
+# Exit codes: 0 done (or nothing to do) · 200 lock wait timed out, and under
+# pull --to also a live deploy's marker, a busy checkout lock or a failed fetch
+# (a wait, nothing changed) · 1 any
 # refusal or failure (the message says which; refusals change nothing) · 130 and
 # 143 interrupted (SIGINT, SIGTERM), after the exit trap ran. status --verify:
 # 0 the token holds, 1 it does not.
@@ -164,7 +173,9 @@ if [ -z "${HOME:-}" ]; then
     export HOME
 fi
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+# The exit is 1 unless a wait under `pull --to` set _DIE_RC to 200 (#5949).
+_DIE_RC=1
+die() { echo "ERROR: $*" >&2; exit "$_DIE_RC"; }
 # A positive whole number by VALUE: `00` and `000` are zero, whatever they look like.
 _positive_int() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -gt 0 ]; }
 
@@ -227,6 +238,8 @@ _MANIFEST_DELTA_PY="$(cat "$_SELF_DIR/lib/manifest_delta.py")"
 _SERVING_COMMIT_PY="$(cat "$_SELF_DIR/lib/serving_commit.py")"
 # Read for genesis_live_checkout (deploy_checkout.sh), which runs this copy.
 _LIVE_CHECKOUT_PY="$(cat "$_SELF_DIR/lib/live_checkout.py")"
+# The `pull --to` rule (#5949), read now like the helpers above.
+_PIN_TARGET_PY="$(cat "$_SELF_DIR/lib/pin_target.py")"
 # The startup-progress reader (#5988), stdlib only. Missing, it reads as "no
 # record", which is the health wait as it was before the module existed.
 _STARTUP_PROGRESS_PY="$(cat "$_SELF_DIR/../src/genesis/util/startup_progress.py" 2>/dev/null || true)"
@@ -236,6 +249,7 @@ _ORIG_ARGS=("$@")
 MODE=""
 VERIFY=""
 ALLOW_KILLING=""
+TO=""
 # Two hours: a validation's documented hold is `flock -s -w 7200`, and a detached
 # deploy that gave up sooner would leave nobody to retry it.
 WAIT_S="${GENESIS_DEPLOY_LOCK_WAIT:-7200}"
@@ -245,6 +259,10 @@ while [ $# -gt 0 ]; do
             [ -z "$MODE" ] || die "one mode at a time (got '$MODE' and '$1')."
             MODE="$1"; shift ;;
         --wait) WAIT_S="${2:?--wait needs a value}"; shift 2 ;;
+        --to|--to=*)
+            [ -z "$TO" ] || die "give --to once."
+            if [ "$1" = --to ]; then TO="${2:?--to needs a commit id}"; shift 2; else TO="${1#--to=}"; shift; fi
+            [ -n "$TO" ] || die "--to needs a commit id." ;;
         --verify) VERIFY="${2:?--verify needs the token status printed}"; shift 2 ;;
         --allow-killing) ALLOW_KILLING="${2:?--allow-killing needs the sessions the refusal named (comma-separated) or all}"; shift 2 ;;
         --no-pull) die "--no-pull is now the restart mode: scripts/deploy_code_only.sh restart" ;;
@@ -253,6 +271,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 MODE="${MODE:-deploy}"
+if [ -n "$TO" ]; then
+    [ "$MODE" = pull ] || die "--to belongs to pull (scripts/deploy_code_only.sh pull --to <commit>)."
+    TO="${TO,,}"
+    [[ "$TO" =~ ^[0-9a-f]{40}$ ]] || die "--to takes a full 40-character commit id (got: $TO)."
+fi
 [ -z "$VERIFY" ] || [ "$MODE" = status ] || die "--verify belongs to status (scripts/deploy_code_only.sh status --verify <token>)."
 if [ -n "$ALLOW_KILLING" ]; then
     case "$MODE" in
@@ -477,6 +500,7 @@ _acquire_deploy_marker || _marker_rc=$?
 if [ "$_marker_rc" -eq 2 ]; then
     die "cannot write the deploy marker $DEPLOY_MARKER_FILE — without it the watchdog could restart genesis-server mid-deploy."
 elif [ "$_marker_rc" -ne 0 ]; then
+    [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC
     die "a live deploy (pid $DEPLOY_MARKER_HOLDER) holds $DEPLOY_MARKER_FILE — a dashboard update or a restore is running."
 fi
 
@@ -676,11 +700,24 @@ _pull() {
     _merge_ref="$(git -C "$GENESIS_ROOT" config --get "branch.$branch.merge" || true)"
     [ -n "$_remote" ] && [ -n "$_merge_ref" ] || die "$branch has no upstream to pull from."
     timeout -k 10 "$_fetch_timeout" git "${_GIT_NO_AUTO_MAINT[@]}" -C "$GENESIS_ROOT" fetch -q "$_remote" "$_merge_ref" {_UPDATE_LOCK_FD}>&- \
-        || die "fetch failed or timed out — nothing changed."
+        || { [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC; die "fetch failed or timed out — nothing changed."; }
     _upstream="$(git -C "$GENESIS_ROOT" rev-parse --verify -q "$branch@{u}" || true)"
     [ -n "$_upstream" ] || die "$branch has no upstream to pull from."
     _head="$(git -C "$GENESIS_ROOT" rev-parse HEAD)"
     _PULL_FROM="$_head"
+    # --to (#5949): the named commit takes the fetched tip's place, under the one
+    # rule both locked commands follow. Every check below then reads it as the
+    # upstream: the dependency gate, the collision scan, the merge, the report.
+    if [ -n "$TO" ]; then
+        local _pin_out="" _pin_rc=0
+        _pin_out="$(python3 -I -S -c "$_PIN_TARGET_PY" "$GENESIS_ROOT" "$_upstream" "$TO" "$_head")" || _pin_rc=$?
+        [ "$_pin_rc" -eq 0 ] || die "--to: the pin rule (scripts/lib/pin_target.py) failed (exit $_pin_rc) — nothing changed."
+        case "${_pin_out%%$'\t'*}" in
+            move) _upstream="$TO" ;;
+            noop) echo "  --to: ${_pin_out#*$'\t'}; nothing to do."; exit 0 ;;
+            *) die "--to: ${_pin_out#*$'\t'} — nothing changed." ;;
+        esac
+    fi
     if [ "$_head" = "$_upstream" ]; then
         echo "  Already at the upstream tip."
         # Nothing to merge, so plain update.sh would stop at "Already up to date"
@@ -799,6 +836,7 @@ _pull() {
     # runtime files since the boot: a module the server imported from a pulled
     # tree stays loaded after a later commit restores the files.
     if ! genesis_checkout_lock "$GENESIS_ROOT"; then
+        [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC
         die "checkout busy (a Claude launch holds genesis-checkout.lock); nothing changed"
     fi
     # BEGIN stale-index-lock (#3792): a dead git's .git/index.lock would make
@@ -922,7 +960,7 @@ _queue_code_intel_index() {
     [ -n "${_PULL_FROM:-}" ] && [ "$_PULL_FROM" != "$SHA" ] || return 0
     [ -f "$GENESIS_ROOT/scripts/lib/index_marker.py" ] || return 0
     if python3 -I -S "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
-            --tools both --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
+            --tools cbm --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
         echo "  Code-intel reindex queued for the idle-gated runner."
     else
         echo "  NOTE: the code-intel reindex request was not queued; the indexes keep their last state."

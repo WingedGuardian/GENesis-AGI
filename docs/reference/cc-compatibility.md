@@ -191,6 +191,32 @@ the procedure (step 5).
      agent must launch; with `config/builder_settings.json` a fork must be refused. A rename of
      the fork type or a change in rule matching silently reopens forks, so a failed arm blocks
      the bump.
+   - **Re-measure one turn per headless run on the candidate** (#5948): run
+     `python3 scripts/cc_single_turn_probe.py --claude "$(command -v claude)"` from the repo root
+     after the align, in the background (about 210-270 s on 2.1.299, at most about 26 minutes),
+     and check that the version it prints first is the candidate's. It launches eight short
+     headless runs carrying `genesis.cc.child_env`'s `prevent` values (seven ways a run can
+     schedule a later turn, in the invoker's settings form, and one in the command sites'
+     `--disallowedTools` form), with the caller's session and route variables removed and no user
+     MCP servers, as a server-launched session runs. Each run runs in a `systemd-run --user
+     --scope` that systemd ends at the run's bound, with everything it started, even if the
+     script dies. It exits 0 only when each run had exactly one result, exit status 0 and no error
+     result, its `init` tool list was readable (it names Bash and the deferred CronList) and held
+     none of the seven watched tools, it did not time out and moved no Bash command to the
+     background (background tasks are off in every run), and the default-limit run's Bash call,
+     given no timeout of its own, was stopped with a timeout error. Exit 1 names the failed run and its reason; an API error, or a
+     default-limit Bash call that passed its own timeout (the model ignored the prompt), means
+     run it again, while a second result, a watched tool or a moved command blocks the bump: a
+     switch or tool name changed, and a headless run can lose its answer again. (A version that
+     raised the Bash default limit past 150 s would also fail the default-limit run, and so would
+     a user settings file whose `env` sets `BASH_DEFAULT_TIMEOUT_MS`, or `CLAUDE_CODE_DISABLE_CRON`,
+     which fails every run: the script drops them from the process env, but Claude Code still
+     reads that file.) Exit 2: the
+     binary would not run, or there is no systemd user manager; 4: the script itself broke or was
+     stopped, not a verdict. Each run also records the model that ran and whether it tried its
+     shape; a shape it never tried tested nothing. It does not probe a long MCP call moved to the
+     background (that needs `CLAUDE_AUTO_BACKGROUND_TASKS=1`, which Genesis never sets); the
+     runtime's `cc.later_turn` mark covers it after deploy.
    - **Take the POST-align model-alias sample** and compare it against the pre-align one from step
      1. Nothing else in the system detects an alias remap: it is not a downgrade, so the tier-based
      downgrade detector is blind to it.

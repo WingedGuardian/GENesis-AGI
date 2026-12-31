@@ -105,6 +105,18 @@ async def exists(db: aiosqlite.Connection, pending_id: str) -> bool:
     return await cursor.fetchone() is not None
 
 
+async def queued_since(db: aiosqlite.Connection, *, email_subject: str, since: str) -> bool:
+    """Whether a row with this subject was queued at or after ``since``, delivered or not.
+
+    ``since`` is a UTC ISO-8601 timestamp as ``enqueue`` writes ``created_at``.
+    """
+    cursor = await db.execute(
+        "SELECT 1 FROM pending_outreach WHERE email_subject = ? AND created_at >= ? LIMIT 1",
+        (email_subject, since),
+    )
+    return await cursor.fetchone() is not None
+
+
 async def cancel(db: aiosqlite.Connection, pending_id: str) -> tuple[bool, str]:
     """Cancel a still-queued message. Returns (cancelled, reason).
 

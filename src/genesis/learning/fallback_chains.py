@@ -9,7 +9,7 @@ from __future__ import annotations
 
 CHAINS: dict[str, list[str]] = {
     # NOTE: aspirational/static — the LIVE web_fetch chain is
-    # TinyFish → Scrapling → Ladder → Crawl4AI → httpx (mcp/health/web_tools.py),
+    # TinyFish → Scrapling (httpx without it) (mcp/health/web_tools.py),
     # with Firecrawl as an EXPLICIT paid escalation backend, never first.
     "web_fetch": [
         "live_auto_chain",

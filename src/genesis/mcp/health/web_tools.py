@@ -1,6 +1,6 @@
 """Web intelligence MCP tools — external world discoverability.
 
-Exposes Genesis's web infrastructure (TinyFish, Scrapling, Ladder, Crawl4AI,
+Exposes Genesis's web infrastructure (TinyFish, Scrapling, Firecrawl,
 SearXNG, Brave, Tavily, Exa, Perplexity) as MCP tools accessible from all
 session types.
 
@@ -369,73 +369,16 @@ def _explicit_search_failure(
         logger.warning("%s search failed: %s", backend, detail)
     return {"query": query, "error": summary, "backend_used": None, "backend_tried": backend}
 
-async def _try_crawl4ai(url: str, max_chars: int, offset: int = 0) -> dict | None:
-    """Attempt Crawl4AI fetch. Returns result dict or None on failure."""
-    try:
-        from crawl4ai import AsyncWebCrawler
 
-        start = time.monotonic()
-        async with AsyncWebCrawler() as crawler:
-            result = await crawler.arun(url=url)
-        latency = (time.monotonic() - start) * 1000
-
-        if result and result.markdown:
-            was_block = _is_challenge_response(result.markdown, 200)
-            content, total_chars, truncated = _apply_offset_window(result.markdown, max_chars, offset)
-            out = {
-                "url": url,
-                "title": result.metadata.get("title", "") if result.metadata else "",
-                "content": content,
-                "backend_used": "crawl4ai",
-                "status_code": 200,
-                "truncated": truncated,
-                "total_chars": total_chars,
-                "error": None,
-                "latency_ms": round(latency, 1),
-            }
-            out["soft_block"] = was_block
-            return out
-    except ImportError:
-        logger.debug("Crawl4AI not available for fallback")
-    except Exception as exc:
-        logger.warning("Crawl4AI fallback failed for %s: %s", url, exc)
-    return None
+def _refusal(url: str, reason: str) -> dict:
+    # No status_code: a refusal is not a page, and must not read as one that needs a browser.
+    return {"url": url, "error": f"destination not allowed: {reason}", "backend_used": None}
 
 
-async def _try_ladder_fetch(url: str, max_chars: int, offset: int = 0) -> dict | None:
-    """Attempt Ladder proxy fetch. Returns result dict or None on failure.
-
-    Ladder impersonates Googlebot with per-domain rules for ~41 domains
-    (major publications, Medium, etc.). Runs locally on port 8079.
-    """
-    import httpx
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            start = time.monotonic()
-            resp = await client.get(f"http://localhost:8079/raw/{url}")
-            latency = (time.monotonic() - start) * 1000
-        if resp.status_code == 200 and len(resp.text.strip()) > 100:
-            was_block = _is_challenge_response(resp.text, 200)
-            content, total_chars, truncated = _apply_offset_window(resp.text, max_chars, offset)
-            out = {
-                "url": url,
-                "title": "",
-                "content": content,
-                "backend_used": "ladder",
-                "status_code": 200,
-                "truncated": truncated,
-                "total_chars": total_chars,
-                "error": None,
-                "latency_ms": round(latency, 1),
-            }
-            out["soft_block"] = was_block
-            return out
-    except httpx.ConnectError:
-        pass  # Ladder not running — silent fallthrough
-    except Exception as exc:
-        logger.debug("Ladder fetch failed for %s: %s", url, exc)
-    return None
+_BROWSER_UNAVAILABLE = "the browser backend (crawl4ai) is not available in this version"
+# The guard's lookup before a fetch gets the fetch's own bound: WebFetcher's
+# default timeout (genesis.web.fetch._DEFAULT_TIMEOUT), which _get_fetcher uses.
+_CHECK_TIMEOUT_S = 20.0
 
 
 def _fetcher_result_to_dict(result, max_chars: int, offset: int = 0) -> dict:
@@ -487,6 +430,18 @@ async def _impl_web_fetch(
         return {"error": "url is required"}
 
     url = with_scheme(url)
+    if backend == "crawl4ai":
+        return {"url": url, "error": _BROWSER_UNAVAILABLE, "backend_used": "crawl4ai"}
+    from genesis.web.egress import BlockedDestination, GuardTimeout, check_url
+
+    try:
+        checked = await check_url(url, timeout=_CHECK_TIMEOUT_S)
+    except BlockedDestination as exc:
+        return _refusal(url, exc.reason)
+    except GuardTimeout as exc:
+        # The fetch never started: a timeout, not a refusal.
+        return {"url": url, "error": str(exc), "backend_used": None}
+    url = checked.url
 
     start = time.monotonic()
     fetcher = _get_fetcher()
@@ -495,7 +450,7 @@ async def _impl_web_fetch(
 
     if backend == "auto":
         # Primary: TinyFish (free, server-side anti-bot, JS rendering)
-        tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
+        tf_result = await (_try_tinyfish_fetch(url, max_chars, offset) if offset else _try_tinyfish_fetch(url, max_chars))
         # _is_block_result honours the adapter's full-text soft_block flag
         # (windowing may have cut the marker or shortened a clean long page)
         # and otherwise classifies the returned content.
@@ -506,59 +461,37 @@ async def _impl_web_fetch(
         # Fallback: Scrapling/httpx via WebFetcher. A TinyFish block has
         # already escalated to this rung; a clean result here is returned
         # as-is, not marked a block for TinyFish's failure.
-        result = await fetcher.fetch(url, max_chars=fetch_max)
+        result = await fetcher.fetch(url, max_chars=fetch_max, checked=checked)
         latency = (time.monotonic() - start) * 1000
         out = _fetcher_result_to_dict(result, max_chars, offset)
         out["latency_ms"] = round(latency, 1)
 
-        # If challenge detected, escalate: Ladder (lightweight) → Crawl4AI (heavy).
-        # A TinyFish block followed by an errored/empty WebFetcher result
-        # escalates too: that rung produced nothing usable to return.
+        # If challenge detected (or TinyFish blocked and WebFetcher returned
+        # nothing usable), the browser backend is unavailable in this version:
+        # return the result flagged as a soft block with the browser note.
         scrapling_unusable = bool(getattr(result, "error", None)) or not (
             _unwrap_web_fetch_boundary(getattr(result, "text", "") or "")[0]
         ).strip()
         if _is_block_fetch_result(result) or (tinyfish_was_block and scrapling_unusable):
-            logger.info("Challenge detected for %s, trying Ladder proxy", url)
-            ladder_result = await _try_ladder_fetch(url, max_chars, offset)
-            if ladder_result is not None and not _is_block_result(ladder_result):
-                return _clean_rung_result(ladder_result)
-            logger.info("Ladder unavailable/failed for %s, escalating to Crawl4AI", url)
-            crawl_result = await _try_crawl4ai(url, max_chars, offset)
-            if crawl_result is not None and not _is_block_result(crawl_result):
-                return _clean_rung_result(crawl_result)
-            # Every rung returned a block page.
-            return _mark_block(out, "anti-bot challenge page from every fetch rung")
+            needs = "needs" if result.status_code in (403, 429, 503) else "may need"
+            note = f"the page {needs} a browser; {_BROWSER_UNAVAILABLE}"
+            err = f"{result.error}; {note}" if result.error else note
+            return _mark_block(out, err)
 
         # Return WebFetcher result (even if partial)
         return out
 
     elif backend == "tinyfish":
-        tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
+        tf_result = await (_try_tinyfish_fetch(url, max_chars, offset) if offset else _try_tinyfish_fetch(url, max_chars))
         if tf_result is not None:
             if _is_block_result(tf_result):
                 return _mark_block(tf_result, "anti-bot challenge page")
             return _clean_rung_result(tf_result)
         return {"url": url, "error": "TinyFish fetch failed or unavailable", "backend_used": "tinyfish"}
 
-    elif backend == "ladder":
-        ladder_result = await _try_ladder_fetch(url, max_chars, offset)
-        if ladder_result is not None:
-            if _is_block_result(ladder_result):
-                return _mark_block(ladder_result, "anti-bot challenge page")
-            return _clean_rung_result(ladder_result)
-        return {"url": url, "error": "Ladder proxy failed or unavailable", "backend_used": "ladder"}
-
-    elif backend == "crawl4ai":
-        crawl_result = await _try_crawl4ai(url, max_chars, offset)
-        if crawl_result is not None:
-            if _is_block_result(crawl_result):
-                return _mark_block(crawl_result, "anti-bot challenge page")
-            return _clean_rung_result(crawl_result)
-        return {"url": url, "error": "Crawl4AI failed or unavailable", "backend_used": "crawl4ai"}
-
     elif backend in ("scrapling", "httpx"):
         # Force WebFetcher with the requested client.
-        result = await fetcher.fetch(url, max_chars=fetch_max, client=backend)
+        result = await fetcher.fetch(url, max_chars=fetch_max, client=backend, checked=checked)
         latency = (time.monotonic() - start) * 1000
         out = _fetcher_result_to_dict(result, max_chars, offset)
         out["latency_ms"] = round(latency, 1)
@@ -582,7 +515,7 @@ async def _impl_web_fetch(
         }
 
     else:
-        return {"error": f"Unknown backend '{backend}'. Use: auto, tinyfish, ladder, scrapling, crawl4ai, httpx, firecrawl (paid escalation)"}
+        return {"error": f"Unknown backend '{backend}'. Use: auto, tinyfish, scrapling, httpx, firecrawl (paid escalation)"}
 
 
 async def _impl_web_fetch_multi(
@@ -596,11 +529,33 @@ async def _impl_web_fetch_multi(
     if not os.environ.get("API_KEY_TINYFISH"):
         return {"error": "Multi-URL fetch requires API_KEY_TINYFISH"}
 
-    clean_urls = []
-    for u in urls[:10]:
-        clean_urls.append(with_scheme(u))
+    from genesis.web.egress import BlockedDestination, GuardTimeout, check_url
+
+    # Every URL is checked, all at once. An allowed one is sent in its original
+    # spelling, not the checked URL: this backend fetches from its own network,
+    # not this machine's, and the video overlay matches entries by that
+    # spelling. A refused one, or one whose check fails, becomes an errors row.
+    async def refusal(u: str) -> dict | None:
+        try:
+            await check_url(u, timeout=_CHECK_TIMEOUT_S)
+        except BlockedDestination as exc:
+            return {"url": u, "error": f"destination not allowed: {exc.reason}"}
+        except GuardTimeout as exc:
+            # The fetch never started: a timeout, not a refusal.
+            return {"url": u, "error": str(exc)}
+        except Exception:
+            logger.warning("web_fetch batch could not check a URL", exc_info=True)
+            return {"url": u, "error": "destination not allowed: destination could not be checked"}
+        return None
+
+    spelled = [with_scheme(u) for u in urls[:10]]
+    verdicts = await asyncio.gather(*(refusal(u) for u in spelled))
+    clean_urls = [u for u, verdict in zip(spelled, verdicts, strict=True) if verdict is None]
+    refused = [verdict for verdict in verdicts if verdict is not None]
 
     start = time.monotonic()
+    if not clean_urls:
+        return {"results": [], "errors": refused, "backend_used": None, "latency_ms": 0.0}
     try:
         from genesis.providers import tinyfish_client
 
@@ -617,13 +572,14 @@ async def _impl_web_fetch_multi(
         latency = round((time.monotonic() - start) * 1000, 1)
         return {
             "results": response.get("results", []),
-            "errors": response.get("errors", []),
+            "errors": [*(response.get("errors") or []), *refused],
             "backend_used": "tinyfish",
             "latency_ms": latency,
         }
     except Exception as exc:
         latency = round((time.monotonic() - start) * 1000, 1)
-        return {"error": f"TinyFish multi-fetch failed: {exc}", "backend_used": "tinyfish", "latency_ms": latency}
+        # The refusal rows were decided before the backend ran, so they are kept.
+        return {"error": f"TinyFish multi-fetch failed: {exc}", "errors": refused, "backend_used": "tinyfish", "latency_ms": latency}
 
 
 async def _impl_web_search(
@@ -792,18 +748,35 @@ async def _impl_web_search(
             from genesis.research.perplexity import PerplexityAdapter
 
             adapter = PerplexityAdapter()
-            result = await adapter.invoke({"query": query})
+            result = await adapter.invoke({"query": query, "max_results": max_results})
             latency = (time.monotonic() - start) * 1000
 
             if not result.success:
                 return _explicit_search_failure(query, "perplexity", "Perplexity failed", result.error)
 
+            data = result.data or []
+            if isinstance(data, list) and data:
+                answer_text = data[0].snippet
+                results = [
+                    {
+                        "title": r.title,
+                        "url": r.url,
+                        "snippet": _SANITIZER.wrap_content(r.snippet, ContentSource.WEB_SEARCH),
+                        "source": r.source,
+                        "score": r.score,
+                    }
+                    for r in data
+                ]
+            else:
+                answer_text = None
+                results = []
+
             return {
                 "query": query,
-                "results": [],
+                "results": results,
                 "backend_used": "perplexity",
                 "fallback_used": False,
-                "answer": result.data if isinstance(result.data, str) else str(result.data),
+                "answer": _SANITIZER.wrap_content(answer_text, ContentSource.WEB_SEARCH) if answer_text else None,
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
@@ -825,17 +798,19 @@ async def web_fetch(
 ) -> dict:
     """Fetch URL(s) and return clean text content.
 
-    Auto fallback order: TinyFish → Scrapling → Ladder → Crawl4AI → httpx.
+    Smart fallback chain: TinyFish (anti-bot, JS rendering) → Scrapling
+    (TLS impersonation; httpx without it). Local and private-network
+    destinations are refused.
 
     Args:
         url: Single URL to fetch.
         urls: Multiple URLs (1-10) for parallel fetch via TinyFish.
         backend: "auto" (smart fallback), "tinyfish" (cloud anti-bot),
-                 "ladder" (Googlebot proxy, paywalls), "scrapling" (fast, TLS),
-                 "crawl4ai" (JS-rendered), "httpx", or "firecrawl" (PAID cloud
-                 scraping — explicit escalation only, never in the auto chain;
-                 use when the free chain dead-ends on hard anti-bot/paywalled/
-                 JS pages; burns Firecrawl credits).
+                 "scrapling" (fast, TLS), "httpx", or "firecrawl" (PAID
+                 cloud scraping — explicit escalation only, never in the
+                 auto chain; use when the free chain dead-ends on hard
+                 anti-bot/paywalled/JS pages; burns Firecrawl credits).
+                 "crawl4ai" (browser) is not available in this version.
         max_chars: Maximum characters per URL (default 50000 ≈ 12k tokens).
         offset: Character offset to start reading from (default 0). When a
             fetch is truncated, ``total_chars`` reports the full length and
@@ -876,8 +851,8 @@ def _wrap_fetch_result(out: dict) -> dict:
     result is wrapped, at any depth, except the top-level values Genesis sets
     (``_GENESIS_SET_KEYS``), and a nested dict's keys outside ``_KNOWN_FIELDS``
     move into one wrapped ``unrecognized_fields`` string. Only the
-    WebFetcher path used to wrap; TinyFish, Firecrawl, Crawl4AI and the Ladder
-    backend returned pages unmarked. Upstream markers are stripped first, so a
+    WebFetcher path used to wrap; TinyFish, Firecrawl and Crawl4AI returned
+    pages unmarked. Upstream markers are stripped first, so a
     page WebFetcher or the YouTube route already wrapped carries exactly one
     boundary. ``_impl_web_fetch``'s other callers are not LLM-facing through this
     tool: corrective search wraps its web snippets where recall injects them
@@ -922,7 +897,7 @@ def _wrap_fetch_result(out: dict) -> dict:
 # entry even ``backend_used`` is the backend's own JSON, so it is wrapped there.
 _GENESIS_SET_KEYS: dict[str, frozenset[str]] = {
     "backend_used": frozenset({
-        "auto", "crawl4ai", "firecrawl", "httpx", "ladder", "scrapling", "tinyfish", "yt-dlp",
+        "auto", "crawl4ai", "firecrawl", "httpx", "scrapling", "tinyfish", "yt-dlp",
     }),
 }
 

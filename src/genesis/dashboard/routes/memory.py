@@ -240,6 +240,8 @@ async def memory_integrity_status():
     if probe is not None:
         result["recall"] = {
             "status": probe["status"],
+            "probes_hit": probe["probes_hit"],
+            "probes_measured": probe["probes_total"] if probe["hit_rate"] is not None else 0,
             "hit_rate": probe["hit_rate"],
             "mean_rr": probe["mean_rr"],
             "baseline_hit_rate": probe["baseline_hit_rate"],

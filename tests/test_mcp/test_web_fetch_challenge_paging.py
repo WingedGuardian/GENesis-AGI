@@ -116,10 +116,10 @@ class TestLongChallengePage:
         assert result.get("soft_block") is None
 
     @pytest.mark.asyncio
-    async def test_tinyfish_block_then_scrapling_error_escalates_to_ladder(self):
+    async def test_tinyfish_block_then_scrapling_error_returns_soft_block(self):
         """A TinyFish block escalates to Scrapling; if that rung errors out
-        with nothing usable, the auto chain keeps walking to Ladder instead
-        of returning the empty error as the final answer."""
+        with nothing usable, auto marks the result as a soft block with the
+        browser-unavailable note rather than dropping the block signal."""
         block_result = {
             "url": "https://example.com",
             "title": "",
@@ -132,17 +132,6 @@ class TestLongChallengePage:
             "latency_ms": 1.0,
             "soft_block": True,
         }
-        ladder_result = {
-            "url": "https://example.com",
-            "title": "",
-            "content": "ladder content",
-            "backend_used": "ladder",
-            "status_code": 200,
-            "truncated": False,
-            "total_chars": len("ladder content"),
-            "error": None,
-            "latency_ms": 1.0,
-        }
         errored = FetchResult(
             url="https://example.com",
             text="",
@@ -154,15 +143,13 @@ class TestLongChallengePage:
         with (
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
             patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
-            patch("genesis.mcp.health.web_tools._try_ladder_fetch") as lf,
         ):
             tf.return_value = block_result
             gf.return_value.fetch = AsyncMock(return_value=errored)
-            lf.return_value = ladder_result
             result = await _impl_web_fetch("https://example.com", "auto", 50000)
-        assert result["backend_used"] == "ladder"
-        assert result["content"] == "ladder content"
-        assert result.get("soft_block") is None
+        assert result["soft_block"] is True
+        assert "connection failed" in (result.get("error") or "")
+        assert "not available" in (result.get("error") or "")
 
     @pytest.mark.asyncio
     async def test_firecrawl_challenge_past_the_window_still_blocks(self, monkeypatch):
@@ -206,16 +193,13 @@ class TestLongChallengePage:
         with (
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
             patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
-            patch("genesis.mcp.health.web_tools._try_ladder_fetch") as lf,
-            patch("genesis.mcp.health.web_tools._try_crawl4ai") as cf,
         ):
             tf.return_value = block_result
             gf.return_value.fetch = AsyncMock(return_value=_fetch_result(LONG_CHALLENGE))
-            lf.return_value = block_result
-            cf.return_value = block_result
             result = await _impl_web_fetch("https://example.com", "auto", 50000)
         assert result["soft_block"] is True
-        assert "anti-bot" in (result.get("error") or "")
+        assert "browser" in (result.get("error") or "")
+        assert "not available" in (result.get("error") or "")
 
     @pytest.mark.asyncio
     async def test_long_page_mentioning_captcha_does_not_escalate(self):
@@ -422,7 +406,7 @@ class TestCodexReviewRegressions:
         sanitizer = ContentSanitizer()
         page = "".join(f"{i % 10}" for i in range(1000))
 
-        async def fake_fetch(url, max_chars=50000, client=None):
+        async def fake_fetch(url, max_chars=50000, client=None, checked=None):
             sliced = page[:max_chars]
             return FetchResult(
                 url=url,
@@ -482,8 +466,6 @@ class TestCodexReviewRegressions:
             patch("genesis.web.fetch._HAS_SCRAPLING", False),
             patch("genesis.mcp.health.web_tools._get_fetcher", return_value=fetcher),
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", new=AsyncMock(return_value=None)),
-            patch("genesis.mcp.health.web_tools._try_ladder_fetch", new=AsyncMock()) as ladder_mock,
-            patch("genesis.mcp.health.web_tools._try_crawl4ai", new=AsyncMock()) as crawl_mock,
         ):
             out_httpx = await _impl_web_fetch("https://example.com", "httpx", max_chars=100)
             assert out_httpx["error"] is None
@@ -494,6 +476,4 @@ class TestCodexReviewRegressions:
             out_auto = await _impl_web_fetch("https://example.com", "auto", max_chars=100)
             assert out_auto["error"] is None
             assert out_auto.get("soft_block") is None
-            assert ladder_mock.await_count == 0
-            assert crawl_mock.await_count == 0
 
