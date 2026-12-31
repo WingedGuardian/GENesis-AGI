@@ -2044,7 +2044,11 @@ verified: 0164dd1f0 2026-10-14
   campaign names/prompts/targets are USER DATA (DB + private backups), never
   tracked source; zero shipped defaults. `CampaignRunner` cron-ticks
   programmatic prechecks then dispatches DirectSessions; a 120s reaper
-  reconciles finished sessions. Prechecks receive a `db` handle in their ctx;
+  reconciles finished sessions. Every terminal session status counts as
+  finished, `expired` as a failed run once the session runner no longer holds
+  it; a tick that skips on a session pending
+  over a day reports it in the log, the skipped run and job health (#6238).
+  Prechecks receive a `db` handle in their ctx;
   `github_activity_pending` uses it to gate a digest campaign to ticks with new
   unresolved `github_account_activity` observations (fail-open on a first run or
   missing handle) so a quiet window spends nothing.
