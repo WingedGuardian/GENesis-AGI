@@ -123,3 +123,13 @@ def test_a_shared_parse_gives_the_known_gaps_row_the_same_reading():
         _mod._rework_blocks(body)
         shared = known_gaps.state(body, lambda text: _mod._commonmark_parse(md, text))
     assert plain == shared == ("stated", known_gaps.TEXT["stated"])
+
+
+def test_a_body_with_a_lone_carriage_return_is_still_parsed_once(monkeypatch, capsys, parses):
+    """Both rows fold a lone CR the same way, so they share one memo key."""
+    _report_env(monkeypatch, scheduled=_scheduled_marker(HEAD))
+    monkeypatch.setenv("_TEST_GH_PR_BODY", "E2E: none — docs only\r## Known gaps\r\rNone.\r")
+    _mod.check_pr_report("100", repo=REPO)
+    assert "known-gaps     : ok (None.)" in capsys.readouterr().out
+    bodies = [t for t in parses if "## Known gaps" in t]
+    assert len(bodies) == 1, f"one parse of the body, not one per normalization: {bodies}"

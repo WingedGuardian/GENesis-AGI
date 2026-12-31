@@ -16285,7 +16285,9 @@ def _rework_blocks(body: str) -> list[tuple[str, object, str]]:
     md = _rework_markdown()
     if md is None:
         raise _ReworkUnreadable("the Markdown parser (markdown-it-py) is not installed")
-    tokens = _commonmark_parse(md, (body or "").replace("\r\n", "\n"))
+    # Lone CR folded too, as known_gaps.state does, so both rows share one parse
+    # (markdown-it folds it the same way itself, so the tokens do not change).
+    tokens = _commonmark_parse(md, (body or "").replace("\r\n", "\n").replace("\r", "\n"))
     blocks: list[tuple[str, object, str]] = []
     quote = 0
     items: list[int] = []
