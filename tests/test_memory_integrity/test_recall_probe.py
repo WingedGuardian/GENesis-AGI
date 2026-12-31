@@ -88,9 +88,11 @@ async def test_too_small_golden_is_unknown(tmp_path):
     res = await run_recall_probe(
         db=conn, retriever=FakeRetriever({}), golden_path=gp, min_golden_for_status=5
     )
+    await conn.close()
     assert res.status == "unknown"
     assert res.unknown_reason == "golden_set_too_small"
-    await conn.close()
+    assert res.probes_total == 0
+    assert res.details == []
 
 
 async def test_retriever_none_is_unknown(tmp_path):
@@ -191,3 +193,76 @@ async def test_drift_degraded_vs_baseline(tmp_path):
     assert abs(res.drift - 0.3) < 1e-9  # 0.9 - 0.6
     assert res.status == "degraded"  # drift 0.3 > band 0.2
     await conn.close()
+
+
+async def test_partial_run_retries_only_timeouts_and_scores_only_measured_cases(tmp_path):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    cases = [{"id": str(i), "query": f"q{i}", "expected_memory_ids": ["m"]} for i in range(10)]
+    retr = FakeRetriever({})
+    retr.recall = AsyncMock(
+        side_effect=[
+            ResponseHandlingException(httpx.ReadTimeout("slow")),
+            [_Result("m")],
+            TimeoutError(),
+            TimeoutError(),
+            ResponseHandlingException(ValueError("bad response")),
+            [],
+            [_Result("other"), _Result("m")],
+        ]
+    )
+    conn = await _db(tmp_path)
+    try:
+        result = await run_recall_probe(
+            db=conn, retriever=retr, golden_path=_write_golden(tmp_path, cases), max_probes=5
+        )
+        assert [call.args[0] for call in retr.recall.await_args_list] == [
+            "q0",
+            "q0",
+            "q1",
+            "q1",
+            "q2",
+            "q3",
+            "q4",
+        ]
+        # Three of five attempted cases suffice, regardless of retries or the remaining file.
+        assert result.status == "healthy"
+        assert (result.probes_hit, result.probes_total) == (2, 3)
+        assert [case["hit"] for case in result.details] == [True, None, None, False, True]
+        assert result.details[1]["error"] == "TimeoutError"
+        assert result.hit_rate == pytest.approx(2 / 3)
+        assert result.mean_rr == pytest.approx(0.5)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(("size", "measured", "hit"), [(25, 1, True), (25, 1, False), (6, 3, True)])
+async def test_sparse_measurements_preserve_scores_without_calling_drift(
+    tmp_path, size, measured, hit
+):
+    from unittest.mock import AsyncMock
+
+    conn = await _db(tmp_path)
+    try:
+        for _ in range(3):
+            await mi.insert_recall_probe_run(
+                conn, status="healthy", probes_total=10, probes_hit=9, hit_rate=0.9, mean_rr=0.9
+            )
+        cases = [{"query": f"q{i}", "expected_memory_ids": ["m"]} for i in range(size)]
+        retr = FakeRetriever({})
+        answers = [[_Result("m")] if hit else []] * measured
+        retr.recall = AsyncMock(side_effect=answers + [ConnectionError()] * (size - measured))
+        result = await run_recall_probe(
+            db=conn, retriever=retr, golden_path=_write_golden(tmp_path, cases)
+        )
+        assert (result.status, result.unknown_reason) == ("unknown", "insufficient_measurements")
+        assert result.drift is None
+        assert result.probes_total == measured
+        assert result.probes_hit == (measured if hit else 0)
+        assert result.hit_rate == result.mean_rr == float(hit)
+        assert len(result.details) == size
+    finally:
+        await conn.close()
