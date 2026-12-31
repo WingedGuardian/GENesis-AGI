@@ -1023,3 +1023,89 @@ async def test_a_leftover_with_full_text_is_kept(tmp_path, monkeypatch):
     assert "txt" in client.points["episodic_memory"]
     assert result.ghosts_deleted == 0
     assert result.details["leftover_kept_fts_present"] == 1
+    assert result.details["leftover_kept_sample"] == ["txt"]
+
+
+async def test_a_memory_saved_again_is_not_listed_as_a_kept_leftover(tmp_path, monkeypatch):
+    """Metadata and full text both back by the time of the re-check is an
+    ordinary memory, not a leftover kept for review."""
+    path = await _db(tmp_path)
+    await _seed(path, "back", created_at=_OLD)
+    await _seed_tombstone(path, "back", status="completed")
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(
+            "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+            "VALUES ('back', 'body', 'test', '', 'episodic_memory')"
+        )
+        await conn.commit()
+    stale_path = str(tmp_path / "stale.db")
+    await build_db(stale_path)  # enumeration sees no metadata for "back"
+    real_open = integrity_repair.open_ro_connection
+
+    async def stale_open(p=None):
+        return await real_open(stale_path)
+
+    monkeypatch.setattr(integrity_repair, "open_ro_connection", stale_open)
+    client = _points({"episodic_memory": {"back": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "back" in client.points["episodic_memory"]
+    assert result.details["leftover_kept_fts_present"] == 0
+    assert result.details["leftover_kept_sample"] == []
+
+
+async def _fts_rows(path, ids):
+    async with aiosqlite.connect(path) as conn:
+        for mid in ids:
+            await conn.execute(
+                "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+                "VALUES (?, 'body', 'test', '', 'episodic_memory')",
+                (mid,),
+            )
+        await conn.commit()
+
+
+async def test_kept_leftovers_do_not_take_the_repair_budget(tmp_path, monkeypatch):
+    """A licensed leftover kept for its full text is sorted out before the cap,
+    so it never takes the slot a mirror needs."""
+    path = await _db(tmp_path)
+    await _seed(path, "mir", created_at=_OLD)
+    await _seed_tombstone(path, "txt", status="completed")
+    await _fts_rows(path, ["txt"])
+    client = _points({"episodic_memory": {"txt": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path, max_repairs_per_run=1)
+    assert result.mirrors_requeued == 1
+    assert "txt" in client.points["episodic_memory"]
+    assert result.details["leftover_kept_sample"] == ["txt"]
+    assert not result.capped
+
+
+async def test_kept_leftover_sample_is_capped(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    ids = [f"txt{i}" for i in range(30)]
+    for mid in ids:
+        await _seed_tombstone(path, mid, status="completed")
+    await _fts_rows(path, ids)
+    client = _points({"episodic_memory": {mid: {"created_at": _OLD} for mid in ids}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert result.details["leftover_kept_fts_present"] == 30
+    assert len(result.details["leftover_kept_sample"]) == integrity_repair._SAMPLE_CAP
+    assert len(client.points["episodic_memory"]) == 30
+
+
+async def test_a_failed_full_text_lookup_deletes_nothing(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "left", status="completed")
+    client = _points({"episodic_memory": {"left": {"created_at": _OLD}}})
+
+    async def broken(db, ids):
+        raise RuntimeError("fts unavailable")
+
+    monkeypatch.setattr(integrity_repair, "_ids_with_full_text", broken)
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "left" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.status == "partial"
+    # the delete records were read fine: only the full-text count is unknown
+    assert result.details["full_text_lookup_failed"] is True
+    assert result.details["leftover_kept_fts_present"] is None
+    assert result.details["lost_save_candidates"] == 0

@@ -164,12 +164,42 @@ async def _full_text_present(db, pid: str) -> bool:
     return await cursor.fetchone() is not None
 
 
+async def _ids_with_full_text(db, ids: list[str]) -> set[str]:
+    """The subset of *ids* that still have a memory_fts row (one scan per chunk)."""
+    found: set[str] = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        cursor = await db.execute(
+            f"SELECT DISTINCT memory_id FROM memory_fts WHERE memory_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - placeholders only
+            chunk,
+        )
+        found.update(str(r[0]) for r in await cursor.fetchall())
+    return found
+
+
+async def _ids_with_metadata(db, ids: list[str]) -> set[str]:
+    """The subset of *ids* that have a memory_metadata row."""
+    found: set[str] = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        cursor = await db.execute(
+            f"SELECT memory_id FROM memory_metadata WHERE memory_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - placeholders only
+            chunk,
+        )
+        found.update(str(r[0]) for r in await cursor.fetchall())
+    return found
+
+
+async def _metadata_present(db, pid: str) -> bool:
+    cursor = await db.execute("SELECT 1 FROM memory_metadata WHERE memory_id = ?", (pid,))
+    return await cursor.fetchone() is not None
+
+
 async def _confirmed_leftover(db, pid: str) -> bool:
     """Re-check, under the id lock, that *pid* is still a licensed delete: no
     metadata, no full text (the memory may have been saved again), and a
     completed record."""
-    cursor = await db.execute("SELECT 1 FROM memory_metadata WHERE memory_id = ?", (pid,))
-    if await cursor.fetchone() is not None or await _full_text_present(db, pid):
+    if await _metadata_present(db, pid) or await _full_text_present(db, pid):
         return False
     return await _delete_record(db, pid) == "completed"
 
@@ -363,6 +393,26 @@ async def run_reconcile(
     candidates = [pid for pid, _ in ghosts if records.get(pid) == "none"]
     open_record_ghosts = sum(1 for r in records.values() if r == "open")
     ghosts = [(pid, coll) for pid, coll in ghosts if records.get(pid) == "completed"]
+    # A licensed leftover whose full text is still there is kept and listed
+    # (it may have come back); sorting it out BEFORE the budget means kept
+    # leftovers can never take the slots mirror repair needs. The under-lock
+    # re-check below stays the final guard.
+    leftover_kept_fts: list[str] = []
+    full_text_lookup_failed = False
+    if ghosts:
+        try:
+            with_text = await _ids_with_full_text(db, [pid for pid, _ in ghosts])
+            # Metadata back as well means an ordinary memory, not a leftover:
+            # neither listed nor deleted (the snapshot above may be stale).
+            kept = [pid for pid, _ in ghosts if pid in with_text]
+            back = await _ids_with_metadata(db, kept) if kept else set()
+        except Exception:
+            logger.warning("reconcile: full-text lookup failed — no ghost deleted", exc_info=True)
+            full_text_lookup_failed = True
+            ghosts = []
+        else:
+            leftover_kept_fts = [pid for pid in kept if pid not in back]
+            ghosts = [(pid, coll) for pid, coll in ghosts if pid not in with_text]
     if candidates:
         logger.warning(
             "reconcile: kept %d metadata-less point(s) with no delete on record "
@@ -402,7 +452,6 @@ async def run_reconcile(
     # ── Repair: ghosts (export → point delete + stray-row sweep, per id) ──
     ghost_delete_failed = 0
     ghost_export_skipped = 0
-    leftover_kept_fts_present = 0
     deleted: list[str] = []
     if ghosts:
         now_iso = now_dt.isoformat()
@@ -419,8 +468,14 @@ async def run_reconcile(
                 async with memory_id_lock(pid):
                     try:
                         if not await _confirmed_leftover(db, pid):
-                            # metadata or full text came back, or the record changed
-                            leftover_kept_fts_present += await _full_text_present(db, pid)
+                            # metadata or full text came back, or the record changed.
+                            # A licensed leftover kept only because its full text is
+                            # still there is listed: it may be a deleted memory or one
+                            # that came back, and someone has to decide.
+                            if not await _metadata_present(db, pid) and await _full_text_present(
+                                db, pid
+                            ):
+                                leftover_kept_fts.append(pid)
                             continue
                     except Exception:
                         logger.warning(
@@ -540,9 +595,12 @@ async def run_reconcile(
         details["tombstones_skipped_no_deleter"] = tombstones_skipped_no_deleter
     if tombstone_query_failed:
         details["tombstone_query_failed"] = True
-    details["leftover_kept_fts_present"] = leftover_kept_fts_present
+    details["leftover_kept_fts_present"] = None if full_text_lookup_failed else len(leftover_kept_fts)
+    details["leftover_kept_sample"] = leftover_kept_fts[:_SAMPLE_CAP]
     if tombstone_lookup_failed:
         details["tombstone_lookup_failed"] = True
+    if full_text_lookup_failed:
+        details["full_text_lookup_failed"] = True
     status = (
         "partial"
         if (
@@ -554,6 +612,7 @@ async def run_reconcile(
             or tombstones_skipped_no_deleter
             or tombstone_query_failed
             or tombstone_lookup_failed
+            or full_text_lookup_failed
         )
         else "ok"
     )
