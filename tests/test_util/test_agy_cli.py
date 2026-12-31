@@ -514,6 +514,29 @@ async def test_an_output_pipe_that_fails_mid_read_is_a_failed_run_not_an_excepti
     assert result.outcome == agy_cli.FAILED and "unreadable" in result.detail
 
 
+async def test_a_pre_run_helper_is_started_owned_so_a_cancel_during_its_start_is_delivered(
+    monkeypatch, tmp_path
+):
+    """A pre-run helper (version, usage, conversation cleanup) runs outside the
+    run's scope, so it starts owned from the moment it exists: a cancel during
+    its start drains its group, and the cancel is delivered."""
+    entered = asyncio.Event()
+
+    async def creating(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise agy_cli.ProcessCleanupUncertain("Process cleanup is unconfirmed") from None
+
+    monkeypatch.setattr(agy_cli, "spawn_owned", creating)
+    helper = asyncio.create_task(agy_cli._helper(["unused"], {}, tmp_path))
+    await asyncio.wait_for(entered.wait(), 30)
+    helper.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await helper
+
+
 async def test_a_cancel_during_start_is_delivered_when_cleanup_is_unconfirmed(
     fake, interpreter, monkeypatch
 ):

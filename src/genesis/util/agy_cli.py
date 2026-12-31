@@ -249,7 +249,9 @@ def write_workspace(root: Path, schema: dict, interpreter: str) -> tuple[Path, P
 async def _helper(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int | None, str, str]:
     """A short run with no model work: (exit code or None, stdout, stderr)."""
     try:
-        proc = await asyncio.create_subprocess_exec(
+        # Owned from the moment it exists, as the run is: a helper runs outside
+        # the run's scope, so a cancel during its start must drain its group.
+        proc = await spawn_owned(
             *args,
             cwd=cwd,
             env=env,
@@ -258,6 +260,13 @@ async def _helper(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int 
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+    except ProcessCleanupUncertain as exc:
+        if exc.process is not None:
+            kill_process_group(exc.process)
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError from exc
+        return None, "", ""
     except OSError:
         return None, "", ""
     try:
