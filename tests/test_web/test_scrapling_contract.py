@@ -18,6 +18,15 @@ import pytest
 
 # `genesis.web` re-exports a function named `fetch`, so import the module by path.
 fetch = importlib.import_module("genesis.web.fetch")
+egress = importlib.import_module("genesis.web.egress")
+
+
+@pytest.fixture(autouse=True)
+def _allow_the_fixture_server(monkeypatch):
+    """The fetch guard refuses loopback. This module fetches its own loopback
+    server on purpose, so 127.0.0.1 alone is allowed here, in tests only."""
+    real = egress.is_public
+    monkeypatch.setattr(egress, "is_public", lambda ip: ip == "127.0.0.1" or real(ip))
 
 
 @pytest.fixture
@@ -36,8 +45,12 @@ def real_fetch_server():
                 content_type = "text/html; charset=utf-8"
             elif self.path == "/error":
                 status = 503
-            elif self.path == "/private_redirect":
+            elif self.path in ("/private_redirect", "/alias_redirect", "/set_cookie"):
                 status = 302
+            elif self.path == "/echo":
+                body = (
+                    f"host={self.headers.get('Host')} cookie={self.headers.get('Cookie')}".encode()
+                )
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if self.path == "/brotli":
@@ -45,6 +58,12 @@ def real_fetch_server():
                 self.send_header("Content-Encoding", "br")
             if self.path == "/private_redirect":
                 self.send_header("Location", "/plain")
+            if self.path == "/alias_redirect":
+                # Another loopback address: refused on the hop, never connected.
+                self.send_header("Location", f"http://127.0.0.2:{self.server.server_port}/plain")
+            if self.path == "/set_cookie":
+                self.send_header("Set-Cookie", "sid=abc; Path=/")
+                self.send_header("Location", "/echo")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -68,10 +87,11 @@ async def test_installed_scrapling_fetches_real_http(real_fetch_server, path):
     result = await fetch.WebFetcher(timeout_s=5).fetch(f"{real_fetch_server}/{path}")
     assert result.client == "scrapling", "fallback must not hide an import failure"
     if path == "private_redirect":
-        # Scrapling 0.5.1 defaults to safe redirects; never disable that for a fixture.
-        assert result.status_code == 0
-        assert "Redirect to internal IP" in result.error
-        assert not result.text
+        # The guard follows redirects itself, judging each hop. This module allows
+        # 127.0.0.1 (its own server), so the relative hop is followed.
+        assert result.status_code == 200
+        assert result.error is None
+        assert "café — 日本語" in result.text
     elif path == "error":
         assert result.status_code == 503
         assert result.error == "HTTP 503"
@@ -136,3 +156,43 @@ def test_available_scrapling_logs_nothing(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="genesis.web.fetch"):
         fetch.WebFetcher()
     assert not [r for r in caplog.records if "Scrapling is unavailable" in r.getMessage()]
+
+
+async def test_a_redirect_to_an_unchecked_loopback_address_is_refused(real_fetch_server):
+    result = await fetch.WebFetcher(timeout_s=5).fetch(f"{real_fetch_server}/alias_redirect")
+    assert result.client == "scrapling"
+    assert result.error.startswith("destination not allowed: ")
+    assert not result.text
+
+
+async def test_cookies_set_on_one_hop_are_sent_on_the_next(real_fetch_server):
+    result = await fetch.WebFetcher(timeout_s=5).fetch(f"{real_fetch_server}/set_cookie")
+    assert result.error is None
+    assert "cookie=sid=abc" in result.text
+
+
+async def test_curl_connects_to_the_checked_address_whatever_the_name(
+    real_fetch_server, monkeypatch
+):
+    """The name below exists nowhere: only the pin can take curl to the fixture server,
+    and the request still names the host it was given."""
+
+    async def resolve(host, port):
+        return ["127.0.0.1"] if host == "pinned.invalid" else []
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    port = real_fetch_server.rsplit(":", 1)[1]
+    result = await fetch.WebFetcher(timeout_s=5).fetch(f"http://pinned.invalid:{port}/echo")
+    assert result.error is None
+    assert f"host=pinned.invalid:{port}" in result.text
+
+
+def test_a_runners_proxy_environment_does_not_reach_these_tests():
+    """tests/test_web/conftest.py clears every proxy variable, so an inherited
+    proxy cannot route the fixture server's requests elsewhere."""
+    import os
+
+    from tests.test_web.conftest import PROXY_VARIABLES
+
+    assert len(PROXY_VARIABLES) == 8
+    assert [name for name in PROXY_VARIABLES if name in os.environ] == []

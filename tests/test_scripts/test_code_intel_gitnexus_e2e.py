@@ -156,6 +156,7 @@ def register_scope(context, data):
     prefix = ['/bin/bash','--noprofile','--norc','-p','-c',
         'exec 8>"$1"; /usr/bin/flock -n 8 || exit 75; shift; exec "$@"','--',str(lock)]
     env = dict(os.environ,**environment)
+    env["GENESIS_GITNEXUS_INDEXING"] = "1"
     env.update(CODE_INTEL_WORKLOAD_SLICE='1',CODE_INTEL_INDEX_DISABLE='0',CODE_INTEL_GITNEXUS_MEMORY_MAX='8G',
         CODE_INTEL_FAKE_LOADAVG='0',CODE_INTEL_FAKE_IOWAIT='0',CODE_INTEL_WATCHDOG_INTERVAL='.02',
         CODE_INTEL_WATCHDOG_WARMUP_INTERVAL='.02',GITNEXUS_FIXTURE_DB=str(queue.database_path()),

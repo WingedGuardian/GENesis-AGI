@@ -206,7 +206,16 @@ All providers exhausted
     ▼ (hourly expiry job, `dead_letter_expiry`)
     └── older than its TTL → status: "expired"
         (1h for judge calls, 6h for other exhausted chains, 72h otherwise)
+    │
+    ▼ (same job, after expiry)
+    └── finished ("expired" or "replayed") and written more than
+        FINISHED_RETENTION_DAYS (7) days ago → row deleted
+        (batches of 200, secure_delete on; pending rows are never deleted)
 ```
+
+Each row holds the failed call's full prompt, so finished rows are deleted
+after a week rather than kept for good. Seven days matches the widest range
+of the dashboard's Errors view, which lists rows of any status.
 
 Pending rows feed the health snapshot: the queue depth, the "stuck" alert
 (rows pending past their TTL) and the enqueue-rate storm alert. The recovery
@@ -235,6 +244,19 @@ When `EXCEEDED`: paid providers are skipped (free tier always available).
 
 Why three periods: a single monthly limit can be exhausted on day one.
 Three periods prevent daily spikes while preserving monthly capacity.
+
+The periods sum `cost_events`, so the gate sees only what was recorded. A paid
+call is priced in this order (`LiteLLMDelegate._price_paid_call`): the amount
+the provider reports it billed (OpenRouter returns it on every response; on a
+bring-your-own-key call, OpenRouter's fee plus the upstream provider's bill),
+recorded as billed unless it is $0 for a call that used tokens; otherwise
+litellm's price, when it is a positive finite number; otherwise the provider's
+model-profile rates, when they give a positive price. With none of those, or
+with no usage object to count tokens from, the cost is recorded as unknown,
+which still writes a `cost_events` row and logs a warning (the router's
+`provider.cost_unknown` event fires when the call reports output tokens). A
+paid call records a known $0 only when it used no tokens; a provider marked
+`free` always records $0 (#6261).
 
 ---
 
@@ -284,8 +306,10 @@ Asyncio serialization is cheap. Without it, thundering herd after a primary fail
 cascades to every fallback simultaneously. One failing provider becomes three.
 
 **Why DLQ over drop?**
-Non-critical operations (reflection, surplus) tolerate delayed execution. DLQ ensures
-nothing is permanently lost without explicit expiration policy.
+A failure that leaves no trace cannot be counted or alerted on. The DLQ keeps a
+record of every exhausted chain for a week, long enough for the health
+snapshot's alerts and the dashboard's Errors view, and then deletes it. It does
+not keep the work for later: nothing replays a row.
 
 ---
 

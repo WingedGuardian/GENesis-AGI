@@ -117,11 +117,22 @@ async def get_active_foreground(
 #: How a session ENDED. ``unreported`` = it exited cleanly and nothing said
 #: whether it did its job; ``parked`` = stopped for a rate limit, resumed later.
 OUTCOMES = frozenset(
-    {"finished", "blocked", "failed", "partial", "unreported", "expired", "parked"}
+    {
+        "finished",
+        "blocked",
+        "failed",
+        "partial",
+        "unreported",
+        "expired",
+        "parked",
+        "refused",
+    }
 )
 #: The outcome a terminal status implies when the writer judged nothing, so a
 #: terminal row can never be left unjudged by a writer that forgot the field.
 _DEFAULT_OUTCOME = {"completed": "unreported", "failed": "failed", "expired": "expired"}
+#: Every status in which a session has ended.
+TERMINAL_STATUSES = frozenset(_DEFAULT_OUTCOME)
 
 
 async def update_status(
@@ -173,7 +184,7 @@ async def update_status(
         outcome_reason = outcome_reason or f"invalid_outcome:{outcome}"
         outcome = None
     guard = " AND status = 'active'" if only_if_active else ""
-    if status in ("completed", "failed", "expired"):
+    if status in TERMINAL_STATUSES:
         cursor = await db.execute(
             "UPDATE cc_sessions SET status = ?, completed_at = ?, outcome = ?,"
             " outcome_reason = ? WHERE id = ?" + guard,
@@ -365,8 +376,9 @@ async def query_active(db: aiosqlite.Connection) -> list[dict]:
 
 #: Outcomes that mean a background session STOPPED without doing its job.
 #: ``parked`` resumes on its own and ``unreported`` is a clean exit with no
-#: verdict, so neither is a stop.
-STOP_OUTCOMES = ("failed", "partial", "blocked", "expired")
+#: verdict, so neither is a stop. ``refused`` is one: the model declined the
+#: ask and its refusal text is not a deliverable.
+STOP_OUTCOMES = ("failed", "partial", "blocked", "expired", "refused")
 
 
 async def list_unpaged_stops(

@@ -118,6 +118,18 @@ async def test_empty_cleaned_subject_refuses_and_enqueues_nothing(db, subject):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subject", ["A relayed session acted on your behalf", "Genesis disk cleanup", "Genesis disk cleanup "],
+)
+async def test_an_owner_alert_subject_is_refused_and_enqueues_nothing(db, subject):
+    # The owner alerts' subjects are Genesis's own (outreach_send refuses them too).
+    await mp.create(db, id="p1", email="a@example.com", created_at=_TS, updated_at=_TS)
+    out = await _call("p1", subject=subject)
+    assert out["status"] == "refused" and out["code"] == "reserved_subject"
+    assert await po.drain(db, now="2099-01-01T00:00:00") == []
+
+
+@pytest.mark.asyncio
 async def test_empty_store_no_adapter_is_clean_noop(db):
     # Fresh clone: no adapter (pipeline=None) and an empty prospect table.
     out = await _call("anything")

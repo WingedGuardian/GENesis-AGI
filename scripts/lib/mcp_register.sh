@@ -33,8 +33,7 @@
 # and overwrites it, so `GENESIS_GREP_MCP_URL=""` — the spelling an operator
 # reaches for to decline — would silently register the public endpoint anyway.
 # With `-`, an explicitly empty value survives and _register_mcp_http skips.
-# This matters more than for the other servers: the other two user-scope
-# entries are local binaries, this is the first that sends a query off-box,
+# Unlike local binaries, this endpoint sends a query off-box,
 # and user scope means it is present in EVERY Claude Code project on the
 # machine. Declining must actually work.
 GENESIS_GREP_MCP_URL="${GENESIS_GREP_MCP_URL-https://mcp.grep.app}"
@@ -90,6 +89,41 @@ except Exception:
 else:
     print("1" if sys.argv[1] in cfg.get("mcpServers", {}) else "")
 PYEOF
+}
+
+# The installer owns the project template, not registrations across other
+# projects. Surface inherited launchers without rewriting the user's account.
+_warn_legacy_graph_clients() {
+    local warnings
+    # _warn_local_scope_shadow includes paths and commands. Deploy summaries
+    # only need fixed provider names and the scopes the operator should check.
+    warnings="$(python3 -I -S - <<'PYEOF' 2>/dev/null
+import json
+from pathlib import Path
+
+try:
+    cfg = json.loads((Path.home() / ".claude.json").read_text())
+except FileNotFoundError:
+    raise SystemExit(0)
+for name in ("gitnexus", "codebase-memory-mcp"):
+    scopes = []
+    if name in (cfg.get("mcpServers") or {}):
+        scopes.append("user scope")
+    if any(name in (p.get("mcpServers") or {}) for p in (cfg.get("projects") or {}).values()):
+        scopes.append("project-local scope")
+    if scopes:
+        print(f"WARNING: {name} remains registered in ~/.claude.json ({', '.join(scopes)}). "
+              "Raw commands can bypass managed limits and disablement. "
+              "See docs/reference/codebase-managed.md#retire-legacy-graph-clients.")
+PYEOF
+)" || warnings="WARNING: could not check ~/.claude.json for legacy graph clients."
+    if [ -n "$warnings" ]; then
+        printf '%s\n' "$warnings"
+        # update.sh keeps only the tail of bootstrap's stdout.
+        if [[ -n "${GENESIS_DEPLOY_SUMMARY:-}" && "${_bootstrap_owns_summary:-0}" != 1 ]]; then
+            printf '%s\n' "$warnings" >> "$GENESIS_DEPLOY_SUMMARY" || true
+        fi
+    fi
 }
 
 # A shared provider remains usable even when bootstrap cannot find its binary.

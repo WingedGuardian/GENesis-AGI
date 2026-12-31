@@ -41,6 +41,11 @@ exemptions.
   who can allowlist that finding; do not rewrite the branch to remove it.
 - **Keep "Allow edits by maintainers" enabled** where GitHub offers it, so
   maintainers can push a fix or a merge of `main` to the branch.
+- **Say what you knowingly built differently, and why.** In the pull request
+  body, under a `## Known gaps` heading, list each point of the linked issue
+  that the change does not build as written, with the reason, or write
+  `None.`, only after checking the change against each point. A maintainer
+  reads it before asking for changes.
 
 ## Deploy and working-tree boundary
 

@@ -91,7 +91,8 @@ Use `genesis-health` for live status and `genesis-memory` for recall. Recall
 may update Genesis retrieval-use metadata; this is expected and does not make
 the conversation a Genesis session.
 
-The project also configures `gitnexus` through `.claude/mcp/run-gitnexus`,
+GitNexus is disabled by default. The project keeps a rollback profile using
+`.claude/mcp/run-gitnexus`,
 which enforces the repository's installed-version and Node compatibility pin.
 Its explicit 15-tool catalog excludes source-editing `rename` and group-metadata
 `group_sync`. The retained tools include raw Cypher and can have incidental

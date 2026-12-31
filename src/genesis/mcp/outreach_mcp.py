@@ -247,16 +247,17 @@ async def outreach_send(
             )
         else:
             logger.warning("Thread %s not found for recipient lookup", thread_id)
-    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+    from genesis.outreach.types import OWNER_ALERT_SUBJECTS
 
-    if clean_header(subject or "") == OWNER_RELAY_ALERT_SUBJECT:
-        # Reserved for the owner-relay alert, the one email the autonomy gate lets
-        # through: no session may send one that looks like it, on any channel,
-        # since an empty channel resolves to the install's preference later.
+    if clean_header(subject or "") in OWNER_ALERT_SUBJECTS:
+        # Reserved for the owner alerts (the relay alert and the disk notice), the
+        # emails the autonomy gate lets through: no session may send one that
+        # looks like them, on any channel, since an empty channel resolves to the
+        # install's preference later.
         return json.dumps({
             "status": "refused",
             "code": "reserved_subject",
-            "message": "That subject is reserved for Genesis's own relay alerts.",
+            "message": "That subject is reserved for Genesis's own owner alerts.",
         })
     if channel == "email" and not clean_header(subject or ""):
         # Whoever writes the email writes its subject, in the same step. A
@@ -498,6 +499,16 @@ async def marketing_send(prospect_id: str, subject: str, body: str) -> str:
     subject = (subject or "").strip()
     if not clean_header(subject):
         return json.dumps({"status": "refused", "reason": "subject_required"})
+    from genesis.outreach.types import OWNER_ALERT_SUBJECTS
+
+    if clean_header(subject) in OWNER_ALERT_SUBJECTS:
+        # As in outreach_send: an owner alert's subject is Genesis's own. A row
+        # under it would also hold back a real disk notice for a day.
+        return json.dumps({
+            "status": "refused",
+            "code": "reserved_subject",
+            "message": "That subject is reserved for Genesis's own owner alerts.",
+        })
     body = body or ""
     message = f"{subject}\n\n{body}" if subject else body
 

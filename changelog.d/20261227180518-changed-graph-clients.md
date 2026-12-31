@@ -1,0 +1,1 @@
+- Fresh installs and updates stop installing GitNexus and registering graph readers. The Codex GitNexus profile stays disabled for rollback. Review existing account-level and local overrides using the [upgrade checklist](docs/reference/codebase-managed.md#retire-legacy-graph-clients).

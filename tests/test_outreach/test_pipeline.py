@@ -1810,12 +1810,16 @@ async def test_reply_preserves_full_thread_subject_in_mime(config, db, monkeypat
         ("alert", "relay", "stranger@example.com", True),
         ("alert", "Weekly report", None, True),
         ("notification", "relay", None, True),
+        # The disk notice is the other owner alert (#6183): the same rule.
+        ("alert", "disk", None, False),
+        ("alert", "disk", "stranger@example.com", True),
+        ("notification", "disk", None, True),
     ],
 )
 async def test_only_a_relay_alert_to_the_owner_skips_the_email_gate(
     config, db, monkeypatch, category, subject, validated, gated,
 ):
-    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+    from genesis.outreach.types import OWNER_DISK_NOTICE_SUBJECT, OWNER_RELAY_ALERT_SUBJECT
 
     pipe, smtp = _smtp_pipe(monkeypatch, config, db, None)
     pipe._recipients = {"email": "owner@example.com"}
@@ -1824,7 +1828,9 @@ async def test_only_a_relay_alert_to_the_owner_skips_the_email_gate(
     pipe.set_autonomy_gate(held)
     result = await pipe.submit(OutreachRequest(
         category=OutreachCategory(category), topic="t",
-        email_subject=OWNER_RELAY_ALERT_SUBJECT if subject == "relay" else subject,
+        email_subject={"relay": OWNER_RELAY_ALERT_SUBJECT, "disk": OWNER_DISK_NOTICE_SUBJECT}.get(
+            subject, subject,
+        ),
         context="A relayed session acted.", salience_score=1.0, channel="email",
         verbatim=True, validated_recipient=validated,
     ))

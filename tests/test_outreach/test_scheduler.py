@@ -842,6 +842,39 @@ async def test_drain_falls_back_to_any_configured_owner_channel_for_a_relay_aler
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("queued", "message", "configured", "channel", "text"),
+    [
+        # Telegram is the owner's preference but unreachable here: email takes it.
+        ("telegram", "a &amp; b", {"email"}, "email", "a & b"),
+        ("email", "a & b", {"telegram"}, "telegram", "a &amp; b"),
+        ("telegram", "a &amp; b", {"telegram", "email"}, "telegram", "a &amp; b"),
+    ],
+)
+async def test_drain_routes_the_disk_notice_as_an_owner_alert(
+    config, db, queued, message, configured, channel, text
+):
+    from genesis.db.crud import pending_outreach
+    from genesis.outreach.types import OWNER_DISK_NOTICE_SUBJECT
+
+    # Trailing space: the drain normalizes the subject as the pipeline does.
+    await pending_outreach.enqueue(
+        db, message=message, category="alert", channel=queued,
+        email_subject=OWNER_DISK_NOTICE_SUBJECT + " ",
+    )
+    pipeline = _drain_pipeline(OutreachStatus.DELIVERED)
+    pipeline.channel_configured = lambda name: name in configured
+    scheduler = OutreachScheduler(pipeline, AsyncMock(), AsyncMock(), config, db)
+
+    await scheduler._drain_pending_job()
+
+    req = pipeline.submit.call_args[0][0]
+    assert req.channel == channel and req.context == text
+    # One retry owner, its queue row: no second copy in deferred recovery.
+    assert req.defer_retry is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("queued", "configured", "sent"),
     [
         ("email", set(), "telegram"),
