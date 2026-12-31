@@ -136,88 +136,101 @@ class TestWebFetch:
             mock.return_value.fetch = AsyncMock(return_value=mock_result)
             result = await _impl_web_fetch("https://example.com", "httpx", 50000)
 
-        mock.return_value.fetch.assert_awaited_once_with(
-            "https://example.com", max_chars=50000, client="httpx",
-        )
+        call = mock.return_value.fetch.call_args
+        assert call.args == ("https://example.com",)
+        assert call.kwargs["max_chars"] == 50000
+        assert call.kwargs["client"] == "httpx"
+        # The entry check's verdict goes down, so the fetch connects to what it judged.
+        assert call.kwargs["checked"].url == "https://example.com"
         assert result["backend_used"] == "httpx"
 
     @pytest.mark.asyncio
-    async def test_auto_escalates_to_crawl4ai_on_challenge(self):
-        """When Scrapling gets a 403 and Ladder is unavailable, should try Crawl4AI."""
+    async def test_auto_returns_the_webfetcher_result_on_a_challenge(self):
+        """The browser backend is off: a challenge page is WebFetcher's own result."""
+        import sys
+        from unittest.mock import MagicMock
+
+        from genesis.mcp.health import web_tools
+
         challenge_result = FetchResult(
             url="https://protected.com",
             text="cloudflare challenge",
             title="",
             status_code=403,
             client="scrapling",
+        )
+        fake = MagicMock()
+        with (
+            patch.dict(sys.modules, {"crawl4ai": fake}),
+            patch("genesis.mcp.health.web_tools._get_fetcher") as mock_fetcher,
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", return_value=None),
+        ):
+            mock_fetcher.return_value.fetch = AsyncMock(return_value=challenge_result)
+            result = await _impl_web_fetch("https://protected.com", "auto", 50000)
+
+        assert not hasattr(web_tools, "_try_crawl4ai")
+        fake.AsyncWebCrawler.assert_not_called()
+        assert result["backend_used"] == "scrapling"
+        assert result["status_code"] == 403
+        assert result["content"] == "cloudflare challenge"
+        assert "needs a browser" in result["error"] and "not available" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_auto_an_ordinary_page_carries_no_browser_note(self):
+        ok = FetchResult(
+            url="https://example.com", text="A" * 1000, title="", status_code=200, client="scrapling"
         )
         with (
             patch("genesis.mcp.health.web_tools._get_fetcher") as mock_fetcher,
-            patch("genesis.mcp.health.web_tools._try_ladder_fetch", return_value=None),
-            patch("genesis.mcp.health.web_tools._try_crawl4ai") as mock_crawl,
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", return_value=None),
         ):
-            mock_fetcher.return_value.fetch = AsyncMock(return_value=challenge_result)
-            mock_crawl.return_value = {
-                "url": "https://protected.com",
-                "title": "Real Page",
-                "content": "JS rendered content",
-                "backend_used": "crawl4ai",
-                "status_code": 200,
-                "truncated": False,
-                "error": None,
-                "latency_ms": 2000.0,
-            }
-            result = await _impl_web_fetch("https://protected.com", "auto", 50000)
-
-        assert result["backend_used"] == "crawl4ai"
-        assert result["content"] == "JS rendered content"
+            mock_fetcher.return_value.fetch = AsyncMock(return_value=ok)
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["error"] is None
 
     @pytest.mark.asyncio
-    async def test_auto_uses_ladder_before_crawl4ai_on_challenge(self):
-        """When Scrapling gets a challenge, Ladder should be tried before Crawl4AI."""
-        challenge_result = FetchResult(
-            url="https://protected.com",
-            text="cloudflare challenge",
-            title="",
-            status_code=403,
-            client="scrapling",
-        )
-        with patch("genesis.mcp.health.web_tools._get_fetcher") as mock_fetcher:
-            mock_fetcher.return_value.fetch = AsyncMock(return_value=challenge_result)
-            with patch("genesis.mcp.health.web_tools._try_ladder_fetch") as mock_ladder:
-                mock_ladder.return_value = {
-                    "url": "https://protected.com",
-                    "title": "",
-                    "content": "Ladder bypassed content",
-                    "backend_used": "ladder",
-                    "status_code": 200,
-                    "truncated": False,
-                    "error": None,
-                    "latency_ms": 500.0,
-                }
-                with patch("genesis.mcp.health.web_tools._try_crawl4ai") as mock_crawl:
-                    result = await _impl_web_fetch("https://protected.com", "auto", 50000)
+    async def test_the_ladder_backend_is_retired(self):
+        from genesis.mcp.health import web_tools
 
-        assert result["backend_used"] == "ladder"
-        assert result["content"] == "Ladder bypassed content"
-        mock_crawl.assert_not_called()  # Ladder succeeded, Crawl4AI should not be tried
+        assert not hasattr(web_tools, "_try_ladder_fetch")
+        result = await _impl_web_fetch("https://example.com", "ladder", 50000)
+        assert result["error"].startswith("Unknown backend 'ladder'. Use: ")
+        listed = result["error"].split("Use: ", 1)[1]
+        assert "ladder" not in listed
+        for name in ("auto", "tinyfish", "scrapling", "httpx", "firecrawl"):
+            assert name in listed
 
     @pytest.mark.asyncio
-    async def test_explicit_crawl4ai_backend(self):
-        with patch("genesis.mcp.health.web_tools._try_crawl4ai") as mock:
-            mock.return_value = {
-                "url": "https://spa.com",
-                "title": "SPA",
-                "content": "Rendered markdown",
-                "backend_used": "crawl4ai",
-                "status_code": 200,
-                "truncated": False,
-                "error": None,
-                "latency_ms": 3000.0,
-            }
+    async def test_the_browser_backend_is_not_available(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock
+
+        from genesis.web import egress
+
+        lookups: list[str] = []
+
+        async def resolve(host, port):
+            lookups.append(host)
+            return []
+
+        monkeypatch.setattr(egress, "_resolve", resolve)
+        fake = MagicMock()
+        with (
+            patch.dict(sys.modules, {"crawl4ai": fake}),
+            patch("genesis.mcp.health.web_tools._get_fetcher") as mock_fetcher,
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch", new_callable=AsyncMock) as tinyfish,
+        ):
+            mock_fetcher.return_value.fetch = AsyncMock()
             result = await _impl_web_fetch("https://spa.com", "crawl4ai", 50000)
-        assert result["backend_used"] == "crawl4ai"
-        assert result["content"] == "Rendered markdown"
+        assert result == {
+            "url": "https://spa.com",
+            "error": "the browser backend (crawl4ai) is not available in this version",
+            "backend_used": "crawl4ai",
+        }
+        fake.AsyncWebCrawler.assert_not_called()
+        mock_fetcher.return_value.fetch.assert_not_awaited()
+        tinyfish.assert_not_awaited()
+        assert lookups == []
 
     @pytest.mark.asyncio
     async def test_unknown_backend_error(self):
@@ -490,7 +503,7 @@ class TestFirecrawlBackend:
         monkeypatch.setattr(fc, "scrape", fake_scrape)
 
         class _ChallengedFetcher:
-            async def fetch(self, url, max_chars=50000):
+            async def fetch(self, url, max_chars=50000, checked=None):
                 from types import SimpleNamespace
 
                 return SimpleNamespace(
@@ -505,13 +518,9 @@ class TestFirecrawlBackend:
 
         with (
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
-            patch("genesis.mcp.health.web_tools._try_ladder_fetch") as lf,
-            patch("genesis.mcp.health.web_tools._try_crawl4ai") as cf,
             patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
         ):
             tf.return_value = None
-            lf.return_value = None
-            cf.return_value = None
             gf.return_value = _ChallengedFetcher()
             result = await _impl_web_fetch("https://hard.example", "auto", 50000)
         assert called == [], "exhausted auto chain must not burn paid credits"
@@ -573,3 +582,254 @@ async def test_tinyfish_snippets_carry_the_untrusted_content_boundary(monkeypatc
     snippet = out["results"][0]["snippet"]
     assert "<external-content" in snippet
     assert "ignore previous instructions" in snippet
+
+
+# ── Destination guard: refused before any backend runs ───────────────────
+
+_WT = "genesis.mcp.health.web_tools"
+_NON_PUBLIC = [
+    "http://127.0.0.1:5000/api/genesis/health",
+    "[::1]:5000/x",
+    "http://100.64.0.1/",
+    "169.254.169.254/latest/meta-data",
+    "http://[::ffff:127.0.0.1]/",
+]
+
+
+def _assert_refusal(result: dict) -> None:
+    assert result["error"].startswith("destination not allowed: ")
+    # A refusal is not a page: an anti-bot status would read as one that needs a browser.
+    assert result.get("status_code") not in (403, 429, 503)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["auto", "tinyfish", "scrapling", "httpx", "firecrawl"])
+@pytest.mark.parametrize("url", _NON_PUBLIC)
+async def test_web_fetch_refuses_a_non_public_destination_before_any_backend(backend, url):
+    with (
+        patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock) as tinyfish,
+        patch(f"{_WT}._get_fetcher") as get_fetcher,
+        patch(f"{_WT}._try_firecrawl_fetch", new_callable=AsyncMock) as firecrawl,
+    ):
+        get_fetcher.return_value.fetch = AsyncMock()
+        result = await _impl_web_fetch(url, backend, 50000)
+    _assert_refusal(result)
+    for backend_mock in (tinyfish, firecrawl, get_fetcher.return_value.fetch):
+        backend_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_hands_the_backend_the_checked_url():
+    with patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock, return_value={"content": "ok"}) as tinyfish:
+        await _impl_web_fetch("HTTPS://Example.COM/a?b=1", "auto", 50000)
+    tinyfish.assert_awaited_once_with("https://example.com/a?b=1", 50000)
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_moves_refused_urls_into_errors(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={
+        "results": [{"url": "https://example.com/a", "text": "page a"}],
+        "errors": [{"url": "https://example.com/c", "error": "timeout"}],
+    })
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["example.com/a", "http://127.0.0.1:5000/x", "https://example.com/c"])
+    fetch.assert_awaited_once_with(["https://example.com/a", "https://example.com/c"])
+    assert [r["url"] for r in out["results"]] == ["https://example.com/a"]
+    refused = [e for e in out["errors"] if e["url"] == "http://127.0.0.1:5000/x"]
+    assert len(refused) == 1 and refused[0]["error"].startswith("destination not allowed: ")
+    assert {"url": "https://example.com/c", "error": "timeout"} in out["errors"]
+    assert all(e.get("status_code") not in (403, 429, 503) for e in out["errors"])
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_keeps_its_refusal_rows_when_the_backend_fails(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(side_effect=RuntimeError("backend down"))
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["http://127.0.0.1:5000/x", "https://example.com/a"])
+    assert out["error"] == "TinyFish multi-fetch failed: backend down"
+    assert [e["url"] for e in out["errors"]] == ["http://127.0.0.1:5000/x"]
+    assert out["errors"][0]["error"].startswith("destination not allowed: ")
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_with_every_url_refused_calls_no_backend(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock()
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["http://127.0.0.1/", "http://192.168.1.1/"])
+    fetch.assert_not_awaited()
+    assert out["results"] == []
+    assert [e["url"] for e in out["errors"]] == ["http://127.0.0.1/", "http://192.168.1.1/"]
+    assert all(e["error"].startswith("destination not allowed: ") for e in out["errors"])
+    assert "error" not in out
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_checks_its_urls_concurrently(monkeypatch):
+    """Each URL's lookup starts before any finishes: the batch is not resolved one by one."""
+    import asyncio
+
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+    from genesis.web import egress
+
+    started: list[str] = []
+    all_started = asyncio.Event()
+
+    async def slow_resolve(host, port):
+        started.append(host)
+        if len(started) == 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=5)
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", slow_resolve)
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={"results": [], "errors": []})
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    await _impl_web_fetch_multi(["a.example", "b.example", "c.example"])
+    assert sorted(started) == ["a.example", "b.example", "c.example"]
+    fetch.assert_awaited_once_with(["https://a.example", "https://b.example", "https://c.example"])
+
+
+@pytest.mark.asyncio
+async def test_a_5000_digit_host_is_a_refusal_on_the_single_path():
+    with patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock) as tinyfish:
+        result = await _impl_web_fetch("http://" + "1" * 5000 + "/", "auto", 50000)
+    _assert_refusal(result)
+    tinyfish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_5000_digit_host_is_one_errors_row_on_the_batch_path(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={"results": [{"url": "https://example.com/a", "text": "a"}], "errors": []})
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    long_url = "http://" + "1" * 5000 + "/"
+    out = await _impl_web_fetch_multi(["https://example.com/a", long_url])
+    fetch.assert_awaited_once_with(["https://example.com/a"])
+    assert [e["url"] for e in out["errors"]] == [long_url]
+    assert out["errors"][0]["error"].startswith("destination not allowed: ")
+
+
+@pytest.mark.asyncio
+async def test_a_batch_check_that_errors_unexpectedly_becomes_an_errors_row(monkeypatch):
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+    from genesis.web import egress
+
+    async def broken(host, port):
+        if host == "broken.example":
+            raise RuntimeError("resolver fell over")
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", broken)
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={"results": [], "errors": []})
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["https://ok.example/", "https://broken.example/"])
+    fetch.assert_awaited_once_with(["https://ok.example/"])
+    assert [e["url"] for e in out["errors"]] == ["https://broken.example/"]
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_backend_is_handed_the_url_with_dot_segments_removed():
+    shape = "https://public.example/../../../http://other.example/x"
+    with patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock, return_value={"content": "x"}) as tinyfish:
+        await _impl_web_fetch(shape, "tinyfish", 50000)
+    tinyfish.assert_awaited_once_with("https://public.example/http://other.example/x", 50000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["auto", "scrapling"])
+async def test_web_fetch_resolves_once_and_hands_the_verdict_down(backend, monkeypatch):
+    from genesis.web import egress
+
+    calls: list[str] = []
+
+    async def resolve(host, port):
+        calls.append(host)
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    fetched = FetchResult(url="https://example.com/a", text="ok", status_code=200, client="scrapling")
+    with (
+        patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock, return_value=None),
+        patch(f"{_WT}._get_fetcher") as get_fetcher,
+    ):
+        get_fetcher.return_value.fetch = AsyncMock(return_value=fetched)
+        await _impl_web_fetch("https://example.com/a", backend, 50000)
+    checked = get_fetcher.return_value.fetch.call_args.kwargs["checked"]
+    assert checked.addresses == ("93.184.216.34",)
+    assert calls == ["example.com"]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_guard_lookup_is_a_timeout_before_any_backend(monkeypatch):
+    import asyncio
+
+    from genesis.mcp.health import web_tools
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stall(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stall)
+    monkeypatch.setattr(web_tools, "_CHECK_TIMEOUT_S", 0.05)
+    with (
+        patch(f"{_WT}._try_tinyfish_fetch", new_callable=AsyncMock) as tinyfish,
+        patch(f"{_WT}._get_fetcher") as get_fetcher,
+    ):
+        get_fetcher.return_value.fetch = AsyncMock()
+        result = await _impl_web_fetch("https://stall.example/", "auto", 50000)
+    # The lookup was bounded by the tool's own timeout: the error names it.
+    assert "timed out" in result["error"] and "took over 0.05 s" in result["error"]
+    assert not result["error"].startswith("destination not allowed")
+    tinyfish.assert_not_awaited()
+    get_fetcher.return_value.fetch.assert_not_awaited()
+
+
+def test_the_guard_lookup_bound_is_the_fetchers_timeout():
+    import importlib
+
+    from genesis.mcp.health import web_tools
+
+    fetch_module = importlib.import_module("genesis.web.fetch")
+    assert web_tools._CHECK_TIMEOUT_S == fetch_module._DEFAULT_TIMEOUT
+
+
+
+@pytest.mark.asyncio
+async def test_multi_fetch_a_stalled_lookup_is_a_timeout_not_a_refusal(monkeypatch):
+    import asyncio
+
+    from genesis.mcp.health import web_tools
+    from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+    from genesis.web import egress
+
+    never = asyncio.Event()
+
+    async def stalled(host, port):
+        await never.wait()
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", stalled)
+    monkeypatch.setattr(web_tools, "_CHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setenv("API_KEY_TINYFISH", "test-key")
+    fetch = AsyncMock(return_value={"results": [], "errors": []})
+    monkeypatch.setattr("genesis.providers.tinyfish_client.fetch", fetch)
+    out = await _impl_web_fetch_multi(["stall.example"])
+    assert len(out["errors"]) == 1
+    assert "destination not allowed" not in out["errors"][0]["error"]
+    fetch.assert_not_awaited()
