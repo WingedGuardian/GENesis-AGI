@@ -26,6 +26,7 @@ _skip_inside_cc = pytest.mark.skipif(
 @_skip_no_claude
 @_skip_inside_cc
 @pytest.mark.real_tool("claude")
+@pytest.mark.real_killpg
 async def test_real_cc_invocation():
     """Invoke claude -p with a trivial prompt and verify output parsing."""
     invoker = CCInvoker()
@@ -44,6 +45,7 @@ async def test_real_cc_invocation():
 @_skip_no_claude
 @_skip_inside_cc
 @pytest.mark.real_tool("claude")
+@pytest.mark.real_killpg
 async def test_real_cc_with_system_prompt():
     """Invoke claude -p with a system prompt."""
     invoker = CCInvoker()
