@@ -202,6 +202,19 @@ def test_the_card_renders_commit_text_as_text_only():
         assert f"s.deployedMark('{row}').text" in block, row
 
 
+def test_the_backup_tab_keeps_the_card_fresh_and_an_update_refreshes_it():
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[2] / "src" / "genesis" / "dashboard" / "webui" / "js" / "dashboard.js").read_text()
+    intervals = js[js.index("_TAB_INTERVALS: {") :][:1500]
+    backup_line = next(line for line in intervals.splitlines() if line.strip().startswith("backup:"))
+    assert "_deployedStateInterval" in backup_line
+    case = js[js.index('case "backup":') :][:600]
+    assert "this._deployedStateInterval = setInterval(() => this.fetchDeployedState()" in case
+    apply_ = js[js.index("async applyUpdate(") :][:6000]
+    assert apply_.count("this.fetchDeployedState()") >= 3, "every way an update ends refreshes the card"
+
+
 def test_the_page_drops_a_reading_it_could_not_refresh():
     from pathlib import Path
 

@@ -486,7 +486,7 @@
           memory:    [],
           knowledge: [],
           campaigns: ["_campaignsInterval"],
-          backup:    [],
+          backup:    ["_deployedStateInterval"],
           sessions:  ["_ccSessionsTabInterval"],
           "zero-drop": ["_zeroDropInterval"],
           board:     ["_boardInterval"],
@@ -724,6 +724,8 @@
             case "backup":
               if (first) { this.fetchBackupStatus(); this.fetchBackupConfig(); this.fetchUpdateStatus(); this.fetchUpdateProgress(); }
               this.fetchDeployedState();
+              // Kept fresh while the tab is open: an update or a deploy changes it.
+              this._deployedStateInterval = setInterval(() => this.fetchDeployedState(), 60000);
               break;
             case "sessions":
               if (first) { this.fetchSessionsTab(); }
@@ -2591,6 +2593,7 @@
               try { data = await resp.json(); } catch (e) { /* not JSON */ }
               alert("Failed: " + (data.error || "HTTP " + resp.status));
               this._updating = false;
+                this.fetchDeployedState();
               return;
             }
           } catch (e) { /* expected — server may restart */ }
@@ -2607,6 +2610,7 @@
                   && !prog.in_progress) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 return;
               }
@@ -2614,6 +2618,7 @@
               if (prog.failed && !prog.in_progress) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 return;
               }
@@ -2621,6 +2626,7 @@
               if (!prog.in_progress && prog.summary && prog.summary.startsWith("success")) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 await this.fetchHealth();
                 return;
@@ -2631,6 +2637,7 @@
                 if (resp && resp.ok) {
                   clearInterval(poll);
                   this._updating = false;
+                this.fetchDeployedState();
                   await this.fetchUpdateStatus();
                   await this.fetchHealth();
                   return;
@@ -2641,6 +2648,7 @@
                 if (seenInProgress || Date.now() - start > 30000) {
                   clearInterval(poll);
                   this._updating = false;
+                this.fetchDeployedState();
                   alert("Update process ended without completing.\nCheck server logs for status.");
                   await this.fetchUpdateStatus();
                   return;

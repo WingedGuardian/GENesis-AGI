@@ -49,6 +49,14 @@ _GUARDIAN_CONFIG = "guardian_remote.yaml"
 #: 20 s keeps a dashboard request bounded with room for a loaded one. A timeout
 #: reads as "unknown", never as in step.
 _STATUS_TIMEOUT_S = 20.0
+#: The reasons `deploy_code_only.sh status` withholds its bracket token for an
+#: ESTABLISHED difference (scripts/lib/deploy_status.sh, BRACKET_WHY). Its other
+#: reasons are inputs it could not read: those leave the step unknown.
+_OUT_OF_STEP = (
+    "HEAD's runtime files differ",
+    "since the boot, HEAD has held other runtime files",
+    "uncommitted runtime edits",
+)
 #: Git plumbing, bounded like deploy health's (genesis.observability.git_health).
 _GIT_TIMEOUT_S = 10
 _FIELD = "\x1f"
@@ -140,16 +148,20 @@ def _serving(repo: Path, core) -> dict:
             fields[key] = value.strip()
     detail = [ln.strip() for ln in out.splitlines() if ln.startswith("  ") and ln.strip()]
     bracket = fields.get("bracket", "")
-    in_step = None if commit is None else bracket.startswith("b1-")
+    why = bracket[len("unknown (") : -1] if bracket.startswith("unknown (") else ""
+    if commit is None:
+        in_step = None
+    elif bracket.startswith("b1-"):
+        in_step = True
+    else:
+        in_step = False if why.startswith(_OUT_OF_STEP) else None
     return {
         "commit": commit,
         "reason": None if commit else why,
         "head": fields.get("head"),
         "server_state": fields.get("server-state"),
         "in_step": in_step,
-        "not_in_step_because": (
-            bracket[len("unknown (") : -1] if bracket.startswith("unknown (") else None
-        ),
+        "not_in_step_because": why or None,
         "detail": detail,
     }
 
@@ -266,7 +278,9 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
         return out
     holds = engine["live"].get("holds")
     # None: the engine could not read what `live` holds; unknown, never "none".
-    held = None if holds is None else {h["branch"] for h in holds}
+    # A candidate is held only at its pinned head: re-pinned since the rebuild,
+    # live still holds the old one (deploy health compares the same pairs).
+    held = None if holds is None else {(h["branch"], h.get("head")) for h in holds}
     listed_names = {c["branch"] for c in engine["listed"]}
     origin_tree = _git(repo, "rev-parse", f"{_BASE_REF}^{{tree}}")
     origin_tree = origin_tree.strip() if origin_tree else None
@@ -276,12 +290,14 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
             "branch": c["branch"],
             "pr": c.get("pr"),
             "head": c["head"],
-            "held": None if held is None else c["branch"] in held,
+            "held": None if held is None else (c["branch"], c["head"]) in held,
             "content_in_main": _content_in_main(repo, c["head"], origin_tree),
         }
         for c in engine["listed"]
     ]
-    out["held_unlisted"] = None if held is None else sorted(held - listed_names)
+    out["held_unlisted"] = (
+        None if held is None else sorted({branch for branch, _ in held} - listed_names)
+    )
     out["reason"] = engine["live"].get("reason") or engine["manifest"].get("reason")
     return out
 

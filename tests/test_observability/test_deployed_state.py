@@ -148,6 +148,41 @@ def test_a_status_script_that_does_not_answer_is_unknown_never_in_step(repo, wor
     assert r["verdict"]["server"] == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("why", "in_step"),
+    [
+        ("HEAD's runtime files differ from the ones the server booted from (restart first)", False),
+        ("since the boot, HEAD has held other runtime files (at abc), which the server imports lazily and may run (restart first)", False),
+        ("uncommitted runtime edits: src/x.py", False),
+        ("the server's MainPID is unreadable", None),
+        ("the server's invocation id is unreadable", None),
+        ("the ignored runtime overrides are unreadable", None),
+        ("the scripts the server runs cannot be read at HEAD", None),
+        ("cannot compare the runtime files HEAD has held since the boot with the boot commit's", None),
+    ],
+)
+def test_only_an_established_difference_reads_out_of_step(repo, world, why, in_step):
+    """deploy_status.sh withholds its token for a difference AND for an input it
+    could not read; only the first says the server does not run the checkout."""
+    world["serving"] = _g(repo, "rev-parse", "HEAD")
+    world["bracket"] = f"unknown ({why})"
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["serving"]["in_step"] is in_step
+    assert r["verdict"]["server"] == ("attention" if in_step is False else "unknown")
+
+
+def test_a_candidate_re_pinned_since_the_rebuild_is_not_shown_on_live(repo, world):
+    """live holds the branch at its old head; the manifest pins a new one."""
+    world["engine"] = _engine(
+        listed=[{"branch": "feat/a", "head": "b" * 40, "in_checkout": False, "pr": 3}],
+        holds=[{"branch": "feat/a", "head": "a" * 40}],
+    )
+    r = _read(repo, world)
+    assert r["live"]["listed"][0]["held"] is False
+    assert r["live"]["held_unlisted"] == []
+
+
 def test_an_unknown_serving_commit_is_unknown_even_with_a_token_like_bracket(repo, world):
     world["serving"] = None
     world["bracket"] = "b1-0123456789abcdef01234567"
