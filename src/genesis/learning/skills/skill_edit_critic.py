@@ -9,8 +9,8 @@ and fabrication — via the
 (``judge`` call site → cost tracking + chain fallback + degrade-to-NULL).
 
 SHADOW BY CONSTRUCTION (WS1): :func:`run_critic` only *computes* a verdict; the
-caller (``applicator.apply``) logs it as an observation AFTER the edit has
-already been written, and never blocks on it. Never raises — a judge problem
+caller (``applicator.apply``) logs it as an observation BEFORE the proposal
+is staged, and never gates it. Never raises — a judge problem
 must never disturb the skill-evolution pass. This mirrors the battle-tested
 ``surplus.quality_judge.run_quality_judge`` wrapper.
 
@@ -58,8 +58,8 @@ _KNOWN_PATHOLOGIES = frozenset(
 def _removed_lines(current_content: str, proposed_content: str) -> str:
     """Lines the edit REMOVED (present in current, absent in proposed).
 
-    The primary constraint-strip evidence, computed over the whole documents;
-    documents themselves.
+    The primary constraint-strip evidence, computed over the whole documents
+    and sent whole to the judge without truncation.
     """
     diff = difflib.unified_diff(
         current_content.splitlines(),
