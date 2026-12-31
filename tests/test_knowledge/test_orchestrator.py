@@ -2,8 +2,11 @@
 
 import asyncio
 import contextlib
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from genesis.knowledge.distillation import DistillationPipeline, KnowledgeUnit
 from genesis.knowledge.manifest import ManifestManager
@@ -761,11 +764,19 @@ async def test_compensation_delegates_to_the_complete_delete(tmp_path: Path):
     )
 
 
-async def test_a_deferred_compensation_is_reported_not_swallowed(tmp_path: Path):
+@pytest.mark.parametrize(
+    "result,wording",
+    [
+        ({"deferred": True}, "tombstone left open for reconcile"),
+        ({"deferred": True, "intent_failed": True}, "could not be written; the delete was not applied"),
+    ],
+)
+async def test_a_deferred_compensation_is_reported_not_swallowed(tmp_path: Path, caplog, result, wording):
     """When Qdrant is down `delete()` returns `deferred` and KEEPS the rows,
     on purpose. That is correct but temporarily inconsistent, so it must be
     visible rather than silent — the tombstone is drained by the nightly
-    reconcile lane, not by this ingest."""
+    reconcile lane, not by this ingest. When the delete record itself could not
+    be written (`intent_failed`), nothing drains it, and the log says so."""
     orch = _make_orchestrator(tmp_path, mock_distill_result=_units(1))
 
     @contextlib.asynccontextmanager
@@ -778,8 +789,9 @@ async def test_a_deferred_compensation_is_reported_not_swallowed(tmp_path: Path)
     _wire_store_mock(mock_store, ids=["qid-0"])
     mock_store._qdrant = MagicMock()
     mock_store._embeddings = MagicMock(model_name="test-model")
-    mock_store.delete = AsyncMock(return_value={"deferred": True})
+    mock_store.delete = AsyncMock(return_value=result)
 
+    caplog.set_level(logging.WARNING, logger="genesis.knowledge.orchestrator")
     with patch("genesis.mcp.memory_mcp._require_init"), \
          patch("genesis.mcp.memory_mcp._store", mock_store), \
          patch("genesis.mcp.memory_mcp.knowledge", MagicMock()), \
@@ -791,6 +803,8 @@ async def test_a_deferred_compensation_is_reported_not_swallowed(tmp_path: Path)
         await orch.ingest_source(str(file), project_type="test")
 
     assert mock_store.delete.await_count == 1
+    messages = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Compensation for")]
+    assert len(messages) == 1 and wording in messages[0], messages
 
 
 async def test_compensation_survives_a_cancel_scope_that_redelivers(tmp_path):

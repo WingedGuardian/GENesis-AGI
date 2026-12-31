@@ -71,3 +71,17 @@ async def test_prune_uses_completed_at_not_created_at(db):
     # created_at is 2026-01-01 (well before cutoff), completed_at is after.
     deleted = await dw.prune_terminal(db, cutoff_iso="2026-06-01T00:00:00+00:00")
     assert deleted == 0
+
+
+@pytest.mark.asyncio
+async def test_prune_applies_a_longer_cutoff_to_named_work_types(db):
+    for wt in ("memory_deferred_delete", "reflection"):
+        await _seed(db, id=wt, status="completed", completed_at="2026-01-10T00:00:00+00:00", work_type=wt)
+    deleted = await dw.prune_terminal(
+        db,
+        cutoff_iso="2026-06-01T00:00:00+00:00",
+        cutoff_by_type={"memory_deferred_delete": "2025-06-01T00:00:00+00:00"},
+    )
+    assert deleted == 1
+    rows = await db.execute_fetchall("SELECT id FROM deferred_work_queue")
+    assert [r[0] for r in rows] == ["memory_deferred_delete"]

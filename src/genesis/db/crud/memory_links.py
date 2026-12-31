@@ -18,7 +18,8 @@ _VECTOR_LINK_GUARD = (
     "WHERE NOT EXISTS (SELECT 1 FROM memory_metadata WHERE memory_id IN (?, ?) AND deprecated = 1) "
     "AND NOT EXISTS (SELECT 1 FROM deferred_work_queue "
     "WHERE work_type = 'memory_deferred_delete' "
-    "AND (status IN ('pending', 'processing') OR (status = 'completed' AND completed_at >= ?)) "
+    "AND status IN ('pending', 'processing', 'completed') "
+    "AND (status != 'completed' OR completed_at >= ?) "
     "AND CASE WHEN json_valid(payload_json) THEN "
     "COALESCE(NULLIF(json_extract(payload_json, '$.memory_id'), ''), json_extract(payload_json, '$.topic')) "
     "END IN (?, ?))"
@@ -415,8 +416,40 @@ async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str) -> int:
     return cursor.rowcount
 
 
-async def purge_orphans(db: aiosqlite.Connection, *, min_age_minutes: int = 60) -> int:
-    """Delete links whose source or target memory no longer exists. Returns count.
+# A link end is an orphan only when neither its metadata nor its full-text row
+# remains: a save that lost only its metadata keeps its links. The orphan set is
+# built once per statement (memory_fts is read in one scan, not per link row);
+# EXCEPT compares NULLs as equal, so a NULL full-text id removes nothing else.
+# Binds :cutoff, the link-age grace.
+_ORPHANS = (
+    "WITH orphan(id) AS MATERIALIZED ("
+    "SELECT source_id FROM memory_links WHERE created_at < :cutoff "
+    "UNION SELECT target_id FROM memory_links WHERE created_at < :cutoff "
+    "EXCEPT SELECT memory_id FROM memory_metadata "
+    "EXCEPT SELECT memory_id FROM memory_fts) "
+)
+# A subquery, so the DELETE statement itself starts with DELETE: sqlite3
+# reports rowcount -1 for a statement that starts with WITH.
+_ORPHAN_LINK_ROWIDS = (
+    _ORPHANS + "SELECT rowid FROM memory_links WHERE created_at < :cutoff "
+    "AND (source_id IN orphan OR target_id IN orphan)"
+)
+
+
+async def orphan_ends(db: aiosqlite.Connection, *, min_age_minutes: int = 60, limit: int = 100) -> list[str]:
+    """Ids of orphaned link ends (the :func:`purge_orphans` rule), at most *limit*."""
+    cutoff = (datetime.now(UTC) - timedelta(minutes=min_age_minutes)).isoformat()
+    rows = await db.execute_fetchall(
+        _ORPHANS + "SELECT id FROM orphan LIMIT :limit", {"cutoff": cutoff, "limit": limit}
+    )
+    return [r[0] for r in rows]
+
+
+async def purge_orphans(
+    db: aiosqlite.Connection, *, min_age_minutes: int = 60, dry_run: bool = False
+) -> int:
+    """Delete links whose source or target memory no longer exists. Returns count
+    (with *dry_run*, the count it would delete, deleting nothing).
 
     ``delete_by_memory`` cascades a single delete, but some delete paths still
     leave links behind (5 found on one live install in the week to 2026-12-28).
@@ -428,11 +461,13 @@ async def purge_orphans(db: aiosqlite.Connection, *, min_age_minutes: int = 60) 
     and a real orphan is swept at the next run.
     """
     cutoff = (datetime.now(UTC) - timedelta(minutes=min_age_minutes)).isoformat()
+    if dry_run:
+        rows = await db.execute_fetchall(
+            f"SELECT COUNT(*) FROM ({_ORPHAN_LINK_ROWIDS})", {"cutoff": cutoff}
+        )
+        return int(rows[0][0])
     cursor = await db.execute(
-        "DELETE FROM memory_links WHERE created_at < ? AND ("
-        "source_id NOT IN (SELECT memory_id FROM memory_metadata) "
-        "OR target_id NOT IN (SELECT memory_id FROM memory_metadata))",
-        (cutoff,),
+        f"DELETE FROM memory_links WHERE rowid IN ({_ORPHAN_LINK_ROWIDS})", {"cutoff": cutoff}
     )
     await db.commit()
     purged = cursor.rowcount

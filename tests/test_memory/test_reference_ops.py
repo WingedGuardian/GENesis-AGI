@@ -207,3 +207,20 @@ async def test_search_fts_returns_provenance_fields(_db):
     rows = await kc.search_fts(_db, "ctx", project=REFERENCE_PROJECT)
     assert rows
     assert {"source_pipeline", "ingested_at", "confidence"} <= set(rows[0].keys())
+
+
+
+@pytest.mark.parametrize(
+    "result,wording",
+    [
+        ({"deferred": True}, "vector store unavailable"),
+        ({"deferred": True, "intent_failed": True}, "could not be written; the delete was not applied"),
+    ],
+)
+async def test_delete_deferred_names_its_cause(_db, result, wording):
+    unit_id = await _insert_ref(_db)
+    store = AsyncMock()
+    store.delete = AsyncMock(return_value=result)
+    with pytest.raises(ReferenceStoreUnavailable, match=wording):
+        await delete_reference_entry(_db, store, unit_id)
+    assert await kc.get(_db, unit_id) is not None

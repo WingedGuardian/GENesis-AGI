@@ -615,11 +615,15 @@ async def _ingest_once(
                     # can classify it as an offender (it has a metadata row). No
                     # sweep retries this delete either, so log LOUDLY: this is the
                     # knowledge-unit stale-pair case for a cross-store reconcile.
+                    cause = (
+                        "the delete record could not be written; the delete was not applied"
+                        if res.get("intent_failed") else "vector store unavailable"
+                    )
                     logger.error(
                         "Stale-point cleanup deferred for %s while upserting "
-                        "knowledge unit %s: vector store unavailable — the replaced "
-                        "memory remains recallable alongside its successor until "
-                        "reconciled", old_qdrant_id, unit_id,
+                        "knowledge unit %s: %s — the replaced memory remains "
+                        "recallable alongside its successor until reconciled",
+                        old_qdrant_id, unit_id, cause,
                     )
             except Exception:
                 logger.error(
@@ -994,6 +998,13 @@ async def _drop_unnamed_point(store: MemoryStore, db: aiosqlite.Connection, qdra
     try:
         if not qdrant_id or await knowledge_crud.qdrant_point_named_elsewhere(db, qdrant_id, exclude_id=""):
             return
-        await store.delete(qdrant_id)
+        res = await store.delete(qdrant_id)
+        if res.get("deferred"):
+            logger.error(
+                "Unnamed point %s kept: %s", qdrant_id,
+                "the delete record could not be written; the delete was not applied"
+                if res.get("intent_failed")
+                else "vector store unavailable",
+            )
     except Exception:
         logger.error("Failed to clean up unnamed point %s", qdrant_id, exc_info=True)

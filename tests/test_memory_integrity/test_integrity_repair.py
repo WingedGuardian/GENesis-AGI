@@ -109,6 +109,26 @@ async def _fetch(path: str, sql: str, *params):
         await conn.close()
 
 
+async def _seed_tombstone(path: str, memory_id: str, status: str = "pending") -> None:
+    conn = await aiosqlite.connect(path)
+    await conn.execute(
+        "INSERT INTO deferred_work_queue (id, work_type, priority, payload_json, "
+        "deferred_at, deferred_reason, staleness_policy, status, created_at, completed_at) "
+        "VALUES (?, 'memory_deferred_delete', 50, ?, ?, 'test', 'drain', ?, ?, ?)",
+        (
+            f"tomb-{memory_id}",
+            json.dumps({"topic": memory_id, "category": "memory_delete",
+                        "signal_type": None, "memory_id": memory_id}),
+            _OLD,
+            status,
+            _OLD,
+            _OLD if status == "completed" else None,
+        ),
+    )
+    await conn.commit()
+    await conn.close()
+
+
 # ── the core repair pass ─────────────────────────────────────────────────
 
 
@@ -129,6 +149,7 @@ async def test_repairs_aged_offenders_spares_recent(tmp_path, monkeypatch):
             }
         }
     )
+    await _seed_tombstone(path, "ghost_old", status="completed")
 
     result = await _run(path, client, monkeypatch, tmp_path)
 
@@ -187,10 +208,6 @@ async def test_ghost_sweep_deletes_stray_rows(tmp_path, monkeypatch):
     # worker thread and hang interpreter exit.
     async with aiosqlite.connect(path) as conn:
         await conn.execute(
-            "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
-            "VALUES ('g', 'stray', 'test', '', 'episodic_memory')"
-        )
-        await conn.execute(
             "INSERT INTO memory_links (source_id, target_id, link_type, strength, created_at) "
             "VALUES ('g', 'other', 'related_to', 1.0, ?)",
             (_OLD,),
@@ -207,6 +224,7 @@ async def test_ghost_sweep_deletes_stray_rows(tmp_path, monkeypatch):
         )
         await conn.commit()
 
+    await _seed_tombstone(path, "g", status="completed")
     client = _points({"episodic_memory": {"g": {"created_at": _OLD}}})
     result = await _run(path, client, monkeypatch, tmp_path)
     assert result.ghosts_deleted == 1
@@ -227,6 +245,7 @@ async def test_ghost_sweep_deletes_stray_rows(tmp_path, monkeypatch):
 async def test_second_run_is_noop(tmp_path, monkeypatch):
     path = await _db(tmp_path)
     await _seed(path, "mir_old", created_at=_OLD)
+    await _seed_tombstone(path, "ghost_old", status="completed")
     client = _points({"episodic_memory": {"ghost_old": {"created_at": _OLD}}})
 
     first = await _run(path, client, monkeypatch, tmp_path)
@@ -255,6 +274,7 @@ async def test_empty_install_is_noop(tmp_path, monkeypatch):
 
 async def test_ghost_delete_failure_left_for_retry(tmp_path, monkeypatch):
     path = await _db(tmp_path)
+    await _seed_tombstone(path, "ghost_bad", status="completed")
     client = _points({"episodic_memory": {"ghost_bad": {"created_at": _OLD}}})
     result = await _run(path, client, monkeypatch, tmp_path, fail_ids={"ghost_bad"})
     assert result.status == "partial"
@@ -268,6 +288,8 @@ async def test_ghost_export_failure_skips_deletion(tmp_path, monkeypatch):
     would be lost with no recovery net) — it is left for the next run. A ghost
     whose export succeeds is deleted normally."""
     path = await _db(tmp_path)
+    await _seed_tombstone(path, "g_ok", status="completed")
+    await _seed_tombstone(path, "g_bad", status="completed")
     client = _points(
         {"episodic_memory": {"g_ok": {"created_at": _OLD}, "g_bad": {"created_at": _OLD}}}
     )
@@ -299,6 +321,7 @@ async def test_ghost_absent_at_export_time_is_deferred(tmp_path, monkeypatch):
     so deleting/sweeping could still destroy stray content that IS present. Leave
     it for the next run rather than authorizing the delete."""
     path = await _db(tmp_path)
+    await _seed_tombstone(path, "g_gone", status="completed")
     client = _points({"episodic_memory": {"g_gone": {"created_at": _OLD}}})
 
     def _empty_retrieve(*, collection_name, ids, **kw):
@@ -325,6 +348,7 @@ async def test_ghost_delete_and_sweep_run_under_per_id_lock(tmp_path, monkeypatc
     from genesis.memory._locks import memory_id_lock
 
     path = await _db(tmp_path)
+    await _seed_tombstone(path, "g_lk", status="completed")
     client = _points({"episodic_memory": {"g_lk": {"created_at": _OLD}}})
     held: dict[str, bool] = {}
 
@@ -379,6 +403,8 @@ async def test_truncation_skips_mirrors_but_repairs_ghosts(tmp_path, monkeypatch
     repair must be skipped, mirroring the checker's lying_mirror=-1 sentinel."""
     path = await _db(tmp_path)
     await _seed(path, "mir_old", created_at=_OLD)  # true mirror — must be SKIPPED
+    await _seed_tombstone(path, "ghost_a", status="completed")
+    await _seed_tombstone(path, "ghost_b", status="completed")
     # Two aged ghosts; max_points=1 truncates the scroll after the first.
     client = _points(
         {
@@ -404,6 +430,9 @@ async def test_cap_bounds_work_and_flags(tmp_path, monkeypatch):
     path = await _db(tmp_path)
     for i in range(3):
         await _seed(path, f"mir{i}", created_at=_OLD)
+    await _seed_tombstone(path, "ghost0", status="completed")
+    await _seed_tombstone(path, "ghost1", status="completed")
+    await _seed_tombstone(path, "ghost2", status="completed")
     client = _points({"episodic_memory": {f"ghost{i}": {"created_at": _OLD} for i in range(3)}})
     result = await _run(path, client, monkeypatch, tmp_path, max_repairs_per_run=4)
     assert result.capped is True
@@ -513,24 +542,6 @@ async def _run_rowfactory(path, client, monkeypatch, tmp_path, **kw):
         )
     finally:
         await conn.close()
-
-
-async def _seed_tombstone(path: str, memory_id: str) -> None:
-    conn = await aiosqlite.connect(path)
-    await conn.execute(
-        "INSERT INTO deferred_work_queue (id, work_type, priority, payload_json, "
-        "deferred_at, deferred_reason, staleness_policy, status, created_at) "
-        "VALUES (?, 'memory_deferred_delete', 50, ?, ?, 'test', 'drain', 'pending', ?)",
-        (
-            f"tomb-{memory_id}",
-            json.dumps({"topic": memory_id, "category": "memory_delete",
-                        "signal_type": None, "memory_id": memory_id}),
-            _OLD,
-            _OLD,
-        ),
-    )
-    await conn.commit()
-    await conn.close()
 
 
 async def test_tombstone_drain_deletes_and_completes(tmp_path, monkeypatch):
@@ -745,6 +756,8 @@ async def test_ghost_purge_invalidates_the_graph_cache(tmp_path, monkeypatch):
     unrelated write refreshed it."""
     path = await _db(tmp_path)
     await _seed(path, "ok", created_at=_OLD)
+    await _seed_tombstone(path, "ghost_old", status="completed")
+    await _seed_tombstone(path, "ghost_old2", status="completed")
     client = _points(
         {
             "episodic_memory": {
@@ -792,6 +805,8 @@ async def test_partial_ghost_sweep_still_invalidates(tmp_path, monkeypatch):
     until an unrelated write refreshes it (CodeRabbit Major, PR #1725)."""
     path = await _db(tmp_path)
     await _seed(path, "ok", created_at=_OLD)
+    await _seed_tombstone(path, "ghost_old", status="completed")
+    await _seed_tombstone(path, "ghost_old2", status="completed")
     client = _points(
         {
             "episodic_memory": {
@@ -823,3 +838,188 @@ async def test_partial_ghost_sweep_still_invalidates(tmp_path, monkeypatch):
         await _run(path, client, monkeypatch, tmp_path)
 
     assert calls, "a partial sweep left committed deletions with a clean cache"
+
+
+# ── the delete record is the only licence to delete a ghost point ───────────
+
+
+async def test_ghost_without_delete_record_is_kept_and_listed(tmp_path, monkeypatch):
+    """A metadata-less point with no delete on record may be a save whose
+    metadata write was lost: it is kept, not exported, and listed."""
+    path = await _db(tmp_path)
+    client = _points({"episodic_memory": {"lost": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "lost" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.status == "ok"
+    assert result.details["lost_save_candidates"] == 1
+    assert result.details["lost_save_sample"] == ["lost"]
+    assert not list((tmp_path / "export").glob("*.jsonl"))
+
+
+async def test_confirmed_leftover_is_exported_with_its_action_and_deleted(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "left", status="completed")
+    client = _points({"episodic_memory": {"left": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert result.ghosts_deleted == 1
+    assert "left" not in client.points["episodic_memory"]
+    assert result.details["lost_save_candidates"] == 0
+    exports = list((tmp_path / "export").glob("*.jsonl"))
+    lines = [json.loads(ln) for ln in exports[0].read_text().splitlines()]
+    assert [(e["point_id"], e["action"]) for e in lines] == [("left", "confirmed_delete_leftover")]
+
+
+async def test_ghost_with_open_tombstone_is_skipped(tmp_path, monkeypatch):
+    """A delete in flight (a 'processing' row the drain does not pick up) is
+    neither deleted here nor listed as a lost save."""
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "busy", status="processing")
+    client = _points({"episodic_memory": {"busy": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "busy" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.details["lost_save_candidates"] == 0
+    assert result.details["open_record_ghosts"] == 1
+
+
+async def test_unreadable_delete_record_deletes_nothing(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "left", status="completed")
+    client = _points({"episodic_memory": {"left": {"created_at": _OLD}}})
+
+    async def _boom(*a, **k):
+        raise RuntimeError("queue unreadable")
+
+    monkeypatch.setattr(
+        integrity_repair.delete_tombstones, "completed_tombstone_ids", _boom, raising=False
+    )
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "left" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.status == "partial"
+    assert result.details.get("tombstone_lookup_failed") is True
+    assert result.details["lost_save_candidates"] is None  # unknown, not none
+    assert result.details["open_record_ghosts"] is None
+
+
+async def test_metadata_written_after_enumeration_keeps_the_point(tmp_path, monkeypatch):
+    """The under-lock re-check: a leftover whose metadata row exists by the
+    time the delete runs is no longer a ghost and is not deleted."""
+    path = await _db(tmp_path)
+    await _seed(path, "late", created_at=_OLD)
+    await _seed_tombstone(path, "late", status="completed")
+    stale_path = str(tmp_path / "stale.db")
+    await build_db(stale_path)  # enumeration sees no metadata for "late"
+    real_open = integrity_repair.open_ro_connection
+
+    async def stale_open(p=None):
+        return await real_open(stale_path)
+
+    monkeypatch.setattr(integrity_repair, "open_ro_connection", stale_open)
+    client = _points({"episodic_memory": {"late": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "late" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    # the export is written after the re-check: a kept point is not exported
+    assert not list((tmp_path / "export").glob("*.jsonl"))
+
+
+async def test_listed_candidates_do_not_take_the_repair_budget(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed(path, "mir", created_at=_OLD)
+    client = _points(
+        {"episodic_memory": {f"lost{i}": {"created_at": _OLD} for i in range(600)}}
+    )
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert result.mirrors_requeued == 1
+    assert result.ghosts_deleted == 0
+    assert len(client.points["episodic_memory"]) == 600
+    assert result.details["lost_save_candidates"] == 600
+    assert len(result.details["lost_save_sample"]) == integrity_repair._SAMPLE_CAP
+    assert not result.capped
+
+
+# ── the completed record must name THIS id, and only a completed one counts ──
+
+
+async def test_a_completed_record_licenses_only_its_own_id(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "rec_a", status="completed")
+    client = _points(
+        {"episodic_memory": {"rec_a": {"created_at": _OLD}, "unrec_b": {"created_at": _OLD}}}
+    )
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "rec_a" not in client.points["episodic_memory"]
+    assert "unrec_b" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 1
+    assert result.details["lost_save_candidates"] == 1
+    assert result.details["lost_save_sample"] == ["unrec_b"]
+
+
+async def test_a_discarded_record_is_not_a_completed_delete(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "disc", status="discarded")
+    client = _points({"episodic_memory": {"disc": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "disc" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.details["lost_save_candidates"] == 1
+
+
+
+async def test_a_failed_recheck_keeps_the_point(tmp_path, monkeypatch):
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "left", status="completed")
+    client = _points({"episodic_memory": {"left": {"created_at": _OLD}}})
+
+    async def _boom(*a, **k):
+        raise RuntimeError("queue unreadable")
+
+    monkeypatch.setattr(integrity_repair.delete_tombstones, "has_completed_tombstone", _boom)
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "left" in client.points["episodic_memory"]
+    assert result.status == "partial"
+    assert result.details.get("tombstone_lookup_failed") is True
+
+
+async def test_classification_reads_each_record_set_once(tmp_path, monkeypatch):
+    """50 ghosts cost one read of each record set, not two queries per ghost."""
+    path = await _db(tmp_path)
+    client = _points({"episodic_memory": {f"g{i}": {"created_at": _OLD} for i in range(50)}})
+    dt = integrity_repair.delete_tombstones
+    calls = {"set": 0, "per_id": 0}
+    real_set = getattr(dt, "completed_tombstone_ids", None)
+    real_one = dt.has_completed_tombstone
+
+    async def counted_set(db):
+        calls["set"] += 1
+        return await real_set(db)
+
+    async def counted_one(db, *, memory_id):
+        calls["per_id"] += 1
+        return await real_one(db, memory_id=memory_id)
+
+    monkeypatch.setattr(dt, "completed_tombstone_ids", counted_set, raising=False)
+    monkeypatch.setattr(dt, "has_completed_tombstone", counted_one)
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert result.details["lost_save_candidates"] == 50
+    assert calls == {"set": 1, "per_id": 0}
+
+
+async def test_a_leftover_with_full_text_is_kept(tmp_path, monkeypatch):
+    """A completed record licenses a point only while nothing of the memory
+    remains: a full-text row means it may have been saved again."""
+    path = await _db(tmp_path)
+    await _seed_tombstone(path, "txt", status="completed")
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(
+            "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+            "VALUES ('txt', 'body', 'test', '', 'episodic_memory')"
+        )
+        await conn.commit()
+    client = _points({"episodic_memory": {"txt": {"created_at": _OLD}}})
+    result = await _run(path, client, monkeypatch, tmp_path)
+    assert "txt" in client.points["episodic_memory"]
+    assert result.ghosts_deleted == 0
+    assert result.details["leftover_kept_fts_present"] == 1

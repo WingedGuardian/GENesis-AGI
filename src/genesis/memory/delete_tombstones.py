@@ -18,8 +18,8 @@ server, one-off scripts). Consumers:
 
 No dedicated store: this reuses ``deferred_work_queue`` per its existing
 conventions — delete-intent IS deferred work; retention rides the queue's
-``prune_terminal``; the reconcile lane is the work_type's consumer (there is no
-central dispatcher). Dedup keys on the queue's ``(topic, category,
+``prune_terminal`` (``RETENTION_DAYS`` for this type); the reconcile lane is
+the work_type's consumer (there is no central dispatcher). Dedup keys on the queue's ``(topic, category,
 signal_type)`` payload identity with ``topic = memory_id``.
 """
 
@@ -37,6 +37,9 @@ from genesis.db.crud import deferred_work as deferred_crud
 logger = logging.getLogger(__name__)
 
 WORK_TYPE = "memory_deferred_delete"
+# Completed deletes are the only licence for the reconcile to remove a leftover
+# point, so they are kept far longer than the queue's other terminal rows.
+RETENTION_DAYS = 365
 _CATEGORY = "memory_delete"
 _PRIORITY = 50  # mid-band: behind resilience retries, ahead of batch worklists
 
@@ -87,8 +90,8 @@ async def enqueue_tombstone(db: aiosqlite.Connection, *, memory_id: str, reason:
     Returns True iff the intent is DURABLY RECORDED — either a new row was
     written or an open tombstone already exists (dedup: repeated deferred
     deletes of the same memory collapse to one row; the existing row IS the
-    recorded intent). False only when the write genuinely failed (logged; the
-    caller's delete result already says ``deferred`` either way).
+    recorded intent). False only when the write genuinely failed (logged);
+    ``MemoryStore.delete`` then refuses, touching nothing.
 
     The check-then-insert dedup is not atomic across processes — both
     genesis-server and the genesis-memory MCP process can enqueue — but a
@@ -108,9 +111,6 @@ async def enqueue_tombstone(db: aiosqlite.Connection, *, memory_id: str, reason:
         await _record_tombstone(db, memory_id, reason)
         return True
     except Exception:
-        # Best-effort: the delete already reported deferred=True; a failed
-        # tombstone write must not mask that result. The consistency check
-        # still surfaces the resulting drift if this intent is lost.
         logger.error("tombstone enqueue failed for %s", memory_id, exc_info=True)
         return False
 
@@ -126,6 +126,35 @@ async def has_open_tombstone(db: aiosqlite.Connection, *, memory_id: str) -> boo
             signal_type=None,
         )
         > 0
+    )
+
+
+async def has_completed_tombstone(db: aiosqlite.Connection, *, memory_id: str) -> bool:
+    """True if a completed delete of *memory_id* is on record."""
+    return (
+        await deferred_crud.count_completed_by_identity(
+            db,
+            work_type=WORK_TYPE,
+            topic=memory_id,
+            category=_CATEGORY,
+            signal_type=None,
+        )
+        > 0
+    )
+
+
+async def open_tombstone_ids(db: aiosqlite.Connection) -> set[str]:
+    """Every memory id with a pending/processing delete intent, in one read."""
+    return await deferred_crud.topics_by_identity(
+        db, work_type=WORK_TYPE, statuses=("pending", "processing"),
+        category=_CATEGORY, signal_type=None,
+    )
+
+
+async def completed_tombstone_ids(db: aiosqlite.Connection) -> set[str]:
+    """Every memory id with a completed delete on record, in one read."""
+    return await deferred_crud.topics_by_identity(
+        db, work_type=WORK_TYPE, statuses=("completed",), category=_CATEGORY, signal_type=None,
     )
 
 

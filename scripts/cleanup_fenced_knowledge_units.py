@@ -187,11 +187,20 @@ async def main(execute: bool, limit: int | None) -> int:
             backup_fh.flush()
             if row["qdrant_id"]:
                 try:
-                    await store.delete(row["qdrant_id"])
+                    result = await store.delete(row["qdrant_id"])
                 except Exception:
                     logger.error(
                         "store.delete failed for %s (%s) — row kept for re-run",
                         row["id"], row["qdrant_id"], exc_info=True,
+                    )
+                    failed_ids.append(row["id"])
+                    continue
+                if result.get("deferred"):
+                    # Nothing was deleted yet (Qdrant down, or the delete record
+                    # could not be written): keep the row so a re-run finds it.
+                    logger.error(
+                        "store.delete deferred for %s (%s) — row kept for re-run",
+                        row["id"], row["qdrant_id"],
                     )
                     failed_ids.append(row["id"])
                     continue

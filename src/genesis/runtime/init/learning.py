@@ -187,12 +187,20 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
             from datetime import timedelta
 
             from genesis.db.crud import deferred_work as _dw
+            from genesis.memory import delete_tombstones as _dt
 
-            cutoff = (datetime.now(UTC) - timedelta(days=45)).isoformat()
-            removed = await _dw.prune_terminal(rt._db, cutoff_iso=cutoff)
+            now = datetime.now(UTC)
+            removed = await _dw.prune_terminal(
+                rt._db,
+                cutoff_iso=(now - timedelta(days=45)).isoformat(),
+                cutoff_by_type={_dt.WORK_TYPE: (now - timedelta(days=_dt.RETENTION_DAYS)).isoformat()},
+            )
             rt.record_job_success("deferred_work_prune")
             if removed:
-                logger.info("deferred_work prune: removed %d terminal rows (>45d)", removed)
+                logger.info(
+                    "deferred_work prune: removed %d terminal rows (>45d; delete records >%dd)",
+                    removed, _dt.RETENTION_DAYS,
+                )
         except Exception as exc:
             rt.record_job_failure("deferred_work_prune", exc=exc)
             logger.exception("deferred_work prune failed")

@@ -99,7 +99,8 @@ async def find_exact_duplicate(
     """Find exact, recallable content in the writer's visibility scope.
 
     Collection-agnostic: historical FTS collection values are unreliable.
-    LEFT JOIN preserves metadata-free legacy rows in user scope. Full text
+    A full-text row without metadata is a half-written or half-deleted save,
+    never a duplicate target, so the join is inner. Full text
     equality and every eligibility filter precede LIMIT, so hidden rows and
     common prefixes cannot crowd a valid duplicate out of the result.
     """
@@ -115,7 +116,7 @@ async def find_exact_duplicate(
     )
 
     sql = f"""SELECT f.memory_id FROM memory_fts f
-        LEFT JOIN memory_metadata m ON m.memory_id = f.memory_id
+        JOIN memory_metadata m ON m.memory_id = f.memory_id
         WHERE f.content = ?
           AND m.relay_voice_receipt_id IS NULL
           AND (m.deprecated IS NULL OR m.deprecated = 0)

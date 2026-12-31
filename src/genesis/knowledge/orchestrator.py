@@ -597,14 +597,22 @@ class KnowledgeOrchestrator:
                     )
                     continue
                 if result.get("deferred"):
-                    # Not a failure: Qdrant was unreachable, the tombstone is
-                    # open, and the nightly reconcile lane drains it. Said out
+                    # Qdrant was unreachable (tombstone open, the nightly
+                    # reconcile drains it) or the delete record could not be
+                    # written (the delete was not applied). Said out
                     # loud because the rows are still present meanwhile.
-                    logger.warning(
-                        "Compensation for %s (%s) DEFERRED — Qdrant "
-                        "unavailable; tombstone left open for reconcile",
-                        qid, why,
-                    )
+                    if result.get("intent_failed"):
+                        logger.warning(
+                            "Compensation for %s (%s) NOT APPLIED — the delete "
+                            "record could not be written; the delete was not applied",
+                            qid, why,
+                        )
+                    else:
+                        logger.warning(
+                            "Compensation for %s (%s) DEFERRED — Qdrant "
+                            "unavailable; tombstone left open for reconcile",
+                            qid, why,
+                        )
 
         async def _finish_compensation(why: str) -> None:
             """Settle cleanup before the request releases its database ownership.

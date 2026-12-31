@@ -2,7 +2,9 @@
 """One-time cleanup: remove low-confidence pipeline noise from memory.
 
 Deletes memories with confidence < 0.4 from knowledge_base collection,
-both from SQLite (memory_metadata, memory_fts, memory_links) and Qdrant.
+both from SQLite (memory_metadata, memory_fts, memory_links,
+pending_embeddings, entity_mentions; a completed delete is recorded per id)
+and Qdrant.
 
 Also backfills NULL confidence on rule-classified memories with 0.8.
 
@@ -78,6 +80,15 @@ async def main(dry_run: bool = False) -> None:
                 noise_ids,
             )
             meta_deleted = cursor.rowcount
+
+            # Queued embeddings would publish the points again; a completed
+            # delete record lets the reconcile remove any leftover point.
+            from genesis.memory.delete_tombstones import record_completed_delete
+
+            for mid in noise_ids:
+                await db.execute("DELETE FROM pending_embeddings WHERE memory_id = ?", (mid,))
+                await db.execute("DELETE FROM entity_mentions WHERE memory_id = ?", (mid,))
+                await record_completed_delete(db, memory_id=mid, reason="cleanup_pipeline_noise")
 
             await db.commit()
             logger.info(

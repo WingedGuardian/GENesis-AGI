@@ -3,8 +3,9 @@
 Two passes, both pure SQL (no Qdrant/LLM):
 
 1. **Orphan removal** — links whose ``source_id``/``target_id`` reference a
-   memory absent from ``memory_metadata`` (hard-deleted, or missed by a
-   rollback/cleanup).
+   memory with neither a ``memory_metadata`` nor a full-text row (hard-deleted,
+   or missed by a rollback/cleanup); the rule and age grace are
+   ``memory_links.purge_orphans``'.
 2. **Aged deprecated-edge prune** — edges of dream-merged originals whose
    synthesis was created at least ``deprecated_edge_prune_days`` ago. The merge
    COPIES an original's external edges onto the synthesis and soft-deletes the
@@ -65,31 +66,23 @@ async def run_link_repair(
     report["links_checked"] = len(link_memory_ids)
 
     if link_memory_ids:
-        cursor = await db.execute("SELECT memory_id FROM memory_metadata")
-        existing_ids = {row[0] for row in await cursor.fetchall()}
-        orphaned = link_memory_ids - existing_ids
+        from genesis.db.crud import memory_links
+
+        orphaned = await memory_links.orphan_ends(db)
         if orphaned:
-            report["orphaned_ids"] = list(orphaned)[:100]  # cap for readability
+            report["orphaned_ids"] = orphaned  # capped at 100 for readability
             logger.info(
-                "Link repair: found %d orphaned memory references out of %d total",
+                "Link repair: found orphaned memory references (%d shown) out of %d total",
                 len(orphaned), len(link_memory_ids),
             )
             if dry_run:
-                report["would_remove"] = len(orphaned)
+                report["would_remove"] = await memory_links.purge_orphans(db, dry_run=True)
             else:
-                total_deleted = 0
-                for oid in orphaned:
-                    cursor = await db.execute(
-                        "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
-                        (oid, oid),
-                    )
-                    total_deleted += cursor.rowcount
-                await db.commit()
+                total_deleted = await memory_links.purge_orphans(db)
                 report["orphaned_removed"] = total_deleted
                 graph_dirty = graph_dirty or total_deleted > 0
                 logger.info(
-                    "Link repair: removed %d links involving %d orphaned IDs",
-                    total_deleted, len(orphaned),
+                    "Link repair: removed %d links involving orphaned IDs", total_deleted,
                 )
 
     # ── Pass 2: aged deprecated-edge prune ────────────────────────────────────

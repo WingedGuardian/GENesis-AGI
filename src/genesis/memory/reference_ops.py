@@ -557,9 +557,12 @@ async def _delete_reference_entry(db: aiosqlite.Connection, store: Any | None, u
             # intact. Do NOT drop the knowledge_units row, or we would orphan it
             # from its record. Signal a RETRYABLE failure (not "not found") so the
             # caller can report it correctly and retry the whole delete later.
+            cause = (
+                "the delete record could not be written; the delete was not applied"
+                if res.get("intent_failed") else "vector store unavailable"
+            )
             raise ReferenceStoreUnavailable(
-                f"reference delete deferred for unit {unit_id} "
-                f"(qdrant_id={qdrant_id}): vector store unavailable"
+                f"reference delete deferred for unit {unit_id} (qdrant_id={qdrant_id}): {cause}"
             )
 
     if qdrant_id and (store is None or shared) and row["secret_ref"] is None and holds_secret(
