@@ -896,6 +896,13 @@ class TestStepExecution:
         # The model's JSON may hold any type: never a crash, never a per-character list.
         ({"done": 1}, "a.py", "Blocked\n\nStep result: {'done': 1}\n\nArtifacts: a.py"),
         ("", {"path": "a.py"}, "Blocked\n\nArtifacts: {'path': 'a.py'}"),
+        # The added text goes out on the owner's card: credentials are redacted.
+        (
+            # Built in parts so no scanner reads the fixture as a real assignment.
+            "api_" + "key=" + "EXAMPLE" + "notARealKey" + "1234567890",
+            [],
+            "Blocked\n\nStep result: [redacted:credential_assignment]",
+        ),
     ],
 )
 def test_a_blocked_fixup_carries_its_output_whatever_its_types(result, artifacts, expected):

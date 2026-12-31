@@ -104,18 +104,23 @@ def _with_step_output(description: str, result: StepResult) -> str:
 
     A review fixup has no saved step row, so the blocker is the only place the
     owner's card and the task's detail can show what the fixup did. The fields
-    come from the model's JSON, so none is trusted to be a string or a list.
+    come from the model's JSON, so none is trusted to be a string or a list,
+    and the added text leaves the box on the card, so credential-shaped spans
+    are redacted before it is cut to its cap.
     """
+    from genesis.security.output_scanner import redact_credentials
+
     description = str(description)
     parts = [description]
     text = str(result.result or "").strip()
     if text and text != description.strip():
-        parts.append(f"Step result: {text[:_BLOCKER_RESULT_CAP]}")
+        parts.append(f"Step result: {redact_credentials(text)[0][:_BLOCKER_RESULT_CAP]}")
     artifacts = result.artifacts
     if artifacts and not isinstance(artifacts, list | tuple):
         artifacts = [artifacts]
     if artifacts:
-        parts.append("Artifacts: " + ", ".join(str(a) for a in artifacts[:20]))
+        names = ", ".join(str(a) for a in artifacts[:20])
+        parts.append("Artifacts: " + redact_credentials(names)[0])
     return "\n\n".join(parts)
 
 
