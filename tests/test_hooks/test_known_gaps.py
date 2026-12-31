@@ -170,6 +170,25 @@ def test_state_reads_the_body_as_it_renders(body, kind, parse):
     assert _kind(body, parse) == kind
 
 
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        # a `<` or `>` inside a quoted attribute value is part of the tag (#6254)
+        ('## Known gaps\n\n<div title="a<b">None.</div>\n', "none"),
+        ('## Known gaps\n\n<div title="a<b"></div>\n', "empty"),
+        ("## Known gaps\n\n<div title='a<b'>None.</div>\n", "none"),
+        ('## Known gaps\n\n<div title="x>y">None.</div>\n', "none"),
+        # an attribute quote left open never closes the tag, so its text stays
+        ("## Known gaps\n\n<div don't>x</div>\n", "stated"),
+        # a tag is read on one line, as before: a quoted value split over lines is
+        # text (a stated limit; it keeps the scan linear)
+        ('## Known gaps\n\n<div title="a\nb">None.</div>\n', "stated"),
+    ],
+)
+def test_a_tag_is_read_with_its_quoted_attributes(body, kind, parse):
+    assert _kind(body, parse) == kind
+
+
 def test_the_label_pattern_runs_in_linear_time():
     """A closing-keyword line with many issue numbers once backtracked
     exponentially; run it in a child so a regression fails instead of hanging."""
@@ -180,7 +199,13 @@ def test_the_label_pattern_runs_in_linear_time():
         "import sys; sys.path.insert(0, sys.argv[1]); import known_gaps as k; "
         "k.LABEL.match('Closes ' + '#1 ' * 2000 + 'x'); "
         "k.LABEL.match('Closes ' + '#123/4' * 2000 + ' x'); "
-        "k._TAG.sub('', '<' * 200000)"
+        "k._TAG.sub('', '<' * 200000); "
+        # quote-aware tags (#6254): quotes and `<` in every arrangement stay linear
+        "k._TAG.sub('', '<\"' * 100000); "
+        "k._TAG.sub('', \"<a '\" * 50000); "
+        "k._TAG.sub('', '<a b=\"' + '<' * 200000); "
+        "k._TAG.sub('', '<a \"x\"' * 30000); "
+        "k._TAG.sub('', '<\"\\'\"' * 60000)"
     )
     subprocess.run(
         [sys.executable, "-c", code, str(REPO_ROOT / "scripts" / "hooks")], check=True, timeout=20
