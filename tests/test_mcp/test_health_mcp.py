@@ -259,6 +259,38 @@ async def test_alert_fires_on_disk_low():
         health_mcp_mod._alert_history = old_history
 
 
+async def test_host_pressure_report_does_not_escalate_genesis_disk_warning(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from functools import partial
+
+    from genesis.guardian import capacity_pressure
+
+    real_merge = capacity_pressure.merge_health_alerts
+    monkeypatch.setattr(capacity_pressure, "merge_health_alerts", partial(real_merge, shared=tmp_path))
+    mock_svc = AsyncMock()
+    mock_svc.snapshot.return_value = {
+        "call_sites": {}, "cc_sessions": {"background": {}},
+        "infrastructure": {"disk": {"free_pct": 12.0, "free_gb": 20}},
+        "queues": {}, "awareness": {},
+    }
+    monkeypatch.setattr(health_mcp_mod, "_service", mock_svc)
+    monkeypatch.setattr(health_mcp_mod, "_alert_history", {})
+    capacity_pressure.publish(tmp_path, "disk", "crit", {"data": 95})
+
+    alerts = await _impl_health_alerts()
+    local = [a for a in alerts if a["id"] == "infra:disk_low"]
+    assert len(local) == 1 and local[0]["severity"] == "WARNING"
+    assert local[0]["guardian_pressure"]["used_pct"] == {"data": 95}
+
+    capacity_pressure.publish(
+        tmp_path, "disk", "crit", {"data": 95},
+        now=datetime.now(UTC) - timedelta(minutes=10),
+    )
+    alerts = await _impl_health_alerts()
+    local = next(a for a in alerts if a["id"] == "infra:disk_low")
+    assert local["severity"] == "WARNING" and "guardian_pressure" not in local
+
+
 async def test_alert_fires_on_guardian_heartbeat_stale():
     """Guardian probe status=down must emit guardian:heartbeat_stale CRITICAL.
 

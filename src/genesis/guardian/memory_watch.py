@@ -28,6 +28,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from genesis.guardian import capacity_pressure
 from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
 from genesis.guardian.config import GuardianConfig, MemoryTiersConfig
@@ -195,9 +196,12 @@ async def check_memory_and_alert(
     """
     cfg = config.memory_tiers
     if not cfg.enabled:
+        capacity_pressure.publish(config.shared_path, "memory", "unknown", {})
         return
 
     container_pct, c_detail, host_pct, h_detail = await _measure_axes(config)
+    measured_host = memory_worst_tier(None, host_pct, cfg) if host_pct is not None else "unknown"
+    capacity_pressure.publish(config.shared_path, "memory", measured_host, {"host": host_pct})
     if container_pct is None and host_pct is None:
         # No signal on EITHER axis — do not alert and do not record OK (which
         # would falsely clear a prior alert). Mirrors pool's detected=False.

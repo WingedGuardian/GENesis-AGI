@@ -9,8 +9,8 @@ import aiosqlite
 
 _INSERT = """INSERT INTO deferred_work_queue
     (id, work_type, call_site_id, priority, payload_json, deferred_at,
-     deferred_reason, staleness_policy, staleness_ttl_s, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+     deferred_reason, staleness_policy, staleness_ttl_s, status, created_at, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 _DELETE_EXCEPT_STATUS = "DELETE FROM deferred_work_queue WHERE work_type = ? AND status != ?"
 
 
@@ -28,6 +28,8 @@ async def create(
     staleness_policy: str = "drain",
     staleness_ttl_s: int | None = None,
     status: str = "pending",
+    completed_at: str | None = None,
+    _commit: bool = True,
 ) -> str:
     await db.execute(
         _INSERT,
@@ -43,9 +45,11 @@ async def create(
             staleness_ttl_s,
             status,
             created_at,
+            completed_at,
         ),
     )
-    await db.commit()
+    if _commit:
+        await db.commit()
     return id
 
 
@@ -66,11 +70,11 @@ async def replace_worklist(
     the batch is then visible, so it is not reported as a failed write.
     """
     from genesis.db.connection import get_db
-    from genesis.db.request_database import _settle
+    from genesis.db.request_database import settle_resource_task
 
     rows = [
         (item_id, work_type, None, priority, payload, timestamp, reason,
-         staleness_policy, None, "pending", timestamp)
+         staleness_policy, None, "pending", timestamp, None)
         for item_id, payload, timestamp in entries
     ]
     databases = await db.execute_fetchall("PRAGMA database_list")
@@ -99,7 +103,7 @@ async def replace_worklist(
         raise
     finally:
         try:
-            await _settle(asyncio.create_task(writer.close()))
+            await settle_resource_task(asyncio.create_task(writer.close()))
         except Exception as exc:
             if write_error is None:
                 close_error = exc
@@ -244,6 +248,16 @@ async def count_pending_in(
     )
     row = await cursor.fetchone()
     return int(row[0])
+
+
+async def open_memory_ids(db: aiosqlite.Connection, *, work_type: str) -> list[str]:
+    """List the distinct memory IDs associated with unfinished work of this type."""
+    rows = await db.execute_fetchall(
+        "SELECT DISTINCT json_extract(payload_json, '$.memory_id') FROM deferred_work_queue "
+        "WHERE work_type = ? AND status IN ('pending', 'processing') ORDER BY 1",
+        (work_type,),
+    )
+    return [row[0] for row in rows]
 
 
 async def count_open_by_identity(

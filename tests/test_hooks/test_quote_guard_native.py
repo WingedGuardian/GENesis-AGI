@@ -30,19 +30,24 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("mode", ["read", "deny", "noop"])
 def test_pinned_shared_guard_sees_hash_free_escaped_word(tmp_path, monkeypatch, native_binaries, client, prefix, mode):
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.173.0"}
+    assert set(versions.values()) == {"codex-cli 0.177.4"}
     binary_hashes = {name: hashlib.sha256(Path(path).read_bytes()).hexdigest()
                      for name, path in binaries.items()}
-    expected_binary = bytes.fromhex("fd23df98 1d9e8453 e0ce40dd 40017ea0 d171bc46 d78e47dd e3ce793e e31d9d63").hex()
+    expected_binary = bytes.fromhex("3a06dba7 1debee8e 224a2456 767df200 81b94478 eae5341a f05a8ba5 f132885f").hex()
     assert set(binary_hashes.values()) == {expected_binary}
     binary = binaries[client]
     dependency = Path(os.environ.get("GENESIS_VALIDATOR_ADAPTER_SOURCE", ROOT)).resolve()
     helpers = private_module("quote_native_helpers", dependency / "tests/test_hooks/test_codex_validator_adapter_native.py")
     monkeypatch.setattr(helpers, "ROOT", ROOT)
     runtime = helpers.source_copy(tmp_path)
-    # Pending PR1 supplies only this inactive adapter. Shared guard/parser source
-    # always comes from the quote candidate, and every byte is retained below.
+    # Overlay the adapter and its wire protocol. The shell parser and guard
+    # policies still come from the quote candidate.
     overlays = ["scripts/hooks/codex-validator-adapter", "scripts/hooks/codex_validator_adapter.py"]
+    contract = "scripts/hooks/guard_contract.py"
+    if (dependency / contract).is_file():
+        overlays.append(contract)
+    else:
+        (runtime / contract).unlink(missing_ok=True)
     for relative in overlays:
         shutil.copy2(dependency / relative, runtime / relative)
     monkeypatch.syspath_prepend(str(runtime / "scripts/hooks"))

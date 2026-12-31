@@ -62,6 +62,16 @@ UNSET_SENTINELS = ("", "None", "NA")
 # Provider types that need NO API key (local backends) — excluded from the LLM leg.
 _KEYLESS_PROVIDER_TYPES = frozenset({"ollama", "lmstudio"})
 
+# Provider types meant only as LATE FALLBACKS. NVIDIA NIM is in no shipped
+# chain, so the derivation below never counts it; a local overlay may add it to
+# a chain's tail, and an install holding only that key would then have no
+# provider on most call sites, so it must not pass the floor. A listed type is
+# skipped only on a chain where a counted key-requiring provider sits ahead of
+# it, judged on the MERGED config: an install whose local overlay makes it a
+# chain's first keyed provider still counts it. This is the one hand-kept list
+# in the derivation.
+_FALLBACK_ONLY_PROVIDER_TYPES = frozenset({"nvidia_nim"})
+
 # Only used if the routing config can't be loaded: the key names for the currently
 # chain-referenced cloud provider types, so the floor degrades to "reasonable",
 # never "empty". (The live path derives this from the merged config.)
@@ -196,7 +206,9 @@ def _chain_referenced_cloud_provider_types() -> tuple[str, ...]:
     install-local ``model_routing.local.yaml`` overlay + env expansion are honored,
     exactly as the runtime sees them), then reduced to the provider types referenced
     by at least one call-site ``chain`` — a declared-but-unchained provider is never
-    routed, so its key must not satisfy the floor. Local/keyless types are excluded.
+    routed, so its key must not satisfy the floor. Local/keyless types are
+    excluded, and a ``_FALLBACK_ONLY_PROVIDER_TYPES`` type is skipped on a chain
+    where a counted key-requiring provider sits ahead of it.
 
     Cached — the routing config is static at runtime. Returns ``()`` on any load
     failure, which signals the static fallback.
@@ -212,14 +224,19 @@ def _chain_referenced_cloud_provider_types() -> tuple[str, ...]:
             exc_info=True,
         )
         return ()
-    referenced: set[str] = set()
-    for call_site in cfg.call_sites.values():
-        referenced.update(getattr(call_site, "chain", ()) or ())
     types: set[str] = set()
-    for name in referenced:
-        prov = cfg.providers.get(name)  # cfg.providers holds only ENABLED providers
-        if prov is not None and prov.provider_type not in _KEYLESS_PROVIDER_TYPES:
+    for call_site in cfg.call_sites.values():
+        counted_ahead = False  # a counted key-requiring provider earlier in this chain
+        for name in getattr(call_site, "chain", ()) or ():
+            prov = cfg.providers.get(name)  # cfg.providers holds only ENABLED providers
+            if prov is None or prov.provider_type in _KEYLESS_PROVIDER_TYPES:
+                continue
+            if prov.provider_type in _FALLBACK_ONLY_PROVIDER_TYPES:
+                if not counted_ahead:
+                    types.add(prov.provider_type)  # no counted provider ahead of it here
+                continue
             types.add(prov.provider_type)
+            counted_ahead = True
     return tuple(sorted(types))
 
 

@@ -7,12 +7,14 @@
 #        scripts/deploy_candidates drop <branch> --expect-branch live --expect-head T \
 #            --expect-candidate H [--expect-leaving JSON] [--restart-server] --wait 0
 #            (the Guardian's drop, #4911)
-#        scripts/deploy_candidates rebuild [--wait N]
+#        scripts/deploy_candidates rebuild [--to <commit>] [--wait N]
 #        scripts/deploy_candidates list [--json [--move-refusals]] | status
+#        scripts/deploy_candidates restore-hooks <before> <after> [--wait N]
 #        scripts/deploy_candidates repair-move [--wait N] [--dismiss TS | --restore TS [--check]] [--explain]
 #
 # This shell is thin on purpose. For every command that writes the manifest or
-# moves the checkout (rebuild, drop in every form, add) it takes update.lock
+# moves the checkout (rebuild, drop in every form, add), and for restore-hooks
+# (the engine refuses it without the lock), it takes update.lock
 # EXCLUSIVE and QUEUING, the way deploy_code_only.sh does (--wait N seconds,
 # default 7200, or GENESIS_DEPLOY_LOCK_WAIT): ONE lock for every manifest
 # mutation, so nothing lands inside update.sh, a deploy, a validation's shared
@@ -30,10 +32,12 @@
 # either. That is the repair path for a candidate whose hook blocks
 # every session.
 #
-# Exit codes: the engine's (0 done, 1 refused or failed, 2 usage, 4 the
+# Exit codes: the engine's (0 done, 1 refused or failed, 2 usage, 200 a
+# documented wait under `rebuild --to` (#5949), 4 the
 # Guardian's drop done but its restart not queued, 5 done but the restart
 # enqueue got no answer, so it may have been queued), plus 200 when update.lock is
-# still held after the wait; 1 when a live deploy holds the deploy marker (the
+# still held after the wait; 1 when a live deploy holds the deploy marker, or 200
+# under `rebuild --to` (#5949); the
 # message carries the phrase "holds the deploy marker": a wait, nothing changed;
 # "cannot write the deploy marker" is a fault, never a wait); 97 when the test
 # fence refuses; 130 and 143 when interrupted. bash runs those traps only once
@@ -53,7 +57,9 @@ if [ -z "${HOME:-}" ]; then
 fi
 export HOME
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+# The exit is 1 unless a wait under `rebuild --to` set _DIE_RC to 200 (#5949).
+_DIE_RC=1
+die() { echo "ERROR: $*" >&2; exit "$_DIE_RC"; }
 
 _SELF_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # repair-move sources neither shell lib: both are tracked files the half-written
@@ -134,18 +140,33 @@ WAIT_S="${GENESIS_DEPLOY_LOCK_WAIT:-7200}"
 
 # --wait belongs to this shell; everything else goes to the engine as given.
 args=()
+pinned=""
 needs_lock=""
 needs_marker=""
 cmd="${1:-}"
 case "$cmd" in
     rebuild|drop) needs_lock=1; needs_marker=1 ;;
     add) needs_lock=1 ;;
+    restore-hooks) needs_lock=1 ;;
 esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --wait)
-            [ -n "$needs_lock" ] || die "--wait belongs to rebuild, drop and add."
+            [ -n "$needs_lock" ] || die "--wait belongs to rebuild, drop, add and restore-hooks."
             WAIT_S="${2:?--wait needs a number of seconds}"; shift 2 ;;
+        --to|--to=*)
+            # rebuild --to (#5949): a held deploy marker is then a wait, exit 200.
+            # Spelled in full only; the engine refuses any other spelling. The id
+            # is checked here, before the lock, so a malformed one is usage (2).
+            if [ "$cmd" = rebuild ]; then
+                [ -z "$pinned" ] || { echo "ERROR: give --to once." >&2; exit 2; }
+                if [ "$1" = --to ]; then _to="${2:-}"; else _to="${1#--to=}"; fi
+                _to="${_to,,}"
+                [[ "$_to" =~ ^[0-9a-f]{40}$ ]] \
+                    || { echo "ERROR: --to takes a full 40-character commit id (got: ${_to:-nothing})." >&2; exit 2; }
+                pinned=1
+            fi
+            args+=("$1"); shift ;;
         *) args+=("$1"); shift ;;
     esac
 done
@@ -181,6 +202,7 @@ if [ -n "$needs_marker" ]; then
     if [ "$_marker_rc" -eq 2 ]; then
         die "cannot write the deploy marker $DEPLOY_MARKER_FILE — without it the watchdog could restart genesis-server mid-rebuild. Nothing changed."
     elif [ "$_marker_rc" -ne 0 ]; then
+        [ -z "$pinned" ] || _DIE_RC=$LOCK_HELD_RC
         die "a live deploy (pid $DEPLOY_MARKER_HOLDER) holds the deploy marker $DEPLOY_MARKER_FILE — a dashboard update or a restore is running. Nothing changed."
     fi
 fi

@@ -227,7 +227,7 @@ async def _history(
 
 
 def looks_like_structure(rule: str) -> bool:
-    """True when *rule* imitates the file around it (as the steering writer refuses)."""
+    """True when *rule* imitates the file around it: a heading, note or comment line, or an entry tag."""
     text = _rule_key(rule)
     return is_structure(rule) or is_structure(text) or bool(_ENTRY_SHAPE.search(text))
 

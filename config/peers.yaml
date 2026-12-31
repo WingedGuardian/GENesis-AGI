@@ -15,6 +15,10 @@
 #       container: genesis         # optional: run inside this incus container...
 #       remote_user: someone       # ...as this user (required with container)
 #       root: /path/to/genesis     # ABSOLUTE path of the peer's checkout (holds .venv/)
+#       names: ["the other install"]  # optional: other names people use for this
+#                                  # peer. Each, with the peer's own name, names its
+#                                  # topic; listed names are never flagged generic.
+#                                  # Read on every start.
 #
 # A mapping, not a list: the overlay merge replaces lists wholesale but merges
 # mappings key by key.

@@ -118,9 +118,14 @@ services. The disposition labels are the final roll-up, not the analysis.
    container; reuse of a separable upstream component; adaptation of a proven
    pattern; only then a new Genesis implementation for the irreducible delta.
    Language or runtime mismatch changes integration cost; it is not by itself a
-   veto. For commodity tooling, prefer a bounded trial of a mature external
-   implementation before rebuilding it. For anything that runs inside a Claude
-   Code session, an existing mod or plugin is the first rung.
+   veto. For commodity tooling, prefer a mature external implementation to
+   rebuilding it. Evaluation is research: read its source, docs and issues,
+   and never run it. A hands-on trial runs someone else's code here, so it
+   happens only in a session the owner attends, after asking them (CLAUDE.md,
+   Rules); a session with no owner present never runs one. A recommendation
+   may still name a trial as its next step: only the run waits for the owner.
+   For anything that runs inside a Claude Code session, an existing mod or
+   plugin is the first rung.
    **Implementing an ADAPT verdict starts with reverse-engineering the
    reference, not a blank file** (this is build-time work, not part of the
    evaluation itself). Read the candidate's source end to end: the mechanism,

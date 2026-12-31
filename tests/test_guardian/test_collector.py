@@ -167,6 +167,47 @@ async def test_collect_disk_probes_and_dedupes_cc_tmp(config, monkeypatch):
     assert [d.mount for d in disks].count("/") == 1  # root+cc-tmp deduped to one row
 
 
+# systemd prints `show` properties in its own order, not the order `-p` names
+# them, and a timer has no NRestarts (measured on systemd 255). With `--value`
+# the names are gone too, so a parser that reads by position takes NRestarts
+# for the state.
+_SYSTEMD_SHOW = {
+    "genesis-server": [("NRestarts", "2"), ("ActiveState", "active"), ("SubState", "running")],
+    "genesis-watchdog.timer": [("ActiveState", "active"), ("SubState", "waiting")],
+    "qdrant": [("NRestarts", "0"), ("ActiveState", "failed"), ("SubState", "failed")],
+}
+
+
+def _fake_show(unit: str, command: str) -> tuple[int, str]:
+    props = _SYSTEMD_SHOW[unit]
+    if "--value" in command:
+        return (0, "".join(f"{value}\n" for _, value in props))
+    return (0, "".join(f"{key}={value}\n" for key, value in props))
+
+
+async def test_collect_services_reads_state_by_name_not_position(config, monkeypatch):
+    import genesis.guardian.collector as gc
+
+    async def fake_exec_user(container, cmd_str, timeout=0):
+        unit = cmd_str.split()[3]
+        return _fake_show(unit, cmd_str)
+
+    async def fake_exec(container, *args, timeout=0):
+        return _fake_show(args[2], " ".join(args))
+
+    monkeypatch.setattr(gc, "_incus_exec_user", fake_exec_user)
+    monkeypatch.setattr(gc, "_incus_exec", fake_exec)
+    services = {s.name: s for s in await gc._collect_services(config)}
+
+    assert services["genesis-server"].active is True
+    assert services["genesis-server"].sub_state == "running"
+    assert services["genesis-server"].n_restarts == 2
+    assert services["genesis-watchdog.timer"].active is True
+    assert services["genesis-watchdog.timer"].n_restarts == 0
+    assert services["qdrant"].active is False
+    assert services["qdrant"].sub_state == "failed"
+
+
 async def test_collect_disk_isolated_cc_tmp_is_own_row(config, monkeypatch):
     import genesis.guardian.collector as gc
 

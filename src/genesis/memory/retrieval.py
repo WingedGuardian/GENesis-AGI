@@ -31,13 +31,24 @@ from genesis.db.request_database import (
     spawn_database_task,
 )
 from genesis.memory.activation import compute_activation
-from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableError
+from genesis.memory.embeddings import (
+    EmbeddingDeadlineExceeded,
+    EmbeddingProvider,
+    EmbeddingUnavailableError,
+)
 from genesis.memory.intent import (
     QueryIntent,
     _tokenize_query,
     classify_intent,
     expand_query,
     rank_by_intent,
+)
+from genesis.memory.provenance import ORIGIN_EXTERNAL_UNTRUSTED, RELAY_VOICE_SOURCE
+from genesis.memory.query_embedding import (
+    QueryEmbeddingWithheld,
+    RecallQuery,
+    embed_prepared,
+    resolve_recall_query,
 )
 from genesis.memory.reranker import VoyageReranker
 from genesis.memory.types import RetrievalResult
@@ -51,6 +62,80 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _apply_relay_voice_attribution(
+    results: list[RetrievalResult], attribution: dict[str, tuple[str, str]],
+) -> list[RetrievalResult]:
+    return [
+        dataclasses.replace(
+            result, origin_class=ORIGIN_EXTERNAL_UNTRUSTED, source_pipeline=RELAY_VOICE_SOURCE,
+            source_session_id=attribution[result.memory_id][0],
+            relay_voice_peer=attribution[result.memory_id][1],
+        ) if result.memory_id in attribution else result
+        for result in results
+    ]
+
+@dataclasses.dataclass(frozen=True)
+class RecallDeadlines:
+    """The prompt-time path's time budget, as ``time.monotonic()`` instants.
+
+    ``lanes``: by then recall stops waiting for its two candidate lanes (embed
+    + vector search; event + expansion + keyword search) and uses what came
+    back. ``final``: the optional steps after it (rerank, graph neighbours,
+    hints, procedure) are cut so the reply still leaves inside the route's
+    limit. Only ``proactive_context`` builds one (``proactive.partial_results``
+    on); every other caller passes none and recall runs as it always has.
+    """
+
+    lanes: float
+    final: float
+
+
+# Rerank needs this much of the final window left over for scoring, assembly and
+# the reply after it returns. It runs only when its whole timebox still fits
+# (owner, 2026-12-24): a timebox shortened to fit would expire as a timeout and
+# feed the reranker's shared circuit breaker, turning reranking off for every
+# caller after three tight prompts.
+_RERANK_TAIL_S = 0.3
+
+# A budgeted recall embed slower than this logs a WARNING (#1753): the
+# observable whose absence let a slow embedding provider run unnoticed.
+_SLOW_RECALL_EMBED_S = 1.5
+
+# Under a deadline the embed's own limit sits this far ahead of the lanes
+# deadline, so an attempt cut by it is recorded against its backend before the
+# lane is abandoned (at the same instant the lane's cancel would win the race
+# and the attempt would vanish unrecorded).
+_EMBED_HEAD_START_S = 0.1
+
+
+def _reap_lane(task: asyncio.Task) -> None:
+    """Read an abandoned lane's outcome so it never logs as unretrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _wait_for_lanes(
+    lanes: list[asyncio.Task], deadline: float
+) -> set[asyncio.Task]:
+    """Wait for both lanes until *deadline*; if neither is back by then, wait
+    for the first one. Returns the finished lanes. A lane that raised re-raises
+    here at once (its sibling is not waited for), so a failing lane fails the
+    request as it did when they ran in turn, and before the caller records the
+    other lane as one that ran out of time."""
+    done, _ = await asyncio.wait(
+        lanes,
+        timeout=max(0.0, deadline - time.monotonic()),
+        return_when=asyncio.FIRST_EXCEPTION,
+    )
+    if not done:
+        done, _ = await asyncio.wait(lanes, return_when=asyncio.FIRST_COMPLETED)
+    for task in done:
+        if not task.cancelled() and task.exception() is not None:
+            raise task.exception()
+    return {task for task in done if not task.cancelled()}
+
+
 # Backstop for deferred recall side effects (follow-up ac27b693). Each deferred
 # task pins its recall's ``results`` + candidate maps until it drains, so an
 # unbounded pending set would leak memory under a sustained burst. This is a
@@ -60,6 +145,33 @@ logger = logging.getLogger(__name__)
 # means the write-back path itself is too slow (surface, don't silently cap).
 _DEFERRED_SIDE_EFFECT_CAP = 256
 _deferred_side_effects_count = 0
+
+
+def _timed_search(stats: dict | None, submitted: float, client: Any, **kwargs: Any) -> list[dict]:
+    """``qdrant_ops.search``, timed from inside its worker thread.
+
+    Writes into the caller's ``stats`` at thread start and at thread end (also
+    when the search raises), because the awaiting coroutine may be cancelled
+    before the call returns and could then record nothing. Searches run one at a
+    time per recall, so the sums need no lock. On a ``RequestDatabase`` the
+    facade holds a cancellation until the thread settles, so there started and
+    done are always equal by the time the caller sees the cancel.
+    """
+    if stats is None:
+        return qdrant_ops.search(client, **kwargs)
+    started = time.monotonic()
+    stats["vector_started"] = stats.get("vector_started", 0) + 1
+    stats["vector_queue_ms"] = round(
+        stats.get("vector_queue_ms", 0.0) + (started - submitted) * 1000, 1
+    )
+    try:
+        return qdrant_ops.search(client, **kwargs)
+    finally:
+        # Time first, count second: a reader that sees done == started also sees the time.
+        stats["vector_call_ms"] = round(
+            stats.get("vector_call_ms", 0.0) + (time.monotonic() - started) * 1000, 1
+        )
+        stats["vector_done"] = stats.get("vector_done", 0) + 1
 
 
 def _deferred_side_effects_inflight() -> int:
@@ -806,8 +918,28 @@ class HybridRetriever:
         stats: dict | None = None,
         defer_side_effects: bool = False,
         trace: dict | None = None,
+        prepared: RecallQuery | None = None,
+        deadlines: RecallDeadlines | None = None,
     ) -> list[RetrievalResult]:
         """Hybrid retrieval: Qdrant + FTS5 + activation, fused via RRF.
+
+        ``deadlines``: the prompt-time budget (``RecallDeadlines``), passed only
+        by the proactive endpoint with ``proactive.partial_results`` on. With
+        it, the outbound lane (embed, vector search) and the local lane (event
+        calendar, query expansion, keyword search) run side by side and recall
+        uses whatever is back at ``deadlines.lanes``; a lane that is not is
+        cancelled and recorded in ``stats`` (``vector_lane_missing`` /
+        ``fts_lane_missing``), with ``embed_done``, ``embedding_available``,
+        ``query_vector``, ``withheld_reason`` and ``lanes_wait_ms`` beside them.
+        Reranking runs only if its whole timebox still fits before
+        ``deadlines.final`` (else ``rerank_no_time``). Without it the stages run
+        one after the other in their original order.
+
+        ``prepared``: the request's decision about this query from
+        ``prepare_recall_query``, when the caller already made it for other
+        outbound uses. ``None`` makes it here. Only its ``outbound`` text
+        reaches the embedding provider or the reranker; a withheld query
+        skips both and recalls by keyword.
 
         ``trace``: optional caller-owned sink for the per-recall retrieval trace
         (``genesis.memory.recall_trace``). Only REFERENCES and one dict copy are
@@ -895,67 +1027,151 @@ class HybridRetriever:
         collections = _SOURCE_TO_COLLECTIONS[source]
         candidate_limit = limit * 3
 
-        # 1. Embed query (with fallback to FTS5-only)
-        vector, embedding_available = await self._embed_query(query)
+        # 1. Decide once what of the query may leave the box, then embed it
+        # (with fallback to FTS5-only). Timed: on the proactive path without a
+        # budget this is the SECOND embed of the same text (a cache hit when
+        # warm); with ``deadlines`` it is the request's only embed.
+        _ts_embed = time.monotonic()
+        recall_query = await resolve_recall_query(query, self._db, prepared)
+        # The lanes report into a sink even when the caller passed no stats.
+        lane_stats: dict = stats if stats is not None else {}
 
-        # 2. Qdrant vector search across collections (skip if no embedding)
-        qdrant_results: list[dict] = []
-        qdrant_by_id: dict[str, dict] = {}
-        if embedding_available and vector is not None:
+        async def _outbound_lane() -> tuple[bool, list[dict], dict[str, dict]]:
+            if deadlines is None:
+                vector, embedding_available = await self._embed_query(recall_query)
+            else:
+                # The embed writes its sub-timers and a deadline cut straight
+                # into the stats, so a lane abandoned mid-embed still shows
+                # where its time went (cache read, provider, cache write).
+                vector, embedding_available = await self._embed_query(
+                    recall_query,
+                    deadline=deadlines.lanes - _EMBED_HEAD_START_S,
+                    sink=lane_stats,
+                )
+            if stats is not None:
+                stats["reembed_ms"] = round((time.monotonic() - _ts_embed) * 1000, 1)
+            if deadlines is not None:
+                # Written the moment the embed returns, so a cancel later in
+                # the request still knows whether an embedding existed.
+                lane_stats["embed_done"] = True
+                lane_stats["embedding_available"] = embedding_available
+                if vector is not None:
+                    lane_stats["query_vector"] = vector
+                if recall_query.outbound is None:
+                    lane_stats["withheld_reason"] = recall_query.reason or "withheld"
+
+            # 2. Qdrant vector search across collections (skip if no embedding)
+            qdrant_results: list[dict] = []
+            qdrant_by_id: dict[str, dict] = {}
+            if embedding_available and vector is not None:
+                _ts = time.monotonic()
+                qdrant_results, qdrant_by_id = await self._gather_vector_candidates(
+                    vector=vector,
+                    collections=collections,
+                    candidate_limit=candidate_limit,
+                    wing=wing,
+                    room=room,
+                    life_domain=life_domain,
+                    project_type=project_type,
+                    exclude_subsystems=exclude_subsystems,
+                    include_only_subsystems=include_only_subsystems,
+                    include_deprecated=include_deprecated,
+                    stats=stats,
+                )
+                if stats is not None:
+                    stats["vector_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+            return embedding_available, qdrant_results, qdrant_by_id
+
+        async def _local_lane() -> tuple[list[str], str, list[dict], dict[str, dict], dict]:
+            # 2b. Event-calendar search (temporal queries)
             _ts = time.monotonic()
-            qdrant_results, qdrant_by_id = await self._gather_vector_candidates(
-                vector=vector,
+            event_memory_ids = await self._gather_event_candidates(
+                query,
+                intent,
+                candidate_limit,
+            )
+            if stats is not None:
+                stats["event_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+
+            # 2c. Expand query via tag co-occurrence (SWR — stale index rebuilds in
+            # the background, never inline on this path; see intent.expand_query)
+            _ts = time.monotonic()
+            fts_query, fts_fallback_query = await self._expand_fts_query(
+                query,
+                collections,
+                expand_query_terms=expand_query_terms,
+                extra_fts_terms=extra_fts_terms,
+            )
+            if stats is not None:
+                stats["expand_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+
+            # 3. FTS5 text search (using expanded query)
+            _ts = time.monotonic()
+            fts_info: dict = {}
+            fts_results, fts_by_id = await self._gather_fts_candidates(
+                query=query,
+                fts_query=fts_query,
+                fallback_query=fts_fallback_query,
                 collections=collections,
                 candidate_limit=candidate_limit,
-                wing=wing,
-                room=room,
-                life_domain=life_domain,
-                project_type=project_type,
                 exclude_subsystems=exclude_subsystems,
                 include_only_subsystems=include_only_subsystems,
                 include_deprecated=include_deprecated,
+                info=fts_info,
             )
             if stats is not None:
-                stats["vector_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+                stats["fts_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+            return event_memory_ids, fts_query, fts_results, fts_by_id, fts_info
 
-        # 2b. Event-calendar search (temporal queries)
-        _ts = time.monotonic()
-        event_memory_ids = await self._gather_event_candidates(
-            query,
-            intent,
-            candidate_limit,
-        )
-        if stats is not None:
-            stats["event_ms"] = round((time.monotonic() - _ts) * 1000, 1)
-
-        # 2c. Expand query via tag co-occurrence (SWR — stale index rebuilds in
-        # the background, never inline on this path; see intent.expand_query)
-        _ts = time.monotonic()
-        fts_query, fts_fallback_query = await self._expand_fts_query(
-            query,
-            collections,
-            expand_query_terms=expand_query_terms,
-            extra_fts_terms=extra_fts_terms,
-        )
-        if stats is not None:
-            stats["expand_ms"] = round((time.monotonic() - _ts) * 1000, 1)
-
-        # 3. FTS5 text search (using expanded query)
-        _ts = time.monotonic()
-        _fts_info: dict = {}
-        fts_results, fts_by_id = await self._gather_fts_candidates(
-            query=query,
-            fts_query=fts_query,
-            fallback_query=fts_fallback_query,
-            collections=collections,
-            candidate_limit=candidate_limit,
-            exclude_subsystems=exclude_subsystems,
-            include_only_subsystems=include_only_subsystems,
-            include_deprecated=include_deprecated,
-            info=_fts_info,
-        )
-        if stats is not None:
-            stats["fts_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+        if deadlines is None:
+            embedding_available, qdrant_results, qdrant_by_id = await _outbound_lane()
+            event_memory_ids, fts_query, fts_results, fts_by_id, _fts_info = await _local_lane()
+        else:
+            # P9: both lanes at once; take what is back at the lanes deadline.
+            _ts = time.monotonic()
+            outbound = asyncio.ensure_future(_outbound_lane())
+            local = asyncio.ensure_future(_local_lane())
+            for lane in (outbound, local):
+                lane.add_done_callback(_reap_lane)
+            try:
+                done = await _wait_for_lanes([outbound, local], deadlines.lanes)
+                if local not in done and outbound in done and not outbound.result()[2]:
+                    # The outbound lane came back with no candidates (a withheld
+                    # prompt, a failed embed, a search with no hits), so the
+                    # keyword lane is the only source left. Wait for it as when
+                    # neither lane is back: answering now would be an empty 200,
+                    # which takes the hook's own fallback away.
+                    done |= await _wait_for_lanes([local], deadlines.lanes)
+            except asyncio.CancelledError:
+                lane_stats["lanes_wait_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+                if not outbound.done():
+                    lane_stats["vector_lane_missing"] = True
+                if not local.done():
+                    lane_stats["fts_lane_missing"] = True
+                raise
+            finally:
+                # Cancelling an unfinished lane returns at once: a vector search
+                # already in its worker thread runs on and is discarded (bounded
+                # by the client's own timeout), as on a route cancel.
+                for lane in (outbound, local):
+                    if not lane.done():
+                        lane.cancel()
+            lane_stats["lanes_wait_ms"] = round((time.monotonic() - _ts) * 1000, 1)
+            if outbound in done:
+                embedding_available, qdrant_results, qdrant_by_id = outbound.result()
+            else:
+                lane_stats["vector_lane_missing"] = True
+                # An embed that finished keeps its verdict (its vector stays in
+                # stats); only the search results are missing, and empty lists
+                # fuse exactly like no list.
+                embedding_available = bool(lane_stats.get("embedding_available"))
+                qdrant_results, qdrant_by_id = [], {}
+            if local in done:
+                event_memory_ids, fts_query, fts_results, fts_by_id, _fts_info = local.result()
+            else:
+                lane_stats["fts_lane_missing"] = True
+                event_memory_ids, fts_query = [], query
+                fts_results, fts_by_id, _fts_info = [], {}, {}
         if trace is not None:
             # Set BEFORE the zero-hit early return below, so a completed recall
             # with no candidates is distinguishable from a partial trace.
@@ -1084,13 +1300,34 @@ class HybridRetriever:
 
         # 7.5 Cross-encoder reranking (optional, off by default) — the ONLY
         # post-fusion point where ``fused`` is reassigned rather than mutated.
+        # Under a deadline the rerank runs only if its whole timebox still fits
+        # before the final deadline; otherwise it is skipped outright (not a
+        # timeout, so the shared breaker is not fed). Same condition
+        # _maybe_rerank runs under, so a disabled reranker or a withheld query
+        # is never reported as skipped for time. A caller that passes deadlines
+        # but no timebox gets a rerank the deadline does not bound: it is
+        # skipped only when no time is left at all (the one budgeted caller,
+        # proactive_context, always passes a timebox).
+        rerank_now = rerank
+        if (
+            deadlines is not None
+            and rerank
+            and self._reranker
+            and self._reranker.enabled
+            and fused
+            and recall_query.outbound is not None
+        ):
+            left = deadlines.final - time.monotonic() - _RERANK_TAIL_S
+            if left < (rerank_timeout_s if rerank_timeout_s is not None else 0.0) or left <= 0:
+                rerank_now = False
+                lane_stats["rerank_no_time"] = True
         fused = await self._maybe_rerank(
-            query=query,
+            query=recall_query.outbound,
             fused=fused,
             qdrant_by_id=qdrant_by_id,
             fts_by_id=fts_by_id,
             limit=limit,
-            rerank=rerank,
+            rerank=rerank_now,
             timeout_s=rerank_timeout_s,
             stats=stats,
             trace=trace,
@@ -1184,6 +1421,14 @@ class HybridRetriever:
             except Exception:
                 logger.debug("origin_class backfill on recall failed", exc_info=True)
 
+        try:
+            attribution = await self._ro_read(
+                memory_crud.relay_voice_by_ids, [r.memory_id for r in results],
+            )
+            results = _apply_relay_voice_attribution(results, attribution)
+        except Exception:
+            logger.debug("Relay voice attribution lookup failed", exc_info=True)
+
         if stats is not None:
             stats["assembly_ms"] = round((time.monotonic() - _ts_asm) * 1000, 1)
         if trace is not None:
@@ -1246,7 +1491,8 @@ class HybridRetriever:
 
             recall_event_id = await emit_recall_fired(
                 self._db,
-                query=query,
+                query=recall_query.outbound,
+                query_withheld=recall_query.withheld,
                 result_count=len(results),
                 top_scores=[r.retrieval_score for r in results[:5]],
                 memory_ids=[r.memory_id for r in results[:10]],
@@ -1328,16 +1574,25 @@ class HybridRetriever:
 
     async def _embed_query(
         self,
-        query: str,
+        recall_query: RecallQuery,
+        *,
+        deadline: float | None = None,
+        sink: dict | None = None,
     ) -> tuple[list[float] | None, bool]:
-        """Stage 1: embed the query, degrading to FTS5-only on failure.
+        """Stage 1: embed the request's authorized query text, degrading to
+        FTS5-only when it is withheld or embedding fails.
 
-        Returns ``(vector, embedding_available)``.
+        ``deadline`` bounds each embedding attempt (``EmbeddingProvider.embed``);
+        a cut sets ``sink["embed_deadline_hit"]``. ``sink`` also receives the
+        embed's sub-timers. Returns ``(vector, embedding_available)``.
         """
         embedding_available = True
         vector = None
+        started = time.monotonic()
         try:
-            vector = await self._embeddings.embed(query)
+            vector = await embed_prepared(
+                self._embeddings, recall_query, deadline=deadline, sink=sink
+            )
             # Fire the call-site heartbeat OFF the hot path (ac27b693): it's
             # best-effort telemetry, and blocking embed_ms on this write — which
             # queues behind the whole server's writes under load — is pure
@@ -1351,15 +1606,39 @@ class HybridRetriever:
                         "21b_query_embedding",
                         provider="embedding",
                         model_id="cloud-primary",
-                        response_text=f"Query embed: {query[:60]}",
+                        response_text="Query embedding completed",
                     ),
                     name="embed_last_run",
                 )
             except DatabaseScopeError:
                 logger.debug("Embedding heartbeat refused by database admission")
+        except QueryEmbeddingWithheld as exc:
+            embedding_available = False
+            logger.debug("Recall query embedding withheld: %s", exc)
+        except EmbeddingDeadlineExceeded:
+            embedding_available = False
+            if sink is not None:
+                sink["embed_deadline_hit"] = True
+            logger.warning(
+                "Recall embed cut at its deadline after %.1f s, falling back to FTS5-only retrieval",
+                time.monotonic() - started,
+            )
         except EmbeddingUnavailableError:
             embedding_available = False
             logger.warning("Embedding unavailable, falling back to FTS5-only retrieval")
+        else:
+            took = time.monotonic() - started
+            # Only where the embed is timed in parts (a sink, so the budgeted
+            # path): without them a slow disk-cache read and a slow provider
+            # read the same, and the unbudgeted path is left as it was.
+            if sink is not None and took > _SLOW_RECALL_EMBED_S:
+                logger.warning(
+                    "Recall embed took %.1f s (cache read %s ms, provider %s ms, cache write %s ms)",
+                    took,
+                    sink.get("embed_cache_get_ms", 0.0),
+                    sink.get("embed_remote_ms", 0.0),
+                    sink.get("embed_cache_put_ms", 0.0),
+                )
         return vector, embedding_available
 
     async def _gather_vector_candidates(
@@ -1375,14 +1654,25 @@ class HybridRetriever:
         exclude_subsystems: list[str] | None,
         include_only_subsystems: list[str] | None,
         include_deprecated: bool,
+        stats: dict | None = None,
     ) -> tuple[list[dict], dict[str, dict]]:
         """Stage 2: Qdrant vector search across collections.
 
         Returns ``(qdrant_results, qdrant_by_id)`` — the score-sorted hit
         list and a first-hit-wins dedup map.
+
+        ``stats`` (optional) receives where each search is, so a request
+        cancelled mid-stage still says: ``vector_planned`` (collections to
+        search) and ``vector_submitted`` are written here on the loop;
+        ``vector_started``, ``vector_queue_ms``, ``vector_done`` and
+        ``vector_call_ms`` by the worker thread (:func:`_timed_search`).
+        submitted > started = waiting for a thread; started > done = inside the
+        client call; submitted == done with no ``vector_ms`` = waiting to resume.
         """
         qdrant_results: list[dict] = []
         qdrant_by_id: dict[str, dict] = {}
+        if stats is not None:
+            stats["vector_planned"] = len(collections)
         for coll in collections:
             # Qdrant's client is SYNCHRONOUS (no AsyncQdrantClient exists in
             # Genesis), so offload each blocking search to a worker thread — it
@@ -1393,10 +1683,14 @@ class HybridRetriever:
             # "qdrant.search" telemetry (the provider:qdrant_unreachable signal in
             # mcp/health/errors.py) is byte-identical to the inline version, and
             # The resource helper re-raises Qdrant errors after settlement.
+            if stats is not None:
+                stats["vector_submitted"] = stats.get("vector_submitted", 0) + 1
             with track_operation(self._embeddings.tracker, "qdrant.search"):
                 hits = await run_resource_thread(
                     self._db,
-                    qdrant_ops.search,
+                    _timed_search,
+                    stats,
+                    time.monotonic(),
                     self._qdrant,
                     collection=coll,
                     query_vector=vector,
@@ -1721,7 +2015,7 @@ class HybridRetriever:
     async def _maybe_rerank(
         self,
         *,
-        query: str,
+        query: str | None,
         fused: dict[str, float],
         qdrant_by_id: dict[str, dict],
         fts_by_id: dict[str, dict],
@@ -1732,6 +2026,9 @@ class HybridRetriever:
         trace: dict | None = None,
     ) -> dict[str, float]:
         """Stage 7.5: cross-encoder reranking (optional, off by default).
+
+        ``query`` is the request's authorized outbound text. ``None`` (the
+        query was withheld) keeps RRF order without calling the reranker.
 
         Voyage scores live in a different range (0.0–1.0) than RRF scores
         (~0.01–0.05). To keep the score space uniform for graph boost and
@@ -1753,6 +2050,10 @@ class HybridRetriever:
         if stats is not None:
             stats.setdefault("rerank_executed", False)
         if rerank and self._reranker and self._reranker.enabled and fused:
+            if query is None:
+                if stats is not None:
+                    stats["rerank_skipped_query_withheld"] = True
+                return fused
             rerank_candidates = sorted(
                 fused,
                 key=fused.get,

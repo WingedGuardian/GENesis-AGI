@@ -306,3 +306,32 @@ class TestRedeployUnitRefresh:
         assert res.returncode == 0, res.stderr
         assert json.loads(res.stdout)["ok"] is True
         assert not self._systemd_unit(sandbox, "genesis-guardian.service").exists()
+
+
+@_needs_bash
+def test_a_failed_timer_restart_after_a_failed_redeploy_is_reported(sandbox):
+    """A step after the timer stop fails (here extraction), and the EXIT trap's
+    timer restart fails too: the restart failure is said on stderr, and the
+    exit status stays the abort's own, never one the trap made up."""
+    calls = sandbox["calls"]
+    shim = sandbox["fakebin"] / "systemctl"
+    shim.write_text(
+        f'#!/bin/sh\necho "systemctl $@" >> "{calls}"\n'
+        'case " $* " in *" start "*) exit 1 ;; esac\nexit 0\n'
+    )
+    tar = sandbox["fakebin"] / "tar"
+    tar.write_text(
+        '#!/bin/sh\nfor a in "$@"; do case "$a" in -x*) exit 2 ;; esac; done\n'
+        'exec /usr/bin/tar "$@"\n'
+    )
+    tar.chmod(0o755)
+    archive = _make_tar(_good_members())
+    sha = hashlib.sha256(archive).hexdigest()
+
+    res = _run(sandbox, f"redeploy abc1234 {sha}", stdin=archive)
+
+    assert res.returncode == 1, res.stderr
+    assert b"tar extraction failed" in res.stderr
+    assert b"could not restart genesis-guardian.timer" in res.stderr
+    assert (sandbox["install"] / "OLD_SENTINEL").exists()  # rolled back
+    assert "systemctl --user start genesis-guardian.timer" in _calls(sandbox)

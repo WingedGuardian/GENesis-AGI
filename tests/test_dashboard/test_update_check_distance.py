@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from flask import Flask
 
+from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.routes import updates
 
 pytestmark = pytest.mark.usefixtures("updates_sandbox")
@@ -96,17 +97,55 @@ def test_the_check_reads_the_remote_updates_use():
     assert payload["commits_behind"] == 3
 
 
-def test_a_refused_remote_choice_is_a_failed_check_not_a_number():
+@pytest.mark.parametrize("failure", ["update-remote", "os", "timeout"])
+def test_a_refused_remote_choice_is_a_failed_check_not_a_number(failure, caplog):
+    import subprocess
+
+    from genesis.util.update_remote import UpdateRemoteError
+
+    sentinel_path = "/private/sentinel/path"
+    sentinel_arg = "secret-cmd-arg"
+    if failure == "update-remote":
+        exc = UpdateRemoteError(f"ambiguous {sentinel_path} {sentinel_arg}")
+    elif failure == "os":
+        exc = OSError(f"{sentinel_arg}: {sentinel_path}")
+    else:
+        exc = subprocess.TimeoutExpired(["git", "fetch", sentinel_arg, sentinel_path], 30)
+
+    app = Flask(__name__)
+    with (
+        app.test_request_context(),
+        patch("genesis.util.update_remote.update_remote", side_effect=exc),
+        patch.object(updates, "_git") as git,
+        patch.object(updates, "_git_result") as git_result,
+    ):
+        response, status = updates.update_check()
+
+    assert status == 502
+    error = response.get_json()["error"]
+    assert error == "cannot choose the update remote (see server log)"
+    assert sentinel_path not in error
+    assert sentinel_arg not in error
+    assert sentinel_path in caplog.text
+    assert sentinel_arg in caplog.text
+    git.assert_not_called()
+    git_result.assert_not_called()
+
+
+def test_the_posted_check_returns_the_fixed_remote_selection_error():
+    """Route-level proof: the client receives the fixed message, not exception text."""
     from genesis.util.update_remote import UpdateRemoteError
 
     app = Flask(__name__)
-    with app.test_request_context(), patch(
+    app.register_blueprint(blueprint)
+    with patch(
         "genesis.util.update_remote.update_remote",
-        side_effect=UpdateRemoteError("ambiguous"),
+        side_effect=UpdateRemoteError("ambiguous /private/sentinel/path secret-cmd-arg"),
     ):
-        response, status = updates.update_check()
-    assert status == 502
-    assert "cannot choose the update remote" in response.get_json()["error"]
+        response = app.test_client().post("/api/genesis/updates/check")
+
+    assert response.status_code == 502
+    assert response.get_json() == {"error": "cannot choose the update remote (see server log)"}
 
 
 

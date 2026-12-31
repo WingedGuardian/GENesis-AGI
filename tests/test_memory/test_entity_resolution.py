@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from genesis.memory import entity_resolution
 from genesis.memory.entity_resolution import (
     EVIDENCE_THRESHOLD,
     check_semantic_overlap,
@@ -122,6 +124,155 @@ async def test_find_dedup_candidates_empty():
         )
 
     assert len(candidates) == 0
+
+
+def _points(*ids):
+    return [{"id": pid, "payload": {}} for pid in ids], {pid: [0.1] * 8 for pid in ids}
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_retries_a_failed_search(monkeypatch):
+    """One stalled search is tried again instead of ending the scan (#6021)."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(entity_resolution.time, "sleep", sleeps.append)
+    mock_search = MagicMock(side_effect=[
+        TimeoutError("timed out"),
+        [{"id": "p2", "score": 0.94, "payload": {}}],
+    ])
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    points, vectors = _points("p1")
+    failures: Counter[str] = Counter()
+
+    candidates = await find_dedup_candidates(
+        MagicMock(), points, vectors, threshold=0.90, failures=failures,
+    )
+
+    assert [c[2] for c in candidates] == [0.94]
+    assert mock_search.call_count == 2
+    assert not failures
+    assert sleeps == [entity_resolution.SEARCH_RETRY_WAITS[0]]
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_counts_and_skips_an_exhausted_search(monkeypatch):
+    """A search that fails every attempt is counted, and the next point still runs."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(entity_resolution.time, "sleep", sleeps.append)
+    mock_search = MagicMock(side_effect=[
+        TimeoutError("1"), TimeoutError("2"), TimeoutError("3"),  # p1, all attempts
+        [{"id": "p3", "score": 0.95, "payload": {}}],  # p2
+    ])
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    points, vectors = _points("p1", "p2")
+    failures: Counter[str] = Counter()
+
+    candidates = await find_dedup_candidates(
+        MagicMock(), points, vectors, threshold=0.90, failures=failures,
+    )
+
+    assert [(a["id"], b["id"]) for a, b, _ in candidates] == [("p2", "p3")]
+    assert failures == {"search/TimeoutError": 1}
+    assert mock_search.call_count == entity_resolution.SEARCH_ATTEMPTS + 1
+    # A wait between tries, none after the last one.
+    assert sleeps == list(entity_resolution.SEARCH_RETRY_WAITS)
+    assert len(sleeps) == entity_resolution.SEARCH_ATTEMPTS - 1
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_stops_at_the_total_of_skipped_searches(monkeypatch):
+    """A store failing on and off, never in a row, still stops the scan."""
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    total = entity_resolution.SEARCH_FAILURE_TOTAL_LIMIT
+    bad = [TimeoutError("x")] * entity_resolution.SEARCH_ATTEMPTS
+    mock_search = MagicMock(side_effect=(bad + [[]]) * (total + 1))
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    points, vectors = _points(*(f"p{i}" for i in range(2 * (total + 1))))
+    failures: Counter[str] = Counter()
+
+    with pytest.raises(TimeoutError):
+        await find_dedup_candidates(
+            MagicMock(), points, vectors, threshold=0.90, failures=failures,
+        )
+
+    assert failures == {"search/TimeoutError": total}
+    # Alternating bad and good points: the stop fell on the last bad one.
+    assert mock_search.call_count == total * entity_resolution.SEARCH_ATTEMPTS + (total - 1)
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_total_counts_earlier_calls(monkeypatch):
+    """The total spans every call sharing the counter, as the per-chunk caller does."""
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    mock_search = MagicMock(side_effect=TimeoutError("x"))
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    points, vectors = _points("p1", "p2")
+    # Earlier chunks already skipped all but one of the allowed searches;
+    # an unrelated item failure in the same counter does not count.
+    failures: Counter[str] = Counter({
+        "search/TimeoutError": entity_resolution.SEARCH_FAILURE_TOTAL_LIMIT - 1,
+        "retrieve/missing_vector": 50,
+    })
+
+    with pytest.raises(TimeoutError):
+        await find_dedup_candidates(
+            MagicMock(), points, vectors, threshold=0.90, failures=failures,
+        )
+
+    assert failures["search/TimeoutError"] == entity_resolution.SEARCH_FAILURE_TOTAL_LIMIT
+    assert mock_search.call_count == entity_resolution.SEARCH_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_stops_after_consecutive_failed_searches(monkeypatch):
+    """Searches failing in a row mean the store is down: the scan stops, loudly."""
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    mock_search = MagicMock(side_effect=TimeoutError("down"))
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    limit = entity_resolution.SEARCH_FAILURE_STREAK_LIMIT
+    points, vectors = _points(*(f"p{i}" for i in range(limit + 2)))
+    failures: Counter[str] = Counter()
+
+    with pytest.raises(TimeoutError):
+        await find_dedup_candidates(
+            MagicMock(), points, vectors, threshold=0.90, failures=failures,
+        )
+
+    assert failures == {"search/TimeoutError": limit}
+    assert mock_search.call_count == limit * entity_resolution.SEARCH_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_failure_streak_resets_on_success(monkeypatch):
+    """Failed searches that are not consecutive never reach the stop limit."""
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    limit = entity_resolution.SEARCH_FAILURE_STREAK_LIMIT
+    bad = [TimeoutError("x")] * entity_resolution.SEARCH_ATTEMPTS
+    mock_search = MagicMock(side_effect=(bad + [[]]) * (limit + 1))
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    # Alternate failing and healthy points: limit + 1 failures, none adjacent.
+    points, vectors = _points(*(f"p{i}" for i in range(2 * (limit + 1))))
+    failures: Counter[str] = Counter()
+
+    candidates = await find_dedup_candidates(
+        MagicMock(), points, vectors, threshold=0.90, failures=failures,
+    )
+
+    assert candidates == []
+    assert failures == {"search/TimeoutError": limit + 1}
+
+
+@pytest.mark.asyncio
+async def test_find_dedup_candidates_without_a_counter_raises(monkeypatch):
+    """With nowhere to record a skipped search, an exhausted one is never dropped."""
+    monkeypatch.setattr(entity_resolution, "SEARCH_RETRY_WAITS", (0.0, 0.0))
+    mock_search = MagicMock(side_effect=TimeoutError("down"))
+    monkeypatch.setattr("genesis.qdrant.collections.search", mock_search)
+    points, vectors = _points("p1", "p2")
+
+    with pytest.raises(TimeoutError):
+        await find_dedup_candidates(MagicMock(), points, vectors, threshold=0.90)
+
+    assert mock_search.call_count == entity_resolution.SEARCH_ATTEMPTS
 
 
 # --- check_semantic_overlap ---
@@ -321,3 +472,67 @@ def test_survivor_tie_breaks_to_newer():
     survivor, deprecated = pick_duplicate_survivor("id_a", a, older, "id_b", b, _NOW)
     assert survivor == "id_b"
     assert deprecated == "id_a"
+
+
+# --- prose-only alias boundary (stored text is never rewritten; keys are) ---
+
+_A = {"CC": "Claude Code", "claude-code": "Claude Code"}
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # identifiers keep their literal text
+        ("src/genesis/cc/x.py", "src/genesis/cc/x.py"),
+        ("~/.genesis/cc-tmp", "~/.genesis/cc-tmp"),
+        ("https://example.com/cc/x", "https://example.com/cc/x"),
+        ("a-cc", "a-cc"),
+        ("cc_sessions", "cc_sessions"),
+        ("cc.py", "cc.py"),
+        ("a.cc file", "a.cc file"),
+        ("cc:quota_exhausted", "cc:quota_exhausted"),
+        ("`cc`", "`cc`"),
+        ("?cc=1", "?cc=1"),
+        ("$CC", "$CC"),
+        ("CC=gcc", "CC=gcc"),
+        ("cc@host", "cc@host"),
+        ("#cc", "#cc"),
+        ("@cc", "@cc"),
+        ("--cc", "--cc"),
+        ("anthropics/claude-code", "anthropics/claude-code"),
+        ("claude-code/bin", "claude-code/bin"),
+        ("CC/Codex", "CC/Codex"),
+        ("CCNA", "CCNA"),
+        # prose still expands
+        ("the CC session", "the Claude Code session"),
+        ("Run CC.", "Run Claude Code."),
+        ("CC, then", "Claude Code, then"),
+        ("(CC)", "(Claude Code)"),
+        ('"CC" said', '"Claude Code" said'),
+        ("CC's hooks", "Claude Code's hooks"),
+        ("cc:", "Claude Code:"),
+        ("uses claude-code daily", "uses Claude Code daily"),
+        ("cc me later", "Claude Code me later"),
+        ("CC?!", "Claude Code?!"),
+        ("CC...", "Claude Code..."),
+        ("**CC**", "**Claude Code**"),
+        ("\u201cCC\u201d", "\u201cClaude Code\u201d"),
+        ("x\u2014CC\u2014y", "x\u2014Claude Code\u2014y"),
+        ("<CC>", "<Claude Code>"),
+        # an alias before a hyphen is prose in any case, so case never splits an
+        # entity key (owner, 2026-12-09)
+        ("CC-session", "Claude Code-session"),
+        ("cc-4", "Claude Code-4"),
+        ("CC-4", "Claude Code-4"),
+        ("cc-update", "Claude Code-update"),
+        ("CC\u2011CLI fallback", "Claude Code\u2011CLI fallback"),
+    ],
+)
+def test_aliases_expand_only_as_prose_words(text, expected):
+    assert normalize_content(text, _A) == expected
+
+
+def test_legacy_rule_is_kept_only_for_dedup():
+    from genesis.memory.entity_resolution import legacy_normalize_content
+
+    assert legacy_normalize_content("src/genesis/cc/x.py", _A) == "src/genesis/Claude Code/x.py"

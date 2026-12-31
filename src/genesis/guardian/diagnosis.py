@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import deny_for, pin_dispatched_env
+from genesis.cc.later_turn import is_later_result
 from genesis.cc.types import model_name_supports_effort
 from genesis.guardian.briefing import read_guardian_briefing
 from genesis.guardian.collector import DiagnosticSnapshot
@@ -647,6 +648,10 @@ class DiagnosisEngine:
         # strings fall through to including it (best-effort; guardian defaults to
         # opus, which supports the full range).
         _include_effort = model_name_supports_effort(effective_model)
+        # None means inherit; the pin needs a dict either way. Pinned before the
+        # command line, whose deny follows these pins: one read of the
+        # headless_background lever per launch (#5948).
+        child_env = pin_dispatched_env(dict(await self._resolve_cc_env(cc_path) or os.environ))
         cmd = [
             cc_path, "-p",
             "--model", effective_model,
@@ -654,6 +659,12 @@ class DiagnosisEngine:
             *(["--effort", self._config.cc.effort] if _include_effort else []),
             "--max-turns", str(self._config.cc.max_turns),
             "--dangerously-skip-permissions",
+            # No fork subagents in an owner-absent session (owner ruling
+            # 2026-12-16; genesis.cc.invoker.FORK_DENY), and no tool that
+            # schedules a later turn (#5948, genesis.cc.child_env). One value,
+            # comma-joined. The flag is variadic; the prompt goes in on stdin,
+            # so it cannot swallow it.
+            "--disallowedTools", ",".join(deny_for(child_env)),
         ]
         cmd.extend(["--mcp-config", no_mcp_config, "--strict-mcp-config"])
 
@@ -671,8 +682,7 @@ class DiagnosisEngine:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(work_dir),
-            # None means inherit; the pin needs a dict either way.
-            env=pin_dispatched_env(dict(await self._resolve_cc_env(cc_path) or os.environ)),
+            env=child_env,
             # Own session/group so the timeout below can reap the WHOLE
             # claude tree — the agentic brain forks tool children, and a
             # leaked tree on the host has no genesis-server cgroup to
@@ -819,6 +829,15 @@ class DiagnosisEngine:
         try:
             # Step 1: Unwrap CC's JSON envelope
             outer = json.loads(raw)
+            if is_later_result(outer):
+                # The run had more than one turn and this is a later one, so
+                # the diagnosis below may not be what the session first
+                # answered (#5948). Logged only; the text is parsed as before.
+                logger.warning(
+                    "Guardian diagnosis result is a later turn of its run "
+                    "(result_index %s): launches should have one turn",
+                    outer.get("result_index"),
+                )
             if isinstance(outer, dict) and "result" in outer:
                 text = outer["result"]
             elif isinstance(outer, dict) and "content" in outer:

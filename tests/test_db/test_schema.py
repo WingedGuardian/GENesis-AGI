@@ -85,6 +85,12 @@ EXPECTED_TABLES = [
     "ego_continuous_windows",
     "ego_continuous_turns",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
+    "topics",  # topic store: one row per thing a name can mean
+    "topic_names",  # topic store: normalised name -> topic, one row per sense
+    "topic_members",  # topic store: entity -> topic, one live topic per entity
+    "topic_lines",  # topic store: card lines (what / fact) with their source class
+    "topic_rejections",  # topic store: senses rejected in a session
+    "topic_meta",  # topic store: the one version row
 ]
 
 
@@ -107,6 +113,12 @@ async def test_all_tables_exist(db):
 async def test_no_unexpected_tables(db):
     tables = await _get_tables(db)
     known = set(EXPECTED_TABLES) | {
+        "ego_cycle_search_keys",
+        "ego_cycle_fts",
+        "ego_cycle_fts_data",
+        "ego_cycle_fts_idx",
+        "ego_cycle_fts_docsize",
+        "ego_cycle_fts_config",
         "memory_fts",
         "memory_fts_data",
         "memory_fts_idx",
@@ -186,10 +198,13 @@ async def test_no_unexpected_tables(db):
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
         "peer_outbox",  # retained collection and reply anchors
+        "peer_remotes",  # remote Genesis installs this one collects from
+        "peer_collected",  # messages collected from a remote, with their state
         "resume_marks",  # /resume done-marker verdicts, one row per judged session
         "learned_rules",  # rules learned from the owner's corrections
         "learned_rule_evidence",  # the owner words each learned rule rests on
         "learned_rules_history",  # one row per change to a learned rule
+        "lesson_cap_reservations",  # cross-worker lesson cap holds (#4965)
     }
     for table in tables:
         assert table in known, f"Unexpected table: {table}"
@@ -261,6 +276,222 @@ async def test_unprocessed_memory_backlog_migration_removes_existing_row(db):
         "SELECT COUNT(*) FROM signal_weights WHERE signal_name = 'unprocessed_memory_backlog'"
     )
     assert (await cur.fetchone())[0] == 0
+
+
+async def test_boot_migration_leaves_job_health_untouched(db):
+    """The every-boot schema path must not write to job_health (#6022).
+
+    ``create_all_tables`` runs on every boot. A one-time reset of the
+    dream_cycle row once lived in ``_migrate_add_columns``, so every boot
+    replaced the job's real error with a fixed "code fix merged" string. The
+    runtime's own startup clear of stale failures is a separate, deliberate
+    step and is not exercised here.
+    """
+    from genesis.db.schema import create_all_tables
+
+    for job, error, failures in (
+        ("dream_cycle", "partial: entity_resolution failed", 4),
+        ("other_job", "boom", 1),
+    ):
+        await db.execute(
+            "INSERT INTO job_health (job_name, last_error, consecutive_failures, "
+            "total_runs, total_failures, updated_at) "
+            "VALUES (?, ?, ?, 9, ?, '2026-12-20T00:00:00+00:00')",
+            (job, error, failures, failures),
+        )
+    await db.commit()
+
+    async def snapshot():
+        cur = await db.execute("SELECT * FROM job_health ORDER BY job_name")
+        return [tuple(row) for row in await cur.fetchall()]
+
+    before = await snapshot()
+    assert len(before) == 2
+
+    await create_all_tables(db)
+    await db.commit()
+
+    assert await snapshot() == before
+
+
+async def test_boot_migration_leaves_awareness_tick_dispatch_untouched(db):
+    """The every-boot schema path must not rewrite awareness_ticks.dispatched (#6073).
+
+    The awareness loop leaves a classified tick at dispatched=0 when its
+    reflection was throttled or gate-blocked, so the floor and ceiling checks
+    do not count it. A first-deploy backfill in ``_migrate_add_columns`` used
+    to mark every classified tick dispatched on each boot, including those
+    ticks, on every restart.
+    """
+    from genesis.db.schema import create_all_tables
+
+    for tick_id, depth, dispatched in (
+        ("tick-throttled", "Light", 0),
+        ("tick-dispatched", "Deep", 1),
+        ("tick-unclassified", None, 0),
+    ):
+        await db.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at, dispatched) "
+            "VALUES (?, 'scheduled', '[]', '[]', ?, NULL, "
+            "'2026-12-20T00:00:00+00:00', ?)",
+            (tick_id, depth, dispatched),
+        )
+    await db.commit()
+
+    async def snapshot():
+        cur = await db.execute(
+            "SELECT id, dispatched FROM awareness_ticks ORDER BY id"
+        )
+        return [tuple(row) for row in await cur.fetchall()]
+
+    before = await snapshot()
+    assert before == [
+        ("tick-dispatched", 1),
+        ("tick-throttled", 0),
+        ("tick-unclassified", 0),
+    ]
+
+    await create_all_tables(db)
+    await db.commit()
+
+    assert await snapshot() == before
+
+
+async def test_later_boot_commits_before_memory_metadata_backfill(db, monkeypatch):
+    """A boot that already has awareness_ticks.dispatched must not hold a write lock into the metadata backfill.
+
+    The signal_weights updates above that backfill open a write transaction.
+    The commit that closes it used to run on every boot. Guarding the whole
+    block, commit included, left that transaction open while the backfill
+    scanned Qdrant, and other writers then saw database is locked (#6073).
+    """
+    from genesis.db.schema import _migrations
+
+    seen = {}
+
+    async def capture(conn):
+        seen["in_transaction"] = conn.in_transaction
+
+    monkeypatch.setattr(_migrations, "_migrate_backfill_memory_metadata", capture)
+    await _migrations.create_all_tables(db)
+    assert seen.get("in_transaction") is False
+
+
+async def _boot_statements(*, ledger_status: str | None) -> str:
+    """Every statement create_all_tables issues on a fresh database."""
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+    from genesis.db.schema._tables import TABLES
+
+    statements: list[str] = []
+    conn = await aiosqlite.connect(":memory:")
+    try:
+        if ledger_status is not None:
+            await conn.execute(TABLES["data_migrations"])
+            await conn.execute(
+                "INSERT INTO data_migrations (id, name, status, updated_at) VALUES "
+                "('d20261229000718', 'backfill_memory_metadata', ?, 'now')",
+                (ledger_status,),
+            )
+            await conn.commit()
+        await conn.set_trace_callback(statements.append)
+        await create_all_tables(conn)
+    finally:
+        await conn.close()
+    assert statements, "the trace callback saw no statements"
+    return "\n".join(" ".join(s.split()) for s in statements)
+
+
+async def test_boot_schema_pass_skips_both_one_time_fixes_once_settled():
+    """The orphaned-link purge no longer runs at boot (it moved to the
+    maintenance cleanup), and once the backfill's data migration has completed,
+    neither does the backfill's full memory_fts count. On a saturated disk the
+    two took 126 s and 134 s."""
+    joined = await _boot_statements(ledger_status="completed")
+    assert "DELETE FROM memory_links WHERE source_id NOT IN" not in joined
+    assert "SELECT COUNT(*) FROM memory_fts" not in joined
+
+
+@pytest.mark.parametrize("ledger_status", [None, "pending", "running", "failed"])
+async def test_boot_schema_pass_runs_the_backfill_until_settled(ledger_status):
+    """Until then the backfill still runs at boot, ahead of the legacy data
+    migrations (d0008 deletes Qdrant points that have no metadata row)."""
+    joined = await _boot_statements(ledger_status=ledger_status)
+    assert "SELECT COUNT(*) FROM memory_fts" in joined
+    assert "DELETE FROM memory_links WHERE source_id NOT IN" not in joined
+
+
+async def test_first_deploy_backfill_marks_pre_column_ticks_dispatched():
+    """A database that predates awareness_ticks.dispatched still gets the one-time backfill.
+
+    The column is added with DEFAULT 0. On that first boot, classified ticks
+    that existed before the column are marked dispatched so the floor does not
+    treat them as reflections that never ran. A later boot must not repeat it
+    (see test_boot_migration_leaves_awareness_tick_dispatch_untouched).
+    """
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    try:
+        await conn.execute(
+            """
+            CREATE TABLE awareness_ticks (
+                id               TEXT PRIMARY KEY,
+                source           TEXT NOT NULL,
+                signals_json     TEXT NOT NULL,
+                scores_json      TEXT NOT NULL,
+                classified_depth TEXT,
+                trigger_reason   TEXT,
+                created_at       TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at) VALUES "
+            "('old-classified', 'scheduled', '[]', '[]', 'Deep', NULL, "
+            "'2026-05-01T00:00:00+00:00'), "
+            "('old-idle', 'scheduled', '[]', '[]', NULL, NULL, "
+            "'2026-05-01T00:00:00+00:00')"
+        )
+        await conn.commit()
+
+        await create_all_tables(conn)
+        await conn.commit()
+
+        cur = await conn.execute(
+            "SELECT id, dispatched FROM awareness_ticks ORDER BY id"
+        )
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            ("old-classified", 1),
+            ("old-idle", 0),
+        ]
+
+        # Second boot: the column is already there, so a classified tick the
+        # loop left undispatched stays undispatched.
+        await conn.execute(
+            "INSERT INTO awareness_ticks "
+            "(id, source, signals_json, scores_json, classified_depth, "
+            "trigger_reason, created_at, dispatched) VALUES "
+            "('later-throttled', 'scheduled', '[]', '[]', 'Light', NULL, "
+            "'2026-12-20T00:00:00+00:00', 0)"
+        )
+        await conn.commit()
+        await create_all_tables(conn)
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT dispatched FROM awareness_ticks WHERE id = 'later-throttled'"
+        )
+        assert (await cur.fetchone())[0] == 0
+    finally:
+        await conn.close()
 
 
 # ─── Drive weights seed data ─────────────────────────────────────────────────

@@ -427,8 +427,13 @@ async def _retry_for(db, pid: str, *, queue_status: str, session_status: str | N
         sid = f"sess-{uuid.uuid4().hex[:8]}"
         now = "2026-12-07T10:00:00+00:00"
         await cc_sessions.create(
-            db, id=sid, session_type="background_task", model="sonnet",
-            started_at=now, last_activity_at=now, status=session_status or "active",
+            db,
+            id=sid,
+            session_type="background_task",
+            model="sonnet",
+            started_at=now,
+            last_activity_at=now,
+            status=session_status or "active",
             source_tag="direct_session",
         )
         await dsq.mark_dispatched(db, qid, sid)
@@ -448,13 +453,18 @@ async def test_a_live_retry_keeps_its_park_resuming(db, queue_status, session_st
     assert (await parks.get_by_id(db, pid))["status"] == "resuming"
 
 
-@pytest.mark.parametrize("session_status", ["failed", "completed", "expired"])
-async def test_a_finished_or_lost_retry_lets_the_park_be_reclaimed(db, session_status):
+@pytest.mark.parametrize(
+    ("session_status", "settled"),
+    [("failed", "parked"), ("completed", "parked"), ("expired", "needs_user")],
+)
+async def test_a_finished_or_lost_retry_lets_the_park_be_reclaimed(db, session_status, settled):
+    """A retry that failed outright is tried again; one a restart cut off
+    part-way (swept 'expired') may have acted, so its park stops for the owner."""
     pid = await _resuming_park(db)
     await _retry_for(db, pid, queue_status="dispatched", session_status=session_status)
     assert await parks.has_live_retry(db, pid) is False
     await parks.recover_stale_resuming(db, max_age_s=0)
-    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert (await parks.get_by_id(db, pid))["status"] == settled
 
 
 async def test_a_retry_of_another_park_does_not_hold_this_one(db):
@@ -473,7 +483,9 @@ async def _age(db, *, dispatched_s_ago: int | None = None, completed_s_ago: int 
         return (datetime.now(UTC) - timedelta(seconds=n)).isoformat()
 
     if dispatched_s_ago is not None:
-        await db.execute("UPDATE direct_session_queue SET dispatched_at=?", (ago(dispatched_s_ago),))
+        await db.execute(
+            "UPDATE direct_session_queue SET dispatched_at=?", (ago(dispatched_s_ago),)
+        )
     if completed_s_ago is not None:
         await db.execute("UPDATE cc_sessions SET completed_at=?", (ago(completed_s_ago),))
     await db.commit()
@@ -487,7 +499,7 @@ async def test_an_active_row_past_its_timeout_is_a_lost_run(db):
     await _age(db, dispatched_s_ago=3600 + 1800 + 60)
     assert await parks.has_live_retry(db, pid) is False
     await parks.recover_stale_resuming(db, max_age_s=0)
-    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
 
 
 async def test_an_active_row_within_its_timeout_still_holds(db):
@@ -529,9 +541,9 @@ def test_the_live_retry_check_uses_the_resume_prefix():
 
 
 async def _dispatched_session_id(db) -> str:
-    row = await (await db.execute(
-        "SELECT session_id FROM direct_session_queue WHERE status='dispatched'"
-    )).fetchone()
+    row = await (
+        await db.execute("SELECT session_id FROM direct_session_queue WHERE status='dispatched'")
+    ).fetchone()
     return row[0]
 
 
@@ -549,12 +561,13 @@ async def test_in_process_a_retry_in_the_runner_holds_however_long_it_waited(db)
 
 async def test_in_process_a_retry_the_runner_does_not_hold_is_lost(db):
     """After a restart the runner holds nothing: a just-dispatched row left
-    'active' by the crash is reclaimed at once, not held for the idle sweep."""
+    'active' by the crash is settled at once, not held for the idle sweep. It
+    started, so it may have acted: its park stops for the owner."""
     pid = await _resuming_park(db)
     await _retry_for(db, pid, queue_status="dispatched", session_status="active")
     assert await parks.has_live_retry(db, pid, live_session_ids=set()) is False
     await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=set())
-    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
 
 
 async def test_in_process_a_queued_retry_still_holds(db):
@@ -578,7 +591,7 @@ async def test_the_runner_ids_may_be_passed_as_a_callable(db):
     await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset({sid}))
     assert (await parks.get_by_id(db, pid))["status"] == "resuming"
     await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
-    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
 
 
 @pytest.mark.parametrize("fn", ["has_live_retry", "recover_stale_resuming"])
@@ -590,3 +603,135 @@ def test_the_ids_are_read_with_no_await_before_the_query(fn):
     src = inspect.getsource(getattr(parks, fn))
     body = src.split("_live_retry(", 1)[1].split("await db.execute", 1)[0]
     assert "await" not in body
+
+
+async def test_a_park_whose_retry_completed_is_closed_not_reclaimed(db):
+    """Its close after delivery was lost: reclaiming it would send the work again."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="completed")
+    await _age(db, completed_s_ago=1800 + 60)  # past the fallback delivery window
+    assert await parks.close_delivered_resuming(db) == 1
+    assert (await parks.get_by_id(db, pid))["status"] == "resumed"
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "resumed"
+
+
+@pytest.mark.parametrize("session_status", ["active", "failed", "expired"])
+async def test_a_park_whose_retry_did_not_complete_stays_open(db, session_status):
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status=session_status)
+    assert await parks.close_delivered_resuming(db) == 0
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+
+
+async def test_reclaim_skips_a_completed_retry_the_close_missed(db):
+    """The retry completed after the close ran and left the live set before the
+    reclaim read it: the reclaim itself must still see the completion."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="completed")
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+
+
+async def _set_error(db, error: str) -> None:
+    import json as _json
+
+    await db.execute("UPDATE cc_sessions SET metadata=?", (_json.dumps({"error": error}),))
+    await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("error", "settled"),
+    [
+        ("CancelledError: session cancelled", "needs_user"),
+        ("CCProcessError: monthly spend limit reached", "parked"),
+    ],
+)
+async def test_a_cancelled_retry_stops_and_a_failed_one_is_retried(db, error, settled):
+    """A graceful stop records the cancel error: that run was cut off part-way.
+    A run that failed for any other reason is tried again, as before."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="failed")
+    await _set_error(db, error)
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == settled
+    assert await parks.was_cut_off(db, pid) is (settled == "needs_user")
+
+
+async def test_a_park_whose_retry_never_started_is_retried(db):
+    """No retry session (the claim died before dispatch): nothing ran, so it
+    is safe to run."""
+    pid = await _resuming_park(db)
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert await parks.was_cut_off(db, pid) is False
+
+
+async def test_a_cut_off_retry_of_another_park_does_not_stop_this_one(db):
+    mine, other = await _resuming_park(db), await _resuming_park(db)
+    await _retry_for(db, other, queue_status="dispatched", session_status="expired")
+    await parks.recover_stale_resuming(db, max_age_s=0)
+    assert (await parks.get_by_id(db, mine))["status"] == "parked"
+    assert (await parks.get_by_id(db, other))["status"] == "needs_user"
+
+
+async def test_only_the_newest_retry_decides(db):
+    """An older retry cut off in an earlier cycle does not stop the park when
+    its newest retry failed for another reason."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="expired")
+    await db.execute("UPDATE direct_session_queue SET created_at='2026-12-01T00:00:00+00:00'")
+    await _retry_for(db, pid, queue_status="dispatched", session_status="failed")
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+    assert await parks.was_cut_off(db, pid) is False
+
+
+async def test_the_live_set_is_read_once_so_a_leaving_retry_is_not_re_parked(db):
+    """A retry still in the runner's set when the settle runs stays resuming;
+    a second read in the same settle (which could miss it) never happens."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="failed")
+    await _set_error(db, "CancelledError: session cancelled")
+    sid = await _dispatched_session_id(db)
+    reads = []
+
+    def _live():
+        reads.append(1)
+        return frozenset({sid}) if len(reads) == 1 else frozenset()
+
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=_live)
+    assert len(reads) == 1
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=_live)
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+
+
+async def test_a_cut_off_park_closes_once_alerted_and_lists_apart(db):
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="expired")
+    await parks.recover_stale_resuming(db, max_age_s=0)
+    assert [p["id"] for p in await parks.list_cut_off_needs_user(db)] == [pid]
+    assert await parks.close_alerted_cut_off(db, pid) is True
+    assert (await parks.get_by_id(db, pid))["status"] == "cancelled"
+    assert await parks.list_cut_off_needs_user(db) == []
+    assert await parks.close_alerted_cut_off(db, pid) is False
+
+
+async def test_a_live_retry_s_park_is_not_listed_or_closed_as_cut_off(db):
+    """relimit sets needs_user from inside a retry that ran out of attempts,
+    before its session is marked failed: that park is not cut off."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="active")
+    await db.execute("UPDATE cc_rate_limit_parks SET status='needs_user' WHERE id=?", (pid,))
+    await db.commit()
+    sid = await _dispatched_session_id(db)
+    assert await parks.list_cut_off_needs_user(db, live_session_ids=lambda: frozenset({sid})) == []
+    assert await parks.close_alerted_cut_off(db, pid, live_session_ids=lambda: frozenset({sid})) is False
+    # The retry then ends as a re-limit, not a cut-off: still not closable.
+    await _set_error(db, "rate_limited: parked for resume")
+    await db.execute("UPDATE cc_sessions SET status='failed'")
+    await db.commit()
+    assert await parks.close_alerted_cut_off(db, pid, live_session_ids=lambda: frozenset()) is False
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+

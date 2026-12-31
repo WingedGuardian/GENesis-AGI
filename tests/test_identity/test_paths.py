@@ -52,6 +52,32 @@ def test_layer_without_a_local_file_is_the_default_verbatim(ident):
     assert read_identity("STEERING.md", ident) == "# Steering\n\n---\n\nrule one\n"
 
 
+def test_local_symlink_with_an_unsearchable_target_keeps_shipped_text(ident, tmp_path):
+    (ident / "STEERING.md").write_text("shipped steering\n")
+    restricted = tmp_path / "restricted"
+    restricted.mkdir()
+    target = restricted / "local.md"
+    target.write_text("local rule\n")
+    local = ident / "STEERING.local.md"
+    local.symlink_to(target)
+    restricted.chmod(0o600)
+    try:
+        try:
+            local.stat()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user can search the restricted target directory")
+        content = read_identity("STEERING.md", ident)
+        assert "shipped steering\n" in content
+        assert "`STEERING.local.md` could not be read" in content
+        assert effective_sources("STEERING.md", ident)
+        with pytest.raises(PermissionError):
+            read_identity("STEERING.md", ident, strict=True)
+    finally:
+        restricted.chmod(0o700)
+
+
 def test_layer_appends_the_local_file_as_a_new_block(ident):
     (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n", encoding="utf-8")
     (ident / "STEERING.local.md").write_text("\nrule two\n", encoding="utf-8")
@@ -106,16 +132,6 @@ def test_reflection_bridge_reads_through_the_resolver(ident):
     (ident / "STEERING.local.md").write_text("local rule", encoding="utf-8")
     block = CCReflectionBridge._load_identity_block(SimpleNamespace(_prompt_dir=ident))
     assert block == "shipped soul\n\nlocal rule"
-
-
-def test_steering_writer_appends_to_the_local_layer(ident):
-    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule\n", encoding="utf-8")
-    (ident / "STEERING.local.md").write_text("local rule\n", encoding="utf-8")
-    loader = IdentityLoader(ident)
-    assert "local rule" in loader.steering()  # cache warmed with the layered text
-    loader.add_steering_rule("new rule")
-    assert (ident / "STEERING.md").read_text() == "# S\n\n---\n\nshipped rule\n"
-    assert loader.steering_rules() == ["shipped rule", "local rule", "new rule"]
 
 
 def _names_a_file(node: ast.AST, names: set[str]) -> bool:
@@ -267,7 +283,7 @@ def test_compose_keeps_a_hand_written_layers_indentation():
     assert out.endswith("\n    code line\n"), out
 
 
-def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
+def test_a_fifo_local_layer_raises_on_strict_reads_instead_of_blocking(ident):
     import os
     import threading
 
@@ -277,7 +293,7 @@ def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
 
     def read():
         try:
-            read_identity("STEERING.md", ident)
+            read_identity("STEERING.md", ident, strict=True)
             outcome.append("returned")
         except OSError:
             outcome.append("raised")
@@ -333,8 +349,9 @@ def test_a_directory_at_a_layer_leaks_no_descriptor(ident):
     (ident / "STEERING.local.md").mkdir()
     before = len(os.listdir("/proc/self/fd"))
     for _ in range(20):
+        assert _SHIPPED in read_identity("STEERING.md", ident)
         with pytest.raises(OSError):
-            read_identity("STEERING.md", ident)
+            read_identity("STEERING.md", ident, strict=True)
         with pytest.raises(OSError):
             read_regular(ident / "STEERING.local.md")
     assert len(os.listdir("/proc/self/fd")) == before
@@ -416,14 +433,3 @@ def test_every_shipped_steering_block_is_structure():
     shipped = (_ROOT / "src/genesis/identity/STEERING.md").read_text()
     blocks = [b for b in split_blocks(shipped.strip()) if b.strip()]
     assert blocks and all(is_structure(b) for b in blocks)
-
-
-def test_the_steering_writer_refuses_what_is_structure(tmp_path):
-    """The writer and the hook share one predicate: a rule the writer accepts is
-    never structure, so the hook may always leave it out."""
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    loader = IdentityLoader(ident)
-    assert loader.add_steering_rule("Check the issue before fixing it.")
-    assert not loader.add_steering_rule("rule\n## Heading")
-    assert not loader.add_steering_rule("rule <!-- x -->")

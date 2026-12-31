@@ -325,16 +325,20 @@
         setupIdentity: "",
         setupIdentityLoaded: false,
         setupProviders: [
-          // Only routing-CONSUMED providers are offered, tagged by which floor leg
-          // they satisfy. Anthropic is excluded (no type:anthropic provider — Claude
-          // routes via OpenRouter); Voyage is excluded (rerank-only, not embedding);
-          // DeepSeek is excluded (enabled:false in model_routing.yaml).
+          // Tagged by which floor leg (onboarding/floor.py) the key satisfies: every
+          // "chat" type must be one the floor counts, which
+          // tests/test_dashboard/test_setup_providers_js.py checks. "optional" keys
+          // satisfy no leg: NVIDIA NIM is in no shipped chain, so the floor
+          // does not count it. Not offered here:
+          // Anthropic (no type:anthropic provider — Claude routes via OpenRouter),
+          // Voyage (rerank-only, not embedding), and DeepSeek, whose key does count
+          // for the chat leg.
           {label: "OpenRouter (chat)",       keyName: "API_KEY_OPENROUTER", providerType: "openrouter", kind: "chat",      testable: true},
           {label: "Groq (chat)",             keyName: "API_KEY_GROQ",       providerType: "groq",       kind: "chat",      testable: true},
           {label: "Mistral (chat)",          keyName: "API_KEY_MISTRAL",    providerType: "mistral",    kind: "chat",      testable: true},
-          {label: "NVIDIA NIM (chat)",       keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "chat",      testable: false},
           {label: "DeepInfra (embeddings)",  keyName: "API_KEY_DEEPINFRA",  providerType: "deepinfra",  kind: "embedding", testable: false},
           {label: "Qwen / DashScope (embeddings)", keyName: "API_KEY_QWEN", providerType: "qwen", kind: "embedding", testable: false},
+          {label: "NVIDIA NIM (optional; not used by default — add it to a job's chain to use it)", keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "optional", testable: false},
         ],
         secretsMessage: null,     // {type, text}
 
@@ -492,6 +496,9 @@
             if (resp && resp.ok) {
               const data = await resp.json();
               this.campaignsList = data.campaigns || [];
+              if (data.timezone) {
+                this.systemTimezone = data.timezone;
+              }
               this.finishFetch("campaigns");
             } else {
               this.failFetch("campaigns", "Campaigns endpoint returned an error");
@@ -499,6 +506,17 @@
           } catch (e) {
             console.warn("fetchCampaigns failed:", e);
             this.failFetch("campaigns", "Failed to fetch campaigns");
+          }
+        },
+        formatCampaignTime(iso) {
+          if (!iso) return "—";
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return String(iso);
+          const tz = this.systemTimezone;
+          try {
+            return tz ? d.toLocaleString(undefined, { timeZone: tz }) : d.toLocaleString();
+          } catch {
+            return d.toLocaleString();
           }
         },
         async openCampaignDetail(name) {
@@ -2687,6 +2705,16 @@
           this.settingsSaving = true;
           try {
             const payload = { ...this.settingsData[domain] };
+            // The server writes only the keys changed from what the form showed
+            // (_CHANGED_KEYS_ONLY), so a save turns the setting on exactly when it
+            // is on here and was not on in the form as loaded. Ask then.
+            // As the server judges it: enabled exactly true (absent means true).
+            const fvsOn = c => !!c && c.mode === "on" && (c.enabled === true || c.enabled === undefined);
+            if (domain === "file_viewer_secrets" && fvsOn(payload) && !fvsOn(this.settingsShown[domain])
+                && !(await this.showConfirm("Show secrets.env in Files", this._FILE_VIEWER_SECRETS_CONFIRM))) {
+              this.settingsSaving = false;
+              return;
+            }
             if (confirmGateDisable) { payload.confirm_disable_approval_gate = true; }
             if (this.settingsShown[domain]) { payload.__shown = this.settingsShown[domain]; }
             const resp = await fetchApi(`/api/genesis/settings/${domain}`, {
@@ -3359,6 +3387,21 @@
           default_model: ['fable', 'opus', 'sonnet', 'haiku'],
           default_effort: ['low', 'medium', 'high', 'xhigh', 'max'],
         },
+        // Per-domain choices and descriptions, consulted before the global maps
+        // above: a key such as `mode` or `enabled` means different things in
+        // different domains, so a global entry would mislabel the others.
+        _DOMAIN_SETTING_CHOICES: {
+          file_viewer_secrets: { mode: ['off', 'on'] },
+        },
+        _DOMAIN_SETTING_DESCS: {
+          file_viewer_secrets: {
+            enabled: 'Master switch: false keeps the Files tab from showing secrets.env whatever mode says',
+            mode: 'on: the Files tab lists, reads and edits secrets.env for a signed-in session, and you get one critical alert. off: refused like every credential file',
+          },
+        },
+        // Shown before a save that leaves the file-viewer secrets setting on.
+        _FILE_VIEWER_SECRETS_CONFIRM:
+          "Turn on file_viewer_secrets?\n\nWhile it is on, every credential in the install's secrets.env is visible and editable to a signed-in dashboard operator, until it is set back to off.",
         // Display order for settings domains — most important first
         _DOMAIN_ORDER: [
           'channels', 'autonomous_cli_policy', 'ego', 'reflection_models', 'outreach', 'tts',
@@ -3393,8 +3436,11 @@
         _settingLabel(key) {
           return this._SETTING_LABELS[key] || key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         },
-        _settingDesc(key) {
-          return this._SETTING_DESCS[key] || '';
+        _settingDesc(key, domain) {
+          return (this._DOMAIN_SETTING_DESCS[domain] || {})[key] || this._SETTING_DESCS[key] || '';
+        },
+        _settingChoices(key, domain) {
+          return (this._DOMAIN_SETTING_CHOICES[domain] || {})[key] || this._SETTING_CHOICES[key];
         },
 
         // ── Color helpers for Knowledge & Memory tabs ──────────────

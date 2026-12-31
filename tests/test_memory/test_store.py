@@ -341,3 +341,32 @@ async def test_store_threads_preference_domain_to_metadata(store):
         )
 
     assert mock_mem.create_metadata.call_args.kwargs["preference_domain"] == "work"
+
+
+@pytest.mark.asyncio()
+async def test_observer_tool_tags_are_kept_but_never_searched_or_embedded(
+    store, embedding_provider
+):
+    """obs_tool:<class> tags (session observer, spec D7) stay on the memory's
+    payload for counting, but neither the keyword index nor the embedding text
+    carries them: their words (read, bash, genesis, health) would otherwise
+    match keyword searches and colour the vector (owner ruling 2026-12-27)."""
+    with (
+        patch("genesis.memory.store.upsert_point") as mock_upsert,
+        patch("genesis.memory.store.memory_crud") as mock_mem,
+    ):
+        mock_mem.upsert = AsyncMock(return_value="id")
+        mock_mem.create_metadata = AsyncMock(return_value=None)
+        mock_mem.find_exact_duplicate = AsyncMock(return_value=None)
+        await store.store(
+            "Fixed the parser",
+            "session_observer",
+            tags=["session_note", "bugfix", "obs_tool:Bash", "obs_tool:genesis-health"],
+        )
+
+    payload = mock_upsert.call_args.kwargs["payload"]
+    assert {"obs_tool:Bash", "obs_tool:genesis-health"} <= set(payload["tags"])
+    fts_tags = mock_mem.upsert.call_args.kwargs["tags"]
+    assert "session_note" in fts_tags and "obs_tool" not in fts_tags
+    embedded = embedding_provider.embed.await_args.args[0]
+    assert "session_note" in embedded and "obs_tool" not in embedded

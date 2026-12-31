@@ -26,8 +26,8 @@ so after a failure take the layer from the call you made.
   anything that only needs reading.
 - `web_fetch` with `backend="auto"` tries TinyFish (renders JavaScript) when
   `API_KEY_TINYFISH` is set, then Scrapling (plain httpx if Scrapling is not
-  installed), then, only on a challenge page, Ladder and Crawl4AI.
-  `backend="crawl4ai"` forces local JS rendering when Crawl4AI is installed.
+  installed). A challenge page comes back as fetched: the local browser
+  backend (`backend="crawl4ai"`) is not available in this version.
 - `backend="firecrawl"` is PAID and never part of `auto`: ask the user first.
 - `web_fetch` wraps every string in its result in `<external-content>`
   markers. `web_search` wraps only the result snippets, and only on the
@@ -198,6 +198,16 @@ failed. A public suffix (`com`, `co.uk`, `github.io`) is refused; a
 single-label host such as `localhost`, or an IPv4 address, matches only itself.
 An IPv6 address is refused (anything containing `:` is), so its cookies
 cannot be cleared this way.
+
+**Keep logins in the profile.** A login made in Genesis's browser profile is
+kept on purpose, so the next task on that site works without asking the user
+to sign in again. Do not clear a domain's cookies after a task as a cleanup
+step, and do not plan a `browser_clear_domain` just because a task is done.
+`browser_clear_domain` is a targeted repair: use it only when the user asks,
+or when the stored login has to be replaced because it is the wrong account,
+has expired, or has been revoked. The account credentials themselves still go
+to the References store as usual (`reference_store`); the profile keeps the
+live session.
 
 **Profile copies.** A different browser build upgrades a profile the first
 time it opens it, and the older build may then refuse it. So before the first

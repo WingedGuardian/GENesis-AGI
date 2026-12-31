@@ -1,19 +1,12 @@
 """Tests for DeadLetterQueue."""
 
-import json
-from dataclasses import dataclass
-from datetime import UTC, datetime
+import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from genesis.db.crud import dead_letter as dl_crud
 from genesis.routing.dead_letter import DeadLetterQueue
-
-
-@dataclass
-class _FakeRoutingResult:
-    success: bool = True
-    error: str | None = None
 
 
 @pytest.fixture
@@ -55,19 +48,35 @@ async def test_get_pending_count(dlq):
     assert await dlq.get_pending_count(target_provider="openai") == 1
 
 
+def test_the_replay_methods_are_gone():
+    """#6119: nothing re-dispatches a dead-letter row. A replayed call's answer
+    reached nobody, so the table is a record of failures and no more."""
+    assert not hasattr(DeadLetterQueue, "redispatch")
+    assert not hasattr(DeadLetterQueue, "replay_pending")
+
+
 @pytest.mark.asyncio
-async def test_replay_marks_replayed(dlq, db):
-    id1 = await dlq.enqueue("a", "{}", "anthropic", "err")
-    await dlq.enqueue("b", "{}", "openai", "err")
+async def test_exhausted_chain_rows_expire_after_their_ttl(db):
+    """With replay gone, expiry is the only way a row leaves ``pending``."""
+    then = datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC)
+    written = DeadLetterQueue(db, clock=lambda: then)
+    ids = [
+        await written.enqueue(
+            f"chain_exhausted:site_{i}",
+            {"call_site_id": f"site_{i}", "messages": []},
+            "all", "All providers exhausted",
+        )
+        for i in range(5)
+    ]
 
-    count = await dlq.replay_pending("anthropic")
-    assert count == 1
+    inside = DeadLetterQueue(db, clock=lambda: then + timedelta(hours=5))
+    assert await inside.expire_old() == 0
+    assert await inside.get_pending_count() == 5
 
-    row = await dl_crud.get_by_id(db, id1)
-    assert row["status"] == "replayed"
-
-    # openai item still pending
-    assert await dlq.get_pending_count(target_provider="openai") == 1
+    past = DeadLetterQueue(db, clock=lambda: then + timedelta(hours=7))
+    assert await past.expire_old() == 5
+    assert [(await dl_crud.get_by_id(db, i))["status"] for i in ids] == ["expired"] * 5
+    assert await past.get_pending_count() == 0
 
 
 @pytest.mark.asyncio
@@ -161,159 +170,239 @@ async def test_expire_old_mixed_ttl_across_pages(db):
         assert (await dl_crud.get_by_id(db, jid))["status"] == "expired"
 
 
-# ── Redispatch tests ────────────────────────────────────────────────────
+# --- Retention of finished rows (#6157) --------------------------------------
+
+_NOW = datetime(2026, 3, 4, 12, 0, 0, tzinfo=UTC)
 
 
-@pytest.mark.asyncio
-async def test_redispatch_succeeds(dlq, db):
-    """Items with call_site_id are re-dispatched via dispatch_fn."""
-    payload = {"call_site_id": "4_light_reflection", "messages": [{"role": "user", "content": "hi"}]}
-    item_id = await dlq.enqueue("chain_exhausted:4_light_reflection", payload, "all", "exhausted")
-
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        assert call_site_id == "4_light_reflection"
-        assert kwargs.get("suppress_dead_letter") is True
-        return _FakeRoutingResult(success=True)
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 1
-    assert failed == 0
-
-    row = await dl_crud.get_by_id(db, item_id)
-    assert row["status"] == "replayed"
-
-
-@pytest.mark.asyncio
-async def test_redispatch_failure_increments_retry(dlq, db):
-    """Failed re-dispatch increments retry count, leaves pending."""
-    payload = {"call_site_id": "4_light_reflection", "messages": []}
-    item_id = await dlq.enqueue("chain_exhausted:4_light_reflection", payload, "all", "exhausted")
-
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        return _FakeRoutingResult(success=False)
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 0
-    assert failed == 1
-
-    row = await dl_crud.get_by_id(db, item_id)
-    assert row["status"] == "pending"
-    assert row["retry_count"] == 1
-
-
-@pytest.mark.asyncio
-async def test_redispatch_expires_unknown_call_site(dlq, db):
-    """Items whose call_site_id no longer exists in config are expired, not retried.
-
-    Regression: two stuck DLQ entries for call_site_id `contingency_inbox`
-    sat at retry_count=15 for hours because redispatch() treated "unknown
-    call site" as just another failure instead of a permanent one.
-    Example scenario: config reload renames or removes a call site.
-    """
-    from genesis.routing.router import UNKNOWN_CALL_SITE_ERROR_PREFIX
-
-    payload = {"call_site_id": "ghost_call_site", "messages": []}
-    item_id = await dlq.enqueue(
-        "chain_exhausted:ghost_call_site", payload, "all", "exhausted",
+async def _row(db, status: str, age: timedelta) -> str:
+    """A dead-letter row in ``status``, written ``age`` before _NOW."""
+    item_id = f"{status}-{uuid.uuid4().hex}"
+    await dl_crud.create(
+        db,
+        id=item_id,
+        operation_type="chain_exhausted:site",
+        payload='{"messages": []}',
+        target_provider="all",
+        failure_reason="All providers exhausted",
+        created_at=(_NOW - age).isoformat(),
+        status=status,
     )
+    return item_id
 
-    calls: list[str] = []
 
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        calls.append(call_site_id)
-        return _FakeRoutingResult(
-            success=False,
-            error=f"{UNKNOWN_CALL_SITE_ERROR_PREFIX} {call_site_id}",
-        )
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    # Expiry doesn't count as success OR failure — it's a terminal state.
-    assert succeeded == 0
-    assert failed == 0
-    assert calls == ["ghost_call_site"]  # dispatched exactly once
-
-    row = await dl_crud.get_by_id(db, item_id)
-    assert row["status"] == "expired"
-    # Retry count should NOT be incremented — we gave up, not retried.
-    assert row["retry_count"] == 0
+async def _ids(db) -> set[str]:
+    cursor = await db.execute("SELECT id FROM dead_letter")
+    return {r[0] for r in await cursor.fetchall()}
 
 
 @pytest.mark.asyncio
-async def test_redispatch_expires_legacy_items(dlq, db):
-    """Items without call_site_id (legacy truncated) are marked expired."""
-    item_id = await dlq.enqueue(
-        "chain_exhausted:4_light_reflection",
-        json.dumps({"messages": ["truncated..."]}),
-        "all", "exhausted",
-    )
-
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        raise AssertionError("should not be called for legacy items")
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 0
-    assert failed == 0
-
-    row = await dl_crud.get_by_id(db, item_id)
-    assert row["status"] == "expired"
-
-
-@pytest.mark.asyncio
-async def test_redispatch_handles_dispatch_exception(dlq, db):
-    """Dispatch exceptions increment retry, don't crash."""
-    payload = {"call_site_id": "test_site", "messages": []}
-    item_id = await dlq.enqueue("test_op", payload, "all", "err")
-
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        raise ConnectionError("provider down")
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 0
-    assert failed == 1
-
-    row = await dl_crud.get_by_id(db, item_id)
-    assert row["status"] == "pending"
-    assert row["retry_count"] == 1
-
-
-@pytest.mark.asyncio
-async def test_redispatch_recovers_legacy_str_messages(dlq, db):
-    """Legacy entries with str(dict) messages are parsed back to dicts."""
-    # Simulate legacy format: str(dict) produces Python repr with single quotes
-    legacy_msg = str({"role": "user", "content": "hello"})
-    payload = {"call_site_id": "test_site", "messages": [legacy_msg]}
-    await dlq.enqueue("test_op", payload, "all", "exhausted")
-
-    received_messages = []
-
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        received_messages.extend(messages)
-        return _FakeRoutingResult(success=True)
-
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 1
-    assert failed == 0
-    assert len(received_messages) == 1
-    assert received_messages[0]["role"] == "user"
-    assert received_messages[0]["content"] == "hello"
-
-
-@pytest.mark.asyncio
-async def test_redispatch_handles_dict_messages(dlq, db):
-    """New entries with proper dict messages pass through correctly."""
-    payload = {
-        "call_site_id": "test_site",
-        "messages": [{"role": "system", "content": "You are a helpful assistant"}],
+async def test_prune_deletes_only_finished_rows_past_retention(db):
+    gone = {
+        await _row(db, "expired", timedelta(days=8)),
+        await _row(db, "replayed", timedelta(days=30)),
     }
-    await dlq.enqueue("test_op", payload, "all", "exhausted")
+    kept = {
+        await _row(db, "pending", timedelta(days=30)),
+        await _row(db, "expired", timedelta(days=6)),
+        await _row(db, "replayed", timedelta(days=6, hours=23)),
+        await _row(db, "expired", timedelta(days=7)),  # exactly at the cutoff
+        await _row(db, "archived", timedelta(days=30)),  # a status nobody named
+    }
 
-    received_messages = []
+    result = await DeadLetterQueue(db, clock=lambda: _NOW).prune_finished()
 
-    async def dispatch_fn(call_site_id, messages, **kwargs):
-        received_messages.extend(messages)
-        return _FakeRoutingResult(success=True)
+    assert result.deleted == 2
+    assert await _ids(db) == kept
+    assert not gone & await _ids(db)
 
-    succeeded, failed = await dlq.redispatch(dispatch_fn)
-    assert succeeded == 1
-    assert len(received_messages) == 1
-    assert received_messages[0]["role"] == "system"
+
+@pytest.mark.asyncio
+async def test_prune_with_nothing_to_delete_runs_one_batch(db):
+    await _row(db, "pending", timedelta(days=90))
+    result = await DeadLetterQueue(db, clock=lambda: _NOW).prune_finished()
+    assert (result.deleted, result.batches) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_prune_runs_batches_until_a_short_one(db):
+    for _ in range(5):
+        await _row(db, "expired", timedelta(days=10))
+    pending = await _row(db, "pending", timedelta(days=10))
+    cutoff = (_NOW - timedelta(days=7)).isoformat()
+
+    result = await dl_crud.prune_finished(db, created_before=cutoff, batch=2)
+
+    assert (result.deleted, result.batches) == (5, 3)
+    assert await _ids(db) == {pending}
+
+
+@pytest.mark.asyncio
+async def test_prune_a_full_last_batch_needs_one_more_empty_batch(db):
+    for _ in range(4):
+        await _row(db, "expired", timedelta(days=10))
+    cutoff = (_NOW - timedelta(days=7)).isoformat()
+    result = await dl_crud.prune_finished(db, created_before=cutoff, batch=2)
+    assert (result.deleted, result.batches) == (4, 3)
+    assert await _ids(db) == set()
+
+
+@pytest.mark.asyncio
+async def test_prune_rejects_a_batch_below_one(db):
+    with pytest.raises(ValueError):
+        await dl_crud.prune_finished(db, created_before=_NOW.isoformat(), batch=0)
+
+
+class _Recorder:
+    """Records each SQL statement, and the connection's ``secure_delete`` value
+    at the moment each DELETE runs. Optionally fails the first DELETE."""
+
+    def __init__(self, db, *, fail_delete: bool = False):
+        self._db = db
+        self._fail = fail_delete
+        self.secure_at_delete: list[int] = []
+
+    async def _secure(self) -> int:
+        cursor = await self._db.execute("PRAGMA secure_delete")
+        return int((await cursor.fetchone())[0])
+
+    async def execute(self, sql, *args):
+        if sql.startswith("DELETE"):
+            self.secure_at_delete.append(await self._secure())
+            if self._fail:
+                raise RuntimeError("disk I/O error")
+        return await self._db.execute(sql, *args)
+
+    async def commit(self):
+        await self._db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_delete", [False, True])
+async def test_prune_wipes_freed_pages_and_restores_the_setting(db, fail_delete):
+    await db.execute("PRAGMA secure_delete = OFF")
+    await _row(db, "expired", timedelta(days=10))
+    recorder = _Recorder(db, fail_delete=fail_delete)
+    cutoff = (_NOW - timedelta(days=7)).isoformat()
+
+    if fail_delete:
+        with pytest.raises(RuntimeError):
+            await dl_crud.prune_finished(recorder, created_before=cutoff)
+    else:
+        await dl_crud.prune_finished(recorder, created_before=cutoff)
+
+    assert recorder.secure_at_delete and set(recorder.secure_at_delete) == {1}
+    assert await recorder._secure() == 0
+
+
+class _SettingLostOnCommit(_Recorder):
+    """Each commit leaves the connection at secure_delete=0, as a replacement
+    connection opened after repeated lock errors would be."""
+
+    async def commit(self):
+        await self._db.commit()
+        await self._db.execute("PRAGMA secure_delete = 0")
+
+
+@pytest.mark.asyncio
+async def test_every_batch_wipes_even_if_the_connection_lost_the_setting(db):
+    for _ in range(3):
+        await _row(db, "expired", timedelta(days=10))
+    recorder = _SettingLostOnCommit(db)
+    cutoff = (_NOW - timedelta(days=7)).isoformat()
+
+    result = await dl_crud.prune_finished(recorder, created_before=cutoff, batch=1)
+
+    assert result.deleted == 3
+    assert recorder.secure_at_delete == [1, 1, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_deleted_text_is_gone_from_a_real_wal_database_file(tmp_path):
+    """Against a file in WAL mode, as an install runs it, not the in-memory
+    test database: after the prune and a checkpoint, the deleted rows' text
+    is nowhere in the file. A control row deleted without the prune stays
+    readable, which proves the byte search can see a survivor."""
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+
+    path = tmp_path / "genesis.db"
+    conn = await aiosqlite.connect(path)
+    try:
+        await conn.execute("PRAGMA journal_mode=WAL")
+        await conn.execute("PRAGMA secure_delete = 0")
+        await create_all_tables(conn)
+        markers = [f"PRUNE-MARKER-{uuid.uuid4().hex}" for _ in range(3)]
+        for status, marker in zip(("expired", "replayed", "expired"), markers, strict=True):
+            await dl_crud.create(
+                conn,
+                id=uuid.uuid4().hex,
+                operation_type="chain_exhausted:site",
+                payload=marker * 20,
+                target_provider="all",
+                failure_reason="exhausted",
+                created_at=(_NOW - timedelta(days=10)).isoformat(),
+                status=status,
+            )
+        control = f"CONTROL-MARKER-{uuid.uuid4().hex}"
+        await conn.execute(
+            "INSERT INTO dead_letter (id, operation_type, payload, target_provider, "
+            "failure_reason, created_at, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("control", "x", control * 20, "all", "x", _NOW.isoformat(), "pending"),
+        )
+        await conn.commit()
+        await conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        result = await dl_crud.prune_finished(
+            conn, created_before=(_NOW - timedelta(days=7)).isoformat()
+        )
+        await conn.execute("DELETE FROM dead_letter WHERE id = 'control'")  # secure_delete back to 0
+        await conn.commit()
+        await conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        await conn.close()
+
+    data = path.read_bytes()
+    wal = path.with_name(path.name + "-wal")
+    if wal.exists():
+        data += wal.read_bytes()
+    assert result.deleted == 3
+    assert control.encode() in data  # the search sees text a plain delete leaves
+    assert not [m for m in markers if m.encode() in data]
+
+
+class _RestoreFails(_Recorder):
+    """Fails the first DELETE, then fails the statement restoring the setting."""
+
+    async def execute(self, sql, *args):
+        if sql.startswith("PRAGMA secure_delete = ") and not sql.endswith("ON"):
+            raise RuntimeError("connection closing")
+        return await super().execute(sql, *args)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_restore_never_hides_the_prune_error(db):
+    await _row(db, "expired", timedelta(days=10))
+    recorder = _RestoreFails(db, fail_delete=True)
+    with pytest.raises(RuntimeError, match="disk I/O error"):
+        await dl_crud.prune_finished(recorder, created_before=_NOW.isoformat())
+
+
+def test_retention_covers_the_errors_view_widest_range():
+    """The dashboard Errors view lists dead letters of any status over its
+    chosen range; retention shorter than its widest range would empty part of
+    that view."""
+    import re
+    from pathlib import Path
+
+    import genesis
+    from genesis.routing.dead_letter import FINISHED_RETENTION_DAYS
+
+    template = (
+        Path(genesis.__file__).resolve().parent / "dashboard" / "templates" / "genesis_errors.html"
+    ).read_text(encoding="utf-8")
+    ranges = re.search(r"const ranges = \{([^}]*)\}", template)
+    assert ranges, "the Errors view's range table moved; update this test"
+    hours = [int(h) for h in re.findall(r":\s*(\d+)", ranges.group(1))]
+    assert hours and max(hours) <= FINISHED_RETENTION_DAYS * 24

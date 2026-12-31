@@ -13,13 +13,19 @@ import hashlib
 import json
 import logging
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
+from genesis.knowledge.file_sources import (
+    FileSourceError,
+    check_file_origin,
+    describe_file_source_error,
+)
 from genesis.knowledge.manifest import ManifestManager
-from genesis.knowledge.processors.base import ProcessedContent
+from genesis.knowledge.processors.base import ContentProcessor, ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
+from genesis.knowledge.tree_index import TreeIndexOutsideHome, VerifiedTreeInput
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
 logger = logging.getLogger(__name__)
@@ -57,6 +63,37 @@ class _CommittedBatchCloseError(Exception):
         self.unit_ids = list(unit_ids)
 
 
+def _restore_file_presentation(content: ProcessedContent, read_source: str, origin: Path) -> ProcessedContent:
+    read_path = Path(read_source)
+    metadata = dict(content.metadata)
+    for key, actual, supplied in [
+        ("filename", origin.name, read_path.name), ("extension", origin.suffix, read_path.suffix),
+    ]:
+        if metadata.get(key) == actual:
+            metadata[key] = supplied
+    source_path = read_source if content.source_path == str(origin) else content.source_path
+    return replace(content, source_path=source_path, metadata=metadata)
+
+
+def _resolve_file_input(path: Path) -> tuple[Path, OSError | None]:
+    try:
+        return path.resolve(strict=True), None
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # A missing path can match an established origin for cache fallback.
+        # The approximate resolution is never used as a processor input.
+        return path.resolve(), exc
+
+
+def _claim_extracted_file(manifest: ManifestManager, source: str, origin: Path) -> None:
+    try:
+        current = origin.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise FileSourceError("File origin could not be resolved.") from None
+    if current != origin:
+        raise FileSourceError("File origin changed while reading the source.")
+    check_file_origin(manifest, source, origin, reserve=True)
+
+
 class KnowledgeOrchestrator:
     """Orchestrate the full knowledge ingestion pipeline."""
 
@@ -85,8 +122,10 @@ class KnowledgeOrchestrator:
         purpose: list[str] | None = None,
         user_context: str | None = None,
         on_chunk_done: typing.Callable | None = None,
+        read_path: str | None = None,
     ) -> IngestResult:
-        """Ingest a single source (file path or URL) into the knowledge base."""
+        """Ingest source identity, optionally reading its file from read_path."""
+        read_source = source if read_path is None else read_path
         # NB: dedup is content-hash based and runs AFTER extraction (the
         # "content-hash dedup gate" below). The old source-identity gate that lived
         # here was removed so a re-ingest with CHANGED content re-distills instead
@@ -102,33 +141,12 @@ class KnowledgeOrchestrator:
                 error=f"No processor found for source: {source}",
             )
 
-        # 3. Process
         try:
-            content = await processor.process(source)
-        except Exception as exc:
-            # Regression guard for the content-hash gate move: every re-ingest now
-            # runs the processor BEFORE any dedup check. If a previously-cached
-            # source is now unreachable, serve its cached units instead of failing
-            # (strictly better than pre-move, which also served cache in this case).
-            if self._manifest.has_source(source):
-                logger.warning(
-                    "Re-ingest of %s failed extraction (%s) — serving cached units",
-                    source,
-                    exc,
-                )
-                return IngestResult(
-                    source=source,
-                    source_type="cached",
-                    units_created=0,
-                    unit_ids=self._manifest.get_units_for_source(source),
-                    quality_flags=["duplicate_source", "source_unreachable_served_cache"],
-                )
-            return IngestResult(
-                source=source,
-                source_type="error",
-                units_created=0,
-                error=f"Processing failed: {exc}",
-            )
+            content, origin = await self._prepare_ingest_input(source, read_path, processor)
+        except FileSourceError as exc:
+            return IngestResult(source, "error", 0, error=describe_file_source_error(exc, source))
+        if isinstance(content, IngestResult):
+            return content
 
         if not content.text.strip():
             return IngestResult(
@@ -174,19 +192,11 @@ class KnowledgeOrchestrator:
 
         # 3b. Kick off tree indexing in parallel (if applicable)
         tree_task: asyncio.Task | None = None
-        source_resolved = None
-        if not source.startswith(("http://", "https://")):
-            candidate = Path(source).resolve()
-            # Path traversal guard: only allow files under $HOME
-            home = Path.home().resolve()
-            if candidate.is_relative_to(home):
-                source_resolved = candidate
         should_tree_index = (
             self._tree_index is not None
+            and not source.startswith(("http://", "https://"))
             and content.source_type == "pdf"
             and content.metadata.get("page_count", 0) >= self._tree_index_threshold
-            and source_resolved is not None
-            and source_resolved.exists()
         )
         if should_tree_index:
             # Bare create_task BY DESIGN (reflex A4 sweep, 2026-07-21): this
@@ -194,7 +204,7 @@ class KnowledgeOrchestrator:
             # cancelled+awaited on every error path, so exceptions propagate
             # to the caller — tracked_task would double-report them.
             tree_task = asyncio.create_task(
-                self._tree_index_source(source),
+                self._tree_index_source(source, read_path=read_source, origin=origin),
                 name=f"tree-index-{Path(source).name}",
             )
 
@@ -210,9 +220,8 @@ class KnowledgeOrchestrator:
 
             # 5. Optionally save original
             original_path = None
-            source_path = Path(source)
-            if source_path.exists():
-                original_path = self._manifest.save_original(source, source_path)
+            if origin is not None:
+                original_path = self._manifest.save_original(source, origin, suffix=Path(read_source).suffix)
 
             # 6. Distill
             units = await self._distillation.distill(
@@ -241,10 +250,8 @@ class KnowledgeOrchestrator:
                 content_hash=content_hash,
             )
             # Still collect tree result if started
-            tree_doc_id = await self._collect_tree_result(tree_task, source)
             flags = ["no_units_extracted"]
-            if tree_task is not None and tree_doc_id is None:
-                flags.append("tree_index_failed")
+            tree_doc_id = await self._collect_tree_result(tree_task, source, flags)
             return IngestResult(
                 source=source,
                 source_type=content.source_type,
@@ -271,6 +278,12 @@ class KnowledgeOrchestrator:
             unit_ids = exc.unit_ids
             quality_flags.append("storage_teardown_failed")
             logger.warning("Committed storage teardown failed for %s: %s", source, exc.__cause__)
+        except asyncio.CancelledError:
+            if tree_task is not None:
+                tree_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tree_task
+            raise
         except Exception as exc:
             logger.error("Storage failed for %s: %s", source, exc)
             # Cancel tree task to avoid orphaned upload
@@ -320,9 +333,7 @@ class KnowledgeOrchestrator:
             quality_flags.append("thin_extraction")
 
         # 9. Collect tree indexing result (if started)
-        tree_doc_id = await self._collect_tree_result(tree_task, source)
-        if tree_task is not None and tree_doc_id is None:
-            quality_flags.append("tree_index_failed")
+        tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)
 
         return IngestResult(
             source=source,
@@ -333,6 +344,50 @@ class KnowledgeOrchestrator:
             tree_index_doc_id=tree_doc_id,
         )
 
+    async def _prepare_ingest_input(
+        self, source: str, read_path: str | None, processor: ContentProcessor,
+    ) -> tuple[ProcessedContent | IngestResult, Path | None]:
+        read_source = source if read_path is None else read_path
+        origin = None
+        unavailable = None
+        if read_path is not None or self._registry.get_url_processor(source) is None:
+            try:
+                origin, unavailable = await asyncio.to_thread(_resolve_file_input, Path(read_source))
+            except (OSError, RuntimeError, ValueError):
+                raise FileSourceError("File origin could not be resolved.") from None
+            # A missing file can only be served from its cache, which writes
+            # nothing, so an unclaimed record is read as it was before origins.
+            await asyncio.to_thread(
+                check_file_origin, self._manifest, source, origin, legacy_read=unavailable is not None,
+            )
+        try:
+            if unavailable is not None:
+                raise unavailable
+            content = await processor.process(str(origin) if origin is not None else read_source)
+        except Exception as exc:
+            return await self._failed_extraction(source, origin, exc, missing=unavailable is not None), origin
+        if origin is not None:
+            content = _restore_file_presentation(content, read_source, origin)
+            if content.text.strip():
+                await asyncio.to_thread(_claim_extracted_file, self._manifest, source, origin)
+        if read_path is not None:
+            content = replace(content, source_path=source)
+        return content, origin
+
+    async def _failed_extraction(
+        self, source: str, origin: Path | None, exc: Exception, *, missing: bool = False,
+    ) -> IngestResult:
+        if not self._manifest.has_source(source):
+            return IngestResult(source, "error", 0, error=f"Processing failed: {exc}")
+        if origin is not None:
+            # A contender may have claimed the key while extraction was active.
+            await asyncio.to_thread(check_file_origin, self._manifest, source, origin, legacy_read=missing)
+        logger.warning("Re-ingest of %s failed extraction (%s) — serving cached units", source, exc)
+        return IngestResult(
+            source, "cached", 0, unit_ids=self._manifest.get_units_for_source(source),
+            quality_flags=["duplicate_source", "source_unreachable_served_cache"],
+        )
+
     async def ingest_batch(
         self,
         directory: str,
@@ -341,9 +396,10 @@ class KnowledgeOrchestrator:
         domain: str = "auto",
         purpose: list[str] | None = None,
         extensions: list[str] | None = None,
+        read_directory: str | None = None,
     ) -> list[IngestResult]:
-        """Batch-ingest all supported files from a directory."""
-        dir_path = Path(directory)
+        """Ingest directory identities, optionally reading a separate location."""
+        dir_path = Path(directory if read_directory is None else read_directory)
         if not dir_path.is_dir():
             return [
                 IngestResult(
@@ -367,10 +423,11 @@ class KnowledgeOrchestrator:
                 continue
 
             result = await self.ingest_source(
-                str(file_path),
+                str(file_path) if read_directory is None else str(Path(directory) / file_path.relative_to(dir_path)),
                 project_type=project_type,
                 domain=domain,
                 purpose=purpose,
+                **({"read_path": str(file_path)} if read_directory is not None else {}),
             )
             results.append(result)
 
@@ -380,6 +437,7 @@ class KnowledgeOrchestrator:
         self,
         tree_task: asyncio.Task | None,
         source: str,
+        flags: list[str],
     ) -> str | None:
         """Await a tree indexing task and update manifest on success.
 
@@ -391,23 +449,30 @@ class KnowledgeOrchestrator:
             doc_id = await tree_task
             if doc_id:
                 self._manifest.add_tree_index(source, doc_id=doc_id)
-            return doc_id
+        except TreeIndexOutsideHome:
+            return None
         except Exception as exc:
             logger.warning(
                 "Tree indexing failed for %s (non-blocking): %s",
                 source,
                 exc,
             )
-            return None
+        else:
+            if doc_id is not None:
+                return doc_id
+        flags.append("tree_index_failed")
+        return None
 
-    async def _tree_index_source(self, source: str) -> str | None:
+    async def _tree_index_source(self, source: str, *, read_path: str, origin: Path | None) -> str | None:
         """Upload a document to PageIndex and save the tree index.
 
         Returns the doc_id on success, None on failure.
         """
         from genesis.knowledge.tree_index import save_tree_index
 
-        doc_id = await self._tree_index.upload_document(source)
+        doc_id = await self._tree_index.upload_document(
+            read_path, verified=VerifiedTreeInput(origin, require_home=True),
+        )
         tree = await self._tree_index.get_tree(doc_id)
         save_tree_index(source, doc_id, tree)
         logger.info("Tree index built for %s (doc_id=%s)", source, doc_id)
@@ -439,7 +504,7 @@ class KnowledgeOrchestrator:
 
         import genesis.mcp.memory_mcp as memory_mod
         from genesis.db.connection import get_raw_db
-        from genesis.db.request_database import _settle
+        from genesis.db.request_database import settle_resource_task
         from genesis.env import genesis_db_path
         from genesis.knowledge.lifetime import unreferenced, writer
         from genesis.qdrant.collections import delete_point
@@ -558,9 +623,9 @@ class KnowledgeOrchestrator:
             _BACKGROUND_COMPENSATIONS.add(compensation)
             compensation.add_done_callback(_BACKGROUND_COMPENSATIONS.discard)
             try:
-                await _settle(compensation)
+                await settle_resource_task(compensation)
             except asyncio.CancelledError:
-                pass  # _settle has completed cleanup; preserve the original failure.
+                pass  # Cleanup has settled. Preserve the original failure.
             except Exception:
                 logger.warning("Compensation failed (%s)", why, exc_info=True)
 
@@ -656,7 +721,7 @@ class KnowledgeOrchestrator:
             # another connection, so the writer slot it holds is uncontended by us.
             stale_ids: list[str] = []
             committed = False
-            postcommit_interruption: BaseException | None = None
+            interruption: BaseException | None = None
             try:
                 async with contextlib.AsyncExitStack() as stack:
                     # ACQUISITION IS ITSELF A PHASE-2 FAILURE POINT, and it sits before
@@ -671,11 +736,21 @@ class KnowledgeOrchestrator:
                     # envelope's body. (Codex P2, PR #1653.)
                     #
                     # Cancellation also owes cleanup for completed phase-1 writes.
-                    # Post-commit connection-close errors are translated by the
-                    # outer handler below.
+                    # Connection-close errors are translated by the outer
+                    # handler below.
                     try:
                         own = await stack.enter_async_context(get_raw_db(genesis_db_path()))
-                    except BaseException:
+                    except BaseException as acquire_exc:
+                        # A non-Exception original surfaces itself; a close
+                        # error raised from `get_raw_db`'s setup `finally`
+                        # replaces it with an Exception whose `__context__`
+                        # chain leads back to it. Record either, so the outer
+                        # handler re-raises the interruption over the close error.
+                        chained = acquire_exc
+                        while chained is not None and isinstance(chained, Exception):
+                            chained = chained.__cause__ or chained.__context__
+                        if chained is not None and not isinstance(chained, Exception):
+                            interruption = chained
                         logger.error(
                             "Owned connection unavailable after %d/%d vectors from %s — compensating",
                             len(qdrant_ids),
@@ -758,9 +833,14 @@ class KnowledgeOrchestrator:
                         await _drop_vectors(stale_ids, "superseded")
 
                     except BaseException as exc:
+                        # Record ANY non-Exception BaseException (a cancellation),
+                        # not only post-commit ones: if the owned connection's
+                        # close also raises, the outer handler re-raises this
+                        # interruption from the teardown error, so the caller
+                        # still sees a cancellation.
+                        if not isinstance(exc, Exception):
+                            interruption = exc
                         if committed:
-                            if not isinstance(exc, Exception):
-                                postcommit_interruption = exc
                             raise  # Durable success must never enter compensation.
                         # BaseException, not Exception. `asyncio.CancelledError` is a
                         # BaseException, so `except Exception` never saw a cancellation —
@@ -780,15 +860,15 @@ class KnowledgeOrchestrator:
                         # through its separate connection. A cancelled rollback wait is
                         # not sufficient evidence that the writer slot has been released.
                         with contextlib.suppress(BaseException):
-                            await _settle(asyncio.ensure_future(own.rollback()))
+                            await settle_resource_task(asyncio.ensure_future(own.rollback()))
                         # Never compensate stale ids restored by rollback, or dedup hits.
                         await _finish_compensation("batch rollback")
 
                         raise
             except Exception as exc:
-                if postcommit_interruption is not None:
+                if interruption is not None:
                     logger.warning("Connection teardown also failed after interruption: %s", exc)
-                    raise postcommit_interruption from exc
+                    raise interruption from exc
                 if committed:
                     raise _CommittedBatchCloseError(unit_ids + credential_ids) from exc
                 raise

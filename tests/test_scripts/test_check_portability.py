@@ -106,3 +106,52 @@ def test_no_targets_at_all_is_an_error(tmp_path):
     repo.mkdir()
     proc = subprocess.run(["bash", str(SCRIPT), str(repo)], capture_output=True, text=True)
     assert proc.returncode == 2, proc.stdout + proc.stderr
+
+
+def test_warn_mode_exits_zero_on_hits(tmp_path):
+    # A control for the tests below (it held before them too): the advisory
+    # sweep prints its hits and never fails on them.
+    repo = _make_repo(tmp_path, "10.20.30.40")
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--warn", str(repo)], capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "sample.py" in proc.stdout
+
+
+@pytest.mark.parametrize("status", [2, 127])
+def test_warn_mode_reports_a_ripgrep_failure_by_its_status(tmp_path, monkeypatch, status):
+    # Advisory about FINDINGS only: a sweep that could not run used to exit 0
+    # with no output, which its caller read as a clean tree.
+    import os
+
+    repo = _make_repo(tmp_path, "10.20.30.40")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(f"#!/usr/bin/env bash\nexit {status}\n", encoding="utf-8")
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--warn", str(repo)], capture_output=True, text=True
+    )
+    assert proc.returncode == status, proc.stdout + proc.stderr
+    assert "rg error" in proc.stderr
+
+
+def test_warn_mode_prints_what_a_failed_sweep_matched(tmp_path, monkeypatch):
+    # ripgrep can match and still exit 2 (one unreadable file among many).
+    import os
+
+    repo = _make_repo(tmp_path, "10.20.30.40")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "rg").write_text(
+        "#!/usr/bin/env bash\necho 'src/sample.py:1:row'\nexit 2\n", encoding="utf-8"
+    )
+    (stubs / "rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--warn", str(repo)], capture_output=True, text=True
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "src/sample.py:1:row" in proc.stdout

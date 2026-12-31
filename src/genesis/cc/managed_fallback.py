@@ -151,6 +151,12 @@ async def execute_selected(runner, request, sid, invocation, on_event):
     # The home selection resolved is returned, never re-read: the runtime
     # connection may hold an older snapshot than selection's owned writes.
     provider, selected, home = await select_provider(runner, request, sid, invocation)
+    # #5933 D1: the deadline line is built here, as the last step before the
+    # launch: the readiness checks above can spend minutes of the turn (up to 90 s
+    # a candidate), and a line built before them would overstate the time left.
+    # The invoker's own launch admission and network preflight still run after
+    # this; the wrap-up hook reads the clock on every tool call.
+    selected = await runner._with_turn_deadline(request, sid, selected)
     db = runner._session_manager.db
     last_limit = None
     launched = False

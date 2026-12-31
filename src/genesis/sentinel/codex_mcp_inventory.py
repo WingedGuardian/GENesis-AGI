@@ -273,7 +273,13 @@ async def sample(bus: GenesisEventBus) -> None:
         _latest = None
         return
     _latest = await collect()
-    threshold = await asyncio.to_thread(codex_mcp_stop.load_propose_at_mb)
+    # The shadow comparison measures RAM+swap, so it keeps a RAM+swap line: the
+    # alarm's own line is proportional memory now and is not comparable.
+    threshold = (
+        codex_mcp_stop.SHADOW_RAM_SWAP_LINE_MB
+        if await asyncio.to_thread(codex_mcp_stop.load_propose_at_mb) is not None
+        else None
+    )
     comparison = codex_mcp_paging.observe(_latest, threshold)
     await bus.emit(
         Subsystem.HEALTH, Severity.DEBUG, EVENT_TYPE, "Sampled Codex MCP inventory",

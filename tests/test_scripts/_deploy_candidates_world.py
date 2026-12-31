@@ -37,7 +37,7 @@ HOOK_NAMES = (
     "pre-push",
     "pre-merge-commit",
 )
-HELPER_NAMES = ("emit_bugfix_audit.py", "db_admission_check.py")
+HELPER_NAMES = ("emit_bugfix_audit.py", "db_admission_check.py", "review_marker_storage.py")
 LOCKED = ("add", "drop", "rebuild")
 # `systemctl --user show genesis-server -p ExecStartPre -p TimeoutStartUSec` for a
 # unit that runs the boot repair (the shape MEASURED on systemd 255).
@@ -315,6 +315,8 @@ class World:
             SCRIPTS / "lib" / "live_system_guard.sh",
             self.root / "scripts" / "lib" / "live_system_guard.sh",
         )
+        # The `rebuild --to` rule, loaded by path from the engine's directory (#5949).
+        shutil.copy2(SCRIPTS / "lib" / "pin_target.py", self.root / "scripts" / "lib" / "pin_target.py")
 
     def plain_shell(
         self, *argv: str, extra_env: list[str] | None = None

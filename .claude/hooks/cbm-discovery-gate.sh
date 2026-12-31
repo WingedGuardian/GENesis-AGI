@@ -47,6 +47,16 @@ if [[ -n "$FILE_PATH" ]]; then
     esac
 fi
 
+# Linked checkouts can have the settings before the canonical launcher can
+# run the pilot. Keep the ordinary reminder until that launcher is ready.
+if [[ ${GENESIS_CODE_INTEL_PILOT:-} == 1 && ${GENESIS_CC_SESSION:-} != 1 && -z ${GENESIS_BUILDER_KEY:-} ]] &&
+    jq -e '((.agent_id == null) and (.agent_type == null)) or
+           (.agent_type == "Explore" or .agent_type == "genesis-codebase-mapper")' \
+        >/dev/null 2>&1 <<<"$INPUT" &&
+    "${BASH_SOURCE[0]%/*}/genesis-hook" --check-code-intel-pilot </dev/null >/dev/null 2>&1; then
+    exit 0
+fi
+
 # Emit soft tip via hookSpecificOutput.additionalContext (never blocks).
 # A top-level additionalContext key is silently discarded by Claude Code — the
 # nudge only reaches the model nested under hookSpecificOutput (audit B7).

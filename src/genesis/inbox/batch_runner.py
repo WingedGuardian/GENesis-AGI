@@ -16,6 +16,7 @@ from genesis.cc.exceptions import (
     CCReplayUnsafeError,
 )
 from genesis.cc.transient_retry import run_with_overload_retry
+from genesis.inbox import second_opinion
 from genesis.inbox.scanner import extract_urls as _extract_urls
 from genesis.inbox.url_coverage import (
     _coverage_url_label,
@@ -280,6 +281,44 @@ async def run_one_batch(
         )
         return False
 
+    # A model refusal is not a thin evaluation: the refusal text must not be
+    # baselined as if the item were evaluated, and the session row must not
+    # read as a short success. Record the refusal as its own session outcome
+    # (cc/final_status.REFUSED_OUTCOME, via _reported) and fail the item so
+    # the retry lane re-runs it — spending retry budget like any failed
+    # evaluation, since re-asking the same prompt may refuse again. Checked
+    # before the empty-text path so an empty refusal is still a refusal.
+    from genesis.cc import final_status as _final_status
+
+    if _reported(output)["outcome"] == _final_status.REFUSED_OUTCOME:
+        err = "model_refusal: CC session refused the evaluation (stop_reason=refusal)"
+        errors.append(err)
+        logger.error(
+            "Inbox batch %s refused by the model — marking failed to retry",
+            batch_id[:8],
+        )
+        if session_id is not None:
+            await monitor._session_manager.complete(session_id, **_reported(output))
+        await inbox_items.update_status(
+            monitor._db,
+            item.id,
+            status="failed",
+            error_message=err,
+            processed_at=now_iso,
+        )
+        _bus = getattr(monitor, "_event_bus", None)
+        if _bus:
+            from genesis.observability.types import Severity, Subsystem
+
+            await _bus.emit(
+                Subsystem.INBOX,
+                Severity.ERROR,
+                "evaluation.refused",
+                f"Batch {batch_id[:8]} refused by the model",
+                batch_id=batch_id,
+            )
+        return False
+
     if not output.text or not output.text.strip():
         err = "CC invocation returned empty evaluation text"
         errors.append(err)
@@ -353,6 +392,39 @@ async def run_one_batch(
     else:
         output_text = output.text
 
+    # Both URL checks are pure, and are decided here, before the write, so the
+    # second opinion runs only on an attempt that will complete (#2802): a
+    # failed or retried attempt never spends it. Their branches below are
+    # unchanged.
+    url_failed = _has_url_failures(output_text, item.content)
+    uncovered = _uncovered_urls(output_text, item.content)
+    completes = not url_failed and (
+        not uncovered or monitor._config.url_coverage_mode != "enforce"
+    )
+
+    # Only the writer receives the second opinion's section. Every reader
+    # after the write (both checks, follow-ups, the build lane, the baseline,
+    # triage, memory extraction) keeps reading output_text alone, so the second
+    # model's wording can never trigger a retry, hide an uncovered URL or
+    # create a follow-up.
+    evaluation_text, differing, second_model = output_text, None, None
+    evaluation_model = None
+    # No writer means no file to carry the section: spend nothing.
+    if completes and monitor._writer and monitor._config.second_opinion_enabled:
+        opinion = await second_opinion.run(
+            router=monitor._router,
+            output_text=output_text,
+            item_content=item.content,
+        )
+        evaluation_model = getattr(model, "value", None)
+        # AM-24, AM-26: the split lines name the model this evaluation ran on
+        # (the resolved model, not the raw setting: an unusable setting runs
+        # the fallback) and the routing configuration's model id that answered.
+        evaluation_text, differing = second_opinion.composed(
+            output_text, opinion, evaluation_model
+        )
+        second_model = opinion.config_model if opinion is not None else None
+
     # Response file: one per batch -> numbered Genesis-N sibling
     # (item_count=1 selects the sibling-naming path in the writer).
     response_path = None
@@ -361,7 +433,7 @@ async def run_one_batch(
             response_path = await monitor._writer.write_response(
                 batch_id=batch_id,
                 source_files=[item.file_path],
-                evaluation_text=output_text,
+                evaluation_text=evaluation_text,
                 item_count=1,
             )
         except Exception as exc:
@@ -370,7 +442,7 @@ async def run_one_batch(
             logger.error(err)
 
     # URL-fetch give-up -> mark failed (retry); do NOT baseline these lines.
-    if _has_url_failures(output_text, item.content):
+    if url_failed:
         logger.warning(
             "URL failures in batch %s — marking failed to retry (response kept)",
             batch_id[:8],
@@ -390,7 +462,6 @@ async def run_one_batch(
     # batch — re-queue through the same partial-failure retry path
     # (max_retries-capped), so silent omission is a retry, never a
     # permanent invisible loss.
-    uncovered = _uncovered_urls(output_text, item.content)
     if uncovered:
         # Stable opaque ids keep presigned query values and URL userinfo out
         # of the journal and inbox_items.error_message while leaving each
@@ -438,6 +509,19 @@ async def run_one_batch(
         try:
             fu_count = await monitor._create_follow_ups_from_eval(
                 evaluation_text=output_text,
+                # Only vocabulary words, this evaluation's own titles and the
+                # two configured model names, and only when the file that
+                # shows both recommendations exists.
+                second_opinion=(
+                    second_opinion.Splits(
+                        differing,
+                        Path(response_path).name,
+                        evaluation_model=evaluation_model,
+                        second_model=second_model,
+                    )
+                    if response_path and differing is not None
+                    else None
+                ),
                 batch_id=batch_id,
                 source_files=[item.file_path],
                 # The CC-generated id of the evaluation session — the

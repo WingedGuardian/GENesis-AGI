@@ -1,0 +1,1 @@
+- A `live` deploy move run by hand, or by the Guardian's recovery drop, now leaves a recovery record while it switches the checkout. If it is killed partway, the server's start-up repair puts the checkout back (or finishes the move when git had already completed it) instead of starting on a half-written tree, and restarts and other moves refuse until that happens.

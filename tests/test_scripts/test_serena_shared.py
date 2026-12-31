@@ -23,6 +23,7 @@ native_read_unit_state = shared.read_unit_state
 
 @pytest.fixture(autouse=True)
 def private_user_home(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_SERENA_SDK_STDIO", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setattr(
@@ -62,18 +63,86 @@ def test_launch_routes_only_exact_main(tmp_path, monkeypatch, context, which):
     monkeypatch.setattr(shared, "read_settings", lambda _: {"main": str(main), "enabled": True})
     monkeypatch.setattr(shared, "binary", lambda name: "/bin/" + name)
     monkeypatch.setattr(shared.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
-    monkeypatch.setattr(shared, "active_project", lambda unit: main)
+    (tmp_path / "cwd").symlink_to(main)
+    monkeypatch.setattr(shared, "active_process", lambda unit: tmp_path)
+    monkeypatch.setattr(shared, "shared_python", lambda *_: "/provider/python")
     captured = []
     monkeypatch.setattr(shared.os, "execv", lambda executable, argv: captured.append(argv))
     project = {"main": main, "linked": linked, "none": None}[which]
     shared.launch(context, project)
     argv = captured[0]
-    if which == "main":
+    if which == "main" and context == "claude-code":
+        assert argv == [
+            "/provider/python", "-I", str(SCRIPT.with_name("serena_stdio.py")), "9165",
+        ]
+    elif which == "main":
         assert argv[0] == "/bin/terse"
         assert argv[-1] == f"http://127.0.0.1:{shared.PORTS[context]}/mcp"
     else:
         assert argv[:4] == ["/bin/serena", "start-mcp-server", "--context", context]
         assert argv[4:] == (["--project", str(linked)] if project else ["--project-from-cwd"])
+
+
+@pytest.mark.parametrize("context", shared.PROFILES)
+@pytest.mark.parametrize("setting", ["1", "0", "", "false", "00"])
+def test_sdk_override_only_affects_checked_claude_main(tmp_path, monkeypatch, context, setting):
+    main = checkout(tmp_path / "main")
+    branch = checkout(main / "branch", linked=True)
+    monkeypatch.setenv("GENESIS_SERENA_SDK_STDIO", setting)
+    monkeypatch.setattr(shared, "read_settings", lambda _: {"main": str(main), "enabled": True})
+    monkeypatch.setattr(shared, "binary", lambda name: "/bin/" + name)
+    monkeypatch.setattr(shared, "shared_python", lambda *_: "/provider/python")
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    (tmp_path / "cwd").symlink_to(main)
+    monkeypatch.setattr(shared, "active_process", lambda unit: tmp_path)
+    command, locked = shared.launch_command(context, main)
+    assert locked
+    if context == "claude-code" and setting != "0":
+        assert command == [
+            "/provider/python", "-I", str(SCRIPT.with_name("serena_stdio.py")), "9165",
+        ]
+    else:
+        assert command[0] == "/bin/terse"
+    command, locked = shared.launch_command(context, branch)
+    assert not locked and command[0] == "/bin/serena" and command[-1] == str(branch)
+    (branch / "cwd").symlink_to(branch)
+    monkeypatch.setattr(shared, "active_process", lambda unit: branch)
+    with pytest.raises(ValueError, match="different checkout"):
+        shared.launch_command(context, main)
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_sdk_uses_running_provider_without_client_serena(tmp_path, monkeypatch, shadow):
+    main = checkout(tmp_path / "main")
+    provider = tmp_path / "provider" / "serena"
+    provider.parent.mkdir()
+    provider.write_text(f"#!{sys.executable}\nimport sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
+    provider.chmod(0o700)
+    client = tmp_path / "client"
+    client.mkdir()
+    if shadow:
+        wrong = client / "serena"
+        wrong.write_text("#!/bin/false\n")
+        wrong.chmod(0o700)
+    monkeypatch.setenv("PATH", str(client))
+    monkeypatch.setattr(shared, "read_settings", lambda _: {"main": str(main), "enabled": True})
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(shared, "validate_version", lambda _: None)
+    launch = []
+    monkeypatch.setattr(shared.os, "execv", lambda _, args: launch.extend(args))
+    shared.serve(main, "claude-code", str(provider))
+    with subprocess.Popen(
+        launch, cwd=main, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as child:
+        with selectors.DefaultSelector() as ready:
+            ready.register(child.stdout, selectors.EVENT_READ)
+            assert ready.select(timeout=5) and child.stdout.readline() == "ready\n"
+        monkeypatch.setattr(shared.subprocess, "check_output", lambda *a, **k: str(child.pid))
+        command, locked = shared.launch_command("claude-code", main)
+        assert locked and command[:2] == [sys.executable, "-I"]
+        provider.write_text("#!/bin/false\n")
+        with pytest.raises(ValueError, match="provider"):
+            shared.launch_command("claude-code", main)
 
 
 def test_failed_shared_service_does_not_spawn_stdio_duplicate(tmp_path, monkeypatch):

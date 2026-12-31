@@ -35,7 +35,7 @@ def test_scope_command_is_one_literal_exec_with_closed_full_policy(tmp_path, mon
                   'MemorySwapMax=0', 'IOWeight=50', 'CPUQuota=200%'):
         assert token in tokens
     assert tokens[tokens.index('--') + 1:] == snapshot.resume_command('reporter', '7')
-    assert value['environment_recipe']['frozen']['SYNTHETIC_RUNTIME_VALUE'] not in repr(command)
+    assert value['environment_recipe']['frozen']['GITNEXUS_SYNTHETIC_RUNTIME_VALUE'] not in repr(command)
     assert not any(token in tokens for token in ('eval', 'source', '|', '&', '-s'))
 
 
@@ -44,6 +44,7 @@ def test_scope_command_probes_its_canonical_binary_and_launch_environment(tmp_pa
     snapshot, modules, _, owner = prepared(tmp_path, monkeypatch)
     environment = {'PATH': '/synthetic/bin', 'SYNTHETIC_CONTROL_ENV': 'owned'}
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(environment))
+    monkeypatch.setattr(modules['unit'], 'runner_environment', lambda: dict(environment))
     calls = []
 
     def probe(argv, **kwargs):
@@ -92,7 +93,7 @@ def test_monitor_uses_held_buffers_after_paths_disappear(tmp_path, monkeypatch, 
             child.stdin = None
         child.communicate(timeout=10)
     assert toy.poll() is None, 'monitor must never signal its observed child'
-    assert value['environment_recipe']['frozen']['SYNTHETIC_RUNTIME_VALUE'] not in repr(command)
+    assert value['environment_recipe']['frozen']['GITNEXUS_SYNTHETIC_RUNTIME_VALUE'] not in repr(command)
 
 
 def test_monitor_channel_failure_is_fatal_before_policy_loop(tmp_path, monkeypatch, toy):

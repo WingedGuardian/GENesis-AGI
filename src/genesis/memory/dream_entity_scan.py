@@ -21,7 +21,12 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from genesis.db.request_database import run_resource_thread
+from genesis.memory._locks import write_memory_ids
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import aiosqlite
     from qdrant_client import QdrantClient
 
@@ -45,21 +50,25 @@ def _parse_ts(ts: str) -> datetime:
         return datetime.min.replace(tzinfo=UTC)
 
 
-async def run_entity_resolution(
+async def _scan_entity_buckets(
     *,
     qdrant: QdrantClient,
     db: aiosqlite.Connection,
     router: Router,
-    store: MemoryStore,
     run_id: str,
     dry_run: bool,
-    buckets: dict | None = None,
-) -> dict[str, Any]:
-    """Dedup + contradiction detection across episodic memories.
+    buckets: dict,
+    report: dict[str, Any],
+    failures: Counter[str],
+    record_audit: Any,
+    progress: Callable[[], None] | None = None,
+) -> None:
+    """Scan buckets for near-duplicate memories and apply resolution.
 
-    Args:
-        buckets: Pre-scrolled (wing, room) → points dict from consolidation.
-            If None, scrolls Qdrant independently (slower, used in standalone).
+    A candidate-search stop raises out of this scan. The caller refreshes the
+    graph cache if this scan already wrote a merge or a contradiction link.
+    ``progress`` is called after each chunk's candidate search in which more
+    searches answered than failed; it must not raise.
     """
     from genesis.memory.entity_resolution import (
         AUTO_MERGE_THRESHOLD,
@@ -69,42 +78,10 @@ async def run_entity_resolution(
         check_semantic_overlap,
         compute_evidence_strength,
         find_dedup_candidates,
-        log_resolution,
         pick_duplicate_survivor,
+        searches_failed,
     )
     from genesis.qdrant import collections as qdrant_ops
-
-    report: dict[str, Any] = {
-        "candidates_found": 0,
-        "auto_merged": 0,
-        "low_evidence_skipped": 0,
-        "llm_checked": 0,
-        "llm_merged": 0,
-        "contradictions": 0,
-        "skipped": 0,
-        # Merges not applied: SQLite had already retired the loser or the
-        # survivor.
-        "already_retired": 0,
-        "errors": [],
-    }
-
-    failures: Counter[str] = Counter()
-    report["failure_counts"] = failures
-
-    async def record_audit(**fields: Any) -> None:
-        if not await log_resolution(db, run_id=run_id, **fields):
-            failures["audit/write"] += 1
-
-    # 1. Use pre-scrolled buckets if available, otherwise scroll independently
-    if buckets is None:
-        from genesis.memory.dream_cycle import _scroll_and_group
-
-        buckets = await _scroll_and_group(qdrant)
-    total_points = sum(len(pts) for pts in buckets.values())
-    report["total_points"] = total_points
-
-    if total_points < 2:
-        return report
 
     # Process each bucket in chunks to bound memory.  For buckets within
     # DEDUP_CHUNK_SIZE, single-pass (no overhead).  For larger buckets,
@@ -154,16 +131,28 @@ async def run_entity_resolution(
 
             # 3. Find dedup candidates (cosine ≥ 0.92)
             started = time.monotonic()
+            failed_before = searches_failed(failures)
             try:
                 candidates = await find_dedup_candidates(
                     qdrant, active_chunk, vectors, collection=COLLECTION,
+                    failures=failures,
                 )
             except Exception as exc:
+                # The report holding ``failures`` is never returned on this
+                # path, so the skips counted before the stop are logged here.
                 logger.warning(
-                    "Dream entity candidate search failed after %.1fs (%s, %d points, %d vectors)",
+                    "Dream entity candidate search failed after %.1fs "
+                    "(%s, %d points, %d vectors); item failures so far: %s",
                     time.monotonic() - started, type(exc).__name__, len(active_chunk), len(vectors),
+                    dict(failures),
                 )
                 raise
+            # The search skips points without a vector and counts each search
+            # that failed every try, so the difference is the searches that answered.
+            failed = searches_failed(failures) - failed_before
+            searched = sum(1 for p in active_chunk if vectors.get(p["id"]) is not None)
+            if progress is not None and searched - failed > failed:
+                progress()
 
             new_candidates = 0
             for point_a, point_b, score in candidates:
@@ -432,14 +421,84 @@ async def run_entity_resolution(
 
             report["candidates_found"] += new_candidates
 
-    # Invalidate graph cache if any merges or links created
-    if report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
-        try:
-            from genesis.memory.graph import invalidate_graph_cache
 
-            invalidate_graph_cache()
-        except ImportError:
-            pass
+async def run_entity_resolution(
+    *,
+    qdrant: QdrantClient,
+    db: aiosqlite.Connection,
+    router: Router,
+    store: MemoryStore,
+    run_id: str,
+    dry_run: bool,
+    buckets: dict | None = None,
+    progress: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Dedup + contradiction detection across episodic memories.
+
+    Args:
+        buckets: Pre-scrolled (wing, room) → points dict from consolidation.
+            If None, scrolls Qdrant independently (slower, used in standalone).
+        progress: Called after each chunk in which more searches answered
+            than failed; must not raise.
+    """
+    from genesis.memory.entity_resolution import log_resolution
+
+    report: dict[str, Any] = {
+        "candidates_found": 0,
+        "auto_merged": 0,
+        "low_evidence_skipped": 0,
+        "llm_checked": 0,
+        "llm_merged": 0,
+        "contradictions": 0,
+        "skipped": 0,
+        # Merges not applied: SQLite had already retired the loser or the
+        # survivor.
+        "already_retired": 0,
+        "errors": [],
+    }
+
+    failures: Counter[str] = Counter()
+    report["failure_counts"] = failures
+
+    async def record_audit(**fields: Any) -> None:
+        if not await log_resolution(db, run_id=run_id, **fields):
+            failures["audit/write"] += 1
+
+    # 1. Use pre-scrolled buckets if available, otherwise scroll independently
+    if buckets is None:
+        from genesis.memory.dream_cycle import _scroll_and_group
+
+        buckets = await _scroll_and_group(qdrant)
+    total_points = sum(len(pts) for pts in buckets.values())
+    report["total_points"] = total_points
+
+    if total_points < 2:
+        return report
+
+    try:
+        await _scan_entity_buckets(
+            qdrant=qdrant,
+            db=db,
+            router=router,
+            run_id=run_id,
+            dry_run=dry_run,
+            buckets=buckets,
+            report=report,
+            failures=failures,
+            record_audit=record_audit,
+            progress=progress,
+        )
+    finally:
+        # Invalidate graph cache if any merges or links created.
+        # The finally covers a search error that aborts the scan after an
+        # earlier chunk already committed a merge or a contradiction link.
+        if report["auto_merged"] + report["llm_merged"] + report["contradictions"] > 0:
+            try:
+                from genesis.memory.graph import invalidate_graph_cache
+
+                invalidate_graph_cache()
+            except ImportError:
+                pass
 
     logger.info(
         "Entity resolution: %d candidates, %d auto-merged, "
@@ -467,8 +526,8 @@ async def _deprecate_memory(
 ) -> str | None:
     """Two-layer deprecation: Qdrant payload + SQLite metadata.
 
-    Returns None when the merge was applied. Otherwise returns the id of the
-    side SQLite had ALREADY retired, which the caller excludes for the rest of
+    Returns None when the merge was applied. Otherwise returns the ID of the
+    retired or unavailable side, which the caller excludes for the rest of
     the run and records no merge for: *memory_id* when it was retired before
     (its successor and run are kept), or *survivor_id* when the survivor is
     retired (the live *memory_id* is left untouched and stays eligible). Either
@@ -481,6 +540,7 @@ async def _deprecate_memory(
     (issue #2993 tracks the edge rewire).
     """
     from genesis.db.crud import memory as memory_crud
+    from genesis.memory.delete_tombstones import has_open_tombstone
     from genesis.qdrant.collections import update_payload
 
     # SQLite first, and only a LIVE row (``mark_dream_retired``): one SQLite
@@ -495,33 +555,49 @@ async def _deprecate_memory(
     # the edges of any memory whose ``deprecated_at`` has aged past the window,
     # and this merge copies no edges onto the survivor, so stamping it would
     # delete the retired memory's graph connections outright.
-    outcome = await memory_crud.mark_dream_retired(
-        db,
-        memory_id,
-        run_id=run_id,
-        successor_id=survivor_id,
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-    await db.commit()
-    retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
-    if retired is not None:
-        # Keep that retirement's successor and run; only re-assert Qdrant's
-        # flag, which a failed earlier mirror leaves false.
+    async def retire() -> str | None:
+        if await has_open_tombstone(db, memory_id=survivor_id):
+            return survivor_id
+        if await memory_crud.get_metadata(db, survivor_id) is None:
+            # Legacy survivors may exist only in Qdrant. Verify their point
+            # under the lock, since it could have vanished during admission.
+            points = await run_resource_thread(
+                db, qdrant.retrieve,
+                collection_name=COLLECTION, ids=[survivor_id], with_payload=True, with_vectors=False,
+            )
+            if not points or (points[0].payload or {}).get("deprecated") is True:
+                return survivor_id
+        outcome = await memory_crud.mark_dream_retired(
+            db,
+            memory_id,
+            run_id=run_id,
+            successor_id=survivor_id,
+            timestamp=datetime.now(UTC).isoformat(),
+        )
+        await db.commit()
+        retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
+        if retired is not None:
+            # Keep that retirement's successor and run; only re-assert Qdrant's
+            # flag, which a failed earlier mirror leaves false.
+            update_payload(
+                qdrant,
+                collection=COLLECTION,
+                point_id=retired,
+                payload={"deprecated": True},
+            )
+            return retired
+
         update_payload(
             qdrant,
             collection=COLLECTION,
-            point_id=retired,
-            payload={"deprecated": True},
+            point_id=memory_id,
+            payload={
+                "deprecated": True,
+                "merged_into": survivor_id,
+            },
         )
-        return retired
+        return None
 
-    update_payload(
-        qdrant,
-        collection=COLLECTION,
-        point_id=memory_id,
-        payload={
-            "deprecated": True,
-            "merged_into": survivor_id,
-        },
-    )
-    return None
+    # The callback commits its own update before mirroring it. Early exits
+    # must leave a pending transaction on the shared connection alone.
+    return await write_memory_ids(db, retire, memory_id, survivor_id, commit=False)

@@ -25,10 +25,14 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 logger = logging.getLogger(__name__)
 
-_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot"}
+_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot", "ego"}
 
 _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     "health": frozenset(
@@ -56,6 +60,9 @@ _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     ),
     "recon": frozenset(),  # No additional secret reads beyond _MCP_VARS.
     "discord-bot": frozenset(),  # DISCORD_BOT_TOKEN is already in _MCP_VARS.
+    # mcp/ego_recall.py reads the database via _MCP_VARS. Its scope, GENESIS_EGO_SOURCE,
+    # comes from the session config and is deliberately not loadable from secrets.env.
+    "ego": frozenset(),
 }
 
 _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -64,6 +71,7 @@ _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
     "outreach": ("DISCORD_WEBHOOK_",),  # mcp/outreach_mcp.py via _discord_webhook_env
     "recon": (),  # No additional dynamic key families.
     "discord-bot": (),  # No additional dynamic key families.
+    "ego": (),  # No dynamic key families.
 }
 
 _STANDALONE_ROUTER_SERVERS = frozenset({"health", "memory", "outreach", "recon"})
@@ -197,6 +205,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.host = "127.0.0.1"
     if args.external_client and args.server not in {"health", "memory"}:
         parser.error("External client profiles support only health and memory servers")
+    if args.server == "ego" and args.transport != "stdio":
+        parser.error("The Ego recall server supports stdio only")
     return args
 
 
@@ -282,13 +292,16 @@ async def _init_standalone_health_actions(db) -> None:
         )
 
 
-def _bootstrap_health(transport_kwargs: dict, *, external_profile: str | None = None) -> None:
-    """Bootstrap and run the health MCP server.
+def _prepare_health(*, external_profile: str | None = None) -> FastMCP:
+    """Prepare the existing health server without starting its transport.
 
     Uses StandaloneHealthDataService which reads ~/.genesis/status.json
     instead of requiring live GenesisRuntime objects. When the DB exists,
     opens an aiosqlite connection via FastMCP's lifespan hook so that
     heartbeat queries and event-based tools work.
+
+    Like ordinary bootstrap, this prepares the module server once per process;
+    profile middleware and degraded no-DB initialization remain eager.
     """
     from genesis.mcp.health_mcp import init_health_mcp, mcp
     from genesis.mcp.standalone_health import StandaloneHealthDataService
@@ -305,8 +318,7 @@ def _bootstrap_health(transport_kwargs: dict, *, external_profile: str | None = 
         tracker = ProviderActivityTracker()
         init_health_mcp(svc, activity_tracker=tracker)
         clear_mcp_crash("health")
-        _run_mcp(mcp, transport_kwargs)
-        return
+        return mcp
 
     @asynccontextmanager
     async def _lifespan(server) -> AsyncIterator[None]:
@@ -341,17 +353,24 @@ def _bootstrap_health(transport_kwargs: dict, *, external_profile: str | None = 
             await db.close()
 
     mcp._lifespan = _lifespan
-    _run_mcp(mcp, transport_kwargs)
+    return mcp
 
 
-def _bootstrap_memory(
-    transport_kwargs: dict, *, process_pending_bookmarks: bool = True,
+def _bootstrap_health(transport_kwargs: dict, *, external_profile: str | None = None) -> None:
+    """Prepare and run the ordinary health server."""
+    _run_mcp(_prepare_health(external_profile=external_profile), transport_kwargs)
+
+
+def _prepare_memory(
+    *, process_pending_bookmarks: bool = True,
     external_profile: str | None = None,
-) -> None:
-    """Bootstrap and run the memory MCP server.
+) -> FastMCP | None:
+    """Prepare the existing memory server without starting its transport.
 
-    Requires Qdrant + Ollama for embeddings. Opens aiosqlite connection
-    inside the MCP event loop via FastMCP's lifespan hook.
+    Opens the ordinary database, vector and embedding dependencies inside
+    the MCP event loop via FastMCP's lifespan hook.
+    Returns None on the existing missing-DB refusal. Preparation is once per
+    process; resource initialization still belongs to the returned lifespan.
     """
     from genesis.env import qdrant_url
     from genesis.mcp.memory_mcp import mcp
@@ -399,6 +418,7 @@ def _bootstrap_memory(
                 )
                 read_pool = None
 
+        storage_embedding = recall_embedding = None
         try:
 
             # Bootstrap standalone router for LLM-dependent tools
@@ -444,22 +464,41 @@ def _bootstrap_memory(
             clear_mcp_crash("memory")
             yield
         finally:
-            # Pool FIRST, then db: an in-flight read that loses the close race
-            # gets ReadPoolClosed from acquire() and falls back to the shared
-            # connection, which must therefore still be open. Nested so a pool
-            # close failure can never leak the db handle.
             try:
-                if read_pool is not None:
-                    await read_pool.close()
+                for embedder in (storage_embedding, recall_embedding):
+                    if embedder is not None:
+                        try:
+                            await embedder.close_cache()
+                        except Exception:
+                            logger.exception("Embedding cache close failed")
             finally:
-                await db.close()
+                # An in-flight read may fall back to the shared connection
+                # when the pool closes. Keep the shared connection open until
+                # pool shutdown finishes, even if cache cleanup was interrupted.
+                try:
+                    if read_pool is not None:
+                        await read_pool.close()
+                finally:
+                    await db.close()
 
     if not _DEFAULT_DB.exists():
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)
         return
 
     mcp._lifespan = _lifespan
-    _run_mcp(mcp, transport_kwargs)
+    return mcp
+
+
+def _bootstrap_memory(
+    transport_kwargs: dict, *, process_pending_bookmarks: bool = True,
+    external_profile: str | None = None,
+) -> None:
+    """Prepare and run the ordinary memory server when its DB exists."""
+    mcp = _prepare_memory(
+        process_pending_bookmarks=process_pending_bookmarks, external_profile=external_profile,
+    )
+    if mcp is not None:
+        _run_mcp(mcp, transport_kwargs)
 
 
 def _bootstrap_recon(transport_kwargs: dict) -> None:
@@ -702,6 +741,27 @@ def _bearer_auth_middleware(expected_token: str):
     return Middleware(_AuthGuard)
 
 
+def _try_health_frontend(args, argv, transport_kwargs):
+    actual_args = list(sys.argv[1:] if argv is None else argv)
+    if (actual_args != ["--server", "health"] or args.transport != "stdio"
+            or args.external_client is not None):
+        return False
+    try:
+        from genesis.mcp.shared_client import select_health_frontend
+
+        root = Path(__file__).resolve().parents[1]
+        run = select_health_frontend(root, [sys.executable, str(root / "scripts/genesis_mcp_server.py"), *actual_args])
+    except Exception as error:
+        logger.warning("Local shared frontend preflight declined (%s)", type(error).__name__)
+        return False
+    if run is None:
+        return False
+    server = _prepare_health()
+    if not run(server, _DEFAULT_DB, _DEFAULT_STATUS):
+        _run_mcp(server, transport_kwargs)
+    return True
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     shared_root = None
@@ -765,6 +825,10 @@ def main(argv: list[str] | None = None) -> None:
         # memory server makes most traversals, so a secrets.env setting that never
         # reached it would leave the documented switch inert where it matters.
         "GENESIS_GRAPH_TELEMETRY_DISABLED",
+        # File-viewer secrets kill switch (dashboard/file_viewer_secrets_config.py):
+        # the settings tool decides whether an enable pages from it, so one set
+        # in secrets.env must reach this process as it reaches the server.
+        "GENESIS_FILE_VIEWER_SECRETS_DISABLED",
         "GENESIS_MCP_ENV_RECORDER",  # File-only opt-out must precede installation.
     }
     import os
@@ -822,6 +886,17 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         logger.warning("Could not install MCP environment read recorder", exc_info=True)
 
+    # The Ego recall server runs its own stdio app, after the secrets load (it
+    # reads GENESIS_DB_PATH) and the environment-read recorder, like every server.
+    if args.server == "ego":
+        if not is_genesis_enabled():
+            _run_disabled_stub({"transport": "stdio"})
+            return
+        from genesis.mcp.ego_recall import mcp
+
+        mcp.run(transport="stdio")
+        return
+
     if args.shared_service is not None:
         from genesis.env import genesis_home
         from genesis.mcp.shared_runner import run_shared
@@ -868,6 +943,8 @@ def main(argv: list[str] | None = None) -> None:
     bootstrapper = _BOOTSTRAPPERS[args.server]
     options = {"external_profile": args.external_client} if args.external_client else {}
     try:
+        if _try_health_frontend(args, argv, transport_kwargs):
+            return
         bootstrapper(transport_kwargs, **options)
     except Exception:
         _record_mcp_crash(args.server)

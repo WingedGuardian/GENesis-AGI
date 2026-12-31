@@ -218,7 +218,10 @@ joins registered work started by joined children before normal DB finalization.
 
 `run_resource_thread(db, fn, *args, **kwargs)` selects this behavior for a facade;
 legacy connections retain ordinary `asyncio.to_thread`, including its immediate
-awaiter cancellation.
+awaiter cancellation, by default. Callers that hold an admission or mutation lock
+can pass `settle_on_cancel=True` to keep that lock until the legacy worker has
+finished. Settlement preserves a physical worker failure if the work fails
+during cancellation.
 
 A submission exception can occur after enqueue. A canceled queued proxy can also
 prevent its wrapper from ever starting. Where there is no confirmed terminal

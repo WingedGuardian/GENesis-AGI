@@ -1042,7 +1042,13 @@ class TestSigilRunRegression:
                     continue
                 fn = node.func
                 name = getattr(fn, "attr", None) or getattr(fn, "id", None)
-                if name not in ("has_trailing_override", "_has_trailing_override"):
+                # The valued parsers take the sigil in the same position.
+                if name not in (
+                    "has_trailing_override",
+                    "_has_trailing_override",
+                    "trailing_sigil_ids",
+                    "trailing_sigil_value",
+                ):
                     continue
                 arg = node.args[1] if len(node.args) > 1 else None
                 for kw in node.keywords:

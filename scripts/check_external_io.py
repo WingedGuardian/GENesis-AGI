@@ -138,7 +138,9 @@ BASELINE: dict[tuple[str, str], tuple[int, str]] = {
     ("src/genesis/observability/snapshots/api_keys.py", "provider"): (7, "key probes"),
     ("src/genesis/recon/model_intelligence.py", "provider"): (1, "OpenRouter model metadata fetch"),
     ("src/genesis/research/perplexity.py", "provider"): (1, "Perplexity research call site"),
-    ("src/genesis/routing/litellm_delegate.py", "provider"): (1, "sanctioned routing call path"),
+    ("src/genesis/routing/litellm_delegate.py", "provider"): (
+        6, "routing pricing reference and five HTTPS provider origins checked before dispatch",
+    ),
     ("src/genesis/runtime/init/outreach.py", "egress"): (12, "gated webhook wiring"),
     ("tests/test_cc/test_gmodel_routes.py", "provider"): (13, "roster route fixtures"),
     ("tests/test_cc/test_gmodel_settings.py", "provider"): (1, "roster route fixture"),

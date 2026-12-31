@@ -49,6 +49,7 @@ bootstrap_refuse_if_server_live "$@" || exit 3
 
 # BEGIN crash-recovery
 UPDATE_STATE="$HOME/.genesis/update_state.json"
+BOOTSTRAP_FROM_UPDATE=0
 # A second argument "guard": the shared guard's message, printed just before,
 # is the remedy (a half-written checkout, which --post-merge refuses), so the
 # generic one is not added to it. "at-tag": the checkout is at the rollback tag,
@@ -144,6 +145,8 @@ try:
                 and set(live_to) <= set("0123456789abcdef")):
             raise ValueError("live_move.to is not a commit id")
     fields.append(live_to)
+    # A hand move's own row (the live engine's, with no update.sh run).
+    fields.append("1" if state.get("writer") == "deploy_candidates" else "0")
     if any(ord(char) < 0x20 for value in fields for char in value):
         raise ValueError("control character in state field")
     print("\x1f".join(fields))
@@ -154,7 +157,7 @@ PY
         _crash_recovery_refuse "update state is unreadable"
     fi
     IFS=$'\x1f' read -r STATE_PHASE STATE_PID ROLLBACK_TAG ORIGINAL_BRANCH OWN_HEAD DEPLOY_HEAD ORIGINAL_BRANCH_PRESENT \
-        STATE_SERVER_STOPPED LIVE_TO <<< "$_state_fields"
+        STATE_SERVER_STOPPED LIVE_TO STATE_HAND_MOVE <<< "$_state_fields"
 
     # Is an update still running? update.sh holds update.lock for its whole run
     # (and an engine it ran keeps it through the inherited fd, even after
@@ -178,6 +181,7 @@ PY
     # as held (0) or cannot open it (2); update.sh holds it either way.
     if [ "$_lock_rc" -ne 1 ] && [ -n "$STATE_PID" ] \
         && { [ "${GENESIS_BOOTSTRAP_UPDATE_PID:-}" = "$STATE_PID" ] || [ "$PPID" = "$STATE_PID" ]; }; then
+        BOOTSTRAP_FROM_UPDATE=1
         echo "  Update process (pid $STATE_PID) is running this bootstrap in phase '$STATE_PHASE' — not interfering."
     elif [ "$_lock_rc" -eq 2 ]; then
         echo "  REFUSE: ${GENESIS_HOME:-$HOME/.genesis}/locks/update.lock cannot be opened (check its owner and mode), so whether an update still holds it is unknown: bootstrap does not run." >&2
@@ -195,7 +199,11 @@ PY
         # --post-merge. It is not a crash, so it is neither recovered nor recorded.
         echo "  An update stopped on merge conflicts (nothing was merged); its state is kept for the resolver."
     else
-        echo "  Update CRASHED in phase '$STATE_PHASE' (pid $STATE_PID; nothing holds update.lock)."
+        if [ "${STATE_HAND_MOVE:-0}" = 1 ]; then
+            echo "  A hand move of the live engine stopped (pid $STATE_PID; nothing holds update.lock); no update ran."
+        else
+            echo "  Update CRASHED in phase '$STATE_PHASE' (pid $STATE_PID; nothing holds update.lock)."
+        fi
         if [ -z "$ROLLBACK_TAG" ] || ! git -C "$GENESIS_ROOT" check-ref-format "refs/tags/$ROLLBACK_TAG" >/dev/null 2>&1; then
             _crash_recovery_refuse "no valid rollback tag is recorded"
         fi
@@ -296,6 +304,28 @@ PY
             # A rollback checkout killed partway back to the tag leaves HEAD at
             # the tip with tag-side files written: the guard's half-written
             # verdict, which --post-merge refuses, so its message is the remedy.
+            # A hand move's own row that started off `live` (a first rebuild
+            # from main switches there) is judged by the guard too: its move ends
+            # on `live`, and a half-written or finished move is never a case for
+            # --post-merge. Any other verdict goes on to the checks below.
+            if [ "${STATE_HAND_MOVE:-0}" = 1 ] && [ "$ORIGINAL_BRANCH" != live ] && [ -n "$LIVE_TO" ]; then
+                _crash_state_guard
+                if [ "$_guard_rc" -eq 4 ] || [ "$_guard_rc" -eq 6 ]; then
+                    printf '%s\n' "$_guard_msg" | sed 's/^/  /'
+                    _crash_recovery_refuse "a hand move of the live engine left its checkout half-written" guard
+                fi
+                if [ "$_guard_rc" -eq 10 ]; then
+                    _crash_recovery_refuse "a hand move of the live engine finished here (no update ran); scripts/deploy_candidates repair-move clears its record" guard
+                fi
+                case "$_guard_rc" in
+                    1 | 2 | 126 | 127)
+                        # A guard that crashed or could not run: what it said is
+                        # the only clue, and nothing below may act on no verdict.
+                        printf '%s\n' "${_guard_msg:-(the guard printed nothing; exit $_guard_rc)}" | sed 's/^/  /'
+                        _crash_recovery_refuse "the update state guard could not judge this hand move's row (exit $_guard_rc)" guard
+                        ;;
+                esac
+            fi
             if [ "$ORIGINAL_BRANCH" = live ]; then
                 _crash_state_guard
                 if [ "$_guard_rc" -eq 4 ] || [ "$_guard_rc" -eq 6 ]; then
@@ -303,6 +333,11 @@ PY
                     # wrong: the guard's message is the remedy either way.
                     printf '%s\n' "$_guard_msg" | sed 's/^/  /'
                     _crash_recovery_refuse "the update ran on live and its checkout cannot be finished as it is" guard
+                fi
+                if [ "${STATE_HAND_MOVE:-0}" = 1 ] && [ "$_guard_rc" -eq 10 ]; then
+                    # A hand move's own row at its target: the move finished and
+                    # nothing bootstraps it (--post-merge is not its remedy).
+                    _crash_recovery_refuse "a hand move of the live engine finished here (no update ran); scripts/deploy_candidates repair-move clears its record" guard
                 fi
                 if genesis_checkout_unmoved "$GENESIS_ROOT" "$OWN_HEAD" "$ORIGINAL_BRANCH" \
                     || { [ -n "$LIVE_TO" ] && genesis_checkout_unmoved "$GENESIS_ROOT" "$LIVE_TO" "$ORIGINAL_BRANCH"; }; then
@@ -344,6 +379,10 @@ try:
     db_path = os.environ["GENESIS_RECOVERY_DB"]
     with open(sys.argv[1], encoding="utf-8") as f:
         state = json.load(f)
+    if isinstance(state, dict) and state.get("writer") == "deploy_candidates":
+        # A hand move's own row (the live engine's, no update.sh run): no
+        # update crashed, so there is no update_history row to record.
+        sys.exit(0)
     assert_not_quarantined(db_path)
     # One row per crashed update: the id is derived from what identifies that
     # run in its state, so a bootstrap killed after this commit but before the
@@ -739,9 +778,7 @@ done
 . "$SCRIPT_DIR/lib/git_identity.sh"
 genesis_ensure_git_identity "$GENESIS_ROOT"
 
-# Node.js >= 22 (required by the pinned Claude Code release), raised to the
-# pinned GitNexus engine range (^22.18.0 || >=24.11.0) so an install does not
-# strand GitNexus on a Node its pin refuses — see scripts/lib/gitnexus_version.sh.
+# Retain the Node floor for Claude Code and pinned GitNexus rollback.
 _node_version_ok() {
     command -v node &>/dev/null || return 1
     local ver
@@ -808,27 +845,27 @@ if ! command -v bwrap &>/dev/null; then
     install_pkg bubblewrap || echo "  WARNING: Could not install bubblewrap. Codex sandbox will use bypass mode."
 fi
 
-# Codex CLI (optional — cross-vendor adversarial verification)
-if _node_version_ok; then
-    if ! command -v codex &>/dev/null; then
-        echo "  Codex CLI not found — installing (optional)..."
-        npm install -g @openai/codex 2>/dev/null || echo "  WARNING: Could not install Codex CLI. Adversarial verification will use CC invoker fallback."
-    fi
-    if command -v codex &>/dev/null; then
-        echo "  Codex: $(codex --version 2>/dev/null || echo 'installed')"
-        # Create default config if not present
-        CODEX_CONFIG_DIR="$HOME/.codex"
-        CODEX_CONFIG="$CODEX_CONFIG_DIR/config.toml"
-        if [[ ! -f "$CODEX_CONFIG" ]]; then
-            mkdir -p "$CODEX_CONFIG_DIR"
-            cat > "$CODEX_CONFIG" <<'CODEXCFG'
+# Full update publishes the CLI pins after the rollback boundary. The old
+# updater also takes this path during the first update that brings this in.
+if [ "$BOOTSTRAP_FROM_UPDATE" = 0 ]; then
+    "$PYTHON_BIN" -I -S "$SCRIPT_DIR/lib/harness_align.py" \
+        || echo "  WARNING: Harness alignment incomplete. Any prior managed release remains available."
+elif [ "${GENESIS_HARNESS_PINS_AFTER_HEALTH:-0}" != 1 ]; then
+    echo "Harness alignment is deferred. Run scripts/update.sh again after this update succeeds." \
+        >> "$GENESIS_DEPLOY_SUMMARY" || true
+fi
+if command -v codex &>/dev/null; then
+    CODEX_CONFIG_DIR="$HOME/.codex"
+    CODEX_CONFIG="$CODEX_CONFIG_DIR/config.toml"
+    if [[ ! -e "$CODEX_CONFIG" && ! -L "$CODEX_CONFIG" ]]; then
+        mkdir -p "$CODEX_CONFIG_DIR"
+        (set -C; cat > "$CODEX_CONFIG" <<'CODEXCFG'
 model = "gpt-5.4"
 model_reasoning_effort = "medium"
 CODEXCFG
-            echo "  Created default Codex config at $CODEX_CONFIG"
-        fi
-        echo "  NOTE: Run 'codex auth login' to enable cross-vendor adversarial verification"
+        ) && echo "  Created default Codex config at $CODEX_CONFIG"
     fi
+    echo "  NOTE: Run 'codex login' to enable cross-vendor adversarial verification"
 fi
 echo
 
@@ -848,56 +885,6 @@ if [ -r "$SCRIPT_DIR/lib/cbm_disable_file.sh" ]; then
 fi
 # Setup is deliberately manual (configure needs a pinned binary); whether it is
 # still owed is reported at the end of this run, after .mcp.json is rendered.
-
-# GitNexus (blast radius, impact analysis, execution flows)
-# Exact, shared pin — GitNexus index storage formats can change between
-# releases. Installing an older binary after a newer rebuild makes the
-# otherwise-healthy index unreadable. Bump only after index + query E2E.
-_GITNEXUS_PIN_READY=0
-_gitnexus_pin_file="$SCRIPT_DIR/lib/gitnexus_version.sh"
-if [ -r "$_gitnexus_pin_file" ]; then
-    # shellcheck source=lib/gitnexus_version.sh
-    if source "$_gitnexus_pin_file"; then
-        if [[ "${GENESIS_GITNEXUS_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            && declare -F genesis_gitnexus_node_supported >/dev/null \
-            && declare -F genesis_gitnexus_resolve_binary >/dev/null \
-            && declare -F genesis_gitnexus_installed_version >/dev/null \
-            && declare -F genesis_gitnexus_installed_is_pinned >/dev/null \
-            && declare -F genesis_gitnexus_ensure_pin >/dev/null; then
-            _GITNEXUS_PIN_READY=1
-        fi
-    fi
-fi
-if [ "$_GITNEXUS_PIN_READY" -ne 1 ]; then
-    echo "  WARNING: GitNexus pin metadata unavailable — GitNexus skipped (non-critical)"
-elif ! genesis_gitnexus_node_supported; then
-    echo "  WARNING: GitNexus ${GENESIS_GITNEXUS_VERSION} requires Node ^22.18.0 or >=24.11.0; found $(node --version 2>/dev/null || echo unavailable) — skipped"
-else
-    if ! genesis_gitnexus_resolve_binary >/dev/null; then
-        echo "  GitNexus not found — installing reviewed pin..."
-    else
-        echo "  GitNexus: checking reviewed pin..."
-    fi
-    if genesis_gitnexus_ensure_pin; then
-        :
-    else
-        _gitnexus_rc=$?
-        if [ "$_gitnexus_rc" -eq 2 ]; then
-            echo "  WARNING: newer GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) left installed; refusing automatic downgrade to ${GENESIS_GITNEXUS_VERSION}"
-        elif [ "$_gitnexus_rc" -eq 3 ]; then
-            echo "  WARNING: unrecognized GitNexus version output left installed; refusing unsafe replacement with ${GENESIS_GITNEXUS_VERSION}"
-        else
-            echo "  WARNING: GitNexus install/upgrade failed (non-critical)"
-        fi
-    fi
-    if genesis_gitnexus_resolve_binary >/dev/null; then
-        if genesis_gitnexus_installed_is_pinned; then
-            echo "  GitNexus: $(genesis_gitnexus_installed_version 2>/dev/null)"
-        else
-            echo "  WARNING: stale GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) remains on disk but will not be registered or indexed"
-        fi
-    fi
-fi
 
 # Serena (Python LSP — symbols, references, rename)
 if ! command -v uv &>/dev/null; then
@@ -1266,17 +1253,9 @@ echo
 
 # --- MCP Server Registration (Code Intelligence) ---
 echo "--- Registering code intelligence MCP servers ---"
-# _register_mcp lives in scripts/lib/mcp_register.sh — shared with install.sh
-# so fresh installs and updates register (and drift-heal) identically.
 # shellcheck source=lib/mcp_register.sh
 . "$SCRIPT_DIR/lib/mcp_register.sh"
-
-if [ -x "$GENESIS_ROOT/.claude/mcp/run-gitnexus" ]; then
-    _register_mcp "gitnexus" "user" "$GENESIS_ROOT/.claude/mcp/run-gitnexus" "mcp"
-fi
-# Register managed setup even without a PATH provider. Registration never
-# activates it; the launcher requires immutable settings and native enablement.
-_register_mcp "codebase-memory-mcp" "user" "$GENESIS_ROOT/.claude/mcp/run-codebase-memory"
+_warn_legacy_graph_clients
 if _serena_registration_available; then
     # `-s project` writes .mcp.json keyed to the git-root of the CURRENT dir (no
     # flag overrides this), so register from the repo root regardless of the
@@ -1708,13 +1687,8 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     # exits 0 when claude isn't on PATH yet, so split the pipeline and resolve
     # the real npm prefix explicitly.
     _cc_path="$(command -v claude 2>/dev/null || true)"
-    # Needed in both branches: the npm prefix's bin is where `npm install -g`
-    # (gitnexus, and claude via cc_ensure_local in scripts/lib/cc_version.sh)
-    # actually lands — nvm's bin after an nvm fallback, ~/.npm-global, or a
-    # system prefix. A pinned claude already on PATH (e.g. /usr/local/bin)
-    # resolves `command -v` while GitNexus lands in the nvm bin; rendering only
-    # claude's dir would leave it invisible to the units. Same empty/`/usr`
-    # guards as install.sh; hardcoding ~/.npm-global would miss nvm.
+    # Keep the npm prefix even when a pinned Claude is found in another
+    # directory. nvm-installed tools need that separate path in the units.
     _cc_prefix="$(npm config get prefix 2>/dev/null || true)"
     [ -n "$_cc_prefix" ] || _cc_prefix="/usr/local"
     [ "$_cc_prefix" = "/usr" ] && _cc_prefix="/usr/local"
@@ -1842,6 +1816,32 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         genesis_install_managed_unit "scripts/systemd/$svc_name.template" "$_mu_render" "$target"
     done
     rm -rf "$_mu_dir"
+    # --- Qdrant legacy-default migration ---
+    # Qdrant has no template (install.sh writes it inline with the detected
+    # binary path), so the loop above can never heal its legacy defaults the
+    # way it heals genesis-server and agent-zero. Run the ONE shared migration
+    # (lib/qdrant_unit.sh, also used by install.sh Step 11) here, before the
+    # daemon-reload below, so the normal update path (update.sh invokes this
+    # script) migrates an existing install too. Only the exact old defaults
+    # (MemoryMax=4G, OOMScoreAdjust=-500) change; a custom value is preserved.
+    # shellcheck source=lib/qdrant_unit.sh
+    . "$SCRIPT_DIR/lib/qdrant_unit.sh"
+    if [[ -f "$SYSTEMD_USER_DIR/qdrant.service" ]]; then
+        _qd_rc=0
+        genesis_qdrant_unit_migrate "$SYSTEMD_USER_DIR/qdrant.service" || _qd_rc=$?
+        if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
+            SERVICES_UPDATED=1
+            genesis_mu_summary "updated qdrant.service: legacy MemoryMax/OOMScoreAdjust defaults migrated; try-restart after daemon-reload"
+        fi
+        # rc=2 means a rewrite failed, and that can happen with a PARTIAL
+        # migration too (one directive written, the next failed) — record it
+        # independently of GENESIS_QDRANT_MIGRATED, exactly as install.sh does
+        # through setup_warn, so the deploy summary never reports a clean
+        # migration for a unit that still carries a legacy default.
+        if [[ "$_qd_rc" = "2" ]]; then
+            genesis_mu_summary "WARNING qdrant.service: legacy-default migration could not be fully written (see above); any directive migrated before the failure stays migrated"
+        fi
+    fi
     if [[ "$GENESIS_MU_CHANGED" = "1" ]]; then SERVICES_UPDATED=1; fi
     # Always reload before enabling — cheap + idempotent, and covers a prior run
     # that wrote a unit then crashed before reloading (files unchanged this run,
@@ -1849,6 +1849,15 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     systemctl --user daemon-reload 2>/dev/null || true
     if [[ "$SERVICES_UPDATED" = "1" ]]; then
         echo "  systemd daemon reloaded (units changed)"
+    fi
+    # OOMScoreAdjust is an EXEC-time property: daemon-reload alone does NOT
+    # re-apply it to the running process, so a migrated qdrant needs the
+    # restart to take effect. try-restart is a no-op when qdrant is not
+    # running, and it is requested ONLY when the migration rewrote the unit.
+    if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
+        if ! systemctl --user try-restart qdrant.service 2>/dev/null; then
+            genesis_mu_summary "WARNING qdrant.service: migrated unit was written, but try-restart failed; new limits are not live yet"
+        fi
     fi
     # Retire graph engine copies no unit runs: everything under the deps dir
     # except this run's verified copy and the one the unit (as it now stands,

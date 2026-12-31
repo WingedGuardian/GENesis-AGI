@@ -829,6 +829,39 @@ def test_a_long_heredoc_resolves_no_cwd(monkeypatch):
     assert calls == []
 
 
+def test_the_cwd_walk_runs_once_per_command(monkeypatch):
+    """#5212: every gh segment resolves its directory, so the walk over earlier
+    segments must run once per command, not once per segment. Re-walked per
+    segment, a 50-line heredoc made about 2,500 helper calls (MEASURED), and so
+    does caching ``split_segments`` alone; a 300-line one took 22-45 s in the
+    hook, past the point where a killed hook skips every later gate."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    body = "\n".join(f"gh pr view {7001 + i}" for i in range(50))
+    cmd = f"cat > /dev/null <<'EOF'\n{body}\nEOF"
+    # A text no other test uses, so the one-entry cache starts cold; cleared too,
+    # in case this test runs twice in one process (a rerun).
+    getattr(G._cwd_walk_table, "cache_clear", lambda: None)()
+    n = len(G.split_segments(cmd))
+    calls ={"split_segments": 0, "raw_sets_repo_env": 0, "_cd_target": 0}
+    for name in calls:
+        real = getattr(G, name)
+
+        def counted(*a, _real=real, _name=name, **k):
+            calls[_name] += 1
+            return _real(*a, **k)
+
+        monkeypatch.setattr(G, name, counted)
+    segs = G.analyze(cmd)
+    G._api_merge_deny(segs, cmd, CTX)
+    G._past_terminal_route_deny(segs, cmd, CTX)
+    assert n > 50
+    assert calls["split_segments"] == 1, calls
+    assert calls["raw_sets_repo_env"] <= n, calls
+    assert calls["_cd_target"] <= n, calls
+    # The walk did run over the whole command (not skipped before any segment).
+    assert calls["_cd_target"] >= 50, calls
+
+
 def test_one_comment_named_many_times_is_looked_up_once(monkeypatch):
     """Lookups are remembered for one command, so repeated mentions of a comment
     cannot spend the shared deadline (pre-PR review: 60 lines made 28 lookups)."""

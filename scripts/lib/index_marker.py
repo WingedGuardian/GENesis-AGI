@@ -650,6 +650,72 @@ def list_markers() -> list[dict]:
         db.close()
 
 
+def _read_only_queue():
+    """A query-only connection to an existing queue, or None when there is none.
+
+    Never creates, initializes or converts the queue (the reader import_status
+    uses); a busy queue raises like any other read.
+    """
+    path = database_path()
+    if not _legacy.rollback_queue_present(path):
+        return None
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=OUTCOME_LOCK_WAIT_S)
+    db.row_factory = sqlite3.Row  # the queue's readers address columns by name, as with _connect
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+def deferred_seconds(h: str, provider: str) -> int:
+    """Seconds since this request's first still-unresolved typed attempt (#5498).
+
+    Counts from the control closure of the oldest ``pending`` execution after the
+    last one that ended a request (``consumed``, ``failed``, or a budget-exhausted
+    attempt recorded ``pending`` because a newer request already waits), so the
+    clock belongs to the current request and time spent waiting for an idle host is
+    not counted. 0 when no attempt is unresolved, when there is no queue, or on
+    a schema older than the typed one (no typed attempts exist there). Read-only:
+    never creates or converts the queue.
+    """
+    db = _read_only_queue()
+    if db is None:
+        return 0
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] != _recovery.SCHEMA_VERSION:
+            return 0
+        last = db.execute(
+            "SELECT coalesce(max(execution_seq), 0) FROM executions WHERE hash=? AND provider=? "
+            "AND (typed_applied_state IN ('consumed','failed') OR disposition='budget-exhausted')",
+            (h, provider)).fetchone()[0]  # a budget-exhausted attempt ended its request
+        row = db.execute(
+            "SELECT control_closure FROM executions WHERE hash=? AND provider=? AND execution_seq>? "
+            "AND typed_applied_state='pending' AND control_closure IS NOT NULL "
+            "ORDER BY execution_seq LIMIT 1", (h, provider, last)).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return 0
+    since = _native._receipt_time(json.loads(row[0])["recorded_at"])
+    return int(min(_legs.INTEGER_MAX, max(0, time.time() - since)))
+
+
+def provider_held(h: str, provider: str) -> bool:
+    """Whether a recorded safety hold refuses this provider's claim (#5543).
+
+    The claim's own provider predicate, so it agrees with the refusal; on the
+    current schema it is what ``status-recovery`` reports as
+    ``recorded_provider_hold``. Control obligations, which the queue reconciles
+    itself, are not a hold. Read-only: never creates or converts the queue (no
+    queue holds nothing).
+    """
+    db = _read_only_queue()
+    if db is None:
+        return False
+    try:
+        return bool(_native._provider_blocked(db, h, provider))
+    finally:
+        db.close()
+
+
 def _spool_native_event(event):
     context = event["context"]
     return _write_durable_event(

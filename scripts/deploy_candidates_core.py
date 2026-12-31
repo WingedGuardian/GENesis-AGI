@@ -93,6 +93,11 @@ _GH_ENV_DROP = frozenset({"GH_REPO", "GH_HOST"})
 # pinned, so `live` could run code that is in neither the candidate nor its PR
 # (MEASURED, git 2.43; GIT_GRAFT_FILE pointed at an empty file disables grafts).
 GIT_HARDENING = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+# For every engine git call that could start git's auto-maintenance (fetch): none
+# runs, so none sits inside a time limit or outlives the engine (#3737). Measured
+# on git 2.43: maintenance.auto=false stops the maintenance process; gc.auto=0
+# alone already stops the gc and prune, and covers a git that runs `gc --auto`.
+NO_AUTO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.auto=0")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 # ASCII case folding only, as the pre-push hook's `LC_ALL=C awk tolower` does.
 TRAILER_LINE = re.compile(r"^deploy-rebuild[ \t]*:", re.IGNORECASE | re.ASCII)
@@ -131,6 +136,28 @@ class Unknown(Refusal):
     """A fact a decision needs could not be established (a failed fetch, an
     unreadable PR state, git unable to resolve a branch). It is never read as yes or as no: the
     command that needed it refuses and nothing moves."""
+
+
+class FetchFailed(Unknown):
+    """The rebuild's own fetch of main failed: the network or the remote, not this
+    repository. Under `rebuild --to` it is the one Unknown that waits (exit 200,
+    spec AM-10); every other Unknown there points at the repository and refuses."""
+
+
+# The refusal `rebuild --to` gives while `live` carries candidates (#5949, AM-9):
+# the main auto-pull timer (PR3 of #5949) will read it to name its hold.
+CANDIDATES_PRESENT = "candidates present"
+
+
+class Busy(Refusal):
+    """The checkout lock stayed held (a Claude launch): a wait, nothing moved.
+    Exit 1 like any refusal; `rebuild --to` maps it to 200 (#5949)."""
+
+
+class Wait(Refusal):
+    """A readiness refusal whose only cause is a serving commit that cannot be
+    read now (a restart in progress, an unreadable status). Exit 1 like any
+    refusal; `rebuild --to` maps it to 200 (#5949, spec AM-7)."""
 
 
 @dataclass
@@ -332,9 +359,13 @@ class Repo:
         else (False, why). The caller decides what an unfetched ref means."""
         timeout = positive_int(self.env.get("GENESIS_DEPLOY_FETCH_TIMEOUT"), FETCH_TIMEOUT_DEFAULT)
         try:
+            # Foreground so nothing outlives the engine, and with auto-maintenance
+            # off: run in the foreground it would sit inside this time limit for
+            # minutes on a checkout with many unreachable objects (#3737).
             p = self.git(
                 "-c",
                 "gc.autoDetach=false",
+                *NO_AUTO_MAINTENANCE,
                 "fetch",
                 "-q",
                 BASE_REMOTE,

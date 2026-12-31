@@ -1,0 +1,1 @@
+- The publishing guard directs low-level Git publishing operations through `git push` so it can check the destination and apply the usual approval rules.

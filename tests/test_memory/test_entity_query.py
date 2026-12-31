@@ -18,6 +18,7 @@ Covers ``genesis.memory.entity_query``:
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -191,6 +192,84 @@ async def test_resolve_is_read_only(db):
     await entity_query.resolve_query_entities(db, "omi voice-edge-device repo-split")
     after = (await (await db.execute("SELECT COUNT(*) FROM entities")).fetchone())[0]
     assert after == before  # never creates entities
+
+
+async def test_candidate_lookup_preserves_redirect_order_without_scanning(db):
+    rows = [
+        ("other", "different name", "concept", "active", None),
+        ("redirect", "indexed entity", "product", "merged", "intermediate"),
+        ("live", "indexed entity", "concept", "active", None),
+        ("intermediate", "older alias", "product", "merged", "other"),
+        ("cycle", "indexed entity", "org", "merged", "cycle"),
+        ("missing", "indexed entity", "person", "merged", "missing target"),
+    ]
+    await db.executemany(
+        """INSERT INTO entities
+            (entity_id, name, norm_name, entity_type, status, merged_into, created_at, updated_at)
+            VALUES (?, '', ?, ?, ?, ?, '2026-01-01', '2026-01-01')""",
+        rows,
+    )
+    statements = []
+    original = db.execute_fetchall
+
+    async def record(sql, params=()):
+        statements.append((sql, params))
+        return await original(sql, params)
+
+    recording_db = SimpleNamespace(execute_fetchall=record)
+    weights = await entity_query.resolve_query_entities(recording_db, "indexed entity")
+    assert list(weights) == ["live", "other"]
+    assert len(statements) == 1
+    sql, params = statements[0]
+    plan = [row[3] for row in await original("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any("SEARCH" in step and "(norm_name=?)" in step for step in plan)
+    assert any("SEARCH entity" in step and "(entity_id=?)" in step for step in plan)
+    assert not any(step.startswith(("SCAN entities", "SCAN entity")) for step in plan)
+
+    top = await entity_query.resolve_query_entities(db, "indexed entity", max_entities=1)
+    assert list(top) == ["live"]
+
+
+async def test_candidate_lookup_chunks_names_and_keeps_later_matches(db):
+    names = [f"candidate{i:03d}" for i in range(257)]
+    expected = await entities_crud.create_entity(
+        db, name=names[-1], norm_name=names[-1], entity_type="device",
+    )
+    sizes = []
+
+    async def record(sql, params=()):
+        sizes.append(len(params))
+        return await db.execute_fetchall(sql, params)
+
+    recording_db = SimpleNamespace(execute_fetchall=record)
+    weights = await entity_query.resolve_query_entities(recording_db, " ".join(names))
+    assert list(weights) == [expected]
+    assert len(sizes) > 1
+    assert max(sizes) <= 256
+
+
+async def test_candidate_lookup_uses_name_index_after_analyze(db):
+    await db.executemany(
+        """INSERT INTO entities (entity_id, name, norm_name, entity_type, created_at, updated_at)
+            VALUES (?, ?, ?, 'concept', '2026-01-01', '2026-01-01')""",
+        [(str(i), f"entry{i}", f"entry{i}") for i in range(1208)],
+    )
+    await db.execute("ANALYZE entities")
+    plans = []
+
+    async def record(sql, params=()):
+        plans.extend(
+            row[3] for row in await db.execute_fetchall("EXPLAIN QUERY PLAN " + sql, params)
+        )
+        return await db.execute_fetchall(sql, params)
+
+    names = ["entry0", *(f"nonmatch{i}" for i in range(255))]
+    result = await entities_crud.resolve_candidate_names(
+        SimpleNamespace(execute_fetchall=record), names,
+    )
+    assert result == {"entry0": ["0"]}
+    assert any("SEARCH entities USING INDEX idx_entities_norm" in step for step in plans)
+    assert not any(step.startswith(("SCAN entities", "SCAN entity")) for step in plans)
 
 
 # ── compute_entity_lane ──────────────────────────────────────────────────

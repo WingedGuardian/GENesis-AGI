@@ -2,10 +2,9 @@
 
 CONVERSATION.md and STEERING.md are never written in place: an edit is stored
 as the ``<stem>.local.md`` layer that makes the file resolve to it
-(``identity.paths.layer_for``), under the identity directory's lock, which the
-steering writer also takes. Reads return the resolved text with a version a
-save must send back, so a stale save is refused rather than dropping a rule
-captured while the editor was open.
+(``identity.paths.layer_for``), under the identity directory's lock. Reads
+return the resolved text with a version a save must send back. A stale save
+is refused, preserving edits made while the editor was open.
 
 Both functions return ``(body, status)`` for the route to send as JSON.
 """
@@ -16,9 +15,18 @@ import hashlib
 import logging
 from pathlib import Path
 
+from genesis.dashboard._gate_paths import created_by_mkdir, on_gate_chain, wakes_gate
 from genesis.identity import paths as identity_paths
 
 logger = logging.getLogger(__name__)
+
+GATE_REFUSAL = {
+    "error": "the approval gate's policy files are changed on the settings page, not via an identity file save"
+}
+STAGING_REFUSAL = {
+    "error": "the missing staging directory this save would create is on the path the "
+    "approval gate loads its policy through; fix that link first"
+}
 
 
 def layer_key(name: str) -> str | None:
@@ -77,7 +85,7 @@ def read_layer(identity_dir: Path, name: str) -> tuple[dict, int]:
         # shipped or local path is refused before the resolver opens it.
         identity_paths.read_regular(identity_dir / name)
         identity_paths.read_regular(local)
-        content = identity_paths.read_identity(name, identity_dir)
+        content = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to read identity file %s: %s", name, exc, exc_info=True)
         return {"name": name, "content": "(failed to read file)"}, 500
@@ -94,13 +102,27 @@ def save_layer(
         return {"error": f"{name} needs the version it was opened at; reload the page"}, 400
     shipped = identity_dir / name
     local = identity_paths.local_path(name, identity_dir)
+    # The save replaces <stem>.local.md: refused, for every caller, when that
+    # entry (parent resolved, leaf as a link) is one of the gate's files or on
+    # its lookup path, such as a user overlay linked to it, present or dangling.
+    try:
+        on_chain = on_gate_chain(local.parent.resolve() / local.name)
+    except (OSError, RuntimeError):
+        on_chain = True  # unresolvable: refuse rather than guess
+    if on_chain:
+        return dict(GATE_REFUSAL), 403
     try:
         with identity_paths.locked(identity_dir):
+            # The atomic writer stages in a directory it creates on first use;
+            # creating it can wake a dormant gate lookup link that walks through it.
+            staging = local.parent / identity_paths.STAGING_DIR
+            if any(wakes_gate(d) for d in created_by_mkdir(staging)):
+                return dict(STAGING_REFUSAL), 403
             # Regular-file reads first: a symlink or FIFO is refused before the
             # resolver opens it, so the lock is never held across a blocking read.
             existing = identity_paths.read_regular(local)
             default = identity_paths.read_regular(shipped)
-            current = identity_paths.read_identity(name, identity_dir)
+            current = identity_paths.read_identity(name, identity_dir, strict=True)
             if base_version != version(current):
                 return {
                     "error": f"{name} changed since you opened it; reload it and edit again"
@@ -120,7 +142,7 @@ def save_layer(
                     }, 422
                 if layer or existing is not None:
                     identity_paths.write_atomic(local, layer)
-                saved = identity_paths.read_identity(name, identity_dir)
+                saved = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to save identity layer %s: %s", name, exc, exc_info=True)
         return {"error": "write failed"}, 500

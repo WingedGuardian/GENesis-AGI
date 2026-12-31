@@ -1,0 +1,1 @@
+- Review marking now reports a conflict if the commit or reflog availability changes during marking. Updated writers retire unconfirmed markers without clearing newer reviews. Sync the managed Git hooks to cancel pending marks on commit.

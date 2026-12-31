@@ -7,6 +7,7 @@ builder call (as test_lesson_builder_cap and test_lesson_segment_shadow do).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -555,6 +556,75 @@ async def test_an_item_another_process_claimed_is_skipped(db, tmp_path, monkeypa
     monkeypatch.setattr(dw_crud, "claim_pending", claimed_elsewhere)
     await _drain(db, tmp_path)
     assert builder.calls == []
+
+
+async def _file_conn(path):
+    conn = await aiosqlite.connect(path)
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_incremental_drains_share_the_last_slot(tmp_path, monkeypatch):
+    """#4965: two drains on separate connections judge the same part from the
+    same marker under a cap of one. The first pauses inside its builder; the
+    second must be held at the cap (its marker compare-and-set would only
+    settle after storing), and its candidates trigger must survive on the
+    item it re-queues."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def paused_builder(db_, spine, haystack, score, router, **kw):
+        calls.append([e["turn"] for e in spine])
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        await db_.execute(
+            "INSERT INTO procedural_memory (id, task_type, principle, steps, tools_used,"
+            " context_tags, created_at, source) VALUES (?, 't', 'p', '[]', '[]', '[]', ?, ?)",
+            (uuid.uuid4().hex, datetime.now(UTC).isoformat(),
+             json.dumps({"type": "struggle_extraction", "session_id": kw["source_session_id"]})),
+        )
+        await db_.commit()
+        return ["lesson1"]
+
+    _setup(monkeypatch, spine=SPINE, builder=paused_builder)
+    path = str(tmp_path / "inc.db")
+    setup = await _file_conn(path)
+    await create_all_tables(setup)
+    await _seed(setup, tmp_path)
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC, trigger="candidates")
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC, trigger="candidates")
+    await setup.close()
+
+    conn1, conn2 = await _file_conn(path), await _file_conn(path)
+    try:
+        async def drain(conn):
+            await ej._drain_procedure_rebuilds(
+                db=conn, router=MagicMock(), transcript_dir=tmp_path,
+                summary={}, max_procedures_per_session=1,
+            )
+
+        first = asyncio.create_task(drain(conn1))
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(asyncio.create_task(drain(conn2)), 10)
+        assert calls == [[1, 2, 3]]  # the second drain never reached its builder
+        release.set()
+        await asyncio.wait_for(first, 10)
+
+        lessons = (await (await conn1.execute(
+            "SELECT COUNT(*) FROM procedural_memory"
+        )).fetchone())[0]
+        assert lessons == 1
+        assert await sessions_crud.get_lesson_built_through(conn1, "s1") == "t3"
+        (pending,) = await _items(conn1, "pending")
+        assert pending["attempts"] == 0
+        assert json.loads(pending["payload_json"])["trigger"] == "candidates"
+    finally:
+        await conn1.close()
+        await conn2.close()
 
 
 @pytest.mark.asyncio

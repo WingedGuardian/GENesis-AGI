@@ -365,6 +365,38 @@ class TestRefiner:
         prompt = refiner._build_prompt(report, "content")
         assert "Baseline: 60.0%" in prompt
 
+    def test_build_prompt_always_carries_the_evolve_rules(self):
+        """Owner ruling 2026-12-13 (#5356): evolve the skill, never maul it."""
+        refiner = SkillRefiner()
+        report = SkillReport(
+            skill_name="x", usage_count=10, success_count=8,
+            failure_count=2, success_rate=0.8,
+        )
+        prompt = refiner._build_prompt(report, "## Examples\ncontent")
+        assert "evolve the skill, do not maul it" in prompt
+        assert "certainly obsolete" in prompt
+        assert "Never invent facts" in prompt
+
+    def test_build_prompt_examples_nudge_forbids_invention(self):
+        refiner = SkillRefiner()
+        report = SkillReport(
+            skill_name="x", usage_count=10, success_count=6,
+            failure_count=4, success_rate=0.6,
+        )
+        prompt = refiner._build_prompt(report, "no examples here")
+        assert "lacks an Examples section" in prompt
+        assert "Include at least one" not in prompt
+        assert "Never invent" in prompt
+
+    def test_build_prompt_restructure_note_moves_not_drops(self):
+        refiner = SkillRefiner()
+        report = SkillReport(
+            skill_name="big", usage_count=10, success_count=8,
+            failure_count=2, success_rate=0.8,
+        )
+        prompt = refiner._build_prompt(report, "line\n" * 600)
+        assert "never drops it" in prompt
+
     @pytest.mark.asyncio
     async def test_propose_no_router(self):
         refiner = SkillRefiner()

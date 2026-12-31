@@ -9,6 +9,21 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 
+_INSERT_LINK = (
+    "INSERT INTO memory_links (source_id, target_id, link_type, strength, created_at, "
+    "proposed_type, confidence, classifier, review_state, safe_for_boost) "
+)
+_VECTOR_LINK_GUARD = (
+    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+    "WHERE NOT EXISTS (SELECT 1 FROM memory_metadata WHERE memory_id IN (?, ?) AND deprecated = 1) "
+    "AND NOT EXISTS (SELECT 1 FROM deferred_work_queue "
+    "WHERE work_type = 'memory_deferred_delete' "
+    "AND (status IN ('pending', 'processing') OR (status = 'completed' AND completed_at >= ?)) "
+    "AND CASE WHEN json_valid(payload_json) THEN "
+    "COALESCE(NULLIF(json_extract(payload_json, '$.memory_id'), ''), json_extract(payload_json, '$.topic')) "
+    "END IN (?, ?))"
+)
+
 
 async def create(
     db: aiosqlite.Connection,
@@ -23,7 +38,8 @@ async def create(
     classifier: str | None = None,
     review_state: str | None = None,
     safe_for_boost: int | None = None,
-) -> tuple[str, str]:
+    vector_search_started_at: str | None = None,
+) -> tuple[str, str] | None:
     """Insert a memory link. Returns (source_id, target_id).
 
     The five trailing kwargs are the MW-2 (0082) edge-metadata columns — the
@@ -31,26 +47,24 @@ async def create(
     default ``None``, which preserves legacy semantics exactly: NULL
     ``safe_for_boost`` = boost-eligible, NULL ``review_state`` = the
     ``link_type`` stands as written. No production caller passes them yet.
+
+    Vector search callers can skip retired endpoints and endpoints covered by
+    an open delete intent or one completed since the search started. The check
+    is atomic with insertion and accepts legacy vector-only IDs.
     """
-    await db.execute(
-        "INSERT INTO memory_links (source_id, target_id, link_type, strength, created_at, "
-        "proposed_type, confidence, classifier, review_state, safe_for_boost) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            source_id,
-            target_id,
-            link_type,
-            strength,
-            created_at,
-            proposed_type,
-            confidence,
-            classifier,
-            review_state,
-            safe_for_boost,
-        ),
+    params = (
+        source_id, target_id, link_type, strength, created_at,
+        proposed_type, confidence, classifier, review_state, safe_for_boost,
     )
+    if vector_search_started_at is None:
+        cursor = await db.execute(_INSERT_LINK + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)
+    else:
+        cursor = await db.execute(
+            _INSERT_LINK + _VECTOR_LINK_GUARD,
+            (*params, source_id, target_id, vector_search_started_at, source_id, target_id),
+        )
     await db.commit()
-    return (source_id, target_id)
+    return (source_id, target_id) if cursor.rowcount else None
 
 
 async def get_links_for(db: aiosqlite.Connection, memory_id: str) -> list[dict]:
@@ -399,6 +413,37 @@ async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str) -> int:
     )
     await db.commit()
     return cursor.rowcount
+
+
+async def purge_orphans(db: aiosqlite.Connection, *, min_age_minutes: int = 60) -> int:
+    """Delete links whose source or target memory no longer exists. Returns count.
+
+    ``delete_by_memory`` cascades a single delete, but some delete paths still
+    leave links behind (5 found on one live install in the week to 2026-12-28).
+    Run by the maintenance cleanup; it used to run in the boot schema pass.
+
+    Links younger than *min_age_minutes* are kept: ``store()`` publishes a
+    memory before writing its metadata row, and another memory's linking pass
+    can link to it in that gap. The gap is one store call; an hour is ample,
+    and a real orphan is swept at the next run.
+    """
+    cutoff = (datetime.now(UTC) - timedelta(minutes=min_age_minutes)).isoformat()
+    cursor = await db.execute(
+        "DELETE FROM memory_links WHERE created_at < ? AND ("
+        "source_id NOT IN (SELECT memory_id FROM memory_metadata) "
+        "OR target_id NOT IN (SELECT memory_id FROM memory_metadata))",
+        (cutoff,),
+    )
+    await db.commit()
+    purged = cursor.rowcount
+    if purged:
+        try:
+            from genesis.memory.graph import invalidate_graph_cache
+
+            invalidate_graph_cache()
+        except ImportError:
+            pass
+    return purged
 
 
 async def prune_weak(

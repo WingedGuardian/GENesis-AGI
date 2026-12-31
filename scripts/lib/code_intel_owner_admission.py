@@ -112,8 +112,12 @@ def wall_seconds(modules, mode, environment):
     return modules['native']._integer(value, 'wall cap', positive=True)
 
 
-def policy(modules, provider, mode, manager, environment):
-    """Bind existing complete controls before reserving an actual owner."""
+def policy(modules, provider, mode, environment, runner_slice):
+    """Bind existing complete controls before reserving an actual owner.
+
+    ``environment`` and ``runner_slice`` come from one runner_configuration()
+    read, so the switches and the inherited slice share a generation (#5497).
+    """
     if provider not in ('cbm', 'gitnexus') or mode not in ('fast', 'moderate', 'full'):
         raise ValueError('unsupported typed provider or mode')
     def select(key, default):
@@ -132,7 +136,7 @@ def policy(modules, provider, mode, manager, environment):
     number = modules['admission'].number
     route = 'workload' if workload == '1' else 'inherit' if provider == 'cbm' else 'capped'
     slice_name = ('genesis-workload.slice' if route == 'workload' else 'app-capped.slice'
-                  if route == 'capped' else manager.owner_slice(os.getpid()))
+                  if route == 'capped' else runner_slice)
     knobs = dict(interval=('INTERVAL', '15'), warmup_interval=('WARMUP_INTERVAL', '5'),
                  warmup_seconds=('WARMUP_S', '30'), load_max=('LOAD_MAX', '4'),
                  iowait_max=('IOWAIT_MAX', '25'), bad_samples=('BAD_SAMPLES', '2'),
@@ -147,16 +151,23 @@ def policy(modules, provider, mode, manager, environment):
 
 
 @contextmanager
-def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_path, selected, *, unit, recovery=False,
-                    with_observer=False, observe_policy=None):
+def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_path, selected, *, unit, runner=None,
+                    recovery=False, with_observer=False, observe_policy=None):
     """Hold prospective inputs, not an execution identity or launch permission.
 
     The concrete unit can be derived from an issued nonce before an execution
     sequence exists. The consumer retains the CBM lifecycle lease through CAS.
+    ``runner`` is the runner-unit environment ``selected`` was computed from, so
+    the policy and the native inputs come from one read (read once here when
+    omitted). An observer reads the runner configuration once per observation
+    and hands that same environment and slice to ``observe_policy`` (#5497).
     """
     if (type(with_observer) is not bool or (with_observer and not callable(observe_policy))
-            or (not with_observer and observe_policy is not None)):
+            or (not with_observer and observe_policy is not None)
+            or (with_observer and runner is not None)):
         raise ValueError('invalid lease-held input observer')
+    if not with_observer and runner is None:
+        runner = modules['unit'].runner_environment()
     native, managed = modules['queue']._native, modules['managed']
     selected = modules['queued'].effective_policy(selected, native, full=True)
     repo = Path(native._text(repo_path, 'prospective repository')).resolve(strict=True)
@@ -174,18 +185,23 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
         def observe():
             if not active:
                 raise RuntimeError('input observation lease is closed')
+            if with_observer:  # one read per observation (#5497)
+                current_runner, current_slice = modules['unit'].runner_configuration()
+            else:
+                current_runner = runner
             current_policy = modules['queued'].effective_policy(
-                observe_policy() if with_observer else selected, native, full=True)
+                observe_policy(current_runner, current_slice) if with_observer else selected, native, full=True)
             if with_observer and not snapshot.current_matches():
                 raise ValueError('captured acceptance source changed')
             current_inputs = dict(inputs, **{key: current_policy[key]
                                   for key in ('route', 'slice', 'wall_seconds')})
             control = modules['owner'].control_environment(current_inputs, current_policy, modules['unit'])
+            base = modules['owner'].native_base_environment(control, current_runner, provider)
             if provider == 'gitnexus':
                 options, recipe, source = modules['gitnexus'].freeze(snapshot, modules,
-                    dict(repo_path=repo_path, provider=provider), current_inputs, current_policy, control, recovery=recovery)
+                    dict(repo_path=repo_path, provider=provider), current_inputs, current_policy, base, cwd='/', recovery=recovery)  # the timer's directory, never the caller's
             else:
-                persistence = os.environ.get('CODE_INTEL_INDEX_PERSISTENCE') or 'true'
+                persistence = current_runner.get('CODE_INTEL_INDEX_PERSISTENCE') or 'true'
                 if persistence not in ('true', 'false'):
                     raise ValueError('invalid persistence policy')
                 documents = []
@@ -198,7 +214,7 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
                     raise ValueError('initial runtime requires its one immutable primary configuration')
                 with managed.verified_binary(Path(config['binary']), config['build']):
                     pass  # Read/hash/access only; no provider process before reservation.
-                environment = managed.native_env(config, environment=control)
+                environment = managed.native_env(config, environment=base)
                 environment.pop('INVOCATION_ID', None)
                 recipe = dict(frozen=environment, registration_slots={'INVOCATION_ID': 'scope.invocation_id'})
                 accepted = modules['queued'].NativeEnvironment(recipe, native)
@@ -223,7 +239,7 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
             active = False
 
 
-def reserve_runtime(snapshot, modules, context, run_mode, settings_path, selected, *, actual_owner):
+def reserve_runtime(snapshot, modules, context, run_mode, settings_path, selected, *, actual_owner, runner=None):
     """Only the first acknowledged actual-self reservation returns launch input.
 
     Caller owns the canonical runner/repository locks. All capsule validation
@@ -241,7 +257,7 @@ def reserve_runtime(snapshot, modules, context, run_mode, settings_path, selecte
         owner=owner, cap_bytes=8 * 1024**3,
         **{key: selected[key] for key in ('route', 'slice', 'wall_seconds')})
     with prepared_inputs(snapshot, modules, context['repo_path'], context['provider'], run_mode,
-                         settings_path, selected, unit=reserved['unit']) as inputs:
+                         settings_path, selected, unit=reserved['unit'], runner=runner) as inputs:
         reserved['source'] = inputs['source']
         native.reservation(reserved, context)
         runtime = dict(context=context, reservation=reserved, policy=selected,
@@ -287,19 +303,19 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     try:
         context = queue._native.context(json.loads(raw_context, object_pairs_hook=modules['proof']._unique),
                                         queue._legs, queue.marker_hash)
-        environment = dict(os.environ)
+        environment, runner_slice = modules['unit'].runner_configuration()  # never the caller's (#5497)
         with repository_lock(modules, context):
             manager = modules['scope'].ScopeManager(modules['unit'].bus_call, modules['unit'].typed_property,
                 deadline=time.monotonic() + wall_seconds(modules, run_mode, environment))
             actual_owner = queue._recovery.owner_identity()
-            selected = policy(modules, context['provider'], run_mode, manager, environment)
+            selected = policy(modules, context['provider'], run_mode, environment, runner_slice)
             if actual_owner != queue._recovery.owner_identity():
                 raise ValueError('actual owner changed during policy lookup')
             manager.require_no_batch(modules['unit'].cgroup_empty)
             if actual_owner != queue._recovery.owner_identity():
                 raise ValueError('actual owner changed during batch census')
             bound = reserve_runtime(snapshot, modules, context, run_mode, settings_path, selected,
-                                    actual_owner=actual_owner)
+                                    actual_owner=actual_owner, runner=environment)
             # Admission time never subtracts from the selected workload window.
             state = execute_runtime(bound, modules, actual_owner=actual_owner)
             if state is None:
@@ -309,5 +325,8 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     except (RepositoryBusy, SettlementBusy):
         return queue.BUSY_STATUS
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-        print('code-intel: initial owner failed: ' + type(error).__name__, file=sys.stderr)
+        detail = type(error).__name__
+        if isinstance(error, modules['unit'].RunnerEnvironmentUnsupported):
+            detail += ': ' + str(error)  # fixed and path-free, so the runner log names the cause
+        print('code-intel: initial owner failed: ' + detail, file=sys.stderr)
         return 76

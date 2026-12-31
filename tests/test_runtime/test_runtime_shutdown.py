@@ -22,11 +22,74 @@ instance (not a new object) while teardown is in flight.
 from __future__ import annotations
 
 import asyncio
+import threading
+from types import SimpleNamespace
 
 import aiosqlite
 import pytest
 
 from genesis.runtime import GenesisRuntime
+
+
+def test_shutdown_releases_cache_after_serving_loop_exits(tmp_path, monkeypatch, caplog) -> None:
+    from genesis.memory import embedding_disk_cache
+    from genesis.runtime import _core
+
+    release = threading.Event()
+    closed_on: list[int] = []
+    cache = embedding_disk_cache.EmbeddingDiskCache(tmp_path, 1_000_000_000)
+    monkeypatch.setattr(_core, "_EMBEDDING_CACHE_CLOSE_TIMEOUT_S", 0.01)
+
+    async def serve_and_stop():
+        await cache.call("set", "before", [1.0])
+        disk, _ = embedding_disk_cache._connections[tmp_path.resolve()]
+        original_set = disk.set
+        original_close = disk.close
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def stalled_set(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            return original_set(*args, **kwargs)
+
+        def record_close():
+            original_close()
+            closed_on.append(threading.get_ident())
+
+        monkeypatch.setattr(disk, "set", stalled_set)
+        monkeypatch.setattr(disk, "close", record_close)
+        runtime = GenesisRuntime.instance()
+        runtime._bootstrapped = True
+        runtime._db = conn = await aiosqlite.connect(":memory:")
+        runtime._storage_embedder = SimpleNamespace(close_cache=cache.close)
+        try:
+            write = asyncio.create_task(cache.call("set", "pending", [2.0]))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            await asyncio.wait_for(GenesisRuntime.ashutdown(), timeout=2)
+
+            assert GenesisRuntime._instance is None
+            assert "Embedding cache close timed out" in caplog.text
+            with pytest.raises(ValueError, match="no active connection"):
+                await conn.execute("SELECT 1")
+            assert not write.done()
+            assert tmp_path.resolve() in embedding_disk_cache._connections
+        finally:
+            await conn.close()
+
+    GenesisRuntime.reset()
+    try:
+        asyncio.run(serve_and_stop())
+        release.set()
+        # The sentinel runs after the worker settles the previously stalled write.
+        # No event loop remains to submit the close, and cache stays referenced.
+        worker_thread = embedding_disk_cache._worker.submit(threading.get_ident).result(timeout=5)
+        assert closed_on == [worker_thread]
+        assert tmp_path.resolve() not in embedding_disk_cache._connections
+    finally:
+        release.set()
+        asyncio.run(cache.close())
+        GenesisRuntime.reset()
 
 
 @pytest.mark.asyncio
@@ -263,3 +326,40 @@ async def test_stop_outbound_senders_swallows_worker_error() -> None:
     await rt.stop_outbound_senders()  # must not raise
     worker.stop.assert_awaited_once()
     GenesisRuntime.reset()
+
+
+# ── Clean stop and quarantine (genesis.db.clean_stop) ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_clean_db_close_is_flagged_for_the_clean_stop_record(monkeypatch) -> None:
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = await aiosqlite.connect(":memory:")
+    rt._bootstrapped = True
+    try:
+        assert rt._db_closed_ok is False
+        await rt.shutdown()
+        assert rt._db_closed_ok is True
+    finally:
+        GenesisRuntime.reset()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_db_close_is_not_a_clean_stop(monkeypatch) -> None:
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+
+    class _FailingDb:
+        async def close(self):
+            raise OSError("disk gone")
+
+    rt._db = _FailingDb()
+    rt._bootstrapped = True
+    try:
+        await rt.shutdown()
+        assert rt._db_closed_ok is False
+    finally:
+        GenesisRuntime.reset()

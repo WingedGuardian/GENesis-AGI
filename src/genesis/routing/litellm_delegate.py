@@ -5,12 +5,23 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import math
 import os
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from copy import deepcopy
 from types import ModuleType
 
-from genesis.routing.retry import daily_quota_reset_s
-from genesis.routing.types import CallResult, ProviderConfig, RoutingConfig
+from genesis.routing.retry import daily_quota_reset_s, rate_limit_hold_s
+from genesis.routing.types import (
+    BeforeAttemptAfterRedirect,
+    BeforeAttemptTimeout,
+    BeforeAttemptUnavailable,
+    CallResult,
+    ProviderConfig,
+    RoutingConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +39,40 @@ _last_failure_log: dict[str, float] = {}
 # Callers can override via kwargs if a specific call site needs longer.
 _DEFAULT_TIMEOUT_S = 120
 
+# LiteLLM can choose a different client from the model name after resolving the
+# provider prefix. Verify new model pairs or SDK versions with a recording client.
+_CHECKED_SDK_VERSION = "1.100.4"
+_CHECKED_MODEL_OPTIONS = {
+    ("openrouter", "~anthropic/claude-haiku-latest"): {
+        "additional_drop_params": ["temperature", "top_p", "top_k"],
+        "extra_body": {"reasoning": {"effort": "none"}},
+    },
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1017"): {"extra_body": {"provider": {"ignore": ["deepinfra"]}}},
+    ("openrouter", "deepseek/deepseek-v4-pro"): {},
+    ("deepseek", "deepseek-flash"): {},
+    ("mistral", "mistral-small-latest"): {},
+    ("groq", "openai/gpt-oss-120b"): {"extra_body": {"reasoning_effort": "low"}},
+    ("groq", "qwen/qwen3.8-27b"): {},
+    ("google", "gemini-4-helium"): {"thinkingConfig": {"thinkingBudget": 0}},
+}
+_CHECKED_SCALAR_OPTIONS = frozenset({"max_tokens", "temperature", "timeout"})
+_CHECKED_PROVIDER_HOSTS = {
+    "openrouter": "openrouter.ai",
+    "deepseek": "api.deepseek.com",
+    "mistral": "api.mistral.ai",
+    "groq": "api.groq.com",
+    "google": "generativelanguage.googleapis.com",
+}
+_SDK_OBSERVERS = (
+    "callbacks", "input_callback", "success_callback", "failure_callback",
+    "_async_input_callback", "_async_success_callback", "_async_failure_callback",
+    "pre_call_rules", "post_call_rules",
+)
+
+
+class _RejectedRequest(Exception):
+    """Carry a local denial past LiteLLM's provider error handling."""
+
 
 def _should_log_failure(provider: str) -> bool:
     now = time.monotonic()
@@ -44,6 +89,71 @@ def _should_log_failure(provider: str) -> bool:
         _last_failure_log[provider] = now
         return True
     return False
+
+
+# Where litellm keeps the cost a provider reported for this response (OpenRouter
+# returns it in the body's usage; litellm's OpenRouter transform copies it here).
+_REPORTED_COST_HEADER = "llm_provider-x-litellm-response-cost"
+
+
+def _money(value: object) -> float | None:
+    """``value`` as a dollar amount: a finite real number of 0 or more, else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _provider_reported_cost(response: object) -> float | None:
+    """The cost the provider billed for ``response``, or None when it gave none.
+
+    Only a finite real number of 0 or more counts; anything else (a string, a
+    boolean, NaN, a negative) is not a price and returns None. The type check
+    matters: litellm also copies any raw HTTP header named ``x-litellm-response-cost``
+    (an upstream LiteLLM proxy sends one) to this key as a string, which must not
+    be taken as what the provider billed.
+
+    On an OpenRouter bring-your-own-key call, ``cost`` is only OpenRouter's own
+    charge; what the upstream provider bills the account's own key is reported
+    separately as ``usage.cost_details.upstream_inference_cost`` (litellm keeps
+    both on ``response.usage``). The two are added, and only when ``usage.is_byok``
+    is true, so an ordinary call is never counted twice. A BYOK call with no usable
+    upstream figure gives None: the fee alone would under-record the call.
+    """
+    hidden = getattr(response, "_hidden_params", None)
+    headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
+    value = _money(headers.get(_REPORTED_COST_HEADER) if isinstance(headers, dict) else None)
+    if value is None:
+        return None
+    usage = getattr(response, "usage", None)
+    if getattr(usage, "is_byok", None) is True:
+        details = getattr(usage, "cost_details", None)
+        upstream = _money(details.get("upstream_inference_cost") if isinstance(details, dict) else None)
+        if not upstream:
+            # The fee alone is about 5% of the call's real cost: not its price.
+            return None
+        value += upstream
+    return value
+
+
+_last_cost_log: dict[str, float] = {}
+
+
+def _should_log_cost_warning(provider: str) -> bool:
+    """Throttle cost warnings per provider, apart from failure warnings, so a
+    provider that cannot be priced never silences its real failures."""
+    now = time.monotonic()
+    last = _last_cost_log.get(provider)
+    if last is None or now - last >= _FAILURE_LOG_INTERVAL_S:
+        _last_cost_log[provider] = now
+        return True
+    return False
+
+
+def _used_tokens(usage: object) -> bool:
+    return bool(
+        (getattr(usage, "prompt_tokens", 0) or 0) or (getattr(usage, "completion_tokens", 0) or 0)
+    )
 
 # Maps our config 'type' field to LiteLLM model prefix.
 # See https://docs.litellm.ai/docs/providers
@@ -203,8 +313,10 @@ class LiteLLMDelegate:
         # OpenAI-compat-prefixed glm/minimax/qwen strings raise "model isn't
         # mapped yet"), compute cost from the provider's profile cost_per_mtok
         # instead of silently recording $0. Injected in tests; self-loaded from
-        # config/model_profiles.yaml in production. Visibility ONLY — never
-        # gates routing or budget ("cost tracking is observability, not control").
+        # config/model_profiles.yaml in production. The cost it yields is
+        # recorded like any other, so it reaches cost_events and the spend
+        # limits the owner set (CostTracker.check_budget); it never changes a
+        # price or a limit itself.
         self._profiles = (
             profile_registry if profile_registry is not None else _load_profile_registry()
         )
@@ -221,16 +333,77 @@ class LiteLLMDelegate:
         profile = self._profiles.get(cfg.profile)
         if profile is None:
             return 0.0, False
-        in_tok = getattr(usage, "prompt_tokens", 0) or 0
-        out_tok = getattr(usage, "completion_tokens", 0) or 0
-        cost = (
-            (in_tok / 1_000_000) * profile.cost_per_mtok_in
-            + (out_tok / 1_000_000) * profile.cost_per_mtok_out
-        )
+        try:
+            in_tok = float(getattr(usage, "prompt_tokens", 0) or 0)
+            out_tok = float(getattr(usage, "completion_tokens", 0) or 0)
+            cost = (
+                (in_tok / 1_000_000) * float(profile.cost_per_mtok_in)
+                + (out_tok / 1_000_000) * float(profile.cost_per_mtok_out)
+            )
+        except (TypeError, ValueError):
+            return 0.0, False
+        # Token counts or rates a provider or config got wrong (negative,
+        # non-finite) give no usable price rather than a negative one.
+        if in_tok < 0 or out_tok < 0 or not math.isfinite(cost) or cost < 0:
+            return 0.0, False
         return cost, True
 
+    def _price_paid_call(
+        self, litellm, cfg, provider, model_string, response, usage,
+    ) -> tuple[float, bool]:
+        """Price a successful call to a provider not marked free.
+
+        Returns ``(cost_usd, cost_known)``. A paid call that used tokens is never
+        recorded as a known $0 (#6261): its cost comes from, in order, what the
+        provider reported it billed; litellm's price; the model profile's rates;
+        and with none of those it is unknown, which the router still records and
+        warns about. A call that used no tokens is a known $0, and a missing
+        usage object means the tokens are unknown.
+        """
+        used = _used_tokens(usage) if usage is not None else None  # None: unknown
+
+        reported = _provider_reported_cost(response)
+        if reported is not None and (reported > 0 or used is False):
+            # What the provider billed (OpenRouter returns it on every response;
+            # litellm keeps it in hidden params). Recorded as billed: for a spend
+            # limit, recording too much is the safe failure, too little is not.
+            return reported, True
+
+        price_error: Exception | None = None
+        try:
+            cost = litellm.completion_cost(completion_response=response, model=model_string)
+            if not isinstance(cost, int | float) or isinstance(cost, bool):
+                raise TypeError(f"completion_cost returned {type(cost).__name__}")
+            cost = float(cost)
+            # litellm returns 0.0 rather than raising for a model it matches to an
+            # entry with no price (#6261), and a remote price map can be absurd:
+            # neither is a price for a call that used tokens.
+            if math.isfinite(cost) and (cost > 0 or (cost == 0 and used is False)):
+                return cost, True
+        except Exception as exc:
+            price_error = exc
+        if used is False:
+            return 0.0, True
+        estimate, estimate_known = self._cost_from_profile(cfg, usage)
+        if estimate_known and estimate > 0 and used:
+            logger.debug(
+                "litellm couldn't price %s/%s; used model_profiles fallback: $%.6f",
+                provider, model_string, estimate,
+            )
+            return estimate, True
+        if _should_log_cost_warning(provider):
+            logger.warning(
+                "No price for %s/%s (%s); cost recorded as unknown",
+                provider, model_string,
+                "litellm raised" if price_error else
+                ("token counts missing" if used is None else "litellm gave no usable price and the model profile gave none"),
+                exc_info=price_error,
+            )
+        return 0.0, False
+
     async def call(
-        self, provider: str, model_id: str, messages: list[dict], **kwargs
+        self, provider: str, model_id: str, messages: list[dict], *,
+        before_attempt: Callable[[], Awaitable[None]] | None = None, **kwargs,
     ) -> CallResult:
         """Call a provider via litellm. Returns CallResult."""
         try:
@@ -254,6 +427,11 @@ class LiteLLMDelegate:
         api_key = _resolve_api_key(cfg.provider_type)
 
         call_kwargs = {**kwargs}
+        if before_attempt is not None and any(
+            value is not None and not isinstance(value, dict)
+            for value in (kwargs.get("extra_body"), (cfg.params or {}).get("extra_body"))
+        ):
+            raise BeforeAttemptUnavailable("Checked SDK request body settings must be a mapping")
         # Per-provider extra litellm kwargs (e.g. Groq gpt-oss reasoning
         # controls) applied as DEFAULTS — explicit caller kwargs win.
         # extra_body is deep-merged so provider- and caller-level bodies
@@ -264,6 +442,8 @@ class LiteLLMDelegate:
                     call_kwargs["extra_body"] = {**_v, **(call_kwargs.get("extra_body") or {})}
                 else:
                     call_kwargs.setdefault(_k, _v)
+        if before_attempt is not None:
+            call_kwargs = _checked_dispatch_options(litellm, cfg, model_string, call_kwargs)
         if "timeout" not in call_kwargs:
             call_kwargs["timeout"] = _DEFAULT_TIMEOUT_S
         # Genesis's router owns retry + provider fallback. litellm must make
@@ -283,16 +463,57 @@ class LiteLLMDelegate:
         # asyncio.wait_for cap guarantees the call is cancelled even if
         # litellm/httpx ignore it. Belt-and-suspenders with num_retries=0.
         hard_timeout = call_kwargs["timeout"]
-        try:
-            response = await asyncio.wait_for(
-                litellm.acompletion(
-                    model=model_string,
-                    messages=messages,
-                    drop_params=True,
-                    **call_kwargs,
-                ),
-                timeout=hard_timeout,
+        handler = None
+        rejections: list[Exception] = []
+        checking = False
+        redirect_status = None
+        if before_attempt is not None:
+            from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_ssl_verify
+
+            if get_ssl_verify() is False:
+                raise BeforeAttemptUnavailable("Checked provider requests require TLS verification")
+
+            async def authorize_request(request) -> None:
+                nonlocal checking
+                if rejections:
+                    raise _RejectedRequest
+                try:
+                    checking = True
+                    url = request.url
+                    if (
+                        url.scheme != "https" or url.host != _CHECKED_PROVIDER_HOSTS[cfg.provider_type]
+                        or url.port not in (None, 443) or url.userinfo
+                    ):
+                        raise BeforeAttemptUnavailable("SDK selected an unverified provider endpoint")
+                    await before_attempt()
+                except Exception as exc:
+                    rejections.append(exc)
+                    raise _RejectedRequest from None
+                checking = False
+
+            async def observe_redirect(response) -> None:
+                nonlocal redirect_status
+                if response.has_redirect_location:
+                    redirect_status = response.status_code
+
+            # HTTPX calls the hook again on redirects. LiteLLM's connection
+            # retry copies the same hooks onto its replacement client.
+            handler = AsyncHTTPHandler(
+                timeout=hard_timeout, event_hooks={"request": [authorize_request], "response": [observe_redirect]},
             )
+            call_kwargs.update(client=handler, num_retries=0, caching=False, _skip_responses_api_bridge=True)
+        try:
+            try:
+                response = await asyncio.wait_for(
+                    litellm.acompletion(model=model_string, messages=messages, drop_params=True, **call_kwargs),
+                    timeout=hard_timeout,
+                )
+            except Exception:
+                if rejections:
+                    raise _RejectedRequest from None
+                raise
+            if rejections:
+                raise _RejectedRequest
             content = response.choices[0].message.content
             usage = getattr(response, "usage", None)
             # Extract provider-level prompt cache info when available
@@ -305,26 +526,19 @@ class LiteLLMDelegate:
                 cost = 0.0
                 cost_known = True
             else:
-                cost_known = True
                 try:
-                    cost = litellm.completion_cost(
-                        completion_response=response, model=model_string,
+                    cost, cost_known = self._price_paid_call(
+                        litellm, cfg, provider, model_string, response, usage,
                     )
                 except Exception:
-                    # litellm can't price this model (aggregator strings not in
-                    # its DB). Fall back to the provider's model_profiles cost so
-                    # spend stays visible, not silently $0 (ROUTE-03 / ROUT-03).
-                    cost, cost_known = self._cost_from_profile(cfg, usage)
-                    if cost_known:
-                        logger.debug(
-                            "litellm couldn't price %s/%s; used model_profiles "
-                            "fallback: $%.6f", provider, model_string, cost,
-                        )
-                    elif _should_log_failure(provider):
+                    # The call succeeded and was billed: a pricing fault must not
+                    # turn it into a failure the router would retry and pay again.
+                    if _should_log_cost_warning(provider):
                         logger.warning(
-                            "Cost calculation failed for %s/%s — recording as $0.00",
+                            "Pricing failed for %s/%s; cost recorded as unknown",
                             provider, model_string, exc_info=True,
                         )
+                    cost, cost_known = 0.0, False
             return CallResult(
                 success=True,
                 content=content,
@@ -337,7 +551,15 @@ class LiteLLMDelegate:
                     response.model if isinstance(getattr(response, "model", None), str) else None
                 ),
             )
+        except _RejectedRequest:
+            if redirect_status is not None:
+                raise BeforeAttemptAfterRedirect(rejections[0], redirect_status) from None
+            raise rejections[0] from None
         except TimeoutError:
+            if checking:
+                if redirect_status is not None:
+                    raise BeforeAttemptAfterRedirect(BeforeAttemptTimeout(), redirect_status) from None
+                raise BeforeAttemptTimeout from None
             # Hard wall-clock cap fired — the provider hung past hard_timeout.
             # Returned as 408 so the router classifies it TIMEOUT and fails
             # fast to the next provider (no same-provider retry).
@@ -361,12 +583,21 @@ class LiteLLMDelegate:
                 # 429 handled as before, never escape the delegate.
                 logger.warning("daily-quota parse failed for %s", provider, exc_info=True)
                 reset_s = None
+            # The response headers may say how long to stay away (Retry-After)
+            # or that the account's limit is zero. litellm carries them on the
+            # exception; a provider type that sets none reads as no headers.
+            try:
+                hold_s = rate_limit_hold_s(getattr(e, "litellm_response_headers", None))
+            except Exception:
+                logger.warning("rate-limit header read failed for %s", provider, exc_info=True)
+                hold_s = None
             return CallResult(
                 success=False,
                 error=str(e),
                 status_code=429,
                 retry_after_s=reset_s,
                 daily_quota_exhausted=reset_s is not None,
+                rate_limit_hold_s=hold_s,
             )
         except litellm.AuthenticationError as e:
             if _should_log_failure(provider):
@@ -456,6 +687,40 @@ class LiteLLMDelegate:
                 # metered on the strength of a 500 this code invented.
                 reached_provider=raw_status is not None,
             )
+        finally:
+            if handler is not None:
+                with suppress(Exception):
+                    await handler.close()
+
+
+def _checked_dispatch_options(litellm: ModuleType, cfg: ProviderConfig, model: str, options: dict) -> dict:
+    from litellm._logging import _is_debugging_on
+    from litellm._version import version
+
+    verified = _CHECKED_MODEL_OPTIONS.get((cfg.provider_type, cfg.model_id))
+    settings = {key: value for key, value in options.items() if key not in _CHECKED_SCALAR_OPTIONS}
+    if (
+        version != _CHECKED_SDK_VERSION
+        or verified is None
+        or settings != verified
+        or litellm.model_fallbacks is not None
+        or litellm.model_alias_map
+        or any(getattr(litellm, name, None) for name in _SDK_OBSERVERS)
+        or os.environ.get("LITELLM_PRINT_STANDARD_LOGGING_PAYLOAD")
+        or litellm.set_verbose
+        or _is_debugging_on()
+    ):
+        raise BeforeAttemptUnavailable("Model or dispatch configuration has no checked HTTP transport")
+
+    try:
+        _, provider, _, _ = litellm.get_llm_provider(model=model, api_base=cfg.base_url)
+    except Exception:
+        raise BeforeAttemptUnavailable("Could not verify the SDK provider for the checked model") from None
+    if provider != _TYPE_TO_PREFIX[cfg.provider_type]:
+        raise BeforeAttemptUnavailable("SDK selected a different provider for the checked model")
+
+    # Use the verified body through dispatch, detached from mutable route config.
+    return {**{key: value for key, value in options.items() if key in _CHECKED_SCALAR_OPTIONS}, **deepcopy(verified)}
 
 
 def _build_model_string(cfg: ProviderConfig) -> str:

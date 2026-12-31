@@ -4,8 +4,9 @@
 a pinned provider and publishes immutable settings; `status` diagnoses settings
 and native service state. The ordinary install/bootstrap loops render disabled
 query service/client slice templates on every install and do not automatically
-install, upgrade or version-probe a PATH Codebase binary. Registration always
-uses the managed launcher, including when no PATH provider exists. The existing
+install, upgrade or version-probe a PATH Codebase binary. They leave the
+managed backend separate from client startup. Use the managed launcher
+`.claude/mcp/run-codebase-memory` for an explicit investigation. The existing
 index queue now uses managed admission and the contained native worker described
 under "Queued indexing" below.
 Staging and rendering alone do not make Codebase available.
@@ -19,6 +20,34 @@ lets bootstrap back up and replace that link; `--take-templates` keeps masks.
 Install always keeps existing links. Directories and FIFOs at these two
 destinations remain errors. Use the configured disablement sentinel for the
 runtime off-switch; masking may refuse when a local regular unit already exists.
+
+## Retire legacy graph clients
+
+Fresh installations omit Codebase Memory and GitNexus from Claude startup.
+Repeated setup removes the formerly template-owned `codebase-memory-mcp`
+entry from the checkout's `.mcp.json` with the normal deploy backup. Codex's
+project GitNexus profile is disabled. No graph binary or database is deleted.
+
+Account and project-local overrides can still launch clients. The installer
+checks `~/.claude.json` for Claude user and project-local entries and warns
+about them even when `claude` is missing from the installer's `PATH`.
+Bootstrap includes those warnings in the update summary. Operators migrating
+an existing account should back up its configuration privately, then review
+each scope.
+
+1. Check `~/.claude.json` for both user and per-project `mcpServers`. Remove
+   stale `gitnexus` and `codebase-memory-mcp` entries, including direct
+   commands and proxy wrappers. Inspect other projects' `.mcp.json` files too.
+2. Inspect user, project and local Claude settings. Remove legacy GitNexus
+   search augmentation and Codebase reminder and discovery hooks. Preserve
+   unrelated hook commands in mixed groups.
+3. Disable the same servers in Codex user and trusted project configurations.
+   Restart clients in fresh sessions and verify no graph tools connect or
+   reader processes start, including after another bootstrap.
+4. Keep the managed Codebase service and its index in place. For rollback,
+   restore only the selected, reviewed settings from backup and reconnect.
+   Use the [pinned GitNexus launcher](codex-gitnexus.md) and the managed
+   Codebase launcher. A raw binary can bypass managed resource controls.
 
 ## If you see the 'registered but unconfigured' alert
 
@@ -182,10 +211,14 @@ No alternate executable or uncapped execution path is provided by the launcher.
 
 ## Configure
 
-Run from the primary Genesis checkout, using the accepted v0.11.0 Linux x86_64
-portable binary from the [upstream release](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0).
-Other builds/platforms require native acceptance and a reviewed release record
-before use; currently only that release is qualified.
+Run from the primary Genesis checkout, using an accepted Linux x86_64 portable
+binary: [v0.11.0](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.11.0)
+or [v0.12.1](https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.12.1).
+v0.12.1 indexes with the discovery limits in its record (21,200 files, 300 MiB of
+source, about four times a measured eligible corpus); the provider enforces them.
+In qualification a repository over either limit was refused at discovery, its
+serving index was kept and the request stayed pending. Other builds/platforms require native
+acceptance and a reviewed release record before use.
 The binary must be a regular executable file, rather than a symlink.
 
 ```bash
@@ -212,6 +245,11 @@ latest-release or PATH fallback, and no queue/settings migration for this select
 
 Future compatible releases add small reviewed records after isolated native
 qualification of configuration, daemon/frontend, worker containment and indexing.
+Each record declares its worker index policy. Legacy workers use their original
+request. A worker that requires a trusted policy receives both `index_max_files`
+and `index_max_source_mb` from the immutable record, in upstream's string format.
+Measure the eligible corpus and qualify the proposed discovery limits on the
+same build. These limits complement the separate worker memory cap.
 An upgrade uses fresh state and preserves the old binary/settings/cache bundle.
 Rollback restores that bundle after quiescing the candidate; do not open a cache
 written by a newer format with an older binary. Adding support does not upgrade
@@ -398,6 +436,22 @@ Failed staging is not an exemption from whole-install uninstall. Existing
 documented deletion roots can still contain it. State outside those roots is
 not automatically deleted merely because a settings file names it.
 
+### Indexing runner filesystem sandbox notice
+
+Install, bootstrap, and update warn that the indexing runner's filesystem
+sandbox may be ineffective if systemd logged a user namespace setup failure.
+The check uses the observed `genesis-code-intel.service` invocation in this
+boot. Run the same diagnostic from the deployed checkout.
+
+```bash
+.venv/bin/python -m genesis.infra_profile.codebase_mcp --repo "$PWD"
+```
+
+With `ProtectSystem=strict` and no usable invocation ID, the installer reports
+that the sandbox is unverified. Rerun the diagnostic after the next timer tick.
+Verify filesystem protection with a disposable write probe under the same unit
+settings.
+
 ## Whole-install removal
 
 Run the ordinary `scripts/uninstall.sh` entry point. Real container cleanup
@@ -477,6 +531,31 @@ perform the native binary hash/launch acceptance used by the installed query
 runtime. Current-install tests are not a separate Python 3.10 runtime qualification.
 
 ## Queued indexing
+
+### GitNexus retirement and rollback
+
+Installation, Claude setup, post-commit, code-only deploys that advance
+the checkout and last-resort cache reclaim request only Codebase Memory.
+The surplus scheduler no longer requests GitNexus reindexes. The hourly
+and startup marker cleanup remains available for older installations and
+does not invoke GitNexus. Last-resort cache reclaim preserves the GitNexus
+database because the runner no longer rebuilds it automatically.
+
+The runner reconciles previous executions and validates the entire queue
+before skipping pending GitNexus legs. A mixed request can still run its
+Codebase leg. Pending GitNexus work stays visible in `list-legs`, with no
+new attempt, completion or provider-held alert from the skip. An already
+running worker can finish. Inspect `status-recovery` before rollback.
+
+For supervised rollback, the exact setting `GENESIS_GITNEXUS_INDEXING=1`
+in the runner environment permits claiming **all** eligible retained
+GitNexus requests during that run. Review the backlog and provider pin
+first. The setting does not enqueue work, lift safety holds, bypass
+resource checks or change client startup. Leave it unset in normal
+operation. Older deployed runner versions lack this filter, so stop the
+timer before reverting to one and review retained requests before resuming.
+
+### Queue protocol
 
 Schema 3 stores Codebase and GitNexus requests as separate provider legs in the
 existing SQLite queue. A `both` enqueue creates both legs in one transaction.
@@ -669,10 +748,29 @@ locks. Preserve a consistent SQLite backup and the owned spool files, and
 verify restoration in disposable storage. Keep the freeze and provider
 disablement in place during this operation.
 
+From the deployed checkout, run the sequence below. It carries the same
+freeze invocation ID from the preflight into the check immediately after
+cutover. The check observes the timer, runner and native index writers,
+then checks the freeze process and both lock descriptors in the returned
+`lock_directory`. Confirm beforehand that the runner, freeze and manual
+index entrypoints use the same lock directory, including any systemd or shell
+`GENESIS_HOME` overrides. Keep the timer stopped and the freeze armed throughout.
+
 ```bash
-python3 scripts/lib/index_marker.py strict-cutover
-python3 scripts/lib/index_marker.py automatic-ready
+(
+    freeze_receipt=$(python3 scripts/code_intel_freeze_check.py) || exit $?
+    invocation_id=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["invocation_id"])' <<<"$freeze_receipt") || exit $?
+    cutover_status=0
+    python3 scripts/lib/index_marker.py strict-cutover || cutover_status=$?
+    python3 scripts/code_intel_freeze_check.py --expect-invocation "$invocation_id" || exit $?
+    [ "$cutover_status" -eq 0 ] || exit "$cutover_status"
+    python3 scripts/lib/index_marker.py automatic-ready
+)
 ```
+
+The second freeze check still runs if cutover exits with an error. If either
+command refuses, keep the timer stopped. Inspect readiness, import status and
+the retained evidence before deciding whether further cutover action is needed.
 
 `strict-cutover` takes the queue initialization and publication locks. It uses
 one SQLite write transaction to prepare older schemas, convert to schema 5,
@@ -688,8 +786,57 @@ reply, keep the timer stopped and the freeze held. Inspect the read-only readine
 and import status before retrying. Replay uses retained identities. Preserve the
 backup and do not overwrite a queue that accepted newer writes.
 
-`automatic-ready` checks the required queue columns on the same read-only
-snapshot as the completion record. It exits 0 for validated completion,
+#### Queue backup and restore rehearsal
+
+Keep the runner, index writers and enqueue producers quiescent for the entire
+capture. This includes scheduled jobs, hooks and manual enqueues. The freeze
+alone does not stop enqueue producers. Use a private storage parent and new
+absolute paths for the bundle and rehearsal directory.
+
+```bash
+python3 scripts/index_queue_restore.py capture "${GENESIS_HOME:-$HOME/.genesis}/index-requests" "$bundle"
+python3 scripts/index_queue_restore.py restore "$bundle" "$scratch"
+```
+
+Capture from the intact queue directory before moving any sidecar. The
+manifest records the exact filenames, nanosecond timestamps and digests of
+the database and its rollback journal when present. Use the same bundle for
+restore so any sidecar removed after capture is detected.
+A matching digest cannot prove that a copied journal held every rollback
+segment, and SQLite integrity passes after a partial replay. So when the live
+queue holds a rollback journal, capture first opens the live queue through the
+queue's own connection, as the indexer's next open would. SQLite rolls back a
+hot journal and discards one beside an empty database. One commit that rewrites
+the unchanged schema version removes a cold journal left by a crash before its
+first sync, as the queue's next write would. Before SQLite opens the live
+queue, capture holds the queue's initialization lock and refuses a database or
+journal that is not an ordinary single-link file on the queue's mount, or a
+database without a rollback-journal header, so replay refuses a link to a file
+outside the queue that exists when capture runs. SQLite reopens the files by
+path, so a link or a path swapped in after those checks is not caught; capture
+relies on the queue being quiesced for that. The capture
+then copies a queue with no journal and reports `replayed_journal`. Capture
+refuses, without copying, a live journal with a short segment, a failed page
+checksum or a page record outside the database's original size, a queue that
+fails SQLite integrity after replay, and a journal that survives replay. That
+journal check is a best-effort alarm, not a proof: the bytes cannot show a cut
+at a segment boundary, a segment whose count reads zero, a wrong page number
+within range, or a journal zeroed after its pages were written. The
+header-only cold journal beside a zero-byte database of an
+interrupted initialization is kept as is. Restore checks a clean SQLite copy
+read-only and refuses any other journal in a bundle, so a certified bundle never
+holds a hot journal. Certification then runs the production `strict-cutover` and
+`automatic-ready` commands on a second throwaway copy, removed afterwards, and
+writes `restore-verified` only when both exit 0. The production commands
+check the keys used for queue writes and deduplication. A successful rehearsal returns
+the schema version and the cutover state and leaves `restore-verified` next to
+`index-requests`. A failure
+keeps the available copy for diagnosis. Keep the bundle intact and treat both
+locations as private queue data. Production replacement requires its own
+recovery decision.
+
+`automatic-ready` checks the required queue columns and write keys on the same
+read-only snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an
 observation error. Older
 captured readers refuse the positive flag. A ready result permits the
@@ -872,7 +1019,8 @@ retain their transaction-failure behavior. A newly observed
 owned OOM is durably retained before release, including when the first cleanup
 proof is already occupied; an unchanged counter does not generate repeated
 resource facts. A preparation OOM observed before an admission refusal remains
-resource evidence even when no native intent was recorded.
+resource evidence even when no native intent was recorded; the capacity refusal
+itself defers without a hold (see below).
 The collector samples recursive population before the owned counters, so an OOM
 at the last descendant's exit is retained before physical release. A populated
 sample remains unresolved for that observation even if tasks exit afterward.
@@ -889,7 +1037,7 @@ removal; replaced or unreadable visible ancestors cannot.
 The queued observer reports an intent callback's `RuntimeError` as refusal
 before child creation, preserving its type/message in the caller's private
 diagnostics. Errors elsewhere retain their existing behavior. Producers must
-independently bind the actual owner identity and inherited slice, use the
+independently bind the actual owner identity and selected slice, use the
 accepted executable descriptor for the invocation, and close their creation and
 migration paths before cleanup. Descriptor transport alone is not executable
 acceptance; the queue lock does not prevent arbitrary external cgroup migration.
@@ -950,6 +1098,40 @@ positive first sample before startup acknowledgement or registration and retain
 that original observation through the optional startup witness; supplying an
 arbitrary positive registration baseline directly is not that startup protocol.
 This contribution does not reinterpret historical native baselines or accounting.
+
+A Codebase capacity shortfall never becomes startup uncertainty. On the queued
+path the reporter checks scope identity, containment and its OOM adjustment
+before registration, as before, and checks memory headroom (`assess_headroom`)
+only after registering its scope, the order GitNexus already uses. A headroom
+refusal there, or at the second admission check just before native intent, is
+recorded as a preparation refusal: the request stays pending, no attempt is
+charged, no provider hold is placed, and the next tick retries it. The runner
+log names the check and its numbers in MiB (never a path). A misconfigured cap,
+OOM adjustment or scope identity still refuses before registration and keeps
+its existing uncertainty hold; once the scope is registered, every preparation
+refusal (this re-check included) is a preparation refusal, as it already was. When a claim is refused (held, in flight or no
+longer pending) the runner logs one line per tick instead of skipping silently.
+A request whose indexing attempts keep ending pending queues a health alert
+once that has lasted 2 hours, counted from its first still-unresolved attempt
+(time spent waiting for an idle host does not count; a consumed or failed
+attempt resets it). The alert is per request, and the alert queue's 24-hour
+dedup repeats it daily while the condition lasts.
+When a claim is refused because the provider holds a recorded safety hold (the
+claim's own predicate, which `status-recovery` reports as
+`recorded_provider_hold`), the runner also queues a health alert right away,
+keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
+repeated daily by the same dedup. It names `status-recovery` and the supervised
+recovery verbs, and says that an `unbound` possible writer, which `request-retry`
+refuses, cannot be cleared that way and needs investigation first. It repeats
+while a retry grant is open but not yet claimed
+(`status-recovery` shows the grant), pauses while no request is pending (a
+claimed trial removes it), and stops for good once `accept-retry` accepts the
+hold. Only the provider hold alerts: a claim refused for a control obligation,
+which the queue reconciles itself, logs the line above without an alert (#2798
+tracks a broader queue health check). A request refused for another reason (in
+flight, no longer pending) does not alert, nor does a held request while CBM is disabled or the
+host is not idle (the runner skips those before claiming). A hold check that
+fails logs `hold state unavailable` and the tick continues.
 
 Provider safety persists across ordinary enqueue and commit generations. The
 reader recognizes coverage only from the exact selected trial's clean terminal,
@@ -1042,6 +1224,53 @@ capsules, and diagnostics never print their values. The private owner/monitor
 endpoint below supplies typed provider dispatch; supervised recovery remains
 separate.
 
+#### Native environment and policy source
+
+A typed native indexer (Codebase or GitNexus) runs with, and its source identity
+is computed over, a fixed list of environment values. None comes from the process
+that asks for the run: the timer, `request-retry`, `claim-selected` and
+`accept-retry` run in different processes, so an ambient value such as `TERM`,
+`PWD` or a shell `PATH` would make a grant, its claim and its acceptance
+disagree. The values come from the environment the user manager gives the
+installed `genesis-code-intel.service`: the manager environment overlaid by the
+unit's merged `Environment=` (unit file plus drop-ins), with the unit's
+`UnsetEnvironment=` applied last, as systemd applies it. Contents of an
+`EnvironmentFile=` or `PassEnvironment=` are not visible on the bus, so a runner
+unit that declares either refuses, and the runner log names the cause (set those
+values with `Environment=`); the
+shipped unit uses neither. An unloaded unit or an unreadable bus refuses.
+
+| Key | Value |
+|---|---|
+| `PATH` | the runner unit's; GitNexus prepends the directory of an explicitly selected Node |
+| `HOME` | the runner unit's, else the account's home directory |
+| `XDG_RUNTIME_DIR` | the runner unit's, else `/run/user/<uid>` |
+| `GENESIS_HOME` | the runner unit's, else `HOME/.genesis` |
+| `GITNEXUS_*` | GitNexus only: those the runner unit sets |
+| `CODE_INTEL_CHILD_REQUIRE_WORKLOAD_SLICE`, `_CAP_BYTES`, `_SCOPE_UNIT`, `_RESERVE_BYTES`, `CODE_INTEL_FILE_CACHE_RESERVE_BYTES` | derived from the reservation and policy (any other `CODE_INTEL_CHILD_*` is dropped) |
+| `CBM_CACHE_DIR`, `CBM_RUNTIME_DIR`, `CBM_ALLOWED_ROOT` | the managed settings (Codebase only) |
+| `INVOCATION_ID` | the registered scope, at launch only |
+
+Everything else is dropped, including `TMPDIR`, `LANG`/`LC_*` and API keys. The
+resource policy (`CODE_INTEL_INDEX_*`, `CODE_INTEL_WORKLOAD_SLICE`,
+`CODE_INTEL_*_MEMORY_MAX`, `CODE_INTEL_SIBLING_RESERVE_BYTES`,
+`CODE_INTEL_FILE_CACHE_RESERVE_BYTES`, `CODE_INTEL_WATCHDOG_*`) and
+`CODE_INTEL_INDEX_PERSISTENCE` are read from the same runner-unit environment,
+and from one read of it per decision: a grant, a claim or an owner run reads it
+once, and acceptance takes one read per observation for the policy and inputs
+it compares (its deadline comes from a read taken when it starts), so a drop-in
+edited mid-request is never half applied.
+GitNexus selection resolves from `/`, the runner's working directory, not the
+caller's.
+To change any of them for typed runs, set it on the runner unit (a drop-in under
+`~/.config/systemd/user/genesis-code-intel.service.d/`, then
+`systemctl --user daemon-reload`), not in the calling shell. A grant issued
+before such a change refuses acceptance afterwards, as any other changed input
+does. The Codebase `inherit` route takes its slice from the runner unit's
+`Slice=`, read in the same service read as these switches (#5507). The calling
+process's `GENESIS_HOME` still selects which queue and lock files it uses; it
+does not enter the native environment.
+
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
 startup ACK before entering the worker, then brackets its own identity, its live
@@ -1056,14 +1285,37 @@ The shared policy identity includes watchdog, CPU and I/O settings; a partial
 full-policy value cannot silently become the earlier five-field recipe. These
 reporter checks do not enable automatic readiness or qualify native containment.
 
+On Incus/LXC, the runner uses pressure stall information (PSI) at the visible
+container cgroup root. Host load can include unrelated jobs. The runner
+defers above 10% CPU `some` or I/O `full` avg10, with a 20% threshold for
+starved requests. Memory `full` avg10 above 10% defers in both cases. The
+watchdog uses I/O `full` avg10 above 25% and memory `full` avg10 above 10% in
+a worker scope. A worker's own quota can increase ancestor CPU PSI. The
+scoped watchdog handles CPU-only contention through CPUQuota when the
+scope's `cpu.max` proves a quota at or below both the requested quota and two
+cores, and its effective CPU set and every visible ancestor's quota leave
+at least one additional core. The scope can inherit its effective CPU set
+when the intervening parents are verified to have left cpuset disabled for
+their children. The watchdog also pauses above 25% CPU `some` avg10
+when it cannot prove these bounds or uses the isolated process-group
+fallback. A missing or malformed sample defers a
+new tick, blocks typed worker startup, or counts as a bad sample in an
+active watchdog. Host and VM paths retain the existing load and iowait
+settings. The Incus starting thresholds require busy-host, local stalls,
+healthy quota-throttled worker and CPU-starved sibling controls during
+native acceptance.
+
 The captured runner exposes a private initial-owner endpoint for both providers. It
 validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload
 children. Only the first acknowledged reservation releases its sealed runtime.
-For inherited routing, the original boot/PID/start snapshot brackets the actual
-owner-slice lookup and remains bound through the reservation checks. It does
-not exclude arbitrary external cgroup migration; the child and reporter still
-independently verify their original parent, route and scope before preparation.
+For the typed Codebase `inherit` route, the installed indexing runner service
+supplies the slice. Grant, claim, accept, and timer policy read that service
+property in the same service read as the runner's switches, and launch
+explicitly targets the reserved slice. The
+boot/PID/start identity remains bound through reservation. The child and
+reporter independently verify their original parent, route and scope before
+preparation.
 The owner installs its monitor and output handling, samples the original scope,
 then checks both children again before sending the one startup ACK. A manager
 read cannot turn an earlier alive check into permission for a dead monitor.
@@ -1318,8 +1570,10 @@ with `--provider gitnexus`. The reference must be nonempty, NUL-free and at most
 
 Acceptance rechecks the spent grant, original source, run mode and attempt debt,
 clean terminal/control/cleanup witnesses, current policy and current captured
-source. CBM configuration and executable observations remain inside the shared
-lifecycle lease; the observer becomes unusable when that lease closes. GitNexus
+source. If the configured runner slice changes, use a fresh supervised grant
+bound to the new policy. CBM configuration and executable observations remain
+inside the shared lifecycle lease. The observer becomes unusable when that
+lease closes. GitNexus
 reobserves its selected bytes and environment without acquiring a CBM lease.
 All original physical/control obligations are checked separately before the
 final evidence cutoff. No live collector runs after that cutoff.
@@ -1347,6 +1601,17 @@ operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
 
+This adapter remains for supervised rollback and recovery.
+
+After the GitNexus native process exits successfully and the reporter records
+the terminal outcome, the reporter compares the worker cgroup's peak memory
+with its verified cap. A peak at or above 85%
+writes one warning to the indexing runner log
+(`~/.genesis/code-intelligence-runner.log` for timer runs). It includes the
+peak, cap, remaining bytes and invocation ID. A missing or invalid reading
+logs that headroom is unavailable. Queue settlement uses the recorded terminal
+outcome.
+
 Before reservation, selection reads metadata only: the selected Node inode and
 one packaged GitNexus entry must be identifiable without running Node, npm or
 provider version commands. After startup ACK and durable registration, the
@@ -1355,10 +1620,11 @@ The accepted pin remains GitNexus 1.6.12 and Node `^22.18.0 || >=24.11.0`.
 An implicit unknown npm prefix, several distinct installations, a wrapper or an
 unpackaged executable may refuse even when the standalone resolver could run it.
 Use the existing explicit `GITNEXUS_BIN` and `GITNEXUS_NODE_BIN` selections when
-needed; the typed adapter does not rewrite npm configuration or install tools.
+needed, set on the runner unit (see "Native environment and policy source"); the
+typed adapter does not rewrite npm configuration or install tools.
 
 The source identity binds Node's executable digest, the exact package/ESM-entry
-metadata and bytes, caller resolution directory, environment, resource policy
+metadata and bytes, resolution directory (`/`), environment, resource policy
 and exact invocation arguments: ordinary generated work uses `analyze`;
 an explicitly selected recovery uses `analyze --force --no-parse-cache`.
 The adapter compares those arguments with the retained execution origin before
@@ -1391,7 +1657,9 @@ first-tick timeout.
 Permission-denial fixtures first verify the specific denied role with effective
 IDs. If privilege defeats that premise, only that case skips with its role in
 the reason; ordinary refusal assertions and writable positive controls still
-run. The hot-journal positive case performs real SQLite recovery. Copy-source
+run. The restore tests use a real interrupted initialization, replay real hot
+and cold journals before capture, refuse damaged live journals unread, and
+confirm a bundle holding a hot journal is never certified. Copy-source
 configuration retains its mode-bit contract independently of effective execute
 access, so its positive case also runs when privilege permits execution.
 

@@ -93,21 +93,23 @@ def upgrade_receipts(db: sqlite3.Connection) -> None:
         db.execute("DROP TABLE legacy_imports_v1")
 
 
+def legacy_artifact_name(name: str) -> bool:
+    return not name.endswith(".tmp") and (
+        name.endswith(".json")
+        or _CLAIM.fullmatch(name) is not None
+        or _SPOOL.fullmatch(name) is not None
+        or _OUTCOME.fullmatch(name) is not None
+        or name.startswith(_PREFIXES)
+    )
+
+
 def legacy_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
     return sorted(
         path
         for path in directory.iterdir()
-        if path.is_file()
-        and not path.name.endswith(".tmp")
-        and (
-            path.name.endswith(".json")
-            or _CLAIM.fullmatch(path.name)
-            or _SPOOL.fullmatch(path.name)
-            or _OUTCOME.fullmatch(path.name)
-            or path.name.startswith(_PREFIXES)
-        )
+        if legacy_artifact_name(path.name) and path.is_file()
     )
 
 

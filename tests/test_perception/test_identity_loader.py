@@ -35,15 +35,66 @@ def test_missing_user_returns_empty(tmp_path):
     assert loader.user() == ""
 
 
-def test_caching(tmp_path):
-    from genesis.identity.loader import IdentityLoader
+def test_caching(tmp_path, monkeypatch):
+    from genesis.identity import loader as identity
 
     (tmp_path / "SOUL.md").write_text("original")
-    loader = IdentityLoader(tmp_path)
-    first = loader.soul()
+    loader = identity.IdentityLoader(tmp_path)
+    assert loader.soul() == "original"
+    reads = []
+    read = identity.read_identity
+
+    def count(*args):
+        reads.append(args)
+        return read(*args)
+
+    monkeypatch.setattr(identity, "read_identity", count)
+    assert loader.soul() == "original"
+    assert reads == []
     (tmp_path / "SOUL.md").write_text("CHANGED")
-    second = loader.soul()
-    assert first == second  # cached
+    assert loader.soul() == "CHANGED"
+    assert len(reads) == 1
+
+
+def test_steering_refreshes_after_same_size_replace_and_layer_removal(tmp_path):
+    import os
+
+    from genesis.identity.loader import IdentityLoader
+
+    (tmp_path / "STEERING.md").write_text("# Shipped\n")
+    local = tmp_path / "STEERING.local.md"
+    staged = tmp_path / "replacement"
+    loader = IdentityLoader(tmp_path)
+    assert loader.steering_rules() == []
+    local.write_text("---\n\nold rule\n")
+    assert loader.steering_rules() == ["old rule"]
+    st = local.stat()
+    staged.write_text("---\n\nnew rule\n")
+    os.utime(staged, ns=(st.st_atime_ns, st.st_mtime_ns))
+    staged.replace(local)
+    assert loader.steering_rules() == ["new rule"]
+    local.unlink()
+    assert loader.steering_rules() == []
+
+
+def test_transient_layer_is_never_cached_after_removal(tmp_path, monkeypatch):
+    from genesis.identity import loader as identity
+
+    (tmp_path / "STEERING.md").write_text("# Shipped\n")
+    local = tmp_path / "STEERING.local.md"
+    original = identity.read_identity
+
+    def read_transient(*args):
+        local.write_text("---\n\ntransient rule\n")
+        text = original(*args)
+        local.unlink()
+        return text
+
+    loader = identity.IdentityLoader(tmp_path)
+    monkeypatch.setattr(identity, "read_identity", read_transient)
+    assert loader.steering_rules() == ["transient rule"]
+    monkeypatch.setattr(identity, "read_identity", original)
+    assert loader.steering_rules() == []
 
 
 def test_reload_clears_cache(tmp_path):
