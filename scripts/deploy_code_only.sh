@@ -24,6 +24,14 @@
 #            HEAD holds; at or behind HEAD is nothing to do, exit 0). For the
 #            main auto-pull timer of #5949 (a later PR), which passes the commit
 #            it checked.
+#   Without --to, deploy and pull install the newest main commit whose own CI
+#   run passed (#4937), chosen by scripts/wait_main_ci.py --newest-green and
+#   moved to under the same rule; nothing newer than HEAD that passed means
+#   nothing to merge. No passing run found, or CI not readable here (gh missing
+#   or not logged in, a remote not on GitHub), takes the fetched tip with a
+#   warning; any other failure to read CI refuses, nothing changed.
+#   GENESIS_DEPLOY_UNGREEN=1 takes the tip without asking CI, for this run only
+#   (refused in a supervised update session, GENESIS_UPDATE_TIER=1).
 #   restart  restart genesis-server on the tree as it stands; no fetch. The one
 #            mode that runs on `live`, the integration branch
 #            scripts/deploy_candidates builds from the deploy manifest; deploy and
@@ -240,6 +248,16 @@ _SERVING_COMMIT_PY="$(cat "$_SELF_DIR/lib/serving_commit.py")"
 _LIVE_CHECKOUT_PY="$(cat "$_SELF_DIR/lib/live_checkout.py")"
 # The `pull --to` rule (#5949), read now like the helpers above.
 _PIN_TARGET_PY="$(cat "$_SELF_DIR/lib/pin_target.py")"
+# The newest-green picker (#4937), read now like the helpers above.
+# GENESIS_DEPLOY_CI_PICKER is a TEST seam, like GENESIS_DEPLOY_PORT_PROBE.
+# Missing, only a pull with something to merge needs it (and refuses then).
+_WAIT_MAIN_CI_PY="$(cat "${GENESIS_DEPLOY_CI_PICKER:-$_SELF_DIR/wait_main_ci.py}" 2>/dev/null || true)"
+# The one-run lever to skip the CI check (#4937): read once, never inherited by
+# anything this run starts. A supervised update session may not use it (the
+# tiers' prompts forbid it; this enforces it, as update.sh does). A detached
+# run never sees GENESIS_UPDATE_TIER: deploy_detached.sh refuses that case itself.
+_UNGREEN="${GENESIS_DEPLOY_UNGREEN:-}"
+unset GENESIS_DEPLOY_UNGREEN
 # The startup-progress reader (#5988), stdlib only. Missing, it reads as "no
 # record", which is the health wait as it was before the module existed.
 _STARTUP_PROGRESS_PY="$(cat "$_SELF_DIR/../src/genesis/util/startup_progress.py" 2>/dev/null || true)"
@@ -277,6 +295,14 @@ if [ -n "$TO" ]; then
     [[ "$TO" =~ ^[0-9a-f]{40}$ ]] || die "--to takes a full 40-character commit id (got: $TO)."
 fi
 [ -z "$VERIFY" ] || [ "$MODE" = status ] || die "--verify belongs to status (scripts/deploy_code_only.sh status --verify <token>)."
+if [ "$_UNGREEN" = 1 ]; then
+    [ "${GENESIS_UPDATE_TIER:-}" != 1 ] \
+        || die "GENESIS_DEPLOY_UNGREEN is refused in a supervised update session: installing a commit whose CI has not passed is the operator's decision. Nothing changed."
+    case "$MODE" in
+        deploy|pull) [ -z "$TO" ] || echo "  NOTE: GENESIS_DEPLOY_UNGREEN is ignored with --to (the named commit is installed)." ;;
+        *) echo "  NOTE: GENESIS_DEPLOY_UNGREEN is ignored by $MODE (it installs nothing)." ;;
+    esac
+fi
 if [ -n "$ALLOW_KILLING" ]; then
     case "$MODE" in
         deploy|restart) ;;
@@ -677,6 +703,58 @@ _stop_for_deploy() {
 _GIT_NO_AUTO_MAINT=(-c gc.autoDetach=false -c maintenance.auto=false -c gc.auto=0)
 
 # ── Pull ──────────────────────────────────────────────────────────────
+# The CI-green pick for _pull (#4937): replaces _upstream (the fetched tip) with
+# the newest commit on its line whose own CI run passed, or keeps the tip (with a
+# warning) when no passing run was found or CI is not readable here, or dies,
+# nothing changed. "Nothing newer than HEAD passed" sets _upstream to HEAD and
+# _nothing_green, so the caller merges nothing. Exit codes are wait_main_ci.py's
+# (--newest-green): 0 found, 4 none found, 5 not readable here, else refuse. The
+# picker reads GitHub while this run holds the lock: bounded at 10 minutes (its
+# own gh calls are bounded at 60 s each), and it never inherits the lock fd.
+_pick_green() {
+    local remote="$1" _tip="$_upstream" _pg_out="" _pg_rc=0
+    local _pg_sha="" _pg_behind="" _pg_extra="" _pin_out="" _pin_rc=0
+    if [ "$_UNGREEN" = 1 ]; then
+        echo "  GENESIS_DEPLOY_UNGREEN=1: installing the fetched tip ${_tip:0:12} without checking its CI."
+        return 0
+    fi
+    [ -n "$_WAIT_MAIN_CI_PY" ] || die "scripts/wait_main_ci.py is missing or unreadable, so the commit to install cannot be chosen — nothing changed."
+    _pg_out="$(timeout -k 10 600 python3 -I -S -c "$_WAIT_MAIN_CI_PY" --newest-green "$_tip" \
+        --remote "$remote" -C "$GENESIS_ROOT" {_UPDATE_LOCK_FD}>&-)" || _pg_rc=$?
+    case "$_pg_rc" in
+        0) ;;
+        4|5)
+            echo "  WARNING: main's CI did not name a passing commit here (wait_main_ci.py exit $_pg_rc, see above):"
+            echo "  installing the fetched tip ${_tip:0:12}, whose tests may not have passed."
+            return 0 ;;
+        *)
+            die "main's CI could not be read (wait_main_ci.py exit $_pg_rc, see above), so the commit to install cannot be chosen — nothing changed. The operator may install the tip without the check: GENESIS_DEPLOY_UNGREEN=1 scripts/deploy_code_only.sh $MODE" ;;
+    esac
+    read -r _pg_sha _pg_behind _pg_extra <<< "$_pg_out" || true
+    if ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] || [ -n "$_pg_extra" ]; then
+        die "wait_main_ci.py answered '$_pg_out', not a commit and a count — nothing changed."
+    fi
+    _pin_out="$(python3 -I -S -c "$_PIN_TARGET_PY" "$GENESIS_ROOT" "$_tip" "$_pg_sha" "$_head" {_UPDATE_LOCK_FD}>&-)" \
+        || _pin_rc=$?
+    [ "$_pin_rc" -eq 0 ] || die "the pin rule (scripts/lib/pin_target.py) failed (exit $_pin_rc) — nothing changed."
+    case "${_pin_out%%$'\t'*}" in
+        move)
+            _upstream="$_pg_sha"
+            if [ "$_pg_behind" = 0 ]; then
+                echo "  Install target: ${_pg_sha:0:12}, the fetched tip (its CI passed)."
+            else
+                echo "  Install target: ${_pg_sha:0:12}, the newest commit whose CI passed; the tip ${_tip:0:12}"
+                echo "  is $_pg_behind commit(s) ahead with no passing run yet."
+            fi ;;
+        noop)
+            _upstream="$_head"
+            _nothing_green=1
+            echo "  Nothing newer than HEAD ${_head:0:12} has passed CI (newest green ${_pg_sha:0:12}); the tip"
+            echo "  ${_tip:0:12} is $(git -C "$GENESIS_ROOT" rev-list --count "$_head..$_tip") commit(s) ahead with no passing run yet." ;;
+        *) die "the newest green commit: ${_pin_out#*$'\t'} — nothing changed." ;;
+    esac
+}
+
 # The pull for <branch>: a bounded fetch of that branch's configured upstream,
 # the dependency gate on the INCOMING pyproject.toml, then a fast-forward. The
 # branch is an argument so that another way of advancing the tree can sit
@@ -718,8 +796,19 @@ _pull() {
             *) die "--to: ${_pin_out#*$'\t'} — nothing changed." ;;
         esac
     fi
+    # Without --to (#4937): the newest commit on the tip's line whose own CI run
+    # passed, never the tip itself. Asked only when there is something to merge,
+    # so a deploy at the tip never waits on, or refuses over, GitHub; and only
+    # after the divergence check, so an old green commit can never turn a
+    # diverged checkout into "nothing to do".
+    local _nothing_green=""
+    if [ -z "$TO" ] && [ "$_head" != "$_upstream" ]; then
+        git -C "$GENESIS_ROOT" merge-base --is-ancestor "$_head" "$_upstream" \
+            || die "$branch has diverged from its upstream — nothing changed; reconcile by hand."
+        _pick_green "$_remote"
+    fi
     if [ "$_head" = "$_upstream" ]; then
-        echo "  Already at the upstream tip."
+        [ -n "$_nothing_green" ] || echo "  Already at the upstream tip."
         # Nothing to merge, so plain update.sh would stop at "Already up to date"
         # without reinstalling (unless update.sh-only paths changed since its
         # last recorded run); --post-merge always reinstalls, without merging.

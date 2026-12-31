@@ -32,8 +32,9 @@
 #
 # Only variables SET in the caller are forwarded: `--setenv=NAME` with NAME
 # unset gives the unit NAME="" (MEASURED on systemd 255), not an unset NAME.
-# GENESIS_DEPLOY_UNGREEN is among them: update.sh's one-run choice to install
-# main's head without its CI check must reach the update it is meant for.
+# GENESIS_DEPLOY_UNGREEN is among them: update.sh's and deploy_code_only.sh's
+# one-run choice to install main's head without its CI check must reach the run
+# it is meant for.
 #
 # The unit's output goes to ~/tmp/deploy-<mode>-<stamp>.log, and ExecStopPost
 # appends one line when the unit finishes, fails or is stopped (not when the
