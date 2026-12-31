@@ -820,6 +820,8 @@ def test_update_state_persists_the_recovery_ownership_inputs(
         # Which kind of run wrote it: the restart guard reads a --post-merge's
         # "fetching" as covering merged code (#3139).
         post_merge=False,
+        # What this run recorded about main's CI (#4937); a --post-merge keeps it.
+        ci_degraded="",
     )
 
 

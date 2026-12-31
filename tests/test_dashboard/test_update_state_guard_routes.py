@@ -264,7 +264,7 @@ def test_tier_1_sends_a_retry_that_exits_5_to_the_refusal_step():
     """N2: the exit-1 retry can come back as exit 5; it must stop, not escalate."""
     text = " ".join(updates._TIER1_PROMPT.split())
     step5 = text[text.index("5. If exit 1") : text.index("6. If exit 4")]
-    assert "If the retry exits 4 or 5" in step5 and '"refused:" summary and stop' in step5
+    assert "If the retry exits 3, 4 or 5" in step5 and "summary and stop" in step5
 
 
 def test_the_orchestrator_log_is_true_for_both_refusals():
