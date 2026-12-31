@@ -10,8 +10,8 @@ the working directory can affect which tools and instructions a session gets.
 | Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
 | [Managed versions](harness-version-pins.md) | [Claude Code pin](../../scripts/lib/cc_version.sh) | Verified Linux x64 executable pair with startup checks disabled | Optional verified Linux x64 release with automatic updates disabled |
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
-| Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
-| Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | No shared commit-review adapter yet |
+| Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
+| Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
@@ -93,3 +93,30 @@ dispatcher deadline blocks a pre-tool action. Post-tool checks report failures
 as advisories. Active commit review uses the existing checker directly and
 requires its explicit allow. It does not fall back to the budget-only check
 when the active checker is unavailable.
+
+## Antigravity tool guards
+
+Open a linked worktree for terminal work. The launcher runs the primary
+checkout's guard code against the tool's working directory. Both native
+permission modes must satisfy the shared shell and file checks. An approval
+request stops the action for owner handoff. Budget-check failures also stop
+shell execution. The existing synchronous checks for secrets, tracked
+primary edits and commands starting in the primary checkout remain in force.
+MCP authorization belongs to the server. A hook allow grants no MCP rights.
+
+The wildcard hook checks unknown tools with a Path as writes and tools with
+a CommandLine as shell actions. It checks both when both are present.
+Unclassified names produce a warning on first use. The next
+model call drains that conversation's warnings from its local artifact
+directory, including checkout and holdout advisories. The queue is bounded
+and best effort. An interrupted flush can repeat an advisory. Missing or
+interrupted post hooks and mutations after a background command returns
+can escape reporting. Silence gives no assurance that the checkout is clean.
+
+The configured wrapper returns an explicit denial if the pre-tool guard
+cannot start or finish. A disabled hook or a client that never starts the
+wrapper cannot provide that protection. Recheck the primary and worktree
+versions together after an upgrade. A new launcher rejects the bare
+decision from a primary that predates shared guards. Older worktrees still
+use their own hook wiring. As in the original Antigravity setup, access to
+`secrets.env` stays denied even when the Codex credential prompt is disabled.

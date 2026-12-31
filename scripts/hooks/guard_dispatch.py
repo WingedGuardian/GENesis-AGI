@@ -78,7 +78,8 @@ def prepare_event(event: dict, *, snapshot_id: str | None = None) -> list[GuardC
     raise Refused("Unsupported Genesis guard event")
 
 
-async def run_guard(argv: list[str], payload: dict, timeout: int, *, require_allow: bool = False) -> str:
+async def run_guard(argv: list[str], payload: dict, timeout: int, *, require_allow: bool = False,
+                    budget_check: bool = False) -> str:
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(ROOT)}
     # The project hook already chose the primary root and interpreter. Invoke
     # children there without having the launcher reinterpret a separate gitdir.
@@ -101,6 +102,13 @@ async def run_guard(argv: list[str], payload: dict, timeout: int, *, require_all
             raise
         communication = asyncio.create_task(child.communicate(json.dumps(payload).encode()))
         out, err = await asyncio.wait_for(asyncio.shield(communication), timeout)
+        if budget_check:
+            # The ordinary budget launcher emits a plain token, not hook JSON.
+            if child.returncode == 0 and out.strip() == b"allow":
+                return ""
+            if child.returncode == 2 and out.strip() == b"deny":
+                raise Refused(err.decode(errors="replace").strip() or "Review budget denied the action.")
+            raise Refused("Review budget did not confirm the action. Stop and raise this with the owner.")
         if child.returncode not in (0, 2):
             raise RuntimeError(f"Guard exited with status {child.returncode}")
         return child_result(child.returncode, out, err, event, require_allow=require_allow)

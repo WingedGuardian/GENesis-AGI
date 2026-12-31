@@ -2,14 +2,33 @@
   "genesis-safety-guards": {
     "PreToolUse": [
       {
-        "matcher": "^(read_file|write_file|edit_file|run_command)$",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -d .agents ]; then base=.; else base=..; fi; timeout -k 1s 27s sh \"$base/scripts/hooks/run-antigravity-guard.sh\" 2>/dev/null || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Genesis safety hook could not start or complete.\"}'",
-            "timeout": 30
+            "command": "if [ -d .agents ]; then base=.; else base=..; fi; timeout -k 1s 70s sh \"$base/scripts/hooks/run-antigravity-guard.sh\" PreToolUse 2>/dev/null || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Genesis safety hook could not start or complete.\"}'",
+            "timeout": 75
           }
         ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -d .agents ]; then base=.; else base=..; fi; timeout -k 1s 70s sh \"$base/scripts/hooks/run-antigravity-guard.sh\" PostToolUse 2>/dev/null",
+            "timeout": 75
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "if [ -d .agents ]; then base=.; else base=..; fi; timeout -k 1s 70s sh \"$base/scripts/hooks/run-antigravity-guard.sh\" PreInvocation 2>/dev/null",
+        "timeout": 75
       }
     ]
   }
