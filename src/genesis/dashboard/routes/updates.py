@@ -521,7 +521,8 @@ You are supervising a Genesis update. Your role is WATCH AND ESCALATE.
    - Write to {escalation_file}: "tier2_needed"
    - Done. Do NOT attempt to resolve conflicts yourself.
 
-4. If exit 3 (the update source, or the commit to install, is not chosen):
+4. If exit 3 (the update source is not chosen), or when the commit to install
+   is not chosen:
    - Write the error output to {summary_file}
    - Done. This needs the operator. Never set or change the git config key
      genesis.updateRemote yourself, never set GENESIS_DEPLOY_UNGREEN (it installs
@@ -531,8 +532,8 @@ You are supervising a Genesis update. Your role is WATCH AND ESCALATE.
    - Read the error output. If it's a simple retry (network timeout,
      temp file issue, pip cache), retry ONCE.
    - If retry succeeds, continue from step 2.
-   - If the retry exits 4 or 5, follow step 6 or step 7 for that exit instead:
-     write the "refused:" summary and stop; do not escalate.
+   - If the retry exits 3, 4 or 5, follow step 4, 6 or 7 for that exit instead:
+     write its summary and stop; do not escalate.
    - If retry fails or the error is not trivially retryable:
      Write to {escalation_file}: "tier2_needed"
      Write error context to {summary_file}
@@ -601,6 +602,13 @@ If MERGE CONFLICTS:
      --take-templates: whether the hand edit goes is the user's decision. List
      them in your summary.
 
+If update.sh EXITS 3:
+Exit 3 means update.sh could not choose the update source or the commit to
+install, and changed nothing. That is the operator's decision. Never set or
+change the git config key genesis.updateRemote, and never set
+GENESIS_DEPLOY_UNGREEN (it installs main's head without checking its CI). Write
+the error output to {summary_file}. Do not write {escalation_file}. Stop. Done.
+
 If update.sh EXITS 4:
 Exit 4 means update.sh REFUSED, before stopping anything, because systemd units
 were edited by hand. Never modify, delete, replace or re-stamp those unit files,
@@ -628,8 +636,8 @@ If SCRIPT ERROR:
    to {escalation_file}, done
 
 Commit any fixes with conventional format (fix: ...).
-Write final outcome to {summary_file}, unless update.sh exited 4 or 5: then the
-summary stays exactly "refused: ..." as written above.
+Write final outcome to {summary_file}, unless update.sh exited 3, 4 or 5: then
+the summary stays exactly as written above.
 Log every action taken for user review.\
 """
 

@@ -415,10 +415,12 @@ _write_state() {
     mkdir -p "$HOME/.genesis"
     python3 - "$STATE_FILE" "$phase" "${ROLLBACK_TAG:-}" "${ORIGINAL_BRANCH:-}" \
         "${UPDATE_OWN_HEAD:-}" "${DEPLOY_HEAD:-}" "${OLD_TAG:-}" "${OLD_COMMIT:-}" \
-        "$STARTED_AT" "$$" "$(date -Iseconds)" "${POST_MERGE:-false}" "${WERE_RUNNING[@]}" <<'PY'
+        "$STARTED_AT" "$$" "$(date -Iseconds)" "${POST_MERGE:-false}" \
+        "${GREEN_PIN_DEGRADED:-}" "${WERE_RUNNING[@]}" <<'PY'
 import json, os, sys
 keys = ("phase", "rollback_tag", "original_branch", "own_head", "deploy_head",
-        "old_tag", "old_commit", "started_at", "pid", "timestamp", "post_merge")
+        "old_tag", "old_commit", "started_at", "pid", "timestamp", "post_merge",
+        "ci_degraded")
 path, *values = sys.argv[1:]
 state = dict(zip(keys, values))
 state["pid"] = int(state["pid"])
@@ -870,10 +872,18 @@ echo ""
 # operator). Nothing has changed yet, so a refusal here just exits.
 # GENESIS_DEPLOY_UNGREEN=1 installs main's head for one run without asking CI.
 # Every install that skipped the check is recorded in the history row's degraded
-# subsystems (GREEN_PIN_DEGRADED, carried by PRE_UPDATE_DEGRADED). --post-merge
-# merges nothing, and on `live` the engine chooses the base itself.
+# subsystems (GREEN_PIN_DEGRADED, carried by PRE_UPDATE_DEGRADED and kept in the
+# state file). --post-merge merges nothing: it finishes a merge the first run
+# chose, so it keeps that run's CI record from the state file. On `live` the
+# engine chooses the base itself.
 UPDATE_PINNED_TARGET=""
 GREEN_PIN_DEGRADED=""
+if [[ "$POST_MERGE" == "true" ]] && [ -f "$STATE_FILE" ]; then
+    GREEN_PIN_DEGRADED="$(GH_STATE_FILE="$STATE_FILE" python3 -I -S -c \
+        "import json, os; print(json.load(open(os.environ['GH_STATE_FILE'])).get('ci_degraded', ''))" \
+        2>/dev/null)" || GREEN_PIN_DEGRADED=""
+    [[ "$GREEN_PIN_DEGRADED" =~ ^ci:(override|no_green_run|unchecked)$ ]] || GREEN_PIN_DEGRADED=""
+fi
 if [[ "$POST_MERGE" == "false" ]] && [ "${ON_LIVE:-0}" != 1 ]; then
     echo "--- Choosing the commit to install ---"
     # A ref only this run uses, read once and deleted: the shared tracking ref is

@@ -94,7 +94,10 @@ def test_a_head_still_testing_picks_the_newest_passing_commit_behind_it(line, ca
     ]
     code, _ = _cli(line, monkeypatch, rows, "--remote", "origin")
     assert code == 0
-    assert capsys.readouterr().out.split() == [c2, "2"]
+    out = capsys.readouterr()
+    assert out.out.split() == [c2, "2"]
+    # A pick behind the head names what the listing began with.
+    assert f"the newest run listed is push in_progress/- on {c4[:12]}" in out.err
 
 
 @pytest.mark.parametrize(
@@ -216,7 +219,7 @@ def test_the_repo_comes_from_the_deploy_remote(line, monkeypatch, url):
     work, (_, _, _, c4), _ = line
     _g(work, "remote", "set-url", "origin", url)
     _, asked = _cli(line, monkeypatch, [_run(9, c4)], "--remote", "origin")
-    assert asked[0][0] == "acme/widget"
+    assert asked[0][0] == "github.com/acme/widget"  # never GH_HOST's host
 
 
 @pytest.mark.parametrize(
@@ -264,18 +267,36 @@ def test_gh_unusable_exits_5_without_reading_runs(line, capsys, monkeypatch, pro
     assert problem in capsys.readouterr().err
 
 
-def test_gh_login_problem_reads_gh_auth_token(monkeypatch):
-    """Logged in = `gh auth token` succeeds: MEASURED to exit 0 offline, so an API
-    outage on a logged-in install reads as a failed read (3), never as 5."""
+def _gh_answers(monkeypatch, token_rc, user_rc=1, user_out="", user_err='could not find key "user"'):
     calls = []
 
     def fake(argv, **kw):
+        if argv[:1] != ["gh"]:
+            return _REAL_RUN(argv, **kw)  # git still runs for real
         calls.append(argv)
-        return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(argv, token_rc, "", "no oauth token found for github.com")
+        return subprocess.CompletedProcess(argv, user_rc, user_out, user_err)
 
     monkeypatch.setattr(w.subprocess, "run", fake)
+    return calls
+
+
+def test_gh_login_problem_reads_gh_auth_token(monkeypatch):
+    """Logged in = `gh auth token` succeeds: MEASURED to exit 0 offline, so an API
+    outage on a logged-in install reads as a failed read (3), never as 5. gh is
+    asked about github.com by name: GH_HOST would otherwise send it to another host
+    (MEASURED, gh 2.100)."""
+    calls = _gh_answers(monkeypatch, token_rc=0)
+    assert w._gh_login_problem() is None
+    assert calls == [["gh", "auth", "token", "--hostname", "github.com"]]
+
+    calls = _gh_answers(monkeypatch, token_rc=1)
     assert w._gh_login_problem() == "gh is not logged in"
-    assert calls == [["gh", "auth", "token"]]
+    assert calls == [
+        ["gh", "auth", "token", "--hostname", "github.com"],
+        ["gh", "config", "get", "-h", "github.com", "user"],
+    ]
 
     def missing(argv, **kw):
         raise FileNotFoundError("gh")
@@ -300,6 +321,64 @@ def test_gh_that_cannot_answer_is_a_failed_read_never_logged_out(line, monkeypat
     monkeypatch.setattr(w.subprocess, "run", fake)
     code, asked = _cli(line, monkeypatch, [], "--remote", "origin")
     assert (code, asked) == (3, [])
+
+
+def test_a_recorded_login_whose_token_cannot_be_read_refuses(line, capsys, monkeypatch):
+    """A keyring that cannot be read gives the same `gh auth token` error as no login
+    at all; gh's config still names the user (MEASURED, gh 2.100). That install is
+    logged in, so it refuses (3) rather than installing an unchecked head (5)."""
+    monkeypatch.setattr(w, "_gh_login_problem", _REAL_LOGIN)
+    _gh_answers(monkeypatch, token_rc=1, user_rc=0, user_out="someone\n", user_err="")
+    code, asked = _cli(line, monkeypatch, [], "--remote", "origin")
+    assert (code, asked) == (3, [])
+    assert "token cannot be read" in capsys.readouterr().err
+
+
+def test_a_login_state_gh_cannot_report_refuses(line, monkeypatch):
+    """Only gh's own "no such key" answer proves there is no login; any other
+    failure to read the config (a broken config, a newer gh's wording) refuses."""
+    monkeypatch.setattr(w, "_gh_login_problem", _REAL_LOGIN)
+    _gh_answers(monkeypatch, token_rc=1, user_rc=1, user_err="failed to migrate config")
+    code, asked = _cli(line, monkeypatch, [], "--remote", "origin")
+    assert (code, asked) == (3, [])
+
+
+def test_an_explicit_repo_is_read_on_github_com(line, monkeypatch):
+    work, (_, _, _, c4), _ = line
+    _, asked = _cli(line, monkeypatch, [_run(9, c4)], "--repo", "acme/widget")
+    assert asked[0][0] == "github.com/acme/widget"
+
+
+# --- the closest passing commit wins ----------------------------------------------------
+
+
+def test_a_dispatched_run_on_an_older_commit_never_hides_a_newer_passing_commit(
+    line, capsys, monkeypatch
+):
+    """A manual or scheduled run on an older commit is listed above the newer
+    commit's push run; the newest passing commit still wins."""
+    _, (_, c2, c3, c4), _ = line
+    rows = [_run(9, c2, event="workflow_dispatch"), _run(8, c4, conclusion="failure"), _run(7, c3)]
+    code, _ = _cli(line, monkeypatch, rows, "--remote", "origin")
+    assert (code, capsys.readouterr().out.split()) == (0, [c3, "1"])
+
+
+def test_the_search_widens_until_it_has_read_past_the_chosen_commits_push(
+    line, capsys, monkeypatch
+):
+    """Every run of a newer commit was created after that commit's push run, so the
+    pick is final only once the listing reaches a push run at or below it."""
+    _, (_, c2, c3, c4), _ = line
+
+    def rows(repo, limit):
+        page = [_run(99, c2, event="schedule")] + [
+            _run(i, "e" * 40, conclusion="cancelled") for i in range(1, min(limit, w.RUN_LIMIT))
+        ]
+        return page if limit == w.RUN_LIMIT else [*page, _run(2, c3), _run(1, c2)]
+
+    code, asked = _cli(line, monkeypatch, rows, "--remote", "origin", head=c4)
+    assert (code, capsys.readouterr().out.split()) == (0, [c3, "1"])
+    assert [limit for _, limit in asked] == [w.RUN_LIMIT, w.RUN_WINDOWS[1]]
 
 
 # --- unreadable -----------------------------------------------------------------------

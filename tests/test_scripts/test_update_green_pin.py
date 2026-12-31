@@ -11,6 +11,7 @@ not installed).
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -71,6 +72,7 @@ def _env(world, **extra):
 def _pick(world, *, post_merge=False, on_live=0, **extra):
     script = (
         "set -Eeuo pipefail\n"
+        f'STATE_FILE="{world["tmp"] / "update_state.json"}"\n'
         f'GENESIS_ROOT="{world["work"]}"\nSCRIPT_DIR="{world["scripts"]}"\n'
         f"POST_MERGE={'true' if post_merge else 'false'}\nON_LIVE={on_live}\n"
         "UPDATE_REMOTE=origin\nDEPLOY_BRANCH=main\n"
@@ -165,6 +167,46 @@ def test_post_merge_and_live_pick_nothing(world, post_merge, on_live):
     result, calls, pinned = _pick(world, post_merge=post_merge, on_live=on_live, PICKER_RC=3)
     assert (result.returncode, pinned, calls) == (0, "", [])
     assert _g(world["work"], "rev-parse", "refs/remotes/origin/main") == world["shas"][0]
+
+
+@pytest.mark.parametrize(
+    "saved, expected",
+    [
+        ({"ci_degraded": "ci:unchecked"}, "ci:unchecked"),
+        ({"ci_degraded": "ci:no_green_run"}, "ci:no_green_run"),
+        ({"ci_degraded": "ci:override"}, "ci:override"),
+        ({"ci_degraded": ""}, ""),
+        ({"ci_degraded": "ci:unchecked,backup:x"}, ""),
+        ({}, ""),
+        (None, ""),
+    ],
+)
+def test_post_merge_keeps_the_ci_record_of_the_run_it_finishes(world, saved, expected):
+    """A conflicted update finishes in --post-merge, which picks nothing; the record
+    that its commit's CI was not checked comes from the state the first run wrote."""
+    if saved is not None:
+        (world["tmp"] / "update_state.json").write_text(json.dumps(saved))
+    result, calls, _ = _pick(world, post_merge=True)
+    assert result.returncode == 0, result.stderr
+    assert calls == []
+    assert f"DEGRADED={expected}\n" in result.stdout
+
+
+def test_the_state_file_carries_the_ci_record(tmp_path):
+    text = update_text()
+    start = text.index("_write_state() {")
+    func = text[start : text.index("\n}\n", start) + 3]
+    state = tmp_path / "update_state.json"
+    script = (
+        "set -Eeuo pipefail\n"
+        f'HOME="{tmp_path}"\nSTATE_FILE="{state}"\nSTARTED_AT=t\nWERE_RUNNING=()\n'
+        'GREEN_PIN_DEGRADED="ci:unchecked"\n' + func + '_write_state fetching\n'
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(state.read_text())
+    assert saved["ci_degraded"] == "ci:unchecked"
+    assert saved["phase"] == "fetching" and saved["services_stopped"] == []
 
 
 def test_the_fetch_uses_a_private_ref_and_leaves_none_behind(world):
@@ -282,10 +324,14 @@ def test_the_backup_degraded_record_starts_from_the_pick_and_appends():
     assert text.count('PRE_UPDATE_DEGRADED="${PRE_UPDATE_DEGRADED:+$PRE_UPDATE_DEGRADED,}') == 2
 
 
-def test_supervised_updates_never_use_the_lever_and_stop_on_exit_3():
+def test_supervised_updates_never_use_the_lever_and_stop_on_exit_3(updates_sandbox):
     from genesis.dashboard.routes import updates
 
     assert "GENESIS_DEPLOY_UNGREEN" in updates._TIER1_PROMPT
     assert "GENESIS_DEPLOY_UNGREEN" in updates._TIER2_PROMPT
     step = updates._TIER1_PROMPT.split("4. If exit 3", 1)[1].split("5. If exit 1", 1)[0]
     assert "commit to install" in step and "do not escalate" in step
+    retry = updates._TIER1_PROMPT.split("5. If exit 1", 1)[1].split("6. If exit 4", 1)[0]
+    assert "exits 3, 4 or 5" in retry, "a retried exit 3 stops like the first one"
+    tier2 = updates._TIER2_PROMPT.split("If update.sh EXITS 3:", 1)[1].split("If update.sh EXITS 4:", 1)[0]
+    assert "GENESIS_DEPLOY_UNGREEN" in tier2 and "escalation_file" in tier2
