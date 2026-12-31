@@ -902,7 +902,12 @@ if [[ "$POST_MERGE" == "false" ]] && [ "${ON_LIVE:-0}" != 1 ]; then
         echo "       Nothing was changed."
         exit 1
     fi
-    if [ "${GENESIS_DEPLOY_UNGREEN:-}" = 1 ]; then
+    if [ "${GENESIS_DEPLOY_UNGREEN:-}" = 1 ] && [ "${GENESIS_UPDATE_TIER:-}" = 1 ]; then
+        # Enforced here, not only in the tier prompts, as --take-template is.
+        echo "ERROR: GENESIS_DEPLOY_UNGREEN is refused in a supervised update session: installing a"
+        echo "       commit whose CI has not passed is the operator's decision. Nothing was changed."
+        exit 3
+    elif [ "${GENESIS_DEPLOY_UNGREEN:-}" = 1 ]; then
         UPDATE_PINNED_TARGET="$_pin_head"
         GREEN_PIN_DEGRADED="ci:override"
         echo "  GENESIS_DEPLOY_UNGREEN=1: installing $UPDATE_REMOTE/$DEPLOY_BRANCH's head ${_pin_head:0:12} without checking its CI."

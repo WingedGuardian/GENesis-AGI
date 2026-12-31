@@ -182,6 +182,12 @@ if [ "$MODE" = update ] || [[ " ${ARGS[*]} " == *" --allow-killing "* ]]; then
     fi
 fi
 
+# The unit does not receive GENESIS_UPDATE_TIER, so update.sh's own refusal of
+# the CI lever in a supervised session would not see one: refuse it here.
+if [ "${GENESIS_DEPLOY_UNGREEN:-}" = 1 ] && [ "${GENESIS_UPDATE_TIER:-}" = "1" ]; then
+    die "a supervised update session (GENESIS_UPDATE_TIER=1) may not set GENESIS_DEPLOY_UNGREEN; installing a commit whose CI has not passed is the user's decision. Nothing launched."
+fi
+
 # Only variables SET in the caller are forwarded (header).
 setenv=()
 for name in PATH SSH_AUTH_SOCK GENESIS_SYNC_PRIVATE_PATTERNS GENESIS_HOME GENESIS_DEPLOY_UNGREEN; do

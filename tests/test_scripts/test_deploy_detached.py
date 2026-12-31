@@ -281,6 +281,16 @@ def test_a_supervised_update_session_cannot_take_a_template(station):
     assert r.returncode == 0, r.stderr
 
 
+def test_a_supervised_update_session_cannot_launch_the_ci_lever(station):
+    """The unit does not receive GENESIS_UPDATE_TIER, so update.sh's own refusal
+    would not see a supervised caller: the launcher refuses first."""
+    r = _run(station, "update", GENESIS_UPDATE_TIER="1", GENESIS_DEPLOY_UNGREEN="1")
+    assert r.returncode == 1 and "GENESIS_DEPLOY_UNGREEN" in r.stderr, r.stderr
+    _no_launch(station)
+    r = _run(station, "update", GENESIS_UPDATE_TIER="1")
+    assert r.returncode == 0, r.stderr
+
+
 def test_a_linked_worktree_is_refused(station):
     repo = station["repo"]
     _git(repo, "add", "-A")

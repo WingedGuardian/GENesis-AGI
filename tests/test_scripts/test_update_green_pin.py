@@ -157,6 +157,15 @@ def test_the_one_run_lever_installs_head_without_asking_ci_and_is_spent(world):
     assert "DEGRADED=ci:override\n" in result.stdout
 
 
+def test_a_supervised_update_session_cannot_use_the_lever(world):
+    """Installing a commit whose CI has not passed is the operator's decision: in a
+    supervised session the lever refuses with exit 3 (the tiers stop for the
+    operator) before anything changes, and the picker is never asked."""
+    result, calls, pinned = _pick(world, GENESIS_DEPLOY_UNGREEN=1, GENESIS_UPDATE_TIER=1)
+    assert (result.returncode, pinned, calls) == (3, None, [])
+    assert "supervised update session" in result.stdout
+
+
 def test_the_lever_is_spent_even_when_the_pick_does_not_run(world):
     result, _, _ = _pick(world, post_merge=True, GENESIS_DEPLOY_UNGREEN=1)
     assert "LEVER=unset" in result.stdout
