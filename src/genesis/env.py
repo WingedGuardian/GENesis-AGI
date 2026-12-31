@@ -748,6 +748,11 @@ def output_dir() -> Path:
     return Path(value).expanduser() if value else genesis_home() / "output"
 
 
+def specs_dir() -> Path:
+    """Where specs live (~/.genesis/output/specs): the one place a spec is saved."""
+    return output_dir() / "specs"
+
+
 def voice_transcript_dir() -> Path:
     """Voice conversation transcripts (~/.genesis/voice-transcripts).
 

@@ -51,6 +51,7 @@ YAML frontmatter, the first thing in the file:
 plan: tidy-orbiting-haven        # stable slug; matches the filename
 status: active                   # active | approved | stalled | superseded | done
 updated: 2026-09-15              # last revision of the LIVE section
+spec: 2026-09-14-drain-triad-design.md   # the spec it carries out, or: none <reason>
 pinned:
   main: 71e91e148ab3             # origin/main as of the `updated` date above
   prs: [1932, 2033]              # PRs this plan is about        (optional)
@@ -62,8 +63,12 @@ prevents: "a second findings store — adjudication writes to the existing one."
 ---
 ```
 
-Required: `plan`, `status`, `updated`, `pinned.main`, `binds`, `prevents`. The
-three id lists are optional.
+Required: `plan`, `status`, `updated`, `spec`, `pinned.main`, `binds`,
+`prevents`. The three id lists are optional. `spec:` names the spec file the
+plan carries out (`spec: <spec file name>`), or says `spec: none` followed by
+the reason (the skip-list entry, or the owner's words). A plan is written only
+in the plans folder (`~/.claude/plans` unless `GENESIS_PLANS_DIR` says
+otherwise).
 
 `status: approved` means the owner approved the plan, in plan mode or by a yes
 in conversation; write it with the date and the owner's words
@@ -149,6 +154,10 @@ mode without that section and its answers.
 labelled, so a grep hit inside it is immediately recognisable. `stalled` exists
 because several plans on this install are neither active nor finished, and
 without a word for that state they stay labelled `active` forever.
+
+**`spec`** — ties a plan to the spec it carries out, so the plans for a spec
+can be found from the spec's file name; `none` with a reason says the plan has
+no spec on purpose, which is different from a plan that never said.
 
 **`updated` + `pinned.main`** — together they answer "what was this written
 against?" mechanically:
