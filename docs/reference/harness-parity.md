@@ -12,7 +12,7 @@ the working directory can affect which tools and instructions a session gets.
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
 | Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
-| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup context only, no registration or ledger |
+| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and per-turn context, no registration or ledger |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
 for approval behavior and the restricted unattended tool set. Neither external
@@ -145,3 +145,28 @@ screening or excessive size. The scanner is best effort. Session context
 can still contain personal information and local paths. Claude resume
 signals, previous message excerpts and MCP crash diagnostics stay out of
 the injected knowledge block.
+
+## Antigravity user turns
+
+At invocation zero of a user turn, the same foreground check gates a native
+conversation tag, clock and alerts, proactive recall, skill suggestions
+and a review reminder for the active worktree. Later model calls and
+subagents only drain their own queued advisories. A missing or malformed
+turn number never requests recall.
+
+The recall hook uses the existing server path with no Claude session ID.
+The server can still record normal retrieval counts and traces. The external
+hook only sends prompts to an HTTP endpoint on 127.0.0.1 with an explicit
+port. A different override falls back to local keyword search. The existing
+local and off modes still apply. Local searches use read-only SQLite.
+
+The adapter skips heartbeat, activity, trail, migration, working-set and
+background maintenance writes. It uses the existing skill catalog without
+regenerating it or saving session nudges, so suggestions can repeat. It
+does not buffer prompts, follow a Claude ancestor or read a Claude charter.
+Registration, activity tracking and ledger context await the session work.
+
+External context requires the known-value filter to load successfully.
+An unreadable filter or secrets file suppresses affected output. A clean
+installation without a secrets file still uses credential-pattern checks.
+The review reminder runs in the current worktree with empty standard input.

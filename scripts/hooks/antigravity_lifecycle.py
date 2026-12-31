@@ -19,6 +19,12 @@ sys.path.insert(0, str(SCRIPTS))
 from codex_owner_mcp import is_unattended  # noqa: E402
 from lib.harness_align import antigravity_pin, report_status  # noqa: E402
 
+_TURN = (
+    ("genesis_urgent_alerts.py", "--external-context"),
+    ("proactive_memory_hook.py", "--recall-only"),
+    ("hooks/skill_injection_hook.py", "--external-context"),
+    ("review_enforcement_prompt.py",),
+)
 _LIMIT = 45_000
 _CONTEXT = "genesis_session_context.py"
 _PARTS = (
@@ -35,13 +41,16 @@ _PARTS = (
 def checked(text):
     """Withhold a whole part on credential matches or scanner failure."""
     try:
+        from secret_values import redact
+
         from genesis.security.output_scanner import (
             LOCATION_FINDINGS,
             redact_credentials,
             scan_outbound_normalised,
         )
 
-        if redact_credentials(text)[1] or scan_outbound_normalised(text) - LOCATION_FINDINGS:
+        if (redact(text, strict=True) != text or redact_credentials(text)[1]
+                or scan_outbound_normalised(text) - LOCATION_FINDINGS):
             raise ValueError("sensitive context")
     except Exception as exc:
         raise ValueError("unverified context") from exc
@@ -61,9 +70,16 @@ def run(argv, payload):
     """No shell, no inherited import path, no stderr in the model request."""
     try:
         flags = ["--external-context"] if argv[0] == _CONTEXT else []
+        # Only the review reminder needs the actual worktree. Select its
+        # script and interpreter from the primary just like the other parts.
+        review = argv[0] == "review_enforcement_prompt.py"
+        cwd = Path(payload["cwd"]) if review else SCRIPTS.parent
+        if not cwd.is_absolute():
+            raise ValueError("relative working directory")
         result = subprocess.run(
             [sys.executable, "-E", "-B", str(SCRIPTS / argv[0]), *flags, *argv[1:]],
-            input=json.dumps(payload).encode(), cwd=SCRIPTS.parent, capture_output=True, check=True, timeout=12,
+            input=b"" if review else json.dumps(payload).encode(), cwd=cwd,
+            capture_output=True, check=True, timeout=12,
         )
         text = result.stdout.decode()
         if "\0" not in text and len(result.stdout) < _LIMIT:
@@ -158,6 +174,28 @@ def start(event):
     return [f"{label}. Running {pin.version}. {status}.", *startup(payload)]
 
 
+def turn(event):
+    number = event.get("invocationNum")
+    if type(number) is not int or number != 0:
+        return []
+    prompt = event.get("lastUserInput")
+    if not isinstance(prompt, str) or not prompt.strip() or not isinstance(event.get("cwd"), str):
+        return []
+    try:
+        if not eligible(event, antigravity_pin()):
+            return []
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return []
+
+    # Registration and ledger reads belong to the session lifecycle stage.
+    # Never pass the native id to a Claude session reader or writer.
+    tag = f"Antigravity conversation {event['conversationId']}. Genesis ledger unavailable until registration."
+    payload = dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt=prompt)
+    with ThreadPoolExecutor(max_workers=len(_TURN)) as pool:
+        parts = pool.map(lambda argv: run(argv, payload), _TURN)
+        return [tag, *filter(None, parts)]
+
+
 def main():
     phase = sys.argv[1]
     raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
@@ -169,8 +207,9 @@ def main():
     if phase == "SessionStart":
         reply(phase, messages=start(event))
     elif phase == "PreInvocation":
+        messages = turn(event)
         with notes.drain(event) as batch:
-            reply(phase, messages=batch)
+            reply(phase, messages=[*batch, *messages])
 
 
 if __name__ == "__main__":

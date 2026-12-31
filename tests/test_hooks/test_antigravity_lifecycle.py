@@ -176,3 +176,88 @@ def test_unattended_launcher_serializes_status_only(lifecycle, tmp_path, event):
     (status,) = lifecycle.start(event)
     assert "withheld" in status
     assert json.loads(output) == {"injectSteps": [{"systemMessage": {"systemMessage": status}}]}
+
+
+@pytest.mark.parametrize("number", [1, 100, False, -1, 0.0, "0", None])
+def test_later_or_malformed_turn_never_calls_renderers(lifecycle, event, monkeypatch, number):
+    monkeypatch.setattr(lifecycle, "run", lambda *_: pytest.fail("unexpected context"))
+    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    event.update(hookEventName="PreInvocation", invocationNum=number, lastUserInput="fixture")
+    assert lifecycle.turn(event) == []
+
+
+@pytest.mark.parametrize("mode", ["subagent", "dispatch", "unverified", "top"])
+def test_turn_zero_routes_once(lifecycle, event, monkeypatch, mode):
+    calls = []
+
+    def run(argv, payload):
+        assert payload == dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt="one marker")
+        calls.append(argv)
+        return argv[0]
+
+    monkeypatch.setattr(lifecycle, "run", run)
+    monkeypatch.setattr(lifecycle, "attended", lambda pin: mode != "unverified")
+    event.update(hookEventName="PreInvocation", invocationNum=0, lastUserInput="one marker")
+    if mode == "subagent":
+        event["rootConversationId"] = "parent"
+    if mode == "dispatch":
+        monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    result = lifecycle.turn(event)
+    if mode == "top":
+        assert "conversation control" in result[0]
+        assert result[1:] == ["genesis_urgent_alerts.py", "proactive_memory_hook.py",
+                              "hooks/skill_injection_hook.py", "review_enforcement_prompt.py"]
+        assert ("proactive_memory_hook.py", "--recall-only") in calls
+        assert len(calls) == 4
+    else:
+        assert not result and not calls
+
+
+def test_turn_uses_real_readers_without_cc_state(lifecycle, event, tmp_path, monkeypatch):
+    home = tmp_path / ".genesis"
+    home.mkdir()
+    (home / "cc_context_enabled").touch()
+    (home / "session_start").write_text("other-session")
+    monkeypatch.setenv("GENESIS_PROACTIVE_HOOK_MODE", "off")
+    monkeypatch.setattr(lifecycle, "attended", lambda pin: True)
+    event.update(hookEventName="PreInvocation", invocationNum=0, lastUserInput="implement a feature")
+    result = lifecycle.turn(event)
+    assert any("Clock:" in msg and "Started:" not in msg for msg in result)
+    assert any("[Process]" in msg for msg in result)
+    assert (home / "session_start").read_text() == "other-session"
+    assert not (home / "sessions").exists()
+    assert not (home / "skill_catalog.json").exists()
+
+
+def test_review_runs_in_worktree_without_prompt_input(lifecycle, event, monkeypatch):
+    payload = dict(cwd=event["cwd"], prompt="private user input")
+
+    def inspect(argv, *, input, cwd, **kwargs):
+        if argv[3].endswith("review_enforcement_prompt.py"):
+            assert cwd == Path(event["cwd"])
+            assert input == b""
+        else:
+            assert cwd == ROOT
+            assert json.loads(input) == payload
+        return subprocess.CompletedProcess(argv, 0, stdout=b"ok")
+
+    monkeypatch.setattr(subprocess, "run", inspect)
+    for argv in lifecycle._TURN:
+        assert lifecycle.run(argv, payload) == "ok"
+
+
+def test_unshaped_known_value_and_broken_loader_are_withheld(lifecycle, tmp_path, monkeypatch):
+    import secret_values
+
+    private = "sample-value-without-a-key-prefix"
+    fixture = tmp_path / "secrets.env"
+    fixture.write_text(f"TEST_PASSWORD={private}\n")
+    monkeypatch.setenv("SECRETS_PATH", str(fixture))
+    monkeypatch.setattr(secret_values, "_pairs", None)
+    with pytest.raises(ValueError):
+        lifecycle.checked(private)
+    assert lifecycle.checked("safe sibling") == "safe sibling"
+    monkeypatch.setattr(secret_values, "_pairs", None)
+    monkeypatch.setattr(secret_values, "_LOADER", tmp_path / "missing.py")
+    with pytest.raises(ValueError):
+        lifecycle.checked("unknown")

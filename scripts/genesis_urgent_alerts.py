@@ -133,8 +133,7 @@ def _session_dir(session_id: str) -> Path | None:
 
 def _emit_temporal_context(session_id: str, now: datetime) -> None:
     """Emit absolute timestamp context line."""
-    session_start_iso = _get_session_start()
-    started = _format_day_time(session_start_iso)
+    started = _format_day_time(_get_session_start()) if session_id else ""
 
     # Read last prompt time from session-scoped state
     session_dir = _session_dir(session_id)
@@ -150,7 +149,9 @@ def _emit_temporal_context(session_id: str, now: datetime) -> None:
         clock = _tz_fmt(now.isoformat())
     except ImportError:
         clock = now.strftime("%a %Y-%m-%d %H:%M UTC")
-    parts = [f"Clock: {clock}", f"Session: {session_id[:8]}", f"Started: {started}"]
+    parts = [f"Clock: {clock}"]
+    if session_id:
+        parts.extend((f"Session: {session_id[:8]}", f"Started: {started}"))
     if last_msg:
         parts.append(f"Last msg: {last_msg}")
 
@@ -622,6 +623,12 @@ def main() -> None:
     now = datetime.now(UTC)
 
     # 1. Temporal context (always, even if no session_id)
+    if "--external-context" in sys.argv:
+        _emit_temporal_context("", now)
+        if prompt:
+            _check_shelve_hint(prompt)
+        return
+
     if session_id:
         _emit_temporal_context(session_id, now)
         # 1a. Charter drift tag (chartered sessions only; fail-open)
