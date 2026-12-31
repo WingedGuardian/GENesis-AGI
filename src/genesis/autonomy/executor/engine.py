@@ -110,16 +110,23 @@ def _with_step_output(description: str, result: StepResult) -> str:
     """
     from genesis.security.output_scanner import redact_credentials
 
+    def as_text(value: object) -> str:
+        # JSON for anything not already text, so the redactor's JSON-member
+        # rule sees a credential held in a nested object.
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False, default=str)
+
     description = str(description)
     parts = [description]
-    text = str(result.result or "").strip()
+    text = as_text(result.result or "").strip()
     if text and text != description.strip():
         parts.append(f"Step result: {redact_credentials(text)[0][:_BLOCKER_RESULT_CAP]}")
     artifacts = result.artifacts
     if artifacts and not isinstance(artifacts, list | tuple):
         artifacts = [artifacts]
     if artifacts:
-        names = ", ".join(str(a) for a in artifacts[:20])
+        names = ", ".join(as_text(a) for a in artifacts[:20])
         parts.append("Artifacts: " + redact_credentials(names)[0])
     return "\n\n".join(parts)
 

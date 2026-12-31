@@ -894,8 +894,14 @@ class TestStepExecution:
         # The same text as the blocker is not repeated.
         ("Blocked", [], "Blocked"),
         # The model's JSON may hold any type: never a crash, never a per-character list.
-        ({"done": 1}, "a.py", "Blocked\n\nStep result: {'done': 1}\n\nArtifacts: a.py"),
-        ("", {"path": "a.py"}, "Blocked\n\nArtifacts: {'path': 'a.py'}"),
+        ({"done": 1}, "a.py", 'Blocked\n\nStep result: {"done": 1}\n\nArtifacts: a.py'),
+        ("", {"path": "a.py"}, 'Blocked\n\nArtifacts: {"path": "a.py"}'),
+        # A credential nested in an object is redacted too (it is read as JSON).
+        (
+            "",
+            {"pass" + "word": "EXAMPLE" + "notreal123456"},
+            'Blocked\n\nArtifacts: {"pass' + 'word": "[redacted:json_credential]"}',
+        ),
         # The added text goes out on the owner's card: credentials are redacted.
         (
             # Built in parts so no scanner reads the fixture as a real assignment.
