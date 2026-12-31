@@ -343,12 +343,24 @@ def _is_type_change(old: _FileState, new: _FileState, path: str) -> bool:
 def _open_hunk(f: _FileState, line: str) -> None:
     m = _HUNK_RE.match(line)
     if m:
-        f.old_rem = int(m.group(2) or 1)
-        f.new_rem = int(m.group(4) or 1)
-        f.in_hunk = f.old_rem > 0 or f.new_rem > 0
-        f.seen_hunk = True
+        try:
+            old_rem = int(m.group(2) or 1)
+            new_rem = int(m.group(4) or 1)
+        except ValueError:
+            # An excessive digit count exceeds Python's integer conversion
+            # limit; diagnose it as unparseable rather than raising (the
+            # limit itself stays enabled).
+            f.unparseable = True
+            f.seen_hunk = True
+            f.in_hunk = False
+        else:
+            f.old_rem = old_rem
+            f.new_rem = new_rem
+            f.in_hunk = f.old_rem > 0 or f.new_rem > 0
+            f.seen_hunk = True
     else:
         f.unparseable = True
+        f.seen_hunk = True
 
 
 def count_diff(diff_text: str) -> dict:
