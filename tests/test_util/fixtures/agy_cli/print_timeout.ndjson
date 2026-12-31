@@ -1,0 +1,3 @@
+{"event": "init", "conversation_id": "conv-1", "init": {"model": "gemini-4-hydrogen-low", "cwd": "/workspace", "permission_mode": "request-review"}}
+{"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"event": "result", "result": {"conversation_id": "conv-1", "status": "ERROR", "response": "", "error": "print timeout after 5s with the turn still in progress; the response is partial", "num_turns": 1, "finished_reason": "print_timeout"}}
