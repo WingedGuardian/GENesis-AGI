@@ -7,16 +7,38 @@ git_checkout() {
         -u GIT_DISCOVERY_ACROSS_FILESYSTEM git --no-optional-locks "$@"
 }
 
-source_root=$(git_checkout rev-parse --show-toplevel)
 common=$(git_checkout rev-parse --path-format=absolute --git-common-dir)
 case "$common" in
     */.git) primary=${common%/.git} ;;
     *) exit 1 ;;
 esac
 
-output=$("$primary/.venv/bin/python" -E -B "$source_root/scripts/hooks/antigravity_guard.py" "$primary")
+phase=${1:-PreToolUse}
+adapter=$primary/scripts/hooks/antigravity_guard.py
+python=$primary/.venv/bin/python
+case "$phase" in
+    PreInvocation)
+        payload=$(head -c 4194305)
+        [ "$(printf %s "$payload" | wc -c)" -le 4194304 ] || exit 1
+        cid=$(printf %s "$payload" | jq -er '
+            select(.hookEventName == "PreInvocation" and (.invocationNum | type == "number"))
+            | .conversationId | select(type == "string" and test("^[a-zA-Z0-9_-]+$"))')
+        if printf %s "$payload" | jq -e '.invocationNum > 0' >/dev/null &&
+           [ ! -s "$HOME/.gemini/antigravity-cli/brain/$cid/.genesis-notes.jsonl" ]; then
+            echo '{}'
+            exit 0
+        fi
+        printf %s "$payload" | "$python" -E -B "$adapter" "$primary" "$phase"
+        exit ;;
+    PostToolUse)
+        exec "$python" -E -B "$adapter" "$primary" "$phase" ;;
+    PreToolUse) ;;
+    *) exit 1 ;;
+esac
+output=$("$python" -E -B "$adapter" "$primary" "$phase")
 printf '%s\n' "$output" | jq -ces '
-    if length == 1 then .[0] else error("Expected a single decision") end
+    if length == 1 and (.[0] | keys == ["genesisGuardV1"])
+      then .[0].genesisGuardV1 else error("Missing shared guard decision") end
     | if . == {"decision":"allow"} or
         (keys == ["decision", "reason"] and .decision == "deny"
          and (.reason | type == "string" and length > 0))

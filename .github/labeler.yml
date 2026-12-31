@@ -30,6 +30,7 @@ gate-surface:
           - '.claude/hooks/**'
           - 'config/behavioral_rules/**'
           - '.claude/settings.json'
+          - '.agents/hooks.json'
           - '.codex/config.toml'
           - 'config/protected_paths.yaml'
           - 'config/repo_topology.yaml'

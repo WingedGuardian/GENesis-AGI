@@ -345,6 +345,11 @@ class TestWiredHooksFenceGuardrail:
         assert _mod._is_hook_surface_path(".codex/config.toml")
         assert _mod._is_hook_surface_path("scripts/codex_shared_guards.py")
 
+    def test_antigravity_hook_configuration_and_entry_points_are_gate_surface(self):
+        for path in (".agents/hooks.json", "scripts/hooks/run-antigravity-guard.sh",
+                     "scripts/hooks/antigravity_guard.py", "scripts/hooks/antigravity_advisories.py"):
+            assert _mod._is_hook_surface_path(path), path
+
 
 class TestRound1P2Regressions:
     """Codex round-1 P2s: record validation, row-count cap, config fence."""

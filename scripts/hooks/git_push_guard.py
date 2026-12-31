@@ -9080,6 +9080,7 @@ _HOOK_SURFACE_FILES = (
             "config/issue_labels.yaml",  # the label file that rule reads
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
+            ".agents/hooks.json",
             ".codex/config.toml",
             "scripts/codex_shared_guards.py",
             # scripts/-root hooks wired via .claude/hooks/genesis-hook (which
