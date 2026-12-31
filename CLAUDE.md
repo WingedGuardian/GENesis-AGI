@@ -535,6 +535,17 @@ why the convention is worth the ten seconds even where nothing forces you, and
 why a bare `E2E: none` on a code PR is the weak form: it costs a round-trip to
 recover exactly the judgment you were closest to.
 
+**PR-body convention — `## Known gaps`:** a PR body lists, under a
+`## Known gaps` heading, each point of its issue or spec that the change does
+not build as written, with the reason, or says `None.` Write `None.` only
+after checking the change against each point: it is a statement that every
+point is built as written. The section is where a closing session looks for
+the reason behind a gap between the PR and its issue, so that a deliberate
+choice reaches the owner as a decision instead of being fixed as a defect.
+The section records reasons and approves nothing: a departure that needs the
+owner's answer still needs it. Detail: build-session, "State known gaps in
+the PR body, with the reason".
+
 **PR-body convention:** a PR that completes a ledger item cites
 `Ledger: <item-id>` (the 32-hex row id) on its own line in the PR body —
 the repo-pulse worker auto-absorbs the row with PR evidence at the next
@@ -692,6 +703,14 @@ gate works, its exemption categories, and the unit rules for size bounds:
   it by merging `main` by branch name, never by commit id. The merge gate reads
   the branch's history. Contributor rules: AGENTS.md, "Working on a pull request
   branch".
+- **A fork PR's code never runs on a maintainer's machine before it merges.**
+  Its code, tests and scripts are read, never run, by a session or by any
+  agent it briefs: static review and the PR's own CI only. The one exception
+  and the detail: closing-session skill, "Outside contributors' PRs". Running
+  an outside tool you are evaluating (installing its package, running its CLI)
+  also runs someone else's code here: say so, and get the owner's yes for that
+  run first; until then, and always in a session with no owner present,
+  evaluate it from its source and docs.
 - **Bias toward closing open work before opening new — softly (≈51/49).** Not a
   gate: parallel work and multiple in-flight PRs are fine, and you needn't finish
   everything before starting the next thing. Just lean, gently, toward landing or

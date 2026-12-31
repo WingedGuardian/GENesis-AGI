@@ -23,6 +23,7 @@ from flask import jsonify, redirect, request, session
 
 from genesis.dashboard._blueprint import blueprint
 from genesis.env import bearer_matches, bearer_token
+from genesis.util import trusted_networks as _trusted_nets
 
 logger = logging.getLogger(__name__)
 
@@ -564,11 +565,11 @@ def check_api_mutation_auth():
 
 _NETWORK_SCOPE_OFF = ("off", "0", "false", "no")
 
-# Loopback (local processes, SSH tunnels) and the Tailscale address ranges.
-_DEFAULT_TRUSTED_NETWORKS = ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")
-# Always trusted, even when an operator override replaces the list above, so a
-# bad override can never lock the install out of its own API.
-_LOOPBACK_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+# Loopback (local processes, SSH tunnels), the Tailscale address ranges, and the
+# always-trusted loopback set. Defined in genesis.util.trusted_networks, which the
+# web fetch guard also reads (it refuses to fetch from these networks).
+_DEFAULT_TRUSTED_NETWORKS = _trusted_nets.DEFAULT_TRUSTED_NETWORKS
+_LOOPBACK_NETWORKS = _trusted_nets.LOOPBACK_NETWORKS
 
 # Exact (method, path) pairs reachable from ANY network: what the host-side
 # supervisor actually calls -- its liveness, heartbeat and pause-state READS and
@@ -584,19 +585,7 @@ _OPEN_FROM_ANY_NETWORK = frozenset({
 
 def _trusted_networks() -> tuple:
     """Trusted networks: the override env var REPLACES the default; loopback always."""
-    raw = os.environ.get("GENESIS_DASHBOARD_TRUSTED_NETWORKS")
-    entries = _DEFAULT_TRUSTED_NETWORKS if raw is None else raw.split(",")
-    nets = list(_LOOPBACK_NETWORKS)
-    for entry in entries:
-        entry = entry.strip()
-        if not entry:
-            continue
-        try:
-            nets.append(ipaddress.ip_network(entry, strict=False))
-        except ValueError:
-            # Skipped, not widened: an unparseable entry narrows access.
-            logger.warning("GENESIS_DASHBOARD_TRUSTED_NETWORKS: ignoring invalid entry")
-    return tuple(nets)
+    return _trusted_nets.trusted_networks(logger)
 
 
 def _peer_is_trusted(addr: str | None) -> bool:

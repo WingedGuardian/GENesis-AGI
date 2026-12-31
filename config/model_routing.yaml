@@ -152,10 +152,9 @@ providers:
     open_duration_s: 120
   groq-free:
     # Migrated 2026-08-06: Groq deprecated llama-3.3-70b-versatile (shutdown
-    # 2026-08-16) → openai/gpt-oss-120b, Groq's recommended replacement on the
-    # same free-tier bucket (30 RPM / 1K RPD). Alias name kept deliberately: 32
-    # call-site chains + 8 code refs resolve `groq-free`, so an in-place repoint
-    # migrates all of them with zero churn. Benchmarked vs the llama baseline
+    # 2026-08-16) → openai/gpt-oss-120b, Groq's recommended replacement. Alias
+    # name kept deliberately: many call-site chains and code refs resolve
+    # `groq-free`, so an in-place repoint migrated all of them with zero churn. Benchmarked vs the llama baseline
     # (config/eval_datasets): structured_output + extraction parity (100% / 67%),
     # a mild triage-depth under-bias on classification (exact-match-exaggerated;
     # reasoning_effort=medium gave no gain, so kept low). gpt-oss-120b is a
@@ -167,13 +166,13 @@ providers:
     model: openai/gpt-oss-120b
     profile: gpt-oss-120b
     free: true
-    rpm_limit: 30
+    # Groq's free tier: 10 requests a minute and 100 a day for this model.
+    rpm_limit: 10
     # Daily free-tier budget, each cap in Groq's OWN unit (never converted):
     # tpd_limit measured from Groq's own 429 text ("tokens per day (TPD):
-    # Limit 200000"); rpd_limit per the documented free tier (1K RPD, cited
-    # above). When spent, the router DESELECTS this provider until the next
-    # UTC day instead of burning the rest of the day on 429s. NOTE: the real
-    # budget is per ACCOUNT — keep one provider entry per Groq account.
+    # Limit 200000"). When spent, the router DESELECTS this provider until the
+    # next UTC day instead of burning the rest of the day on 429s. Groq's
+    # refusals name the model, so each Groq model gets its own entry.
     rpd_limit: 100
     tpd_limit: 200000
     open_duration_s: 120
@@ -189,10 +188,24 @@ providers:
     model: qwen/qwen3.8-27b
     profile: qwen-3.8-27b
     free: true
-    rpm_limit: 30
+    rpm_limit: 10
     rpd_limit: 100
     tpd_limit: 200000
     open_duration_s: 120
+  # Third Groq free-tier model, the observer's own lane, so the observer stops
+  # spending the two models above that reflection and the small jobs need.
+  groq-oss20b-free:
+    type: groq
+    model: openai/gpt-oss-20b
+    profile: gpt-oss-20b
+    free: true
+    rpm_limit: 10
+    rpd_limit: 100
+    tpd_limit: 200000
+    open_duration_s: 120
+    params:
+      extra_body:
+        reasoning_effort: low
   # NOTE (2026-08-07): the standalone groq-oss-120b GROUNDWORK alias was removed
   # here — its purpose (a free gpt-oss-120b reasoning hop) is now fulfilled by
   # groq-free itself, which serves openai/gpt-oss-120b after the 2026-08-06 llama
@@ -382,8 +395,9 @@ providers:
     rpm_limit: 20  # Retained conservative local cap; current account quota not measured
     open_duration_s: 120
   # Live-probed 2026-12-18 on NVIDIA NIM: returned clean JSON in ~0.3-2s.
-  # Wired only as late free fallbacks behind existing non-NIM providers
-  # (NIM's free catalog churns silently).
+  # In no shipped chain (NIM's free catalog churns silently, and its free
+  # tier may use what it receives): defined so a local overlay can add one
+  # to a job's chain.
   nvidia-nim-qwen4:
     type: nvidia_nim
     model: qwen/qwen4-35b-a3b
@@ -433,10 +447,8 @@ providers:
     free: true
     rpm_limit: 20
     open_duration_s: 120
-  # cerebras DISABLED — all models removed from Cerebras as of 2026-05.
-  # Only reasoning-only models remain (gpt-oss-120b, zai-glm-4.7) which
-  # return 'reasoning' field instead of 'content', incompatible with LiteLLM.
-  # Re-enable when Cerebras adds standard chat models or LiteLLM adds support.
+  # cerebras DISABLED: Cerebras has no free tier; its completions return
+  # payment required.
   # cerebras-glm:
   #   type: cerebras
   #   model: zai-glm-4.7
@@ -449,8 +461,7 @@ providers:
     model: o3-mini
     profile: github-o3-mini
     free: true
-    # Disabled: GitHub Models API does not currently serve o3-mini
-    # (only gpt-4o, gpt-4o-mini, Llama 3.1 available as of 2026-04-14)
+    # Disabled: the GitHub Models service was retired on 2026-07-30.
     enabled: false
     rpm_limit: 10
     open_duration_s: 120
@@ -618,12 +629,6 @@ call_sites:
     # paid fallback. Healthy OpenRouter-free models first. (A free NIM rung
     # ended this chain until 2026-10-07; NVIDIA stopped answering it.)
     - openrouter-gemma4
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-mini
-    - nvidia-nim-nemotron-lightning
-    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   4_light_reflection:
     chain:
@@ -632,11 +637,6 @@ call_sites:
     - groq-qwen-free
     - mistral-large-free
     - mistral-medium-free
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-small
-    - nvidia-nim-poolside-laguna-xs
     default_paid: false
     never_pays: true
   5_deep_reflection:
@@ -690,11 +690,6 @@ call_sites:
     - groq-free
     - groq-qwen-free
     - openrouter-free
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-small
-    - nvidia-nim-poolside-laguna-xs
     never_pays: true
   13_morning_report:
     chain:
@@ -742,13 +737,13 @@ call_sites:
     default_paid: true
     description: "Task executor Gate 3 — devil's advocate challenge of deliverables"
   21_session_observer:
+    # Leads on its own Groq model so it no longer spends groq-free and
+    # groq-qwen-free, which reflection and the small jobs need.
     chain:
+    - groq-oss20b-free
+    - openrouter-free
     - mistral-large-free
     - mistral-medium-free
-    - groq-free
-    - groq-qwen-free
-    - gemini-free
-    - openrouter-free
     retry_profile: session_observer
   # V4 placeholder: entity extraction / metadata tagging for the knowledge graph.
   # No live consumers today; chain is prep for future memory-consolidation pipeline.
@@ -818,11 +813,6 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-small
-    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # MW-2 relationship classifier — coarse relationship judgment
   # (duplicate/contradicts/succeeded_by/distinct) between candidate memory pairs.
@@ -839,12 +829,6 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-mini
-    - nvidia-nim-nemotron-lightning
-    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of entity "duplicate" verdicts. Flipped pairing:
   # DeepSeek challenges the entity_check's judgments (which lead with groq-free).
@@ -858,22 +842,17 @@ call_sites:
   # Same free-SLM shape as dream_cycle_entity_check; hourly, small backlog.
   entity_adjudication:
     chain:
-    - groq-free
     - groq-qwen-free
+    - groq-oss20b-free
     - mistral-small-free
     - openrouter-free
     - gemini-free
     - mistral-large-free
     - mistral-medium-free
     - openrouter-gemma4
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-small
-    - nvidia-nim-poolside-laguna-xs
     retry_profile: background
   # Adversarial challenge of an entity-node "merge" verdict. Flipped pairing
-  # (DeepSeek challenges the groq-free-led adjudication) so a single model's
+  # (DeepSeek challenges the Groq-led adjudication) so a single model's
   # mistake cannot merge two distinct entities — both must agree before a merge.
   entity_adjudication_challenge:
     chain:
@@ -1062,12 +1041,6 @@ call_sites:
     - mistral-large-free
     - mistral-medium-free
     - openrouter-free
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-mini
-    - nvidia-nim-nemotron-lightning
-    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "Intelligence intake — score uncurated recon findings for relevance and quality"
@@ -1175,12 +1148,6 @@ call_sites:
     - groq-free
     - groq-qwen-free
     - openrouter-free
-    - nvidia-nim-nemotron-ultra
-    - nvidia-nim-nemotron-super-vl
-    - nvidia-nim-qwen4
-    - nvidia-nim-inkling-mini
-    - nvidia-nim-nemotron-lightning
-    - nvidia-nim-poolside-laguna-xs
     never_pays: true
     retry_profile: background
     description: "CC contingency \u2014 Micro reflection via free API when CC unavailable\

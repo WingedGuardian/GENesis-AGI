@@ -4775,6 +4775,16 @@ class AwarenessLoop:
         self._stopping = True
         _cancel_git_deep_task()
         self._scheduler.shutdown(wait=True)
+        # getattr: a bare instance (built without __init__, as the stop-path
+        # tests do) has no registry attribute.
+        registry = getattr(self, "_remediation_registry", None)
+        if registry is not None:
+            # A disk notice's listing can still be running; stop it before
+            # the runtime closes the database it would write to.
+            try:
+                await registry.aclose()
+            except Exception:
+                logger.warning("Failed to stop remediation notices", exc_info=True)
         logger.info("Awareness Loop stopped")
 
     async def force_tick(self, reason: str) -> TickResult:
