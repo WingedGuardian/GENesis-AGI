@@ -1,1 +1,1 @@
-- The pre-merge check now parses a PR body once per report. Before, the `rework` and `known-gaps` rows read the same body three or four times, which multiplied the cost of a body built to slow the parser. The `known-gaps` row also reads an HTML tag whose quoted attribute holds `<` or `>` correctly, instead of counting the rest of the tag as stated text.
+- The pre-merge check now parses a PR body once per report. Before, the `rework` and `known-gaps` rows read the same body three or four times, which multiplied the cost of a body built to slow the parser.

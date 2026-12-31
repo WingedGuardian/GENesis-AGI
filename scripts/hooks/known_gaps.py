@@ -83,11 +83,9 @@ LABEL = re.compile(
 # A label line is short; a longer line is text and never reaches LABEL.
 _LABEL_MAX = 500
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-# A tag holds `<` or `>` only inside a quoted attribute value, which is read
-# whole (#6254). Outside quotes a `<` stops the scan, and every quantifier is
-# possessive, so one line of unmatched `<` or quotes is read once, not once per
-# opener. An attribute quote left open on the line never closes the tag.
-_TAG = re.compile(r"""<(?:[^<>"'\n]++|"[^"\n]*+"|'[^'\n]*+')*+>""")
+# A tag never contains `<`, so a scan stops at the next opener: one line of
+# unmatched `<` is read once, not once per opener.
+_TAG = re.compile(r"<[^<>\n]*>")
 _NONE = re.compile(r"none\.?", re.IGNORECASE)
 
 
