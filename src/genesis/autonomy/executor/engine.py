@@ -95,6 +95,30 @@ async def _run_git_push(wt_path: Path, branch: str) -> tuple[int, str]:
     return proc.returncode or 0, stderr.decode(errors="replace")
 
 
+#: How much of a blocked step's own result its blocker text carries.
+_BLOCKER_RESULT_CAP = 1000
+
+
+def _with_step_output(description: str, result: StepResult) -> str:
+    """The blocker text, plus the step's own result and artifact names.
+
+    A review fixup has no saved step row, so the blocker is the only place the
+    owner's card and the task's detail can show what the fixup did. The fields
+    come from the model's JSON, so none is trusted to be a string or a list.
+    """
+    description = str(description)
+    parts = [description]
+    text = str(result.result or "").strip()
+    if text and text != description.strip():
+        parts.append(f"Step result: {text[:_BLOCKER_RESULT_CAP]}")
+    artifacts = result.artifacts
+    if artifacts and not isinstance(artifacts, list | tuple):
+        artifacts = [artifacts]
+    if artifacts:
+        parts.append("Artifacts: " + ", ".join(str(a) for a in artifacts[:20]))
+    return "\n\n".join(parts)
+
+
 class CCSessionExecutor:
     """State machine driving autonomous multi-step task execution."""
 
@@ -554,14 +578,6 @@ class CCSessionExecutor:
                         task_description=description,
                         planned_step_count=len(steps),
                     )
-                    if recovered is not None and recovered.status == "blocked":
-                        await self._persist_blocker(
-                            task_id,
-                            recovered.blocker_description or "Blocked during workaround retry",
-                            TaskPhase.EXECUTING,
-                            step_idx=step["idx"],
-                        )
-                        return False
                     if recovered is not None:
                         step_results[-1] = recovered
                         if trace:
@@ -616,14 +632,6 @@ class CCSessionExecutor:
                             planned_step_count=len(steps),
                         )
                     )
-                    if researched is not None and researched.status == "blocked":
-                        await self._persist_blocker(
-                            task_id,
-                            researched.blocker_description or "Blocked during research retry",
-                            TaskPhase.EXECUTING,
-                            step_idx=step["idx"],
-                        )
-                        return False
                     if researched is not None:
                         step_results[-1] = researched
                         if trace:
@@ -758,8 +766,12 @@ class CCSessionExecutor:
                     if fixup_result.status == "blocked":
                         await self._persist_blocker(
                             task_id,
-                            fixup_result.blocker_description or "Blocked during review fixup",
+                            _with_step_output(
+                                fixup_result.blocker_description or "Blocked during review fixup",
+                                fixup_result,
+                            ),
                             TaskPhase.EXECUTING,
+                            kind=fixup_result.block_kind or "question",
                             step_idx=fixup["idx"],
                         )
                         return False

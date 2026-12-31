@@ -48,11 +48,10 @@ def _step_status(parsed: dict, output) -> tuple[str, str | None, str | None]:
     blocker = parsed.get("blocker_description")
     report = getattr(output, "final_status", None)
     if status == "failed":
-        reason = (
-            blocker
-            or (report.reason if isinstance(report, FinalStatus) else "")
-            or "Step reported failed"
-        )
+        # The final report's reason explains the failure only when the report
+        # itself says the step did not finish.
+        reported_stop = isinstance(report, FinalStatus) and report.status in ("blocked", "failed")
+        reason = blocker or (report.reason if reported_stop else "") or "Step reported failed"
         return "blocked", reason, None if "result" in parsed else reason
     reported = report.status if isinstance(report, FinalStatus) else None
     if status != "completed" or reported not in ("blocked", "failed"):
@@ -66,9 +65,14 @@ def _block_kind(parsed: dict, output) -> str | None:
     """``step_failed`` when ``_step_status`` blocked the step on a reported failure.
 
     The owner's card offers such a step Cancel only, never Retry: it may have
-    done part of its work already. Any other block is a question (None).
+    done part of its work already. That covers a JSON ``failed`` and a final
+    report of ``failed`` over a JSON ``completed`` (or none). Any other block
+    is a question (None).
     """
-    if parsed.get("status", "completed") != "completed":
+    status = parsed.get("status", "completed")
+    if status == "failed":
+        return "step_failed"
+    if status != "completed":
         return None
     report = getattr(output, "final_status", None)
     if isinstance(report, FinalStatus) and report.status == "failed":

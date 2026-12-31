@@ -83,6 +83,12 @@ DENIED = FinalStatus("blocked", "secrets.env denied")
             FinalStatus("completed"),
             ("blocked", "Step reported failed", None),
         ),
+        # A final report that says completed never explains a JSON failure.
+        (
+            {"status": "failed"},
+            FinalStatus("completed", "all tests pass"),
+            ("blocked", "Step reported failed", "Step reported failed"),
+        ),
     ],
 )
 def test_the_step_status_table(parsed, report, expected):
@@ -118,11 +124,13 @@ async def test_a_step_asks_for_a_report_and_a_reported_block_surfaces():
         # A reported failure that decided the block: Cancel only (owner ruling).
         ({}, FinalStatus("failed", "tests fail"), "step_failed"),
         ({"status": "completed"}, FinalStatus("failed"), "step_failed"),
+        # The step's own JSON failed is a reported failure too.
+        ({"status": "failed"}, FinalStatus("failed"), "step_failed"),
+        ({"status": "failed"}, None, "step_failed"),
         # A reported block is a question (Retry + Cancel).
         ({}, DENIED, None),
-        # The step's own JSON status decided it: not a reported failure.
+        # The step's own JSON blocked decided it: a question.
         ({"status": "blocked"}, FinalStatus("failed", "x"), None),
-        ({"status": "failed"}, FinalStatus("failed"), None),
         ({}, None, None),
         ({}, FinalStatus("malformed"), None),
         ({}, FinalStatus("completed", "done"), None),

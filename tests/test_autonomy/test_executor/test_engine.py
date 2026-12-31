@@ -268,7 +268,13 @@ class TestWorkerPromptContext:
         assert mock_invoker.run.await_count == expected_calls
         task = await task_states.get_by_id(db, "t-001")
         assert task["current_phase"] == "blocked"
-        assert "Step reported failed" in json.loads(task["blockers"])["description"]
+        blocker = json.loads(task["blockers"])
+        assert "Step reported failed" in blocker["description"]
+        # The step's own JSON failed is a reported failure: Cancel only.
+        assert blocker["kind"] == "step_failed"
+        if route == "fixup":
+            # A fixup has no saved step row: its blocker carries its result.
+            assert "Step result: retry still fails" in blocker["description"]
 
     async def test_task_context_does_not_leak_between_executions(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
@@ -881,6 +887,24 @@ class TestStepExecution:
 # follow it (task_unblock.choices_for).
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize(
+    ("result", "artifacts", "expected"),
+    [
+        ("did half", ["a.py"], "Blocked\n\nStep result: did half\n\nArtifacts: a.py"),
+        # The same text as the blocker is not repeated.
+        ("Blocked", [], "Blocked"),
+        # The model's JSON may hold any type: never a crash, never a per-character list.
+        ({"done": 1}, "a.py", "Blocked\n\nStep result: {'done': 1}\n\nArtifacts: a.py"),
+        ("", {"path": "a.py"}, "Blocked\n\nArtifacts: {'path': 'a.py'}"),
+    ],
+)
+def test_a_blocked_fixup_carries_its_output_whatever_its_types(result, artifacts, expected):
+    from genesis.autonomy.executor.engine import _with_step_output
+
+    step = StepResult(idx=3, status="blocked", result=result, artifacts=artifacts)
+    assert _with_step_output("Blocked", step) == expected
+
+
 _EXPECTED_KINDS = {
     "Plan review found gaps": "gate",
     "Pre-mortem confidence": "gate",
@@ -891,6 +915,7 @@ _EXPECTED_KINDS = {
     "Blocked during due diligence retry": "block_kind|question",
     "Blocked during research retry": "block_kind|question",
     "Blocked during exit gate retry": "block_kind|question",
+    "Blocked during review fixup": "block_kind|question",
     "verify.review_error": "review_error",
     "escalation": "gate",
     "blocker_msg": "gate",
