@@ -148,8 +148,8 @@ def test_only_the_four_names_are_loaded_from_the_secrets_file(tmp_path, monkeypa
     monkeypatch.setattr("genesis.env.secrets_path", lambda: secrets)
     web_only.load_keys()
     loaded = {name for name in names if name in os.environ}
-    for name in loaded:  # set by the loader, not by monkeypatch: remove by hand
-        monkeypatch.delenv(name)
+    for name in loaded:  # set by the loader, not by monkeypatch: remove by hand,
+        os.environ.pop(name, None)  # without an undo entry that would restore it
     assert loaded == {"API_KEY_TINYFISH", "API_KEY_BRAVE", "SEARXNG_URL", "BRAVE_API_URL"}
     assert loaded == web_only.SECRET_KEYS
 

@@ -128,6 +128,7 @@ def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, all
     stop = threading.Event()
     watcher = threading.Thread(target=_server_env_names, args=(tmp_dir, found, stop))
     watcher.start()
+    timed_out = None
     try:
         # The CLI's own 4-minute print timeout bounds the run; this only bounds a wedge.
         proc = subprocess.Popen(
@@ -136,6 +137,8 @@ def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, all
         )  # fmt: skip
         try:
             out, _ = proc.communicate(timeout=agy_cli.PRINT_TIMEOUT_S + agy_cli.KILL_GRACE_S)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = exc
         finally:
             # The run's whole group, a timeout included: no CLI child may outlive it.
             if proc.pid > 1:  # never a group kill of pid 1
@@ -143,11 +146,30 @@ def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, all
                     os.killpg(proc.pid, signal.SIGKILL)
             if proc.returncode is None:
                 proc.wait(timeout=10)
+        if timed_out is not None:
+            # Retrying communicate loses nothing already read: the partial
+            # stream still names the run, so its saved copy is removed below.
+            # A child outside the group may still hold the pipe: then take
+            # what was read before.
+            try:
+                out, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired as again:
+                out = again.output or timed_out.output or b""
     finally:
         stop.set()
         watcher.join()
     text = out.decode("utf-8", "replace")
-    events = [json.loads(line) for line in text.split("\n") if line.startswith("{")]
+    events = []
+    for line in text.split("\n"):
+        if line.startswith("{"):
+            # Strict on a finished run: a line that does not parse fails the
+            # qualification (the canary check reads these events). Tolerant only
+            # after a kill, which can cut the last line, before the timeout is raised.
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                if timed_out is None:
+                    raise
     result = agy_cli.read_stream(text, proc.returncode)
     record = []
     removed = True
@@ -159,6 +181,8 @@ def _native(root: Path, interpreter: str, prompt: str, *, hook: bool = True, all
             text = (logs / "logs" / "transcript_full.jsonl").read_text()
             record = [json.loads(line) for line in text.split("\n") if line.strip()]
         removed = asyncio.run(agy_cli.forget(agy_cli.agy_path(), env, root, cid))
+    if timed_out is not None:
+        raise timed_out  # after the run's copy was removed
     # Qualification fails if the CLI's copy of a run cannot be removed the way
     # the launcher removes it.
     assert removed, "the CLI's saved copy of the run was not removed"

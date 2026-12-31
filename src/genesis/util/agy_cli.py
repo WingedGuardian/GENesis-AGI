@@ -163,12 +163,14 @@ def server_name_taken() -> bool:
     from genesis.inbox.agy_tool_allowlist import SERVER
 
     config = Path.home() / ".gemini" / "config" / "mcp_config.json"
-    if not config.exists():
-        return False
     try:
         servers = json.loads(config.read_text(encoding="utf-8")).get("mcpServers") or {}
         return SERVER in servers
-    except (OSError, ValueError, AttributeError, TypeError):
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    # Anything else, an unsearchable folder or a file that is not UTF-8 JSON
+    # included, is "cannot tell": never an exception out of run() (AM-32).
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         return True
 
 
@@ -250,9 +252,11 @@ async def _helper(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int 
     """A short run with no model work: (exit code or None, stdout, stderr)."""
     try:
         # Owned from the moment it exists, as the run is: a helper runs outside
-        # the run's scope, so a cancel during its start must drain its group.
+        # the run's scope, so a cancel during its start must drain its group,
+        # within the helper's own reap bound (AM-31), not spawn_owned's 30 s.
         proc = await spawn_owned(
             *args,
+            confirm_timeout_s=REAP_BOUND_S,
             cwd=cwd,
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -261,6 +265,9 @@ async def _helper(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int 
             start_new_session=True,
         )
     except ProcessCleanupUncertain as exc:
+        logger.warning(
+            "Antigravity CLI helper's process group was not confirmed gone; a child may remain"
+        )
         if exc.process is not None:
             kill_process_group(exc.process)
         task = asyncio.current_task()
@@ -406,10 +413,20 @@ async def forget(path: str, env: dict[str, str], cwd: Path, conversation_id: str
         return False
     brain = Path(env.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli" / "brain"
     folder = brain / conversation_id
-    if folder.is_dir() and not folder.is_symlink() and folder.parent.resolve() == brain.resolve():
-        shutil.rmtree(folder, ignore_errors=True)
+    try:
+        if (
+            folder.is_dir()
+            and not folder.is_symlink()
+            and folder.parent.resolve() == brain.resolve()
+        ):
+            shutil.rmtree(folder, ignore_errors=True)
+    except OSError:  # an unsearchable folder: the CLI's own clean still runs
+        pass
     code, _, _ = await _helper([path, "conversations", "clean", "--yes", conversation_id], env, cwd)
-    return code == 0 and not folder.is_dir()
+    try:
+        return code == 0 and not folder.is_dir()
+    except OSError:
+        return False  # cannot confirm the transcripts are gone
 
 
 _warned_unscoped = False
@@ -557,7 +574,9 @@ async def _run(
             # returned as a hard kill because a child held the pipe.
             drain = DRAIN_S
             if bound is not None and bound.when() is not None:
-                drain = max(0.0, min(drain, bound.when() - asyncio.get_running_loop().time() - 0.05))
+                drain = max(
+                    0.0, min(drain, bound.when() - asyncio.get_running_loop().time() - 0.05)
+                )
             await asyncio.wait({reader}, timeout=drain)
         if reader.done():
             try:

@@ -352,6 +352,66 @@ async def test_a_user_level_server_of_the_same_name_stops_the_run(
     assert outcome == (agy_cli.SERVER_NAME_TAKEN if taken else agy_cli.SUCCESS)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+async def test_an_unsearchable_user_config_folder_stops_the_run_without_raising(
+    fake, interpreter, tmp_path
+):
+    """The probe reads inside its handler: a folder it cannot search is "the run
+    cannot tell" (taken), never an exception out of run() (AM-32)."""
+    folder = tmp_path / "home" / ".gemini" / "config"
+    folder.mkdir(parents=True)
+    (folder / "mcp_config.json").write_text("{}")
+    folder.chmod(0)
+    try:
+        fake.replay(_stream("success"))
+        assert (await _run(interpreter)).outcome == agy_cli.SERVER_NAME_TAKEN
+    finally:
+        folder.chmod(0o700)
+
+
+async def test_a_user_config_that_is_not_utf8_stops_the_run_without_raising(
+    fake, interpreter, tmp_path
+):
+    path = tmp_path / "home" / ".gemini" / "config" / "mcp_config.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"mcpServers": {"x": "\xff"}}')
+    fake.replay(_stream("success"))
+    assert (await _run(interpreter)).outcome == agy_cli.SERVER_NAME_TAKEN
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+async def test_forget_on_an_unsearchable_brain_folder_still_cleans_and_reports_unconfirmed(
+    monkeypatch, tmp_path
+):
+    brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    brain.mkdir(parents=True)
+    calls = []
+
+    async def helper(args, env, cwd):
+        calls.append(args)
+        return 0, "", ""
+
+    monkeypatch.setattr(agy_cli, "_helper", helper)
+    cid = "0b9f6a4e-4f6e-4c39-9a8a-5f2f8c1e7d21"
+    brain.chmod(0)
+    try:
+        removed = await agy_cli.forget("agy", {"HOME": str(tmp_path)}, tmp_path, cid)
+    finally:
+        brain.chmod(0o700)
+    assert removed is False
+    assert calls == [["agy", "conversations", "clean", "--yes", cid]]
+
+
+async def test_a_file_where_the_user_config_folder_would_be_is_no_server(
+    fake, interpreter, tmp_path
+):
+    gemini = tmp_path / "home" / ".gemini"
+    gemini.mkdir(parents=True)
+    (gemini / "config").write_text("not a folder")
+    fake.replay(_stream("success"))
+    assert (await _run(interpreter)).outcome == agy_cli.SUCCESS
+
+
 async def test_a_prompt_too_large_for_one_argument_never_starts_a_run(fake, interpreter):
     fake.replay(_stream("success"))
     assert (await _run(interpreter, prompt="é" * 60_000)).outcome == agy_cli.PROMPT_TOO_LARGE
@@ -537,15 +597,34 @@ async def test_a_pre_run_helper_is_started_owned_so_a_cancel_during_its_start_is
         await helper
 
 
+async def test_a_helper_bounds_its_start_confirmation_by_its_own_reap_bound(monkeypatch, tmp_path):
+    """AM-31: a helper's cancelled start is confirmed within REAP_BOUND_S, never
+    spawn_owned's 30 s default, so cleanup and the step bound hold."""
+    seen = {}
+
+    async def creating(*args, confirm_timeout_s=None, **kwargs):
+        seen["confirm_timeout_s"] = confirm_timeout_s
+        raise OSError("not started")
+
+    monkeypatch.setattr(agy_cli, "spawn_owned", creating)
+    assert await agy_cli._helper(["unused"], {}, tmp_path) == (None, "", "")
+    assert seen["confirm_timeout_s"] == agy_cli.REAP_BOUND_S
+
+
 async def test_a_cancel_during_start_is_delivered_when_cleanup_is_unconfirmed(
     fake, interpreter, monkeypatch
 ):
     """D6: spawn_owned reports a cancel that landed during process creation as
     ProcessCleanupUncertain when it cannot confirm the group gone; the pass is
-    still cancelled, never turned into a "failed" result that runs the API route."""
+    still cancelled, never turned into a "failed" result that runs the API route.
+    Only the CLI's own print-mode launch is intercepted: the pre-run helpers
+    start for real, so the cancel lands in _run's handler, not a helper's."""
     entered = asyncio.Event()
+    real = agy_cli.spawn_owned
 
     async def creating(*args, **kwargs):
+        if "-p" not in args:
+            return await real(*args, **kwargs)
         entered.set()
         try:
             await asyncio.sleep(60)
