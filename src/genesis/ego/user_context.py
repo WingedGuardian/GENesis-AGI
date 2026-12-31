@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -792,7 +792,9 @@ class UserEgoContextBuilder:
         return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
     @classmethod
-    def _escalation_age(cls, iso_timestamp: str | None) -> str:
+    def _escalation_age(
+        cls, iso_timestamp: str | None, *, now: datetime | None = None
+    ) -> str:
         """Hour-granular age for an escalation ('16h ago').
 
         The escalation window is 48h, so a day-granular label ('today') would
@@ -802,7 +804,8 @@ class UserEgoContextBuilder:
         dt = cls._parse_ts(iso_timestamp)
         if dt is None:
             return "?"
-        hours = int((datetime.now(UTC) - dt).total_seconds() // 3600)
+        ref_now = now if now is not None else datetime.now(UTC)
+        hours = int((ref_now - dt).total_seconds() // 3600)
         if hours < 1:
             return "<1h ago"
         if hours < 48:
@@ -828,6 +831,12 @@ class UserEgoContextBuilder:
         }
     )
 
+    # Generic categories carry no topic distinction (for example, the ego
+    # session writer sets source="genesis_ego" and category="escalation" on
+    # every escalation). Rows with these categories are listed with their ages
+    # but never participate in supersession matching or peer retention.
+    _GENERIC_ESCALATION_CATEGORIES = frozenset({None, "", "escalation"})
+
     async def _genesis_escalations_section(
         self, *, depth: str = "deep", receipt_ids: list[str] | None = None,
     ) -> str:
@@ -842,15 +851,17 @@ class UserEgoContextBuilder:
         one can outrank a newer, hedged one that corrects it purely by priority
         ordering.  The fix here is the cheapest of the issue's options: surface
         every escalation with its age and flag a newer one from the same source
-        as possibly superseding an older one, so the reader sees the conflict
-        instead of only the winner.
+        and category as possibly superseding an older one, so the reader sees
+        the conflict instead of only the winner.
 
         The ``LIMIT 10`` below is only the primary display selection.  Newer
-        same-source peers of displayed rows are fetched afterwards and
-        retained alongside them, so a lower-priority correction is not lost
+        same-source and category peers of displayed rows are fetched afterwards
+        and retained alongside them, so a lower-priority correction is not lost
         merely because ten higher-priority rows filled the primary selection.
         """
         lines = ["## Genesis Ego Escalations\n"]
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
 
         try:
             cursor = await self._db.execute(
@@ -858,7 +869,7 @@ class UserEgoContextBuilder:
                 "FROM observations "
                 "WHERE resolved = 0 "
                 "AND type = 'escalation_to_user_ego' "
-                "AND created_at >= datetime('now', '-48 hours') "
+                "AND created_at >= ? "
                 "ORDER BY "
                 "  CASE priority "
                 "    WHEN 'critical' THEN 0 "
@@ -868,7 +879,8 @@ class UserEgoContextBuilder:
                 "  END, "
                 "  (retrieved_count > 0), "
                 "  created_at DESC "
-                "LIMIT 10"
+                "LIMIT 10",
+                (cutoff,),
             )
             rows = await cursor.fetchall()
         except Exception:
@@ -923,6 +935,8 @@ class UserEgoContextBuilder:
             # takes the section past ten rows.
             oldest_by_key: dict[tuple[str, str | None], datetime] = {}
             for _id, source, _content, _priority, created_at, _retrieved, category in rows:
+                if category in self._GENERIC_ESCALATION_CATEGORIES:
+                    continue
                 ts = self._parse_ts(created_at)
                 key = (source, category)
                 if ts is not None and (
@@ -941,11 +955,11 @@ class UserEgoContextBuilder:
                         "FROM observations "
                         "WHERE resolved = 0 "
                         "AND type = 'escalation_to_user_ego' "
-                        "AND created_at >= datetime('now', '-48 hours') "
+                        "AND created_at >= ? "
                         f"AND ({key_clauses}) "
                         f"AND id NOT IN ({id_placeholders}) "
                         "ORDER BY created_at DESC",
-                        [*key_params, *primary_ids],
+                        [cutoff, *key_params, *primary_ids],
                     )
                     peers = await peer_cursor.fetchall()
                 except Exception:
@@ -1001,6 +1015,8 @@ class UserEgoContextBuilder:
         # (which the writer cannot currently set) both stay visible.
         newest_by_key: dict[tuple[str, str | None], datetime] = {}
         for _id, source, _content, _priority, created_at, _retrieved, category in rows:
+            if category in self._GENERIC_ESCALATION_CATEGORIES:
+                continue
             ts = self._parse_ts(created_at)
             if ts is None:
                 continue
@@ -1011,6 +1027,8 @@ class UserEgoContextBuilder:
         def supersession_note(
             source: str, category: str | None, created_at: str | None
         ) -> str:
+            if category in self._GENERIC_ESCALATION_CATEGORIES:
+                return ""
             ts = self._parse_ts(created_at)
             newest = newest_by_key.get((source, category))
             if ts is None or newest is None or ts >= newest:
@@ -1029,7 +1047,7 @@ class UserEgoContextBuilder:
 
         lines.append(f"**{len(rows)} escalations** needing your attention:\n")
         for _id, source, content, priority, created_at, _retrieved, category in rows:
-            age = self._escalation_age(created_at)
+            age = self._escalation_age(created_at, now=now)
             short = content[:300] + "..." if len(content) > 300 else content
             short = short.replace("\n", " ")
             lines.append(
