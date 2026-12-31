@@ -424,7 +424,7 @@ def generate_catalog() -> dict:
     seen_names = {s["name"].lower() for s in tier1}
 
     tier2: list[dict] = []
-    for t2_dir in _default_tier2_dirs():
+    for t2_dir in _active_tier2_dirs():
         for skill in _scan_tier(t2_dir, 2, REPO_ROOT):
             # Deduplicate (case-insensitive): skip if name exists in Tier 1
             # or was already added from another Tier 2 directory
