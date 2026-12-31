@@ -32,7 +32,7 @@ When a source is inaccessible, exhaust all autonomous options before involving
 the user:
 
 1. Try the primary tool (`web_fetch` MCP — its auto chain already escalates
-   TinyFish → Scrapling → Ladder → Crawl4AI → httpx)
+   TinyFish → Scrapling (httpx without it))
 2. Try alternative backends: `web_fetch(url, backend="firecrawl")` (paid
    escalation — cloud scraping API, reachable from Bash-less background
    sessions; NOT in the auto chain because it burns credits), or in

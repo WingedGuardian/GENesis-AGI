@@ -14538,6 +14538,30 @@ def _check_e2e_plan(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
     return _e2e_undeclared(pr_num, detail, mod)
 
 
+def _check_known_gaps(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
+    """Report whether a PR body states its known gaps (``scripts/hooks/known_gaps.py``).
+
+    Returns ``(flagged, message)``. ADVISORY: `check_pr_report` prints the row and
+    never counts it, and the merge arm does not read it (a note printed on an
+    allowed merge is never delivered, #2981). The body is parsed as CommonMark with
+    the parser the `rework` row uses (`_rework_markdown`). A body, parser or module
+    that cannot be read is reported as "could not check", never as ok. The message
+    text is fixed by `known_gaps.TEXT`; it never echoes the body."""
+    try:
+        import known_gaps  # noqa: PLC0415 - scripts/hooks is on sys.path (top of file)
+    except Exception:
+        return True, "advisory — could not check the PR body"
+    try:
+        md = _rework_markdown()
+        parse = md.parse if md is not None else None
+        kind, text = known_gaps.state(_pr_body_text(pr_num, repo), parse)
+    except Exception:  # noqa: BLE001 - an advisory row never takes the report down
+        return True, "advisory — could not check the PR body"
+    if kind in ("missing", "empty"):
+        return True, f"{text}\n{known_gaps.REMEDY}"
+    return kind == "unchecked", text
+
+
 #: How the last pin-receipt check PASSED when it judged nothing (``reason="n/a"``:
 #: the PR leaves the pin file alone). Read by the merge receipt (#5027) instead of
 #: re-deriving the outcome from the message text, like ``_FRESHNESS_PASS``.
@@ -23289,6 +23313,12 @@ def check_pr_report(
         _print_gate_detail(msg)
     else:
         print(f"e2e-plan       : {msg.splitlines()[0]}")
+    # Known gaps — ADVISORY, like `e2e-plan`: whether the body states the gaps the
+    # PR leaves, with their reasons. It never counts toward `failures`.
+    flagged, msg = _check_known_gaps(pr_num, repo=repo)
+    print(f"known-gaps     : {msg.splitlines()[0]}")
+    if flagged:
+        _print_gate_detail(msg)
     _FRESHNESS_PASS.clear()
     blocked, msg, verified_head = _check_codex_reviewed_head(pr_num, repo=repo)
     if blocked:

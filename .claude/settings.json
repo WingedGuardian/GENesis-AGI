@@ -115,16 +115,6 @@
                 ]
             },
             {
-                "matcher": "startup|resume|clear",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": "bash ${CLAUDE_PROJECT_DIR}/.claude/hooks/cbm-session-reminder.sh",
-                        "timeout": 30
-                    }
-                ]
-            },
-            {
                 "matcher": "startup|resume",
                 "hooks": [
                     {
@@ -208,16 +198,6 @@
                     {
                         "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook procedure_advisor.py",
-                        "timeout": 10
-                    }
-                ]
-            },
-            {
-                "matcher": "Read|Grep|Glob",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": "bash ${CLAUDE_PROJECT_DIR}/.claude/hooks/cbm-discovery-gate.sh",
                         "timeout": 10
                     }
                 ]

@@ -143,7 +143,8 @@ def test_load_full_yaml(monkeypatch):
     # NVIDIA NIM fallback providers (qwen4, nemotron-ultra, nemotron-super-vl,
     # nemotron-lightning, inkling-mini, inkling-small, poolside-laguna-xs).
     # 2026-12-22: 38 -> 39 with gemini-helium (the inbox second opinion, #2802).
-    assert len(cfg.providers) == 39
+    # 2026-12-30: 39 -> 40 with groq-oss20b-free (the observer's Groq lane).
+    assert len(cfg.providers) == 40
     assert "deepseek-flash" in cfg.providers and "gemini-free-latest" in cfg.providers
     assert "gemini-helium" in cfg.providers
     # The direct route is priced at DeepSeek's own rate, never the OpenRouter

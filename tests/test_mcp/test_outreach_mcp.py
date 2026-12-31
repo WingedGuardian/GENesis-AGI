@@ -1500,11 +1500,12 @@ async def test_padded_default_channel_env_still_configured(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel", ["email", "", "telegram"])
-async def test_the_relay_alert_subject_is_reserved(channel):
+@pytest.mark.parametrize("subject", ["relay", "disk"])
+async def test_the_relay_alert_subject_is_reserved(channel, subject):
     from unittest.mock import AsyncMock
 
     import genesis.mcp.outreach_mcp as mcp_mod
-    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+    from genesis.outreach.types import OWNER_DISK_NOTICE_SUBJECT, OWNER_RELAY_ALERT_SUBJECT
 
     old = (mcp_mod._pipeline, mcp_mod._db)
     pipeline = AsyncMock()
@@ -1513,7 +1514,7 @@ async def test_the_relay_alert_subject_is_reserved(channel):
     try:
         out = json.loads(await mcp_mod.outreach_send(
             message="Looks official", category="alert", channel=channel,
-            subject=OWNER_RELAY_ALERT_SUBJECT,
+            subject=OWNER_RELAY_ALERT_SUBJECT if subject == "relay" else OWNER_DISK_NOTICE_SUBJECT,
         ))
     finally:
         mcp_mod._pipeline, mcp_mod._db = old

@@ -1,0 +1,1 @@
+- Daily triage calibration now caps example edits per run (`_cap_changed_examples`), escapes table cells so pipes and newlines round-trip losslessly, and records the actual routed provider in `TRIAGE_CALIBRATION.md`.

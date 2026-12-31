@@ -161,3 +161,51 @@ async def test_postcommit_cancellation_never_compensates_durable_vectors(
     row = (await rows(db, "knowledge_units"))[0]
     assert row["qdrant_id"] != old_id
     assert qdrant.retrieve("knowledge_base", [row["qdrant_id"]]), "durable batch compensated"
+
+
+async def test_cancel_before_commit_reaches_caller_when_teardown_fails(
+    owned_storage, tmp_path, monkeypatch,
+):
+    """A cancellation during the batch upserts, with the owned connection
+    close also raising, must reach the caller as a cancellation (#4325)."""
+    from genesis.knowledge.manifest import ManifestManager
+    from genesis.knowledge.processors.registry import ContentProcessorRegistry
+    from genesis.knowledge.processors.text import TextProcessor
+
+    store, db, qdrant = owned_storage
+    units = [KnowledgeUnit(domain="owned", concept=f"concept-{i}", body=f"owned body {i}")
+             for i in range(2)]
+    registry = ContentProcessorRegistry()
+    registry.register_extensions(TextProcessor(), [".txt"])
+    distillation = MagicMock(last_extraction_ratio=1.0)
+    distillation.distill = AsyncMock(return_value=units)
+    manifest = ManifestManager(root=tmp_path / "manifest")
+    orch = KnowledgeOrchestrator(registry=registry, distillation=distillation, manifest=manifest)
+    source = tmp_path / "source.txt"
+    source.write_text("Owned source with deterministic extracted units.")
+    actual_db = connection.get_raw_db
+
+    @contextlib.asynccontextmanager
+    async def close_error(path):
+        try:
+            async with actual_db(path) as own:
+                yield own
+        finally:
+            raise OSError("owned teardown error")
+
+    monkeypatch.setattr(connection, "get_raw_db", close_error)
+    actual_upsert = memory_mcp.knowledge.upsert
+    calls = 0
+
+    async def cancelled_upsert(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise asyncio.CancelledError("owned cancel during upsert")
+        return await actual_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(memory_mcp.knowledge, "upsert", cancelled_upsert)
+    with pytest.raises(asyncio.CancelledError):
+        await orch.ingest_source(str(source), project_type="owned")
+    if _BACKGROUND_COMPENSATIONS:
+        await asyncio.gather(*list(_BACKGROUND_COMPENSATIONS))

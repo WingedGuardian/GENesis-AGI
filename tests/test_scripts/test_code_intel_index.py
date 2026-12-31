@@ -1175,10 +1175,13 @@ def test_triggers_enqueue_markers_and_do_not_spawn():
         "scripts/setup_claude_config.py",
         "scripts/hooks/post-commit",
         "scripts/install.sh",
-        "src/genesis/surplus/jobs/gitnexus.py",
+        "scripts/deploy_code_only.sh",
+        "scripts/disk_reclaim.py",
     ):
         text = (_REPO_ROOT / rel).read_text()
         assert "index_marker" in text, f"{rel} must enqueue a marker"
+        assert ('tools="cbm"' if rel.endswith(".py") else "--tools cbm") in text
+        assert "tools both" not in text and 'tools="both"' not in text
         assert "code_intel_index.sh" not in text, (
             f"{rel} must NOT spawn the entrypoint directly — enqueue a marker"
         )
