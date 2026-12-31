@@ -51,6 +51,7 @@ readers:
   - scripts/guardian-gateway.sh
   - scripts/cc-slot.sh
   - scripts/backup.sh
+  - scripts/restore.sh
 allowlist:
   - src/genesis/guardian/credential_bridge.py
 ```
@@ -79,5 +80,8 @@ allowlist:
 - `scripts/backup.sh` — reads `~/.genesis/cc_oauth_token.env` (§8) to encrypt it
   into the backup's `creds/` payload, so a rebuild can restore it; it never
   injects the token anywhere.
+- `scripts/restore.sh` — places the decrypted `cc_oauth_token.env` back at
+  `~/.genesis/cc_oauth_token.env` (§8, mode 0600, keeping existing unless `--force`);
+  it never injects the token anywhere.
 - `guardian/credential_bridge.py` (allowlist) — the loader/propagator home
   (`load_cc_oauth_token`, `_CC_TOKEN_SOURCE`), not a business consumer.

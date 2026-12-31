@@ -1802,9 +1802,10 @@ if [ -d "$_CLAUDE_SRC_DIR" ] || [ -f "$BACKUP_DIR/claude_history/history.jsonl.g
             fi
             [ -n "${_claude_modes_dec:-}" ] && rm -f -- "$_claude_modes_dec"
         fi
+        declare -A _claude_planned=()
         _restore_claude_item() {
             local src="$1" rel="$2"
-            local _claude_bad=false _seg dst _claude_dir _claude_aside _orig_mode
+            local _claude_bad=false _claude_file_in_way=false _seg dst _claude_dir _claude_aside _orig_mode _owner_mode _claude_p
             local -a _claude_parts=()
             case "$rel" in ''|/*|*/|*[[:cntrl:]]*) _claude_bad=true ;; esac
             $_claude_bad || IFS='/' read -r -a _claude_parts <<< "$rel"
@@ -1823,10 +1824,19 @@ if [ -d "$_CLAUDE_SRC_DIR" ] || [ -f "$BACKUP_DIR/claude_history/history.jsonl.g
             _claude_dir="$_CLAUDE_TARGET"
             for _seg in "${_claude_parts[@]:0:${#_claude_parts[@]}-1}"; do
                 _claude_dir="$_claude_dir/$_seg"
-                [ -L "$_claude_dir" ] && _claude_bad=true
+                if [ -L "$_claude_dir" ]; then
+                    _claude_bad=true
+                elif [ -e "$_claude_dir" ] && [ ! -d "$_claude_dir" ]; then
+                    _claude_file_in_way=true
+                fi
             done
             if $_claude_bad || [ -L "$dst" ]; then
                 warn "claude config: $rel runs through a symlink; skipped"
+                return 0
+            fi
+            if $_claude_file_in_way || [ -d "$dst" ] || [ -n "${_claude_planned[$rel]:-}" ]; then
+                log "WARNING: claude config: $rel kept conflict — parent or target already exists with the other layout (both layouts stay in the backup)"
+                _CLAUDE_KEPT=$(( _CLAUDE_KEPT + 1 ))
                 return 0
             fi
             if [ -e "$dst" ] && [ ! -f "$dst" ]; then
@@ -1852,25 +1862,41 @@ if [ -d "$_CLAUDE_SRC_DIR" ] || [ -f "$BACKUP_DIR/claude_history/history.jsonl.g
             if $DRY_RUN; then
                 log "Claude config: would restore $rel → $dst"
                 _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
+                _claude_p="$(dirname -- "$rel")"
+                while [ "$_claude_p" != "." ] && [ "$_claude_p" != "/" ]; do
+                    _claude_planned[$_claude_p]=1
+                    _claude_p="$(dirname -- "$_claude_p")"
+                done
                 return 0
             fi
             mkdir -p "$(dirname "$dst")" || { warn "claude config: cannot create the directory for $rel"; return 0; }
             decrypt_file "$src" "$dst" || { warn "claude config decrypt failed: $rel"; return 0; }
             _orig_mode="${_CLAUDE_MODES[$rel]:-}"
             if [ -n "$_orig_mode" ]; then
-                chmod "$_orig_mode" "$dst" 2>/dev/null || warn "claude config: could not restore mode $_orig_mode on $rel"
+                _owner_mode="$(printf '%o' $(( 8#$_orig_mode & 8#0700 )))"
+                chmod "$_owner_mode" "$dst" 2>/dev/null || warn "claude config: could not restore mode $_owner_mode on $rel"
             elif [[ "$rel" == hooks/* ]] && head -c 2 "$dst" 2>/dev/null | grep -qx '#!'; then
                 chmod u+x "$dst" 2>/dev/null || true
             fi
             _CLAUDE_RESTORED=$(( _CLAUDE_RESTORED + 1 ))
         }
         if [ -d "$_CLAUDE_SRC_DIR" ]; then
+            _claude_by_depth() {
+                local f rel stripped
+                while IFS= read -r -d '' f; do
+                    rel="${f#"$_CLAUDE_SRC_DIR"/}"
+                    [ "$rel" = "modes.manifest.gpg" ] && continue
+                    rel="${rel%.gpg}"
+                    stripped="${rel//\//}"
+                    printf '%06d\t%s\0' "$(( ${#rel} - ${#stripped} ))" "$f"
+                done < <(find "$_CLAUDE_SRC_DIR" -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
+            }
             while IFS= read -r -d '' src; do
+                src="${src#*$'\t'}"
                 rel="${src#"$_CLAUDE_SRC_DIR"/}"
-                [ "$rel" = "modes.manifest.gpg" ] && continue
                 rel="${rel%.gpg}"
                 _restore_claude_item "$src" "$rel"
-            done < <(find "$_CLAUDE_SRC_DIR" -type f -name '*.gpg' ! -path '*/unopenable/*' -print0 2>/dev/null)
+            done < <(_claude_by_depth | sort -z -t $'\t' -k1,1r -k2,2)
         fi
         if [ -f "$BACKUP_DIR/claude_history/history.jsonl.gpg" ]; then
             _restore_claude_item "$BACKUP_DIR/claude_history/history.jsonl.gpg" "history.jsonl"
@@ -2247,6 +2273,67 @@ if [ -d "$CREDS_SRC_DIR" ]; then
         log "Creds: $_CREDS_STAGED file(s) decrypted → $CREDS_STAGE (staged, NOT auto-placed)"
         log "      Move into place manually (ssh/ → ~/.ssh/, gh_hosts.yml → ~/.config/gh/hosts.yml, etc.)."
     fi
+    # Place the five per-install keys back to their live paths (#5298), keeping
+    # every other credential staged as above. Never follow a symlink; preserve
+    # existing files unless --force (which keeps a displaced copy first).
+    _creds_core_home="$(_backup_core_home)"
+    _creds_stamp="${_IDENTITY_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
+    _prev_key_umask="$(umask)"; umask 077
+    for _kspec in \
+        "boundary_key:${_creds_core_home}" \
+        "internal_api_token:${_creds_core_home}" \
+        "cc_oauth_token.env:${HOME}/.genesis" \
+        "flask_secret_key:${HOME}/.genesis" \
+        "vnc_passwd:${HOME}/.genesis"; do
+        _kname="${_kspec%%:*}"
+        _kdir="${_kspec#*:}"
+        _kdst="${_kdir}/${_kname}"
+        if $DRY_RUN; then
+            [ -f "$CREDS_SRC_DIR/${_kname}.gpg" ] || continue
+        else
+            _ksrc="$CREDS_STAGE/${_kname}"
+            [ -f "$_ksrc" ] || continue
+        fi
+        if [ -L "$_kdir" ] || [ -L "$_kdst" ]; then
+            warn "Creds: $_kname destination $_kdst runs through a symlink; skipped"
+            continue
+        fi
+        if [ -e "$_kdst" ] && [ ! -f "$_kdst" ]; then
+            warn "Creds: $_kname destination $_kdst is not a regular file; skipped"
+            continue
+        fi
+        if [ -f "$_kdst" ]; then
+            if ! $FORCE; then
+                log "Creds: $_kname is already at $_kdst; kept (--force replaces it, keeping a copy)"
+                continue
+            fi
+            _k_aside="$(_backup_core_home)/restore-displaced/$_creds_stamp/creds"
+            if $DRY_RUN; then
+                log "Creds: would move the local $_kname aside to $_k_aside/$_kname"
+            elif ! { mkdir -p -- "$_k_aside" && chmod 0700 "$_k_aside" && cp -p -- "$_kdst" "$_k_aside/$_kname"; }; then
+                warn "Creds: could not keep a copy of $_kname; not replaced"
+                continue
+            else
+                log "Creds: the replaced $_kname is kept at $_k_aside/$_kname"
+            fi
+        fi
+        if $DRY_RUN; then
+            log "Creds: would place $_kname → $_kdst (mode 0600)"
+            continue
+        fi
+        if ! mkdir -p -- "$_kdir"; then
+            warn "Creds: cannot create directory $_kdir for $_kname"
+            continue
+        fi
+        _ktmp="$(mktemp -p "$_kdir" ".${_kname}.restore.XXXXXXXX" 2>/dev/null || true)"
+        if [ -n "$_ktmp" ] && cp -- "$_ksrc" "$_ktmp" && chmod 0600 "$_ktmp" && mv -f -- "$_ktmp" "$_kdst"; then
+            log "Creds: placed $_kname → $_kdst (0600)"
+        else
+            [ -n "$_ktmp" ] && rm -f -- "$_ktmp"
+            warn "Creds: failed to place $_kname → $_kdst"
+        fi
+    done
+    umask "$_prev_key_umask"
     # The card vault: one archive, decrypted here (never by the loop above) and
     # only after its checks, so a refused archive never leaves a plaintext copy
     # behind. It comes from this restore's source: an off-site pull reads the

@@ -210,10 +210,39 @@ _backup_tier2_put() {
             }
             ;;
         claude_backup/claude_backup.tar)
-            tar -tf "$source" >/dev/null 2>&1 || {
-                log "WARNING: snapshot claude_backup archive is not a readable tar"
+            local _cb_verify_dir _cb_prev_umask _cb_member _cb_ok=true _cb_count=0
+            _cb_prev_umask="$(umask)"
+            umask 077
+            _cb_verify_dir="$(mktemp -d -p "$_T2_VERIFY_DIR" claude-verify.XXXXXXXX)" || {
+                umask "$_cb_prev_umask"
+                log "WARNING: cannot create private staging dir to verify snapshot claude_backup archive"
                 return 1
             }
+            if ! tar -xf "$source" -C "$_cb_verify_dir" >/dev/null 2>&1; then
+                rm -rf -- "$_cb_verify_dir"
+                umask "$_cb_prev_umask"
+                log "WARNING: snapshot claude_backup archive is not a readable tar"
+                return 1
+            fi
+            while IFS= read -r -d '' _cb_member; do
+                if [ "$_cb_member" = "//find-failed" ] || [ ! -f "$_cb_member" ] || [ -L "$_cb_member" ]; then
+                    _cb_ok=false
+                    break
+                fi
+                _cb_count=$(( _cb_count + 1 ))
+                if ! printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
+                    "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" \
+                    decrypt-backup-stream "$_cb_member" >/dev/null 2>&1; then
+                    _cb_ok=false
+                    break
+                fi
+            done < <(_backup_find_checked "$_cb_verify_dir" -name '*.gpg')
+            rm -rf -- "$_cb_verify_dir"
+            umask "$_cb_prev_umask"
+            if ! $_cb_ok || [ "$_cb_count" -eq 0 ]; then
+                log "WARNING: snapshot claude_backup archive member cannot be read with the current passphrase"
+                return 1
+            fi
             ;;
     esac
     backend_put_atomic_new "$source" "$target" "$_T2_VERIFY_DIR" || true
