@@ -836,3 +836,42 @@ def test_the_transport_fault_BEHAVES_correctly_across_overlapping_requests():
     assert r.stdout.strip().endswith("OK"), (
         "the fetch state machine disagreed with the expected transport faults:\n" + r.stdout
     )
+
+
+# ── The spec part (/api/genesis/zero-drop/specs) ──────────────────────────────
+
+
+def test_the_spec_route_is_registered_on_the_blueprint():
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)
+    assert "/api/genesis/zero-drop/specs" in {str(r) for r in app.url_map.iter_rules()}
+
+
+def test_the_spec_route_reports_unavailable_when_not_bootstrapped(client):
+    with patch("genesis.runtime.GenesisRuntime.instance", return_value=_rt(bootstrapped=False)):
+        body = client.get("/api/genesis/zero-drop/specs").get_json()
+    assert body["status"] == "unavailable" and "unknown, not empty" in body["reason"]
+
+
+def test_the_tab_and_the_tool_return_the_one_assemblers_output(client):
+    # A-14: both surfaces call build_spec_list, so for one moment they are equal.
+    import asyncio
+
+    from genesis.mcp.health import spec_tools
+
+    calls = []
+    sentinel = {"computed_at": "t", "counts": {"total": 0}, "specs": []}
+
+    async def assembler(db, *, now=None, state=None):
+        calls.append(db)
+        return dict(sentinel)
+
+    db = object()
+    with (
+        patch("genesis.runtime.GenesisRuntime.instance", return_value=_rt(db)),
+        patch("genesis.session_awareness.spec_list.build_spec_list", assembler),
+    ):
+        tab = client.get("/api/genesis/zero-drop/specs").get_json()
+        tool = asyncio.run(spec_tools._impl_spec_list(db, now=None))
+    assert tab == tool == sentinel
+    assert calls == [db, db]

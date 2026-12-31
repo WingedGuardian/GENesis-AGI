@@ -510,6 +510,9 @@ async def build_spec_list(db, *, now: datetime | None = None, state: str | None 
     )
     return {
         "computed_at": now.isoformat(),
+        # The display order of `counts`: a JSON object's keys get sorted on the
+        # way out (Flask's default), so the order travels as its own list.
+        "states": list(STATES),
         "folders": scanned["folders"],
         "links": {k: links[k] for k in ("trusted", "reason", "last_read", "last_complete")},
         "counts": counts,

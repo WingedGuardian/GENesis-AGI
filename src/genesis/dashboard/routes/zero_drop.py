@@ -55,3 +55,27 @@ async def zero_drop_view():
 
     view = await build_view(rt.db, now=datetime.now(UTC), findings_limit=limit)
     return jsonify(view)
+
+
+@blueprint.route("/api/genesis/zero-drop/specs")
+@_async_route
+async def zero_drop_specs():
+    """The spec part of the tab: every spec by state, its PRs and plans, strays.
+
+    Its own endpoint and builder: the morning report calls ``build_view`` only,
+    so this part (which lists specs by name, an owner exception to the
+    counts-only rule above) never reaches it. Same data as the ``spec_list``
+    tool, from the same assembler.
+    """
+    from genesis.runtime import GenesisRuntime
+    from genesis.session_awareness.spec_list import build_spec_list
+
+    rt = GenesisRuntime.instance()
+    if not rt.is_bootstrapped or rt.db is None:
+        return jsonify(
+            {
+                "status": "unavailable",
+                "reason": "runtime not bootstrapped — the spec list is unknown, not empty",
+            }
+        )
+    return jsonify(await build_spec_list(rt.db, now=datetime.now(UTC)))
