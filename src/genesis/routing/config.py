@@ -840,6 +840,9 @@ _FALLBACK_RULES: dict[str, dict[str, _Rule]] = {
         "keep_alive": _Rule(
             "neutral", "how long a local model stays loaded: changes neither the call nor its cost"
         ),
+        "data_policy": _Rule(
+            "neutral", "the base value is used, so a rejected overlay cannot turn the egress scrub off"
+        ),
     },
     "call_sites": {
         "chain": _Rule("chain", "which providers the site may call, and in what order"),
@@ -1474,6 +1477,32 @@ def _detect_mislabeled_free_openrouter(
     return findings
 
 
+_DATA_POLICIES = frozenset({"local", "no_train", "trains"})
+_LOCAL_PROVIDER_TYPES = frozenset({"ollama", "lmstudio"})
+_data_policy_warned: set[tuple[str, str]] = set()
+
+
+def _data_policy(provider: str, value: object, ptype: object, is_free: bool) -> str | None:
+    """A provider's ``data_policy``. A free provider with none, any provider
+    with an unknown value, and ``local`` on a provider type that sends text off
+    this machine all read as ``trains`` (one warning each per process), so no
+    config, overlay or typo can turn the egress scrub off for a hosted provider."""
+    if value is None:
+        if not is_free:
+            return None
+        reason = "free provider sets no data_policy"
+    elif value not in _DATA_POLICIES:
+        reason = f"unknown data_policy {value!r}"
+    elif value == "local" and ptype not in _LOCAL_PROVIDER_TYPES:
+        reason = f"data_policy local on a {ptype} provider"
+    else:
+        return value
+    if (provider, reason) not in _data_policy_warned:
+        _data_policy_warned.add((provider, reason))
+        logger.warning("Provider '%s': %s; treated as trains", provider, reason)
+    return "trains"
+
+
 def _parse_daily_limit(provider: str, key: str, value) -> int | None:
     """Validate a daily-budget limit at PARSE time, so the hot-path
     ``exhausted()`` comparison can trust the type. Env expansion / quoted
@@ -1623,11 +1652,12 @@ def _parse(raw: dict, *, check_api_keys: bool = True) -> RoutingConfig:
         if params is not None and not isinstance(params, dict):
             msg = f"{where}: params must be a mapping or null, got {params!r}"
             raise ValueError(msg)
+        is_free = _flag(where, "free", p.get("free", False))
         cfg = ProviderConfig(
             name=name,
             provider_type=p["type"],
             model_id=p["model"],
-            is_free=_flag(where, "free", p.get("free", False)),
+            is_free=is_free,
             rpd_limit=_parse_daily_limit(name, "rpd_limit", p.get("rpd_limit")),
             tpd_limit=_parse_daily_limit(name, "tpd_limit", p.get("tpd_limit")),
             # A number, not only an integer: 0.5 means one call per two minutes.
@@ -1638,6 +1668,7 @@ def _parse(raw: dict, *, check_api_keys: bool = True) -> RoutingConfig:
             enabled=True,
             profile=_optional_str(where, "profile", p.get("profile")),
             params=params,
+            data_policy=_data_policy(name, p.get("data_policy"), p["type"], is_free),
         )
 
         # Keyless providers stay registered with has_api_key=False. The

@@ -299,6 +299,13 @@ def _load_profile_registry():
     return _PROFILE_REGISTRY
 
 
+def scrubs_before_send(cfg) -> bool:
+    """Whether a call to this provider is scrubbed first (spec AM-7): one that
+    may keep what it receives, or any free provider not on this machine."""
+    policy = getattr(cfg, "data_policy", None)
+    return policy == "trains" or (cfg.is_free and policy != "local")
+
+
 class LiteLLMDelegate:
     """CallDelegate implementation using litellm.acompletion().
 
@@ -423,6 +430,40 @@ class LiteLLMDelegate:
                 reached_provider=False,
             )
         cfg = self._config.providers[provider]
+        restore = None
+        if scrubs_before_send(cfg):
+            # Before anything is sent to a provider that may keep it (spec D24,
+            # AM-7). A scrub that cannot run, or leaves a credential behind,
+            # sends nothing: 400 with reached_provider=False moves the router to
+            # the next provider without a breaker or daily-budget mark (D25).
+            try:
+                from genesis.security.egress_scrub import ScrubFailed, prepare_for_send
+            except Exception as exc:  # the scrub module did not load: send nothing (D25)
+                logger.error("Egress scrub module did not load; nothing sent to %s", provider, exc_info=True)
+                return CallResult(
+                    success=False,
+                    error=f"scrub failed: scrub module did not load ({type(exc).__name__})",
+                    status_code=400,
+                    reached_provider=False,
+                    scrub_refused=True,
+                )
+            try:
+                prepared = await asyncio.to_thread(prepare_for_send, messages, provider)
+            except ScrubFailed as exc:
+                logger.warning("Egress scrub failed for %s (%s); nothing sent", provider, exc.cause)
+                return CallResult(
+                    success=False,
+                    error=f"scrub failed: {exc.cause}",
+                    status_code=400,
+                    reached_provider=False,
+                    scrub_refused=True,
+                    scrub_withheld=exc.withheld,
+                )
+            if prepared is not None:
+                from genesis.security.egress_scrub import log_counts
+
+                messages, restore = prepared
+                log_counts(provider, restore)
         model_string = _build_model_string(cfg)
         api_key = _resolve_api_key(cfg.provider_type)
 
@@ -515,6 +556,11 @@ class LiteLLMDelegate:
             if rejections:
                 raise _RejectedRequest
             content = response.choices[0].message.content
+            if restore is not None:
+                from genesis.security.egress_scrub import log_altered
+
+                content = restore(content)
+                log_altered(provider, restore)
             usage = getattr(response, "usage", None)
             # Extract provider-level prompt cache info when available
             cache_read = 0

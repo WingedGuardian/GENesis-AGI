@@ -1,0 +1,18 @@
+# Egress scrub: what happens to a model call's messages before they go to a
+# provider that may keep them (a provider whose data_policy is `trains`, or a
+# free provider that is not `local`; see config/model_routing.yaml).
+#
+# mode:
+#   enforce      (default) credentials, secrets.env values and card numbers are
+#                replaced for good; locations, emails, phone numbers, private
+#                addresses, SSNs, this install's fingerprints and the names in
+#                ~/.genesis/config/SCRUB_NAMES.txt become placeholders that are
+#                put back in the answer. A call whose scrub fails is not sent.
+#   report_only  counts what would be replaced, logs the counts, sends the text
+#                unchanged.
+#   off          no scrub. Write it quoted ('off'): bare off is YAML false,
+#                which is invalid and enforces.
+# An invalid value is read as enforce. GENESIS_EGRESS_SCRUB_DISABLED=1 reads as
+# off. Change it with settings_update (domain egress_scrub); read on every call,
+# no restart. Install overrides go in ~/.genesis/config/egress_scrub.local.yaml.
+mode: enforce

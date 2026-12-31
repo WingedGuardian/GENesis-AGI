@@ -49,16 +49,24 @@ def available() -> bool:
 
 def scrub_prose(text: str | None) -> tuple[str | None, bool]:
     """``(scrubbed, failed)``; a missing or failing policy withholds."""
+    out, status = scrub_prose_status(text)
+    return out, status != "ok"
+
+
+def scrub_prose_status(text: str | None) -> tuple[str | None, str]:
+    """``(scrubbed, status)``. ``ok``: the text to send. ``withheld``: the policy
+    ran and this text may not leave. ``error``: the policy is missing or failed,
+    so it says nothing about this text."""
     from genesis.transcript_analytics import scrub
 
     if not text:
-        return text, False
+        return text, "ok"
     if scrub._scrub is None or scrub._label_kind is None or _STRUCTURE is None:
-        return None, True
+        return None, "error"
     try:
         out = scrub._scrub(text)
         if out is None or out == scrub._PLACEHOLDER:
-            return None, True
+            return None, "error"  # the policy returns its placeholder when it raises
         # scrub_json redacts a member by its key's name; without JSON decoding,
         # do the same to members as written (escaped ones included).
         out = _redact_members(out, scrub._label_kind)
@@ -79,14 +87,15 @@ def scrub_prose(text: str | None) -> tuple[str | None, bool]:
             ("\\v", "\v"),
         ):
             decoded = decoded.replace(escape, char)
-        if decoded != out and (
-            scrub._scrub(decoded) != decoded
-            or _redact_members(decoded, scrub._label_kind) != decoded
-        ):
-            return None, True
+        if decoded != out:
+            again = scrub._scrub(decoded)
+            if again is None or again == scrub._PLACEHOLDER:
+                return None, "error"
+            if again != decoded or _redact_members(decoded, scrub._label_kind) != decoded:
+                return None, "withheld"
     except Exception:  # noqa: BLE001 - any failure means: do not send text
-        return None, True
-    return out, False
+        return None, "error"
+    return out, "ok"
 
 
 _SIGNED_QUERY_RE = re.compile(

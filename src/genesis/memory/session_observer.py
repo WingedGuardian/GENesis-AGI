@@ -208,6 +208,7 @@ class ProcessingResult:
     invalid_lines: int = 0  # unparseable lines, dropped
     aged_out: int = 0  # waited longer than backlog_max_age_days, dropped at settle
     memory_lookups_skipped: int = 0  # memory-tool observations, dropped at load
+    scrub_withheld: int = 0  # every provider refused the batch at the egress scrub; dropped
 
 
 def _sessions_dir() -> Path:
@@ -484,6 +485,7 @@ async def process_pending_observations(
                         observations.append(obs)
                     else:  # unreadable, or JSON that is not an observation
                         invalid += 1
+                withheld_before = result.scrub_withheld
                 if observations and not await _send_batch(
                     observations, session.session_id, store=store, router=router,
                     result=result, timeout_s=MAX_PROCESSING_TIME_S - elapsed,
@@ -500,7 +502,8 @@ async def process_pending_observations(
                 # it was an observation. Count its invalid lines once, now.
                 result.invalid_lines += invalid
                 position += len(chunk)
-                result.observations_sent += len(observations)
+                if result.scrub_withheld == withheld_before:
+                    result.observations_sent += len(observations)
                 sent_upto[session.processing_path] = position
                 _FAILED_RUNS.pop(name, None)
             if (
@@ -527,9 +530,11 @@ async def process_pending_observations(
     result.elapsed_s = time.monotonic() - start
     logger.info(
         "Session observer: read %d, sent %d, kept %d, invalid %d, aged out %d, "
-        "memory lookups skipped %d; %d notes stored, %d LLM calls, %d errors (%.1fs)",
+        "memory lookups skipped %d, withheld %d; %d notes stored, %d LLM calls, "
+        "%d errors (%.1fs)",
         result.observations_read, result.observations_sent, result.observations_kept,
         result.invalid_lines, result.aged_out, result.memory_lookups_skipped,
+        result.scrub_withheld,
         result.notes_stored, result.llm_calls, result.errors, result.elapsed_s,
     )
     return result
@@ -760,7 +765,9 @@ async def _send_batch(
     the asked-for JSON, so the caller keeps the batch. That kept batch, in the
     session's backlog file, is the only retry path: the call asks the router
     not to dead-letter an exhausted chain, which would store the same batch a
-    second time.
+    second time. True for a batch every provider refused at the egress scrub:
+    it is counted in ``scrub_withheld`` and dropped, since it would be refused
+    again on every run.
     A note that fails to store is counted and skipped: the call itself
     succeeded, so re-sending the batch would repeat the notes that did store.
     """
@@ -786,6 +793,16 @@ async def _send_batch(
         result.errors += 1
         return False
     result.llm_calls += 1
+    if not response.success and getattr(response, "scrub_withheld", False) is True:
+        # Every provider refused this text at the egress scrub, and it would be
+        # refused the same way on every later run: drop the batch and count it
+        # (spec AM-21), rather than hold up this session as a provider failure.
+        logger.warning(
+            "Session observer dropped %d observations the egress scrub withheld",
+            len(observations),
+        )
+        result.scrub_withheld += len(observations)
+        return True
     if not response.success:
         logger.warning("Session observer LLM call failed: %s", response.error)
         result.errors += 1
