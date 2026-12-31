@@ -70,6 +70,7 @@ from genesis.session_awareness.repo_pulse_gh import (
     list_pr_files,
     resolve_default_branch,
 )
+from genesis.session_awareness.spec_links import run_link_read
 
 CURSOR_FILENAME = "cursor.json"
 LOCK_FILENAME = "pulse.lock"
@@ -713,6 +714,7 @@ async def _run_locked(
     # NEVER touches the cursor and writes only the fetch cache. A failure is
     # surfaced on the run row's detail (this module reports via DB telemetry, not
     # logging).
+    open_listing: dict = {}
     if knob_bool(cfg, "open_pr_enabled"):
         try:
             open_listing = await list_open_prs(limit=knob_int(cfg, "max_open_prs"))
@@ -731,6 +733,19 @@ async def _run_locked(
                 )
         except Exception as exc:  # never break the merged lanes / _record_run
             detail_notes.append(f"open_pr_lane_failed: {str(exc)[:120]}")
+
+    # ── Spec link lane (spec-tracking spec, Part C) ───────────────────────────
+    # Placed beside the open-PR lane, above the merged lanes' early returns, for
+    # the same reason: a link changes when a PR opens or closes, not only when
+    # one merges. It writes only the link table and its own record file, never
+    # this run's row (the record carries its outcome), and it is gated by the
+    # worker's own mode and kill switch only (`_run` has already returned for
+    # both). Its own guard: nothing here may skip the lanes below.
+    try:
+        link_repo = open_listing.get("repo")
+        await run_link_read(db_path, root, repo=link_repo if isinstance(link_repo, str) else None)
+    except Exception:  # noqa: BLE001 — run_link_read records its own failures
+        pass
 
     reconciled = await _reconcile(db_path, now_iso)
     if reconciled:

@@ -2887,6 +2887,21 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         version         INTEGER NOT NULL DEFAULT 0
     )
     """,
+    # Pull requests that name a spec in a `Spec:` line. Written only by the
+    # repo-pulse worker, which replaces every row from one complete GitHub read
+    # per run; `read_id` names that read, so a reader can tell these rows from
+    # an older set (a restore, a run killed before it recorded the read).
+    "spec_pr_links": """
+    CREATE TABLE IF NOT EXISTS spec_pr_links (
+        repo            TEXT NOT NULL,
+        spec_name       TEXT NOT NULL,
+        pr_number       INTEGER NOT NULL,
+        pr_state        TEXT NOT NULL CHECK (pr_state IN ('open','merged','closed')),
+        merged_at       TEXT,
+        read_id         TEXT NOT NULL,
+        PRIMARY KEY (repo, spec_name, pr_number)
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
