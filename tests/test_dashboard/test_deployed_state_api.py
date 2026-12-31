@@ -58,7 +58,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(ds, "collect", collect)
     route.invalidate()
     app = Flask(__name__)
-    app.secret_key = "test-secret-key"
+    app.secret_key = "test-secret-key"  # pragma: allowlist secret
     app.register_blueprint(blueprint)
     app.config["TESTING"] = True
     c = app.test_client()
