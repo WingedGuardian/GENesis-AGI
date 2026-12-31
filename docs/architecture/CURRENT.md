@@ -5693,6 +5693,14 @@ verified: 9a95483a8e7f 2026-10-09
   provider override can still lead with Pro. Standalone single-provider defaults
   and the sole validated novelty suppressor retain Pro. Model identity remains
   recorded per judgment; comparisons across providers require that attribution.
+- **Free Groq lanes (2026-12-30)**: three Groq free-tier models, each its own
+  provider entry at 10 requests a minute, 100 a day and 200,000 tokens a day:
+  `groq-free` (gpt-oss-120b), `groq-qwen-free` (qwen3.8-27b) and
+  `groq-oss20b-free` (gpt-oss-20b). The session observer leads on
+  `groq-oss20b-free` and no longer lists the other two, and entity adjudication
+  starts on `groq-qwen-free` then `groq-oss20b-free`, so neither spends
+  `groq-free`, which reflection and the small jobs need. NVIDIA NIM providers
+  stay defined but are in no shipped chain; a local overlay may add one.
 - **Provider health evidence**: NVIDIA's `/v1/models` catalog is supported
   but observational only; success, failure and probe exceptions do not mutate
   its breakers. Probe support, credential presence and breaker authority are
