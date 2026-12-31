@@ -271,7 +271,7 @@ def _emit_tracked(out: BoundedStdout, text: str, block: str) -> bool:
     # Every recalled line passes here, from the server engine and the local fallback alike. Claude Code keeps this
     # hook's output as its own record of the turn, where the secret-redaction plugin cannot reach it, so known
     # secrets.env values (a credential captured into memory, say) are replaced here, at the source.
-    out.emit(redact_secret_values(text, partial=True), block=block)
+    out.emit(redact_secret_values(text, partial=True, strict=_RECALL_ONLY), block=block)
     _RECALL_LANDED = True
     return True
 
@@ -297,6 +297,7 @@ def _announce_cut() -> None:
 
 # Recall delegation to the genesis-server engine (thin-client flip). The hook
 # posts each prompt here; recall logic lives server-side in exactly one place.
+_RECALL_ONLY = "--recall-only" in sys.argv
 _HOOK_MODE = os.environ.get("GENESIS_PROACTIVE_HOOK_MODE", "server").strip().lower()
 # A background task's completion notice is not the owner's prompt: its text is
 # notification boilerplate, and recall on it mostly matched stored notification
@@ -390,6 +391,11 @@ def _sqlite_connect(
         if remaining <= 0:
             raise _RunBudgetExpired
     effective_timeout = timeout if remaining is None else min(timeout, remaining)
+    if _RECALL_ONLY:
+        if uri:
+            raise sqlite3.OperationalError("expected local database path")
+        db_path = Path(db_path).absolute().as_uri() + "?mode=ro"
+        uri = True
     conn = sqlite3.connect(str(db_path), timeout=effective_timeout, uri=uri)
     # WAL + NORMAL: a commit no longer fsyncs. An fsync is an uninterruptible
     # wait, which even the hard stop cannot cut short (the process cannot exit
@@ -2225,6 +2231,13 @@ async def _run(prompt: str, session_id: str = "", *, process_age_s: float = 0.0)
     )
     try:
         async with asyncio.timeout_at(loop_deadline):
+            if _RECALL_ONLY:
+                if _HOOK_MODE != "off" and not _TURN_SKIPPED:
+                    text = peer_body(prompt) if kind == "peer_message" else prompt
+                    await _recall(prompt, "", _flush_deferred, kind=kind, deadline=deadline,
+                                  recall_text=text, keywords=_extract_keywords(text), file_keywords=[],
+                                  recent_files=[], start=time.monotonic(), heartbeat_ms=0.0)
+                return
             await _run_body(
                 prompt,
                 session_id,
@@ -2360,6 +2373,17 @@ async def _run_body(
         _flush_deferred()
         return
 
+    await _recall(prompt, session_id, _flush_deferred, kind=kind, deadline=deadline,
+                  recall_text=recall_text, keywords=keywords, file_keywords=file_keywords,
+                  recent_files=recent_files, start=start, heartbeat_ms=heartbeat_ms)
+
+
+async def _recall(
+    prompt: str, session_id: str, _flush_deferred: Callable[[], None], *,
+    kind: str, deadline: float | None, recall_text: str, keywords: list[str],
+    file_keywords: list[str], recent_files: list[str], start: float, heartbeat_ms: float,
+) -> None:
+    """Shared server and local retrieval. External callers stop at output delivery."""
     # Skip recall only when there's nothing to search on (prompt has no
     # keywords AND no file context) — parity with the old merged-keyword gate.
     #
@@ -2384,7 +2408,7 @@ async def _run_body(
     # Self-heal: ensure knowledge_units has retrieved_count column (once)
     _PHASES.mark("migration")
     _SENTINEL = Path.home() / ".genesis" / ".knowledge_retrieved_count_migrated"
-    if not _SENTINEL.exists():
+    if not _RECALL_ONLY and not _SENTINEL.exists():
         try:
             migrated = _ensure_knowledge_retrieved_count(_DB_PATH, deadline=deadline)
         except Exception as exc:
@@ -2398,14 +2422,16 @@ async def _run_body(
         return
 
     _PHASES.mark("suppress")
-    suppress_ids = _compute_suppress_ids(session_id)
+    suppress_ids = frozenset() if _RECALL_ONLY else _compute_suppress_ids(session_id)
     now_iso = datetime.now(UTC).isoformat()
 
     # ── Delegated recall: server engine (default) with FTS5 fallback ─
     server_data: dict | None = None
     server_ms: float | None = None
     server_reason: str | None = None
-    if _HOOK_MODE != "local":
+    # Do not send a new client's prompt or the internal bearer to a remote override.
+    local_endpoint = re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", _SERVER_BASE)
+    if _HOOK_MODE != "local" and (not _RECALL_ONLY or local_endpoint):
         _PHASES.mark("server")
         _t_srv = time.monotonic()
         server_data, server_reason = await _call_server(
@@ -2469,7 +2495,7 @@ async def _run_body(
         embedding = server_data.get("embedding")
 
         _flush_deferred()
-        if _deadline_expired(deadline):
+        if _RECALL_ONLY or _deadline_expired(deadline):
             return
 
         _PHASES.mark("ws_measure")
@@ -2554,7 +2580,7 @@ async def _run_body(
             fused = []
 
     _flush_deferred()
-    if _deadline_expired(deadline):
+    if _RECALL_ONLY or _deadline_expired(deadline):
         return
 
     # WS-3 gate 4 (injection) shadow record — DEGRADED PATH ONLY. The server

@@ -629,3 +629,55 @@ def test_owner_text_after_a_peer_block_keeps_its_recall(fts_db: Path, tmp_path: 
     assert [r["trigger"] for r in requests] == ["human"]
     assert "Recall below" not in result.stdout
     assert _SERVER_LINE in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["server", "local", "degraded", "off"])
+def test_recall_only_external(mode, fts_db, tmp_path):
+    home = tmp_path / "isolated"
+    state = home / ".genesis"
+    state.mkdir(parents=True)
+    original = fts_db.read_bytes()
+    requests = []
+    with _stub_server({"lines": ["fixture-recall"]}, status=503 if mode == "degraded" else 200,
+                      requests=requests) as url:
+        env = dict(os.environ, HOME=str(home), GENESIS_DB_PATH=str(fts_db), GENESIS_PROACTIVE_HOOK_URL=url,
+                   GENESIS_PROACTIVE_HOOK_MODE=mode if mode != "degraded" else "server", GENESIS_CC_SESSION="0")
+        result = subprocess.run(
+            [sys.executable, "-E", "-B", str(HOOK), "--recall-only"], input=json.dumps(dict(prompt=_PROMPT)),
+            env=env, text=True, capture_output=True, check=True, timeout=18,
+        )
+    assert len(requests) == int(mode in {"server", "degraded"})
+    if requests:
+        assert requests[0]["session_id"] == ""
+    if mode == "server":
+        assert result.stdout.count("fixture-recall") == 1
+    elif mode == "off":
+        assert not result.stdout
+    else:
+        assert _FTS_CONTENT in result.stdout
+    assert original == fts_db.read_bytes()
+    assert not (state / "sessions").exists()
+    assert not (state / ".knowledge_retrieved_count_migrated").exists()
+    assert not (state / "proactive_metrics.json").exists()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_external_recall_protects_bare_values(fts_db, tmp_path, broken):
+    value = "unshaped-test-value-fixture"
+    path = tmp_path / "secrets.env"
+    if broken:
+        path.mkdir()
+    else:
+        path.write_text(f"TEST_PASSWORD={value}\n")
+    with _stub_server({"lines": [f"memory contains {value}"]}) as url:
+        env = dict(os.environ, HOME=str(tmp_path), SECRETS_PATH=str(path), GENESIS_DB_PATH=str(fts_db),
+                   GENESIS_PROACTIVE_HOOK_URL=url, GENESIS_PROACTIVE_HOOK_MODE="server", GENESIS_CC_SESSION="0")
+        result = subprocess.run(
+            [sys.executable, "-E", "-B", str(HOOK), "--recall-only"], input=json.dumps(dict(prompt=_PROMPT)),
+            env=env, text=True, capture_output=True, timeout=18,
+        )
+    assert value not in result.stdout + result.stderr
+    if broken:
+        assert "memory contains" not in result.stdout
+    else:
+        assert "[secrets.env:TEST_PASSWORD]" in result.stdout

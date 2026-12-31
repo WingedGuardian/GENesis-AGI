@@ -75,3 +75,10 @@ async def test_excludes_deprecated_and_quarantined_core(tmp_path):
         {"id": "q", "task_type": "q_core", "principle": "p", "activation_tier": "CORE", "quarantined": 1},
     ])
     assert await load_active_procedures(db) is None
+
+
+@pytest.mark.asyncio
+async def test_external_read_never_recreates_a_missing_database(tmp_path):
+    missing = tmp_path / "absent#?.db"
+    assert await load_active_procedures(missing, read_only=True) is None
+    assert not missing.exists()

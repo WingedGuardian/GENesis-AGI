@@ -436,14 +436,16 @@ def _check_process_discipline(
 def main() -> None:
     """Hook entry point."""
     try:
-        _ensure_catalog_fresh()
+        external = "--external-context" in sys.argv
+        if not external:
+            _ensure_catalog_fresh()
 
         raw = sys.stdin.read()
         if not raw.strip():
             return
         data = json.loads(raw)
         prompt = data.get("prompt", "")
-        session_id = data.get("session_id", "")
+        session_id = "" if external else data.get("session_id", "")
 
         if not prompt:
             return

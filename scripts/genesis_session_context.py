@@ -859,9 +859,12 @@ def _emit_body() -> tuple[str, str, str] | None:
         _hook_input = _json_stdin.loads(_raw_stdin) if _raw_stdin.strip() else {}
     except (_json_stdin.JSONDecodeError, OSError):
         _hook_input = {}
+    external = "--external-context" in sys.argv
+    if external != (_hook_input.get("genesis_external") is True):
+        return  # A truncated external payload must never select the Claude charter.
     _hook_session_id = str(_hook_input.get("session_id", "") or "")
     _hook_source = str(_hook_input.get("source", "") or "")
-    if _hook_source in ("compact", "clear"):
+    if not external and _hook_source in ("compact", "clear"):
         _stamp_compaction(_hook_session_id)
 
     # Eject lever: flag file absent → no Genesis context
@@ -937,6 +940,17 @@ def _emit_body() -> tuple[str, str, str] | None:
                 part, miswired = "charter", f"--only {only[0] if only else ''!r} is not one of {_SPLIT_FROM_LEGACY}"
     else:
         miswired = "no --part argument (settings.json wiring is out of date)"
+
+    if external:
+        # Use the normal part budget and audit, without the Claude charter's
+        # hook sync, model cache, timestamp, mirrors or detached workers.
+        if miswired or part == "all":
+            return
+        _hook_session_id = ""
+        if part == "charter":
+            _begin_part(part, None)
+            _emit(str(_hook_input["external_tag"]), block="external-tag")
+            return part, "", ""
 
     def _in(*parts: str) -> bool:
         return part == "all" or part in parts
@@ -1201,7 +1215,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                 first = False
 
     # Load last session data once — used for cognitive state tier + temporal awareness
-    last_session_data = _load_last_session_data()
+    last_session_data = None if external else _load_last_session_data()
 
     if is_genesis_session:
         # 1.9. THE SESSION'S OWN ID. A foreground session learns it from the
@@ -1310,7 +1324,7 @@ def _emit_body() -> tuple[str, str, str] | None:
         # the non-genesis-session branch). Writer: genesis.memory.open_loops.
         if _in("knowledge"):
             try:
-                _inflight = _load_inflight_block(_hook_session_id)
+                _inflight = _load_inflight_block(_hook_session_id, read_only=external)
                 for _chunk in _inflight_emission_chunks(
                     _inflight, ek_emitted=_ek_emitted, first=first
                 ):
@@ -1362,7 +1376,7 @@ def _emit_body() -> tuple[str, str, str] | None:
         # fail-open), mirroring the status.json read above.
         # Writer: src/genesis/cc/fallback_state.py.
         _fallback_file = Path.home() / ".genesis" / "cc_fallback_state.json"
-        if _in("knowledge") and _fallback_file.exists():
+        if not external and _in("knowledge") and _fallback_file.exists():
             try:
                 import json as _json_fb
 
@@ -1406,7 +1420,8 @@ def _emit_body() -> tuple[str, str, str] | None:
         from genesis.learning.procedural.session_inject import load_active_procedures
 
         _db_path = Path.home() / "genesis" / "data" / "genesis.db"
-        procedures = asyncio.run(load_active_procedures(_db_path)) if _in("knowledge") else ""
+        procedures = (asyncio.run(load_active_procedures(_db_path, read_only=external))
+                      if _in("knowledge") and (not external or _db_path.is_file()) else "")
         if procedures:
             if not first:
                 _emit("\n\n---\n\n")
@@ -1428,7 +1443,8 @@ def _emit_body() -> tuple[str, str, str] | None:
             if _db_path_l0.exists() and not _db_is_fenced(_db_path_l0):
 
                 async def _load_l0():
-                    async with aiosqlite.connect(str(_db_path_l0), timeout=2) as db:
+                    target = _db_path_l0.as_uri() + "?mode=ro" if external else str(_db_path_l0)
+                    async with aiosqlite.connect(target, timeout=2, uri=external) as db:
                         db.row_factory = aiosqlite.Row
                         cursor = await db.execute(
                             "SELECT package, COUNT(*) as modules, SUM(loc) as loc "
@@ -1486,7 +1502,7 @@ def _emit_body() -> tuple[str, str, str] | None:
 
     # 4. Resume signal (user signaled they want to return)
     try:
-        resume_signal = _load_resume_signal() if _in("knowledge") else None
+        resume_signal = _load_resume_signal() if not external and _in("knowledge") else None
         if resume_signal:
             if not first:
                 _emit("\n\n---\n\n")
@@ -1514,6 +1530,8 @@ def _emit_body() -> tuple[str, str, str] | None:
         "Use recon tools for project watchlist and findings.\n"
         "Use bookmark tools (bookmark_shelve, bookmark_unshelve) to save and find sessions."
     )
+    if external:
+        _mcp_fallback = "Use the tools exposed by this client. Claude session controls do not apply."
     if _cap_file.exists():
         try:
             import json
@@ -1558,7 +1576,7 @@ def _emit_body() -> tuple[str, str, str] | None:
 
     # 6. MCP server crash warnings — loud alert when MCP servers failed to start
     _mcp_crash_dir = Path.home() / ".genesis" / "mcp_crashes"
-    if _mcp_crash_dir.is_dir():
+    if not external and _mcp_crash_dir.is_dir():
         try:
             import json as _json
 
@@ -1904,7 +1922,7 @@ def _inflight_emission_chunks(inflight: str, *, ek_emitted: bool, first: bool) -
     return chunks
 
 
-def _load_inflight_block(own_session_id: str = "") -> str:
+def _load_inflight_block(own_session_id: str = "", *, read_only: bool = False) -> str:
     """Fresh in-flight working-state block for the foreground session context.
 
     Opens its own short-timeout connection (mirroring the "2.6 Codebase L0"
@@ -1924,7 +1942,8 @@ def _load_inflight_block(own_session_id: str = "") -> str:
         async def _run() -> str:
             from genesis.memory.open_loops import build_inflight_block
 
-            async with aiosqlite.connect(str(db_path), timeout=2) as db:
+            target = db_path.as_uri() + "?mode=ro" if read_only else str(db_path)
+            async with aiosqlite.connect(target, timeout=2, uri=read_only) as db:
                 db.row_factory = aiosqlite.Row
                 return await build_inflight_block(
                     db, repo_root=repo_root, plans_dir=plans_dir,
@@ -2287,8 +2306,15 @@ def _load_charter_db(session_id: str, db_path: Path | None) -> tuple[dict | None
             return None, []
 
         async def _run() -> tuple[dict | None, list[dict]]:
-            async with aiosqlite.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2) as db:
+            from db_admission_check import CLIENT_COLUMN, EXTERNAL_OWNER
+            from session_heartbeat import ro_uri
+
+            async with aiosqlite.connect(ro_uri(db_file), uri=True, timeout=2) as db:
                 db.row_factory = aiosqlite.Row
+                await db.execute("BEGIN")
+                if (await db.execute_fetchall(CLIENT_COLUMN)
+                        and await db.execute_fetchall(EXTERNAL_OWNER, (session_id,))):
+                    return None, []
                 cur = await db.execute(
                     "SELECT * FROM session_charters WHERE session_id = ?",
                     (session_id,),

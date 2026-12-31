@@ -1335,6 +1335,16 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   two cannot drift) — a log line nothing polls: it makes a future batching CC
   diagnosable in one grep, it does not alert. If it ever fires, `invoker`'s
   `collected_text` recovery and every `event_type` consumer need revisiting.
+- **Terminal ownership.** External coding clients use a non-null
+  `cc_sessions.client` and a null pid. Claude registration, activity repair
+  and model switches only update rows whose client is NULL. External rows
+  participate in foreground idle checkpointing. Transcript extraction,
+  queued rebuilds and post-checkpoint Claude transcript inspection exclude
+  those clients, even if a matching transcript exists on disk.
+  Antigravity's screened terminal hook ensures the row and stub charter in
+  one transaction at startup and on the first invocation of each user turn.
+  A separate read snapshot checks ownership before displaying the ledger.
+  This path grants no tool permissions and writes no heartbeat.
 - **Cross-session awareness — how concurrent CC sessions perceive each other.**
   LIVE. Two DISTINCT stores answer two different questions, and conflating them
   is the trap: `cc_sessions` (+ a `/proc` walk, `observability/cc_slots.

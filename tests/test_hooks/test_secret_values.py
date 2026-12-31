@@ -164,3 +164,12 @@ def test_the_partial_backstop_skips_a_url_shaped_value(canary_secrets):
     secret_values._pairs = None
     text = "connect with postgres://app:other@host.example/y"
     assert secret_values.redact(text, partial=True) == text
+
+
+def test_external_strict_load_distinguishes_clean_and_broken(canary_secrets, tmp_path, monkeypatch):
+    assert KEY not in secret_values.redact(f"bare {KEY}", strict=True)
+    monkeypatch.setattr(secret_values, "_pairs", None)
+    monkeypatch.setattr(secret_values, "_LOADER", tmp_path / "missing.py")
+    assert secret_values.redact(KEY) == KEY
+    with pytest.raises((ImportError, FileNotFoundError)):
+        secret_values.redact(KEY, strict=True)
