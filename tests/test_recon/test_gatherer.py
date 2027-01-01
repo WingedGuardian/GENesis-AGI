@@ -517,6 +517,49 @@ class TestReleaseAlreadyInKnowledgeBase:
             assert await ReconGatherer(db)._check_releases(project) == 1
         assert intake.await_count == 2
 
+    @staticmethod
+    async def _fallback_rows(db):
+        cursor = await db.execute(
+            "SELECT content FROM observations WHERE category = 'github_releases'"
+        )
+        return await cursor.fetchall()
+
+    @pytest.mark.asyncio
+    async def test_an_unimportable_intake_still_reaches_the_fallback(self, db):
+        """Round 2: the stored-release lookup imports the intake module; when that
+        import fails, the release is stored as a direct observation, as before."""
+        import sys
+
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch.dict(sys.modules, {"genesis.surplus.intake": None}),
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        assert len(await self._fallback_rows(db)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_reaches_the_fallback_not_intake(self, db):
+        """A lookup that fails says nothing about whether the release is stored:
+        the fallback stores a hash-deduped observation and intake never runs, so
+        no duplicate knowledge unit can appear."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch(
+                "genesis.db.crud.knowledge.unit_ends_with",
+                AsyncMock(side_effect=RuntimeError("database is locked")),
+            ),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+            # The next gather skips it by the observation hash.
+            assert await ReconGatherer(db)._check_releases(project) == 0
+        intake.assert_not_awaited()
+        assert len(await self._fallback_rows(db)) == 1
+
 
 class TestRunGh:
     @pytest.mark.asyncio

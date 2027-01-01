@@ -301,8 +301,6 @@ class ReconGatherer:
                 continue
 
             html_url = release.get("html_url", "")
-            if html_url and await self._release_in_knowledge_base(html_url):
-                continue
 
             # New release — route through intake pipeline
             name = release.get("name", tag_name)
@@ -316,6 +314,11 @@ class ReconGatherer:
                 content += f"\n\nSource: {html_url}"
 
             try:
+                # Inside the try: a failed lookup (the intake import, a database
+                # error) says nothing about whether intake stored the release, so
+                # it takes the same fallback as a failed intake.
+                if html_url and await self._release_in_knowledge_base(html_url):
+                    continue
                 from genesis.surplus.intake import IntakeSource, run_intake
                 await run_intake(
                     content=content,
@@ -325,7 +328,11 @@ class ReconGatherer:
                 )
             except Exception:
                 # Fallback: store as observation directly (old behavior)
-                logger.warning("Intake failed for release %s — falling back to direct observation", tag_name, exc_info=True)
+                logger.warning(
+                    "Intake or its stored-release lookup failed for release %s — falling back to direct observation",
+                    tag_name,
+                    exc_info=True,
+                )
                 now = datetime.now(UTC).isoformat()
                 await observations.create(
                     self._db,
