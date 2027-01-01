@@ -95,6 +95,42 @@ async def _run_git_push(wt_path: Path, branch: str) -> tuple[int, str]:
     return proc.returncode or 0, stderr.decode(errors="replace")
 
 
+#: How much of a blocked step's own result its blocker text carries.
+_BLOCKER_RESULT_CAP = 1000
+
+
+def _with_step_output(description: str, result: StepResult) -> str:
+    """The blocker text, plus the step's own result and artifact names.
+
+    A review fixup has no saved step row, so the blocker is the only place the
+    owner's card and the task's detail can show what the fixup did. The fields
+    come from the model's JSON, so none is trusted to be a string or a list,
+    and the added text leaves the box on the card, so credential-shaped spans
+    are redacted before it is cut to its cap.
+    """
+    from genesis.security.output_scanner import redact_credentials
+
+    def as_text(value: object) -> str:
+        # JSON for anything not already text, so the redactor's JSON-member
+        # rule sees a credential held in a nested object.
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+    description = str(description)
+    parts = [description]
+    text = as_text(result.result or "").strip()
+    if text and text != description.strip():
+        parts.append(f"Step result: {redact_credentials(text)[0][:_BLOCKER_RESULT_CAP]}")
+    artifacts = result.artifacts
+    if artifacts and not isinstance(artifacts, list | tuple):
+        artifacts = [artifacts]
+    if artifacts:
+        names = ", ".join(as_text(a) for a in artifacts[:20])
+        parts.append("Artifacts: " + redact_credentials(names)[0])
+    return "\n\n".join(parts)
+
+
 class CCSessionExecutor:
     """State machine driving autonomous multi-step task execution."""
 
@@ -739,6 +775,22 @@ class CCSessionExecutor:
                         task_description=description,
                         planned_step_count=len(steps),
                     )
+                    if fixup_result.status == "blocked":
+                        # A fixup has no saved step row, so a resume runs the
+                        # review again rather than this step: its card is the
+                        # review's (Resume), unless it reported a failure
+                        # (step_failed, Cancel only).
+                        await self._persist_blocker(
+                            task_id,
+                            _with_step_output(
+                                fixup_result.blocker_description or "Blocked during review fixup",
+                                fixup_result,
+                            ),
+                            TaskPhase.EXECUTING,
+                            kind=fixup_result.block_kind or "review_error",
+                            step_idx=fixup["idx"],
+                        )
+                        return False
                     step_results.append(fixup_result)
                     deliverable = _dispatch.synthesize_deliverable(step_results)
 
@@ -1182,7 +1234,8 @@ class CCSessionExecutor:
         ``kind`` picks the card's choices (``task_unblock.choices_for``):
         ``question`` (a step reported blocked), ``step_failed`` (a step's
         session reported failed), ``review_error`` (the verify-phase reviewer
-        errored) or ``gate`` (a quality gate failed).
+        errored, or a review fixup blocked: either way a resume runs the review
+        again) or ``gate`` (a quality gate failed).
         """
         from genesis.db.crud import task_states
 

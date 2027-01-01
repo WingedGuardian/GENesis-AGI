@@ -40,7 +40,6 @@ DELEGATES = {
     "run_memory_extraction": (runners, "run_memory_extraction"),
     "run_dream_cycle": (dream, "run_dream_cycle"),
     "run_dream_synthesis_drain": (dream, "run_dream_synthesis_drain"),
-    "run_gitnexus_reindex": (gitnexus, "run_gitnexus_reindex"),
     "run_gitnexus_strip": (gitnexus, "run_gitnexus_strip"),
 }
 

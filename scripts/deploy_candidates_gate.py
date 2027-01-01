@@ -105,9 +105,11 @@ GUARDIAN_SHARED_RUNTIME = (
     "src/genesis/util",
     "src/genesis/env.py",
     # Imported by the guardian's diagnosis and canary launches (#5948): the
-    # dispatched-session pins and the headless_background lever they read.
+    # dispatched-session pins and the headless_background lever they read, and
+    # the later-turn sign the diagnosis parser logs.
     "src/genesis/cc/child_env.py",
     "src/genesis/cc/headless_background_config.py",
+    "src/genesis/cc/later_turn.py",
     "src/genesis/observability",
     "src/genesis/db",
     "pyproject.toml",
@@ -177,6 +179,9 @@ REFUSAL_FILES = (
     # above), and the dependency gate the restart on `live` runs by path.
     "scripts/lib/live_checkout.py",
     "scripts/lib/venv_matches_pyproject.py",
+    # The `--to` rule both locked commands follow (#5949): read at startup by
+    # deploy_code_only.sh, loaded by the engine on its `rebuild --to` path.
+    "scripts/lib/pin_target.py",
     # The restart-guard rule update.sh and deploy_code_only.sh run by path, the
     # engine loads for its own move refusal, and the dashboard loads (#3139).
     "scripts/lib/update_state_guard.py",
@@ -295,6 +300,12 @@ def git_version_failure(repo: Repo) -> str | None:
     return None
 
 
+# The one readiness refusal that is a wait, not a fault: `rebuild --to` exits 200
+# when it is the only failure (#5949, spec AM-7). The main auto-pull timer of #5949
+# (a later PR) will read it.
+SERVING_UNKNOWN = "the serving commit is unknown"
+
+
 def readiness_failures(repo: Repo, base: str) -> list[str]:
     """Why this install cannot run candidates now ([] when it can).
 
@@ -320,7 +331,7 @@ def readiness_failures(repo: Repo, base: str) -> list[str]:
         if not serving:
             fails.append("the server is down and HEAD does not resolve")
     elif not serving:
-        fails.append(f"the serving commit is unknown ({why}); a candidate needs a running server")
+        fails.append(f"{SERVING_UNKNOWN} ({why}); a candidate needs a running server")
     if serving:
         mb = repo.merge_base(serving, base)
         if not mb:

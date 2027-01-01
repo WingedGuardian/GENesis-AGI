@@ -372,11 +372,16 @@ def test_admission_refuses_a_branch_cut_from_live(dc, dc_ready, capsys):
 
 def test_a_change_to_the_launch_pins_alone_redeploys_the_host(dc):
     """The guardian's diagnosis and canary launches import genesis.cc.child_env
-    and the lever it reads (#5948): a change to either alone must still trigger
-    the host redeploy, so both are on update.sh's list and named as shared runtime."""
+    and the lever it reads, and diagnosis imports the later-turn detector (#5948):
+    a change to any of them alone must still trigger the host redeploy, so each
+    is on update.sh's list and named as shared runtime."""
     text = (SCRIPTS / "update.sh").read_text()
     [paths] = re.findall(r'^\s*GUARDIAN_PATHS="([^"]+)"', text, re.MULTILINE)
-    for path in ("src/genesis/cc/child_env.py", "src/genesis/cc/headless_background_config.py"):
+    for path in (
+        "src/genesis/cc/child_env.py",
+        "src/genesis/cc/headless_background_config.py",
+        "src/genesis/cc/later_turn.py",
+    ):
         assert path in paths.split(), path
         assert path in dc.gate.GUARDIAN_SHARED_RUNTIME, path
 

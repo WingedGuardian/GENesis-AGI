@@ -50,7 +50,7 @@ _REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 if [[ -n "$_REPO_ROOT" && -f "$_REPO_ROOT/scripts/lib/index_marker.py" && ! -f "$_REPO_ROOT/.git" ]]; then
     _CI_LOG="$GENESIS_HOME/code-intelligence-hook.log"
     ( python3 "$_REPO_ROOT/scripts/lib/index_marker.py" write \
-        --repo "$_REPO_ROOT" --tools both --mode fast >> "$_CI_LOG" 2>&1 ) &
+        --repo "$_REPO_ROOT" --tools cbm --mode fast >> "$_CI_LOG" 2>&1 ) &
     disown 2>/dev/null || true
 fi
 

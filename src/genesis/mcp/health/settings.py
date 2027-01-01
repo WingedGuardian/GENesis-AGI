@@ -414,7 +414,7 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
             "every launch — takes effect at the next one, no restart. "
             "GENESIS_HEADLESS_BACKGROUND (prevent|allow) in the environment of "
             "the process that starts a launch outranks this setting. The host Guardian follows only its "
-            "own environment and overlay."
+            "own environment and overlay. An unattended session may set only prevent."
         ),
         config_filename="headless_background.yaml",
         readonly=False,
@@ -585,8 +585,11 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
             "Session observer (tool activity → memory notes). "
             "`attempt_timeout_s`: seconds one provider attempt may take before "
             "the call moves to the next provider; a number from 10 to 70, "
-            "default 60. An invalid value falls back to the default and is "
-            "logged once. Read at the start of each observer run — no restart."
+            "default 60. `backlog_max_age_days`: a waiting line older than this "
+            "many days is dropped when a run settles, and the run's summary "
+            "counts it; a whole number, 0 = no limit, default 14. An invalid "
+            "value falls back to the default and is logged once. Read at the "
+            "start of each observer run — no restart."
         ),
         config_filename="session_observer.yaml",
         readonly=False,
@@ -2508,17 +2511,23 @@ def _validate_session_observer(changes: dict) -> list[str]:
         ATTEMPT_TIMEOUT_MAX_S,
         ATTEMPT_TIMEOUT_MIN_S,
         parse_attempt_timeout,
+        parse_backlog_max_age_days,
     )
 
     errors: list[str] = []
-    valid_keys = ("attempt_timeout_s",)
+    valid_keys = ("attempt_timeout_s", "backlog_max_age_days")
     for key, value in changes.items():
         if key not in valid_keys:
             errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
-        elif parse_attempt_timeout(value) is None:
+        elif key == "attempt_timeout_s" and parse_attempt_timeout(value) is None:
             errors.append(
                 f"'attempt_timeout_s' must be a number from {ATTEMPT_TIMEOUT_MIN_S} "
                 f"to {ATTEMPT_TIMEOUT_MAX_S}; got {value!r}"
+            )
+        elif key == "backlog_max_age_days" and parse_backlog_max_age_days(value) is None:
+            errors.append(
+                "'backlog_max_age_days' must be a whole number of days, 0 or more "
+                f"(0 = no age limit); got {value!r}"
             )
     return errors
 
@@ -2762,24 +2771,6 @@ async def _impl_settings_update(
             # concurrent write cannot change what "turns it on" means in between.
             # Best-effort: a session with a shell can still edit the YAML itself;
             # the effective-state alert (awareness tick) is the backstop.
-            if (
-                domain == "headless_background"
-                and not dry_run
-                and changes.get("mode") == "allow"
-            ):
-                from genesis.caller_context import caller_context
-
-                # allow turns background work and the future-turn tools back on
-                # for every headless launch (#5948); like the other loosening
-                # levers, only an owner-attended session may choose it.
-                if caller_context().unsupervised_dispatched:
-                    return {
-                        "domain": domain,
-                        "error": (
-                            "Setting headless_background to allow requires an owner-attended "
-                            "session (prevent is always allowed)"
-                        ),
-                    }
             if domain == "file_viewer_secrets" and not dry_run:
                 from genesis.caller_context import caller_context
 
@@ -2792,6 +2783,24 @@ async def _impl_settings_update(
                         "error": (
                             "Turning file_viewer_secrets on requires an owner-attended session "
                             "(turning it off is always allowed)"
+                        ),
+                    }
+            if domain == "headless_background" and not dry_run:
+                from genesis.caller_context import caller_context
+
+                # allow turns background work and the future-turn tools back on
+                # for every headless launch (#5948); like the other loosening
+                # levers, only an owner-attended session may choose it. An
+                # unattended session may send exactly prevent: any other update,
+                # an empty one included, rewrites the overlay and can hand the
+                # effective mode back to a base file that says allow.
+                if caller_context().unsupervised_dispatched and changes != {"mode": "prevent"}:
+                    return {
+                        "domain": domain,
+                        "error": (
+                            "From an unattended session headless_background accepts only "
+                            '{"mode": "prevent"}; any other change requires an '
+                            "owner-attended session"
                         ),
                     }
 

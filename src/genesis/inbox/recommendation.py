@@ -165,6 +165,11 @@ def parse_recommendations(evaluation_text: str) -> list[Recommendation]:
         except yaml.YAMLError as exc:
             logger.warning("Malformed YAML in Recommendation block: %s", exc)
             continue
+        except Exception as exc:  # noqa: BLE001 - a value YAML parses but cannot build
+            # (an unquoted date with month 13 raises ValueError, deep nesting
+            # RecursionError): skip this block, as a malformed one is skipped.
+            logger.warning("Unreadable value in Recommendation block (%s)", type(exc).__name__)
+            continue
 
         if not isinstance(data, dict):
             logger.warning(

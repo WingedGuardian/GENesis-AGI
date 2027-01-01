@@ -424,3 +424,72 @@ async def test_reconcile_job_failure_writes_failed_audit_row(tmp_path, monkeypat
         assert "RuntimeError" in (row["unknown_reason"] or "")
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize(
+    ("measured", "reason"),
+    [
+        (4, None),
+        (1, "insufficient_measurements"),
+        (0, "recall_error: ValueError"),
+        (None, "retriever_unavailable"),
+    ],
+)
+async def test_probe_job_persists_partial_measurements_and_signals_outage(
+    tmp_path, monkeypatch, measured, reason
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from genesis.memory import integrity_config as ic
+    from genesis.memory import recall_probe
+    from genesis.runtime.init.memory_integrity import _wire_memory_integrity_jobs
+
+    rt, db = await _reconcile_rt(tmp_path)
+    try:
+        monkeypatch.setattr(ic, "effective_mode", lambda: "passive")
+        monkeypatch.setattr(ic, "load_config", lambda: {})
+        cases = [{"id": str(i), "query": f"q{i}", "expected": ["m"]} for i in range(5)]
+        monkeypatch.setattr(recall_probe, "load_golden_set", lambda _: cases)
+        failure = ValueError()
+        rt.record_job_failure = Mock()
+        if measured is not None:
+            answers = [[Mock(memory_id="m")], [], [], []][:measured]
+            errors = [failure] * (5 - measured)
+            rt._hybrid_retriever = Mock(recall=AsyncMock(side_effect=[*errors, *answers]))
+        scheduler = AsyncIOScheduler()
+        _wire_memory_integrity_jobs(scheduler, rt)
+        await scheduler.get_job("recall_health_probe").func()
+        row = await mi.latest_recall_probe_run(db)
+        assert row is not None
+
+        from flask import Flask
+
+        from genesis.dashboard.routes.memory import memory_integrity_status
+        from genesis.runtime import GenesisRuntime
+
+        runtime = Mock(is_bootstrapped=True, db=db)
+        monkeypatch.setattr(GenesisRuntime, "instance", lambda: runtime)
+        with Flask(__name__).app_context():
+            response = await memory_integrity_status.__wrapped__()
+        recall = response.get_json()["recall"]
+        assert (recall["probes_hit"], recall["probes_measured"]) == (
+            1 if measured else 0,
+            measured or 0,
+        )
+        assert row["unknown_reason"] == recall["unknown_reason"] == reason
+        if reason is None:
+            assert (row["probes_hit"], row["probes_total"]) == (1, 4)
+            assert rt.successes == ["recall_health_probe"]
+            rt.record_job_failure.assert_not_called()
+        else:
+            assert recall["status"] == row["status"] == "unknown"
+            assert row["hit_rate"] == (1.0 if measured else None)
+            assert not rt.successes
+            rt.record_job_failure.assert_called_once_with(
+                "recall_health_probe", error=reason, exc=failure if measured == 0 else None
+            )
+            assert await mi.trailing_hit_rate(db, window=7) == (None, 0)
+    finally:
+        await db.close()

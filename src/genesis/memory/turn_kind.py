@@ -125,6 +125,35 @@ def peer_body(prompt: str) -> str:
     return prompt if bodies is None else "\n".join(bodies)
 
 
+def owner_text(prompt: str) -> str:
+    """The part of ``prompt`` the owner wrote; "" when none of it is theirs.
+
+    A ``human`` turn is returned whole (it may hold a wrapper or a peer block
+    beside the owner's words: see :func:`classify_turn`). A forwarded side-agent
+    note gives the lines typed under it: what follows its last quoted line,
+    each line stripped, blank ones dropped. The harness quotes every line of a
+    note and joins them with "\\n", so the split is on "\\n" alone: another
+    separator (U+2028, a form feed) sits inside a quoted line. A note with no
+    quoted line gives "". Known limit: a typed line that itself starts with
+    ``>`` reads as the note's, so it and anything typed before it are left out
+    (text is lost, never note text stored). Every other kind gives "", harness
+    lines included: none of 10,873 prompt-time recalls recorded on one install
+    (October to December 2026) was fired by a prompt opening with a harness
+    tag, so text after one is not looked for.
+    """
+    kind = classify_turn(prompt)
+    if kind == "human":
+        return prompt
+    if kind != "side_agent_note":
+        return ""
+    lines = prompt.split("\n")
+    quoted = [i for i, line in enumerate(lines) if line.lstrip().startswith(">")]
+    if not quoted:
+        return ""
+    typed = (line.strip() for line in lines[quoted[-1] + 1 :])
+    return "\n".join(line for line in typed if line)
+
+
 def peer_name(prompt: str) -> str:
     """The sending session's name from a peer message's opening tag.
 

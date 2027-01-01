@@ -1,0 +1,1 @@
+- Automatic index requests now target Codebase Memory alone. The runner leaves GitNexus requests pending for supervised rollback and disk reclaim preserves its index. See [queued indexing](docs/reference/codebase-managed.md#gitnexus-retirement-and-rollback).

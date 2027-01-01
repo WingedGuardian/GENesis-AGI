@@ -112,6 +112,7 @@ _SCRIPT_FILES = (
     "lib/server_sessions.py",
     "lib/live_checkout.py",
     "lib/venv_matches_pyproject.py",
+    "lib/pin_target.py",
 )
 
 
@@ -493,7 +494,7 @@ def test_a_pull_that_moves_head_queues_a_code_intel_reindex_without_the_lock(sta
     assert r.returncode == 0, r.stderr
     root = str(station["root"])
     assert log.read_text().splitlines() == [
-        f"ran write --repo {root} --tools both --mode fast", "lock-fds=0"], log.read_text()
+        f"ran write --repo {root} --tools cbm --mode fast", "lock-fds=0"], log.read_text()
     assert "Code-intel reindex queued" in r.stdout
 
 

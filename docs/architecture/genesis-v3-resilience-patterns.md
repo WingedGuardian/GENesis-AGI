@@ -261,7 +261,8 @@ but Ollama is down" is a distinct state from "cloud is down but Ollama is fine."
 (detected via half-open probes on 5-min ticks), the system steps down and runs
 a catch-up tick to clear accumulated signal backlog. Dead-letter rows are not
 replayed: they are a record of failed calls and expire by TTL on an hourly job
-(#6119). Recovery from Level 2→1→0 is logged but does not push-notify — the
+(#6119), which also deletes finished rows a week after they were written
+(#6157). Recovery from Level 2→1→0 is logged but does not push-notify — the
 morning report covers it.
 
 ---
@@ -277,7 +278,8 @@ for later replay.
 > **As built (2026-12):** the router's dead-letter table is a failure record of
 > exhausted model calls, not a replay queue. Nothing replays its rows, because a
 > replayed call's answer had no route back to its caller; they are counted by the
-> health snapshot and expire by TTL on an hourly job (#6119). A caller that needs
+> health snapshot, expire by TTL on an hourly job (#6119), and are deleted a week
+> after they were written once finished (#6157). A caller that needs
 > its work retried keeps its own retry. The design below is the original intent.
 
 **Implementation (original design):**

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from genesis.memory import turn_kind
-from genesis.memory.turn_kind import KINDS, classify_turn, peer_body, peer_name
+from genesis.memory.turn_kind import KINDS, classify_turn, owner_text, peer_body, peer_name
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -292,3 +292,45 @@ def test_a_whole_prompt_kind_with_owner_text_is_the_owners(kind: str) -> None:
     assert classify_turn(block) == kind
     assert classify_turn(block + "\nwhat did we decide here?") == "human"
     assert classify_turn("first, a question\n" + block) == "human"
+
+
+# ── owner_text: the part of a prompt the owner wrote ─────────────────────────
+
+_SIDE = "Here is a note offered by a side agent:"
+_QUOTE = "> Heads up · the build is red\n>\n> **Two shards fail**\n> - one\n> - two"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "text"),
+    [
+        # An owner prompt is returned as it is, quote lines and blank lines included.
+        ("fix the executor pipeline bug", "fix the executor pipeline bug"),
+        ("see this:\n\n> quoted line\n\nwhat now?", "see this:\n\n> quoted line\n\nwhat now?"),
+        (_NOTE + "\nand also fix the build please", _NOTE + "\nand also fix the build please"),
+        # A forwarded note: only what follows its last quoted line.
+        (f"{_SIDE}\n\n{_QUOTE}\n\nwhat should we do about it?", "what should we do about it?"),
+        (f"{_SIDE}\n\n{_QUOTE}\n\nfirst thought\n\nsecond thought\n", "first thought\nsecond thought"),
+        (f"{_SIDE}\n\n{_QUOTE}\r\n\r\nwith windows line ends\r\n", "with windows line ends"),
+        (f"{_SIDE}\n\n> one\nnot quoted, inside the note\n> two\n\nthe typed line", "the typed line"),
+        (f"{_SIDE}\n\n> one\n   > indented quote\n\nthe typed line", "the typed line"),
+        # A separator other than a newline does not end a quoted line.
+        (f"{_SIDE}\n\n> one\u2028still the note\n\nthe typed line", "the typed line"),
+        (f"{_SIDE}\n\n> one\x0cstill the note\n\nthe typed line", "the typed line"),
+        # Known limit: a typed line that starts with ">" reads as the note's.
+        (f"{_SIDE}\n\n{_QUOTE}\n\nI think\n> no, quoting you", ""),
+        (f"{_SIDE}\n\n{_QUOTE}\n\n> but why?\nand then what?", "and then what?"),
+        # A note with nothing typed under it, and a note with no quoted line.
+        (f"{_SIDE}\n\n{_QUOTE}", ""),
+        (f"{_SIDE}\n\n{_QUOTE}\n\n   \n", ""),
+        (f"{_SIDE}\n\nthe note", ""),
+        # Turns that are not the owner's.
+        (_NOTE, ""),
+        (_PEER, ""),
+        (_REMINDER, ""),
+        ("Your claude.ai usage limit has reset. Continue.", ""),
+        ("[Cross-session idle notice] a peer is idle", ""),
+        ("", ""),
+    ],
+)
+def test_owner_text(prompt: str, text: str) -> None:
+    assert owner_text(prompt) == text

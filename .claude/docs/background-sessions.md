@@ -128,9 +128,9 @@ subagents still run (MEASURED 2026-12-16 on Claude Code 2.1.299: a fork refused
 "by permission rule 'Agent(fork)'", with and without that flag; a
 `general-purpose` agent launched; without the rule a fork launched). Detached
 builders get the same rule from `config/builder_settings.json`; the live voice and
-attach agent, Guardian diagnosis and its canary, the dashboard update's resolver
-sessions, and remote module sessions pass `--disallowedTools` with `Agent(fork)` (and the
-future-turn tools below, by default). The
+attach agent passes `--disallowedTools` with `Agent(fork)` alone; Guardian diagnosis
+and its canary, the dashboard update's resolver sessions, and remote module sessions
+pass it with `Agent(fork)` and, by default, the future-turn tools below. The
 continuous ego window session takes the invoker's settings, so it carries the rule too.
 Terminal sessions the owner starts are not launched by Genesis and keep forks.
 
@@ -164,7 +164,8 @@ launches with its own variant of the injected settings (#5933,
 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=8` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`
 (at most 8 helpers at once, no nested helpers), `CLAUDE_CODE_DISABLE_WORKFLOWS=1`
 (no Workflow tool: its agents draw on a separate pool the helper cap does not bind,
-and it runs in the background, which loses the final answer until #5948 is fixed)
+and it runs in the background, where its final answer would arrive in a later
+turn; a managed turn keeps workflows off in both `headless_background` modes)
 and `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION=120` (a per-turn WebSearch budget
 shared by every agent; WebFetch and MCP web tools are not counted), overriding the
 user-level values for that session only. MEASURED 2026-12-20 on Claude Code

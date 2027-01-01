@@ -3474,9 +3474,11 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
     reading stays at or over that line the open note's expiry is restarted, at
     most once an hour: an 'infrastructure_alert' row otherwise expires after
     three days, and a cap that never eased would then be noted a second time.
-    A refresh that fails is tried again on the next tick. The note names the
-    top task holders from a breakdown of the sessions' own slice, taken only on
-    a tick that writes or refreshes the note.
+    A refresh that fails is tried again on the next tick, and so is a note
+    lookup or write that fails: the hour is spent only by a lookup that found
+    the open note or a write that succeeded. The note names the top task
+    holders from a breakdown of the sessions' own slice, taken only on a tick
+    that writes or refreshes the note.
     """
     global _last_sessions_alert, _last_sessions_refresh  # noqa: PLW0603
     if db is None:
@@ -3546,11 +3548,11 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
             logger.warning("Failed to refresh the sessions budget observation", exc_info=True)
     if not note_due:
         return
-    _last_sessions_alert = now
     try:
         # One row per episode: while a note is still open, the reading is not
         # news (the tick calls this every time).
         if await observations.has_unresolved_matching(db, source=_SESSIONS_SOURCE, content_like="%"):
+            _last_sessions_alert = now
             return
         await observations.create(
             db,
@@ -3562,6 +3564,9 @@ async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> 
             created_at=datetime.now(UTC).isoformat(),
             content_hash=_SESSIONS_HASH,
         )
+        # Only a found open note or a note that was written spends the hour; a
+        # failed lookup or write is tried again on the next tick.
+        _last_sessions_alert = now
     except Exception:
         logger.warning("sessions budget observation failed", exc_info=True)
 
@@ -4770,6 +4775,16 @@ class AwarenessLoop:
         self._stopping = True
         _cancel_git_deep_task()
         self._scheduler.shutdown(wait=True)
+        # getattr: a bare instance (built without __init__, as the stop-path
+        # tests do) has no registry attribute.
+        registry = getattr(self, "_remediation_registry", None)
+        if registry is not None:
+            # A disk notice's listing can still be running; stop it before
+            # the runtime closes the database it would write to.
+            try:
+                await registry.aclose()
+            except Exception:
+                logger.warning("Failed to stop remediation notices", exc_info=True)
         logger.info("Awareness Loop stopped")
 
     async def force_tick(self, reason: str) -> TickResult:

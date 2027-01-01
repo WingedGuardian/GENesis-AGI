@@ -305,3 +305,28 @@ async def test_on_tick_pulses_reflection_heartbeat_when_idle(db, monkeypatch):
         if c.args and c.args[0] == Subsystem.REFLECTION and c.args[2] == "heartbeat"
     ]
     assert len(reflection_beats) == 1
+
+
+async def test_stop_cancels_remediation_notices_before_the_runtime_closes_the_db(db):
+    """A disk notice can still be listing at shutdown: stop() cancels it (#6183)."""
+    loop = AwarenessLoop(db=db, collectors=[])
+    loop._scheduler = MagicMock()
+    registry = MagicMock()
+    registry.aclose = AsyncMock()
+    loop.set_remediation_registry(registry)
+    await loop.stop()
+    loop._scheduler.shutdown.assert_called_once_with(wait=True)
+    registry.aclose.assert_awaited_once()
+
+
+async def test_stop_finishes_when_stopping_the_notices_fails(db, caplog):
+    loop = AwarenessLoop(db=db, collectors=[])
+    loop._scheduler = MagicMock()
+    registry = MagicMock()
+    registry.aclose = AsyncMock(side_effect=RuntimeError("boom"))
+    loop.set_remediation_registry(registry)
+    with caplog.at_level("INFO", logger="genesis.awareness.loop"):
+        await loop.stop()
+    messages = [r.getMessage() for r in caplog.records]
+    assert "Failed to stop remediation notices" in messages
+    assert "Awareness Loop stopped" in messages

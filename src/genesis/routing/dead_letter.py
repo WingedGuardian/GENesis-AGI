@@ -2,7 +2,8 @@
 
 A record of failures, not a retry mechanism: rows are written when a provider
 chain is exhausted, counted by the health snapshot and its alerts, and expired
-by TTL. Nothing re-dispatches a row. A replayed call's answer had no route back
+by TTL. A row that is no longer pending is deleted ``FINISHED_RETENTION_DAYS``
+days after it was written. Nothing re-dispatches a row. A replayed call's answer had no route back
 to the caller that wanted it, so a caller that needs a retry keeps its own.
 """
 
@@ -25,6 +26,11 @@ from genesis.observability.types import Severity, Subsystem
 # Kept distinct from the 72h age-based expiry reason so operators can tell
 # the two apart in logs and audits.
 ORPHAN_REASON_PROVIDER_REMOVED = "provider_removed_on_reload"
+
+# Days a finished (expired or replayed) row is kept before it is deleted.
+# Must be at least the widest range the dashboard's Errors view offers
+# (genesis_errors.html, "7d"), or that view would lose rows it shows today.
+FINISHED_RETENTION_DAYS = 7
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +160,18 @@ class DeadLetterQueue:
                 await dl_crud.update_status(self.db, item["id"], status="expired")
                 count += 1
         return count
+
+    async def prune_finished(
+        self, retention_days: int = FINISHED_RETENTION_DAYS
+    ) -> dl_crud.PruneResult:
+        """Delete finished rows created more than ``retention_days`` ago.
+
+        Pending rows are never deleted: they leave ``pending`` only through
+        ``expire_old`` or the orphan scan, and are deleted a retention period
+        after they were written.
+        """
+        cutoff = (self._clock() - timedelta(days=retention_days)).isoformat()
+        return await dl_crud.prune_finished(self.db, created_before=cutoff)
 
     async def get_pending_count(self, *, target_provider: str | None = None) -> int:
         """Count pending items, optionally filtered by provider."""
