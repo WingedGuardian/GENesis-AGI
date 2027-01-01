@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -299,22 +300,31 @@ class DbMaintenanceExecutor:
         )
 
 
-async def check_db_integrity(db: aiosqlite.Connection) -> str:
-    """Run a full ``PRAGMA integrity_check`` and return its status.
+def _admitted_integrity_check(db_path: Path, stop: threading.Event) -> integrity.IntegrityResult:
+    admission.assert_admitted(db_path)
+    result = integrity.integrity_check(db_path, stop=stop)
+    # A backup can quarantine the database while the scan is running.
+    admission.assert_admitted(db_path)
+    return result
 
-    Returns ``"ok"`` on a healthy database, else a joined summary of the
-    problems SQLite reports (one row per problem). This is the THOROUGH check
-    used by the deterministic weekly integrity job — distinct from the fast
-    ``quick_check(1)`` in :class:`DbMaintenanceExecutor`, which trades
-    completeness for speed on its probabilistic cadence.
+
+async def check_db_integrity(db_path: Path) -> integrity.IntegrityResult:
+    """Run the full ``PRAGMA integrity_check`` on *db_path* and return its result.
+
+    The THOROUGH check used by the deterministic weekly integrity job, distinct
+    from the fast ``quick_check`` in :class:`DbMaintenanceExecutor`. It reads the
+    file on its own read-only connection in a worker thread, never on the
+    server's shared connection, which a full scan held for over ten minutes
+    (#6191). A quarantined database is refused before and after the scan
+    (``DatabaseIntegrityError``). When the job is cancelled (APScheduler cancels
+    a running job at shutdown) the scan is told to stop and does within seconds.
     """
-    cursor = await db.execute("PRAGMA integrity_check")
-    rows = await cursor.fetchall()
-    if not rows:
-        return "unknown"
-    if len(rows) == 1 and rows[0][0] == "ok":
-        return "ok"
-    return "; ".join(str(r[0]) for r in rows)[:2000]
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(_admitted_integrity_check, Path(db_path), stop)
+    except asyncio.CancelledError:
+        stop.set()
+        raise
 
 
 # ─── Transcript Archival ────────────────────────────────────────────────

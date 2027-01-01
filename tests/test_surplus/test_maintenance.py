@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -352,56 +352,87 @@ class TestFmtBytes:
 
 # ── check_db_integrity ──────────────────────────────────────────────────
 
+
+def _plain_db(path: Path) -> None:
+    import sqlite3
+
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT INTO t (v) VALUES ('x')")
+
+
 class TestCheckDbIntegrity:
-    @pytest.mark.asyncio
-    async def test_healthy_db_returns_ok(self):
-        """A real, healthy SQLite DB passes the full integrity_check."""
-        import aiosqlite
+    """The weekly full check reads its own read-only connection in a worker thread
+    (#6191): it takes the database's path, never the shared connection."""
 
-        from genesis.surplus.maintenance import check_db_integrity
+    @pytest.fixture(autouse=True)
+    def _isolated_markers(self, tmp_path, monkeypatch):
+        from genesis.db import integrity
 
-        async with aiosqlite.connect(":memory:") as db:
-            await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
-            await db.execute("INSERT INTO t (v) VALUES ('x')")
-            await db.commit()
-            assert await check_db_integrity(db) == "ok"
+        monkeypatch.setattr(integrity, "genesis_home", lambda: tmp_path / "home")
 
     @pytest.mark.asyncio
-    async def test_empty_result_returns_unknown(self):
-        """No rows back (shouldn't happen, but guard) → 'unknown', not 'ok'."""
+    async def test_healthy_file_passes(self, tmp_path):
         from genesis.surplus.maintenance import check_db_integrity
 
-        cursor = AsyncMock()
-        cursor.fetchall = AsyncMock(return_value=[])
-        db = MagicMock()
-        db.execute = AsyncMock(return_value=cursor)
-        assert await check_db_integrity(db) == "unknown"
-
-    @pytest.mark.asyncio
-    async def test_corruption_joins_problem_rows(self):
-        """Multiple problem rows are joined into a non-'ok' summary."""
-        from genesis.surplus.maintenance import check_db_integrity
-
-        cursor = AsyncMock()
-        cursor.fetchall = AsyncMock(return_value=[
-            ("row 5 missing from index idx_x",),
-            ("wrong # of entries in index idx_y",),
-        ])
-        db = MagicMock()
-        db.execute = AsyncMock(return_value=cursor)
+        db = tmp_path / "genesis.db"
+        _plain_db(db)
         result = await check_db_integrity(db)
-        assert result != "ok"
-        assert "idx_x" in result and "idx_y" in result and "; " in result
+        assert result.healthy is True and result.detail == "ok"
 
     @pytest.mark.asyncio
-    async def test_single_problem_row_is_not_ok(self):
-        """A single non-'ok' problem row is a failure, not 'ok'."""
+    async def test_a_quarantined_database_is_not_scanned(self, tmp_path, monkeypatch):
+        from genesis.db import integrity
         from genesis.surplus.maintenance import check_db_integrity
 
-        cursor = AsyncMock()
-        cursor.fetchall = AsyncMock(return_value=[("database disk image is malformed",)])
-        db = MagicMock()
-        db.execute = AsyncMock(return_value=cursor)
-        result = await check_db_integrity(db)
-        assert result != "ok"
-        assert "malformed" in result
+        db = tmp_path / "genesis.db"
+        _plain_db(db)
+        integrity.quarantine_database(db, source="test", detail="corrupt")
+        scanned = []
+        monkeypatch.setattr(integrity, "integrity_check", lambda *a, **k: scanned.append(a))
+        with pytest.raises(integrity.DatabaseIntegrityError):
+            await check_db_integrity(db)
+        assert scanned == []
+
+    @pytest.mark.asyncio
+    async def test_a_quarantine_during_the_scan_voids_its_result(self, tmp_path, monkeypatch):
+        from genesis.db import integrity
+        from genesis.surplus.maintenance import check_db_integrity
+
+        db = tmp_path / "genesis.db"
+        _plain_db(db)
+
+        def scan_then_quarantine(path, **_kw):
+            integrity.quarantine_database(path, source="backup", detail="corrupt")
+            return integrity.IntegrityResult(True, "ok")
+
+        monkeypatch.setattr(integrity, "integrity_check", scan_then_quarantine)
+        with pytest.raises(integrity.DatabaseIntegrityError):
+            await check_db_integrity(db)
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_check_stops_its_thread(self, tmp_path, monkeypatch):
+        """APScheduler cancels a running job at shutdown: the scan must be told."""
+        import asyncio
+        import threading
+
+        from genesis.db import integrity
+        from genesis.surplus.maintenance import check_db_integrity
+
+        db = tmp_path / "genesis.db"
+        _plain_db(db)
+        started, stopped = threading.Event(), threading.Event()
+
+        def held_scan(_path, *, stop, **_kw):
+            started.set()
+            if stop.wait(10):
+                stopped.set()
+            return integrity.IntegrityResult(False, "integrity_check interrupted (shutdown)")
+
+        monkeypatch.setattr(integrity, "integrity_check", held_scan)
+        task = asyncio.create_task(check_db_integrity(db))
+        assert await asyncio.to_thread(started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(stopped.wait, 5)
