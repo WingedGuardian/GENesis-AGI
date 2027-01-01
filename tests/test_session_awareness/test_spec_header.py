@@ -507,3 +507,51 @@ def test_superseded_by_with_a_colon():
         "superseded",
         "2026-12-31-x-design.md",
     )
+
+
+@pytest.mark.parametrize("field", ["parked\n", "status\n", "a\nb"])
+def test_set_refuses_a_field_name_with_a_newline(tmp_path, field):
+    # `$` in a pattern also matches before a final newline; the check is whole-string.
+    with pytest.raises(sh.SpecHeaderError):
+        sh.check_value(field, "x")
+    with pytest.raises(sh.SpecHeaderError):  # the --remove path checks the name too
+        sh.set_field("x-design.md", field, None, folder=tmp_path)
+
+
+@pytest.mark.parametrize("topic", ["trailing\n", "a\nb"])
+def test_new_refuses_a_topic_with_a_newline(tmp_path, topic):
+    with pytest.raises(sh.SpecHeaderError):
+        sh.new_spec(topic, "Title", folder=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_verified_tells_missing_from_unreadable_whatever_is_file_does(tmp_path, monkeypatch):
+    # From Python 3.14, Path.is_file() answers False for every OSError; the
+    # check must not depend on it.
+    evidence = tmp_path / "e.md"
+    evidence.write_text("x")
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    assert sh.parse_verified(f"2026-12-20 {evidence}").counts
+
+    def denied(self, *a, **k):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(Path, "stat", denied)
+    got = sh.parse_verified(f"2026-12-20 {evidence}")
+    assert not got.counts and got.reason == "evidence file cannot be read"
+
+
+def test_new_creates_a_missing_specs_folder_and_nothing_else(folders):
+    # The first spec on an install whose specs folder does not exist yet.
+    folders["specs"].rmdir()
+    path = sh.new_spec("first", "First", today=date(2026, 12, 31))
+    assert path == folders["specs"] / "2026-12-31-first-design.md" and path.is_file()
+    assert sorted(p.name for p in folders["out"].iterdir()) == ["specs"]
+
+
+def test_new_refuses_when_a_file_sits_where_the_specs_folder_goes(folders):
+    folders["specs"].rmdir()
+    folders["specs"].write_text("not a folder")
+    with pytest.raises(sh.SpecHeaderError, match="cannot be created"):
+        sh.new_spec("first", "First")
+    assert folders["specs"].read_text() == "not a folder"
