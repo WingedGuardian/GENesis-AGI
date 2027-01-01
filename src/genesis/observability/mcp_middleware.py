@@ -30,6 +30,19 @@ from genesis.observability.provider_activity import ProviderActivityTracker
 logger = logging.getLogger(__name__)
 
 
+class StdioCaller(Middleware):
+    """Bind a fixed launch identity outside the per-call audit, including refusals."""
+
+    def __init__(self, caller):
+        self.caller = caller
+
+    async def on_message(self, context, call_next):
+        from genesis.caller_context import request_caller
+
+        with request_caller(self.caller):
+            return await call_next(context)
+
+
 def install_instrumentation(server, tracker, server_name: str, db) -> None:
     """Scoped ownership is mandatory; metrics remain optional."""
     # Replace the previous boundary even when returning to a legacy connection.
@@ -72,19 +85,18 @@ def _remove_client_call_log(server, server_name: str) -> None:
 
 
 def _add_client_call_log(server, server_name: str, db_path) -> None:
-    """Install the labelled-client call log OUTERMOST on this server.
+    """Install the labelled-client call log outside admission, inside caller scope.
 
-    Outermost so a call another middleware refuses (an external profile's
-    admission) is still recorded. It decides per call, from
-    ``caller_context()``, whether the caller is a labelled client (owner-mode
-    Codex); unlabelled calls pass straight through.
+    A refusal still gets logged. Reinitialization must keep the launch
+    identity ahead of the logger, which reads caller_context() before dispatch.
     """
     from pathlib import Path
 
     from genesis.observability.client_call_log import ClientCallLogMiddleware
 
     path = Path(db_path) if isinstance(db_path, (str, Path)) else None
-    server.middleware.insert(0, ClientCallLogMiddleware(server_name, path))
+    index = 1 if server.middleware and isinstance(server.middleware[0], StdioCaller) else 0
+    server.middleware.insert(index, ClientCallLogMiddleware(server_name, path))
 
 # Staleness verdict (`is_stale`) + the prefix-tolerant compare (`same_commit`) live
 # in the stdlib-only ``commit_identity`` leaf so the dashboard (Part B) shares the

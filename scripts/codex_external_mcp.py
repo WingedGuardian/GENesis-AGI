@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 # The wrapper runs with system Python before the venv launcher. This declaration
 # is stdlib-only, so use the checkout source without importing the runtime.
@@ -30,38 +31,28 @@ def sanitized_environment(source: dict[str, str] | None = None) -> dict[str, str
     return environment
 
 
-def _refuse_unresolved_worktree(checkout: Path, why: str) -> None:
-    """Abort rather than substitute *checkout* when it is a LINKED worktree.
-
-    Falling back to the directory this file lives in is correct in the MAIN
-    checkout and wrong everywhere else. In a linked worktree it silently names
-    the wrong root, and nothing downstream notices: the shell launcher runs its
-    own unbounded git lookup and still finds the main checkout's virtualenv, so
-    the server STARTS — while ``GENESIS_REPO_ROOT`` points at the worktree and
-    ``genesis_db_path()`` resolves to its missing or stale ``data/genesis.db``.
-    Memory is then unavailable or, worse, aimed at the wrong state, and the
-    only symptom is an answer that looks fine.
-
-    Detected without git, deliberately: git is the thing that just failed. A
-    linked worktree's ``.git`` is a FILE holding a ``gitdir:`` pointer, where
-    the main checkout's is a directory — which is exactly the distinction
-    needed and costs one stat.
-    """
-    if (checkout / ".git").is_file():
-        raise SystemExit(
-            f"refusing to start: {checkout} is a linked worktree and the main "
-            f"checkout could not be resolved ({why}). Substituting the worktree "
-            "would point Genesis at the wrong runtime state — re-run once git "
-            "responds, or start from the main checkout."
-        )
+def _refuse_unresolved_worktree(checkout: Path, why: str) -> NoReturn:
+    """A Git pointer can name a linked worktree. Never guess its runtime."""
+    raise SystemExit(
+        f"refusing to start: {checkout} may be a linked worktree and the main "
+        f"checkout could not be resolved ({why}). Substituting the worktree "
+        "would point Genesis at the wrong runtime state — re-run once git "
+        "responds, or start from the main checkout."
+    )
 
 
 def runtime_root(root: Path | None = None) -> Path:
     """Resolve the main checkout that owns Genesis's live runtime state."""
     checkout = (root or Path(__file__).resolve().parent.parent).resolve()
+    # A primary with its own .git directory, or a standalone installation
+    # without Git, never needs discovery (which could find a parent repo).
+    if not (checkout / ".git").is_file():
+        return checkout
     try:
         result = subprocess.run(  # noqa: S603
-            ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"],
+            # A parent git hook can export a different repository, overriding -C.
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
             check=False,
             capture_output=True,
             text=True,
@@ -69,14 +60,17 @@ def runtime_root(root: Path | None = None) -> Path:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _refuse_unresolved_worktree(checkout, f"git lookup failed: {exc!r}")
-        return checkout
-    if result.returncode != 0 or not result.stdout.strip():
+    paths = result.stdout.splitlines()
+    if result.returncode != 0 or len(paths) != 2 or not all(paths):
         _refuse_unresolved_worktree(
-            checkout, f"git rev-parse returned {result.returncode} with no path"
+            checkout, f"git rev-parse returned {result.returncode} without both directories"
         )
-        return checkout
-    common_dir = Path(result.stdout.strip()).resolve()
-    return common_dir.parent if common_dir.name == ".git" else checkout
+    common_dir, git_dir = (Path(path).resolve() for path in paths)
+    if git_dir == common_dir:
+        return checkout  # Primary using --separate-git-dir.
+    if common_dir.name != ".git":
+        _refuse_unresolved_worktree(checkout, "nonstandard shared Git directory")
+    return common_dir.parent
 
 
 def launcher_path() -> Path:
