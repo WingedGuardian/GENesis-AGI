@@ -129,6 +129,14 @@ MECHANICAL_ENGAGEMENT_SIGNALS_SQL_IN: str = ", ".join(
 # configured owner address, the autonomy gate lets it through
 # (OutreachPipeline._owner_relay_alert); outreach_send refuses it for sessions.
 OWNER_RELAY_ALERT_SUBJECT = "A relayed session acted on your behalf"
+# The fixed subject of the remediation registry's disk notice (one per episode;
+# runtime/init/autonomy.py queues it). The pending drain routes it as it does a
+# relay alert: an available owner channel, and its queue row the one retry owner.
+OWNER_DISK_NOTICE_SUBJECT = "Genesis disk cleanup"
+# The owner alerts: each goes to the owner only, its email skips the autonomy
+# gate when it is addressed to the configured owner, and no session may send
+# one (outreach_send refuses these subjects).
+OWNER_ALERT_SUBJECTS = (OWNER_RELAY_ALERT_SUBJECT, OWNER_DISK_NOTICE_SUBJECT)
 
 OWNER_FACING_CHANNELS: frozenset[str] = frozenset({"telegram", "voice", "agent"})
 

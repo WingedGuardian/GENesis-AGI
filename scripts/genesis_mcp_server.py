@@ -761,6 +761,27 @@ def _bearer_auth_middleware(expected_token: str):
     return Middleware(_AuthGuard)
 
 
+def _try_health_frontend(args, argv, transport_kwargs):
+    actual_args = list(sys.argv[1:] if argv is None else argv)
+    if (actual_args != ["--server", "health"] or args.transport != "stdio"
+            or args.external_client is not None):
+        return False
+    try:
+        from genesis.mcp.shared_client import select_health_frontend
+
+        root = Path(__file__).resolve().parents[1]
+        run = select_health_frontend(root, [sys.executable, str(root / "scripts/genesis_mcp_server.py"), *actual_args])
+    except Exception as error:
+        logger.warning("Local shared frontend preflight declined (%s)", type(error).__name__)
+        return False
+    if run is None:
+        return False
+    server = _prepare_health()
+    if not run(server, _DEFAULT_DB, _DEFAULT_STATUS):
+        _run_mcp(server, transport_kwargs)
+    return True
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     shared_root = None
@@ -944,6 +965,8 @@ def main(argv: list[str] | None = None) -> None:
         transport_kwargs["_antigravity"] = (args.server, args.antigravity)
     options = {"external_profile": args.external_client} if args.external_client else {}
     try:
+        if _try_health_frontend(args, argv, transport_kwargs):
+            return
         bootstrapper(transport_kwargs, **options)
     except Exception:
         _record_mcp_crash(args.server)

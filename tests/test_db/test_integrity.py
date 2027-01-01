@@ -615,3 +615,139 @@ def test_the_cli_path_writes_no_startup_progress(tmp_path, monkeypatch, capsys):
     _busy_db(db)
     assert integrity._main(["check", str(db)]) == 0
     assert not startup_progress.path().exists()
+
+
+# ── The last passing check (read by the deferred-check docs and operators) ────
+
+
+def test_a_passing_check_records_when_and_who(tmp_path):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    integrity.require_healthy_database(db, source="backup")
+    rec = json.loads(integrity.last_ok_path().read_text())
+    assert rec["source"] == "backup"
+    assert rec["db_path"] == str(db.resolve())
+    assert rec["at"].endswith("+00:00")
+
+
+def test_a_missing_database_records_no_pass(tmp_path):
+    integrity.require_healthy_database(tmp_path / "absent.db", source="cli")
+    assert not integrity.last_ok_path().exists()
+
+
+def test_a_failed_check_records_no_pass(tmp_path):
+    db = tmp_path / "bad.db"
+    db.write_bytes(b"not a database" * 200)
+    with pytest.raises(integrity.DatabaseIntegrityError):
+        integrity.require_healthy_database(db, source="cli")
+    assert not integrity.last_ok_path().exists()
+
+
+def test_a_failed_pass_record_never_fails_the_check(tmp_path, monkeypatch):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+
+    def boom(*a, **k):
+        raise OSError("read-only home")
+
+    monkeypatch.setattr("genesis.util.atomic.atomic_write_text", boom)
+    assert integrity.require_healthy_database(db, source="cli").healthy
+
+
+# ── Corruption proven, but the quarantine marker cannot be written ────────────
+
+
+def test_corruption_whose_marker_cannot_be_written_is_corrupt_unmarked(
+    tmp_path, isolated_genesis_home, capsys,
+):
+    db = tmp_path / "corrupt.db"
+    db.write_bytes(b"not a sqlite database")
+    # A directory where the marker's lock file goes: the marker write raises.
+    integrity.quarantine_path().with_suffix(".lock").mkdir(parents=True)
+    assert integrity._main(["check", str(db), "--quarantine-on-failure"]) == 3
+    assert capsys.readouterr().out.startswith("CORRUPT-UNMARKED: ")
+    assert not integrity.quarantine_path().exists()
+
+
+def test_a_marker_refused_for_a_changed_identity_stays_indeterminate(
+    tmp_path, monkeypatch, capsys,
+):
+    db = tmp_path / "genesis.db"
+    db.write_bytes(b"broken")
+    checked = integrity._fingerprint(db)
+    replacement = tmp_path / "replacement.db"
+    _healthy_db(replacement)
+
+    def stale_failure(path):
+        os.replace(replacement, path)
+        return integrity.IntegrityResult(False, "failure on the old inode", checked_fingerprint=checked)
+
+    monkeypatch.setattr(integrity, "quick_check", stale_failure)
+    with pytest.raises(integrity.DatabaseIntegrityError) as raised:
+        integrity.require_healthy_database(db, source="race-test")
+    assert type(raised.value) is integrity.DatabaseIntegrityError
+    _healthy_db(replacement)
+    assert integrity._main(["check", str(db), "--quarantine-on-failure"]) == 2
+    assert capsys.readouterr().out.startswith("UNHEALTHY: ")
+    assert not integrity.quarantine_path().exists()
+
+
+# ── The deferred check binds its verdict to the file the server opened ────────
+
+
+def _identity(path) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def test_the_expected_file_passes_and_records_its_pass(tmp_path):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    result = integrity.require_healthy_database(
+        db, source="runtime-background", expected_identity=_identity(db)
+    )
+    assert result.healthy and not result.missing
+    assert integrity.last_ok_path().exists()
+
+
+def test_a_missing_expected_file_is_not_new(tmp_path):
+    with pytest.raises(integrity.DatabaseIntegrityError, match="does not exist"):
+        integrity.require_healthy_database(
+            tmp_path / "absent.db", source="runtime-background", expected_identity=(1, 2)
+        )
+    assert not integrity.last_ok_path().exists()
+
+
+def test_another_healthy_file_is_never_reported_ok(tmp_path):
+    served = tmp_path / "served.db"
+    _healthy_db(served)
+    other = tmp_path / "other.db"
+    _healthy_db(other)
+    with pytest.raises(integrity.DatabaseIntegrityError, match="not the file"):
+        integrity.require_healthy_database(
+            other, source="runtime-background", expected_identity=_identity(served)
+        )
+    assert not integrity.last_ok_path().exists()
+
+
+def test_another_corrupt_file_is_never_quarantined(tmp_path):
+    served = tmp_path / "served.db"
+    _healthy_db(served)
+    other = tmp_path / "other.db"
+    other.write_bytes(b"not a sqlite database" * 200)
+    with pytest.raises(integrity.DatabaseIntegrityError, match="not the file") as raised:
+        integrity.require_healthy_database(
+            other, source="runtime-background", expected_identity=_identity(served)
+        )
+    assert type(raised.value) is integrity.DatabaseIntegrityError
+    assert not integrity.quarantine_path().exists()
+
+
+def test_the_cli_takes_the_identity_as_dev_colon_ino(tmp_path, capsys):
+    db = tmp_path / "ok.db"
+    _healthy_db(db)
+    dev, ino = _identity(db)
+    assert integrity._main(["check", str(db), "--expect-identity", f"{dev}:{ino}"]) == 0
+    assert capsys.readouterr().out.strip() == "OK"
+    assert integrity._main(["check", str(db), "--expect-identity", f"{dev}:{ino + 1}"]) == 2
+    assert capsys.readouterr().out.startswith("UNHEALTHY: ")

@@ -1,8 +1,10 @@
-"""CRUD reader for the ``update_history`` ledger (Genesis self-update attempts).
+"""CRUD for the ``update_history`` ledger (Genesis self-update attempts).
 
-Writes are owned by ``scripts/update.sh`` (the deploy script records each run);
-this module provides read access through the CRUD layer so callers never issue
-raw SQL against ``genesis.db``.
+``scripts/update.sh`` records each run. A row it could not insert (the database
+was busy) waits in a spool file and is written later through
+:func:`insert_row` / :func:`insert_row_sync` (see
+``genesis.db.update_history_spool``); this module holds that SQL and the
+readers, so callers never issue raw SQL against ``genesis.db``.
 
 Both functions are FULL-ACTIVATION baselines: ``status = 'success'`` is the
 whole predicate, and rows carrying ``genesis-server-not-restarted`` in
@@ -14,7 +16,49 @@ live-server fact on those rows, see
 
 from __future__ import annotations
 
+import sqlite3
+
 import aiosqlite
+
+#: Every column of a row, in insert order. A spooled row carries exactly these.
+ROW_COLUMNS = (
+    "id",
+    "old_tag",
+    "new_tag",
+    "old_commit",
+    "new_commit",
+    "status",
+    "rollback_tag",
+    "failure_reason",
+    "degraded_subsystems",
+    "started_at",
+    "completed_at",
+)
+_INSERT_SQL = (
+    f"INSERT INTO update_history ({', '.join(ROW_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in ROW_COLUMNS)})"
+)
+_EXISTS_SQL = "SELECT 1 FROM update_history WHERE id = ?"
+
+
+def insert_row_sync(con: sqlite3.Connection, row: dict) -> None:
+    """Insert one row (no commit). A plain INSERT, never OR IGNORE: OR IGNORE
+    also swallows a CHECK or NOT NULL violation and reports nothing."""
+    con.execute(_INSERT_SQL, tuple(row[c] for c in ROW_COLUMNS))
+
+
+def row_exists_sync(con: sqlite3.Connection, row_id: str) -> bool:
+    return con.execute(_EXISTS_SQL, (row_id,)).fetchone() is not None
+
+
+async def insert_row(db: aiosqlite.Connection, row: dict) -> None:
+    """Async twin of :func:`insert_row_sync` (no commit)."""
+    await db.execute(_INSERT_SQL, tuple(row[c] for c in ROW_COLUMNS))
+
+
+async def row_exists(db: aiosqlite.Connection, row_id: str) -> bool:
+    cur = await db.execute(_EXISTS_SQL, (row_id,))
+    return await cur.fetchone() is not None
 
 
 async def last_successful_deploy_commit(db: aiosqlite.Connection) -> str | None:

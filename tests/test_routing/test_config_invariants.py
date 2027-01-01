@@ -48,14 +48,39 @@ def test_no_dead_nim_model_slugs():
             )
 
 
-def test_every_chain_keeps_a_non_nim_fallback():
-    """NIM's free tier churns silently; no call-site may depend on NIM alone."""
+def test_no_shipped_chain_holds_an_nvidia_nim_provider():
+    """NVIDIA NIM's free tier may use what it receives, so it is in no shipped
+    chain; its providers stay defined for a local overlay to add."""
     cfg = _cfg()
     nim = _nim_providers(cfg)
-    offenders = [
-        name for name, cs in cfg.call_sites.items() if cs.chain and all(p in nim for p in cs.chain)
-    ]
-    assert not offenders, f"NIM-only chains (no non-NIM fallback): {offenders}"
+    assert nim, "the NIM providers stay defined for overlays"
+    offenders = {name: [p for p in cs.chain if p in nim] for name, cs in cfg.call_sites.items()}
+    offenders = {k: v for k, v in offenders.items() if v}
+    assert not offenders, f"shipped chains holding NVIDIA NIM: {offenders}"
+
+
+def test_observer_and_adjudication_keep_off_reflections_groq_lane():
+    """The observer and entity adjudication must not spend groq-free, the Groq
+    model reflection and the small jobs lean on; the observer leads on its own
+    Groq model."""
+    cfg = _cfg()
+    observer = list(cfg.call_sites["21_session_observer"].chain)
+    adjudication = list(cfg.call_sites["entity_adjudication"].chain)
+    assert observer[0] == "groq-oss20b-free"
+    assert "groq-free" not in observer and "groq-qwen-free" not in observer
+    assert adjudication[:2] == ["groq-qwen-free", "groq-oss20b-free"]
+    assert "groq-free" not in adjudication
+
+
+def test_groq_free_tier_limits():
+    """Groq's free tier allows 10 requests a minute and 100 a day per model."""
+    cfg = _cfg()
+    for name in ("groq-free", "groq-qwen-free", "groq-oss20b-free"):
+        p = cfg.providers[name]
+        assert (p.rpm_limit, p.rpd_limit, p.tpd_limit, p.is_free) == (10, 100, 200000, True), name
+    oss = cfg.providers["groq-oss20b-free"]
+    assert oss.model_id == "openai/gpt-oss-20b"
+    assert oss.params == {"extra_body": {"reasoning_effort": "low"}}
 
 
 def test_adversarial_challenge_sites_are_model_independent():

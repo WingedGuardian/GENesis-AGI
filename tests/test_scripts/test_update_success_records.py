@@ -14,12 +14,14 @@ marker literal (grepping the marker finds only the site that already has it).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -421,12 +423,49 @@ def test_metadata_python_honors_a_per_writer_version_floor(tmp_path: Path) -> No
     assert result.stdout.strip().splitlines() == [str(fake311)]
 
 
-def _run_writer(tmp_path: Path, venv_dir: Path) -> tuple[subprocess.CompletedProcess, tuple | None]:
+#: The recorder's own line for a busy retry; the lock is released on it.
+_RETRYING = "database busy, still trying"
+
+
+def _hold_write_lock(db_path: Path):
+    """Another writer holds the database's write lock, as the restarted server's
+    open transaction did in #6234, until the test releases it: never for a
+    stretch of time, which a slow subprocess start could use up. Returns
+    ``(release, stop)``; the holder's 60 s bound only keeps a broken test from
+    hanging the suite."""
+    held, release = threading.Event(), threading.Event()
+
+    def run() -> None:
+        con = sqlite3.connect(db_path, isolation_level=None)
+        con.execute("BEGIN IMMEDIATE")
+        held.set()
+        release.wait(60)
+        con.execute("ROLLBACK")
+        con.close()
+
+    holder = threading.Thread(target=run, daemon=True)
+    holder.start()
+    assert held.wait(5)
+
+    def stop() -> None:
+        release.set()
+        holder.join(10)
+
+    return release, stop
+
+
+def _run_writer(
+    tmp_path: Path, venv_dir: Path, *, hold: str | None = None, **env: str
+) -> tuple[subprocess.CompletedProcess, tuple | None]:
     """Drive the REAL `_record_update_history` against a fixture DB, with the
-    real PATH (so a system python3.12, which cannot import genesis, is on offer)."""
+    real PATH (so a system python3.12, which cannot import genesis, is on offer).
+
+    ``hold``: None, no lock; "until-retry", another writer holds the lock until
+    the recorder prints its busy-retry line; "through", until the recorder exits."""
     repo = tmp_path / "repo"
     db_path = repo / "data" / "genesis.db"
     _history_db(db_path)
+    release, stop = _hold_write_lock(db_path) if hold else (None, None)
     script = (
         "set -euo pipefail\n"
         f'GENESIS_ROOT="{repo}"\n'
@@ -438,12 +477,31 @@ def _run_writer(tmp_path: Path, venv_dir: Path) -> tuple[subprocess.CompletedPro
         + _function(update_text(), "_record_update_history")
         + '\n_record_update_history "success" "" "container_cc_sync"\n'
     )
-    result = subprocess.run(
+    proc = subprocess.Popen(
         ["bash", "-c", script],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        env=_clean_env(HOME=str(tmp_path / "home")),
+        env=_clean_env(HOME=str(tmp_path / "home"), **env),
     )
+    err_lines: list[str] = []
+
+    def read_err() -> None:
+        for line in proc.stderr:
+            err_lines.append(line)
+            if hold == "until-retry" and _RETRYING in line:
+                release.set()
+
+    reader = threading.Thread(target=read_err, daemon=True)
+    reader.start()
+    try:
+        out = proc.stdout.read()
+        proc.wait(timeout=180)
+        reader.join(10)
+    finally:
+        if stop is not None:
+            stop()
+    result = subprocess.CompletedProcess(proc.args, proc.returncode, out, "".join(err_lines))
     con = sqlite3.connect(db_path)
     row = con.execute(
         "SELECT status, old_commit, new_commit, degraded_subsystems FROM update_history"
@@ -466,6 +524,114 @@ def test_update_history_records_through_the_venv(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "WARNING" not in result.stderr, result.stderr
     assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
+
+
+def _venv(tmp_path: Path) -> Path:
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    (venv / "bin" / "python").chmod(0o755)
+    return venv
+
+
+def test_update_history_row_survives_a_write_lock_held_past_one_short_attempt(
+    tmp_path: Path,
+) -> None:
+    """#6234: the restarted server held the write lock ~50 s and the single 5 s
+    attempt lost the row. A lock held past the first attempt now only delays it."""
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="until-retry",
+        GENESIS_UPDATE_HISTORY_WAIT_S="30",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    # The wait is never silent: each retry reached the run's own stderr.
+    assert "database busy, still trying" in result.stderr
+    assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
+    assert not list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
+
+
+def test_a_rollback_to_a_tree_without_the_spool_still_records_the_row(tmp_path: Path) -> None:
+    """A rollback restores the checkout before it records; on the first update
+    that delivers the spool, the restored tree has no spool module. The
+    recorder falls back to a direct, retrying insert (round-1 finding)."""
+    old = tmp_path / "old-tree"
+    (old / "genesis" / "db").mkdir(parents=True)
+    (old / "genesis" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "connection.py").write_text(
+        "import sqlite3\n\n\ndef connect_sqlite_rw(path, timeout=5.0):\n"
+        "    return sqlite3.connect(path, timeout=timeout)\n"
+    )
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="until-retry",
+        PYTHONPATH=str(old),
+        GENESIS_UPDATE_HISTORY_WAIT_S="30",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    assert "no spool in this tree" in result.stderr
+    assert row == ("success", "oldsha", "newsha", "container_cc_sync,backup:process_exit")
+    # Written ahead, then removed once the row is in.
+    assert not list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
+
+
+def test_an_undecodable_byte_in_the_reason_is_escaped_not_a_lost_row(tmp_path: Path) -> None:
+    """A failure reason quoting raw output can carry a byte that is not UTF-8.
+    SQLite cannot store it as text, so it is kept as a visible escape."""
+    repo = tmp_path / "repo"
+    db_path = repo / "data" / "genesis.db"
+    _history_db(db_path)
+    script = (
+        "set -euo pipefail\n"
+        f'GENESIS_ROOT="{repo}"\n'
+        f'VENV_DIR="{_venv(tmp_path)}"\n'
+        "OLD_TAG=old\nOLD_COMMIT=oldsha\nNEW_TAG=new\nNEW_COMMIT=newsha\n"
+        "ROLLBACK_TAG=rollback\nSTARTED_AT=started\nPRE_UPDATE_DEGRADED=\n"
+        + _function(update_text(), "_retire_deps_record")
+        + "\n"
+        + _function(update_text(), "_record_update_history")
+        + "\n_record_update_history \"failed\" $'health check: \\xff garbled' \"\"\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=_clean_env(HOME=str(tmp_path / "home")),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    con = sqlite3.connect(db_path)
+    try:
+        assert con.execute("SELECT status, failure_reason FROM update_history").fetchall() == [
+            ("failed", "health check: \\xff garbled")
+        ]
+    finally:
+        con.close()
+
+
+def test_update_history_row_held_past_the_deadline_is_spooled_and_named(
+    tmp_path: Path,
+) -> None:
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="through",
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert row is None
+    spooled = list((tmp_path / "repo" / "data" / "update_history_spool").glob("*.json"))
+    assert len(spooled) == 1
+    assert "kept in the spool" in result.stderr and str(spooled[0]) in result.stderr
+    assert json.loads(spooled[0].read_text())["status"] == "success"
 
 
 def test_update_history_without_the_venv_warns_instead_of_skipping_silently(
@@ -616,3 +782,210 @@ def test_pin_retry_never_records_activation_or_leaves_restart_owed(tmp_path, pri
     assert "CHECK" in result.stdout
     assert "RECORD[" not in result.stdout
     assert not owed.exists()
+
+
+def test_update_sh_drains_the_spool_before_anything_reads_the_history() -> None:
+    """The start-of-run drain sits before the first state write, the pre-update
+    DB snapshot and every reader of the history (recovery detection, the
+    no-delta path), so a spooled failure row is seen and a restore cannot
+    discard a row whose file is already gone."""
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "update.sh").read_text()
+    drain = text.index("# BEGIN update-history-spool-drain")
+    for later in (
+        '_write_state "fetching"',
+        "# ── Pre-update DB snapshot",
+        "$(_latest_update_status)",
+        "$(_server_recovery_pending)",
+    ):
+        assert drain < text.index(later), later
+
+
+def test_update_sh_start_drain_writes_a_spooled_row(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    db_path = repo / "data" / "genesis.db"
+    _history_db(db_path)
+    sdir = repo / "data" / "update_history_spool"
+    sdir.mkdir()
+    row = {
+        "id": "0b7f6c2e-1d2a-4c55-9a8e-3f1b2c4d5e6f",
+        "old_tag": "v1",
+        "new_tag": "v2",
+        "old_commit": "aaa",
+        "new_commit": "bbb",
+        "status": "failed",
+        "rollback_tag": None,
+        "failure_reason": "boom",
+        "degraded_subsystems": None,
+        "started_at": "s",
+        "completed_at": "c",
+    }
+    (sdir / f"{row['id']}.json").write_text(json.dumps(row))
+    script = (
+        "set -euo pipefail\n"
+        f'GENESIS_ROOT="{repo}"\n'
+        f'VENV_DIR="{_venv(tmp_path)}"\n' + _block(update_text(), "update-history-spool-drain")
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=_clean_env(HOME=str(tmp_path / "home")),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Wrote 1 update_history row" in result.stdout
+    con = sqlite3.connect(db_path)
+    try:
+        assert con.execute("SELECT id, status FROM update_history").fetchall() == [
+            (row["id"], "failed")
+        ]
+    finally:
+        con.close()
+    assert not list(sdir.glob("*.json"))
+
+
+def _record_with(tmp_path: Path, call: str, **env: str) -> tuple[subprocess.CompletedProcess, Path]:
+    repo = tmp_path / "repo"
+    db_path = repo / "data" / "genesis.db"
+    _history_db(db_path)
+    script = (
+        "set -euo pipefail\n"
+        f'GENESIS_ROOT="{repo}"\n'
+        f'VENV_DIR="{_venv(tmp_path)}"\n'
+        "OLD_TAG=old\nOLD_COMMIT=oldsha\nNEW_TAG=new\nNEW_COMMIT=newsha\n"
+        "ROLLBACK_TAG=rollback\nSTARTED_AT=started\nPRE_UPDATE_DEGRADED=\n"
+        + _function(update_text(), "_retire_deps_record")
+        + "\n"
+        + _function(update_text(), "_record_update_history")
+        + "\n"
+        + call
+        + "\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=_clean_env(HOME=str(tmp_path / "home"), **env),
+    )
+    return result, db_path
+
+
+def test_a_reason_past_the_environment_limit_is_still_recorded(tmp_path: Path) -> None:
+    """Review finding: past about 128 KiB in one environment value, Linux refuses
+    to start the process (MEASURED: 200,000 bytes, "Argument list too long"),
+    so the row was lost before the recorder ran. The reason now travels on a
+    descriptor."""
+    result, db_path = _record_with(
+        tmp_path,
+        'big="$(head -c 200000 /dev/zero | tr "\\0" x)"\n'
+        '_record_update_history "conflicts_pending" "merge conflicts in: $big" ""',
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr[:500]
+    con = sqlite3.connect(db_path)
+    try:
+        (status, reason), = con.execute("SELECT status, failure_reason FROM update_history")
+    finally:
+        con.close()
+    assert status == "conflicts_pending"
+    assert reason == "merge conflicts in: " + "x" * 200_000
+
+
+def test_a_tree_without_the_spool_keeps_a_row_it_cannot_insert(tmp_path: Path) -> None:
+    """Review finding: the fallback recorder (a rollback onto a tree from before
+    the spool) used to drop the row when the database stayed busy past its
+    wait. It now writes the spool file the newer drains read."""
+    from genesis.db import update_history_spool as spool
+
+    old = tmp_path / "old-tree"
+    (old / "genesis" / "db").mkdir(parents=True)
+    (old / "genesis" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "connection.py").write_text(
+        "import sqlite3\n\n\ndef connect_sqlite_rw(path, timeout=5.0):\n"
+        "    return sqlite3.connect(path, timeout=timeout)\n"
+    )
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="through",
+        PYTHONPATH=str(old),
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert row is None
+    sdir = tmp_path / "repo" / "data" / "update_history_spool"
+    (path,) = list(sdir.glob("*.json"))
+    assert "kept in the spool" in result.stderr and str(path) in result.stderr
+    assert path.stat().st_mode & 0o777 == 0o600
+    loaded = spool.load(path)  # the newer drains' own reader accepts it
+    assert (loaded["status"], loaded["new_commit"]) == ("success", "newsha")
+
+
+def _old_tree(tmp_path: Path, connection_py: str) -> Path:
+    old = tmp_path / "old-tree"
+    (old / "genesis" / "db").mkdir(parents=True)
+    (old / "genesis" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "__init__.py").write_text("")
+    (old / "genesis" / "db" / "connection.py").write_text(connection_py)
+    return old
+
+
+@pytest.mark.parametrize(
+    "connection_py",
+    [
+        # Interrupted during the busy wait (Ctrl-C reaches the recorder).
+        "def connect_sqlite_rw(path, timeout=5.0):\n    raise KeyboardInterrupt\n",
+        # A failure other than a busy database.
+        "def connect_sqlite_rw(path, timeout=5.0):\n    raise RuntimeError('disk I/O')\n",
+        # A tree whose database module cannot even be imported (a broken dependency).
+        "import aiosqlite_missing_dependency\n",
+    ],
+)
+def test_the_fallback_writes_the_row_ahead_of_any_insert(tmp_path: Path, connection_py) -> None:
+    """Round 2 (c5105958828): the fallback recorder spools first, as the main
+    recorder does, so nothing that stops or fails the insert loses the row."""
+    from genesis.db import update_history_spool as spool
+
+    result, row = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        PYTHONPATH=str(_old_tree(tmp_path, connection_py)),
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert row is None
+    sdir = tmp_path / "repo" / "data" / "update_history_spool"
+    (path,) = list(sdir.glob("*.json"))
+    assert spool.load(path)["new_commit"] == "newsha"
+    assert result.returncode == 0, result.stderr  # the recorder never fails the update
+
+
+def test_the_fallback_says_the_restored_version_will_not_write_it(tmp_path: Path) -> None:
+    """Round 2 (c5105958833): a pre-spool tree has no drainer; the message says
+    so instead of promising one within minutes."""
+    result, _ = _run_writer(
+        tmp_path,
+        _venv(tmp_path),
+        hold="through",
+        PYTHONPATH=str(
+            _old_tree(
+                tmp_path,
+                "import sqlite3\n\n\ndef connect_sqlite_rw(path, timeout=5.0):\n"
+                "    return sqlite3.connect(path, timeout=timeout)\n",
+            )
+        ),
+        GENESIS_UPDATE_HISTORY_WAIT_S="1",
+        GENESIS_UPDATE_HISTORY_ATTEMPT_S="1",
+    )
+    assert "within about 5 minutes" not in result.stderr
+    assert "next successful update" in result.stderr
+
+
+def test_the_state_is_written_before_the_snapshot_the_drain_relies_on() -> None:
+    """The server's drain keeps a row's file when update_in_progress() turns true
+    after its write (c5100697048). That is only enough while update.sh writes
+    its state BEFORE it takes the database snapshot: moving the snapshot above
+    the state write reopens the race."""
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "update.sh").read_text()
+    assert text.index('\n_write_state "fetching"') < text.index("# ── Pre-update DB snapshot")

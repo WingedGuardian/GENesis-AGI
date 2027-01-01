@@ -72,6 +72,7 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
+          if-no-files-found: error
       - name: Preserve the retry ledger
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -109,12 +110,19 @@ jobs:
           BOOTSTRAP: ${{ steps.skip_base.outputs.bootstrap }}
         run: |
           set -euo pipefail
+          record_summary_state() {
+            if [[ -f "${GITHUB_STEP_SUMMARY:-}" ]] && grep -q '^## Skipped tests:' "$GITHUB_STEP_SUMMARY"; then
+              echo "summary_written=true" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          trap record_summary_state EXIT
           if [[ -z "$BASE_SHA" ]]; then
             # Seeds only on find-base's positive bootstrap=true: a search that
             # warned on an API miss, or wrote nothing, seeds no base.
             boot=()
             if [[ "${BOOTSTRAP:-}" == "true" ]]; then boot=(--bootstrap); fi
-            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" "${boot[@]}"
+            python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" "${boot[@]}"
+            exit $?
           fi
           git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
           git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
@@ -127,3 +135,24 @@ jobs:
       - name: Skip floor seeds a base
         if: ${{ !cancelled() && steps.skip_base.outcome == 'success' && steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
         run: echo "this run's skip set may seed the next weekly comparison"
+      - name: Report an unjudged skip floor
+        if: ${{ !cancelled() && (steps.floor.outcome != 'success' || steps.skip_base.outcome == 'failure') }}
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          SKIP_BASE_OUTCOME: ${{ steps.skip_base.outcome }}
+          FLOOR_OUTCOME: ${{ steps.floor.outcome }}
+          FLOOR_SUMMARY_WRITTEN: ${{ steps.floor.outputs.summary_written }}
+        run: |
+          if [[ "${FLOOR_SUMMARY_WRITTEN:-}" == "true" ]]; then
+            exit 0
+          fi
+          if [[ "$TESTS_OUTCOME" != "success" && "$TESTS_OUTCOME" != "failure" ]]; then
+            reason="the tests did not finish (${TESTS_OUTCOME:-did not run})"
+          elif [[ "$SKIP_BASE_OUTCOME" == "failure" ]]; then
+            reason="finding the previous 3.14 report failed"
+          elif [[ "$FLOOR_OUTCOME" == "failure" ]]; then
+            reason="the skip floor step failed before writing a summary"
+          else
+            reason="the skip floor step did not run (${FLOOR_OUTCOME:-not run})"
+          fi
+          printf '## Skipped tests: NOT JUDGED (%s)\n' "$reason" >> "$GITHUB_STEP_SUMMARY"

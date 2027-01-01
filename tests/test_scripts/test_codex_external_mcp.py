@@ -159,6 +159,7 @@ def test_project_gitnexus_reuses_the_pinned_launcher_and_closed_tool_set():
     root = Path(__file__).resolve().parents[2]
     server = tomllib.loads((root / ".codex/config.toml").read_text())["mcp_servers"]["gitnexus"]
     assert server == {
+        "enabled": False,
         "command": "bash",
         "args": [".claude/mcp/run-gitnexus", "mcp"],
         "cwd": ".",

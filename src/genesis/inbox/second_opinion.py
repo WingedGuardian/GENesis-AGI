@@ -12,6 +12,7 @@ lane and memory extraction keep reading the evaluation alone (batch_runner).
 Every failure is a labelled absence, never an exception: ``run`` returns a
 ``SecondOpinion`` whose ``reason`` says why there is no answer, and the item
 completes as it would without the pass. Model text is never pasted unparsed.
+An evaluation with no readable recommendation gets no pass and no section.
 """
 
 from __future__ import annotations
@@ -61,6 +62,13 @@ FETCH_BUDGET_S = 150.0
 #: D8: thinking stays on, and its tokens count against this.
 TOKENS_PER_ITEM = 4096
 
+#: AM-24: a model name a split line or a follow-up may show. It comes from
+#: our own configuration, never from a provider (D5), and is still checked:
+#: anything else is shown as the fixed words below.
+_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+EVALUATION_FALLBACK = "the evaluation"
+SECOND_FALLBACK = "the second model"
+
 _VOCABULARY = {
     "genesis": ("ADOPT", "ADAPT", "WATCH", "IGNORE"),
     "user": ("adopt", "explore", "bookmark", "potential_skip"),
@@ -105,13 +113,65 @@ class Opinion:
     #: True when the evaluation had no Evidence section, so the second model
     #: read the source only (D10).
     source_only: bool = False
+    #: The matched item's position among the evaluation's parsed
+    #: recommendations, and that item's own action as its vocabulary spells it
+    #: (``UNLISTED`` for an action outside the list; "" for BUILD or none).
+    index: int = -1
+    first: str = ""
+
+
+@dataclass(frozen=True)
+class Split:
+    """One item the two evaluations recommend differently (D18)."""
+
+    index: int
+    title: str  # the first evaluation's item title
+    first: str  # its action: a vocabulary word or UNLISTED
+    second: str  # the second model's: a vocabulary word
+    #: The item's first ``**Source:**`` URL in the first evaluation, or "".
+    #: It names the page in the follow-up's dedup key and is shown nowhere.
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class Splits:
+    """What follow-up creation may take from the second opinion (D5, D20):
+    vocabulary words, the UNLISTED token and the first evaluation's own titles
+    and Source URLs, never model prose."""
+
+    items: tuple[Split, ...]
+    #: The response file both recommendations are in.
+    response_name: str
+    #: The model the evaluation ran on, as the monitor resolved the setting.
+    evaluation_model: str | None = None
+    #: The routing configuration's model id that answered (AM-24): our own
+    #: config value, never the name the provider reports serving.
+    second_model: str | None = None
+
+    @property
+    def evaluation_name(self) -> str:
+        return model_name(self.evaluation_model, EVALUATION_FALLBACK)
+
+    @property
+    def second_name(self) -> str:
+        return model_name(self.second_model, SECOND_FALLBACK)
+
+
+def model_name(value: str | None, fallback: str) -> str:
+    """``value`` when it is a safe model name (AM-24), else ``fallback``."""
+    return value if isinstance(value, str) and _MODEL_NAME_RE.fullmatch(value) else fallback
 
 
 @dataclass(frozen=True)
 class SecondOpinion:
     opinions: tuple[Opinion, ...] = ()
     route: str | None = None
+    #: The model the provider reports serving, else the configured id; shown
+    #: in the section only.
     model: str | None = None
+    #: The routing configuration's model id that answered (AM-24): the only
+    #: name a split line or a follow-up shows.
+    config_model: str | None = None
     #: Why there is no answer; None when ``opinions`` holds one.
     reason: str | None = None
     #: One line per page: read, clipped, failed or withheld.
@@ -153,9 +213,17 @@ async def run(
     """The second opinion on one evaluation, or None when it has no item to judge.
 
     Never raises (cancellation excepted): every failure comes back as a
-    ``SecondOpinion`` with a ``reason``.
+    ``SecondOpinion`` with a ``reason``. If reading the evaluation itself
+    fails, it gets None: the section's render check reads that text too, so
+    the response is written as it would be with the pass off.
     """
-    items = _items(output_text)
+    try:
+        items = _items(output_text)
+    except Exception as exc:  # the type only: a message could carry the evaluation's text
+        logger.warning(
+            "Inbox second opinion skipped: recommendation unreadable (%s)", type(exc).__name__
+        )
+        return None
     if not items:
         return None
     if router is None:
@@ -204,8 +272,8 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
             {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": head + "\n\n-----\n\n" + pages},
         ],
-        # An exhausted chain must not queue the owner's note and fetched pages
-        # for a later replay.
+        # An exhausted chain must not store the owner's note and fetched pages
+        # in the dead-letter table.
         suppress_dead_letter=True,
         response_format={"type": "json_object"},
         max_tokens=TOKENS_PER_ITEM * len(items),
@@ -222,6 +290,7 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
         opinions=opinions,
         route=route,
         model=model,
+        config_model=result.model_id,
         pages=notes,
         unanswered=unanswered,
     )
@@ -526,6 +595,7 @@ async def _parse(
         for title in {item.rec.item_title, *([sent] if sent else [])}:
             by_title.setdefault(_title_key(title), []).append(item)
     lone = len(items) == 1 and len(entries) == 1
+    position = {id(item): n for n, item in enumerate(items)}
     answered: set[int] = set()
     opinions = []
     for entry in entries:
@@ -552,10 +622,31 @@ async def _parse(
                 unverified=_strings(entry.get("unverified")),
                 matched=item is not None,
                 source_only=bool(item and not item.has_evidence),
+                index=position[id(item)] if item else -1,
+                first=_own_word(item.rec) if item else "",
             )
         )
     unanswered = tuple(i.rec.item_title for i in items if id(i) not in answered)
     return tuple(opinions), unanswered
+
+
+#: Shown in place of an item's own action when it is not a word of its
+#: class's list: the evaluation's text never reaches a split line or a
+#: follow-up, only vocabulary words and this fixed token (D5, D19).
+UNLISTED = "(unlisted action)"
+
+
+def _own_word(rec: Recommendation) -> str:
+    """The item's own action as its vocabulary spells it, or ``UNLISTED``.
+
+    D18 compares every item but a capability-build one, so an action outside
+    the list is compared too, under the fixed token. "" for BUILD or none.
+    """
+    key = normalise_action(rec.action)
+    if not key or key == "build":
+        return ""
+    known = {normalise_action(w): w for w in _VOCABULARY[_class(rec)]}
+    return known.get(key, UNLISTED)
 
 
 def _title_key(title: str) -> str:
@@ -643,20 +734,111 @@ def render(opinion: SecondOpinion) -> str:
     return "\n\n".join(blocks)
 
 
-def compose(output_text: str, opinion: SecondOpinion | None) -> str:
-    """The text the writer receives: the evaluation untouched, then the section.
+def compose(
+    output_text: str, opinion: SecondOpinion | None, evaluation_model: str | None = None
+) -> str:
+    """The text the writer receives; see ``composed``."""
+    return composed(output_text, opinion, evaluation_model)[0]
 
-    The section is checked against the parsers that read the evaluation; one it
-    would disturb is replaced by the "render check" absence (D16).
+
+def splits(
+    output_text: str,
+    opinion: SecondOpinion | None,
+    response_name: str,
+    evaluation_model: str | None = None,
+) -> Splits | None:
+    """The differing items of a response that shows both recommendations."""
+    found = composed(output_text, opinion, evaluation_model)[1]
+    if found is None or opinion is None:
+        return None
+    return Splits(found, response_name, evaluation_model, opinion.config_model)
+
+
+def composed(
+    output_text: str, opinion: SecondOpinion | None, evaluation_model: str | None = None
+) -> tuple[str, tuple[Split, ...] | None]:
+    """The text the writer receives, and the items recommended differently.
+
+    The evaluation stays one untouched run, followed by the section; where
+    the two recommendations differ, one split line per item comes first (D4,
+    D18). The section is checked against the parsers that read the
+    evaluation; one that would disturb them is replaced by the "render check"
+    absence (D16). The split lines are checked the same way and left out
+    alone when they would (a recommendation before the first heading takes
+    its title from the first line).
+
+    The second value is None when the text does not show the second
+    recommendation (no pass, an absence, a replaced section): a follow-up
+    must never point at a recommendation the file does not hold.
+
+    ``evaluation_model`` is the inbox's configured evaluation model; the
+    split lines name it and the second opinion's ``config_model`` (AM-24).
     """
     if opinion is None:
-        return output_text
+        return output_text, None
     section = render(opinion)
-    composed = f"{output_text}\n\n{section}"
-    if _disturbs(section, composed, output_text):
+    text = f"{output_text}\n\n{section}"
+    if opinion.reason is not None:
+        return text, None
+    if _disturbs(section, text, output_text):
         logger.warning("Inbox second opinion: render check replaced the section")
-        composed = f"{output_text}\n\n{_absent('render check')}"
-    return composed
+        return f"{output_text}\n\n{_absent('render check')}", None
+    found = _differing(output_text, opinion)
+    names = (
+        model_name(evaluation_model, EVALUATION_FALLBACK),
+        model_name(opinion.config_model, SECOND_FALLBACK),
+    )
+    lines = "".join(f"{_split_line(s, output_text, *names)}\n" for s in found)
+    if lines and not _disturbs(section, f"{lines}\n{text}", output_text):
+        text = f"{lines}\n{text}"
+    elif lines:
+        logger.warning("Inbox second opinion: split lines left out (they would change a parse)")
+    return text, found
+
+
+def _differing(output_text: str, opinion: SecondOpinion) -> tuple[Split, ...]:
+    """Matched answers whose word differs from the item's own (D18).
+
+    A capability-build item is never compared (its ``first`` is ""), and an
+    answer is compared only with the recommendation at its own position, by
+    the same parse follow-up creation uses.
+    """
+    recs = parse_recommendations(output_text)
+    sources = _item_sources(output_text)
+    return tuple(
+        Split(
+            o.index,
+            o.title,
+            o.first,
+            o.recommendation,
+            sources[o.index] if o.index < len(sources) else "",
+        )
+        for o in opinion.opinions
+        if o.matched
+        and o.first
+        and 0 <= o.index < len(recs)
+        and recs[o.index].item_title == o.title
+        and normalise_action(o.first) != normalise_action(o.recommendation)
+    )
+
+
+def _item_sources(output_text: str) -> list[str]:
+    """Each parsed recommendation's first Source URL, by position, from its
+    own ``## `` section (the sections ``_items`` reads), or ""."""
+    sources = []
+    for n, section in enumerate(_SECTION_RE.split(output_text)):
+        if parse_recommendations(section if n == 0 else "## " + section):
+            urls = _extract_source_urls(section)
+            sources.append(urls[0] if urls else "")
+    return sources
+
+
+def _split_line(split: Split, output_text: str, first_name: str, second_name: str) -> str:
+    # Item numbers, never titles, and model names from our own configuration
+    # (checked by ``model_name``): the line carries no model- or page-written text.
+    one = len(parse_recommendations(output_text)) == 1
+    which = "" if one else f" (item {split.index + 1})"
+    return f"Split verdict{which}: {first_name} {split.first}, {second_name} {split.second}"
 
 
 def _disturbs(section: str, composed: str, output_text: str) -> bool:

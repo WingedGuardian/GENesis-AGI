@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -22,6 +23,7 @@ from genesis.routing.types import (
     ProviderConfig,
     RetryPolicy,
     RoutingConfig,
+    scrub_required,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,26 @@ def _local_path_for(path: Path) -> Path:
     return path.with_name(f"{path.stem}.local.yaml")
 
 
+def _overlay_is_file(local_path: Path) -> bool:
+    """Whether an overlay is present as a regular file, via ``stat()``.
+
+    ``Path.is_file()`` cannot be used for this on Python 3.14: it returns
+    ``False`` for permission and other ``OSError``s instead of raising them,
+    so a symlinked overlay under an unsearchable directory would look absent
+    and the base would load with every restriction in it lifted. ``stat()``
+    does not suppress exceptions on any supported version.
+
+    Absence (including a broken symlink and a non-regular entry such as a
+    directory, which ``is_file()`` also answered ``False`` for) is ``False``;
+    every other inspection error propagates for the caller to refuse on.
+    """
+    try:
+        mode = local_path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(mode)
+
+
 def _load_local_overlay(path: Path) -> object:
     """Read the .local.yaml overlay for a config path. Returns {} if none.
 
@@ -107,7 +129,7 @@ def _load_local_overlay(path: Path) -> object:
     over a file it could not read.
     """
     local = _local_path_for(path)
-    if not local.is_file():
+    if not _overlay_is_file(local):
         return {}
     loaded = _yaml_load(local.read_text())
     return {} if loaded is None else loaded
@@ -616,8 +638,19 @@ def _load_effective(
     """
     base_raw = _yaml_load(_expand_env_vars(path.read_text()))
     local_path = _local_path_for(path)
-    if not local_path.is_file():
-        return _parse(base_raw, check_api_keys=check_api_keys), base_raw
+    try:
+        if not _overlay_is_file(local_path):
+            return _parse(base_raw, check_api_keys=check_api_keys), base_raw
+    except OSError as exc:
+        # Existence/type inspection failed (e.g. permission denied on a
+        # symlinked overlay). Nothing in the file can be read, so the base alone
+        # would lift every restriction it makes: report through the same
+        # refusal boundary as an unreadable overlay, then keep the load refused.
+        # An ABSENT overlay is not this case: `_overlay_is_file` answers False
+        # for it (`stat()` raising FileNotFoundError/NotADirectoryError, or a
+        # non-regular entry), on every supported Python version.
+        _report_overlay_rejected(local_path, exc, [_OVERLAY_REFUSED])
+        raise
     local_raw: object = _UNREADABLE
     try:
         local_raw = _load_local_overlay(path)
@@ -778,6 +811,8 @@ class _Rule(NamedTuple):
         site is BLOCKED (kept as API-only with no providers, so nothing runs).
       * ``retry_profile``  the tighter of the two profiles' caps.
       * ``neutral``     bounds nothing the router does; the base value is used.
+                          (``data_policy`` is neutral here and set instead by the
+                          scrub pass at the end of ``_restrict_providers``.)
         ``why`` must say why.
     """
 
@@ -807,6 +842,10 @@ _FALLBACK_RULES: dict[str, dict[str, _Rule]] = {
         ),
         "keep_alive": _Rule(
             "neutral", "how long a local model stays loaded: changes neither the call nor its cost"
+        ),
+        "data_policy": _Rule(
+            "neutral",
+            "set by the scrub pass after the field rules, which keeps the egress scrub the base or the overlay asks for",
         ),
     },
     "call_sites": {
@@ -1012,6 +1051,12 @@ def _restrict_providers(base_providers: dict, local_providers: dict, kept: list[
             base_entry["enabled"] = False
             kept.append(f"provider {name} disabled (unreadable entry)")
             continue
+        # Scrubbing depends on free, data_policy and type together, and each rule
+        # below narrows one field alone (turning `free` off reads a no_train
+        # provider as paid and unscrubbed). So, after the rules, a provider is
+        # scrubbed when the base scrubs it or the overlay would have: a rejected
+        # overlay never removes the egress scrub and can still add it (#6303).
+        wants_scrub = _entry_scrubbed(base_entry) or _entry_scrubbed({**base_entry, **entry}, lenient=True)
         for key, value in entry.items():
             rule = _FALLBACK_RULES["providers"].get(key)
             if rule is None or rule.kind == "neutral":
@@ -1065,6 +1110,19 @@ def _restrict_providers(base_providers: dict, local_providers: dict, kept: list[
             else:  # pragma: no cover - the coverage test pins the kinds per section
                 msg = f"no provider handling for rule kind {rule.kind!r}"
                 raise AssertionError(msg)
+        if wants_scrub and _is_enabled(base_entry.get("enabled", True)) and not _entry_scrubbed(base_entry):
+            base_entry["data_policy"] = "trains"
+            kept.append(f"provider {name} data_policy trains")
+
+
+def _entry_scrubbed(entry: dict, *, lenient: bool = False) -> bool:
+    """``scrubs_before_send`` for a raw provider entry, read as ``_parse`` reads
+    it. ``lenient`` reads a ``free`` value ``_parse`` would refuse as free, so
+    an unreadable overlay value asks for the scrub rather than losing it."""
+    free = entry.get("free")
+    is_free = free is True or (lenient and free is not False and free is not None)
+    policy = _data_policy_reading(entry.get("data_policy"), entry.get("type"), is_free)[0]
+    return scrub_required(policy, is_free)
 
 
 def _restrict_call_sites(
@@ -1442,6 +1500,39 @@ def _detect_mislabeled_free_openrouter(
     return findings
 
 
+_DATA_POLICIES = frozenset({"local", "no_train", "trains"})
+_LOCAL_PROVIDER_TYPES = frozenset({"ollama", "lmstudio"})
+_data_policy_warned: set[tuple[str, str]] = set()
+
+
+def _data_policy(provider: str, value: object, ptype: object, is_free: bool) -> str | None:
+    """A provider's ``data_policy``. A free provider with none, any provider
+    with an unknown value, and ``local`` on a provider type that sends text off
+    this machine all read as ``trains`` (one warning each per process), so a
+    missing or mistyped value never turns the egress scrub off for a hosted
+    provider. (An accepted overlay may still mark a provider paid and
+    ``no_train``, which AM-7 leaves unscrubbed.)"""
+    policy, reason = _data_policy_reading(value, ptype, is_free)
+    if reason is None:
+        return policy
+    if (provider, reason) not in _data_policy_warned:
+        _data_policy_warned.add((provider, reason))
+        logger.warning("Provider '%s': %s; treated as trains", provider, reason)
+    return "trains"
+
+
+def _data_policy_reading(value: object, ptype: object, is_free: bool) -> tuple[str | None, str | None]:
+    """The one reading of a ``data_policy`` value: the policy, and why it was
+    read as ``trains`` when the value itself did not say so (else None)."""
+    if value is None:
+        return (None, None) if not is_free else ("trains", "free provider sets no data_policy")
+    if not isinstance(value, str) or value not in _DATA_POLICIES:
+        return "trains", f"unknown data_policy {value!r}"
+    if value == "local" and not (isinstance(ptype, str) and ptype in _LOCAL_PROVIDER_TYPES):
+        return "trains", f"data_policy local on a {ptype} provider"
+    return value, None
+
+
 def _parse_daily_limit(provider: str, key: str, value) -> int | None:
     """Validate a daily-budget limit at PARSE time, so the hot-path
     ``exhausted()`` comparison can trust the type. Env expansion / quoted
@@ -1591,11 +1682,12 @@ def _parse(raw: dict, *, check_api_keys: bool = True) -> RoutingConfig:
         if params is not None and not isinstance(params, dict):
             msg = f"{where}: params must be a mapping or null, got {params!r}"
             raise ValueError(msg)
+        is_free = _flag(where, "free", p.get("free", False))
         cfg = ProviderConfig(
             name=name,
             provider_type=p["type"],
             model_id=p["model"],
-            is_free=_flag(where, "free", p.get("free", False)),
+            is_free=is_free,
             rpd_limit=_parse_daily_limit(name, "rpd_limit", p.get("rpd_limit")),
             tpd_limit=_parse_daily_limit(name, "tpd_limit", p.get("tpd_limit")),
             # A number, not only an integer: 0.5 means one call per two minutes.
@@ -1606,6 +1698,7 @@ def _parse(raw: dict, *, check_api_keys: bool = True) -> RoutingConfig:
             enabled=True,
             profile=_optional_str(where, "profile", p.get("profile")),
             params=params,
+            data_policy=_data_policy(name, p.get("data_policy"), p["type"], is_free),
         )
 
         # Keyless providers stay registered with has_api_key=False. The

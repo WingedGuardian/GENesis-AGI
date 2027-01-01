@@ -91,7 +91,7 @@ to the repository root.
 
 - Triggered when any resilience axis improves (detected via `should_recover()`)
 - Confirmation: runs N consecutive health probes at intervals before committing to recovery
-- Recovery sequence: expire stale deferred work, drain pending embeddings, drain deferred work by priority, replay dead letters
+- Recovery sequence: expire stale deferred work, drain pending embeddings, count pending dead letters (they are a failure record and are not replayed)
 - Queue overflow detection: emits `WARNING` event if deferred work exceeds threshold (default 1000)
 
 ### 2.5 Health Probes
@@ -212,6 +212,8 @@ Core behavior:
 
 - **Async mutex**: `asyncio.Lock` ensures only one remediation executes at a time. The lock wraps the entire evaluation loop — all actions are serialized within a single `check_and_remediate` call.
 - **Per-action cooldown**: Tracks `_last_run` per action name. If `now - last_run < cooldown_s`, skip with reason "In cooldown".
+- **Back-off when a run changes nothing** (`backoff_when_ineffective`, set only on `disk_cleanup`): a run that succeeds while its probe stays DEGRADED past the cooldown doubles that action's cooldown, up to a day. DOWN and a failed run keep the base `cooldown_s`, so the attempt counter and the exhausted escalation below keep their timing. A HEALTHY reading ends the episode and resets it. The state is in memory; a restart starts over at `cooldown_s`.
+- **One owner notice per episode**: at the first such evaluation the registry starts a background task that runs the action's `report_command` (for `disk_cleanup`, `scripts/disk_reclaim.py --report-largest`: what holds the disk) and hands the result to the outreach callback as a `notice`, which `runtime/init/autonomy.py` queues as an owner alert. The task runs off the awareness tick because the listing walks the home directory. After a restart the notice is held back while a disk notice queued in the last 24 hours is on record.
 - **Per-action attempt counter**: Tracks consecutive failures. If `failures >= max_attempts`, skip with reason "Max attempts reached" and call the outreach callback if provided.
 - **Governance via integer levels**: L2 (auto-execute), L3 (propose via outreach callback), L4 (alert only via outreach). This is a V3 simplification — the full `ActionClassifier.classify()` integration is deferred to V4 when governance levels become dynamic.
 - **Stabilization cooldown** (in watchdog, not registry): After any restart attempt, the failure counter is only reset if the action has not been attempted within `stabilization_s` (600s). This prevents oscillation.
@@ -255,7 +257,7 @@ The registry does not replace existing infrastructure. It wraps and extends it.
 - Category is `BLOCKER` for max-retry escalations, `ALERT` for degraded-but-functional signals.
 
 **RecoveryOrchestrator** (existing, `src/genesis/resilience/recovery.py`):
-- After a successful remediation (e.g., Qdrant restart), the orchestrator's `confirm_recovery()` + `run_recovery()` sequence handles draining deferred work and replaying dead letters.
+- After a successful remediation (e.g., Qdrant restart), the orchestrator's `confirm_recovery()` + `run_recovery()` sequence handles expiring stale deferred work and draining pending embeddings.
 - The remediation registry does NOT duplicate recovery logic — it triggers the condition, the orchestrator handles the aftermath.
 
 **HealthOutreachBridge** (existing, `src/genesis/outreach/health_outreach.py`):

@@ -13,7 +13,11 @@ This processor:
 3. Extracts structured notes via router (call site 21_session_observer)
 4. Stores results in memory with source_pipeline="session_observer", the
    session id and self_inference provenance
-5. Keeps every line not yet sent in the session's file for a later run
+5. Keeps every line not yet sent in the session's file for a later run,
+   until it is older than ``session_observer.backlog_max_age_days``
+
+Observations of the Genesis memory tools are dropped when a session's lines are
+loaded: they are lookups of what memory already holds, not new activity.
 """
 
 from __future__ import annotations
@@ -29,6 +33,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.memory import session_observer_config
+from genesis.memory.session_observer_lines import (
+    drop_aged,
+    is_memory_lookup,
+    tool_class_tags,
+)
+
 if TYPE_CHECKING:
     from genesis.memory.store import MemoryStore
     from genesis.routing.router import Router
@@ -42,42 +53,47 @@ logger = logging.getLogger(__name__)
 MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
 MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
-# Per-attempt timeout for one provider try of an observer call, passed to
-# route_call, where the delegate applies it as its hard timeout (the desk
-# lane passes one the same way). Sized with the `session_observer` retry
-# profile in model_routing.yaml (max_retries: 0, max_total_s: 150): the
-# 5-provider chain at one 30s attempt each is 150s, inside the 240s run
-# budget, so a cut-off provider returns as a timeout failure — the router
-# records its breaker failure and advances to the next provider — instead
-# of the run budget's outer timeout cancelling route_call mid-retry, which
-# records nothing and restarts at the same provider on the next run. The
-# outer timeout in _send_batch still bounds the whole call by what is left
-# of the run.
+# The per-attempt timeout for one provider try of an observer call is the
+# setting `session_observer.attempt_timeout_s` (session_observer_config.py:
+# default 60 s, 10 to 70). It is passed to route_call, where the delegate
+# applies it as its hard timeout (the desk lane passes one the same way), so a
+# cut-off provider returns as a timeout failure — the router records its
+# breaker failure and advances to the next provider — instead of the run
+# budget's outer timeout cancelling route_call from outside, which records
+# nothing and restarts at the same provider on the next run. It is sized with
+# the `session_observer` retry profile in model_routing.yaml (max_retries: 0,
+# max_total_s: 170): a provider admitted just inside that gate, and let through
+# at once by its rate gate, still finishes the longest allowed attempt within
+# the 240 s run budget (170 + 70, less the run's time before the call, well under
+# a second). A rate-gate wait after admission is not
+# covered (#6154).
 #
 # That sizing only holds at the START of a run, though: a later batch may
-# begin with only seconds left, and a fixed 30s attempt would be cancelled
-# by the outer timeout before the delegate could return its timeout
-# result. _attempt_timeout_seconds therefore allocates each attempt from
-# what is actually left (see there); the outer timeout remains the
-# backstop that keeps the whole call inside the run.
-_PER_ATTEMPT_TIMEOUT_SECONDS = 30.0
+# begin with only seconds left, so _attempt_timeout_seconds allocates each
+# attempt from what is actually left (see there). The outer timeout in
+# _send_batch remains the backstop that keeps the whole call inside the run.
 
 
-def _attempt_timeout_seconds(remaining_s: float | None) -> float:
+def _load_settings() -> session_observer_config.ObserverSettings:
+    """This run's settings, read fresh from the settings domain."""
+    return session_observer_config.load()
+
+
+def _attempt_timeout_seconds(remaining_s: float | None, limit_s: float) -> float:
     """One provider attempt's timeout, allocated from the remaining budget.
 
-    At most ``_PER_ATTEMPT_TIMEOUT_SECONDS``, and at most half of what is
-    left of the run: the other half is reserved for the fallback attempt
-    (and for the router to record the cut-off provider's breaker failure
-    on its way there). A batch starting near the end of the run thus gets
-    a shorter attempt that still times out *inside* route_call — recorded,
-    chain advanced — instead of being cancelled from outside it, which
-    records nothing and retries the same slow provider first next run.
-    Unbounded (None) keeps the plain per-attempt cap.
+    At most ``limit_s`` (the ``attempt_timeout_s`` setting), and at most half
+    of what is left of the run: the other half is reserved for the fallback
+    attempt (and for the router to record the cut-off provider's breaker
+    failure on its way there). A batch starting near the end of the run thus
+    gets a shorter attempt that still times out *inside* route_call —
+    recorded, chain advanced — instead of being cancelled from outside it,
+    which records nothing and retries the same slow provider first next run.
+    Unbounded (None) keeps the plain per-attempt limit.
     """
     if remaining_s is None:
-        return _PER_ATTEMPT_TIMEOUT_SECONDS
-    return max(0.0, min(_PER_ATTEMPT_TIMEOUT_SECONDS, remaining_s / 2))
+        return limit_s
+    return max(0.0, min(limit_s, remaining_s / 2))
 
 
 # Files older than this are cleaned up (stale sessions)
@@ -190,6 +206,9 @@ class ProcessingResult:
     observations_sent: int = 0  # reached a model call that succeeded
     observations_kept: int = 0  # written back for a later tick
     invalid_lines: int = 0  # unparseable lines, dropped
+    aged_out: int = 0  # waited longer than backlog_max_age_days, dropped at settle
+    memory_lookups_skipped: int = 0  # memory-tool observations, dropped at load
+    scrub_withheld: int = 0  # every provider refused the batch at the egress scrub; dropped
 
 
 def _sessions_dir() -> Path:
@@ -341,6 +360,21 @@ async def process_pending_observations(
         _FAILED_RUNS.clear()
         return result
 
+    # Settings are read once per run that has work, off the event loop, so a
+    # settings_update applies from the next run with no restart. Read here,
+    # before anything is renamed: nothing below may await between the renames
+    # and the try/finally that settles them. A read that fails must not stop
+    # the observer, so the run goes on with the defaults, except that it drops
+    # nothing for age: the limit this install chose is unknown.
+    try:
+        settings = await asyncio.to_thread(_load_settings)
+    except Exception:
+        logger.warning(
+            "Session observer settings could not be read; using defaults with no "
+            "backlog age limit", exc_info=True,
+        )
+        settings = session_observer_config.ObserverSettings(backlog_max_age_days=0)
+
     # Atomic rename: move each JSONL to .processing so the hook creates
     # a fresh file for new writes.  This prevents race conditions where
     # the hook appends between our read and truncate.
@@ -416,7 +450,9 @@ async def process_pending_observations(
         ]
         # File reads stay off the event loop: a backlog can be large after an outage.
         sessions.extend(await asyncio.to_thread(_load_sessions, ordered))
-        result.observations_read = sum(len(s.lines) for s in sessions)
+        # Lines read, counted before the memory-lookup skip.
+        result.observations_read = sum(len(s.lines) + s.memory_skipped for s in sessions)
+        result.memory_lookups_skipped = sum(s.memory_skipped for s in sessions)
 
         for session in sessions:
             name = session.processing_path.parent.name
@@ -449,9 +485,11 @@ async def process_pending_observations(
                         observations.append(obs)
                     else:  # unreadable, or JSON that is not an observation
                         invalid += 1
+                withheld_before = result.scrub_withheld
                 if observations and not await _send_batch(
                     observations, session.session_id, store=store, router=router,
                     result=result, timeout_s=MAX_PROCESSING_TIME_S - elapsed,
+                    attempt_limit_s=settings.attempt_timeout_s,
                 ):
                     # Keep this session's batch for a later run and move on: one
                     # batch that keeps failing must not hold up other sessions.
@@ -464,7 +502,8 @@ async def process_pending_observations(
                 # it was an observation. Count its invalid lines once, now.
                 result.invalid_lines += invalid
                 position += len(chunk)
-                result.observations_sent += len(observations)
+                if result.scrub_withheld == withheld_before:
+                    result.observations_sent += len(observations)
                 sent_upto[session.processing_path] = position
                 _FAILED_RUNS.pop(name, None)
             if (
@@ -477,18 +516,26 @@ async def process_pending_observations(
         # Settle every session read, also on cancellation, off the event loop
         # (file lock, fsync, unlink). Shielded: a cancel arriving now lets the
         # settlement finish in its thread instead of leaving files half-moved.
-        result.observations_kept += await asyncio.shield(
-            asyncio.to_thread(_settle_all, sessions, dict(sent_upto), processing_files)
+        # 0 days means no age limit.
+        max_age_s = settings.backlog_max_age_days * 86400 or None
+        kept, aged = await asyncio.shield(
+            asyncio.to_thread(
+                _settle_all, sessions, dict(sent_upto), processing_files, max_age_s
+            )
         )
+        result.observations_kept += kept
+        result.aged_out += aged
 
     result.files_processed = len(sessions)
     result.elapsed_s = time.monotonic() - start
     logger.info(
-        "Session observer: read %d, sent %d, kept %d, invalid %d; %d notes stored, "
-        "%d LLM calls, %d errors (%.1fs)",
+        "Session observer: read %d, sent %d, kept %d, invalid %d, aged out %d, "
+        "memory lookups skipped %d, withheld %d; %d notes stored, %d LLM calls, "
+        "%d errors (%.1fs)",
         result.observations_read, result.observations_sent, result.observations_kept,
-        result.invalid_lines, result.notes_stored, result.llm_calls, result.errors,
-        result.elapsed_s,
+        result.invalid_lines, result.aged_out, result.memory_lookups_skipped,
+        result.scrub_withheld,
+        result.notes_stored, result.llm_calls, result.errors, result.elapsed_s,
     )
     return result
 
@@ -499,30 +546,52 @@ class _Session:
     session_id: str
     lines: list[str]  # backlog + snapshot, in stamp order
     snapshot: int  # lines read from the renamed hook file (late appends follow them)
+    memory_skipped: int = 0  # memory-tool lines removed from `lines` at load
 
 
 def _load_sessions(paths: list[Path]) -> list[_Session]:
-    """Load each session's waiting lines; one that cannot be read now is
-    skipped and its files are left as they are."""
-    return [s for s in map(_load_session, paths) if s is not None]
+    """Load each session's waiting lines for a run; one that cannot be read now
+    is skipped and its files are left as they are.
+
+    Memory-tool observations are removed here, in memory only: the session's
+    files change when the run settles, through the same single backlog write as
+    every other line, so a crash before then just removes them again next run.
+    """
+    sessions = []
+    for session in map(_load_session, paths):
+        if session is None:
+            continue
+        lines = [raw for raw in session.lines if not is_memory_lookup(raw)]
+        session.memory_skipped = len(session.lines) - len(lines)
+        session.lines = lines
+        sessions.append(session)
+    return sessions
 
 
 def _settle_all(
     sessions: list[_Session],
     sent_upto: dict[Path, int],
     processing_files: list[tuple[Path, Path]],
-) -> int:
+    max_age_s: float | None = None,
+) -> tuple[int, int]:
     """Settle every session read, then put back anything still not settled
-    (an unreadable file) where the hook writes. Returns the lines kept."""
+    (an unreadable file) where the hook writes. Returns the lines kept and
+    the lines dropped for being older than ``max_age_s`` (None: no limit)."""
     total = 0
+    total_aged = 0
+    now = time.time()
     try:
         for session in sessions:
             try:
-                kept = _settle(session, sent_upto.get(session.processing_path, 0))
+                kept, aged = _settle(
+                    session, sent_upto.get(session.processing_path, 0),
+                    max_age_s=max_age_s, now=now,
+                )
             except (OSError, ValueError):
                 logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
                 continue
             total += kept
+            total_aged += aged
             if kept >= BACKLOG_WARN_LINES:
                 logger.warning(
                     "Session observer backlog: %d lines kept for session %s",
@@ -530,7 +599,7 @@ def _settle_all(
                 )
     finally:
         _restore_processing_files(processing_files)
-    return total
+    return total, total_aged
 
 
 def _fold_all_stranded(obs_files: list[Path]) -> set[Path]:
@@ -589,7 +658,7 @@ def _fold_stranded(processing_path: Path) -> bool:
     if session is None:
         return False
     try:
-        _settle(session, 0)
+        _settle(session, 0)  # no age limit here: the run that settles them applies it
     except (OSError, ValueError):
         logger.warning("Failed to fold stranded %s", processing_path, exc_info=True)
         return False
@@ -609,8 +678,16 @@ def _load_session(processing_path: Path) -> _Session | None:
     return _Session(processing_path, _session_id(processing_path, lines), lines, len(fresh))
 
 
-def _settle(session: _Session, sent: int) -> int:
-    """Move everything not sent to the session's backlog; return how many lines.
+def _settle(
+    session: _Session,
+    sent: int,
+    *,
+    max_age_s: float | None = None,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Move everything not sent to the session's backlog, less any line whose
+    hook timestamp is more than ``max_age_s`` before ``now`` (None: no limit).
+    Returns the lines kept and the lines dropped for age.
 
     The hook opens its file and then takes an exclusive flock to append, so a
     hook that opened the file before this run renamed it can still append to the
@@ -625,19 +702,24 @@ def _settle(session: _Session, sent: int) -> int:
     backlog = session.processing_path.with_name(BACKLOG_NAME)
     path = session.processing_path
     if not path.exists():
-        if sent or session.snapshot:  # else nothing sent, nothing new: the file is already this
+        rest, aged = drop_aged(rest, max_age_s, now)
+        # Rewrite only when something changed: a line sent, new lines read, or
+        # lines removed (aged out here, or memory lookups at load). Otherwise
+        # the file already holds exactly `rest`.
+        if sent or session.snapshot or session.memory_skipped or aged:
             _write_backlog(backlog, rest, atomic_write_text)
-        return len(rest)
+        return len(rest), aged
     with open(path, encoding="utf-8", errors="replace") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
-            now = [line.rstrip("\n") for line in f if line.strip()]
-            rest = sorted(rest + now[session.snapshot:], key=_line_ts)
+            appended = [line.rstrip("\n") for line in f if line.strip()]
+            rest = sorted(rest + appended[session.snapshot:], key=_line_ts)
+            rest, aged = drop_aged(rest, max_age_s, now)
             _write_backlog(backlog, rest, atomic_write_text)
             path.unlink(missing_ok=True)
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-    return len(rest)
+    return len(rest), aged
 
 
 def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
@@ -668,18 +750,24 @@ async def _send_batch(
     router: Router,
     result: ProcessingResult,
     timeout_s: float | None = None,
+    attempt_limit_s: float,
 ) -> bool:
     """One model call over one session's observations; store its notes.
 
     ``timeout_s`` bounds the call by the run's remaining budget, so one slow
     call cannot outlive the run and make the next dispatch skip. Inside it,
-    each provider attempt is cut off after the timeout allocated from that
-    remaining budget by the delegate itself, so the router still records
-    that provider's breaker failure and advances the chain to a fallback
-    within the run (see the constant, ``_attempt_timeout_seconds`` and the
-    ``session_observer`` retry profile).
+    each provider attempt is cut off by the delegate itself after at most
+    ``attempt_limit_s`` (the ``attempt_timeout_s`` setting), less when little
+    of the run is left, so the router still records that provider's breaker
+    failure and advances the chain to a fallback within the run (see
+    ``_attempt_timeout_seconds`` and the ``session_observer`` retry profile).
     False when the call did not succeed, ran out of time, or its reply was not
-    the asked-for JSON, so the caller keeps the batch.
+    the asked-for JSON, so the caller keeps the batch. That kept batch, in the
+    session's backlog file, is the only retry path: the call asks the router
+    not to dead-letter an exhausted chain, which would store the same batch a
+    second time. True for a batch every provider refused at the egress scrub:
+    it is counted in ``scrub_withheld`` and dropped, since it would be refused
+    again on every run.
     A note that fails to store is counted and skipped: the call itself
     succeeded, so re-sending the batch would repeat the notes that did store.
     """
@@ -692,7 +780,8 @@ async def _send_batch(
             response = await router.route_call(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
-                timeout=_attempt_timeout_seconds(timeout_s),
+                timeout=_attempt_timeout_seconds(timeout_s, attempt_limit_s),
+                suppress_dead_letter=True,
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.
@@ -704,6 +793,16 @@ async def _send_batch(
         result.errors += 1
         return False
     result.llm_calls += 1
+    if not response.success and getattr(response, "scrub_withheld", False) is True:
+        # Every provider refused this text at the egress scrub, and it would be
+        # refused the same way on every later run: drop the batch and count it
+        # (spec AM-21), rather than hold up this session as a provider failure.
+        logger.warning(
+            "Session observer dropped %d observations the egress scrub withheld",
+            len(observations),
+        )
+        result.scrub_withheld += len(observations)
+        return True
     if not response.success:
         logger.warning("Session observer LLM call failed: %s", response.error)
         result.errors += 1
@@ -717,11 +816,13 @@ async def _send_batch(
         result.errors += 1
         return False
     result.notes_extracted += len(notes)
+    tool_tags = tool_class_tags(observations)
     for note in notes:
         try:
             content = f"[{note.note_type}] {note.title}\n{note.narrative}"
             tags = ["session_note", note.note_type]
             tags.extend(note.concepts[:3])
+            tags.extend(tool_tags)
             await store.store(
                 content=content,
                 source="session_observer",

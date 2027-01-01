@@ -13,7 +13,13 @@ from tempfile import TemporaryDirectory
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from genesis.cc.checkout_lock import checkout_admission
-from genesis.cc.invoker import CCInvoker, _settings_env_pins, cost_is_cumulative_for
+from genesis.cc.child_env import NO_FUTURE_TURNS, without_single_turn
+from genesis.cc.invoker import (
+    CCInvoker,
+    _settings_env_pins,
+    cost_is_cumulative_for,
+    flush_session_failure_counts,
+)
 from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, SessionType, clamp_effort, model_supports_effort
 from genesis.cc.window_process import (
@@ -27,9 +33,6 @@ from genesis.cc.window_stream import WindowStream
 from genesis.observability.session_context import session_scope
 from genesis.util.proc_kill import DEFAULT_REAP_TIMEOUT_S, ProcessCleanupUncertain
 
-_NO_FUTURE_TURNS = (
-    "ScheduleWakeup", "CronCreate", "CronDelete", "RemoteTrigger", "Monitor", "PushNotification",
-)
 # Local launcher handshake only. The approved window bounds the provider turn.
 _LAUNCH_RECEIPT_TIMEOUT_S = 30
 
@@ -75,7 +78,7 @@ def window_options(
         mcp_servers=invocation.mcp_config or '{"mcpServers":{}}',
         tools=[] if invocation.disable_tools else None,
         allowed_tools=list(invocation.allowed_tools or ()),
-        disallowed_tools=list(dict.fromkeys([*(invocation.disallowed_tools or ()), *_NO_FUTURE_TURNS])),
+        disallowed_tools=list(dict.fromkeys([*(invocation.disallowed_tools or ()), *NO_FUTURE_TURNS])),
         model=str(invocation.model),
         effort=effort,
         extra_args=extra_args,
@@ -161,10 +164,14 @@ class WindowSession:
     ) -> bool:
         inv = self._invocation
         invoker = self._invoker
-        pins = await asyncio.to_thread(_settings_env_pins, tuple(inv.bash_allowlist))
+        # This session reads every turn (cc/window_stream.py), so it keeps
+        # background tasks in both modes of the headless_background lever:
+        # the one-turn assignments come off the pins before the allowlist check,
+        # so the settings file it verifies is the one launched (#5948, D5).
+        pins = without_single_turn(await asyncio.to_thread(_settings_env_pins, tuple(inv.bash_allowlist)))
         await invoker.verify_allowlist_enforceable(inv, settings_pins=pins)
         env = await invoker._apply_login_fallback(invoker._build_env(inv), inv)
-        env = invoker._launch_env({**env, "GENESIS_EGO_SOURCE": source_tag}, inv)
+        env = without_single_turn(invoker._launch_env({**env, "GENESIS_EGO_SOURCE": source_tag}, inv))
         claude = shutil.which(invoker._claude_path, path=env.get("PATH"))
         if claude is None:
             raise FileNotFoundError("the selected Claude Code binary is unavailable")
@@ -201,12 +208,21 @@ class WindowSession:
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(reason, failed))
         cancelled = False
-        while not self._close_task.done():
-            try:
-                await asyncio.shield(self._close_task)
-            except asyncio.CancelledError:
-                cancelled = True
-        self._close_task.result()
+        try:
+            while not self._close_task.done():
+                try:
+                    await asyncio.shield(self._close_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break  # the close failed: re-raised by result() below
+            self._close_task.result()
+        finally:
+            # The window's session ends here, however the close went: declare
+            # any CC failure count it still owes (#5141). Idempotent, and
+            # observability only: it must not mask the close's own outcome.
+            with contextlib.suppress(Exception):
+                await flush_session_failure_counts(self.session_row_id)
         if cancelled:
             raise asyncio.CancelledError
 

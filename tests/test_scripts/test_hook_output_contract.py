@@ -233,10 +233,6 @@ _STRUCTURALLY_BOUNDED = {
         "whose only variable part is an exception class name sliced [:40] -- "
         "fixed-format, so it cannot approach the cap either"
     ),
-    ".claude/hooks/cbm-session-reminder.sh": (
-        "621 bytes TOTAL, a single quoted heredoc (cat << 'REMINDER') with zero "
-        "'$' anywhere in the file — the file size is its hard output ceiling"
-    ),
     "scripts/hooks/skill_injection_hook.py": (
         "_MAX_CATALOG_NUDGES = 2 catalog nudges, each held to "
         "_MAX_NUDGE_LINE = 400 chars by a degradation ladder (not by a slice at "
@@ -973,36 +969,6 @@ def _check_skill_constants_still_multiply_under_the_cap(tmp_path: Path) -> None:
     )
 
 
-def _check_cbm_reminder_is_small_and_interpolates_nothing(tmp_path: Path) -> None:
-    """Size, no `$` anywhere, and no UNQUOTED heredoc.
-
-    Three checks rather than one because any single one is satisfiable by a file
-    that breaks the others — an unquoted delimiter re-enables expansion even
-    with no `$` present today.
-
-    NECESSARY, NOT SUFFICIENT, and this is the row where the gap is widest: none
-    of the three establishes that the quoted heredoc is the ONLY thing writing
-    to stdout. A perfectly ordinary added line — a pipeline producing bulk
-    output — carries no `$`, adds no heredoc, keeps the file under 1 KB, and
-    still blows past the cap. Closing that means executing the script and
-    measuring fd 1, or structurally proving the heredoc is the sole output
-    command; both were weighed and declined here.
-    """
-    path = _REPO / ".claude" / "hooks" / "cbm-session-reminder.sh"
-    src = path.read_text(encoding="utf-8")
-    assert len(src) <= 1024, (
-        f"{path.name} is {len(src)} bytes; the row claims its SIZE is the output "
-        "ceiling, so a bigger file silently raises the bound"
-    )
-    assert "$" not in src, (
-        f"{path.name} now contains '$' — the row claims zero interpolation, so "
-        "its size is no longer an output ceiling"
-    )
-    unquoted = re.findall(r"<<-?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", src, re.MULTILINE)
-    assert not unquoted, (
-        f"{path.name} has an UNQUOTED heredoc ({unquoted}) — expansion is back on "
-        "even though no '$' is present today"
-    )
 
 
 def _check_touch_script_has_no_output_command_and_is_silent_when_run(
@@ -1075,9 +1041,6 @@ def _check_touch_script_has_no_output_command_and_is_silent_when_run(
 _EXEMPTION_CHECKERS = {
     "scripts/surface_pr_updates.py": _check_surfacing_clamp_still_names_the_constant,
     "scripts/surface_open_prs.py": _check_surfacing_clamp_still_names_the_constant,
-    ".claude/hooks/cbm-session-reminder.sh": (
-        _check_cbm_reminder_is_small_and_interpolates_nothing
-    ),
     "scripts/hooks/skill_injection_hook.py": (
         _check_skill_constants_still_multiply_under_the_cap
     ),

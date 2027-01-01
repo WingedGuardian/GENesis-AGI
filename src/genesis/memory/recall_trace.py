@@ -18,10 +18,10 @@ Join keys (all the same value, ``trace_id``):
   * ``metrics_json.trace_id`` on the matching ``recall_fired`` row;
   * ``eval_events.subject_id`` on the matching ``graph_expansion_*`` row.
 
-Hot-path contract: during the request the engine only drops REFERENCES and one
-dict copy into a caller-owned ``trace`` sink (microseconds). Assembling the
-per-candidate records and the DB write both happen in a background task after
-the response is built — the request never waits on them.
+The engine snapshots fused scores and reuses that snapshot when reranking
+is skipped. A reranker that replaces the scores gets a separate snapshot
+before graph boosts. A background task builds and writes the per-candidate
+records after the response is built.
 
 Size: candidates are bounded BY MEANING, not by a blanket cap — the trace
 window is everything that could influence the outcome: the rerank window
@@ -166,6 +166,9 @@ def build_record(trace: dict[str, Any]) -> dict[str, Any]:
         "trace_id": trace.get("trace_id"),
         "caller": trace.get("caller"),
         "profile": trace.get("profile"),
+        # The turn kind that fired the recall (``turn_kind.KINDS``), ``absent``
+        # when the caller sent none, ``unknown`` for a value outside the set.
+        "trigger": trace.get("trigger"),
         "outcome": trace.get("outcome", "ok"),
         "stance": trace.get("stance"),
         "intent": trace.get("intent"),

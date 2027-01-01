@@ -325,16 +325,20 @@
         setupIdentity: "",
         setupIdentityLoaded: false,
         setupProviders: [
-          // Only routing-CONSUMED providers are offered, tagged by which floor leg
-          // they satisfy. Anthropic is excluded (no type:anthropic provider — Claude
-          // routes via OpenRouter); Voyage is excluded (rerank-only, not embedding);
-          // DeepSeek is excluded (enabled:false in model_routing.yaml).
+          // Tagged by which floor leg (onboarding/floor.py) the key satisfies: every
+          // "chat" type must be one the floor counts, which
+          // tests/test_dashboard/test_setup_providers_js.py checks. "optional" keys
+          // satisfy no leg: NVIDIA NIM is in no shipped chain, so the floor
+          // does not count it. Not offered here:
+          // Anthropic (no type:anthropic provider — Claude routes via OpenRouter),
+          // Voyage (rerank-only, not embedding), and DeepSeek, whose key does count
+          // for the chat leg.
           {label: "OpenRouter (chat)",       keyName: "API_KEY_OPENROUTER", providerType: "openrouter", kind: "chat",      testable: true},
           {label: "Groq (chat)",             keyName: "API_KEY_GROQ",       providerType: "groq",       kind: "chat",      testable: true},
           {label: "Mistral (chat)",          keyName: "API_KEY_MISTRAL",    providerType: "mistral",    kind: "chat",      testable: true},
-          {label: "NVIDIA NIM (chat)",       keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "chat",      testable: false},
           {label: "DeepInfra (embeddings)",  keyName: "API_KEY_DEEPINFRA",  providerType: "deepinfra",  kind: "embedding", testable: false},
           {label: "Qwen / DashScope (embeddings)", keyName: "API_KEY_QWEN", providerType: "qwen", kind: "embedding", testable: false},
+          {label: "NVIDIA NIM (optional; not used by default — add it to a job's chain to use it)", keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "optional", testable: false},
         ],
         secretsMessage: null,     // {type, text}
 
@@ -492,6 +496,9 @@
             if (resp && resp.ok) {
               const data = await resp.json();
               this.campaignsList = data.campaigns || [];
+              if (data.timezone) {
+                this.systemTimezone = data.timezone;
+              }
               this.finishFetch("campaigns");
             } else {
               this.failFetch("campaigns", "Campaigns endpoint returned an error");
@@ -499,6 +506,17 @@
           } catch (e) {
             console.warn("fetchCampaigns failed:", e);
             this.failFetch("campaigns", "Failed to fetch campaigns");
+          }
+        },
+        formatCampaignTime(iso) {
+          if (!iso) return "—";
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return String(iso);
+          const tz = this.systemTimezone;
+          try {
+            return tz ? d.toLocaleString(undefined, { timeZone: tz }) : d.toLocaleString();
+          } catch {
+            return d.toLocaleString();
           }
         },
         async openCampaignDetail(name) {

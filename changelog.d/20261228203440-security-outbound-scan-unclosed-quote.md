@@ -1,0 +1,1 @@
+- The outbound scan no longer treats a credential assignment as already redacted when its placeholder sits inside a quote that is not closed on the same line; the next line may be the rest of the value.

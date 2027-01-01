@@ -988,12 +988,15 @@ class _TimedCursor:
     attributes alike, passes through to the aiosqlite cursor.
     """
 
-    __slots__ = ("_cursor", "_sql", "_owner")
+    __slots__ = ("_cursor", "_sql", "_owner", "_ended")
 
     def __init__(self, cursor: aiosqlite.Cursor, sql: str, owner: SerializedConnection) -> None:
         object.__setattr__(self, "_cursor", cursor)
         object.__setattr__(self, "_sql", sql)
         object.__setattr__(self, "_owner", owner)
+        # Built once the statement has run and been observed: the transaction
+        # it ran in is the one whose end a later fetch checks for.
+        object.__setattr__(self, "_ended", owner._txn_hold.ended)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
@@ -1030,6 +1033,7 @@ class _TimedCursor:
                         self._sql,
                         total_changes(owner._conn),
                         counted,
+                        self._ended,
                     )
 
     async def fetchone(self) -> Any:

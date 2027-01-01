@@ -196,12 +196,12 @@ No routing provider uses this profile today; the routed `kimi` provider carries 
 - **Context:** 128k tokens
 - **Intelligence Tier:** A (Enterprise Compliance)
 - **Cost:** $2.00/$6.00 per MTok (input/output)
-- **Free Tier:** Mistral free tier — ALL models, 2 RPM, 1B tokens/month (see Free Tier Terms)
+- **Free Tier:** Mistral free tier, 2 RPM; which models are included varies by account (see Mistral Free Tier)
 
 **Best At:**
 1. JSON Instruction: Follows strict formatting and data schemas perfectly.
 2. Multilingual Mastery: Superior nuance in French, German, and Spanish.
-3. Data Privacy: The gold standard for secure, on-prem enterprise setups. Free tier data NOT used for training.
+3. Data Privacy: The gold standard for secure, on-prem enterprise setups. Mistral trains on API input by default (see Mistral Free Tier for the console opt-out).
 
 **Worst For:**
 - Creative Flourish: Output is often "boring," dry, and overly utilitarian.
@@ -464,6 +464,8 @@ Loose guidance — not prescriptive. Use your judgment based on the task require
 
 ### Nvidia NIM
 - **API endpoint:** `https://integrate.api.nvidia.com/v1`; model cards at build.nvidia.com.
+- **2026-12-30:** in no shipped chain; the providers stay defined so a local overlay
+  can add one to a job's chain.
 - **Health evidence:** the checker uses `GET /v1/models` with the existing NVIDIA key convention. The catalog also answers without authentication, so a listing proves endpoint reachability and model membership, not credential validity, completion entitlement or remaining trial credits. NVIDIA catalog probes are observational: they do not suspect or heal breakers, including operator and ambiguous legacy holds. A configured provider whose probe target is unsupported falls back to breaker-based display instead of being labeled as missing credentials; genuinely absent keys remain disabled.
 - **Access:** NVIDIA developer trial access; credits and rate limits depend on the account. Genesis retains a conservative local 20 RPM cap; this is not a measured account quota or availability guarantee.
 - **2026-10-01 live checks:** `deepseek-ai/deepseek-v4.1-flash`, `z-ai/glm-5.3`, `z-ai/glm-5.3-flash`, and `moonshotai/kimi-k3` returned the requested JSON with the install's credentials. Genesis's existing `nvidia-nim-deepseek` alias now selects V4.1 Flash.
@@ -502,18 +504,28 @@ Sources: [OpenRouter model catalog](https://openrouter.ai/api/v1/models), [MiMo 
 ### Mistral Free Tier
 - **Endpoint:** `api.mistral.ai`
 - **Setup:** Create account at console.mistral.ai — no payment required
-- **Access:** ALL Mistral models including Mistral Large 3 (strongest)
-- **Rate limits:** 2 RPM, 1B tokens/month
-- **Privacy:** Data NOT used for model training (unlike Gemini free tier)
-- 2 RPM is sufficient for scheduled background tasks that fire sequentially
-- Genesis's primary free compute source for Bucket 2 background work
+- **Access:** which models a free account may call varies by account; on one
+  measured account Mistral Large answered "not available in your subscription".
+- **Rate limits:** 2 RPM
+- **Privacy:** Mistral trains on API input by default. The account's console has
+  an opt-out for API data, separate from the chat app's. Genesis ships the
+  Mistral free providers with `data_policy: trains`, so their calls are scrubbed
+  first; an install whose account has opted out may set that provider's
+  `data_policy` to `no_train` in its local overlay
+  (`config/model_routing.local.yaml`, beside the shipped file). A hosted free provider's
+  calls are scrubbed whatever its `data_policy`; the value will order chains
+  (no-training providers first) once that ordering ships.
 
 ### Groq Free Tier
 - **Endpoint:** `api.groq.com`
 - **Setup:** Create account at console.groq.com — no payment required
-- **Best model:** Llama 3.3 70B Versatile
-- **Rate limits:** 30 RPM, 1,000 RPD, ~6,000 tokens/min
-- Best for burst scenarios or when Mistral's 2 RPM limit is too slow
+- **Models Genesis uses:** `openai/gpt-oss-120b` (`groq-free`), `qwen/qwen3.8-27b`
+  (`groq-qwen-free`), `openai/gpt-oss-20b` (`groq-oss20b-free`, the session
+  observer's own lane, so the observer leaves the other two to reflection and the
+  small jobs).
+- **Rate limits:** 10 requests a minute and 100 a day per model, and 200,000
+  tokens a day, which is per model as far as Groq's refusals show (each names the
+  model), so each model has its own provider entry.
 
 ### OpenRouter Free Tier
 - ~17 models available as free variants (`:free` suffix) on OpenRouter

@@ -8,7 +8,7 @@ import logging
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from genesis.observability.session_context import get_session_id as _get_context_session_id
 from genesis.observability.types import GenesisEvent, Severity, Subsystem
@@ -187,27 +187,22 @@ class GenesisEventBus:
         severity: Severity,
         event_type: str,
         message: str,
-        *,
-        occurred_seconds_ago: float | None = None,
         **details,
     ) -> GenesisEvent:
         """Emit an event: log it and dispatch to all matching listeners.
 
-        ``occurred_seconds_ago`` back-dates the event's timestamp for an event that
-        reports something which happened earlier (e.g. a coalesced failure count
-        declared after its window closed), so recency consumers ("still active",
-        "last seen") see when it happened, not when it was reported. Negative
-        values are treated as 0. It is not stored in ``details``.
+        Always stamped with the bus clock at emit time, never back-dated: the
+        live stream pages forward from the newest timestamp it has seen, so an
+        event stamped earlier would be stored but never shown (#5141). An event
+        that reports something which happened earlier carries that time in its
+        details instead.
         """
-        timestamp = self._clock()
-        if occurred_seconds_ago is not None and occurred_seconds_ago > 0:
-            timestamp -= timedelta(seconds=occurred_seconds_ago)
         event = GenesisEvent(
             subsystem=subsystem,
             severity=severity,
             event_type=event_type,
             message=message,
-            timestamp=timestamp.isoformat(),
+            timestamp=self._clock().isoformat(),
             details=details,
         )
 

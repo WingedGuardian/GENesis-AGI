@@ -1,0 +1,1 @@
+- `update.sh` no longer loses its history row when genesis-server is busy right after the restart: the row waits beside the database and is written within a few minutes, and deploy health says so while it waits.

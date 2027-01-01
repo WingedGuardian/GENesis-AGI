@@ -210,38 +210,140 @@ _MD_HR = re.compile(r"^[-*_]{3,}\s*$", re.MULTILINE)
 # from each line start, quadratic on a long run of newlines.
 _MD_LIST_MARKER = re.compile(r"^[ \t]*[-*+]\s+", re.MULTILINE)
 _MD_NUMBERED_LIST = re.compile(r"^[ \t]*\d+\.\s+", re.MULTILINE)
-# Command injection chars (from Miessler's sanitization pattern)
-_INJECTION_CHARS = re.compile(r"[<>{}\[\]|\\;$]")
+# Meaning-bearing symbols are rendered as spoken words instead of deleted:
+# synthesis is a JSON POST over httpx (channels/tts.py), so there is no shell
+# or template layer for these characters to inject into.
+_SPEAKABLE_SYMBOLS = {
+    "<": "less than",
+    ">": "greater than",
+    "{": "open brace",
+    "}": "close brace",
+    "[": "open bracket",
+    "]": "close bracket",
+    "|": "or",
+    "\\": "backslash",
+    ";": "semicolon",
+    "$": "dollars",
+}
+_SPEAKABLE_SYMBOL_RE = re.compile(r"[<>{}\[\]|\\;$]")
+_DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)")
+
+_TRUNCATED_SUFFIX = " ... truncated"
+_ELLIPSIS_SUFFIX = " ..."
+
+
+def _is_table_separator_row(line: str) -> bool:
+    """Return True for Markdown table separator rows like ``|---|---|``."""
+    stripped = line.strip()
+    if "|" not in stripped or "-" not in stripped:
+        return False
+    inner = stripped.strip("|")
+    cells = [cell.strip() for cell in inner.split("|")]
+    if not cells:
+        return False
+    if len(cells) == 1 and not (stripped.startswith("|") and stripped.endswith("|")):
+        return False
+    return all(bool(c) and all(ch in "-:" for ch in c) and "-" in c for c in cells)
+
+
+def _render_table_row(line: str) -> str:
+    """Render a Markdown table row as comma-separated cell values."""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    cells = [cell.strip() for cell in stripped.split("|")]
+    return ", ".join(cell for cell in cells if cell)
+
+
+def _strip_markdown_tables(text: str) -> str:
+    """Drop Markdown table separator rows and render table cell pipes as ``, ``."""
+    lines = text.splitlines()
+    out: list[str] = []
+    table_mode: str | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if _is_table_separator_row(line):
+            table_mode = "framed" if (stripped.startswith("|") and stripped.endswith("|")) else "unframed"
+            continue
+        is_framed = (
+            stripped.startswith("|")
+            and stripped.endswith("|")
+            and stripped.count("|") >= 2
+        )
+        next_is_sep = idx + 1 < len(lines) and _is_table_separator_row(lines[idx + 1])
+        in_table_row = (
+            is_framed
+            or (next_is_sep and "|" in line)
+            or (table_mode == "unframed" and "|" in line)
+            or (table_mode == "framed" and is_framed)
+        )
+        if in_table_row:
+            rendered = _render_table_row(line)
+            if rendered:
+                out.append(rendered)
+            if table_mode is None:
+                table_mode = "framed" if is_framed else "unframed"
+        else:
+            table_mode = None
+            out.append(line)
+    return "\n".join(out)
+
+
+def _render_symbols_for_speech(text: str) -> str:
+    """Replace meaning-bearing symbols with their spoken words."""
+    text = (
+        text.replace("<=", " less than or equal to ")
+        .replace(">=", " greater than or equal to ")
+        .replace("->", " to ")
+        .replace("=>", " to ")
+    )
+    text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars ", text)
+    return _SPEAKABLE_SYMBOL_RE.sub(lambda m: f" {_SPEAKABLE_SYMBOLS[m.group()]} ", text)
+
+
+def _truncate_for_speech(text: str, max_chars: int) -> str:
+    """Cut to max_chars, marking the cut within the same budget."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars >= len(_TRUNCATED_SUFFIX) + 4:
+        suffix = _TRUNCATED_SUFFIX
+    elif max_chars >= len(_ELLIPSIS_SUFFIX) + 4:
+        suffix = _ELLIPSIS_SUFFIX
+    else:
+        suffix = ""
+    return text[: max_chars - len(suffix)].rstrip() + suffix
 
 
 def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None) -> str:
-    """Strip markdown and dangerous chars, truncate for TTS consumption."""
+    """Strip markdown, render symbols as spoken words, truncate (marked) for TTS."""
     if settings is None:
         settings = SanitizationSettings()
 
-    if not settings.strip_markdown:
-        # Still truncate even if markdown stripping is off
-        return text[: settings.max_chars] if settings.max_chars else text
-
-    # Remove code blocks entirely (not useful as speech)
-    result = _MD_CODE_BLOCK.sub("", text)
-    # Strip markdown formatting
-    result = _MD_BOLD.sub(r"\1", result)
-    result = _MD_ITALIC.sub(r"\1", result)
-    result = _MD_INLINE_CODE.sub(r"\1", result)
-    result = _MD_LINK.sub(r"\1", result)
-    result = _MD_HEADING.sub("", result)
-    result = _MD_BLOCKQUOTE.sub("", result)
-    result = _MD_HR.sub("", result)
-    result = _MD_LIST_MARKER.sub("", result)
-    result = _MD_NUMBERED_LIST.sub("", result)
-    # Strip injection chars
-    result = _INJECTION_CHARS.sub("", result)
-    # Collapse whitespace
+    result = text
+    if settings.strip_markdown:
+        # Remove code blocks entirely (not useful as speech)
+        result = _MD_CODE_BLOCK.sub("", result)
+        # Convert Markdown tables before symbol rendering so table pipes become
+        # pauses rather than "or" and separator rows are dropped.
+        result = _strip_markdown_tables(result)
+        # Strip markdown formatting
+        result = _MD_BOLD.sub(r"\1", result)
+        result = _MD_ITALIC.sub(r"\1", result)
+        result = _MD_INLINE_CODE.sub(r"\1", result)
+        result = _MD_LINK.sub(r"\1", result)
+        result = _MD_HEADING.sub("", result)
+        result = _MD_BLOCKQUOTE.sub("", result)
+        result = _MD_HR.sub("", result)
+        result = _MD_LIST_MARKER.sub("", result)
+        result = _MD_NUMBERED_LIST.sub("", result)
+    result = _render_symbols_for_speech(result)
+    result = re.sub(r"[ \t]{2,}", " ", result)
+    result = re.sub(r" +([,.!?])(?!\.)", r"\1", result)
+    result = re.sub(r"[ \t]+\n", "\n", result)
     result = re.sub(r"\n{3,}", "\n\n", result)
     result = result.strip()
-    # Truncate
-    if settings.max_chars and len(result) > settings.max_chars:
-        result = result[: settings.max_chars]
+    result = _truncate_for_speech(result, settings.max_chars)
 
     return result

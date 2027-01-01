@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from functools import partial
 
@@ -15,13 +16,14 @@ from genesis.observability.events import GenesisEventBus
 from genesis.observability.provider_activity import ProviderActivityTracker
 from genesis.observability.spans import SpanKind, start_span
 from genesis.observability.types import Severity, Subsystem
+from genesis.routing.call_scope import ROUTE_CALL
 from genesis.routing.circuit_breaker import CircuitBreakerRegistry
 from genesis.routing.cost_tracker import CostTracker
 from genesis.routing.daily_budget import DailyBudgetLedger
 from genesis.routing.dead_letter import DeadLetterQueue
 from genesis.routing.degradation import DegradationTracker
 from genesis.routing.essential import build_essential_provider_map
-from genesis.routing.litellm_delegate import LiteLLMDelegate
+from genesis.routing.litellm_delegate import LiteLLMDelegate, scrubs_before_send
 from genesis.routing.provider_identity import provider_identity, retirement_failure
 from genesis.routing.rate_gate import RateGateRegistry
 from genesis.routing.retry import classify_error, compute_delay
@@ -45,11 +47,9 @@ class _AuthorizationStopped(Exception):
         self.error = error
 
 # Sentinel error prefix returned by route_call() when the call_site_id does
-# not exist in the current routing config. The dead-letter replay loop uses
-# this to distinguish "stale call_site_id after config reload" (expire)
-# from ordinary provider-exhaustion failures (retry). Tested to stay in sync
-# between router and dead_letter — changing this string requires updating
-# dead_letter.redispatch() and the matching test.
+# not exist in the current routing config (a stale id after a config reload,
+# or a caller's typo), as distinct from an ordinary provider-exhaustion
+# failure.
 UNKNOWN_CALL_SITE_ERROR_PREFIX = "Unknown call site:"
 
 # How many provider names an exhaustion line names before it summarises. A
@@ -217,11 +217,8 @@ class Router:
         Intended to be called immediately after ``reload_config()`` from
         async contexts (dashboard async routes, scheduled jobs).
 
-        Complements the reactive call_site_id cleanup that already runs
-        inside ``DeadLetterQueue.redispatch``: that one catches items
-        whose *call_site_id* was renamed/removed; this one catches items
-        whose *target_provider* was removed. Different orphan key,
-        different trigger — both are needed.
+        An item whose *call_site_id* was renamed or removed is not an orphan
+        here: nothing replays dead letters, so it simply expires by its TTL.
 
         Returns:
             Count of orphans expired, or 0 if no DLQ is wired.
@@ -255,6 +252,19 @@ class Router:
         attempt, after rate admission or retry delay. A raised callback exits
         the route without retrying or persisting the request for replay.
         """
+        # One routed call: its providers' egress scrubs share one salt.
+        scope = ROUTE_CALL.set(uuid.uuid4().hex)
+        try:
+            return await self._route_call_traced(
+                call_site_id, messages, budget_override=budget_override,
+                suppress_dead_letter=suppress_dead_letter, chain_offset=chain_offset, **kwargs,
+            )
+        finally:
+            ROUTE_CALL.reset(scope)
+
+    async def _route_call_traced(
+        self, call_site_id, messages, *, budget_override, suppress_dead_letter, chain_offset, **kwargs,
+    ):
         with start_span(
             "llm.call", SpanKind.LLM, attributes={"call_site": call_site_id}
         ) as span:
@@ -361,6 +371,10 @@ class Router:
             budget_status = await self.cost_tracker.check_budget()
 
         attempts = 0
+        withheld = 0  # attempts the egress scrub refused for their content
+        # Once the scrub withholds this call's text, every provider it covers
+        # would withhold the same text: skip them without a rate-gate wait.
+        text_withheld = False
         first_provider = chain[0]
         failed_providers: list[str] = []
         # The exhaustion MESSAGE splits the combined list above: providers
@@ -426,6 +440,24 @@ class Router:
                 skipped.append((provider_name, "daily budget spent"))
                 continue
 
+            # Skip a provider under a rate-limit hold: it kept answering 429,
+            # or a 429's headers said to stay away (daily_budget.py). Like the
+            # budget check above it is deselection, not a breaker trip, and it
+            # comes before the rate gate so we never sleep for a provider we
+            # will not call.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold"))
+                continue
+
+            # The egress scrub withheld this call's text at an earlier provider:
+            # every provider it covers would withhold the same text, so skip
+            # them before their rate gates.
+            if text_withheld and scrubs_before_send(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "egress scrub withheld the text"))
+                continue
+
             # Skip paid providers if budget exceeded (unless override)
             if (
                 not provider_cfg.is_free
@@ -454,6 +486,12 @@ class Router:
                 # Same reason as the pre-gate branch: a provider deselected
                 # here is a SKIP with a cause, not an anonymous failure.
                 skipped.append((provider_name, "daily budget spent (after rate gate)"))
+                continue
+            # The same recheck for the hold: a caller queued at the gate can
+            # resume after another caller's 429 has started one.
+            if self._daily_budget is not None and self._daily_budget.held(provider_cfg):
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "rate-limit hold (after rate gate)"))
                 continue
 
             # Try with retry (timed for activity tracking)
@@ -523,8 +561,11 @@ class Router:
                                 provider_name, exc_info=True,
                             )
 
-            # Record to activity tracker (fire-and-forget, never breaks caller)
-            if self._activity_tracker:
+            # Record to activity tracker (fire-and-forget, never breaks caller).
+            # An attempt the egress scrub refused never reached the provider and
+            # says nothing about it; it would read as a failing provider in the
+            # credit-exhaustion alert and the dashboard's error rates.
+            if self._activity_tracker and not result.scrub_refused:
                 try:
                     self._activity_tracker.record(
                         f"llm.{provider_name}",
@@ -610,6 +651,9 @@ class Router:
             else:
                 failed_providers.append(provider_name)
                 called_failed.append(provider_name)
+                if result.scrub_withheld is True:
+                    withheld += 1
+                    text_withheld = True
                 category = classify_error(result.status_code, result.error or "")
                 # RATE_LIMITED (429) and BAD_REQUEST (400/422) are NOT provider-
                 # health signals: a 429 is expected backpressure (the rate gate
@@ -645,7 +689,27 @@ class Router:
         # All exhausted
         if unchecked is not None and attempts == 0:
             raise unchecked
-        if self._event_bus:
+        # AM-24: every ATTEMPTED provider withheld the text. A provider outside
+        # the scrub that was skipped (breaker, budget, hold, no key) costs no
+        # attempt, and its own alert reports that outage (owner, 2026-12-31).
+        all_withheld = attempts > 0 and withheld == attempts
+        if all_withheld:
+            # Every provider tried refused this text at the egress scrub: the
+            # providers are fine and the job is not down (owner ruling with
+            # AM-20: a withheld call is logged and counted, not alerted). No
+            # ERROR event and no failed last-run row, which would raise the
+            # call-site-down alert until the next success.
+            if self._event_bus:
+                await self._event_bus.emit(
+                    Subsystem.ROUTING, Severity.WARNING,
+                    "scrub_withheld",
+                    f"Egress scrub withheld the call for {call_site_id} ".ljust(MSG_GROUP_PREFIX_LEN)
+                    + f"({attempts} attempted of {len(chain)} walkable"
+                    f"{_exhaustion_clause(called_failed, skipped)})",
+                    call_site=call_site_id,
+                    attempts=attempts,
+                )
+        elif self._event_bus:
             # `attempts` alone is not readable. A provider skipped for an open
             # breaker, a missing key or an exceeded budget costs no attempt, so
             # "attempts: 2" on a seven-provider chain looks exactly like a
@@ -695,7 +759,7 @@ class Router:
             )
 
         # Record failure for neural monitor visibility
-        if self.cost_tracker and self.cost_tracker.db:
+        if self.cost_tracker and self.cost_tracker.db and not all_withheld:
             await record_last_run(
                 self.cost_tracker.db, call_site_id,
                 provider="(exhausted)", model_id="",
@@ -703,7 +767,12 @@ class Router:
             )
 
         dead_lettered = False
-        if self._dead_letter and not suppress_dead_letter and kwargs.get("before_attempt") is None:
+        if (
+            self._dead_letter
+            and not suppress_dead_letter
+            and kwargs.get("before_attempt") is None
+            and not all_withheld  # the same text would be withheld again (AM-24)
+        ):
             try:
                 await self._dead_letter.enqueue(
                     operation_type=f"chain_exhausted:{call_site_id}",
@@ -733,6 +802,7 @@ class Router:
             error="All providers exhausted",
             dead_lettered=dead_lettered,
             deadline_exceeded=deadline_exceeded,
+            scrub_withheld=all_withheld,
         )
 
     def _filter_chain(self, site, config: RoutingConfig | None = None) -> list[str]:

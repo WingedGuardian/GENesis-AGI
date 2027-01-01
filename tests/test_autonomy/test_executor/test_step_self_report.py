@@ -59,7 +59,36 @@ DENIED = FinalStatus("blocked", "secrets.env denied")
             FinalStatus("failed", "x"),
             ("blocked", "own words", None),
         ),
-        ({"status": "failed"}, FinalStatus("completed"), ("failed", None, None)),
+        # A JSON failure is a self-report too: it blocks, never auto-recovers.
+        ({"status": "failed"}, None, ("blocked", "Step reported failed", "Step reported failed")),
+        (
+            {"status": "failed", "blocker_description": "tests fail"},
+            None,
+            ("blocked", "tests fail", "tests fail"),
+        ),
+        (
+            {"status": "failed"},
+            FinalStatus("failed", "session failed"),
+            ("blocked", "session failed", "session failed"),
+        ),
+        (
+            {"status": "failed", "blocker_description": "step reason"},
+            FinalStatus("failed", "session failed"),
+            ("blocked", "step reason", "step reason"),
+        ),
+        ({"status": "failed"}, FinalStatus("blocked"), ("blocked", "Step reported failed", "Step reported failed")),
+        ({"status": "failed"}, FinalStatus("malformed"), ("blocked", "Step reported failed", "Step reported failed")),
+        (
+            {"status": "failed", "result": "partial"},
+            FinalStatus("completed"),
+            ("blocked", "Step reported failed", None),
+        ),
+        # A final report that says completed never explains a JSON failure.
+        (
+            {"status": "failed"},
+            FinalStatus("completed", "all tests pass"),
+            ("blocked", "Step reported failed", "Step reported failed"),
+        ),
     ],
 )
 def test_the_step_status_table(parsed, report, expected):
@@ -71,6 +100,31 @@ def test_an_output_without_the_field_keeps_the_old_default():
         text = "x"
 
     assert _step_status({}, Legacy()) == ("completed", None, None)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        # An object reason on a reported failure: a block with its text, not a crash.
+        (
+            {"status": "failed", "blocker_description": {"reason": "need access"}},
+            ("blocked", '{"reason": "need access"}', '{"reason": "need access"}'),
+        ),
+        # A null or non-string result never reaches the engine as anything but text.
+        ({"status": "completed", "result": None}, ("completed", None, "")),
+        ({"status": "completed", "result": {"done": 1}}, ("completed", None, '{"done": 1}')),
+        ({"status": "blocked", "result": 3, "blocker_description": 7}, ("blocked", "7", "3")),
+    ],
+)
+async def test_a_step_field_of_any_type_reaches_the_engine_as_text(monkeypatch, payload, expected):
+    monkeypatch.setattr("genesis.db.crud.task_steps.update_step", AsyncMock())
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(return_value=_out(text=json.dumps(payload)))
+    sd = StepDispatcher(db=AsyncMock(), invoker=invoker, autonomous_dispatcher=None)
+    step = {"idx": 0, "type": "code", "description": "test step"}
+    # execute_step slices the result outside its own error handling.
+    result = await sd.execute_step("t-1", step, [])
+    assert (result.status, result.blocker_description, result.result) == expected
 
 
 async def test_a_step_asks_for_a_report_and_a_reported_block_surfaces():
@@ -95,11 +149,13 @@ async def test_a_step_asks_for_a_report_and_a_reported_block_surfaces():
         # A reported failure that decided the block: Cancel only (owner ruling).
         ({}, FinalStatus("failed", "tests fail"), "step_failed"),
         ({"status": "completed"}, FinalStatus("failed"), "step_failed"),
+        # The step's own JSON failed is a reported failure too.
+        ({"status": "failed"}, FinalStatus("failed"), "step_failed"),
+        ({"status": "failed"}, None, "step_failed"),
         # A reported block is a question (Retry + Cancel).
         ({}, DENIED, None),
-        # The step's own JSON status decided it: not a reported failure.
+        # The step's own JSON blocked decided it: a question.
         ({"status": "blocked"}, FinalStatus("failed", "x"), None),
-        ({"status": "failed"}, FinalStatus("failed"), None),
         ({}, None, None),
         ({}, FinalStatus("malformed"), None),
         ({}, FinalStatus("completed", "done"), None),

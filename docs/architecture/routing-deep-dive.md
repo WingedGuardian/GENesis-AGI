@@ -1,6 +1,6 @@
 # LLM Routing: How It Works
 
-Multi-provider routing with circuit breakers, rate gates, and dead-letter recovery.
+Multi-provider routing with circuit breakers, rate gates, and a dead-letter record of failed calls.
 20+ providers. Zero single-provider dependency.
 
 ---
@@ -114,6 +114,26 @@ matched as a field of the JSON body, not as words anywhere in the message, so a
 a daily quota is handled separately: the daily budget ledger deselects the
 provider until the reset the vendor gave, without a breaker record.
 
+A provider that keeps answering 429 is not retried on every call either. The
+same ledger holds it, in process memory, and the chain walk skips it with the
+reason `rate-limit hold`:
+
+- **By count:** 3 or more 429s in a row with no success between them, the
+  first at least 60 seconds ago, hold the provider for 15 minutes. The first
+  attempt after a hold decides, however long after it comes: a success clears
+  everything, another 429 holds again at once for twice as long, up to 6 hours.
+  A run of 429s only ends on a success, never with age, so three 429s inside a
+  minute start no hold by themselves, but they still count toward a later one.
+- **By the provider's word:** a 429 whose response headers carry `Retry-After`
+  (seconds), or a rate-limit header stating a limit of 0, holds at once for
+  that long, at most 6 hours.
+
+A success ends every hold. A 429 still never trips the circuit breaker. The
+hold is not persisted: a restart clears it, and each process keeps its own.
+`GENESIS_DAILY_BUDGET_DISABLED` turns it off with the rest of the ledger (the
+server reads its environment at startup, so the switch takes effect at the
+next restart).
+
 ---
 
 ## Rate Gate: Thundering Herd Prevention
@@ -170,25 +190,40 @@ before dead-lettering.
 
 ## Dead-Letter Queue
 
-When every provider in a chain fails, the request is queued for later redispatch
-rather than dropped silently.
+When every provider in a chain fails, the failed call is recorded rather than
+dropped silently. The queue is a record of failures, not a retry mechanism:
+nothing re-dispatches a row. A replayed call's answer had no route back to the
+caller that wanted it, so a caller that needs a retry keeps its own and passes
+`suppress_dead_letter=True`.
 
 ```
 All providers exhausted
     │
     ▼
-[Enqueue] — operation_type, payload, failure_reason, status: "pending"
+[Enqueue] — operation_type "chain_exhausted:<call site>", payload,
+            failure_reason, status: "pending"
     │
-    ▼ (periodic redispatch)
-    ├── Success → status: "replayed"
-    ├── call_site_id no longer in config → status: "expired" (orphan cleanup)
-    └── Still failing → retry_count++, stay "pending"
-
-After 72h → auto-expire (unbounded growth prevention)
+    ▼ (hourly expiry job, `dead_letter_expiry`)
+    └── older than its TTL → status: "expired"
+        (1h for judge calls, 6h for other exhausted chains, 72h otherwise)
+    │
+    ▼ (same job, after expiry)
+    └── finished ("expired" or "replayed") and written more than
+        FINISHED_RETENTION_DAYS (7) days ago → row deleted
+        (batches of 200, secure_delete on; pending rows are never deleted)
 ```
 
-**Orphan cleanup** runs after `router.reload_config()`. If a call_site_id was
-removed from `model_routing.yaml`, its pending DLQ items expire immediately.
+Each row holds the failed call's full prompt, so finished rows are deleted
+after a week rather than kept for good. Seven days matches the widest range
+of the dashboard's Errors view, which lists rows of any status.
+
+Pending rows feed the health snapshot: the queue depth, the "stuck" alert
+(rows pending past their TTL) and the enqueue-rate storm alert. The recovery
+orchestrator reports the pending count and does nothing else with the queue.
+
+**Orphan cleanup** runs after `router.reload_config()`. A pending item whose
+`target_provider` is no longer in `model_routing.yaml` expires immediately
+(exhausted-chain items carry the sentinel `all` and are kept).
 
 ---
 
@@ -209,6 +244,19 @@ When `EXCEEDED`: paid providers are skipped (free tier always available).
 
 Why three periods: a single monthly limit can be exhausted on day one.
 Three periods prevent daily spikes while preserving monthly capacity.
+
+The periods sum `cost_events`, so the gate sees only what was recorded. A paid
+call is priced in this order (`LiteLLMDelegate._price_paid_call`): the amount
+the provider reports it billed (OpenRouter returns it on every response; on a
+bring-your-own-key call, OpenRouter's fee plus the upstream provider's bill),
+recorded as billed unless it is $0 for a call that used tokens; otherwise
+litellm's price, when it is a positive finite number; otherwise the provider's
+model-profile rates, when they give a positive price. With none of those, or
+with no usage object to count tokens from, the cost is recorded as unknown,
+which still writes a `cost_events` row and logs a warning (the router's
+`provider.cost_unknown` event fires when the call reports output tokens). A
+paid call records a known $0 only when it used no tokens; a provider marked
+`free` always records $0 (#6261).
 
 ---
 
@@ -237,7 +285,7 @@ work when the system is already under stress.
 | `src/genesis/routing/retry.py` | Error classification, backoff computation |
 | `src/genesis/routing/rate_gate.py` | Per-provider RPM enforcement |
 | `src/genesis/routing/cost_tracker.py` | Budget periods, cost recording |
-| `src/genesis/routing/dead_letter.py` | DLQ, redispatch, orphan cleanup |
+| `src/genesis/routing/dead_letter.py` | DLQ: enqueue, expiry, orphan cleanup |
 | `src/genesis/routing/degradation.py` | Degradation levels, call-site filtering |
 | `config/model_routing.yaml` | Provider config, call site chains, RPM limits |
 
@@ -258,8 +306,10 @@ Asyncio serialization is cheap. Without it, thundering herd after a primary fail
 cascades to every fallback simultaneously. One failing provider becomes three.
 
 **Why DLQ over drop?**
-Non-critical operations (reflection, surplus) tolerate delayed execution. DLQ ensures
-nothing is permanently lost without explicit expiration policy.
+A failure that leaves no trace cannot be counted or alerted on. The DLQ keeps a
+record of every exhausted chain for a week, long enough for the health
+snapshot's alerts and the dashboard's Errors view, and then deletes it. It does
+not keep the work for later: nothing replays a row.
 
 ---
 

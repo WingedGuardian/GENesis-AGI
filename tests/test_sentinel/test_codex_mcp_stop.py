@@ -858,3 +858,37 @@ def test_scan_skips_helper_under_symlinked_codex_home(fake_proc, tmp_path, monke
     found = mod.scan()
     assert all(g.pgid != 101 for g in found.groups)
     assert any(s.startswith("101 ") and "Codex helper" in s for s in found.skipped)
+
+
+# --- proportional memory (the health alarm's measure) ---------------------------
+
+
+def test_scan_fills_proportional_memory_only_when_asked(fake_proc):
+    (fake_proc / "101" / "smaps_rollup").write_text("Rss:  307200 kB\nPss:  100000 kB\nSwapPss:  2400 kB\n")
+    (fake_proc / "105" / "smaps_rollup").write_text("Pss:  4000 kB\nSwapPss:  0 kB\n")
+    [group] = mod.scan(proportional=True).groups
+    assert group.rss_kb == 310 * 1024
+    assert group.pss_kb == 106400
+    # A caller that reads only RAM+swap (the inventory) does not pay for it.
+    [plain] = mod.scan().groups
+    assert plain.rss_kb == 310 * 1024 and plain.pss_kb == 0
+
+
+def test_a_member_with_no_readable_rollup_counts_at_ram_swap_and_is_named(fake_proc):
+    (fake_proc / "101" / "smaps_rollup").write_text("Pss:  100000 kB\n")
+    (fake_proc / "105" / "smaps_rollup").mkdir()  # reading it raises: the stand-in is RAM+swap
+    found = mod.scan(proportional=True)
+    [group] = found.groups
+    assert group.pss_kb == 100000 + 10 * 1024
+    # Named apart from "skipped": the member is still a target of the stop.
+    assert any("member 105: proportional memory unreadable, RAM+swap used" in s for s in found.inexact)
+    assert not any("member 105" in s for s in found.skipped)
+
+
+def test_main_dry_run_reports_both_measures(fake_proc, monkeypatch, capsys):
+    (fake_proc / "101" / "smaps_rollup").write_text("Pss:  102400 kB\nSwapPss:  0 kB\n")
+    (fake_proc / "105" / "smaps_rollup").write_text("Pss:  4096 kB\nSwapPss:  0 kB\n")
+    monkeypatch.setattr(mod, "stop", lambda *a, **k: ([], []))
+    assert mod.main([]) == mod.EXIT_OK
+    first = capsys.readouterr().out.splitlines()[0]
+    assert "310 MB RAM+swap (104 MB proportional, the alarm's measure)" in first

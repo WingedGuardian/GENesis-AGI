@@ -328,16 +328,19 @@ def _fence_recent_conversation(recap: str, prompt_text: str) -> str:
 
 
 # Nudge for dispatched, delivery-addressable (Telegram) channels: route long research/bg work
-# durable direct_session lane instead of an inline Workflow, which the CC bg-wait ceiling
-# kills after ~10min with nothing left to report back (the 2026-07-20 silent-death class).
+# durable direct_session lane instead of running it inline: a channel turn ends with its
+# reply, has a time limit, and since #5948 runs one turn with no background tasks or
+# Workflow (genesis.cc.child_env), so long inline work keeps the user waiting or is cut
+# off with nothing left to report back (the 2026-07-20 silent-death class).
 # Pairs with the merged delivery model (PR #1192): deliver_to_origin=true sends the
 # finished outcome back to THIS conversation, so the "I'll report back" promise is kept
 # instead of a successful background run going silent (the deferral condition in d7aedfdf).
 _BG_RESEARCH_ROUTING = (
     "\n\n## Dispatching long-running work from this channel\n"
-    "Your turn here ends after you reply, and any deep-research or Workflow you run "
-    "inline is force-killed after about 10 minutes with only a partial result, with no "
-    "live session left to report back. So when a request needs deep or multi-source "
+    "Your turn here ends after you reply, nothing you start in it is waited for after "
+    "that, and the turn has a time limit, so long work done inline keeps the user "
+    "waiting or is cut off with at most a partial result and no live session left to "
+    "report back. So when a request needs deep or multi-source "
     "research, or background work likely to run more than a few minutes, do NOT run it "
     "inline. Call the `mcp__genesis-health__direct_session_run` tool "
     '(profile="research", deliver_to_origin=true) with a clear task prompt, then reply '
@@ -619,7 +622,29 @@ class ConversationLoop:
         /task or flip the model. When set, control tokens + task-intent content
         come ONLY from ``intent_text`` while *text* stays the LLM prompt (so the
         quoted context is preserved). ``None`` → scan *text* itself (unchanged).
+
+        The turn ends with this call: the CC failure counts the conversation's
+        session still owes are flushed, however the turn ends (#5141).
         """
+        from genesis.cc.invoker import flushing_session_failure_counts
+
+        async with flushing_session_failure_counts():
+            return await self._handle_message_turn(
+                text, user_id=user_id, channel=channel, thread_id=thread_id,
+                chat_id=chat_id, intent_text=intent_text,
+            )
+
+    async def _handle_message_turn(
+        self,
+        text: str,
+        *,
+        user_id: str,
+        channel: ChannelType,
+        thread_id: str | None = None,
+        chat_id: str | None = None,
+        intent_text: str | None = None,
+    ) -> str:
+        """The body of :meth:`handle_message`, which owns the turn's end."""
         try:
             from genesis.runtime import GenesisRuntime
             rt = GenesisRuntime.instance()
@@ -932,8 +957,12 @@ class ConversationLoop:
         """Like handle_message but uses streaming for live progress; keyword
         arguments as :meth:`_stream_turn`. A terminal reply is kept for the
         session's next learned-rules capture."""
+        from genesis.cc.invoker import flushing_session_failure_counts
+
         turn: dict[str, str] = {}
-        reply = await self._stream_turn(text, turn=turn, **kwargs)
+        # The turn's end flushes the session's owed CC failure counts (#5141).
+        async with flushing_session_failure_counts():
+            reply = await self._stream_turn(text, turn=turn, **kwargs)
         session_id = turn.get("terminal_session")
         if session_id:
             # One entry per turn: the text the terminal showed (the reply is

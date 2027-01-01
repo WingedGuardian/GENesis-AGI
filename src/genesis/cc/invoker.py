@@ -23,7 +23,13 @@ from pathlib import Path
 
 from genesis.cc import final_status, oom, roster, turn_deadline
 from genesis.cc.checkout_lock import CheckoutAdmission, admit_launch
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import (
+    FORK_DENY_ENTRY,
+    deny_for,
+    headless_deny,
+    pin_dispatched_env,
+    single_turn_env,
+)
 from genesis.cc.exceptions import (
     CCError,
     CCMCPError,
@@ -38,6 +44,7 @@ from genesis.cc.exceptions import (
     CCStreamTruncatedError,
     CCTimeoutError,
 )
+from genesis.cc.later_turn import lists_a_task, mark_for, report_later_turn
 from genesis.cc.provider_readiness import (
     contained_provider,
     isolated_provider,
@@ -127,6 +134,67 @@ def _result_error_texts(payload: dict) -> list[str]:
     if isinstance(errors, list):
         texts.extend(e for e in errors if isinstance(e, str))
     return texts
+
+
+def _clean_stop_reason(value: object) -> str | None:
+    """One provider stop reason, or None: only a short non-empty string counts.
+
+    The values are a closed provider vocabulary ("end_turn", "refusal", ...);
+    anything else (a null fragment, a number, a swallowed dict) is no
+    observation, and a pathological string is cut rather than carried whole
+    into session rows and reports.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()[:64]
+    return cleaned or None
+
+
+def _event_stop_reason(event_raw: dict) -> str | None:
+    """The stop reason one wire event asserts, across the shapes that carry one.
+
+    A CLI assistant line nests it under ``message``; an Anthropic-style
+    ``message_delta`` nests it under ``delta``; a result event may carry it at
+    the top level. A synthetic assistant line (CC's own usage-limit notice,
+    ``message.model == "<synthetic>"``) is not the model's answer, so its
+    stop reason never counts as the session's.
+    """
+    etype = event_raw.get("type")
+    if etype == "assistant":
+        message = event_raw.get("message")
+        if not isinstance(message, dict) or message.get("model") == "<synthetic>":
+            return None
+        if event_raw.get("isApiErrorMessage") is True:
+            return None
+        return _clean_stop_reason(message.get("stop_reason"))
+    if etype == "message_delta":
+        delta = event_raw.get("delta")
+        return _clean_stop_reason(delta.get("stop_reason")) if isinstance(delta, dict) else None
+    if etype == "result":
+        return _clean_stop_reason(event_raw.get("stop_reason"))
+    return None
+
+
+def _observed_stop_reason(stdout_text: str) -> str | None:
+    """The last stop reason in a captured stdout, for the non-streaming path.
+
+    Scans physical lines newest-first (the same LF framing
+    ``_cli_result_payload`` uses, so a separator inside a JSON string cannot
+    forge a record) and stops at the first event that asserts one. A plain
+    text result asserts none and reads as no observation.
+    """
+    for line in reversed(stdout_text.split("\n")):
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            reason = _event_stop_reason(data)
+            if reason is not None:
+                return reason
+    return None
 
 
 def _int_or_none(value: object) -> int | None:
@@ -264,7 +332,11 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
 # IOWeight takes effect only where the user manager has the io controller; it
 # is kept for hosts that delegate io, and the infrastructure posture check
 # (infra_profile/cgroup_io.py) names it on hosts where it is inert.
-_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%")
+# TasksMax: one runaway session cannot take the whole user budget. Background
+# sessions still run beside the server in app.slice; moving them under the
+# sessions' shared cap (genesis.slice) waits until a launch waits for room
+# instead of failing, so a full cap cannot fail an unattended job.
+_SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%", "TasksMax=15%")
 _SCOPE_DESCRIPTION = "Genesis CC session"
 
 
@@ -1479,6 +1551,10 @@ def _settings_env_pins(bash_allowlist: tuple[str, ...]) -> dict[str, str]:
     binary needs hardening, so async callers run it in a worker thread.
     """
     pins = {var: "" for var in _GH_CREDENTIAL_ENV}
+    # One turn per run (#5948, genesis.cc.child_env): empty in the lever's
+    # ``allow`` mode. Pinned here too so a user or project settings file cannot
+    # turn background tasks back on after launch.
+    pins.update(single_turn_env())
     if bash_allowlist:
         pins["GENESIS_BASH_ALLOWLIST"] = ",".join(bash_allowlist)
     for entry in bash_allowlist:
@@ -1684,28 +1760,55 @@ async def _emit_bg_truncation_event(cc_session_id: str) -> None:
 _FAILURE_EVENT_COALESCE_S = 60.0
 # (error_class, caller_tag, roster_model, session_id) -> [monotonic time of last
 # emit, suppressed since, monotonic time of the last failure (emitted or
-# suppressed)]. Session ids are an open set and most sessions are
-# one-shot (an inbox batch, an ego cycle), so a session's swallowed count usually
-# has no "next event" of its own to ride on. Each claim therefore retires every
-# entry whose window has passed, and any count it still owes is declared in an
-# event of its own, against its own session (or None)
-# (_declare_retired_counts). A session that goes quiet makes no further claim,
-# so a runtime-owned sweeper (run_failure_count_sweeper) does the same retiring
-# on a timer; without it a quiet session's count waited for an unrelated later
-# failure, or was lost at exit. A declared count is back-dated to its last
-# failure, so it never reads as a fresh error. Unscoped entries (session None,
-# a tagged call made outside any session scope) are retired the same way: a
-# tagged background caller that fails inside the window and then stops would
-# otherwise keep its count until a same-key failure that may never come.
+# suppressed), monotonic time of the first suppressed failure]. Session ids are
+# an open set and most sessions are one-shot (an inbox batch, an ego cycle), so
+# a session's swallowed count usually has no "next event" of its own to ride on.
+# Its owner therefore flushes it when the session ends (#5141): an awaited
+# flush_session_failure_counts, or the flushing_session_failure_counts scope,
+# declares every count the session still owes in an event of its own
+# (_declare_retired_counts). Every declaration is stamped when it is written,
+# never back-dated, so forward-paging readers (the dashboard's live stream pages
+# with ``since=<newest timestamp>``) see it; when the swallowed failures
+# happened rides in the payload (first_failure_at, last_failure_at, coalesced).
+# A count is never dropped:
+# - unscoped entries (session None, a tagged call outside any session scope)
+#   never end, so a runtime-owned timer (run_failure_count_sweeper) retires
+#   those alone once their window has passed;
+# - each claim also retires every expired entry, which reports the count of a
+#   session that crashed or never closed;
+# - runtime shutdown flushes everything still owed (flush_all_failure_counts).
 _FailureKey = tuple[str, str | None, str, str | None]
 _failure_event_state: dict[_FailureKey, list[float]] = {}
 
 
-def _sweep_failure_event_state(now: float) -> list[tuple[_FailureKey, list[float]]]:
-    """Retire expired coalescing entries; return the retired ones that owe a count."""
+def _sweep_failure_event_state(
+    now: float, *, unscoped_only: bool = False
+) -> list[tuple[_FailureKey, list[float]]]:
+    """Retire expired coalescing entries; return the retired ones that owe a count.
+
+    ``unscoped_only`` limits the sweep to entries with no session (the timer's
+    share: a session-scoped entry is flushed by its owner).
+    """
     owed: list[tuple[_FailureKey, list[float]]] = []
     for key, state in list(_failure_event_state.items()):
+        if unscoped_only and key[3] is not None:
+            continue
         if now - state[0] < _FAILURE_EVENT_COALESCE_S:
+            continue
+        del _failure_event_state[key]
+        if state[1]:
+            owed.append((key, state))
+    return owed
+
+
+def _take_failure_event_state(
+    session_id: str | None, *, every_session: bool = False
+) -> list[tuple[_FailureKey, list[float]]]:
+    """Remove a session's entries (or all of them), open window or not, and
+    return the ones that owe a count."""
+    owed: list[tuple[_FailureKey, list[float]]] = []
+    for key, state in list(_failure_event_state.items()):
+        if not every_session and key[3] != session_id:
             continue
         del _failure_event_state[key]
         if state[1]:
@@ -1723,6 +1826,8 @@ def _put_back_owed(key: _FailureKey, state: list[float]) -> None:
     if current is None:
         _failure_event_state[key] = state
     else:
+        # A live entry owing nothing has no first suppressed failure of its own.
+        current[3] = state[3] if not current[1] else min(current[3], state[3])
         current[1] += state[1]
         current[2] = max(current[2], state[2])
 
@@ -1757,9 +1862,9 @@ async def _declare_retired_counts(bus, owed: list[tuple[_FailureKey, list[float]
 async def _declare_retired_count(bus, key: _FailureKey, state: list[float]) -> None:
     """Emit one retired entry's owed count (see ``_declare_retired_counts``).
 
-    The event is back-dated to the entry's last failure: it reports failures
-    that already happened, and stamping it "now" would make a long-finished
-    session's error look active again to every recency consumer.
+    Stamped when it is written (#5141): a back-dated event lands behind the live
+    stream's cursor and is never shown. When the swallowed failures happened is
+    carried instead as ``first_failure_at`` / ``last_failure_at`` (UTC ISO).
     """
     from genesis.cc import exceptions as cc_exceptions
     from genesis.observability.session_context import session_scope
@@ -1785,39 +1890,105 @@ async def _declare_retired_count(bus, key: _FailureKey, state: list[float]) -> N
             Severity.WARNING if is_limit else Severity.ERROR,
             "cc.invocation_failed",
             message,
-            occurred_seconds_ago=max(0.0, time.monotonic() - state[2]),
             error_class=error_class,
             roster_model=roster_model,
             session_id=session_id,
             caller_tag=caller_tag,
             coalesced=count,
+            first_failure_at=_monotonic_to_utc_iso(state[3]),
+            last_failure_at=_monotonic_to_utc_iso(state[2]),
             retired=True,
         )
 
 
-async def declare_settled_failure_counts() -> int:
-    """Retire expired coalescing entries now and declare the counts they owe.
+def _monotonic_to_utc_iso(mono: float) -> str:
+    """Wall-clock UTC ISO time of a ``time.monotonic()`` reading taken earlier."""
+    from datetime import UTC, datetime, timedelta
 
-    The same retiring a claim does, without waiting for a claim: a session that
-    goes quiet after a swallowed failure makes none. Returns how many entries
-    were declared (or put back on a failed emit). No-ops without a bus, so
-    nothing is retired that could not be declared.
-    """
-    bus = _runtime_event_bus()
-    if bus is None:
-        return 0
-    owed = _sweep_failure_event_state(time.monotonic())
+    elapsed = max(0.0, time.monotonic() - mono)
+    return (datetime.now(UTC) - timedelta(seconds=elapsed)).isoformat()
+
+
+async def _declare_taken(owed: list[tuple[_FailureKey, list[float]]], bus) -> int:
     if owed:
         await _declare_retired_counts(bus, owed)
     return len(owed)
 
 
-async def run_failure_count_sweeper(interval_s: float = _FAILURE_EVENT_COALESCE_S) -> None:
-    """Runtime-owned loop: every ``interval_s``, declare settled failure counts.
+async def flush_session_failure_counts(session_id: str | None, *, bus=None) -> int:
+    """Declare every count ``session_id`` still owes, now: its session has ended.
 
-    Started at bootstrap and cancelled at shutdown (GenesisRuntime). A count is
-    declared at most one window plus one interval after its session's last
-    emitted event. Never exits on an ordinary error.
+    Called by the session's owner when it ends (#5141), whether its windows
+    have closed or not. Returns how many entries were declared (or put back on a
+    failed emit). A None session never ends, so it is not flushed here (the
+    timer covers it). No-ops without a bus, so nothing is taken that could not
+    be declared. Never raises an ordinary error.
+    """
+    if session_id is None:
+        return 0
+    bus = bus if bus is not None else _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(_take_failure_event_state(session_id), bus)
+
+
+async def flush_all_failure_counts(*, bus=None) -> int:
+    """Declare every count still owed, by any session or none (runtime shutdown)."""
+    bus = bus if bus is not None else _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(_take_failure_event_state(None, every_session=True), bus)
+
+
+@contextlib.asynccontextmanager
+async def flushing_session_failure_counts():
+    """Give a session-setting block an end that flushes its failure counts.
+
+    For owners that set the session with ``set_session_id`` rather than a
+    ``session_scope`` (an ego cycle, a conversation turn). On exit, normal,
+    raised or cancelled, it flushes whatever the session set inside the block
+    still owes, then restores the session that was current on entry. A block
+    that sets no new session flushes nothing, so an enclosing owner's session
+    is never flushed early.
+    """
+    from genesis.observability.session_context import get_session_id, session_scope
+
+    entered = get_session_id()
+    with session_scope(entered):
+        try:
+            yield
+        finally:
+            ended = get_session_id()
+            if ended is not None and ended != entered:
+                try:
+                    await flush_session_failure_counts(ended)
+                except Exception:
+                    logger.debug("cc.invocation_failed session flush failed", exc_info=True)
+
+
+async def declare_settled_failure_counts() -> int:
+    """Retire expired UNSCOPED coalescing entries now and declare what they owe.
+
+    A tagged call outside any session scope has no owner to flush it, and a
+    caller that goes quiet makes no further claim, so the timer retires those
+    entries. Session-scoped entries are left to their owner's flush (and to the
+    claim sweep and the shutdown flush). Returns how many entries were declared
+    (or put back on a failed emit). No-ops without a bus.
+    """
+    bus = _runtime_event_bus()
+    if bus is None:
+        return 0
+    return await _declare_taken(
+        _sweep_failure_event_state(time.monotonic(), unscoped_only=True), bus
+    )
+
+
+async def run_failure_count_sweeper(interval_s: float = _FAILURE_EVENT_COALESCE_S) -> None:
+    """Runtime-owned loop: every ``interval_s``, declare settled unscoped counts.
+
+    Started at bootstrap and cancelled at shutdown (GenesisRuntime). An
+    unscoped count is declared at most one window plus one interval after its
+    caller's last emitted event. Never exits on an ordinary error.
     """
     while True:
         await asyncio.sleep(interval_s)
@@ -1910,6 +2081,8 @@ async def _emit_invocation_failed_event(
             now = time.monotonic()
             prev_state = _failure_event_state.get(key)
             if prev_state is not None and now - prev_state[0] < _FAILURE_EVENT_COALESCE_S:
+                if not prev_state[1]:
+                    prev_state[3] = now  # first swallowed failure of this window
                 prev_state[1] += 1
                 prev_state[2] = now
                 key = None  # suppressed: nothing to roll back
@@ -1921,7 +2094,7 @@ async def _emit_invocation_failed_event(
             owed = [(k, st) for k, st in owed if k != key]
             # Claimed BEFORE the await so concurrent failures coalesce instead of
             # racing to emit; rolled back below if the emit itself fails.
-            _failure_event_state[key] = [now, 0, now]
+            _failure_event_state[key] = [now, 0, now, now]
 
         from genesis.observability.types import Severity, Subsystem
 
@@ -1985,7 +2158,19 @@ async def _emit_invocation_failed_event(
 #: A permission deny holds in every permission mode, ``--dangerously-skip-
 #: permissions`` included, and matches only the fork type: named subagents run.
 #: Terminal sessions the owner starts are not launched here and keep forks.
-FORK_DENY: dict[str, list[str]] = {"deny": ["Agent(fork)"]}
+#: This is the settings deny in the ``headless_background`` lever's ``allow``
+#: mode; in ``prevent`` it also lists ``child_env.NO_FUTURE_TURNS``
+#: (``_settings_permissions``).
+FORK_DENY: dict[str, list[str]] = {"deny": [FORK_DENY_ENTRY]}
+
+
+def _settings_permissions(env_pins: dict[str, str] | None) -> dict[str, list[str]]:
+    """The settings ``permissions`` for a launch, derived from its env pins (#5948,
+    AM-7): the pins and the deny come from one read of the lever, so the file the
+    allowlist check verifies is the file that launches. The variant with no pins
+    (no production caller) reads the lever itself."""
+    deny = deny_for(env_pins) if env_pins is not None else headless_deny()
+    return {"deny": list(deny)}
 
 
 def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
@@ -1997,8 +2182,10 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
     writes it to a sibling file named for its WHOLE content; without it the
     legacy file is written.
 
-    It also carries ``permissions`` = :data:`FORK_DENY`, which CC merges with
-    every other settings level (a deny at any level wins).
+    It also carries ``permissions`` from ``_settings_permissions``: the fork deny,
+    plus ``child_env.NO_FUTURE_TURNS`` when the pins carry the one-turn
+    assignments (#5948). CC merges it with every other settings level (a deny
+    at any level wins).
 
     (The name is historical: the span hook was this file's first tenant. It now
     carries the small set of hooks a dispatch cannot otherwise receive.)
@@ -2071,7 +2258,7 @@ def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
         return None
 
     payload: dict[str, object] = {
-        "permissions": FORK_DENY,
+        "permissions": _settings_permissions(env_pins),
         "hooks": {
             "PreToolUse": [
                 {
@@ -2770,7 +2957,10 @@ class CCInvoker:
             return span_settings
         # Preserve the environment pins, the fork deny and a managed turn's
         # wrap-up hook when the hook file is unavailable.
-        inline: dict[str, object] = {"env": dict(sorted(pins.items())), "permissions": FORK_DENY}
+        inline: dict[str, object] = {
+            "env": dict(sorted(pins.items())),
+            "permissions": _settings_permissions(pins),
+        }
         if hooks := _turn_deadline_hooks(pins):
             inline["hooks"] = hooks
         return json.dumps(inline)
@@ -3638,6 +3828,7 @@ class CCInvoker:
                 proc.pid,
             )
             await _emit_bg_truncation_event(output.session_id)
+        await report_later_turn(output.later_turn, output.session_id)
         if output.is_error:
             error_text = output.error_message or output.text or "CC error"
             # The structured result (status code, turn count) comes from the
@@ -3853,6 +4044,10 @@ class CCInvoker:
         collected_text: list[str] = []
         event_types: list[str] = []
         tools_seen: list[str] = []
+        # Last provider stop reason observed on the wire (see CCOutput). A
+        # streamed message's fragments carry null until the last one, so only
+        # a non-empty value replaces what an earlier turn asserted.
+        last_stop_reason: str | None = None
         rate_limit_raw: dict | None = None
         timed_out = False
         terminated_after_result = False
@@ -3873,6 +4068,9 @@ class CCInvoker:
         # line: every raise after the first belongs to the SAME line.
         mid_oversized_line = False
         multi_block_seen = False
+        # A background task listed before the result taken: a sign the run has
+        # a later turn this reader will not see (#5948, genesis.cc.later_turn).
+        saw_task = False
 
         try:
             async with asyncio.timeout(invocation.timeout_s):
@@ -3996,6 +4194,9 @@ class CCInvoker:
 
                     etype = event_raw.get("type", "?")
                     event_types.append(etype)
+                    observed_stop = _event_stop_reason(event_raw)
+                    if observed_stop is not None:
+                        last_stop_reason = observed_stop
                     if etype == "rate_limit_event":
                         # Retain the raw payload (otherwise discarded) so the
                         # durability layer can parse a reset time off it.
@@ -4052,6 +4253,9 @@ class CCInvoker:
                             },
                         )
 
+                    if lists_a_task(event_raw):
+                        saw_task = True
+
                     # Log CC version from init event (pure observability)
                     if etype == "system" and event_raw.get("subtype") == "init":
                         cc_version = event_raw.get("version", "unknown")
@@ -4096,6 +4300,10 @@ class CCInvoker:
                         # subprocess to prevent stale task_notification events
                         # from triggering a second CC turn (which would
                         # overwrite the real answer with a throwaway response).
+                        # A later turn is prevented at launch by default
+                        # (genesis.cc.child_env, #5948): a run carries no
+                        # background tasks and no tool that schedules one, so
+                        # its first result is its only one.
                         proc.terminate()
                         terminated_after_result = True
                         if on_event:
@@ -4283,6 +4491,10 @@ class CCInvoker:
             output = replace(
                 output,
                 tools_used=None if dropped_lines else tuple(tools_seen),
+                # The last assistant stop reason on the wire outranks one the
+                # result line asserted; with neither, output.stop_reason
+                # (from the result) already stands.
+                stop_reason=last_stop_reason or output.stop_reason,
             )
             # When CC uses extended thinking, the result field can be empty
             # but the actual response was emitted as text events during streaming
@@ -4300,6 +4512,8 @@ class CCInvoker:
             if bg_truncated:
                 output = replace(output, bg_truncated=True)
                 await _emit_bg_truncation_event(output.session_id)
+            output = replace(output, later_turn=mark_for(result_data, saw_task))
+            await report_later_turn(output.later_turn, output.session_id)
             # The two branches below both raise a RETRYABLE error, and on a
             # dropped stream neither may. `_recover_stale_resume`
             # (cc/conversation.py) reruns the prompt from scratch on an ordinary
@@ -4438,6 +4652,7 @@ class CCInvoker:
             bg_truncated=bg_truncated,
             tools_used=None if dropped_lines else tuple(tools_seen),
             stream_lines_dropped=dropped_lines,
+            stop_reason=last_stop_reason,
         )
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
@@ -4533,6 +4748,10 @@ class CCInvoker:
             model_requested=str(inv.model),
             downgraded=downgraded,
             via_proxy=bool(inv.anthropic_base_url),
+            # Non-streaming prints one result line, the run's last; the
+            # streaming path adds the background-task sign it alone can see.
+            later_turn=mark_for(result_data, saw_task=False),
+            stop_reason=_clean_stop_reason(result_data.get("stop_reason")),
         )
 
     def _parse_output(self, raw: str, inv: CCInvocation, elapsed_ms: int) -> CCOutput:
@@ -4556,7 +4775,14 @@ class CCInvoker:
         result_data = _cli_result_payload(raw)
 
         if result_data is not None:
-            return self._parse_result_dict(result_data, inv, elapsed_ms)
+            output = self._parse_result_dict(result_data, inv, elapsed_ms)
+            if output.stop_reason is None:
+                # The result line itself need not carry one; an assistant line
+                # in the same capture may. Last observed wins (see CCOutput).
+                observed = _observed_stop_reason(raw)
+                if observed is not None:
+                    output = replace(output, stop_reason=observed)
+            return output
 
         # Fallback: no structured output found, treat as plain text.
         # This likely means CC's output schema changed — log for diagnosis.
@@ -4578,4 +4804,5 @@ class CCInvoker:
             exit_code=0,
             model_requested=str(inv.model),
             via_proxy=bool(inv.anthropic_base_url),
+            stop_reason=_observed_stop_reason(raw),
         )

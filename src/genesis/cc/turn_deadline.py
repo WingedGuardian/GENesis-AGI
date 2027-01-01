@@ -31,7 +31,10 @@ WRAPUP_ENV = "GENESIS_TURN_WRAPUP_AT"
 # depth 1 left a helper with no Agent tool and a cap of 2 refused a third helper.
 # The Workflow tool draws on a separate pool the helper cap does not bind (three
 # workflow agents ran past a cap of 2) and runs in the background (#5948), so it
-# is switched off. The web-search budget is per turn and shared by every agent;
+# is switched off. Every launch also switches workflows and background tasks off
+# in the headless_background lever's prevent mode (genesis.cc.child_env); this
+# pin keeps a managed turn's workflows off in allow too, for the helper cap.
+# The web-search budget is per turn and shared by every agent;
 # past it WebSearch refuses with a "continue with what you have" message. It does
 # not cover WebFetch or MCP web tools.
 MANAGED_TURN_PINS: dict[str, str] = {
@@ -46,7 +49,9 @@ HOOK_SCRIPT = "hooks/turn_deadline_hook.py"
 
 # D5 as amended (AM-5). Foreground helpers started in one message run together
 # (MEASURED: two 20 s helpers took 28 s), and a turn that ends while a background
-# helper runs has its interim note recorded as the answer (#5948).
+# helper runs has its interim note recorded as the answer (#5948). Background
+# helpers are switched off at launch by default (genesis.cc.child_env); the
+# wording stays for the lever's allow mode.
 BUDGET_PARAGRAPH = (
     "If this request needs research: run at most 8 helpers at once, each about 15 web "
     "calls, and no more than needed; start helpers in the foreground, several in one "

@@ -608,11 +608,19 @@ _record_update_history() {
         return 0
     fi
 
-    # Run the insert in Python for parameterized SQL. The inline script
-    # distinguishes three exit paths:
+    # Run the insert in Python for parameterized SQL, through
+    # genesis.db.update_history_spool.record (#6234): it writes the row to a
+    # spool file beside the database FIRST, then inserts it, retrying while the
+    # restarted server holds the write lock (GENESIS_UPDATE_HISTORY_WAIT_S,
+    # default 120 s), and deletes the file once the row is in. A row still in
+    # the spool is written by the server's next awareness tick or this script's
+    # next start, on code that has the spool: a rollback onto a tree from before
+    # it (record_without_spool below) leaves the file for the next update that
+    # brings the spool back. Exit paths:
     #   0 — inserted OK
     #   2 — table missing (first update before 0001 ran) — expected, silent
-    #   1 — any other error (logged to stderr + bash warns)
+    #   3 — not inserted, kept in the spool (bash warns, names the file)
+    #   1 — neither inserted nor spooled (logged to stderr + bash warns)
     # Do NOT pipe stderr to /dev/null — silencing failures is the
     # antipattern we're fixing. Only the "table missing" case is
     # allowed to be silent.
@@ -621,9 +629,18 @@ _record_update_history() {
     # "table missing" case).
     local py_output=""
     local py_rc=0
+    # Retry progress goes straight to this run's stderr (the output below is
+    # captured until the end), so a long wait is never a silent one.
+    local _uh_fd _uh_reason_fd
+    exec {_uh_fd}>&2
+    # The reason travels on a descriptor, not in the environment: Linux refuses
+    # to start a process whose environment holds one value past about 128 KiB
+    # (a long conflict list), and the row was then lost before Python ran.
+    exec {_uh_reason_fd}<<<"$reason"
     py_output=$(
+        GH_PROGRESS_FD="$_uh_fd" \
+        GH_REASON_FD="$_uh_reason_fd" \
         GH_STATUS="$status" \
-        GH_REASON="$reason" \
         GH_DEGRADED="$degraded" \
         GH_DB_PATH="$db_path" \
         GH_OLD_TAG="$OLD_TAG" \
@@ -634,52 +651,180 @@ _record_update_history() {
         GH_STARTED_AT="$STARTED_AT" \
         "$VENV_DIR/bin/python" - <<'PYEOF' 2>&1
 import os
-import sqlite3
 import sys
 import uuid
 from datetime import UTC, datetime
 
-from genesis.db.connection import connect_sqlite_rw
+
+def env(name, default=None):
+    # An undecodable byte in a value arrives as a lone surrogate, which SQLite
+    # cannot store: keep it as a visible \\x escape instead of losing the row.
+    value = os.environ.get(name, default)
+    if value is None:
+        raise KeyError(name)
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def reason():
+    # Read from the descriptor bash fed with a here-string (which adds one
+    # newline); undecodable bytes become visible \\x escapes.
+    with open(int(os.environ["GH_REASON_FD"]), "rb", closefd=False) as fh:
+        data = fh.read()
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    return data.decode("utf-8", "backslashreplace")
+
+
+def progress(msg):
+    # A broken stderr must not end the retry: the row matters more than the line.
+    try:
+        os.write(int(os.environ["GH_PROGRESS_FD"]), f"  {msg}\n".encode())
+    except OSError:
+        pass
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def spool_without_module(db_path, row):
+    # The same file genesis.db.update_history_spool writes (<id>.json, 0600,
+    # beside the database), so the next drain of newer code writes the row.
+    # Standard library only: it runs before any genesis import can fail.
+    import json
+
+    sdir = os.path.join(os.path.dirname(db_path), "update_history_spool")
+    created = not os.path.isdir(sdir)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    if created:
+        _fsync_dir(os.path.dirname(sdir))
+    path = os.path.join(sdir, row["id"] + ".json")
+    tmp = os.path.join(sdir, "." + row["id"] + ".tmp")
+    data = json.dumps(row, sort_keys=True).encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    _fsync_dir(sdir)  # the name survives a power loss, not only the bytes
+    return path
+
+
+def record_without_spool(db_path, row, *, attempt_s, wait_s, progress):
+    # A rollback restores the checkout BEFORE it records, and a tree from
+    # before the spool (#6234) has no genesis.db.update_history_spool (an
+    # ImportError of a broken dependency lands here too). Write-ahead, as the
+    # main recorder: the spool file FIRST, before any genesis import, so an
+    # interrupt during the busy wait or any failure keeps the row on disk; the
+    # file goes only once the row is in, or when there is no table yet.
+    import sqlite3
+    import time
+
+    path = spool_without_module(db_path, row)
+    try:
+        from genesis.db.connection import connect_sqlite_rw
+    except Exception as exc:
+        print(f"update_history insert not attempted ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return "fallback_spooled", path
+
+    cols = list(row)
+    sql = (
+        f"INSERT INTO update_history ({', '.join(cols)}) "
+        f"VALUES ({', '.join('?' for _ in cols)})"
+    )
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            con = connect_sqlite_rw(
+                db_path, timeout=max(1.0, min(attempt_s, deadline - time.monotonic()))
+            )
+            try:
+                con.execute(sql, [row[c] for c in cols])
+                con.commit()
+            finally:
+                con.close()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg:
+                os.unlink(path)
+                return "no_table", None
+            if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                progress("database busy, still trying (no spool in this tree)")
+                time.sleep(1.0)
+                continue
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "fallback_spooled", path
+        except Exception as exc:
+            # The file stays: newer code's drain writes the row, or sets it
+            # aside by name if the table refuses it.
+            print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return "fallback_spooled", path
+        os.unlink(path)
+        return "written", None
+
 
 try:
-    con = connect_sqlite_rw(os.environ["GH_DB_PATH"], timeout=5.0)
-    con.execute(
-        "INSERT INTO update_history "
-        "(id, old_tag, new_tag, old_commit, new_commit, status, rollback_tag, "
-        "failure_reason, degraded_subsystems, started_at, completed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            str(uuid.uuid4()),
-            os.environ["GH_OLD_TAG"],
-            os.environ["GH_NEW_TAG"],
-            os.environ["GH_OLD_COMMIT"],
-            os.environ["GH_NEW_COMMIT"],
-            os.environ["GH_STATUS"],
-            os.environ.get("GH_ROLLBACK_TAG") or None,
-            os.environ.get("GH_REASON") or None,
-            os.environ.get("GH_DEGRADED") or None,
-            os.environ["GH_STARTED_AT"],
-            datetime.now(UTC).isoformat(),
-        ),
+    try:
+        from genesis.db.update_history_spool import record
+    except ImportError:
+        record = record_without_spool
+
+    row = {
+        "id": str(uuid.uuid4()),
+        "old_tag": env("GH_OLD_TAG"),
+        "new_tag": env("GH_NEW_TAG"),
+        "old_commit": env("GH_OLD_COMMIT"),
+        "new_commit": env("GH_NEW_COMMIT"),
+        "status": env("GH_STATUS"),
+        "rollback_tag": env("GH_ROLLBACK_TAG", "") or None,
+        "failure_reason": reason() or None,
+        "degraded_subsystems": env("GH_DEGRADED", "") or None,
+        "started_at": env("GH_STARTED_AT"),
+        # Fixed once: a retried insert records when the run finished.
+        "completed_at": datetime.now(UTC).isoformat(),
+    }
+    outcome, path = record(
+        os.environ["GH_DB_PATH"],
+        row,
+        attempt_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_ATTEMPT_S") or 30),
+        wait_s=float(os.environ.get("GENESIS_UPDATE_HISTORY_WAIT_S") or 120),
+        progress=progress,
     )
-    con.commit()
-    con.close()
-    sys.exit(0)
-except sqlite3.OperationalError as exc:
-    msg = str(exc).lower()
-    if "no such table" in msg:
-        # Expected on the very first update — 0001 hasn't run yet.
-        sys.exit(2)
-    print(f"update_history insert failed (OperationalError): {exc}", file=sys.stderr)
-    sys.exit(1)
 except Exception as exc:
     print(f"update_history insert failed ({type(exc).__name__}): {exc}", file=sys.stderr)
     sys.exit(1)
+if outcome == "no_table":
+    # Expected on the very first update — 0001 hasn't run yet.
+    sys.exit(2)
+if outcome == "spooled":
+    print(f"kept in {path}; genesis-server writes it within about 5 minutes", file=sys.stderr)
+    sys.exit(3)
+if outcome == "fallback_spooled":
+    print(
+        f"kept in {path}; the restored version has no spool drain, so the row is written "
+        "after the next successful update brings it back",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+sys.exit(0)
 PYEOF
     ) || py_rc=$?
+    exec {_uh_fd}>&- {_uh_reason_fd}<&-
     case "$py_rc" in
         0) : ;;  # success
         2) : ;;  # table missing — expected
+        3)
+            echo "  WARNING: update_history entry not recorded yet; kept in the spool (cause below):" >&2
+            echo "    $py_output" >&2
+            ;;
         *)
             echo "  WARNING: failed to record update_history entry:" >&2
             echo "    $py_output" >&2

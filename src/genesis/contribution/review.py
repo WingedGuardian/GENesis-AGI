@@ -98,7 +98,7 @@ _CODEX_KILL_DRAIN_S = 30.0
 def _try_codex(diff: str, *, timeout: int = CODEX_TIMEOUT) -> ReviewResult | None:
     """Try the codex exec path. Returns None if codex is missing or errors."""
     if not codex_available():
-        logger.info("review: codex binary not on PATH — skipping codex link")
+        logger.info("review: codex unavailable — skipping codex link")
         return None
 
     prompt = _REVIEW_PROMPT.format(diff=diff)

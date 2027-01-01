@@ -253,7 +253,9 @@ async def test_a_clock_that_went_backwards_does_not_silence_the_canary(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["prevent", "allow"])
+async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
     # No diagnosis has ever run, so nothing else has written the empty config.
     config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _OK, 0)
     await maybe_run_cc_canary(config, engine, dispatcher)
@@ -261,7 +263,23 @@ async def test_a_fresh_work_dir_still_runs_without_mcp_servers(tmp_path, monkeyp
     assert json.loads(no_mcp.read_text()) == {"mcpServers": {}}
     assert f"--mcp-config {no_mcp} --strict-mcp-config" in calls.read_text()
     # No fork subagents, and the variadic flag is followed by an option.
-    assert "--disallowedTools Agent(fork) --mcp-config" in calls.read_text()
+    deny = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if mode == "prevent" else "Agent(fork)"
+    assert f"--disallowedTools {deny} --mcp-config" in calls.read_text()
+
+
+@pytest.mark.asyncio
+async def test_the_deny_follows_the_env_it_launches_with(tmp_path, monkeypatch):
+    """#5948: the lever is read once per launch. A change between two reads must
+    not give the command line one mode and the env the other."""
+    reads = iter(["allow"])
+    monkeypatch.setattr("genesis.cc.child_env.effective_mode", lambda: next(reads, "prevent"))
+    config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _OK, 0)
+    stub = tmp_path / "claude"
+    stub.write_text(stub.read_text().replace('echo "$*"', 'echo "bg=$CLAUDE_CODE_DISABLE_BACKGROUND_TASKS $*"'))
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    line = calls.read_text()
+    assert line.startswith("bg="), "the stub did not record the env"
+    assert ("Monitor" in line) is line.startswith("bg=1 ")
 
 
 @pytest.mark.asyncio

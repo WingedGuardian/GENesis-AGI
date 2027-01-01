@@ -16,7 +16,7 @@ from pathlib import Path
 
 from flask import jsonify, request
 
-from genesis.cc.child_env import pin_dispatched_env
+from genesis.cc.child_env import UPDATE_SHELL_ENV, deny_for, pin_dispatched_env, single_turn_env
 from genesis.cc.invoker import _GH_CREDENTIAL_ENV, _assert_no_gh_credentials
 from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.update_marker import (
@@ -521,17 +521,19 @@ You are supervising a Genesis update. Your role is WATCH AND ESCALATE.
    - Write to {escalation_file}: "tier2_needed"
    - Done. Do NOT attempt to resolve conflicts yourself.
 
-4. If exit 3 (the update source is not chosen):
+4. If exit 3 (the update source is not chosen), or when the commit to install
+   is not chosen:
    - Write the error output to {summary_file}
    - Done. This needs the operator. Never set or change the git config key
-     genesis.updateRemote yourself, and do not escalate to tier 2.
+     genesis.updateRemote yourself, never set GENESIS_DEPLOY_UNGREEN (it installs
+     main's head without checking its CI), and do not escalate to tier 2.
 
 5. If exit 1 (script error):
    - Read the error output. If it's a simple retry (network timeout,
      temp file issue, pip cache), retry ONCE.
    - If retry succeeds, continue from step 2.
-   - If the retry exits 4 or 5, follow step 6 or step 7 for that exit instead:
-     write the "refused:" summary and stop; do not escalate.
+   - If the retry exits 3, 4 or 5, follow step 4, 6 or 7 for that exit instead:
+     write its summary and stop; do not escalate.
    - If retry fails or the error is not trivially retryable:
      Write to {escalation_file}: "tier2_needed"
      Write error context to {summary_file}
@@ -600,6 +602,13 @@ If MERGE CONFLICTS:
      --take-templates: whether the hand edit goes is the user's decision. List
      them in your summary.
 
+If update.sh EXITS 3:
+Exit 3 means update.sh could not choose the update source or the commit to
+install, and changed nothing. That is the operator's decision. Never set or
+change the git config key genesis.updateRemote, and never set
+GENESIS_DEPLOY_UNGREEN (it installs main's head without checking its CI). Write
+the error output to {summary_file}. Do not write {escalation_file}. Stop. Done.
+
 If update.sh EXITS 4:
 Exit 4 means update.sh REFUSED, before stopping anything, because systemd units
 were edited by hand. Never modify, delete, replace or re-stamp those unit files,
@@ -620,14 +629,15 @@ If SCRIPT ERROR:
 1. Diagnose the root cause from the error output
 2. If fixable (missing dep, config mismatch, import error): fix and retry.
    Never set or change the git config key genesis.updateRemote: choosing the
-   update source is the operator's decision. Never delete or edit
-   ~/.genesis/update_state.json: it is the restart guard.
+   update source is the operator's decision. Never set GENESIS_DEPLOY_UNGREEN:
+   installing a commit whose CI has not passed is the operator's decision too.
+   Never delete or edit ~/.genesis/update_state.json: it is the restart guard.
 3. If not fixable: write report to {summary_file}, write "tier3_needed"
    to {escalation_file}, done
 
 Commit any fixes with conventional format (fix: ...).
-Write final outcome to {summary_file}, unless update.sh exited 4 or 5: then the
-summary stays exactly "refused: ..." as written above.
+Write final outcome to {summary_file}, unless update.sh exited 3, 4 or 5: then
+the summary stays exactly as written above.
 Log every action taken for user review.\
 """
 
@@ -786,6 +796,7 @@ def _apply_supervised(pid_file: Path) -> tuple:
         update_script=_UPDATE_SCRIPT,
     )
 
+    one_turn = single_turn_env()
     orchestrator_code = _ORCHESTRATOR_TEMPLATE.format(
         summary_file=str(_SUMMARY_FILE),
         escalation_file=str(_ESCALATION_FILE),
@@ -797,6 +808,12 @@ def _apply_supervised(pid_file: Path) -> tuple:
         # The invoker's own set, not a second list: see GH_CREDENTIAL_ENV in the
         # template.
         gh_credential_env=_GH_CREDENTIAL_ENV,
+        # genesis.cc.child_env's values, substituted now for the same reason: the
+        # one-turn assignments and their deny (one read of the lever, #5948) and
+        # the update launches' shell limits (in both modes).
+        single_turn_env=one_turn,
+        update_shell_env=UPDATE_SHELL_ENV,
+        disallowed_tools=",".join(deny_for(one_turn)),
     )
 
     # Write orchestrator to a temp file (avoids arg-length limits with -c).
@@ -883,7 +900,11 @@ def _spawn_detached_cc(
     invoker's launch gate before anything starts. A refusal raises
     ``RuntimeError`` with no process started and no log file opened.
     """
-    env = _update_tier_env(pin_dispatched_env(dict(os.environ)))
+    env = pin_dispatched_env(dict(os.environ))
+    # The deny from the env the pin just built (one read of the lever), before the
+    # update limits add a key the one-turn set shares.
+    deny = deny_for(env)
+    env = _update_tier_env(env)
     # Empty, not removed, and set last so no earlier layer can restore one: the
     # gate can vouch only for a key that is present (see the invoker's set).
     env.update(dict.fromkeys(_GH_CREDENTIAL_ENV, ""))
@@ -896,9 +917,11 @@ def _spawn_detached_cc(
     if effort:
         cmd += ["--effort", effort]
     cmd.append("--dangerously-skip-permissions")
-    # No fork subagents in an unattended session (genesis.cc.invoker.FORK_DENY);
-    # last, after the positional prompt, so the variadic flag swallows nothing.
-    cmd += ["--disallowedTools", "Agent(fork)"]
+    # No fork subagents in an unattended session (genesis.cc.invoker.FORK_DENY),
+    # and no tool that schedules a later turn when the env carries the one-turn
+    # assignments (genesis.cc.child_env.deny_for); last, after the positional
+    # prompt, so the variadic flag swallows nothing.
+    cmd += ["--disallowedTools", ",".join(deny)]
     proc = subprocess.Popen(
         cmd,
         stdout=log_fh,
@@ -922,6 +945,10 @@ UPDATE_TIER_ENV = "GENESIS_UPDATE_TIER"
 
 def _update_tier_env(env: dict[str, str]) -> dict[str, str]:
     env[UPDATE_TIER_ENV] = "1"
+    # update.sh runs as one shell command with no limit named, longer than Claude
+    # Code's defaults: a 2-hour default and maximum, in both modes of the
+    # headless_background lever (genesis.cc.child_env.UPDATE_SHELL_ENV, #6124).
+    env.update(UPDATE_SHELL_ENV)
     return env
 
 
@@ -948,6 +975,12 @@ SCRIPT_FILE = Path(sys.argv[0])
 # (genesis.cc.invoker._GH_CREDENTIAL_ENV), substituted when this script is
 # written, so a name added there reaches these sessions with no edit here.
 GH_CREDENTIAL_ENV = {gh_credential_env!r}
+# genesis.cc.child_env's values, substituted when this script is written: the
+# one-turn assignments (empty when the headless_background lever is allow),
+# the deny that matches them, and the update shell limits (both modes).
+SINGLE_TURN_ENV = {single_turn_env!r}
+UPDATE_SHELL_ENV = {update_shell_env!r}
+DISALLOWED_TOOLS = {disallowed_tools!r}
 
 # The route that started us wrote OUR pid as the deploy marker while it held
 # update.lock (systemd-run --scope execs us, so its pid is ours), and we leave it
@@ -973,13 +1006,15 @@ def spawn_cc(prompt, model, effort=None):
         if effort:
             cmd += ["--effort", effort]
         cmd.append("--dangerously-skip-permissions")
-        # No fork subagents (genesis.cc.invoker.FORK_DENY); last, after the prompt.
-        cmd += ["--disallowedTools", "Agent(fork)"]
+        # No fork subagents (genesis.cc.invoker.FORK_DENY) and, in prevent, no
+        # tool that schedules a later turn; last, after the prompt.
+        cmd += ["--disallowedTools", DISALLOWED_TOOLS]
         # Mirrors genesis.cc.child_env.pin_dispatched_env (this script avoids
         # genesis imports): function hooks stay off in dispatched sessions.
         # GENESIS_UPDATE_TIER mirrors _update_tier_env: these sessions resolve the
         # update's merge in the main checkout, which main_checkout_guard allows
-        # only for a session carrying it.
+        # only for a session carrying it. SINGLE_TURN_ENV and UPDATE_SHELL_ENV
+        # are child_env's own values, substituted when this script was written.
         # The gh credential variables are set empty, last, so nothing inherited
         # survives: empty rather than removed, as the invoker pins them. This
         # script's own environment is left as it was started.
@@ -987,6 +1022,8 @@ def spawn_cc(prompt, model, effort=None):
             **os.environ,
             "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "0",
             "GENESIS_UPDATE_TIER": "1",
+            **SINGLE_TURN_ENV,
+            **UPDATE_SHELL_ENV,
             **dict.fromkeys(GH_CREDENTIAL_ENV, ""),
         }}
         proc = subprocess.Popen(

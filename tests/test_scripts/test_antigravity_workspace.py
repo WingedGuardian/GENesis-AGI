@@ -33,7 +33,8 @@ def test_other_modes_are_ambiguous(args):
     assert not ws._dedicated(args, True)
 
 
-def test_explicit_local_print():
+def test_explicit_local_print(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     assert ws._dedicated(["--no-server", "--model", "x", "-p", "some --server text",
                           "--print-timeout", "1m", "--output-format", "json"], False)
 
@@ -47,6 +48,9 @@ def test_nonlocal_settings(tmp_path, monkeypatch, value):
     path.parent.mkdir(parents=True)
     path.write_text(value)
     assert not ws._dedicated([], True)
+    assert not ws._dedicated(["--no-server"], True)
+    assert not ws._dedicated(["--no-server", "--model", "example"], True)
+    assert not ws._dedicated(["--no-server", "-p", "text"], False)
 
 
 def test_direct_parent_must_remain_qualified(tmp_path, monkeypatch):
@@ -56,6 +60,7 @@ def test_direct_parent_must_remain_qualified(tmp_path, monkeypatch):
     (parent / "cmdline").write_bytes(b"agy\0--no-server\0-p\0hi\0")
     (parent / "stat").write_text("33 (a ) name) S 1 2 3 0 -1 " + "0 " * 13 + "123")
     monkeypatch.setattr(ws, "Path", lambda _: tmp_path)
+    monkeypatch.setattr(ws, "_local_defaults", lambda: True)  # settings have their own tests
     (tmp_path / "33").symlink_to(parent)
     monkeypatch.setattr(ws.os, "getppid", lambda: 33)
     assert not ws.dedicated_parent()

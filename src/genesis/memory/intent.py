@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from genesis.db.crud._fts import bounded_terms, fts5_term
 from genesis.db.request_database import run_resource_thread
+from genesis.memory.tag_policy import UNSEARCHED_TAG_PREFIXES
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +381,11 @@ def rank_by_intent(
 # dominate expansion — admitting documents that match only a broad structural
 # tag and collapsing FTS5 precision (audit MEM-001). None makes a useful
 # expansion term.
-_INDEX_EXCLUDED_TAG_PREFIXES = ("obs:", "class:", "wing:", "life_domain:")
+# Provenance-only tags (``tag_policy.UNSEARCHED_TAG_PREFIXES``, e.g. the
+# observer's ``obs_tool:``) are as broad as ``session_note`` below.
+_INDEX_EXCLUDED_TAG_PREFIXES = (
+    "obs:", *UNSEARCHED_TAG_PREFIXES, "class:", "wing:", "life_domain:",
+)
 # Whole tags excluded for the same reason. ``session_note`` is stamped on every
 # session-observer note (session_observer.py); measured on one install it is on
 # 59% of memory_fts rows and was the most-chosen expansion term, which widens

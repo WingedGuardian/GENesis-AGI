@@ -239,6 +239,13 @@ UNMAPPED_BY_DESIGN: dict[str, str] = {
         "action). GROUNDWORK(sentinel-auto-topup): a future user-gated "
         "auto-credit-top-up keyed off CRITICAL_CALL_SITES would plug in here."
     ),
+    "egress_scrub:failed": (
+        "The egress scrub could not run, so calls to providers that may keep "
+        "what they receive were not sent and moved down their chains. The cause is code or a detector file (a module that "
+        "will not load, an unreadable names or fingerprint file), not an infra "
+        "fault the firefighter can heal; the next scrub that succeeds clears it. "
+        "WARNING-level observability."
+    ),
     "ledger:write_failed:": (
         "A cognitive-ledger writer hook (WS-2 P1b) failed to persist a "
         "prediction — a code/coverage bug (bad metric wiring, schema drift), "

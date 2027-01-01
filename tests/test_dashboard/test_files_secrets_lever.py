@@ -1617,6 +1617,12 @@ async def test_resume_period_follows_the_newest_rows_surfacing(db):
     assert await observations.resume_period(db, **kw) is True  # newest is open now
 
     await add("b", "2026-01-02T00:00:00+00:00", "seen", False)
+    # One condition, one open row: beside the open "a", the newer closed row is
+    # not reopened. A writer reaches resume_period only with nothing open.
+    assert await observations.resume_period(db, **kw) is True
+    assert (await row("b"))["resolved"] == 1
+    await db.execute("UPDATE observations SET resolved = 1, resolution_notes = 'seen' WHERE id = 'a'")
+    await db.commit()
     assert await observations.resume_period(db, **kw) is True  # closed before the page
     b = await row("b")
     assert b["resolved"] == 0 and b["surfaced_at"] is None  # reopened: still pages
@@ -1748,27 +1754,35 @@ async def test_a_settings_writer_seeing_off_ends_a_closed_period(db, root):
 
 
 @pytest.mark.asyncio
-async def test_the_off_resolve_resolves_before_it_ends_the_period(db, monkeypatch):
-    """The off path resolves the open row FIRST and only then moves the
-    period's rows to the ended identity, so nothing open is left under the
-    live identity and the next on period starts clean."""
+async def test_a_raise_that_lands_inside_the_off_resolve_is_not_moved_open(db):
+    """Another writer raises the alert between two statements of the off path
+    (the tick runs it without the settings lock when the lock is unusable). The
+    new row belongs to the next on period: it stays open under the live
+    identity, and nothing open is left under the ended one."""
     import genesis.mcp.health.settings as settings_mod
-    from genesis.db.crud import observations
 
-    calls: list[str] = []
+    await settings_mod.write_file_viewer_secrets_alert("the first writer", db=db)
 
-    async def _rekey(*_a, from_hash, to_hash, **_k):
-        calls.append(f"rekey {from_hash} -> {to_hash}")
-        return 0
+    class _Boundary:
+        seen = 0
 
-    async def _resolve(*_a, **_k):
-        calls.append("resolve")
-        return 0
+        async def execute(self, sql, params=()):
+            if self.seen == 1:
+                await settings_mod.write_file_viewer_secrets_alert("another writer", db=db)
+            self.seen += 1
+            return await db.execute(sql, params)
 
-    monkeypatch.setattr(observations, "rekey", _rekey)
-    monkeypatch.setattr(observations, "resolve_by_source_and_type", _resolve)
-    await settings_mod.resolve_file_viewer_secrets_alert("test", db=db)
-    assert calls == ["resolve", f"rekey {_LIVE_HASH} -> {_ENDED_HASH}"]
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+    boundary = _Boundary()
+    await settings_mod.resolve_file_viewer_secrets_alert("off seen", db=boundary)
+    assert boundary.seen >= 2, "the off path issued fewer than two statements"
+
+    rows = await _lever_rows(db)
+    assert [r["id"] for r in rows if r["content_hash"] == _ENDED_HASH and not r["resolved"]] == []
+    still_open = [r for r in rows if not r["resolved"]]
+    assert len(still_open) == 1 and still_open[0]["content_hash"] == _LIVE_HASH
 
 
 # ── Writers judge by the effective state and end a period they saw end ──

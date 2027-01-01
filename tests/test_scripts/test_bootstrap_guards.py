@@ -441,14 +441,40 @@ def test_officecli_guard_is_checksum_based_not_presence_or_version_only():
     """The idempotency guard trusts the on-disk binary ONLY if its hash matches
     the committed pin — which re-verifies an existing binary (anti-tamper) AND
     re-downloads on a pin bump (the new hash won't match the old binary). NOT a
-    presence-only `-x` skip and NOT a spoofable `--version` check."""
+    presence-only `-x` skip and NOT a spoofable `--version` check AS THE GUARD.
+
+    #4730 adds `--version` only as a post-verify smoke test: it runs after the
+    checksum has already gated trust, and a failure refuses the binary rather
+    than reporting it installed. Trust still comes from the hash alone."""
     code = _code(BOOTSTRAP)
     assert "_ocli_verify()" in code
     assert "if _ocli_verify; then" in code  # skip only when the hash matches
-    # anti-tamper: the guard re-hashes; it does NOT trust a bare --version string.
-    assert '"$OCLI_BIN" --version' not in code
     # verify runs both on the existing binary AND the freshly-downloaded one.
     assert code.count("_ocli_verify") >= 3
+    # The smoke test exists, is guarded, and comes AFTER the checksum gate —
+    # it can only refuse a verified binary, never trust an unverified one.
+    # It runs in an enclosing command group redirected to /dev/null, not
+    # with the binary's output redirected alone: the latter still leaks the
+    # parent shell's own "Illegal instruction" diagnostic when the child
+    # dies by SIGILL, and SIGILL is never the error message (#4730).
+    # OFFICECLI_SKIP_UPDATE=1 prevents OfficeCLI UpdateChecker from refreshing
+    # user-customized skill files or replacing the pinned binary during the probe.
+    assert 'if ! { OFFICECLI_SKIP_UPDATE=1 "$OCLI_BIN" --version; } >/dev/null 2>&1; then' in code
+    assert '"$OCLI_BIN" --version >/dev/null' not in code
+    assert code.index('"$OCLI_BIN" --version') > code.index("if _ocli_verify; then")
+    # Smoke failure is non-fatal for this optional binary (the section's
+    # contract: download failure warns and falls back): warn, refuse, and do
+    # not fall through to the "installed at" line.
+    smoke = code[code.index('"$OCLI_BIN" --version') :][:900]
+    assert "WARNING: OfficeCLI --version check failed" in smoke
+    assert 'rm -f "$OCLI_BIN"' in smoke
+    assert 'echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"' in smoke
+    assert "exit 1" not in smoke.split('echo "  OfficeCLI: installed at')[0]
+    # The refusal is appended to the deploy summary (outside the group, so
+    # it prints): update.sh pipes bootstrap through `tail -10`, which would
+    # otherwise discard this warning before the operator sees it.
+    assert '>> "$GENESIS_DEPLOY_SUMMARY"' in smoke
+
 
 
 def test_officecli_curl_primary_gh_fallback():
@@ -820,6 +846,8 @@ def test_update_state_persists_the_recovery_ownership_inputs(
         # Which kind of run wrote it: the restart guard reads a --post-merge's
         # "fetching" as covering merged code (#3139).
         post_merge=False,
+        # What this run recorded about main's CI (#4937); a --post-merge keeps it.
+        ci_degraded="",
     )
 
 

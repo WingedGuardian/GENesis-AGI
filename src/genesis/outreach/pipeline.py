@@ -26,6 +26,7 @@ from genesis.outreach.fresh_eyes import FreshEyesReview
 from genesis.outreach.governance import GovernanceGate
 from genesis.outreach.reply_waiter import DEFAULT_REPLY_TIMEOUT_S, ReplyWaiter
 from genesis.outreach.types import (
+    OWNER_ALERT_SUBJECTS,
     OWNER_RELAY_ALERT_SUBJECT,
     GovernanceVerdict,
     OutreachCategory,
@@ -97,19 +98,20 @@ class OutreachPipeline:
     """Main outreach orchestrator."""
 
     def _owner_relay_alert(self, request: OutreachRequest, recipient: str) -> bool:
-        """An owner-relay alert addressed to the configured owner, and nothing else.
+        """An owner alert addressed to the configured owner, and nothing else.
 
-        The one email that skips the autonomy gate: it tells the owner what a
-        relayed session did, so holding it for the owner's approval defeats it.
-        Only the configured owner address passes; no session can send the
-        reserved subject (outreach_send refuses it). Every other email stays gated.
+        The emails that skip the autonomy gate: the relay alert tells the owner
+        what a relayed session did, and the disk notice that cleanup cannot
+        relieve the disk, so holding either for the owner's approval defeats it.
+        Only the configured owner address passes; no session can send a reserved
+        subject (outreach_send refuses them). Every other email stays gated.
         """
         owner = self._recipients.get("email", "")
         return bool(
             owner
             and recipient == owner
             and request.category == OutreachCategory.ALERT
-            and request.email_subject == OWNER_RELAY_ALERT_SUBJECT
+            and request.email_subject in OWNER_ALERT_SUBJECTS
         )
 
     def channel_configured(self, channel: str) -> bool:
@@ -1085,13 +1087,28 @@ class OutreachPipeline:
         if channel != "voice" and self._should_voice(request):
             voice = self._channels.get("voice")
             if voice:
+                from genesis.channels.tts_config import TTSConfigLoader, sanitize_for_speech
                 from genesis.util.tasks import tracked_task
-                spoken = request.voice_text or formatted.text
-                tracked_task(
-                    voice.send_message("", spoken),
-                    name=f"voice-chime-{outreach_id[:8]}",
+                sanitization = None
+                try:
+                    sanitization = TTSConfigLoader().load().sanitization
+                except Exception:
+                    logger.warning("TTS config load failed — using defaults", exc_info=True)
+                spoken = sanitize_for_speech(
+                    request.voice_text or formatted.text,
+                    sanitization,
                 )
-                logger.info("Voice chime queued for %s", outreach_id)
+                if spoken:
+                    tracked_task(
+                        voice.send_message("", spoken),
+                        name=f"voice-chime-{outreach_id[:8]}",
+                    )
+                    logger.info("Voice chime queued for %s", outreach_id)
+                else:
+                    logger.debug(
+                        "Voice chime skipped for %s: nothing speakable after shaping",
+                        outreach_id,
+                    )
 
         logger.info("Outreach %s delivered via %s (delivery_id=%s)", outreach_id, channel, delivery_id)
         return OutreachResult(

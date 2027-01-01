@@ -299,6 +299,17 @@ _quiesce_genesis_server() {
             die "could not confirm genesis-bridge stopped — live database left untouched"
         fi
     fi
+    # The background database check (genesis-db-integrity-check, started by a
+    # boot that deferred its check) holds the database open, so the open-handle
+    # scan below would refuse the restore, and its contain step could stop
+    # units or write a marker mid-restore. It is a read-only check: stop it.
+    if systemctl --user is-active --quiet genesis-db-integrity-check.service 2>/dev/null; then
+        log "Stopping the background database check before SQLite restore..."
+        if ! systemctl --user stop genesis-db-integrity-check.service 2>/dev/null \
+            || systemctl --user is-active --quiet genesis-db-integrity-check.service 2>/dev/null; then
+            die "could not confirm the background database check stopped — live database left untouched"
+        fi
+    fi
 }
 
 _BACKUP_PASSPHRASE="${GENESIS_BACKUP_PASSPHRASE:-}"
