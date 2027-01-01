@@ -184,3 +184,86 @@ async def test_a_window_close_that_fails_still_flushes(bus, already_done):
     with pytest.raises(RuntimeError, match="disconnect failed"):
         await WindowSession.close(window)
     assert bus.retired() == [("window-1", 1)]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("ending", ["returns", "raises", "cancelled"])
+async def test_a_direct_or_managed_session_flushes_when_it_ends(bus, monkeypatch, managed, ending):
+    """#5141: the timer no longer covers sessions, so the runner flushes its
+    session's counts however the run ends. A managed run fails in a child task
+    that sets its own session context, as ``_execute`` does."""
+    from genesis.cc import managed_session
+    from genesis.cc.direct_session import DirectSessionRunner
+
+    failed = asyncio.Event()
+
+    async def work():
+        set_session_id("direct-1")
+        await _fail_twice()
+
+    async def run(*_args):
+        if managed:
+            await asyncio.create_task(work())
+        else:
+            await work()
+        failed.set()
+        if ending == "raises":
+            raise RuntimeError("run crashed")
+        if ending == "cancelled":
+            await asyncio.Event().wait()
+        return "result"
+
+    monkeypatch.setattr(managed_session, "run_managed", run)
+    runner = SimpleNamespace(_run_session=run, _managed_cancel={"direct-1": asyncio.Event()})
+    task = asyncio.create_task(
+        DirectSessionRunner._run_session_registered(
+            runner, SimpleNamespace(managed=managed), "direct-1", "unit-1"
+        )
+    )
+    await asyncio.wait_for(failed.wait(), 5)
+    if ending == "cancelled":
+        task.cancel()
+    [outcome] = await asyncio.gather(task, return_exceptions=True)
+    expected = {"returns": str, "raises": RuntimeError, "cancelled": asyncio.CancelledError}
+    assert isinstance(outcome, expected[ending])
+    assert bus.retired() == [("direct-1", 1)]
+
+
+@pytest.mark.parametrize(
+    ("job", "inner", "args"),
+    [
+        ("reflect", "_reflect_inner", (SimpleNamespace(value="Deep"), None)),
+        ("run_weekly_assessment", "_run_weekly_assessment", ()),
+        ("run_quality_calibration", "_run_quality_calibration", ()),
+    ],
+)
+@pytest.mark.parametrize("ending", ["returns", "raises", "cancelled"])
+async def test_every_reflection_job_flushes_its_session(bus, monkeypatch, job, inner, args, ending):
+    """#5141: each reflection job ends its session, and flushes what it owes,
+    however the job ends."""
+    from genesis.cc.reflection_bridge import _bridge
+
+    monkeypatch.setattr(_bridge.cc_sessions_crud, "get_by_id", AsyncMock(return_value=None))
+    bridge = _bridge.CCReflectionBridge.__new__(_bridge.CCReflectionBridge)
+    bridge._db = None
+
+    async def body(*_args, **_kwargs):
+        _bridge._track_row("reflection-1")
+        set_session_id("reflection-1")
+        await _fail_twice()
+        if ending == "raises":
+            raise RuntimeError("quota spent")
+        if ending == "cancelled":
+            raise asyncio.CancelledError
+        return SimpleNamespace(success=True)
+
+    monkeypatch.setattr(bridge, inner, body)
+    with session_scope("scheduler"):
+        call = getattr(bridge, job)(*args, db=None)
+        if ending == "returns":
+            assert (await call).success
+        else:
+            error = RuntimeError if ending == "raises" else asyncio.CancelledError
+            with pytest.raises(error):
+                await call
+    assert bus.retired() == [("reflection-1", 1)]

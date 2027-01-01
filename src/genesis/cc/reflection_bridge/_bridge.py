@@ -878,7 +878,12 @@ class CCReflectionBridge:
         rather than what stopped it. A row already ended is left as it is, so
         nothing is ended twice. Cancellation is not caught here; the idle sweep
         still covers a run cancelled mid-flight.
+
+        However the run ends, cancellation included, the CC failure counts its
+        sessions still owe are flushed here (#5141).
         """
+        from genesis.cc.invoker import flush_session_failure_counts
+
         rows: list[str] = []
         token = _OPEN_ROWS.set(rows)
         try:
@@ -900,6 +905,10 @@ class CCReflectionBridge:
             raise
         finally:
             _OPEN_ROWS.reset(token)
+            for session_id in rows:
+                # Observability only: it must not mask the run's own outcome.
+                with contextlib.suppress(Exception):
+                    await flush_session_failure_counts(session_id)
 
     async def _complete(self, session_id: str, output, *, parse_failed: bool = False) -> None:
         """End a reflection's session row with its outcome.
