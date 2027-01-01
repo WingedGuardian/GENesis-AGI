@@ -994,7 +994,23 @@ else
         fi
     fi
     if [[ -x "$OCLI_BIN" ]]; then
-        echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
+        # Post-verify smoke test (#4730): a checksum-matching binary that
+        # cannot execute (e.g. SIGILL) must not be reported as installed.
+        # Optional binary, so refuse it and fall back — never exit 1 here.
+        # The probe runs in an enclosing command group whose output is
+        # redirected, and the warning stays outside it: redirecting the
+        # binary alone does not stop the parent shell printing its own
+        # "Illegal instruction" diagnostic when the child dies by SIGILL,
+        # and SIGILL is never the error message (#4730).
+        if ! { OFFICECLI_SKIP_UPDATE=1 "$OCLI_BIN" --version; } >/dev/null 2>&1; then
+            echo "  WARNING: OfficeCLI --version check failed — binary may be corrupted or incompatible (deliverable-builder uses pandoc/CSV)" >&2
+            rm -f "$OCLI_BIN"
+            # Survives update.sh's tail of this output (see the Python path
+            # below), so an update run still names the refusal.
+            echo "OfficeCLI unavailable: --version check failed — binary may be corrupted or incompatible, so it was removed (deliverable-builder uses pandoc/CSV)." >> "$GENESIS_DEPLOY_SUMMARY" || true
+        else
+            echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
+        fi
     fi
 fi
 echo

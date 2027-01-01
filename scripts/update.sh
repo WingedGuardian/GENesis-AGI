@@ -708,6 +708,17 @@ then
     fi
     echo "  An earlier update stopped genesis-server: recorded the restart it owes."
 fi
+# BEGIN update-history-spool-drain (extracted by tests/test_scripts/test_update_success_records.py)
+# An earlier run whose update_history row the busy database would not take left
+# it in data/update_history_spool (#6234). Write it now, before anything reads
+# the history (recovery detection, the no-delta path) and before the pre-update
+# snapshot, so a rollback restore cannot discard a row whose file is gone.
+# Best effort: a busy database leaves the file for genesis-server's next tick.
+if [ -d "$GENESIS_ROOT/data/update_history_spool" ] && [ -x "$VENV_DIR/bin/python" ]; then
+    "$VENV_DIR/bin/python" -m genesis.db.update_history_spool drain \
+        "$GENESIS_ROOT/data/genesis.db" || true
+fi
+# END update-history-spool-drain
 
 echo ""
 echo "  Genesis Update"

@@ -2456,10 +2456,15 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: db68d6165 2026-12-19
+verified: 85fa07cda 2026-12-24
 ```
 
-Scoped verification covers `mcp/shared_http` composition. It receives
+December 24 verification covers dedicated Antigravity stdio admission and
+the existing shared catalog checks it reuses. See the caller identity
+section below for request scope and the [parity table](../reference/harness-parity.md)
+for the remaining activation and approval work.
+
+December 19 verification at `db68d6165` covers `mcp/shared_http` composition. It receives
 initialized request-owned resources and supplies SDK transport limits, app-wide
 authority/authentication, per-message caller/profile binding, shared/local
 ancestry admission, nonblocking tool capacity and authenticated version/catalog
@@ -4294,6 +4299,11 @@ verified: 41c7343b3 2026-11-15
   tick and a first unreadable tick the same way. A first tick whose engine read did
   not answer is held too; a second in a row raises `live_unreadable` only while a
   live alert stands in the store, so an install that never uses `live` never alerts.
+  An update.sh history row the busy database would not take after the restart
+  waits in `data/update_history_spool` (`db/update_history_spool.py`, #6234); every
+  tick writes it through the server's own connection, and two non-paging classes
+  (`update_history_spooled`, `update_history_spool_bad`) report one still waiting
+  or set aside, with their own wording.
   Also (hourly) ego cycle liveness (`_check_ego_liveness`, `ego/liveness.py`): an
   ego with no COMPLETED cycle past a conservative multiple of its current
   interval (the `job_health.last_success` gap — never the `is_running`/heartbeat/
@@ -6012,10 +6022,11 @@ entry: platform-data
 modules: [db, runtime, resilience, observability, security, codebase,
           restore, util, infra_profile, onboarding, hostmetrics, trash, payments,
           env.py, secrets_location.py, _config_overlay.py, caller_context.py, caller_credentials.py]
-verified: 0c211772b 2026-11-29
+verified: 85fa07cda 2026-12-24
 ```
 
-November 29 verification covers the verified-format transcript recovery in
+December 24 verification covers the Antigravity caller and audit changes
+below. November 29 verification at `0c211772b` covers the verified-format transcript recovery in
 `restore/` below.
 
 The November 8 verification at `5a3de4eee` covers the caller identity boundary.
@@ -6066,6 +6077,15 @@ metadata. The inventory event's keyword details still go through the scan.
 The marker is inert until the Codex project config forwards it to the Genesis
 MCP launcher; it exists so an unmarked Codex run can mean the owner's own
 client, as an unmarked Claude Code session does.
+
+For dedicated Antigravity stdio, `scripts/codex_owner_mcp.py` selects the
+role before clearing inherited identity. Both roles use the primary server,
+which installs `mcp/antigravity_stdio.py` before serving. Its request scope
+wraps the client log, then admission checks the preapproved pair and the
+captured tool binding before instrumentation. The external role also retains
+the existing restricted bootstrap and discovery filter. The shared catalog's
+registration checks apply here independently of HTTP routing. The
+[parity table](../reference/harness-parity.md) records activation limits.
 
 Tool calls from a labelled client (`GENESIS_CALLER_PROFILE`, read into
 `CallerContext.profile`; owner-mode Codex sets `codex`) are logged to

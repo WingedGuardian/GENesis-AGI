@@ -9080,7 +9080,9 @@ _HOOK_SURFACE_FILES = (
             "config/issue_labels.yaml",  # the label file that rule reads
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
-            ".codex/config.toml",
+            ".codex/config.toml", "config/mcp_tool_classification.toml",
+            "scripts/codex_external_mcp.py", "scripts/codex_owner_mcp.py",
+            "scripts/genesis_mcp_server.py", "src/genesis/mcp/antigravity_stdio.py",
             "scripts/codex_shared_guards.py",
             # scripts/-root hooks wired via .claude/hooks/genesis-hook (which
             # resolves bare names as scripts/<name>); scripts/hooks/* wirings are
@@ -14553,7 +14555,7 @@ def _check_known_gaps(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
         return True, "advisory — could not check the PR body"
     try:
         md = _rework_markdown()
-        parse = md.parse if md is not None else None
+        parse = (lambda text: _commonmark_parse(md, text)) if md is not None else None
         kind, text = known_gaps.state(_pr_body_text(pr_num, repo), parse)
     except Exception:  # noqa: BLE001 - an advisory row never takes the report down
         return True, "advisory — could not check the PR body"
@@ -16216,6 +16218,46 @@ def _rework_markdown():
     return MarkdownIt("commonmark")
 
 
+#: The tokens parsed while a ``_reuse_commonmark_parses()`` block is open, keyed by
+#: the exact text parsed; None (the default) keeps nothing.
+_REUSED_PARSES: dict[str, list] | None = None
+
+
+@contextlib.contextmanager
+def _reuse_commonmark_parses():
+    """Parse each distinct text once inside this block, not once per reader.
+
+    A report reads one PR body through the rework row's readers and the
+    known-gaps row: three or four parses of the same text. markdown-it is
+    super-linear on some hostile inputs (3.0 on repeated link-reference lines,
+    4.0 on repeated comment openers), so ``check_pr_report`` and ``_check_rework``
+    run inside this block. What is parsed, and how, does not change; the tokens
+    are shared, which is safe because no reader mutates them. A nested block
+    reuses the outer one, and nothing is kept once the outermost closes
+    (``plan_doc.reuse_parses`` has the same shape). The memo is keyed by text
+    alone, so every parser used inside one block must be ``MarkdownIt("commonmark")``,
+    as ``_rework_markdown`` builds it.
+    """
+    global _REUSED_PARSES  # noqa: PLW0603
+    outer = _REUSED_PARSES
+    if outer is None:
+        _REUSED_PARSES = {}
+    try:
+        yield
+    finally:
+        _REUSED_PARSES = outer
+
+
+def _commonmark_parse(md, text: str) -> list:
+    """``md.parse(text)``, taken from the open reuse block when there is one."""
+    reused = _REUSED_PARSES
+    if reused is None:
+        return md.parse(text)
+    if text not in reused:
+        reused[text] = md.parse(text)
+    return reused[text]
+
+
 class _ReworkUnreadable(Exception):
     """The body could not be parsed (no Markdown parser installed)."""
 
@@ -16245,7 +16287,9 @@ def _rework_blocks(body: str) -> list[tuple[str, object, str]]:
     md = _rework_markdown()
     if md is None:
         raise _ReworkUnreadable("the Markdown parser (markdown-it-py) is not installed")
-    tokens = md.parse((body or "").replace("\r\n", "\n"))
+    # Lone CR folded too, as known_gaps.state does, so both rows share one parse
+    # (markdown-it folds it the same way itself, so the tokens do not change).
+    tokens = _commonmark_parse(md, (body or "").replace("\r\n", "\n").replace("\r", "\n"))
     blocks: list[tuple[str, object, str]] = []
     quote = 0
     items: list[int] = []
@@ -16841,6 +16885,7 @@ def _rework_ack_problem(num: int, rows: list[dict], created: _dt.datetime) -> st
     )
 
 
+@_reuse_commonmark_parses()
 def _check_rework(
     pr_num: str,
     repo: str | None = None,
@@ -23213,6 +23258,7 @@ def _parse_check_pr_floor_accept(argv: list[str]) -> frozenset[int] | None:
     return frozenset(int(i) for i in values[0].split(","))
 
 
+@_reuse_commonmark_parses()
 def check_pr_report(
     pr_num: str, repo: str | None = None, floor_accept: frozenset[int] = frozenset()
 ) -> int:

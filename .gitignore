@@ -92,6 +92,8 @@ data/genesis.db
 # genesis.db.pre-restore.<epoch>, genesis.db.pre-nocow-*, *.corrupt-*).
 data/genesis.db*
 data/genesis.sql
+# update.sh history rows waiting to be written (genesis.db.update_history_spool).
+data/update_history_spool/
 *.jsonl
 # Golden sets for the eval-judge calibration framework MUST be in the
 # repo — every install needs them to calibrate rubrics. Allow .jsonl
