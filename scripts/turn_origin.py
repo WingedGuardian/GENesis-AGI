@@ -50,6 +50,16 @@ _NOT_OWNER = (
     ("<cross-session-message", "peer"),
     ("<command-", "command"),
 )
+# Under a forwarded note, any of these means the text is not only the owner's typing.
+_WRAPPER_TAGS = (
+    "Here is a note offered by a side agent",
+    "<task-notification",
+    "<cross-session-message",
+    "<command-",
+    "<local-command-",
+    "<system-reminder",
+    "[Cross-session ",
+)
 
 
 @dataclass(frozen=True)
@@ -89,7 +99,9 @@ def _owner_text_reader():
         if classify(text) != "side_agent_note":
             return ""
         lines = owner_text(text)
-        return lines if lines and classify(lines) == "human" else ""
+        if not lines or classify(lines) != "human":
+            return ""
+        return "" if any(tag in lines for tag in _WRAPPER_TAGS) else lines
 
     return typed_lines
 
@@ -132,7 +144,7 @@ def describe(path: Path) -> Turn:
                 try:
                     rec = json.loads(raw)
                 except ValueError:
-                    if has_origin:
+                    if has_origin or maybe_prompt:
                         starter, typed_after = ("", None), ""
                     continue
                 # A subagent's records, and the summary a compaction writes in the

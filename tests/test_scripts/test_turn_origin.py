@@ -165,8 +165,18 @@ def test_a_note_parks_when_its_reader_cannot_run(tmp_path, monkeypatch, reader):
         "Here is a note offered by a side agent:\n\n> look\n\n<system-reminder>x</system-reminder>",
         "Here is a note offered by a side agent:\n\n> look\n\n<task-notification>x</task-notification>",
         "Here is a note offered by a side agent\n> look\n\nany questions?",
+        'Here is a note offered by a side agent:\n\n> look\n\nhi\n<cross-session-message from="x">y</cross-session-message>',
+        "Here is a note offered by a side agent:\n\n> look\n\nhi\n<system-reminder>x</system-reminder>",
+        "Here is a note offered by a side agent:\n\n> look\n\nYour claude.ai usage limit has reset.",
     ],
-    ids=["reminder-under-note", "notification-under-note", "no-colon"],
+    ids=[
+        "reminder-under-note",
+        "notification-under-note",
+        "no-colon",
+        "peer-after-text",
+        "reminder-after-text",
+        "usage-limit-under-note",
+    ],
 )
 def test_a_note_with_no_typed_text_under_it_stays_not_the_owner(tmp_path, text):
     assert _label(_write(tmp_path / "t.jsonl", [_user(text, "human")])) == (
@@ -193,13 +203,22 @@ def _raises(text):
     "newer",
     [
         '{"type": "user", "turnOrigin": "scheduled", "message":',
+        '{"type": "user", "message": {"role": "user", "content": "contin',
         json.dumps({"type": "user", "message": {"role": "user", "content": "continue"}}),
         json.dumps(_user("continue", None)),
         json.dumps(_user("continue", 5)),
         json.dumps(_user("continue", "")),
         json.dumps(_user({"text": "continue"}, "human")),
     ],
-    ids=["malformed", "no-origin", "null-origin", "number-origin", "empty-origin", "dict-content"],
+    ids=[
+        "malformed",
+        "truncated-before-origin",
+        "no-origin",
+        "null-origin",
+        "number-origin",
+        "empty-origin",
+        "dict-content",
+    ],
 )
 def test_a_newer_unreadable_turn_start_answers_unknown(tmp_path, newer):
     path = tmp_path / "t.jsonl"
