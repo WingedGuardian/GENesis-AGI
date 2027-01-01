@@ -224,6 +224,14 @@ def test_only_variables_set_in_the_caller_are_forwarded(station):
     assert not [a for a in setenv if a.startswith("--setenv=GENESIS_HOME")]
 
 
+def test_the_ci_lever_is_forwarded_when_set(station):
+    """GENESIS_DEPLOY_UNGREEN=1 is the operator's one-run choice; the detached unit
+    must see it, or the update it launches still applies the CI check."""
+    r = _run(station, "update", GENESIS_DEPLOY_UNGREEN="1")
+    assert r.returncode == 0, r.stderr
+    assert "--setenv=GENESIS_DEPLOY_UNGREEN" in _launch(station)
+
+
 def test_genesis_home_is_forwarded_when_set(station):
     r = _run(station, "code-only", GENESIS_HOME=str(station["tmp"] / "gh"))
     assert r.returncode == 0, r.stderr
@@ -270,6 +278,16 @@ def test_a_supervised_update_session_cannot_take_a_template(station):
         assert r.returncode == 1 and "supervised update" in r.stderr, r.stderr
     _no_launch(station)
     r = _run(station, "update", "--post-merge", GENESIS_UPDATE_TIER="1")
+    assert r.returncode == 0, r.stderr
+
+
+def test_a_supervised_update_session_cannot_launch_the_ci_lever(station):
+    """The unit does not receive GENESIS_UPDATE_TIER, so update.sh's own refusal
+    would not see a supervised caller: the launcher refuses first."""
+    r = _run(station, "update", GENESIS_UPDATE_TIER="1", GENESIS_DEPLOY_UNGREEN="1")
+    assert r.returncode == 1 and "GENESIS_DEPLOY_UNGREEN" in r.stderr, r.stderr
+    _no_launch(station)
+    r = _run(station, "update", GENESIS_UPDATE_TIER="1")
     assert r.returncode == 0, r.stderr
 
 
