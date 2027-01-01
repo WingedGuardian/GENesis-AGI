@@ -7,6 +7,61 @@ SKILLS = Path(__file__).resolve().parents[2] / ".claude" / "skills"
 ROUTER = SKILLS / "genesis-development" / "SKILL.md"
 
 
+def test_build_work_ends_at_handoff_even_in_a_multi_purpose_session():
+    root = SKILLS.parents[1]
+    for path in (
+        root / "AGENTS.md", root / "CLAUDE.md", root / "GEMINI.md",
+        SKILLS / "build-session" / "SKILL.md",
+        root / ".agents/skills/genesis-external-client/SKILL.md",
+    ):
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        assert "Build, rebuilder and multi-purpose" in text, path
+        assert "author handoff" in text, path
+        assert "When a session is finished" in text, path
+
+
+def test_dependency_routes_precede_any_merge_work():
+    text = " ".join(ROUTER.read_text(encoding="utf-8").split())
+    rule = text.split("**When a session is finished**", 1)[1].split("**A subagent**", 1)[0]
+    assert "every PR it owes is open | never" not in rule
+    assert "asks the owner once which" not in rule
+    assert rule.count("only the dependency exception below") == 2
+    assert 'A status question or acknowledgment ("ok", "continue", "do it")' in rule
+    steps = [
+        "continue the next planned item",
+        "against main",
+        "isolated",
+        "scripts/deploy_candidates add",
+        "a branch on that skill's never-run list never goes on it",
+        "A branch that changes a hook goes on only with the owner's yes",
+        "Dependency exception",
+        "why neither stacking nor safe local execution works",
+        "Get owner direction before proceeding",
+        "only that PR",
+        "separate merge authorization",
+    ]
+    positions = [rule.index(step) for step in steps]
+    assert positions == sorted(positions)
+
+
+def test_commit_guide_hands_off_before_review_and_merge_commands():
+    path = ROUTER.parent / "references/commit-path.md"
+    guide = path.read_text(encoding="utf-8")
+    build, boundary, closing = guide.partition("**Closing work only")
+    assert boundary and "gh pr create" in build
+    assert "after EVERY subsequent push" not in guide
+    for command in ("@codex review", "gh pr merge"):
+        assert command not in build and command in closing
+
+
+def test_board_builder_retains_its_opening_request_and_hard_stop():
+    prompt = (SKILLS.parents[1] / "config/BUILDER_PROMPT.md").read_text()
+    assert "followed by one `@codex review` comment" in prompt
+    assert "Never merge." in prompt
+    rule = " ".join(ROUTER.read_text().split())
+    assert "Board builders still make one opening review request and never merge" in rule
+
+
 def test_router_asks_for_an_unnamed_type_and_names_one_type_per_session():
     text = " ".join(ROUTER.read_text(encoding="utf-8").split())
     assert "none fits" not in text

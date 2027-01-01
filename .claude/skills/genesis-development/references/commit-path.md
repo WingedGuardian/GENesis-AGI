@@ -99,8 +99,7 @@ other two are reached. So run the real recall-tuned audit (`genesis-architect` /
 
 ## The Gate Machinery — the sequence, and why it bites
 
-Ten enforcement layers sit between a change and `main`. Learning them by hitting
-them costs a session real time, every time. The canonical sequence:
+**Build work** ends with PR opening and the required author handoff.
 
 ```bash
 python3 scripts/review_state.py evidence-path     # -> ~/.genesis/review_evidence/<key>.txt
@@ -110,7 +109,20 @@ python3 scripts/review_state.py mark              # INTERNAL genesis-architect a
 git commit -F <msg-file>                          # bare, not piped (see below)
 # (a non-Anthropic cross-model round would instead be: mark --source external --defects|--clean)
 git push -u origin HEAD && gh pr create --title "..." --body-file <file>   # first push: ONE command (approve the dialog); needs a finished reviewer of this branch in this session (build-session, "a PR opens only after an independent review")
-gh pr comment <N> --body "@codex review"          # after EVERY subsequent push
+```
+
+Record the first delivery read and complete any rework handoff under
+`build-session`. Board builders make their required opening review request
+and stop. Otherwise continue the next planned item. For dependencies, use
+`genesis-development`, "When a session is finished".
+
+**Closing work only.** These examples apply to an assigned closing session
+or the specific dependency the owner directed you to pursue under that rule.
+Follow `closing-session` for review budgets, gate checks and separate merge
+authorization. Use the actual repository and PR number.
+
+```bash
+gh pr comment <N> --repo github.com/OWNER/REPO --body "@codex review"  # only when a review is due
 python3 scripts/hooks/git_push_guard.py --check-pr <N>
 gh pr merge <N> --squash --admin --match-head-commit <head> --body-file <path>   # verbatim from --check-pr (the file carries the merge receipt)
 ```
