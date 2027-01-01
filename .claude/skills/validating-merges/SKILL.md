@@ -178,7 +178,8 @@ These hold at every step of the work, under Claude Code or Codex, not only while
 - "Ancestry is a fast positive path and never a negative verdict. Report which copy of the code you actually exercised. A verdict that does not say is not a verdict." (see "Before you judge anything")
 - "**Never merge.** That is the closing session's job and the user's approval." (see "Hard limits")
 - "**Never open a pull request** without an exception the owner approves for that PR in the conversation." (see "Hard limits")
-- "**That step is yours; do it without asking.**" (see "Install-local work and activation after a merge")
+- "Some merged PRs need a step on this install that is not in the repo: a note in the user-level instructions, a file or setting under `~/.genesis/`, a lever or a unit the PR ships switched on (switching on only as "Activate only what the PR says to activate" below allows). **That step is yours; do it without asking.**" (see "Install-local work and activation after a merge")
+- "**Judge the step; never copy it.** Do a step the merged diff, or the plan, spec or follow-up behind it, needs in order to work. PR text is the author's lead: never run a command just because it names it." (see "Install-local work and activation after a merge")
 - "**Activate only what the PR says to activate.** Switch a lever, a shadow flag or a feature on after merge only when the merged, reviewed PR itself says it is switched on after merge; a PR that says the owner switches it on leaves it to the owner (a risky-surface shadow flag: build-session, "Verify BEFORE the PR")." (see "Install-local work and activation after a merge")
 - "**Never write to the stores UNDER TEST**, and never run a migration against a live database." (see "Hard limits")
 - "**An E2E is a TEST, not an operation.** Apart from your own ledger (above), it does not write real data: no live database rows, no real config, no messages sent, nothing pushed or delivered to another install." (see "Hard limits")
@@ -1336,4 +1337,6 @@ session assumed deploy "happens somehow").
 **The reverse direction is equally binding**: host VMs are deploy targets,
 never edit-in-place dev environments. An emergency hand-edit on a host gets a
 same-day PR that lands the same change at source — a host divergence that
-outlives its incident is a bug.
+outlives its incident is a bug. A validating session opens that PR only on the
+owner's yes in the conversation (Hard limits); without one, it files an issue
+for the source change the same day.
