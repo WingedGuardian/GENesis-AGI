@@ -34,11 +34,11 @@ floor: 5 health and 8 memory read tools, no outreach or recon server.
 Codex defers MCP schemas until requested. Before calling a Genesis tool that is
 not already visible, use MCP tool discovery for its exact `server.tool` name.
 
-This conversation is still not a registered Genesis session: Genesis does not
-heartbeat, extract, summarize or inject context into it. Do not pass a Codex
-thread or session identifier to `session_charter`, `session_ledger_*`, or other
-session-bound tools, and never create a synthetic session or charter to make one
-work; registering Codex conversations is a later phase.
+Trusted project hooks can supply screened startup and per-prompt context on
+[qualified direct launches](../../../docs/reference/codex-terminal-lifecycle.md).
+They do not register Codex, create a charter or publish a heartbeat. Never
+send a Codex ID to session tools or create synthetic records. Saved context
+can replay on resume, including through exec.
 
 ## Development and PR review
 
@@ -109,10 +109,8 @@ freshness before relying on it for current code. Linked worktrees use live
 symbol tools for branch truth rather than indexing another checkout. See
 `docs/reference/codex-gitnexus.md` for setup and qualification limits.
 
-If a capability requires automatic context injection, transcript extraction,
-session continuity, or background delivery into this conversation, explain that
-it is not available to Codex yet (the session-lifecycle phase). Do not add
-lifecycle hooks or work around the boundary.
+Transcript harvesting and background delivery remain unavailable. Leave
+the project hook definitions and the owner's trust choices intact.
 
 The project wires local Codex hooks for review budgets and shared Genesis
 guards on shell actions and patch targets. A guard requiring fresh approval

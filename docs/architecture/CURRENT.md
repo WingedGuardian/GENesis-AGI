@@ -7651,6 +7651,11 @@ verified: dd9fda6e7 2026-12-21
   confirmation consumption, findings, reflection keys, marks and reviewer
   attribution participate; real policy changes still return unknown, and an
   exhausted budget still requires approval. Head/review/ancestry checks remain.
+  Trusted Codex SessionStart and UserPromptSubmit hooks use the primary
+  checkout's `scripts/hooks/codex_lifecycle.py`. Each event checks the
+  foreground executable, current arguments, dispatch markers and bounded
+  thread metadata before calling the shared screened context renderers.
+  No registration or heartbeat is produced by this context path.
   Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
   for the shared shell safety decisions and file guards on patch targets.
   Completed denials and approval-required decisions stop the tool. Individual

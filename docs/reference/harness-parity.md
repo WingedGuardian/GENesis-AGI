@@ -14,7 +14,7 @@ the working directory can affect which tools and instructions a session gets.
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
 | Commit review by default | Staged review, depth, reflection and review budgets | Review budgets | Review budgets |
 | Opt-in staged review (#5962) | Already part of the workflow | [Foreground opt-in](codex-review-stop.md) for staged review, depth and reflection | Unavailable |
-| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and prompt context, registration, charter and read-only ledger inventory |
+| Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | [Direct terminal context](codex-terminal-lifecycle.md) with trusted hooks, no registration | Attended startup and prompt context, registration, charter and read-only ledger inventory |
 | Visibility in Claude Code | Prompt and tool-use heartbeats | Awaits attended registration | Prompt heartbeats include Antigravity and its model |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
@@ -187,7 +187,10 @@ skips Claude session files, hook synchronization and background maintenance.
 A resumed session may retain earlier messages without firing startup again.
 
 The adapter withholds a part on detected credential patterns, failed
-screening or excessive size. The scanner is best effort. Session context
+screening or excessive size. Both external clients resolve a relative
+`SECRETS_PATH` from the primary checkout. They check known values before
+the session context writer clips blocks and check rendered parts for
+token-like prefixes. The scanner is best effort. Session context
 can still contain personal information and local paths. Claude resume
 signals, previous message excerpts and MCP crash diagnostics stay out of
 the injected knowledge block.

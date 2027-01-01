@@ -150,6 +150,21 @@ fi
 exec "$root/.venv/bin/python" "$root/scripts/codex_shared_guards.py" --post
 '''
 
+# Advisory only. Trust each stable definition once via /hooks.
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+timeout = 75
+additionalContextLimit = 420000
+command = 'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES BASH_ENV ENV PYTHONHOME PYTHONPATH; g=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0; case "$g" in /*/.git) p=${g%/.git} ;; *) exit 0 ;; esac; f="$p/scripts/hooks/codex_lifecycle.py"; [ -f "$f" ] && [ -x "$p/.venv/bin/python" ] || exit 0; exec "$p/.venv/bin/python" -E -s -B "$f" SessionStart 2>/dev/null'
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+timeout = 75
+additionalContextLimit = 190000
+command = 'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES BASH_ENV ENV PYTHONHOME PYTHONPATH; g=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0; case "$g" in /*/.git) p=${g%/.git} ;; *) exit 0 ;; esac; f="$p/scripts/hooks/codex_lifecycle.py"; [ -f "$f" ] && [ -x "$p/.venv/bin/python" ] || exit 0; exec "$p/.venv/bin/python" -E -s -B "$f" UserPromptSubmit 2>/dev/null'
+
 # Genesis MCP servers for Codex. Owner ruling (2026-11-08): an owner-operated
 # Codex session gets the same Genesis tools a Claude Code session gets. The
 # launcher (scripts/codex_owner_mcp.py) starts the ordinary server, labelled

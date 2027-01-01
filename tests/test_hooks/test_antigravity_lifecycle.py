@@ -281,3 +281,89 @@ def test_unshaped_known_value_and_broken_loader_are_withheld(lifecycle, tmp_path
     monkeypatch.setattr(secret_values, "_LOADER", tmp_path / "missing.py")
     with pytest.raises(ValueError):
         lifecycle.checked("unknown")
+
+
+def test_rendered_parts_withhold_clipped_tokens(lifecycle, monkeypatch):
+    import secret_values
+
+    private = "fixture-value-with-no-provider-prefix"
+    monkeypatch.setattr(secret_values, "_pairs", [(private, "[filtered]")])
+    for fragment in (private, private[:-1], private[:secret_values.PARTIAL_MIN], "safe sibling"):
+        monkeypatch.setattr(subprocess, "run", lambda *_a, value=fragment, **_kw: subprocess.CompletedProcess(
+            [], 0, stdout=f"{value} … truncated".encode()
+        ))
+        rendered = lifecycle.run(("child.py",), {})
+        if fragment == "safe sibling":
+            assert fragment in rendered
+        else:
+            assert fragment not in rendered and "unavailable" in rendered
+
+
+def test_identity_screened_before_clipping(lifecycle, tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+
+    import secret_values
+
+    child = private_module("identity_child", ROOT / "scripts/genesis_session_context.py")
+    flag = tmp_path / "enabled"
+    flag.touch()
+    monkeypatch.setattr(child, "_FLAG", flag)
+    monkeypatch.setattr(child, "_IDENTITY_DIR", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["child", "--external-context", "--part", "identity-user"])
+    private = "synthetic known value with spaces"
+    monkeypatch.setattr(secret_values, "_pairs", [(private, "[filtered]")])
+
+    def emit(text):
+        (tmp_path / "USER.md").write_text(text)
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"genesis_external":true}'))
+        child._finish_part(*child._emit_body())
+        return capsys.readouterr().out
+
+    room = emit("z" * 14000).count("z")
+    assert 8000 < room < 10000
+    (tmp_path / "CONVERSATION.md").write_text("sibling in same part")
+    for shift in (0, 1, len(private) // 2):
+        text = "z" * (room - len(private) + shift) + private + "a" * 5000
+        with pytest.raises(SystemExit):
+            emit(text)
+        output = capsys.readouterr().out
+        assert "synthetic" not in output and "sibling in same part" not in output
+    assert "safe sibling" in emit("safe sibling")
+
+
+def test_relative_secrets_bound_to_primary(lifecycle, tmp_path, monkeypatch):
+    import secret_values
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    monkeypatch.chdir(linked)
+    monkeypatch.setattr(lifecycle, "SCRIPTS", primary / "scripts")
+    monkeypatch.setattr(secret_values, "_pairs", None)
+    private = "opaque-fixture-value-not-shaped"
+    (primary / "fixture.env").write_text(f"TEST_PASSWORD={private}\n")
+    monkeypatch.setenv("SECRETS_PATH", "fixture.env")
+    lifecycle.bind_secrets()
+    with pytest.raises(ValueError):
+        lifecycle.checked(private)
+    assert lifecycle.os.environ["SECRETS_PATH"] == str(primary / "fixture.env")
+
+
+def test_bad_override_does_not_drop_guard_notes(lifecycle, event, monkeypatch, capsys):
+    import io
+    import sys
+
+    import secret_values
+
+    monkeypatch.setenv("SECRETS_PATH", "~nonexistent-genesis-fixture/fixture.env")
+    monkeypatch.setattr(secret_values, "_pairs", None)
+    event.update(hookEventName="PreInvocation", invocationNum=1)
+    lifecycle.notes.append(event, "control note")
+    monkeypatch.setattr(sys, "argv", ["hook", "PreInvocation"])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
+    lifecycle.main()
+    assert "control note" in capsys.readouterr().out
+    with pytest.raises(ValueError):
+        lifecycle.checked("cannot verify")

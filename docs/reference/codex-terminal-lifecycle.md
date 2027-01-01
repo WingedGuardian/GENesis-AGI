@@ -1,4 +1,47 @@
-# Native terminal enrollment qualification
+# Codex terminal lifecycle
+
+## Managed Linux terminal, 0.180.0
+
+Trust the project SessionStart and UserPromptSubmit commands once per machine
+in `/hooks`. Changes to their definitions require fresh trust. Both commands
+use the primary checkout's interpreter and code, even in a linked worktree.
+Codex 0.180.0 listed no hooks in the linked test checkout until its primary
+also had the definitions. If the primary predates the adapter, no context
+is delivered.
+
+The managed launcher supplies `--no-daemon -c check_for_update_on_startup=false`.
+Open it without arguments and type a prompt, pass one multiword prompt argument,
+or use `--` before a single prompt. Exact `resume <uuid>` also works with an
+optional prompt. Other flags, bare single words, shared servers, child agents,
+dispatched sessions and the ordinary unqualified voice installation are outside
+this qualification. Keep the existing tool permissions and guards in all cases.
+
+Every event checks the current direct foreground parent, executable digest,
+arguments, dispatch markers and user-thread identity. Only the first bounded
+metadata record of the owned rollout is inspected. The original source stays
+unchanged across both directions of resume. A direct interactive resume of an
+exec thread can qualify. Exec resuming an interactive thread receives no new
+hook context. **Saved context remains in thread history** and Codex can replay
+it to exec even when both hooks are silent. Use a fresh thread when that history
+must stay out of an unattended run.
+
+On qualified startup the status gives the named shell check count, running
+version, pin and installation status. Unknown executables receive no hook
+output. Check version drift separately with `python3 scripts/lib/harness_align.py --status`.
+SessionStart delivers the complete screened CLAUDE.md, external identity and
+knowledge parts, learned rules and handoffs. Manual compaction supplies fresh
+context on the next user turn. UserPromptSubmit runs the external clock and
+alerts, recall-only, skill suggestions and review reminder once per prompt.
+A tool continuation gets no additional prompt injection.
+
+The two nonzero `additionalContextLimit` settings are 420000 and 190000.
+Genesis independently bounds the joined output in UTF-8 bytes. Startup allows
+two rule segments and up to seven renderers, prompt delivery four renderers
+plus framing. Each renderer stays below 45000 bytes. Test complete delivery
+because a shortened preview can retain the last line. Hook failure leaves
+the terminal usable. These hooks currently create no session or charter.
+
+## Historical shared-server qualification
 
 Codex CLI 0.171.0 on Linux x86-64 did not pass automatic enrollment for ordinary
 Genesis terminals. The executable SHA-256 was

@@ -563,6 +563,22 @@ def _begin_part(part: str, mirror: Path | None, session_id: str = "") -> None:
     _OUT.emit(_recovery_header(part, mirror), block="recovery-header")
 
 
+def _screen_external(text: str) -> str:
+    """Check full values before budget cuts can turn them into unrecognizable fragments."""
+    if "--external-context" not in sys.argv:
+        return text
+    try:
+        from secret_values import redact
+
+        if redact(text, strict=True) == text:
+            return text
+    except Exception:
+        pass
+    # The external parent captures stdout and discards the whole part on
+    # nonzero exit. Advisory block handlers catch Exception and continue.
+    raise SystemExit(1)
+
+
 def _emit(text: str, *, block: str = "") -> None:
     """Print a section, bounded by the harness cap, flushed immediately.
 
@@ -572,7 +588,7 @@ def _emit(text: str, *, block: str = "") -> None:
     blocks in the knowledge part remembered, and the other ten are how ~30 KB of
     identity/charter went missing from 195 windows.
     """
-    _writer().emit(text, block=block)
+    _writer().emit(_screen_external(text), block=block)
 
 
 # `_fits` is GONE, deliberately, and test_no_budget_arithmetic_outside_the_writer
@@ -1174,7 +1190,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                     else 0
                 )
                 _writer().emit_or_degrade(
-                    content,
+                    _screen_external(content),
                     block=f"identity:{name}",
                     divider="" if first else "\n\n---\n\n",
                     # CONVERSATION.md is the one identity file with a pointer to
@@ -1476,7 +1492,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                     # `codebase_navigate` serves on demand. The writer decides
                     # whether it fits — this block states only the alternative.
                     _writer().emit_or_degrade(
-                        "\n".join(lines),
+                        _screen_external("\n".join(lines)),
                         block="codebase-l0",
                         divider="" if first else "\n\n---\n\n",
                         pointer=(
@@ -1568,7 +1584,7 @@ def _emit_body() -> tuple[str, str, str] | None:
             # injects the real MCP tool list separately anyway (see the comment
             # above). Degrade to the fallback pointer before touching anything
             # per-session.
-            _writer().emit_or_degrade(_caps_block, block="capabilities", pointer=_mcp_fallback)
+            _writer().emit_or_degrade(_screen_external(_caps_block), block="capabilities", pointer=_mcp_fallback)
         except Exception:
             _emit(_mcp_fallback)
     else:

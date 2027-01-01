@@ -1,0 +1,1 @@
+Trusted project hooks now deliver screened startup instructions and prompt guidance on qualified direct Codex terminals. Shared servers and unattended runs receive no new lifecycle context. Saved thread history can still replay on resume.

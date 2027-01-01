@@ -41,7 +41,16 @@ _PARTS = (
 )
 
 
-def checked(text):
+def bind_secrets():
+    """The parent and every renderer must screen against the same primary file."""
+    override = os.environ.get("SECRETS_PATH")
+    # The canonical resolver expands tilde paths itself. Leave malformed
+    # ones for strict screening to reject without disrupting guard notes.
+    if override and not override.startswith("~"):
+        os.environ["SECRETS_PATH"] = str(SCRIPTS.parent / override)
+
+
+def checked(text, *, clipped=False):
     """Withhold a whole part on credential matches or scanner failure."""
     try:
         from secret_values import redact
@@ -52,7 +61,7 @@ def checked(text):
             scan_outbound_normalised,
         )
 
-        if (redact(text, strict=True) != text or redact_credentials(text)[1]
+        if (redact(text, strict=True, partial=clipped) != text or redact_credentials(text)[1]
                 or scan_outbound_normalised(text) - LOCATION_FINDINGS):
             raise ValueError("sensitive context")
     except Exception as exc:
@@ -86,19 +95,21 @@ def run(argv, payload):
         )
         text = result.stdout.decode()
         if "\0" not in text and len(result.stdout) < _LIMIT:
-            return checked(text) if text.strip() else ""
+            return checked(text, clipped=True) if text.strip() else ""
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return f"Genesis context unavailable for {' '.join(argv)}."
 
 
-def startup(payload):
+def startup(payload, *, charter=True, join_rules=False):
     try:
         chunks = rules((SCRIPTS.parent / "CLAUDE.md").read_bytes())
     except (OSError, ValueError):
         chunks = ("Genesis withheld the project rules. Stop and tell the owner before acting.",)
+    if join_rules:
+        chunks = ("".join(chunks),)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        parts = list(pool.map(lambda argv: run(argv, payload), _PARTS))
+        parts = list(pool.map(lambda argv: run(argv, payload), _PARTS if charter else _PARTS[1:]))
     return [*chunks, *filter(None, parts)]
 
 
@@ -131,10 +142,14 @@ def _snapshot(proc):
     # proc_pid_stat(5) fields 5, 7, 8 and 22. comm can itself include ')'.
     fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     foreground = fields[4] != "0" and fields[2] == fields[5]
-    return fields[19], foreground, (proc / "cmdline").read_bytes(), (proc / "exe").stat()
+    return (fields[19], fields[2], fields[4]), foreground, (proc / "cmdline").read_bytes(), (proc / "exe").stat()
 
 
 def attended(pin, cid=None):
+    return pinned_parent(pin, cid, interactive)
+
+
+def pinned_parent(pin, cid, accepts):
     """Only the direct, stable pinned process. Both shells exec their successor."""
     try:
         pid = os.getppid()
@@ -145,13 +160,13 @@ def attended(pin, cid=None):
         _, foreground, cmd, identity = before
         if not foreground or not cmd.endswith(b"\0") or not cmd.split(b"\0", 1)[0]:
             return False
-        if not interactive(cmd[:-1].decode().split("\0")[1:], cid):
+        if not accepts(cmd[:-1].decode().split("\0")[1:], cid):
             return False
         with (proc / "exe").open("rb") as binary:
             if not os.path.samestat(identity, os.fstat(binary.fileno())):
                 return False
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
-        return digest == pin.binaries["antigravity"] and before == _snapshot(proc) and pid == os.getppid()
+        return digest == pin.binaries[pin.executable] and before == _snapshot(proc) and pid == os.getppid()
     except (OSError, ValueError, IndexError, RuntimeError):
         return False
 
@@ -250,18 +265,23 @@ def turn(event):
     tag, heartbeat_path = session_tag(event)
     payload = dict(hook_event_name="UserPromptSubmit", cwd=event["cwd"], prompt=prompt)
 
+    return [tag, *prompt_parts(payload, "antigravity", event["conversationId"], heartbeat_path)]
+
+
+def prompt_parts(payload, client=None, sid=None, heartbeat_path=None):
     def run_part(argv):
         if argv[0] == "proactive_memory_hook.py" and heartbeat_path is not None:
-            return run(argv, dict(payload, external_client="antigravity", session_id=event["conversationId"],
+            return run(argv, dict(payload, external_client=client, session_id=sid,
                                   heartbeat_db_path=str(heartbeat_path)))
         return run(argv, payload)
 
     with ThreadPoolExecutor(max_workers=len(_TURN)) as pool:
         parts = pool.map(run_part, _TURN)
-        return [tag, *filter(None, parts)]
+        return list(filter(None, parts))
 
 
 def main():
+    bind_secrets()
     phase = sys.argv[1]
     raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
     if len(raw) > _MAX_INPUT:

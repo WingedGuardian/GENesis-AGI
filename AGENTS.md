@@ -56,9 +56,9 @@ owner-operated Codex session gets the same Genesis MCP servers and tools a
 Claude Code session gets (owner ruling); read tools run without a prompt and
 anything that writes, sends, spends or spawns asks first. Its calls are
 recorded as client `codex`. A Codex run Genesis starts unattended keeps a
-restricted read floor. Codex is not yet a registered Genesis session: do not
-register its transcript, create a charter for it, send its identifiers to
-session tools, or add lifecycle hooks; that is a later phase. See
+restricted read floor. Trusted project hooks deliver context on
+[qualified direct launches](docs/reference/codex-terminal-lifecycle.md).
+Do not register Codex, create a charter or pass Codex IDs to session tools. See
 `.agents/skills/genesis-external-client/SKILL.md` when working through Codex.
 
 ## Working on a pull request branch

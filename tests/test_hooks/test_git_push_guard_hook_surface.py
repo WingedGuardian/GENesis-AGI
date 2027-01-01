@@ -344,6 +344,7 @@ class TestWiredHooksFenceGuardrail:
     def test_ordinary_codex_hook_and_its_configuration_are_gate_surface(self):
         assert _mod._is_hook_surface_path(".codex/config.toml")
         assert _mod._is_hook_surface_path("scripts/codex_shared_guards.py")
+        assert _mod._is_hook_surface_path("scripts/hooks/codex_lifecycle.py")
 
     def test_antigravity_hook_configuration_and_entry_points_are_gate_surface(self):
         for path in (".agents/hooks.json", "scripts/hooks/run-antigravity-guard.sh",
