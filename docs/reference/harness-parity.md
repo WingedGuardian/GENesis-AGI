@@ -6,12 +6,14 @@ the working directory can affect which tools and instructions a session gets.
 
 | Capability | Claude Code | Codex | Antigravity |
 | --- | --- | --- | --- |
-| Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) points to CLAUDE.md | [GEMINI.md](../../GEMINI.md) and AGENTS.md point to CLAUDE.md |
-| Skill and tool discovery | Native skills and MCP | Linked workflow skills and the portable inventory | Workflow links and the portable inventory |
+| Project instructions | Native [CLAUDE.md](../../CLAUDE.md) | [AGENTS.md](../../AGENTS.md) routes to CLAUDE.md | [GEMINI.md](../../GEMINI.md) routes to CLAUDE.md. Eligible startup also injects screened sections |
+| Session assignment and completion | [Development router](../../.claude/skills/genesis-development/SKILL.md) | Same assignment and finish rules in AGENTS.md | Same rules in both entry files |
+| Skill and tool discovery | Native skills and MCP | Linked workflows and portable inventory | Linked workflows, supplemental imports and [tool map](../../.agents/skills/genesis-external-client/references/antigravity-tools.md) |
 | [Managed versions](harness-version-pins.md) | [Claude Code pin](../../scripts/lib/cc_version.sh) | Verified Linux x64 executable pair with startup checks disabled | Optional verified Linux x64 release with automatic updates disabled |
-| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | No project Genesis MCP launchers yet |
+| Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Requires workspace activation. Qualified owner reads only, restricted profile for ambiguous launches |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Shared guards](../../scripts/hooks/antigravity_guard.py) and post-shell reporting. Commands starting in the primary checkout remain blocked |
-| Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | Ordinary review budgets only |
+| Commit review by default | Staged review, depth, reflection and review budgets | Review budgets | Review budgets |
+| Opt-in staged review (#5962) | Already part of the workflow | [Foreground opt-in](codex-review-stop.md) for staged review, depth and reflection | Unavailable |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | Attended startup and prompt context, registration, charter and read-only ledger inventory |
 | Visibility in Claude Code | Prompt and tool-use heartbeats | Awaits attended registration | Prompt heartbeats include Antigravity and its model |
 
@@ -44,12 +46,34 @@ and Codex's explicit approval entries together when changing that policy. The
 [owner launcher tests](../../tests/test_scripts/test_codex_owner_mcp.py) check
 both directions and preserve the prompt default on all four Genesis servers.
 
-The file also records which tools Antigravity will load eagerly when its MCP
-wiring lands. Eager loading controls when tool schemas are available. Writes
-such as storing a memory or changing a session ledger still require their
-normal approvals.
+Antigravity workspace activation depends on the separate setup changes
+in #6055 through #6057. Check the workspace manifest and the primary
+installation before relying on the four catalogs. The qualified dedicated
+terminal can use preapproved server and tool pairs. Shared, ambiguous and
+dispatched workspace launches have at most five health and eight memory
+reads. Native restrictions still apply. Eager loading only makes schemas
+available. Private session context has its own narrower launch checks.
+
+Protected operations, including storage and ledger writes, remain denied in
+both `request-review` and `always-proceed`. The tested native confirmation
+did not give Genesis a decision tied to the specific request. Genesis adds
+no second prompt. Registration and restoration of an existing ledger do
+not establish permission to change it. Live ledger writes remain unverified.
 
 ## Project instruction delivery
+
+The two entry files quote the assignment and finish rules from the
+development router. A build ends with the open PR and author handoff.
+The full router governs dependencies, deployment and the separate closing
+assignment. A skill listing never assigns a role.
+
+Keep the six shared workflow links under `.agents/skills/`. Antigravity
+discovers these directly, including `revive-pr` and `validating-merges`.
+The [supplemental import](../../.agents/skills.json) excludes those links'
+targets only from its top-level scan. New unlinked skills there remain
+eligible. The nested GitNexus directory retains its own import. Codex
+continues to use the links. The workflow [tests](../../tests/test_scripts/test_client_instructions.py)
+check both the quotations and the discovery paths.
 
 AGENTS.md now links to the [Genesis Capability Surface](capability-surface.md)
 instead of embedding it. Read that file on demand and resolve each skill path
@@ -82,6 +106,15 @@ The controls omitted the marker. A separate Antigravity read from the worktree
 root resolved the nested skill with permission to read the inventory. These
 checks cover fresh sessions with the project files in isolation. They leave
 interactive clients, existing sessions and other combinations of rules untested.
+
+On 2027-01-01 the root and nested marker checks passed with managed
+Codex 0.180.0 and Antigravity 1.6.2 in disposable linked worktrees using
+local test providers. Both listed each linked workflow once. Codex loaded
+`$revive-pr` directly. Antigravity read the linked skill, nested skill path
+in the inventory, architect definition and tool map. An extra unlinked skill
+appeared only in Antigravity. These checks exercise instruction delivery
+and discovery with isolated homes. They do not establish that a model will
+follow the rules or that an installed server has been updated.
 
 ## Genesis hook event v1
 

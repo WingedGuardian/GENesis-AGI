@@ -2,7 +2,14 @@
   "entries": [
     {
       "path": ".claude/skills",
-      "exclude": ["revive-pr", "validating-merges"]
+      "exclude": [
+        "build-session",
+        "closing-session",
+        "genesis-development",
+        "revive-pr",
+        "spec-session",
+        "validating-merges"
+      ]
     },
     {
       "path": ".claude/skills/gitnexus"

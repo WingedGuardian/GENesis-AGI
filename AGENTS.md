@@ -1,23 +1,53 @@
 # Agent Instructions
 
-Cross-tool agent entry point (Codex, Cursor, OpenCode, …). The canonical
-project instructions live in **CLAUDE.md** — read it first; everything below
-is supplementary.
+Antigravity starts with [GEMINI.md](GEMINI.md). Codex-specific sections
+apply only to Codex. All clients read [CLAUDE.md](CLAUDE.md) in full before
+acting. Shared branch, deployment and review rules below apply across clients.
 
-## When build work ends
+For Genesis development, follow the [session router](.claude/skills/genesis-development/SKILL.md).
+Resume an existing assignment first. Subagents and dispatched sessions
+follow their prompts. Supervised channel conversations have no session type.
+Record the type in the handoff when no registered mission line is available.
 
-Build, rebuilder and multi-purpose sessions finish each build item at PR
-opening and the required author handoff. Continue the next planned item.
-Leave CI watching, follow-up review requests, fixes and merging to closing.
-Board builders make their required opening review request and never merge.
-A status question, "ok" or "continue" does not change the assignment.
+**A foreground session with the owner present** takes its type from,
+in this order: the owner's words naming a type (a type word counts only when it
+names the session: "this is a build session", "build session for X"); a handoff file's `For: <type> session`
+line; a handed-over spec whose frontmatter status counts as approved (its first
+word is `approved`), which makes it a build session. Anything else, including a
+handed-over spec with any other status, leaves the type unnamed: the session
+**asks the owner which type it is**, through `AskUserQuestion` (in plain text
+where the client has no question tool) in its first
+reply, recommending one, and works as a **multi-purpose** session until the
+owner answers, writing `Multi-purpose: (type pending)` at the start of its
+mission line (owner rulings, 2026-12-21). The answer re-types the session from
+then on; work already done stays done. A session whose mission still says
+`(type pending)` asks again after a compaction or resume.
 
-For a source dependency, build on its branch and target `main`. For running
-code, prefer isolation, then a permitted local candidate as described below.
-Only pursue a dependency toward merge if a remaining task requires it merged,
-you have explained why safe local options cannot work, and the owner directs
-you to pursue that PR. Merge authorization stays separate. See
-[When a session is finished](.claude/skills/genesis-development/SKILL.md).
+**When a session is finished** (owner ruling, 2026-12-30):
+
+| Type | Finished when | Drives a merge |
+|---|---|---|
+| spec | its spec is approved and handed off | no |
+| build, rebuilder | all PRs open and author handoffs complete | only the dependency exception below |
+| closing, reviewer | every PR it took on is merged, sent back, closed under an authorized replacement, or handed off with its `ready` follow-up | yes, under `closing-session`'s authorization rule |
+| validating | every merged PR it took on has a recorded open verdict, a closing verdict saved for independent review, or a tracked reason it has none | no |
+| multi-purpose | all items done or disposed of | for build work, only the dependency exception below |
+
+- A status question or acknowledgment ("ok", "continue", "do it") keeps the
+  assignment. Build, rebuilder and multi-purpose sessions finish each build
+  item at PR opening and author handoff, then continue the next planned item.
+  Report completed builds separately from PRs awaiting review.
+  Closing owns CI watching, follow-up review requests, fixes and merging.
+  Board builders still make one opening review request and never merge.
+  Their dispatch restrictions apply even to dependencies.
+- Build on the dependency branch and target `main`. Try isolated execution
+  first. Use a local candidate only under the router's deployment rules.
+  A branch that changes a hook requires the owner's permission.
+- **Dependency exception.** If remaining work requires a merged PR, name the
+  blocked task and PR and explain why neither stacking nor safe local execution
+  works. Get owner direction before proceeding. Pursue only that PR under
+  `closing-session`. Its gates and separate merge authorization still apply.
+  Resume building as soon as unblocked.
 
 ## Codex and Genesis
 
