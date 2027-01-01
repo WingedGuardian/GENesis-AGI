@@ -66,8 +66,9 @@ confirmation to the server. Approval-required writes remain unavailable.
 The [workspace entry](../../scripts/antigravity_workspace.py) re-enters the
 primary checkout before selecting a role. On Linux x64 it recognizes the
 qualified 1.6.1 and 1.6.2 executables as direct parents. Use a foreground
-terminal with local defaults or start with `agy --no-server`. Print mode
-requires the explicit embedded flag. Unknown versions, shared servers,
+terminal whose CLI settings keep local defaults (`sharedServer` off,
+`agentViewOnStart` false), with or without `--no-server`. Print mode
+requires the explicit embedded flag (`agy --no-server -p ...`). Unknown versions, shared servers,
 unsupported arguments and unreadable provenance get the restricted profile.
 This distinguishes session types within a trusted account. It cannot
 authenticate other code running as the same OS user.

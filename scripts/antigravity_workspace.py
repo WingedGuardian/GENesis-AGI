@@ -52,9 +52,11 @@ def _dedicated(args: list[str], foreground: bool) -> bool:
             return False
         seen.add(flag)
         args = args[2:]
+    # Nothing records how --no-server interacts with sharedServer or
+    # agentViewOnStart, so every launch reads the local settings.
     if printing:
-        return embedded
-    return foreground and (embedded or _local_defaults())
+        return embedded and _local_defaults()
+    return foreground and _local_defaults()
 
 
 def _snapshot(parent: Path) -> tuple[str, bool, bytes, os.stat_result]:
