@@ -113,7 +113,11 @@ def test_update_path_inline_writers_enforce_quarantine():
     repo = _ROOT.parents[1]
     update = update_text()
     bootstrap = (repo / "scripts" / "bootstrap.sh").read_text()
-    assert 'connect_sqlite_rw(os.environ["GH_DB_PATH"]' in update
+    # The recorder writes through genesis.db.update_history_spool (#6234), whose
+    # every open is connect_sqlite_rw (the canonical scan above covers its body).
+    assert "from genesis.db.update_history_spool import record" in update
+    spool = (_ROOT / "db" / "update_history_spool.py").read_text()
+    assert spool.count("connect_sqlite_rw(") == 2  # record and the drain command
     # bootstrap's crash-recovery insert runs under the system python3, before the
     # venv exists, so it cannot import connect_sqlite_rw (aiosqlite); it makes the
     # same admission check (assert_admitted delegates to it) before opening.

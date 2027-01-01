@@ -4287,6 +4287,11 @@ verified: 41c7343b3 2026-11-15
   tick and a first unreadable tick the same way. A first tick whose engine read did
   not answer is held too; a second in a row raises `live_unreadable` only while a
   live alert stands in the store, so an install that never uses `live` never alerts.
+  An update.sh history row the busy database would not take after the restart
+  waits in `data/update_history_spool` (`db/update_history_spool.py`, #6234); every
+  tick writes it through the server's own connection, and two non-paging classes
+  (`update_history_spooled`, `update_history_spool_bad`) report one still waiting
+  or set aside, with their own wording.
   Also (hourly) ego cycle liveness (`_check_ego_liveness`, `ego/liveness.py`): an
   ego with no COMPLETED cycle past a conservative multiple of its current
   interval (the `job_health.last_success` gap — never the `is_running`/heartbeat/
