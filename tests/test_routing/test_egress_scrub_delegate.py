@@ -321,6 +321,35 @@ async def test_after_a_withheld_result_the_other_scrubbed_providers_are_skipped(
     assert result.success and result.provider_used == "paid"
 
 
+
+async def test_a_skipped_provider_outside_the_scrub_keeps_the_call_withheld(db, monkeypatch):
+    """#6303 round 2 (Codex 5113890555), owner 2026-12-31 "Keep AM-24 as
+    written": a call is withheld when every ATTEMPTED provider withheld it; a
+    paid fallback skipped for an open breaker or a missing key is not attempted."""
+    import dataclasses
+
+    from genesis.routing.types import ErrorCategory
+
+    def withhold(messages, **_kw):
+        raise es.ScrubFailed("credential left after scrub", withheld=True)
+
+    monkeypatch.setattr(es, "scrub_for_egress", withhold)
+    a = _provider("a", data_policy="trains")
+    paid = _provider("paid", provider_type="openrouter", is_free=False)
+    for skip in ("no key", "breaker open"):
+        tail = dataclasses.replace(paid, has_api_key=False) if skip == "no key" else paid
+        router = _router(db, a, tail)
+        if skip == "breaker open":
+            for _ in range(10):
+                router.breakers.get("paid").record_failure(ErrorCategory.PERMANENT)
+            assert not router.breakers.get("paid").is_available()
+        with patch("genesis.routing.litellm_delegate.litellm") as litellm:
+            litellm.acompletion = AsyncMock(return_value=_response("ok"))
+            result = await router.route_call("site", [{"role": "user", "content": PRIVATE}])
+        assert not result.success and result.scrub_withheld is True, skip
+        assert litellm.acompletion.await_count == 0
+
+
 class _Bus:
     def __init__(self):
         self.events = []

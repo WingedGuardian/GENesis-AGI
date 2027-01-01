@@ -595,7 +595,11 @@ def _irreversible(values: Any, text: str, counts: dict[str, int]) -> str:
 
 def _check_residue(values: Any, text: str) -> None:
     """D26: no credential, known value or card left, in the text as sent or in
-    its decoded form (an escaped secret is still a secret)."""
+    its decoded form (an escaped secret is still a secret). The card check
+    reads the text with placeholders cut to their class: their counters are
+    digits the scrub wrote, and beside a row number they read as a card split
+    by short gaps (#6303 round 2). Digits inside a placeholder-shaped string
+    the scrub did not write still reach the credential check above it."""
     from genesis.security import card_redaction
     from genesis.security.output_scanner import (
         LOCATION_FINDINGS,
@@ -608,8 +612,13 @@ def _check_residue(values: Any, text: str) -> None:
             raise ScrubFailed("credential left after scrub", withheld=True)
         if values.redact(view) != view:
             raise ScrubFailed("known value left after scrub", withheld=True)
-        if card_redaction.contains_card_text(view):
+        if card_redaction.contains_card_text(_without_counters(view)):
             raise ScrubFailed("card number left after scrub", withheld=True)
+
+
+def _without_counters(text: str) -> str:
+    """``text`` with every placeholder cut to its class (``<EMAIL>``)."""
+    return _PLACEHOLDER_FORM.sub(lambda m: m.group(0).split("_", 1)[0] + ">", text)
 
 
 def _digest(text: str) -> str:

@@ -618,12 +618,24 @@ def test_a_text_full_of_placeholder_marks_is_withheld_not_looped(monkeypatch):
     assert caught.value.withheld is True
 
 
-def test_many_placeholders_round_trip():
-    """#6303 audit 3: thousands of placeholders in one text still round-trip."""
+@pytest.mark.parametrize("salt", ["ieq", "gub", "a1b"])
+def test_many_placeholders_round_trip(salt):
+    """#6303 audit 3: thousands of placeholders in one text still round-trip.
+    Round 2: the placeholders' own counters beside the row numbers no longer
+    read as a split card number (the salts ieq and gub did before the fix)."""
     rows = "\n".join(f"row {i}: user{i}@mail.example.com from 10.0.{i % 250}.{i % 200}" for i in range(2000))
-    out, restore = es.scrub_for_egress([{"role": "user", "content": rows}])
+    out, restore = es.scrub_for_egress([{"role": "user", "content": rows}], salt=salt)
     assert "user1@" not in out[0]["content"]
     assert restore(out[0]["content"]) == rows
+
+
+def test_a_card_split_around_a_placeholder_is_still_withheld():
+    """Round 2: cutting placeholders to their class keeps card digits on either
+    side of one readable together, and a card inside a placeholder-shaped
+    string the scrub did not write is still withheld."""
+    for text in ("card 4111 1111 <EMAIL_ieq_1> 1111 1111 end", "see <EMAIL_ieq_4111111111111111> here"):
+        with pytest.raises(es.ScrubFailed, match="left after scrub"):
+            es._check_residue(es._known_values(), text)
 
 
 def test_an_empty_fingerprint_match_holds_nothing(_isolated):

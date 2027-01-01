@@ -689,6 +689,9 @@ class Router:
         # All exhausted
         if unchecked is not None and attempts == 0:
             raise unchecked
+        # AM-24: every ATTEMPTED provider withheld the text. A provider outside
+        # the scrub that was skipped (breaker, budget, hold, no key) costs no
+        # attempt, and its own alert reports that outage (owner, 2026-12-31).
         all_withheld = attempts > 0 and withheld == attempts
         if all_withheld:
             # Every provider tried refused this text at the egress scrub: the

@@ -1117,11 +1117,7 @@ def _stricter_data_policy(current: object, wanted: object, ptype: object, is_fre
     trains on a free provider), so an overlay never loosens the scrub."""
 
     def read(value: object) -> str | None:
-        if value is None:
-            return "trains" if is_free else None
-        if not isinstance(value, str) or value not in _DATA_POLICIES:
-            return "trains"
-        return "trains" if value == "local" and ptype not in _LOCAL_PROVIDER_TYPES else value
+        return _data_policy_reading(value, ptype, is_free)[0]
 
     def scrubbed(policy: str | None) -> bool:
         return policy == "trains" or (is_free and policy not in (None, "local"))
@@ -1519,20 +1515,25 @@ def _data_policy(provider: str, value: object, ptype: object, is_free: bool) -> 
     with an unknown value, and ``local`` on a provider type that sends text off
     this machine all read as ``trains`` (one warning each per process), so no
     config, overlay or typo can turn the egress scrub off for a hosted provider."""
-    if value is None:
-        if not is_free:
-            return None
-        reason = "free provider sets no data_policy"
-    elif not isinstance(value, str) or value not in _DATA_POLICIES:
-        reason = f"unknown data_policy {value!r}"
-    elif value == "local" and ptype not in _LOCAL_PROVIDER_TYPES:
-        reason = f"data_policy local on a {ptype} provider"
-    else:
-        return value
+    policy, reason = _data_policy_reading(value, ptype, is_free)
+    if reason is None:
+        return policy
     if (provider, reason) not in _data_policy_warned:
         _data_policy_warned.add((provider, reason))
         logger.warning("Provider '%s': %s; treated as trains", provider, reason)
     return "trains"
+
+
+def _data_policy_reading(value: object, ptype: object, is_free: bool) -> tuple[str | None, str | None]:
+    """The one reading of a ``data_policy`` value: the policy, and why it was
+    read as ``trains`` when the value itself did not say so (else None)."""
+    if value is None:
+        return (None, None) if not is_free else ("trains", "free provider sets no data_policy")
+    if not isinstance(value, str) or value not in _DATA_POLICIES:
+        return "trains", f"unknown data_policy {value!r}"
+    if value == "local" and ptype not in _LOCAL_PROVIDER_TYPES:
+        return "trains", f"data_policy local on a {ptype} provider"
+    return value, None
 
 
 def _parse_daily_limit(provider: str, key: str, value) -> int | None:
