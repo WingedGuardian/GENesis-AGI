@@ -299,13 +299,22 @@ providers:
     # latest"), so the unversioned alias. MEASURED 2026-12-22 on a free-tier
     # key: this alias and gemini-4-helium both answer with modelVersion
     # "gemini-helium"; thinking is on by default and returned JSON in 2.5 s.
-    # NO params, deliberately: this is a judgement call site, so the model keeps
-    # its default thinking. tests/test_routing/test_gemini_thinking.py names it
-    # as the one google provider that sends no thinkingBudget. Same key, so the
-    # same per-model free daily quota rule as gemini-free (see that block).
+    # Medium thinking (owner, 2026-12-31): a judgement call site keeps thinking
+    # on, but the default level ran past the router's 120 s cap or the answer's
+    # token cap in 4 of 5 live passes (2026-12-27..29); on the same prompt
+    # medium answered in 12-30 s with 599 output tokens against 2,386 at the
+    # default. The budget is set directly: litellm maps reasoning_effort
+    # "medium" to 2,048 only when its model map lists this alias, which the
+    # bundled map does not (MEASURED: with LITELLM_LOCAL_MODEL_COST_MAP the
+    # effort was dropped and no thinkingConfig was sent).
+    # tests/test_routing/test_gemini_thinking.py pins what it sends.
+    # Same key, so the same per-model free daily quota rule as gemini-free.
     model: gemini-helium
     profile: gemini-4-helium
     free: true
+    params:
+      thinkingConfig:
+        thinkingBudget: 2048
     rpm_limit: 15
     open_duration_s: 120
   openrouter-free:
@@ -1011,15 +1020,24 @@ call_sites:
       learned rules (validated in code before storing)
   # The inbox second opinion (#2802): a second model's recommendation on each
   # evaluation that passes its URL checks, written into the response file only.
-  # API only and never paid (owner, 2026-12-21: Helium first, then the free
-  # Gemini default). Note: if gemini-free moves to Helium too, both hops share
-  # one model's free quota, and the second hop then covers only a timeout.
+  # API only and never paid. Helium first, then gpt-oss-120b (2026-12-31).
+  # gemini-free is the same model as Helium on the same key and quota, so it
+  # could never cover a Helium timeout or quota refusal (MEASURED 2026-12-27..29:
+  # 3 of 5 live passes skipped it, daily budget spent). gpt-oss-120b (groq-free,
+  # low reasoning effort) is a different model, but its daily budget is shared
+  # with the other call sites that list groq-free, and Groq refuses a prompt over
+  # 8,000 tokens a minute (two or more full pages); it answered this call site's
+  # one-page prompt 2 of 2 times. NVIDIA NIM stays
+  # out of shipped chains (its free tier may use what it receives); an install
+  # may add nvidia-nim-nemotron-ultra (2 of 2 on the same prompt) between the
+  # two in its local overlay. The response file names the model that answered.
   inbox_second_opinion:
     chain:
     - gemini-helium
-    - gemini-free
+    - groq-free
     default_paid: false
     never_pays: true
+    retry_profile: second_opinion
     dispatch: api
     description: Second, independent recommendation on each inbox evaluation, from
       the item's source pages and the evaluation's facts
@@ -1401,6 +1419,18 @@ retry:
     base_delay_ms: 300
     max_delay_ms: 5000
     max_total_s: 100
+  # The inbox second opinion hands its first attempt the pass's remaining time
+  # less 40 s for the backups (inbox/second_opinion.py). Every attempt gets
+  # that same timeout, so a retry of a provider failing slowly (a 503 after
+  # long thinking) would spend the backups' turn and the pass deadline would
+  # cancel it before the chain advanced, recording nothing. One attempt per
+  # provider, like desk_interactive. max_total_s is not the bound here (the
+  # pass's own deadline is) and must not end the walk before the backups run.
+  second_opinion:
+    max_retries: 0
+    base_delay_ms: 300
+    max_delay_ms: 5000
+    max_total_s: 300
   # The session observer runs inside a 240s run budget
   # (memory/session_observer.py MAX_PROCESSING_TIME_S) and wraps each
   # route_call in what is left of it. The router records a provider's

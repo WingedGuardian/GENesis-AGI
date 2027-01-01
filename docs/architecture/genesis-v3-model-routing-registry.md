@@ -250,9 +250,11 @@ Priority order for Bucket 2 tasks. Prefer stronger models at the same cost.
   use for review or assessment tasks.
 - **Owner exception (2026-12-22):** the inbox second opinion
   (`inbox_second_opinion`, #2802) is a judgement call site the owner chose to
-  run on free Gemini models: a Gemini Helium provider with its default thinking,
-  then the free Gemini default. Its answer only sits beside the evaluator's in
-  the response file, and each rendered section names the model that wrote it.
+  run on free models: Gemini Helium at medium thinking, then gpt-oss-120b
+  (Groq, a different model whose daily budget other call sites share) as a
+  backup (2026-12-31); an install's overlay may add NVIDIA's Nemotron Ultra
+  between them. Its answer only sits beside the evaluator's in the response
+  file, and each rendered section names the model that wrote it.
 
 ### 5. OpenRouter Free — 29 Models
 

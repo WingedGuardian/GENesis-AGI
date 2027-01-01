@@ -78,8 +78,10 @@ or reliable memory extraction.
 An evaluation that passes its URL checks gets a second, independent
 recommendation (#2802), rendered by the monitor as a `### Second opinion`
 section at the end of the response file. A second model (the
-`inbox_second_opinion` routing call site: a Gemini Helium provider with its
-default thinking, then the free Gemini default; API only, never paid) reads the
+`inbox_second_opinion` routing call site: Gemini Helium at medium thinking, then
+gpt-oss-120b on Groq at low reasoning effort, whose free daily budget other call
+sites share, with NVIDIA's Nemotron Ultra between them where an install's routing
+overlay adds it; API only, never paid) reads the
 item's source pages through the `web_fetch` path, the owner's note, and the
 evaluation's facts: the primer, `### Evidence`, and the overlap table without
 its Gap column. The Gap column is found by its header, so the other columns go
@@ -130,9 +132,17 @@ above.
 **What turning it on sends, and where.** It is on by default. Each completed
 evaluation sends the owner's note, the evaluation's facts and the fetched pages,
 after the scrub above, to the `inbox_second_opinion` call site: Google Gemini on
-the configured API key. On Google's free tier, Google may use requests to
-improve its products. Set `second_opinion_enabled: false` in the inbox config,
-or point the call site at another provider, to change that.
+the configured API key, or, when Gemini fails, Groq (and NVIDIA's API catalog
+where an overlay adds it). On Google's free tier Google may use requests to
+improve its products, and NVIDIA's free trial terms let NVIDIA use inputs to
+improve its models; Groq's published data policy (checked 2026-12-31) keeps no inputs by default. Set `second_opinion_enabled: false` in the
+inbox config, or point the call site at other providers, to change that.
+
+**Which model answered.** The section names the route and the model that wrote
+it, and each pass emits one `second_opinion.pass` inbox event (route, model and
+outcome: "answered" or the reason there is no answer), so the split between
+Helium and its backups can be counted. The first model's attempt gets the
+pass's remaining time less 40 s (but at least 30 s); the backups keep the rest.
 
 Only the response file carries the section. The URL checks, follow-ups, the
 build lane, the baseline, triage and memory extraction read the evaluation

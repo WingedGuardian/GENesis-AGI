@@ -424,6 +424,27 @@ async def run_one_batch(
             output_text, opinion, evaluation_model
         )
         second_model = opinion.config_model if opinion is not None else None
+        _bus = getattr(monitor, "_event_bus", None)
+        if opinion is not None and _bus:
+            from genesis.observability.types import Severity, Subsystem
+
+            # One event per pass, countable later (which route and model
+            # answered, or why none did). Only routing names and fixed
+            # reasons: never the item, the facts or the pages.
+            outcome = "answered" if opinion.opinions else (opinion.reason or "no answer")
+            try:  # telemetry: never in the way of the response write
+                await _bus.emit(
+                    Subsystem.INBOX,
+                    Severity.INFO,
+                    "second_opinion.pass",
+                    f"Second opinion: {outcome} ({opinion.route or 'no route'})",
+                    batch_id=batch_id,
+                    route=opinion.route,
+                    model=opinion.config_model,
+                    outcome=outcome,
+                )
+            except Exception:
+                logger.warning("Inbox second opinion: pass event not recorded", exc_info=True)
 
     # Response file: one per batch -> numbered Genesis-N sibling
     # (item_count=1 selects the sibling-naming path in the writer).

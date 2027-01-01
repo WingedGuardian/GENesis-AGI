@@ -48,9 +48,15 @@ logger = logging.getLogger("genesis.inbox.second_opinion")
 CALL_SITE = "inbox_second_opinion"
 HEADING = "### Second opinion"
 #: D6: the pass runs under the monitor's check lock, so a hung fetch or call
-#: would stop all inbox scanning. Each routed attempt is already capped at
-#: 120 s by the router; page fetches take seconds.
+#: would stop all inbox scanning. Page fetches take seconds.
 BOUND_S = 300.0
+#: The first model's attempt gets the pass's remaining time less this (but at
+#: least MIN_ATTEMPT_S), so the backups still have a turn; each answered in
+#: 7-17 s (measured 2026-12-31).
+#: The router's default 120 s attempt cap cut off Helium in 3 of 5 live passes.
+BACKUP_RESERVE_S = 40.0
+#: Floor for one attempt's timeout when the fetches used most of the pass.
+MIN_ATTEMPT_S = 30.0
 #: D9: per page, so one long page cannot crowd out the rest of the prompt.
 PAGE_CHARS = 20_000
 #: AM-6: every URL is fetched, in batches of at most this many (no cap).
@@ -59,8 +65,10 @@ BATCH = 5
 #: BOUND_S; URLs not reached are listed. 150 s is five fetch-heavy batches'
 #: worth of the seconds real pages take, and leaves 150 s for the call.
 FETCH_BUDGET_S = 150.0
-#: D8: thinking stays on, and its tokens count against this.
-TOKENS_PER_ITEM = 4096
+#: D8: thinking stays on, and its tokens count against this. Medium thinking
+#: spends up to 2,048 of them (the provider's budget), the answer the rest;
+#: at 4,096 the default level left no room and the answer was cut off.
+TOKENS_PER_ITEM = 8192
 
 #: AM-24: a model name a split line or a follow-up may show. It comes from
 #: our own configuration, never from a provider (D5), and is still checked:
@@ -232,7 +240,14 @@ async def run(
     deadline = asyncio.timeout(bound_s)
     try:
         async with deadline:
-            opinion = await _api_route(router, items, item_content, fetch or _fetch_pages, egress)
+            opinion = await _api_route(
+                router,
+                items,
+                item_content,
+                fetch or _fetch_pages,
+                egress,
+                deadline.when(),
+            )
     except TimeoutError as exc:
         # Only this pass's own deadline is "timed out"; a TimeoutError a
         # library raised inside the route is an error like any other.
@@ -254,7 +269,7 @@ async def run(
     return opinion
 
 
-async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinion:
+async def _api_route(router, items, item_content, fetch, egress, deadline_at) -> SecondOpinion:
     egress = egress if egress is not None else _make_egress()
     if not egress.ready:
         # No known values, no scrubber, or a policy that changed since load.
@@ -266,6 +281,7 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
     if head is None:
         return SecondOpinion(reason="outbound scan")
     pages, notes = await _sources(item_content, fetch, egress)
+    remaining = deadline_at - asyncio.get_running_loop().time()
     result = await router.route_call(
         CALL_SITE,
         [
@@ -277,6 +293,7 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
         suppress_dead_letter=True,
         response_format={"type": "json_object"},
         max_tokens=TOKENS_PER_ITEM * len(items),
+        timeout=max(MIN_ATTEMPT_S, remaining - BACKUP_RESERVE_S),
     )
     route = f"API ({result.provider_used})" if result.provider_used else "API"
     model = result.served_model or result.model_id
@@ -284,7 +301,9 @@ async def _api_route(router, items, item_content, fetch, egress) -> SecondOpinio
         return SecondOpinion(route="API", reason="every route failed", pages=notes)
     parsed = await _parse(result.content or "", items, egress)
     if isinstance(parsed, str):
-        return SecondOpinion(route=route, model=model, reason=parsed, pages=notes)
+        return SecondOpinion(
+            route=route, model=model, config_model=result.model_id, reason=parsed, pages=notes
+        )
     opinions, unanswered = parsed
     return SecondOpinion(
         opinions=opinions,
