@@ -26,8 +26,8 @@ Probe guardrails (all real ``recall`` params):
 - ``rerank_timeout_s`` bounds the cross-encoder stage; ``max_probes`` caps work.
 
 Fail-closed: an empty/too-small golden set → ``unknown`` (needs setup, not
-alarmed); a retriever that is absent or raises → ``unknown`` (a measurement
-failure must not read as recall degradation).
+alarmed). Only measured cases count toward hit rate and mean reciprocal rank.
+Unless a majority of attempted cases were measured, health stays ``unknown``.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ _DEFAULT_GOLDEN = Path.home() / ".genesis" / "eval" / "golden" / "memory_integri
 @dataclass
 class RecallProbeResult:
     status: str  # healthy | degraded | unknown
-    probes_total: int = 0
+    probes_total: int = 0  # measured cases, excluding failures
     probes_hit: int = 0
     hit_rate: float | None = None
     mean_rr: float | None = None
@@ -55,6 +55,8 @@ class RecallProbeResult:
     details: list[dict] = field(default_factory=list)
     unknown_reason: str | None = None
     duration_ms: int = 0
+    # In-memory cause for job monitoring only. Never persist it in probe details.
+    failure: Exception | None = field(default=None, repr=False, compare=False)
 
 
 def load_golden_set(path: Path | str | None = None) -> list[dict]:
@@ -90,6 +92,20 @@ def load_golden_set(path: Path | str | None = None) -> list[dict]:
     return cases
 
 
+async def _recall_with_retry(retriever, query: str, **kwargs):
+    """Retry once on a timeout, including one wrapped by the Qdrant client."""
+    try:
+        return await retriever.recall(query, **kwargs)
+    except Exception as exc:
+        import httpx
+        from qdrant_client.http.exceptions import ResponseHandlingException
+
+        source = exc.source if isinstance(exc, ResponseHandlingException) else exc
+        if not isinstance(source, (TimeoutError, httpx.TimeoutException)):
+            raise
+    return await retriever.recall(query, **kwargs)
+
+
 async def run_recall_probe(
     *,
     db,
@@ -120,7 +136,6 @@ async def run_recall_probe(
     if len(golden) < min_golden_for_status:
         return RecallProbeResult(
             status="unknown",
-            probes_total=len(golden),
             unknown_reason="golden_set_too_small",
             duration_ms=_elapsed(),
         )
@@ -129,9 +144,12 @@ async def run_recall_probe(
     details: list[dict] = []
     hits = 0
     rr_sum = 0.0
+    measured = 0
+    first_error = None
     for case in cases:
         try:
-            results = await retriever.recall(
+            results = await _recall_with_retry(
+                retriever,
                 case["query"],
                 limit=probe_limit,
                 rerank=rerank,
@@ -145,16 +163,14 @@ async def run_recall_probe(
                 skip_writeback=lambda _r: True,
             )
         except Exception as exc:
-            # A measurement failure (provider/rerank/DB outage) must NOT be
-            # scored as a recall miss — that would fabricate degradation. Abort
-            # the whole run to 'unknown', consistent with the checker's stance.
-            logger.warning("recall_probe: recall() failed — reporting unknown", exc_info=True)
-            return RecallProbeResult(
-                status="unknown",
-                probes_total=len(cases),
-                unknown_reason=f"recall_error: {type(exc).__name__}",
-                duration_ms=_elapsed(),
-            )
+            # A measurement failure must never count as a recall miss.
+            if first_error is None:
+                first_error = exc
+            error = type(exc).__name__
+            logger.warning("recall_probe: unmeasured case (%s)", error)
+            details.append({"id": case["id"], "hit": None, "rank": None, "error": error})
+            continue
+        measured += 1
         retrieved = [str(r.memory_id) for r in results]
         expected = set(case["expected"])
         rank: int | None = None
@@ -168,9 +184,31 @@ async def run_recall_probe(
             rr_sum += 1.0 / rank
         details.append({"id": case["id"], "hit": hit, "rank": rank})
 
-    total = len(cases)
-    hit_rate = hits / total if total else 0.0
-    mean_rr = rr_sum / total if total else 0.0
+    if not measured:
+        reason = f"recall_error: {details[0]['error']}" if details else "no_probes"
+        return RecallProbeResult(
+            status="unknown",
+            details=details,
+            unknown_reason=reason,
+            failure=first_error,
+            duration_ms=_elapsed(),
+        )
+    hit_rate = hits / measured
+    mean_rr = rr_sum / measured
+
+    # If at least as many cases failed as completed, keep the measurements
+    # but do not let the surviving sample set a baseline or change an alert.
+    if measured * 2 <= len(cases):
+        return RecallProbeResult(
+            status="unknown",
+            unknown_reason="insufficient_measurements",
+            probes_total=measured,
+            probes_hit=hits,
+            hit_rate=hit_rate,
+            mean_rr=mean_rr,
+            details=details,
+            duration_ms=_elapsed(),
+        )
 
     # Trailing baseline over PRIOR non-unknown runs (current run not yet stored).
     from genesis.db.crud import memory_integrity as mi_crud
@@ -187,7 +225,7 @@ async def run_recall_probe(
 
     return RecallProbeResult(
         status=status,
-        probes_total=total,
+        probes_total=measured,
         probes_hit=hits,
         hit_rate=hit_rate,
         mean_rr=mean_rr,

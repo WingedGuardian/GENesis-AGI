@@ -7,11 +7,11 @@ row of `--check-pr`, never a block). This module is that reading, so nothing els
 re-derives it.
 
 The body is read AS IT RENDERS: the caller passes a CommonMark parse function (the
-merge gate's `_rework_markdown().parse`, the parser its rework row uses), and this
-module walks the block tokens. A line reader once stood here and misread a heading
-inside a list item, a nested heading and a comment opener in inline code, each a
-construct only a parser knows (owner decision 3f25da1f). This module loads no
-parser itself.
+merge gate passes the parser its rework row uses, through its per-report parse
+memo, so one body is parsed once), and this module walks the block tokens. A
+line reader once stood here and misread a heading inside a list item, a nested
+heading and a comment opener in inline code, each a construct only a parser
+knows (owner decision 3f25da1f). This module loads no parser itself.
 
 Rules:
   * A section is an ATX heading of level 2 to 6 at the top level of the body (not

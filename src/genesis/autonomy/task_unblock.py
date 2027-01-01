@@ -6,7 +6,9 @@ card whose buttons depend on the blocker's ``kind`` (owner ruling):
 
 - ``question`` (a step reported blocked): Retry + Cancel. Retry re-runs the
   step from its start without an answer.
-- ``review_error`` (the verify-phase reviewer errored): Resume + Cancel.
+- ``review_error`` (the verify-phase reviewer errored, or a review fixup
+  blocked; a fixup has no step row, so either resume runs the review again):
+  Resume + Cancel.
 - ``step_failed`` (the step's session reported failed, so it may have done
   part of its work): Cancel only.
 - ``gate``, or no kind (a blocker written before kinds existed): Cancel only,

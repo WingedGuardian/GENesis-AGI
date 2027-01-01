@@ -76,6 +76,10 @@ _TOOL_MODULES_NOT_SERVED_BY_MCP = {
     # registered on an object of its own, never on health. The standalone MCP
     # bootstrappers do not import this module.
     "genesis.mcp.health.user_job_tools",
+    # Started only as a stdio process of its own by the Antigravity CLI run
+    # (util/agy_cli.py), on its own FastMCP object with two tools, never on
+    # health. No real server bootstrapper imports it.
+    "genesis.mcp.web_only",
 }
 
 

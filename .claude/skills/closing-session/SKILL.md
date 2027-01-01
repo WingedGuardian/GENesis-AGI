@@ -102,6 +102,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**It does not weaken a gate to get past it.** A gate that keeps blocking is evidence about the change, not an obstacle to route around. Approval gates and round caps are never downgrade candidates." (see "Hard constraints")
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
 - "Only the owner starts or restarts this loop, by explicit instruction at that moment. A session never starts one on its own: not from an earlier yes, a plan step or a ledger row, and not after the loop stops." (see "Standing mode")
+- "The sort covers the whole closing set on every pass, not only what changed." (see "Standing mode")
 - "If the live labels include `parked`, do not act, even if the cached worklist or fresh gate says `ready`. Continue only after a maintainer explicitly resumes it by removing `parked`; then re-read the live labels and rerun the gate before acting." (see "Working the queue")
 - "**A turn does not end while an agent step is open**, except to wait for the owner's answer or at a stop the zero-drop rule allows; a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
 - "**A clean result is not enough on its own.** Before any marker is posted, a SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify agent output")." (see "2. Branch on the verdict")
@@ -1707,9 +1708,9 @@ neither blocks opening).
    turn does not end while an agent step is open**, except to wait for the
    owner's answer or at a stop the zero-drop rule allows; a session that stops
    with items still waiting outside leaves the stopping handoff row "When to
-   DRIVE a Merge" describes. In Standing mode, a PR with an agent step still
-   open counts as changed for the next pass, so an open step is never dropped
-   because the PR went quiet.
+   DRIVE a Merge" describes. In Standing mode the sort covers every PR in the
+   closing set on every pass ("Standing mode"), so an open step is never
+   dropped because the PR went quiet.
 7. **A PR that reaches its terminal round is put to the owner in that pass**
    (owner, 2026-12-22). The terminal round is round 4, or round 2 in the
    gate-fix lane, where the merge head is the confirmed head. In the pass it
@@ -1768,9 +1769,10 @@ neither blocks opening).
    unchanged PRs stay out, except for what is always named: open ledger rows,
    first and by name; each PR waiting on an outside event your own step
    started, one line naming the event; any stop that leaves a handoff row; any
-   refused or failed step; and step 8's note when gate code is on `live`. A
-   pass in which nothing changed and nothing needs the owner says so in one
-   line, which still names those.
+   refused or failed step; each PR newly held, or held for a new reason
+   ("Standing mode"); and step 8's note when gate code is on `live`. A pass in
+   which nothing changed, nothing needs the owner and no PR in the closing set
+   has an agent step open says so in one line, which still names those.
 
 ### Standing mode (Claude Code only)
 
@@ -1789,15 +1791,41 @@ fields; it does not replace those checks.
 Each pass reads the queue with ONE listing (`gh pr list --state open --json
 number,isDraft,updatedAt,headRefOid,statusCheckRollup`, with a limit above the
 queue size, reconciled against an independent count as step 1 says; drafts stay
-out of the closing set) and acts only on PRs that changed since the previous
-wake (a PR with an agent step still open counts as changed: "Working the
-queue", step 6): `updatedAt` later than it (a new head or review), or a check that finished
+out of the closing set), and sorts every PR in the closing set into three
+groups, plus PRs held as below: an agent step is open ("Working the queue", step 6), it waits on an
+outside event, or it waits on an owner decision. The sort covers the whole closing set on every pass, not only
+what changed. The loop's first pass, and the first pass after a compaction,
+reads every PR in the closing set in full and sorts it. Later passes keep that
+sort, re-read in full each PR that changed since the previous wake, and carry
+every PR holding an agent step or an owner decision onto the new list. A PR
+that was already waiting on this session when the loop started does not change
+on its own, so a filter on change alone never shows it: on 2026-12-31 the
+outside contributions #6247, #6250, #6251 and #6257, two of them carrying a
+direct question to the maintainer, went unseen for about a day under a loop
+that read only the PRs updated since its last wake (READ, that session's own
+transcript). Step 6's list of agent steps defines the first group. On a quiet
+PR, signs that it belongs there include a review finding with no reply; the
+newest comment from the PR's author, or from its builder on a Devin-built PR,
+with no maintainer answer after it (the answer goes through `(aside)` or
+`scripts/contributor_comment.py` as the rules above require); no review at a
+head pushed after the PR opened, and none requested since that push (Codex
+reviews the opening head on its own), where the PR's own rules allow a request
+now; no delivery read
+that exists at the head or carries to it ("1a"); and a finding the author calls
+fixed with no maintainer `Fixed in` reply. Each step those signs show is done in the pass
+that finds it, under every rule step 6 lists. A step that needs the owner's
+yes is sorted as an owner decision and asked in step 3's batch. A PR that is
+`parked`, or that a live session owns, is held: step 9 names it in the first
+report after it becomes held and again only when the reason changes. A full
+read is the PR's comments, reviews and delivery marker; `--check-pr` still runs
+only for a PR about to be acted on (step 1). Change since the previous wake decides which PRs waiting outside get read
+again in full: `updatedAt` later than it (a new head or review), or a check that finished
 after it (a check run's `completedAt`, a commit status's `startedAt` in
 `statusCheckRollup`). Finished checks do not move `updatedAt`: MEASURED
 2026-11-08, a check completed at 01:30:58Z on a PR whose `updatedAt` stayed
-01:01:05Z. The listing is the cheap read; what it rules out is the
+01:01:05Z. The listing is the cheap read; what the change filter rules out is the
 unprompted per-PR watching that "When to DRIVE a Merge" defines, and re-requesting
-review with nothing new pushed. Owner questions are still batched across PRs
+review with nothing new pushed. The change filter never rules out an agent step. Owner questions are still batched across PRs
 (step 3 above). Merge, gate and deploy rules are unchanged, including the deploy
 owed after merging a host-path PR. The validator's per-pass limits
 (validating-merges, "Standing mode") do not apply here. A second opinion inside
