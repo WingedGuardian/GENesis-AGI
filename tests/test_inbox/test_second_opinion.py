@@ -164,7 +164,7 @@ async def test_the_call_is_the_spec_call():
     assert site == "inbox_second_opinion"
     assert kwargs["suppress_dead_letter"] is True  # A-9: no dead-letter replay
     assert kwargs["response_format"] == {"type": "json_object"}
-    assert kwargs["max_tokens"] == 4096
+    assert kwargs["max_tokens"] == 8192
     assert messages[0]["role"] == "system" and "untrusted" in messages[0]["content"]
 
 
@@ -173,7 +173,42 @@ async def test_two_items_get_two_items_worth_of_tokens():
     second = EVAL.split("## ", 1)[1].replace(URL, "https://example.com/other")
     router = FakeRouter(json.dumps({"items": []}))
     await _run(router, EVAL + "\n## " + second)
-    assert router.calls[0][2]["max_tokens"] == 8192
+    assert router.calls[0][2]["max_tokens"] == 16384
+
+
+@pytest.mark.asyncio
+async def test_the_first_attempt_gets_the_pass_time_less_the_backups_reserve():
+    """The router's 120 s default attempt cap cut Helium off in live passes: the
+    attempt gets what is left of the pass, less the backups' turn."""
+    router = FakeRouter()
+    await _run(router, bound_s=300)
+    timeout = router.calls[0][2]["timeout"]
+    assert 300 - so.BACKUP_RESERVE_S - 5 < timeout <= 300 - so.BACKUP_RESERVE_S
+
+
+def test_the_chain_is_helium_then_a_free_backup_with_its_own_quota():
+    """2026-12-31. gemini-free is the same model, key and quota as Helium, so as
+    a second hop it could never cover a Helium timeout or quota refusal. An
+    install may add NVIDIA's Nemotron in its overlay; the shipped chain holds no
+    NVIDIA provider (test_config_invariants)."""
+    from genesis.routing.config import load_config_from_string
+
+    shipped = Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml"
+    cfg = load_config_from_string(shipped.read_text(), check_api_keys=False)
+    site = cfg.call_sites[so.CALL_SITE]
+    assert site.chain == ["gemini-helium", "groq-free"]
+    assert site.never_pays and all(cfg.providers[p].is_free for p in site.chain)
+    # Every attempt gets the same timeout, so a retry would spend the backups'
+    # turn: one attempt per provider, and no router cap shorter than the pass.
+    profile = cfg.retry_profiles[site.retry_profile]
+    assert profile.max_retries == 0 and profile.max_total_s >= so.BOUND_S
+
+
+@pytest.mark.asyncio
+async def test_a_pass_short_of_time_still_gives_one_attempt_its_floor():
+    router = FakeRouter()
+    await _run(router, bound_s=45)
+    assert router.calls[0][2]["timeout"] == so.MIN_ATTEMPT_S
 
 
 @pytest.mark.asyncio
@@ -585,6 +620,77 @@ async def test_an_unreadable_recommendation_still_writes_the_response(db, inbox_
     assert written == [UNREADABLE_EVAL] and router.calls == []
 
 
+class _Bus:
+    def __init__(self):
+        self.events: list[tuple] = []
+
+    async def emit(self, subsystem, severity, event_type, message, **details):
+        self.events.append((event_type, message, details))
+
+
+@pytest.mark.asyncio
+async def test_each_pass_records_which_route_and_model_answered(db, inbox_dir):
+    """One event per pass, countable later; it carries routing names and the
+    outcome only, never the item or the pages."""
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+    mon._event_bus = bus = _Bus()
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    passes = [e for e in bus.events if e[0] == "second_opinion.pass"]
+    assert len(passes) == 1
+    _, message, details = passes[0]
+    assert details["route"] == "API (gemini-helium)" and details["model"] == "gemini-helium"
+    assert details["outcome"] == "answered"
+    assert "PAGEMARK" not in message + json.dumps(details)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_with_no_answer_records_why(db, inbox_dir):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter(success=False))
+    mon._event_bus = bus = _Bus()
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    passes = [e for e in bus.events if e[0] == "second_opinion.pass"]
+    assert [p[2]["outcome"] for p in passes] == ["every route failed"]
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_answer_still_records_which_model_gave_it(db, inbox_dir):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter("not json"))
+    mon._event_bus = bus = _Bus()
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    passes = [e for e in bus.events if e[0] == "second_opinion.pass"]
+    assert [(p[2]["outcome"], p[2]["model"]) for p in passes] == [
+        ("unparseable answer", "gemini-helium")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_pass_event_never_stops_the_response(db, inbox_dir):
+    mon, written = _monitor(db, inbox_dir, EVAL, router=FakeRouter())
+
+    class Broken(_Bus):
+        async def emit(self, subsystem, severity, event_type, message, **details):
+            if event_type == "second_opinion.pass":
+                raise RuntimeError("bus down")
+            await super().emit(subsystem, severity, event_type, message, **details)
+
+    mon._event_bus = Broken()
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    assert len(written) == 1 and so.HEADING in written[0]
+
+
+@pytest.mark.asyncio
+async def test_no_pass_records_no_event(db, inbox_dir):
+    mon, _ = _monitor(db, inbox_dir, EVAL, router=FakeRouter(), enabled=False)
+    mon._event_bus = bus = _Bus()
+    (inbox_dir / "Note.md").write_text(NOTE)
+    await mon.check_once()
+    assert not [e for e in bus.events if e[0] == "second_opinion.pass"]
+
+
 @pytest.mark.asyncio
 async def test_setting_on_appends_the_section_after_the_untouched_text(db, inbox_dir):
     """A-2."""
@@ -695,8 +801,9 @@ async def test_an_exhausted_chain_writes_no_dead_letter_row(db, monkeypatch):
     from genesis.routing.router import Router
     from genesis.routing.types import CallResult
 
-    # Providers without a key are disabled at load: give the google ones a dummy.
-    monkeypatch.setenv("API_KEY_GOOGLE", "test-key")
+    # Providers without a key are disabled at load: give every hop's a dummy.
+    for name in ("API_KEY_GOOGLE", "API_KEY_GROQ"):
+        monkeypatch.setenv(name, "test-key")
     cfg = load_config(Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml")
     hops = cfg.call_sites[so.CALL_SITE].chain
 
