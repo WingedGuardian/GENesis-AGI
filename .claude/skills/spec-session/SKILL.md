@@ -75,7 +75,7 @@ that has outgrown the entry stops and goes to the owner.
    `<today>-<topic>-design.md` in the specs folder (`~/.genesis/output/specs`),
    the only place a spec goes, and writes its header with `status: draft`.
    Change a header field only with
-   `scripts/spec_header.py set <spec> <field> <value>`. Header lines are
+   `python3 scripts/spec_header.py set <spec> <field> <value>`. Header lines are
    written by sessions with this command, never by the owner; write `parked`
    only on the owner's word in conversation. A revision too large for an
    amendment is a new spec created with `new`, and the old spec's status
@@ -105,7 +105,7 @@ that has outgrown the entry stops and goes to the owner.
    "Architecture Review"). Re-derive its findings before folding them in, then
    run step 4 again.
 6. **Get the owner's approval**, then set the status with
-   `spec_header.py set <spec> status "approved <date> (<owner's words>)"`.
+   `python3 scripts/spec_header.py set <spec> status "approved <date> (<owner's words>)"`.
    A status counts by its first word.
 7. **Save the final analysis report**: run `spec-analyze.md` once more on the
    approved text and save it once as `<spec stem>.approved.analysis.md`, never

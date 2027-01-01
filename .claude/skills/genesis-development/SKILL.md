@@ -237,7 +237,7 @@ firmware). It never covers a setting or a config file.
 
 A multi-purpose session follows the spec and build rules for the work in
 hand. Specs go only in the specs folder (`~/.genesis/output/specs`, created
-with `scripts/spec_header.py new`), plans only in the plans folder
+with `python3 scripts/spec_header.py new`), plans only in the plans folder
 (`~/.claude/plans`), and handoffs only in the handoffs folder
 (`~/.genesis/output/handoffs`).
 

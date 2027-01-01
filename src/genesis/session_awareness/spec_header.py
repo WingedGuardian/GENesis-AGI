@@ -27,6 +27,7 @@ import fcntl
 import os
 import re
 import secrets
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -165,11 +166,15 @@ def parse_verified(value: str | None) -> Verified:
     if not (raw.startswith("/") or raw.startswith("~/")):
         return Verified(False, "evidence path is not absolute or ~/")
     evidence = Path(os.path.expanduser(raw))
+    # stat() rather than is_file(): from Python 3.14 is_file() answers False for
+    # every OSError, which would report an unreadable file as missing.
     try:
-        exists = evidence.is_file()
+        mode = evidence.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return Verified(False, "evidence file does not exist")
     except OSError:
         return Verified(False, "evidence file cannot be read")
-    if not exists:
+    if not stat.S_ISREG(mode):
         return Verified(False, "evidence file does not exist")
     return Verified(True, None, deadline, evidence)
 
@@ -272,7 +277,7 @@ def _held_or_temporary(path: Path) -> str | None:
 
 def check_value(field: str, value: str) -> None:
     """Refuse a value the header command must not write (spec AM-2)."""
-    if not _SETTABLE_FIELD.match(field):
+    if not _SETTABLE_FIELD.fullmatch(field):
         raise SpecHeaderError(f"not a header field name: {field!r}")
     if "\n" in value or "\r" in value:
         raise SpecHeaderError("a header value is one line")
@@ -429,7 +434,7 @@ def set_field(name: str, field: str, value: str | None, *, folder: Path | None =
         raise SpecHeaderError(f"the specs folder does not exist: {folder}")
     if value is not None:
         check_value(field, value)
-    elif not _SETTABLE_FIELD.match(field):
+    elif not _SETTABLE_FIELD.fullmatch(field):
         raise SpecHeaderError(f"not a header field name: {field!r}")
     with _FolderLock(folder):
         _sweep_leftover_temps(folder, time.time())
@@ -464,14 +469,16 @@ def new_spec(
 ) -> Path:
     """Create ``<today>-<topic>-design.md`` in the specs folder, refusing an existing name."""
     folder = folder or specs_dir()
-    if not _TOPIC.match(topic):
+    if not _TOPIC.fullmatch(topic):
         raise SpecHeaderError(
             "the topic is lower-case letters, digits and hyphens, starting with a letter or digit"
         )
     if not title.strip() or "\n" in title or "\r" in title:
         raise SpecHeaderError("the title is one non-empty line")
-    if not folder.is_dir():
-        raise SpecHeaderError(f"the specs folder does not exist: {folder}")
+    try:
+        folder.mkdir(parents=True, exist_ok=True)  # the first spec on an install
+    except OSError as exc:
+        raise SpecHeaderError(f"the specs folder cannot be created: {folder} ({exc})") from exc
     day = (today or datetime.now(UTC).date()).isoformat()
     name = f"{day}-{topic}-design.md"
     body = f"---\nstatus: draft\nupdated: {day}\n---\n\n# {title.strip()}\n"
