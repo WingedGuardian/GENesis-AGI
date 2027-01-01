@@ -1,0 +1,1 @@
+- The speech sanitizer now speaks meaning-bearing symbols instead of deleting them ("$3.15" as "3.15 dollars", "<5s" as "less than 5s"), marks truncation explicitly, and shapes proactive voice alerts with the same sanitizer.
