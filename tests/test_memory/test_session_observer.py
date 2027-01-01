@@ -1947,3 +1947,35 @@ async def test_a_settings_read_that_raises_turns_the_age_limit_off(sessions_root
     result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
 
     assert _kept(f) == [old] and result.aged_out == 0
+
+
+@pytest.mark.asyncio
+async def test_a_batch_the_egress_scrub_withholds_is_dropped_not_held(
+    sessions_root, monkeypatch, observer_config, caplog
+):
+    """AM-21: a batch every provider refused at the egress scrub is dropped and
+    counted, and is not a provider failure: the next session still sends."""
+    import genesis.memory.session_observer as mod
+    from genesis.routing.types import RoutingResult
+
+    observer_config.write_text("attempt_timeout_s: 60\n")
+    fa = _session_file(sessions_root, "sid-a", 3)
+    fb = _session_file(sessions_root, "sid-b", 3, start=10)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [fa, fb])
+    sent = _router().route_call.return_value
+    withheld = RoutingResult(
+        success=False, call_site_id="21_session_observer", attempts=2,
+        error="All providers exhausted", scrub_withheld=True,
+    )
+    router = AsyncMock()
+    router.route_call.side_effect = [withheld, sent]
+
+    with caplog.at_level("INFO", logger="genesis.memory.session_observer"):
+        result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert _kept(fa) == [] and _kept(fb) == []
+    assert result.scrub_withheld == 3
+    assert result.observations_sent == 3
+    assert result.errors == 0
+    assert "withheld 3;" in _summary(caplog)
+

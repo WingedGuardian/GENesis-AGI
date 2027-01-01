@@ -316,6 +316,20 @@ async def settings_update(domain_name: str):
                     error += "; this install has no dashboard password, so set DASHBOARD_PASSWORD first"
                 return jsonify({"error": error}), 403
 
+            # Turning the egress scrub down sends unscrubbed text to providers that
+            # may keep it (spec AM-22): only a caller that proved it is the
+            # operator. The internal bearer a background session holds does not.
+            if (
+                domain_name == "egress_scrub"
+                and changes.get("mode", "enforce") != "enforce"
+                and not has_verified_credential()
+            ):
+                error = "Turning the egress scrub down requires a signed-in dashboard session"
+                if get_dashboard_password() is None:
+                    # No password means no session can ever prove the operator.
+                    error += "; this install has no dashboard password, so set DASHBOARD_PASSWORD first"
+                return jsonify({"error": error}), 403
+
             # Before the confirmation below, so nobody is asked to confirm a save
             # that is then refused, and before any side effect.
             if _creates_gate_dirs():

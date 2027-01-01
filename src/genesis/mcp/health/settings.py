@@ -579,6 +579,21 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # re-read every 5-min tick
     ),
+    "egress_scrub": SettingsDomain(
+        name="egress_scrub",
+        description=(
+            "Egress scrub before a model call to a provider that may keep what it "
+            "receives (data_policy `trains`, or a free provider that is not "
+            "`local`). `mode`: `enforce` (default) sends scrubbed text and does not "
+            "send a call whose scrub fails; `report_only` logs what it would "
+            "replace and sends the text unchanged; `off` does nothing. An invalid "
+            "value enforces. Env kill switch GENESIS_EGRESS_SCRUB_DISABLED=1 reads "
+            "as off. Read on every call — no restart."
+        ),
+        config_filename="egress_scrub.yaml",
+        readonly=False,
+        needs_restart=False,  # read on every scrubbed call
+    ),
     "session_observer": SettingsDomain(
         name="session_observer",
         description=(
@@ -2502,6 +2517,20 @@ def _validate_provider_outage_notify(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_egress_scrub(changes: dict) -> list[str]:
+    """Validate egress-scrub setting changes (genesis.security.egress_scrub_config).
+    The runtime enforces on a bad value; this rejects bad WRITES."""
+    from genesis.security.egress_scrub_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key != "mode":
+            errors.append(f"Unknown key '{key}'. Valid: mode")
+        elif value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_session_observer(changes: dict) -> list[str]:
     """Validate session-observer setting changes (see
     genesis.memory.session_observer_config). The runtime already falls back to
@@ -2556,6 +2585,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "ledger_escalation": _validate_ledger_escalation,
     "context_injection_watch": _validate_context_injection_watch,
     "provider_outage_notify": _validate_provider_outage_notify,
+    "egress_scrub": _validate_egress_scrub,
     "session_observer": _validate_session_observer,
     "surplus_ideation_promotion": _validate_surplus_ideation_promotion,
     "memory_integrity": _validate_memory_integrity,
@@ -2783,6 +2813,19 @@ async def _impl_settings_update(
                         "error": (
                             "Turning file_viewer_secrets on requires an owner-attended session "
                             "(turning it off is always allowed)"
+                        ),
+                    }
+            if domain == "egress_scrub" and not dry_run:
+                from genesis.caller_context import caller_context
+
+                # Turning the egress scrub down sends unscrubbed text to providers
+                # that may keep it: an owner-attended session's decision only.
+                if caller_context().unsupervised_dispatched and changes != {"mode": "enforce"}:
+                    return {
+                        "domain": domain,
+                        "error": (
+                            'From an unattended session egress_scrub accepts only {"mode": '
+                            '"enforce"}; any other change requires an owner-attended session'
                         ),
                     }
             if domain == "headless_background" and not dry_run:

@@ -196,12 +196,12 @@ No routing provider uses this profile today; the routed `kimi` provider carries 
 - **Context:** 128k tokens
 - **Intelligence Tier:** A (Enterprise Compliance)
 - **Cost:** $2.00/$6.00 per MTok (input/output)
-- **Free Tier:** Mistral free tier — ALL models, 2 RPM, 1B tokens/month (see Free Tier Terms)
+- **Free Tier:** Mistral free tier, 2 RPM; which models are included varies by account (see Mistral Free Tier)
 
 **Best At:**
 1. JSON Instruction: Follows strict formatting and data schemas perfectly.
 2. Multilingual Mastery: Superior nuance in French, German, and Spanish.
-3. Data Privacy: The gold standard for secure, on-prem enterprise setups. Free tier data NOT used for training.
+3. Data Privacy: The gold standard for secure, on-prem enterprise setups. Mistral trains on API input by default (see Mistral Free Tier for the console opt-out).
 
 **Worst For:**
 - Creative Flourish: Output is often "boring," dry, and overly utilitarian.
@@ -504,11 +504,17 @@ Sources: [OpenRouter model catalog](https://openrouter.ai/api/v1/models), [MiMo 
 ### Mistral Free Tier
 - **Endpoint:** `api.mistral.ai`
 - **Setup:** Create account at console.mistral.ai — no payment required
-- **Access:** ALL Mistral models including Mistral Large 3 (strongest)
-- **Rate limits:** 2 RPM, 1B tokens/month
-- **Privacy:** Data NOT used for model training (unlike Gemini free tier)
-- 2 RPM is sufficient for scheduled background tasks that fire sequentially
-- Genesis's primary free compute source for Bucket 2 background work
+- **Access:** which models a free account may call varies by account; on one
+  measured account Mistral Large answered "not available in your subscription".
+- **Rate limits:** 2 RPM
+- **Privacy:** Mistral trains on API input by default. The account's console has
+  an opt-out for API data, separate from the chat app's. Genesis ships the
+  Mistral free providers with `data_policy: trains`, so their calls are scrubbed
+  first; an install whose account has opted out may set that provider's
+  `data_policy` to `no_train` in its local overlay
+  (`config/model_routing.local.yaml`, beside the shipped file). A hosted free provider's
+  calls are scrubbed whatever its `data_policy`; the value will order chains
+  (no-training providers first) once that ordering ships.
 
 ### Groq Free Tier
 - **Endpoint:** `api.groq.com`

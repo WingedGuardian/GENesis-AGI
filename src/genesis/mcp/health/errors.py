@@ -663,6 +663,33 @@ async def _compute_alerts(
     except Exception:
         logger.debug("ledger write-failure alert check failed", exc_info=True)
 
+    # Egress scrub (spec D25): a scrub that could not run sends nothing, so its
+    # calls fall to the next provider in each chain. Same per-process contract
+    # as the ledger alarm above: the delegate and the alert writer share the
+    # runtime process. Cleared by the next scrub that succeeds.
+    try:
+        try:
+            from genesis.security.egress_scrub import failure as egress_scrub_failure
+
+            standing = egress_scrub_failure()
+        except Exception as exc:  # the module did not load: the scrub cannot run
+            standing = {"cause": f"scrub module did not load ({type(exc).__name__})"}
+        if standing:
+            alerts.append(
+                {
+                    "id": "egress_scrub:failed",
+                    "severity": "WARNING",
+                    "message": (
+                        f"Egress scrub failing ({standing['cause']}): calls to providers "
+                        "that may keep what they receive are not sent and move to the "
+                        "next provider in each chain"
+                    ),
+                }
+            )
+            current_ids.add("egress_scrub:failed")
+    except Exception:
+        logger.debug("egress scrub alert check failed", exc_info=True)
+
     # WS-2 P2: ledger grader alarms — registry-vanished metrics (schema-vs-code
     # drift) and resolver exceptions. Same per-process counter contract as the
     # writer-hook alarm above; checked before the uninitialized-service return.

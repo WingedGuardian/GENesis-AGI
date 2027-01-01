@@ -5703,6 +5703,26 @@ verified: 9a95483a8e7f 2026-10-09
   provider override can still lead with Pro. Standalone single-provider defaults
   and the sole validated novelty suppressor retain Pro. Model identity remains
   recorded per judgment; comparisons across providers require that attribution.
+- **Egress scrub (2026-12-31)**: every free provider carries `data_policy`
+  (`local`, `no_train`, `trains`; a free provider with none, an unknown value,
+  or `local` on a hosted type reads as `trains`). `LiteLLMDelegate.call`
+  scrubs a copy of the messages before a call to a `trains` provider or any
+  free provider that is not `local` (`security/egress_scrub.scrub_for_egress`):
+  secrets.env values, credentials and card numbers are replaced for good;
+  locations, emails, phone numbers, private addresses, SSNs, the install's
+  release fingerprints and the names in `~/.genesis/config/SCRUB_NAMES.txt`
+  become per-call placeholders that are put back in the answer. A credential,
+  known value or card still present after the scrub, in the text or its
+  decoded form, withholds the call (400, `reached_provider=False`,
+  `CallResult.scrub_refused`, `scrub_withheld`): no breaker, ledger or activity
+  mark; the router skips the other scrubbed providers and tries the rest;
+  a call every provider withheld logs a WARNING `scrub_withheld` event and
+  writes no failed run; `RoutingResult.scrub_withheld` says every attempted provider
+  refused it, and the session observer then drops and counts that batch. A
+  scrub that cannot run sends nothing and raises the `egress_scrub:failed`
+  health alert until the next scrub succeeds. Settings domain `egress_scrub`
+  (`mode`: `enforce` | `report_only` | `off`, invalid enforces), env kill
+  switch `GENESIS_EGRESS_SCRUB_DISABLED=1`.
 - **Free Groq lanes (2026-12-30)**: three Groq free-tier models, each its own
   provider entry at 10 requests a minute, 100 a day and 200,000 tokens a day:
   `groq-free` (gpt-oss-120b), `groq-qwen-free` (qwen3.8-27b) and

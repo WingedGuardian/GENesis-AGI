@@ -103,6 +103,14 @@ class BudgetStatus(StrEnum):
     EXCEEDED = "exceeded"
 
 
+def scrub_required(data_policy: str | None, is_free: bool) -> bool:
+    """Whether a call to a provider is scrubbed before it is sent (spec AM-7):
+    one that may keep what it receives, or any free provider not on this
+    machine. The one statement of the rule; the delegate and the overlay
+    fallback both read it."""
+    return data_policy == "trains" or (is_free and data_policy != "local")
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     name: str
@@ -140,6 +148,11 @@ class ProviderConfig:
     # budget splits across counters and neither trips.
     rpd_limit: int | None = None
     tpd_limit: int | None = None
+    # What the provider may do with what it receives: "local" (stays on this
+    # machine), "no_train" or "trains". None only on a provider not marked
+    # free that sets none. The delegate scrubs the messages before a call to a
+    # "trains" provider, and to a free provider that is not "local".
+    data_policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +220,11 @@ class CallResult:
     # must not count those: the vendor never saw the request. Defaults True so
     # every existing construction keeps its meaning (Codex P2, PR #1624).
     reached_provider: bool = True
+    # The egress scrub sent nothing: it could not run, or withheld the text.
+    scrub_refused: bool = False
+    # The egress scrub ran and kept this call's text from leaving (spec AM-20);
+    # the same text is withheld from every provider the scrub covers.
+    scrub_withheld: bool = False
     # The model id the provider reports having served (``response.model``).
     # Differs from the configured id on floating routes (e.g. an OpenRouter
     # ``~…-latest`` alias), and for dated snapshots; None when not reported.
@@ -225,6 +243,9 @@ class RoutingResult:
     failed_providers: tuple[str, ...] = ()
     error: str | None = None
     dead_lettered: bool = False
+    # Every provider attempted refused this call's text at the egress scrub
+    # (spec AM-21): a caller may drop it instead of keeping it to retry.
+    scrub_withheld: bool = False
     # True when the chain walk stopped at the aggregate wall-clock deadline
     # (RetryPolicy.max_total_s) instead of exhausting every provider. The span
     # classifier reads this because a deadline break can abandon the walk with

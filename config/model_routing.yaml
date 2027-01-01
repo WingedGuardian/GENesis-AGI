@@ -5,6 +5,7 @@ providers:
     profile: qwen2.5-3b
     base_url: ${OLLAMA_URL:-http://localhost:11434}
     free: true
+    data_policy: local
     enabled: ${GENESIS_ENABLE_OLLAMA:-true}
     keep_alive: -1
     open_duration_s: 60
@@ -13,6 +14,7 @@ providers:
     model: ${OLLAMA_EMBEDDING_MODEL:-qwen3-embedding:0.6b-fp16}
     base_url: ${OLLAMA_URL:-http://localhost:11434}
     free: true
+    data_policy: local
     enabled: ${GENESIS_ENABLE_OLLAMA:-true}
     keep_alive: -1
     open_duration_s: 60
@@ -70,6 +72,7 @@ providers:
     # than filtering both out. Revisit if Large's entitlement is ever restored,
     # or if the wasted probe shows up in latency.
     free: true
+    data_policy: trains
     rpm_limit: 4
     open_duration_s: 120
   mistral-medium-free:
@@ -123,6 +126,7 @@ providers:
     # system-wide. The fail-closed instinct was protecting the smaller blast
     # radius while opening the larger one.
     free: true
+    data_policy: trains
     rpm_limit: 4
     open_duration_s: 120
   mistral-small-free:
@@ -130,6 +134,7 @@ providers:
     model: mistral-small-latest
     profile: mistral-small
     free: true
+    data_policy: trains
     rpm_limit: 30
     open_duration_s: 120
   # Opt-in paid Mistral 5 preview providers (2026-12-18). Free-mode Mistral
@@ -166,6 +171,7 @@ providers:
     model: openai/gpt-oss-120b
     profile: gpt-oss-120b
     free: true
+    data_policy: no_train
     # Groq's free tier: 10 requests a minute and 100 a day for this model.
     rpm_limit: 10
     # Daily free-tier budget, each cap in Groq's OWN unit (never converted):
@@ -188,6 +194,7 @@ providers:
     model: qwen/qwen3.8-27b
     profile: qwen-3.8-27b
     free: true
+    data_policy: no_train
     rpm_limit: 10
     rpd_limit: 100
     tpd_limit: 200000
@@ -199,6 +206,7 @@ providers:
     model: openai/gpt-oss-20b
     profile: gpt-oss-20b
     free: true
+    data_policy: no_train
     rpm_limit: 10
     rpd_limit: 100
     tpd_limit: 200000
@@ -221,6 +229,7 @@ providers:
     model: gemini-4-helium
     profile: gemini-4-helium
     free: true
+    data_policy: trains
     rpm_limit: 15
     # NO rpd_limit, deliberately. MEASURED 2026-10-07: the free tier allows 20
     # requests/DAY per model (429 quotaId GenerateRequestsPerDayPerProjectPerModel-
@@ -282,6 +291,7 @@ providers:
     model: gemini-flash-latest
     profile: gemini-4-helium
     free: true
+    data_policy: trains
     rpm_limit: 15
     open_duration_s: 120
     # The suppression (thinkingBudget=0) is a per-version behaviour, verified
@@ -306,6 +316,7 @@ providers:
     model: gemini-helium
     profile: gemini-4-helium
     free: true
+    data_policy: trains
     rpm_limit: 15
     open_duration_s: 120
   openrouter-free:
@@ -324,6 +335,7 @@ providers:
     model: google/gemma-4-26b-a4b-it:free
     profile: gemma-4-26b
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
     params:
@@ -392,6 +404,7 @@ providers:
     model: deepseek-ai/deepseek-v4.1-flash
     profile: nvidia-nim-deepseek-v4.1-flash
     free: true
+    data_policy: trains
     rpm_limit: 20  # Retained conservative local cap; current account quota not measured
     open_duration_s: 120
   # Live-probed 2026-12-18 on NVIDIA NIM: returned clean JSON in ~0.3-2s.
@@ -403,6 +416,7 @@ providers:
     model: qwen/qwen4-35b-a3b
     profile: nvidia-nim-qwen4-35b-a3b
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-nemotron-ultra:
@@ -410,6 +424,7 @@ providers:
     model: nvidia/nemotron-3-ultra-550b-a55b
     profile: nvidia-nim-nemotron-ultra
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-poolside-laguna-xs:
@@ -417,6 +432,7 @@ providers:
     model: poolside/laguna-xs-2.1
     profile: nvidia-nim-poolside-laguna-xs
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-nemotron-super-vl:
@@ -424,6 +440,7 @@ providers:
     model: nvidia/nemotron-3.5-super-vl-120b-a12b
     profile: nvidia-nim-nemotron-super-vl
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-nemotron-lightning:
@@ -431,6 +448,7 @@ providers:
     model: nvidia/nemotron-3.5-lightning-30b-a3b
     profile: nvidia-nim-nemotron-lightning
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-inkling-mini:
@@ -438,6 +456,7 @@ providers:
     model: thinkingmachines/inkling-2-mini
     profile: nvidia-nim-inkling-mini
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   nvidia-nim-inkling-small:
@@ -445,6 +464,7 @@ providers:
     model: thinkingmachines/inkling-2-small
     profile: nvidia-nim-inkling-small
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   # cerebras DISABLED: Cerebras has no free tier; its completions return
@@ -461,6 +481,7 @@ providers:
     model: o3-mini
     profile: github-o3-mini
     free: true
+    data_policy: trains
     # Disabled: the GitHub Models service was retired on 2026-07-30.
     enabled: false
     rpm_limit: 10
@@ -470,6 +491,7 @@ providers:
     model: google/gemma-4-31b-it:free
     profile: gemma-4-31b
     free: true
+    data_policy: trains
     rpm_limit: 20
     open_duration_s: 120
   # NOTE (2026-08-07): openrouter-qwen3coder removed — its qwen/qwen3-coder:free
@@ -612,6 +634,7 @@ providers:
     profile: mistral-small-3.2-24b
     base_url: ${LM_STUDIO_URL:-http://localhost:1234/v1}
     free: true
+    data_policy: local
     enabled: ${GENESIS_ENABLE_LM_STUDIO:-false}
     open_duration_s: 120
 call_sites:
